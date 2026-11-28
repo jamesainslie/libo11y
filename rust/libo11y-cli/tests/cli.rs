@@ -81,10 +81,21 @@ fn every_conformance_case_matches_its_want_file() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
         .collect();
     cases.sort();
-    assert!(
-        cases.len() >= 40,
-        "expected full conformance suite, found only {} cases",
+    assert_eq!(
+        cases.len(),
+        46,
+        "expected full 46-case conformance suite, found {} cases",
         cases.len()
+    );
+    let wants: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("read conformance/appregistry")
+        .map(|entry| entry.expect("dir entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "want"))
+        .collect();
+    assert_eq!(
+        wants.len(),
+        cases.len(),
+        "every .want file must have a matching .yaml fixture"
     );
 
     let mut failures = Vec::new();
@@ -118,18 +129,30 @@ fn every_conformance_case_matches_its_want_file() {
                     out.status.code()
                 ));
             }
-        } else if want.starts_with("parse: ") {
-            let prefix = format!("{path_str}: ");
-            if out.status.code() != Some(2)
-                || !stdout.is_empty()
-                || !stderr.starts_with(&prefix)
-                || stderr.trim() == prefix.trim()
-            {
-                failures.push(format!(
-                    "{}: exit={:?} stdout={stdout:?} stderr={stderr:?} want={want:?}",
-                    path.display(),
-                    out.status.code()
-                ));
+        } else if let Some(want_kind) = want.strip_prefix("parse: ") {
+            let raw = fs::read(path).expect("read fixture");
+            match libo11y::appregistry::Registry::parse(&raw) {
+                Ok(_) => {
+                    failures.push(format!(
+                        "{}: expected parse error {want_kind:?}, but parser succeeded",
+                        path.display()
+                    ));
+                }
+                Err(parse_err) => {
+                    let expected_stderr = format!("{path_str}: {parse_err}\n");
+                    if parse_err.kind().to_string() != want_kind
+                        || out.status.code() != Some(2)
+                        || !stdout.is_empty()
+                        || stderr != expected_stderr
+                    {
+                        failures.push(format!(
+                            "{}: kind={} want_kind={want_kind} exit={:?} stdout={stdout:?} stderr={stderr:?} expected_stderr={expected_stderr:?}",
+                            path.display(),
+                            parse_err.kind(),
+                            out.status.code()
+                        ));
+                    }
+                }
             }
         } else {
             use std::fmt::Write as _;

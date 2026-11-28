@@ -1159,3 +1159,46 @@ fn recursive_generic_types_bound_non_self_type_parameters_alongside_self() {
     assert!(!out.contains("hidden"), "{out}");
     assert_eq!(out, "{head:[REDACTED {head:[REDACTED {head:None}]}]}");
 }
+
+mod qualified_recursive {
+    use libo11y_redact::{Redact, Secret};
+
+    #[derive(Redact)]
+    pub struct SelfQualifiedNode<T> {
+        pub value: T,
+        pub next: Option<Box<self::SelfQualifiedNode<T>>>,
+    }
+
+    #[derive(Redact)]
+    pub struct CrateQualifiedNode<T> {
+        pub value: T,
+        pub next: Option<Box<crate::qualified_recursive::CrateQualifiedNode<T>>>,
+    }
+
+    #[test]
+    fn qualified_recursive_generic_types_derive_and_redact() {
+        let a = SelfQualifiedNode {
+            value: Secret::new("s1"),
+            next: Some(Box::new(SelfQualifiedNode {
+                value: Secret::new("s2"),
+                next: None,
+            })),
+        };
+        assert_eq!(
+            a.to_string(),
+            "{value:REDACTED next:{value:REDACTED next:None}}"
+        );
+
+        let b = CrateQualifiedNode {
+            value: Secret::new("s3"),
+            next: Some(Box::new(CrateQualifiedNode {
+                value: Secret::new("s4"),
+                next: None,
+            })),
+        };
+        assert_eq!(
+            b.to_string(),
+            "{value:REDACTED next:{value:REDACTED next:None}}"
+        );
+    }
+}
