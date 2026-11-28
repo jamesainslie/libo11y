@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use libo11y_spec::Signal;
 
 use crate::export::failures::{ExportFailures, SharedError};
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 
 /// How long shutdown and flush wait when the caller gives no timeout.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,8 +65,8 @@ impl SignalFailure {
         self.signal
     }
 
-    /// Whether the signal's provider was still running at the deadline, or
-    /// still running from an earlier call.
+    /// Whether the signal's provider was still running at the deadline,
+    /// reported a timeout itself, or was still running from an earlier call.
     #[must_use]
     pub fn is_timeout(&self) -> bool {
         matches!(
@@ -379,10 +379,8 @@ pub(crate) fn run_steps(op: Op, steps: Vec<Step>, timeout: Duration) -> Vec<Sign
                     deadline.saturating_duration_since(Instant::now())
                 });
                 let outcome = if let Ok(result) = catch_unwind(AssertUnwindSafe(|| run(left))) {
-                    let provider_timeout = match &result {
-                        Err(opentelemetry_sdk::error::OTelSdkError::Timeout(after)) => Some(*after),
-                        _ => None,
-                    };
+                    let provider_timeout =
+                        result.as_ref().err().and_then(provider_timeout_duration);
                     let errors = match window {
                         Some(window) => window.finish(result),
                         None => match result {
@@ -437,6 +435,106 @@ pub(crate) fn run_steps(op: Op, steps: Vec<Step>, timeout: Duration) -> Vec<Sign
         .zip(signals)
         .filter_map(|(outcome, signal)| outcome.map(|kind| SignalFailure { op, signal, kind }))
         .collect()
+}
+
+/// Recognizes a provider timeout and preserves its reported duration,
+/// including the `InternalFailure` wrappers `opentelemetry_sdk` 0.33 emits
+/// when one or more processors or pipelines time out during
+/// `shutdown_with_timeout` or `force_flush`:
+/// - `SdkTracerProvider` / `SdkLoggerProvider` shutdown:
+///   `InternalFailure("Shutdown errors: [Timeout(...)]")`
+/// - `SdkTracerProvider` / `SdkLoggerProvider` flush:
+///   `InternalFailure("errs: [Ok(()), Err(Timeout(...))]")`
+/// - `SdkMeterProvider` flush and shutdown:
+///   `InternalFailure("[Timeout(...)]")`
+///
+/// Any mixed error list containing a non-timeout failure returns `None` so real
+/// export or internal errors are preserved as `FailureKind::Errors`.
+fn provider_timeout_duration(err: &OTelSdkError) -> Option<Duration> {
+    match err {
+        OTelSdkError::Timeout(after) => Some(*after),
+        OTelSdkError::InternalFailure(msg) => parse_wrapped_timeout_duration(msg),
+        OTelSdkError::AlreadyShutdown => None,
+    }
+}
+
+fn parse_wrapped_timeout_duration(msg: &str) -> Option<Duration> {
+    let (allow_ok_result, rest) = if let Some(rest) = msg.strip_prefix("errs: ") {
+        (true, rest)
+    } else if let Some(rest) = msg.strip_prefix("Shutdown errors: ") {
+        (false, rest)
+    } else {
+        (false, msg)
+    };
+    let inner = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']'))?;
+    if inner.is_empty() {
+        return None;
+    }
+    let mut longest: Option<Duration> = None;
+    for item in inner.split(", ") {
+        let parsed = if allow_ok_result {
+            if item == "Ok(())" {
+                continue;
+            }
+            let err_item = item
+                .strip_prefix("Err(")
+                .and_then(|s| s.strip_suffix(')'))?;
+            parse_timeout_debug_item(err_item)?
+        } else {
+            parse_timeout_debug_item(item)?
+        };
+        longest = Some(longest.map_or(parsed, |cur| cur.max(parsed)));
+    }
+    longest
+}
+
+fn parse_timeout_debug_item(item: &str) -> Option<Duration> {
+    let inner = item
+        .strip_prefix("Timeout(")
+        .and_then(|s| s.strip_suffix(')'))?;
+    let (num, unit_scale, max_frac_digits): (&str, u128, usize) =
+        if let Some(n) = inner.strip_suffix("ns") {
+            (n, 1, 0)
+        } else if let Some(n) = inner.strip_suffix("µs") {
+            (n, 1_000, 3)
+        } else if let Some(n) = inner.strip_suffix("ms") {
+            (n, 1_000_000, 6)
+        } else if let Some(n) = inner.strip_suffix('s') {
+            (n, 1_000_000_000, 9)
+        } else {
+            return None;
+        };
+    let mut parts = num.split('.');
+    let whole_str = parts.next()?;
+    if whole_str.is_empty() || !whole_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole: u64 = whole_str.parse().ok()?;
+    let frac_nanos: u128 = match parts.next() {
+        None => 0,
+        Some(frac_str) => {
+            if parts.next().is_some()
+                || frac_str.is_empty()
+                || frac_str.len() > max_frac_digits
+                || !frac_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let raw: u128 = frac_str.parse().ok()?;
+            let pad = u32::try_from(max_frac_digits - frac_str.len()).ok()?;
+            raw.checked_mul(10u128.checked_pow(pad)?)?
+        }
+    };
+    if unit_scale == 1_000_000_000 {
+        let nanos = u32::try_from(frac_nanos).ok()?;
+        return Some(Duration::new(whole, nanos));
+    }
+    let total_nanos = u128::from(whole)
+        .checked_mul(unit_scale)?
+        .checked_add(frac_nanos)?;
+    let secs = u64::try_from(total_nanos / 1_000_000_000).ok()?;
+    let nanos = u32::try_from(total_nanos % 1_000_000_000).ok()?;
+    Some(Duration::new(secs, nanos))
 }
 
 /// The one shutdown of an SDK: the first caller runs it, every other
@@ -525,8 +623,6 @@ impl Drop for Unwinding<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use opentelemetry_sdk::error::OTelSdkError;
 
     type Run = Box<dyn FnOnce(Duration) -> OTelSdkResult + Send + 'static>;
 
@@ -969,5 +1065,304 @@ mod tests {
         assert_eq!(failures.len(), 1);
         assert!(failures[0].is_timeout());
         assert_eq!(failures[0].error_type(), "timeout");
+    }
+
+    #[test]
+    fn wrapped_provider_timeout_results_report_as_timeout() {
+        let std_micros = format!(
+            "Shutdown errors: [{:?}]",
+            OTelSdkError::Timeout(Duration::from_nanos(12_500))
+        );
+        let wrapped_cases = [
+            ("Shutdown errors: [Timeout(499.753367ms)]", "499.753367ms"),
+            (std_micros.as_str(), "12.5µs"),
+            ("Shutdown errors: [Timeout(40ms), Timeout(0ns)]", "40ms"),
+            ("Shutdown errors: [Timeout(12ms), Timeout(1.25s)]", "1.25s"),
+            ("errs: [Ok(()), Err(Timeout(5s))]", "5s"),
+            ("[Timeout(5s)]", "5s"),
+        ];
+        for (msg, want_dur) in wrapped_cases {
+            let msg = msg.to_owned();
+            let failures = run_steps(
+                Op::Shutdown,
+                vec![step(
+                    Signal::Traces,
+                    Box::new({
+                        let msg = msg.clone();
+                        move |_| Err(OTelSdkError::InternalFailure(msg))
+                    }),
+                )],
+                Duration::from_secs(30),
+            );
+            assert_eq!(failures.len(), 1, "{msg}");
+            assert!(failures[0].is_timeout(), "{msg}: {failures:?}");
+            assert_eq!(failures[0].error_type(), "timeout", "{msg}");
+            assert_eq!(
+                failures[0].to_string(),
+                format!("o11y: shutdown traces: deadline exceeded after {want_dur}"),
+                "{msg}"
+            );
+        }
+
+        let non_timeout_cases = [
+            "Shutdown errors: [Timeout(40ms), InternalFailure(\"boom\")]",
+            "Shutdown errors: [InternalFailure(\"Timeout(40ms)\")]",
+            "Shutdown errors: [InternalFailure(\"a, Timeout(5s)\"), Timeout(1s)]",
+            "Shutdown errors: [AlreadyShutdown]",
+            "Shutdown errors: []",
+            "errs: [Ok(())]",
+            "errs: [Ok(()), Err(InternalFailure(\"boom\"))]",
+            "errs: [Timeout(5s)]",
+            "[Timeout(5s), InternalFailure(\"boom\")]",
+            "[Timeout(foo)]",
+            "[Timeout(1.2.3s)]",
+            "[Timeout(1.5ns)]",
+            "Timeout(5s)",
+        ];
+        for msg in non_timeout_cases {
+            let failures = run_steps(
+                Op::Shutdown,
+                vec![step(
+                    Signal::Traces,
+                    Box::new(move |_| Err(OTelSdkError::InternalFailure(msg.to_owned()))),
+                )],
+                Duration::from_millis(500),
+            );
+            assert_eq!(failures.len(), 1, "{msg}");
+            assert!(!failures[0].is_timeout(), "{msg}: {failures:?}");
+            assert_eq!(failures[0].error_type(), "export_error", "{msg}");
+        }
+
+        let already = run_steps(
+            Op::Shutdown,
+            vec![step(
+                Signal::Traces,
+                Box::new(|_| Err(OTelSdkError::AlreadyShutdown)),
+            )],
+            Duration::from_millis(500),
+        );
+        assert_eq!(already.len(), 1);
+        assert!(!already[0].is_timeout());
+        assert_eq!(already[0].error_type(), "export_error");
+
+        // A wrapped provider timeout paired with a recorded export failure
+        // keeps FailureKind::Errors so the export failure is not hidden.
+        let recorder = ExportFailures::default();
+        let failures = run_steps(
+            Op::Shutdown,
+            vec![Step {
+                signal: Signal::Traces,
+                busy: Arc::default(),
+                failures: Some(recorder.clone()),
+                run: Box::new(move |_| {
+                    recorder.record(&Err(OTelSdkError::InternalFailure(
+                        "collector rejected batch".to_owned(),
+                    )));
+                    Err(OTelSdkError::InternalFailure(
+                        "Shutdown errors: [Timeout(499ms)]".to_owned(),
+                    ))
+                }),
+            }],
+            Duration::from_millis(500),
+        );
+        assert_eq!(failures.len(), 1);
+        assert!(!failures[0].is_timeout(), "{failures:?}");
+        assert_eq!(failures[0].error_type(), "export_error");
+        assert!(
+            failures[0].to_string().contains("collector rejected batch"),
+            "{failures:?}"
+        );
+    }
+
+    #[test]
+    fn parse_timeout_debug_item_handles_overflow_boundaries() {
+        let max_formatted = format!("{:?}", OTelSdkError::Timeout(Duration::MAX));
+        assert_eq!(
+            parse_timeout_debug_item(&max_formatted),
+            Some(Duration::MAX)
+        );
+        assert_eq!(
+            parse_timeout_debug_item("Timeout(18446744073709551616s)"),
+            None
+        );
+    }
+
+    #[derive(Debug)]
+    struct OkSpanProcessor;
+    impl opentelemetry_sdk::trace::SpanProcessor for OkSpanProcessor {
+        fn on_start(
+            &self,
+            _span: &mut opentelemetry_sdk::trace::Span,
+            _cx: &opentelemetry::Context,
+        ) {
+        }
+        fn on_end(&self, _span: opentelemetry_sdk::trace::SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct TimeoutSpanProcessor(Duration);
+    impl opentelemetry_sdk::trace::SpanProcessor for TimeoutSpanProcessor {
+        fn on_start(
+            &self,
+            _span: &mut opentelemetry_sdk::trace::Span,
+            _cx: &opentelemetry::Context,
+        ) {
+        }
+        fn on_end(&self, _span: opentelemetry_sdk::trace::SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            Err(OTelSdkError::Timeout(self.0))
+        }
+        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+            Err(OTelSdkError::Timeout(self.0))
+        }
+    }
+
+    #[derive(Debug)]
+    struct TimeoutLogProcessor(Duration);
+    impl opentelemetry_sdk::logs::LogProcessor for TimeoutLogProcessor {
+        fn emit(
+            &self,
+            _data: &mut opentelemetry_sdk::logs::SdkLogRecord,
+            _scope: &opentelemetry::InstrumentationScope,
+        ) {
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            Err(OTelSdkError::Timeout(self.0))
+        }
+        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+            Err(OTelSdkError::Timeout(self.0))
+        }
+    }
+
+    #[derive(Debug)]
+    struct BlockingMetricExporter {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl opentelemetry_sdk::metrics::exporter::PushMetricExporter for BlockingMetricExporter {
+        async fn export(
+            &self,
+            _metrics: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+        ) -> OTelSdkResult {
+            let (lock, cvar) = &*self.gate;
+            let open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _open = cvar
+                .wait_while(open, |open| !*open)
+                .unwrap_or_else(PoisonError::into_inner);
+            Ok(())
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+        fn temporality(&self) -> opentelemetry_sdk::metrics::Temporality {
+            opentelemetry_sdk::metrics::Temporality::Cumulative
+        }
+    }
+
+    #[test]
+    fn real_providers_report_wrapped_timeouts_with_provider_duration() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::logs::SdkLoggerProvider;
+        use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+
+        struct ReleaseGate(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                cvar.notify_all();
+            }
+        }
+
+        let tracer_provider = SdkTracerProvider::builder()
+            .with_span_processor(OkSpanProcessor)
+            .with_span_processor(TimeoutSpanProcessor(Duration::from_millis(37)))
+            .build();
+        let logger_provider = SdkLoggerProvider::builder()
+            .with_log_processor(TimeoutLogProcessor(Duration::from_millis(41)))
+            .build();
+        let metric_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(
+                PeriodicReader::builder(BlockingMetricExporter {
+                    gate: Arc::clone(&metric_gate),
+                })
+                .with_interval(Duration::from_secs(3600))
+                .build(),
+            )
+            .build();
+        // Declared after `meter_provider` so drop opens the gate before
+        // `SdkMeterProvider::drop` runs, even if an earlier assertion panics.
+        let _release = ReleaseGate(metric_gate);
+        meter_provider
+            .meter("lifecycle-test")
+            .u64_counter("c")
+            .build()
+            .add(1, &[]);
+
+        let flush = run_steps(
+            Op::Flush,
+            vec![
+                step(Signal::Logs, {
+                    let p = logger_provider.clone();
+                    Box::new(move |_| p.force_flush())
+                }),
+                step(Signal::Traces, {
+                    let p = tracer_provider.clone();
+                    Box::new(move |_| p.force_flush())
+                }),
+            ],
+            Duration::from_secs(30),
+        );
+        assert_eq!(flush.len(), 2, "{flush:?}");
+        for (failure, want) in flush.iter().zip([
+            "o11y: flush logs: deadline exceeded after 41ms",
+            "o11y: flush traces: deadline exceeded after 37ms",
+        ]) {
+            assert!(failure.is_timeout(), "{failure:?}");
+            assert_eq!(failure.error_type(), "timeout");
+            assert_eq!(failure.to_string(), want);
+        }
+
+        // With a 30s caller budget, PeriodicReader's internal 5s shutdown
+        // timeout fires first and wraps `[Timeout(5s)]`; verify all three real
+        // providers report their own timeout durations rather than 30s.
+        let shutdown = run_steps(
+            Op::Shutdown,
+            vec![
+                step(Signal::Logs, {
+                    let p = logger_provider.clone();
+                    Box::new(move |left| p.shutdown_with_timeout(left))
+                }),
+                step(Signal::Metrics, {
+                    let p = meter_provider.clone();
+                    Box::new(move |left| p.shutdown_with_timeout(left))
+                }),
+                step(Signal::Traces, {
+                    let p = tracer_provider.clone();
+                    Box::new(move |left| p.shutdown_with_timeout(left))
+                }),
+            ],
+            Duration::from_secs(30),
+        );
+        assert_eq!(shutdown.len(), 3, "{shutdown:?}");
+        for (failure, want) in shutdown.iter().zip([
+            "o11y: shutdown logs: deadline exceeded after 41ms",
+            "o11y: shutdown metrics: deadline exceeded after 5s",
+            "o11y: shutdown traces: deadline exceeded after 37ms",
+        ]) {
+            assert!(failure.is_timeout(), "{failure:?}");
+            assert_eq!(failure.error_type(), "timeout");
+            assert_eq!(failure.to_string(), want);
+        }
     }
 }

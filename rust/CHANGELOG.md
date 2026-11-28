@@ -75,8 +75,12 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
 - `libo11y`: queue `Sdk::shutdown` behind an active `force_flush` under one
   shared deadline so in-flight flushes cannot race shutdown, open the
   failure-recording window before waiting on an active flush (with an RAII drop
-  guard so panics never leak windows), and keep `o11y.telemetry.dropped`
-  reporting strictly within the remaining shutdown deadline.
+  guard so panics never leak windows), keep `o11y.telemetry.dropped` reporting
+  strictly within the remaining shutdown deadline, and classify wrapped
+  `opentelemetry_sdk` provider timeout errors (`Shutdown errors: [Timeout(..)]`,
+  `errs: [.., Err(Timeout(..))]`, `[Timeout(..)]`) as timeouts in
+  `ShutdownError`, `FlushError` (preserving the provider's reported duration),
+  and `o11y.telemetry.dropped` (unless an export failure was also recorded).
 - `libo11y`: make libo11y-built OTLP headers (both ASCII and `*-bin` binary
   metadata) authoritative over ambient `OTEL_EXPORTER_OTLP_*HEADERS` on HTTP
   and gRPC exporters (including hermetic mode), validate malformed OTLP/HTTP
