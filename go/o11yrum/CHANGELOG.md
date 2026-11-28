@@ -8,6 +8,22 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-28
+
+Exported stack trace symbolication so local tools such as `libo11y-mcp`
+can map minified JavaScript stacks to original sources and compute
+gateway-compatible error fingerprints. It still requires
+`github.com/jamesainslie/libo11y/go` v0.4.0 or later.
+
+### Added
+
+- `Symbolicator`, `NewSymbolicator`, `NewDirSymbolicator`,
+  `SymbolicateRequest`, `SymbolicateResult`, `SymbolicatedFrame` and
+  `SymbolicationFrameStatus` (`FrameHit`, `FrameUnmapped`, `FrameMiss`,
+  `FrameError`, `FrameSkipped`). `NewSymbolicator` reads source maps from
+  an `ObjectStore` using the gateway's key layout; `NewDirSymbolicator`
+  resolves `.map` files from a local build output directory.
+
 ### Fixed
 
 - Remote configuration versions returned by a custom `ConfigProvider` are
@@ -165,6 +181,7 @@ v0.4.0 or later.
   store is configured, published by the release
   workflow with attested build provenance.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.2.0...HEAD
+[Unreleased]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.3.0...HEAD
+[0.3.0]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.2.0...go/o11yrum/v0.3.0
 [0.2.0]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.1.0...go/o11yrum/v0.2.0
 [0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/go/o11yrum/v0.1.0
