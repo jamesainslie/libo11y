@@ -7,7 +7,9 @@ export interface RetentionBuffer {
   put(batch: OtlpBatch): Promise<void>;
   /**
    * Sends every stored batch that keep accepts (default every batch) through delivery, and removes
-   * every batch it claimed, sent or not. Resolves with the batches handed over. Never rejects.
+   * each once it is handed over. A batch keep refuses, as one of another session not kept yet, stays
+   * in the buffer and is claimable again once the flush ends. Resolves with the batches handed over.
+   * Never rejects.
    */
   flush(delivery: Delivery, keep?: (batch: OtlpBatch) => boolean): Promise<number>;
   /** Removes every stored batch. Never rejects. */
