@@ -63,6 +63,30 @@ class ContainerIdTest {
     }
 
     @Test
+    void cgroupV1CrioReadsTheScopeId() {
+        assertEquals(CRIO, ResourceComposer.detectContainerId(fixture("cgroup-v1-crio-scope"), missing()));
+    }
+
+    @Test
+    void cgroupV1ContainerdUnderSystemdReadsTheIdAfterTheLastColon() {
+        assertEquals(CONTAINERD,
+                ResourceComposer.detectContainerId(fixture("cgroup-v1-containerd-systemd"), missing()));
+    }
+
+    @Test
+    void aSystemdSessionScopeIsNotAContainer() {
+        assertNull(ResourceComposer.detectContainerId(fixture("cgroup-v2-session-scope"), fixture("mountinfo-host")),
+                "session-3.scope must not become container.id=3");
+        assertNull(ResourceComposer.detectContainerId(fixture("cgroup-v1-session-scope"), fixture("mountinfo-host")));
+    }
+
+    @Test
+    void aUserSliceIsNotAContainer() {
+        assertNull(ResourceComposer.detectContainerId(fixture("cgroup-v2-user-slice"), fixture("mountinfo-host")),
+                "user-1000.slice must not become container.id=1000");
+    }
+
+    @Test
     void aHostWithNeitherHasNoContainerId() {
         assertNull(ResourceComposer.detectContainerId(fixture("cgroup-v2-host"), fixture("mountinfo-host")));
         assertNull(ResourceComposer.detectContainerId(missing(), missing()));
