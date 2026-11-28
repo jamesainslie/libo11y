@@ -4,6 +4,7 @@
 //! `libo11y.a` or `libo11y.so`/`.dylib` never introduces duplicate symbols.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const o11y = @import("o11y");
@@ -13,6 +14,69 @@ const rt = @import("runtime.zig");
 const gpa = rt.gpa;
 
 extern "c" fn o11y_ctx_destroy(ctx: ?*CtxHandle) void;
+
+/// Compile-time ABI layout and build-mode fingerprint shared between `libo11y`
+/// and `libo11ytest.a` so `o11y_test_start` detects mismatched builds.
+pub fn abiFingerprint() u64 {
+    return comptime blk: {
+        var h = std.hash.Wyhash.init(0x6f3131795f616269);
+        const tags = [_][]const u8{
+            rt.c_version,
+            @tagName(builtin.mode),
+            @tagName(builtin.cpu.arch),
+            @tagName(builtin.os.tag),
+            @tagName(builtin.abi),
+            builtin.zig_version_string,
+        };
+        for (tags) |t| {
+            h.update(t);
+            h.update(&.{0});
+        }
+        const metrics = [_]usize{
+            @sizeOf(SdkHandle),
+            @alignOf(SdkHandle),
+            @offsetOf(SdkHandle, "telemetry"),
+            @offsetOf(SdkHandle, "owns_telemetry"),
+            @offsetOf(SdkHandle, "io_kind"),
+            @offsetOf(SdkHandle, "arena"),
+            @offsetOf(SdkHandle, "effective_config_z"),
+            @sizeOf(CtxHandle),
+            @alignOf(CtxHandle),
+            @offsetOf(CtxHandle, "arena"),
+            @offsetOf(CtxHandle, "ctx"),
+            @sizeOf(AttrReplacementHandle),
+            @alignOf(AttrReplacementHandle),
+            @offsetOf(AttrReplacementHandle, "arena"),
+            @offsetOf(AttrReplacementHandle, "key"),
+            @offsetOf(AttrReplacementHandle, "has_key"),
+            @offsetOf(AttrReplacementHandle, "key_failed"),
+            @offsetOf(AttrReplacementHandle, "value"),
+            @offsetOf(AttrReplacementHandle, "has_value"),
+            @offsetOf(AttrReplacementHandle, "val_failed"),
+            @sizeOf(o11y.Telemetry),
+            @alignOf(o11y.Telemetry),
+            @offsetOf(o11y.Telemetry, "policy"),
+            @offsetOf(o11y.Telemetry, "meter_provider"),
+            @offsetOf(o11y.Telemetry, "tracer_provider"),
+            @offsetOf(o11y.Telemetry, "logger_provider"),
+            @offsetOf(o11y.Telemetry, "log_pipeline"),
+            @sizeOf(o11y.SpanData),
+            @alignOf(o11y.SpanData),
+            @sizeOf(o11y.Context),
+            @alignOf(o11y.Context),
+            @sizeOf(o11y.LogAttribute),
+            @alignOf(o11y.LogAttribute),
+            @sizeOf(o11y.LogValue),
+            @alignOf(o11y.LogValue),
+        };
+        for (metrics) |m| {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, @as(u64, m), .little);
+            h.update(&buf);
+        }
+        break :blk h.final();
+    };
+}
 
 // =========================================================================
 // Internal Handle Wrappers
@@ -380,6 +444,73 @@ pub fn convertLogValueBounded(arena: Allocator, v: c.LogValue, depth: usize, wal
             break :blk .{ .map = kept.items };
         },
         _ => null,
+    };
+}
+
+/// Strictly validates and deep-copies one C log value for fallible setters
+/// (`o11y_attr_replacement_set_value`), failing with `error.InvalidArgument`
+/// rather than truncating on cycles, over-depth (`depth >= max_depth`), node
+/// budget exhaustion, unknown value kinds, or non-zero-length NULL slices.
+pub fn convertLogValueStrict(
+    arena: Allocator,
+    v: c.LogValue,
+    depth: usize,
+    walk: *WalkState,
+) (Allocator.Error || error{InvalidArgument})!o11y.LogValue {
+    if (walk.remaining == 0) return error.InvalidArgument;
+    walk.remaining -= 1;
+    return switch (v.kind) {
+        .empty => .empty,
+        .string => blk: {
+            const sv = v.value.str_val;
+            if (sv.has_len and sv.len > 0 and sv.data == null) return error.InvalidArgument;
+            const slice: []const u8 = if (sv.data) |d|
+                (if (sv.has_len) d[0..sv.len] else std.mem.span(@as([*:0]const u8, @ptrCast(d))))
+            else
+                "";
+            break :blk .{ .string = try arena.dupe(u8, slice) };
+        },
+        .bool => .{ .bool = v.value.bool_val },
+        .int => .{ .int = v.value.int_val },
+        .double => .{ .double = v.value.double_val },
+        .bytes => blk: {
+            const bv = v.value.bytes_val;
+            if (bv.len > 0 and bv.data == null) return error.InvalidArgument;
+            if (bv.len == 0) break :blk .{ .bytes = &.{} };
+            break :blk .{ .bytes = try arena.dupe(u8, bv.data.?[0..bv.len]) };
+        },
+        .array => blk: {
+            if (depth >= o11y.pii.max_depth) return error.InvalidArgument;
+            const av = v.value.array_val;
+            if (av.len > 0 and av.items == null) return error.InvalidArgument;
+            if (av.len == 0) break :blk .{ .array = &.{} };
+            if (av.len > walk.remaining) return error.InvalidArgument;
+            if (!walk.enter(@intFromPtr(av.items.?))) return error.InvalidArgument;
+            defer walk.leave();
+            const out = try arena.alloc(o11y.LogValue, av.len);
+            for (av.items.?[0..av.len], out) |item, *dst| {
+                dst.* = try convertLogValueStrict(arena, item, depth + 1, walk);
+            }
+            break :blk .{ .array = out };
+        },
+        .map => blk: {
+            if (depth >= o11y.pii.max_depth) return error.InvalidArgument;
+            const mv = v.value.map_val;
+            if (mv.len > 0 and mv.items == null) return error.InvalidArgument;
+            if (mv.len == 0) break :blk .{ .map = &.{} };
+            if (mv.len > walk.remaining) return error.InvalidArgument;
+            if (!walk.enter(@intFromPtr(mv.items.?))) return error.InvalidArgument;
+            defer walk.leave();
+            const out = try arena.alloc(o11y.LogAttribute, mv.len);
+            for (mv.items.?[0..mv.len], out) |src, *dst| {
+                dst.* = .{
+                    .key = try arena.dupe(u8, rt.cStrOrEmpty(src.key)),
+                    .value = try convertLogValueStrict(arena, src.value, depth + 1, walk),
+                };
+            }
+            break :blk .{ .map = out };
+        },
+        _ => return error.InvalidArgument,
     };
 }
 

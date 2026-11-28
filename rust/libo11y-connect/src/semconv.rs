@@ -3,9 +3,11 @@
 //! for `libo11y-connect`.
 
 use connectrpc::{ErrorCode, Protocol};
-use http::header::{HOST, HeaderName, HeaderValue};
+use http::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode, Uri};
 use opentelemetry::propagation::{Extractor, Injector};
+
+use crate::codec::{Base64Decoder, Compression, Framing};
 
 /// Scope name stamped on the tracer and meter obtained from [`libo11y::Sdk`].
 pub(crate) const SCOPE_NAME: &str = "libo11y-connect";
@@ -18,6 +20,10 @@ pub(crate) const RPC_SYSTEM_CONNECTRPC: &str = "connectrpc";
 pub(crate) const RPC_SYSTEM_GRPC: &str = "grpc";
 /// Semconv `rpc.method` attribute key.
 pub(crate) const RPC_METHOD: &str = "rpc.method";
+/// Semconv `rpc.method_original` attribute key: the method the client named
+/// when `rpc.method` reads `_OTHER`. Recorded on spans only, never on
+/// metrics, so it cannot mint series.
+pub(crate) const RPC_METHOD_ORIGINAL: &str = "rpc.method_original";
 /// Semconv `rpc.response.status_code` attribute key.
 pub(crate) const RPC_RESPONSE_STATUS_CODE: &str = "rpc.response.status_code";
 /// Semconv `http.request.method` attribute key.
@@ -50,8 +56,36 @@ pub(crate) const STATUS_CODE_OK: &str = "OK";
 
 /// Maximum payload size buffered for a Connect unary error body or a single
 /// terminal envelope frame (`0x02` Connect end-of-stream or `0x80` gRPC-Web
-/// trailers). Non-terminal message frames are skipped without buffering.
+/// trailers), before any decompression. Non-terminal message frames are
+/// skipped without buffering.
 pub(crate) const MAX_INSPECT_BYTES: usize = 16 * 1024;
+
+/// Header naming the codec of Connect streaming envelope frames.
+pub(crate) const CONNECT_CONTENT_ENCODING: &str = "connect-content-encoding";
+/// Header naming the codec of gRPC and gRPC-Web envelope frames.
+pub(crate) const GRPC_ENCODING: &str = "grpc-encoding";
+/// Content type prefix of base64-encoded gRPC-Web bodies.
+const GRPC_WEB_TEXT_CONTENT_TYPE: &str = "application/grpc-web-text";
+
+/// Returns the body framing `headers` declare: [`Framing::Base64`] for an
+/// `application/grpc-web-text` content type, compared case-insensitively,
+/// [`Framing::Binary`] for any other, or `None` when they carry none.
+pub(crate) fn body_framing(headers: &HeaderMap) -> Option<Framing> {
+    let value = headers.get(CONTENT_TYPE)?.to_str().ok()?;
+    let media = value.split(';').next().unwrap_or(value).trim();
+    let text = media
+        .get(..GRPC_WEB_TEXT_CONTENT_TYPE.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(GRPC_WEB_TEXT_CONTENT_TYPE))
+        && matches!(
+            media.as_bytes().get(GRPC_WEB_TEXT_CONTENT_TYPE.len()),
+            None | Some(b'+')
+        );
+    Some(if text {
+        Framing::Base64
+    } else {
+        Framing::Binary
+    })
+}
 
 /// Header/trailer carrying the numeric gRPC status code.
 const GRPC_STATUS_HEADER: &str = "grpc-status";
@@ -124,19 +158,39 @@ pub(crate) fn http_status_for_code(code: ErrorCode) -> u16 {
 }
 
 /// Maps an HTTP status code from a Connect unary error response to a fallback
-/// [`ErrorCode`] when the JSON body does not specify one.
+/// [`ErrorCode`] when the JSON body does not specify one, per the Connect
+/// protocol's HTTP-to-error-code table: every status it does not list, such
+/// as 409, 499 or 501, reads `Unknown`.
 pub(crate) const fn error_code_from_http_status(status: StatusCode) -> Option<ErrorCode> {
     match status.as_u16() {
         200 | 304 => None,
         400 => Some(ErrorCode::Internal),
         401 => Some(ErrorCode::Unauthenticated),
         403 => Some(ErrorCode::PermissionDenied),
-        404 | 501 => Some(ErrorCode::Unimplemented),
-        409 => Some(ErrorCode::Aborted),
+        404 => Some(ErrorCode::Unimplemented),
         429 | 502 | 503 | 504 => Some(ErrorCode::Unavailable),
-        499 => Some(ErrorCode::Canceled),
         _ => Some(ErrorCode::Unknown),
     }
+}
+
+/// The value for `rpc.method`, and the server span name, of a procedure the
+/// server does not implement, so unrouted paths cannot create unbounded
+/// series.
+pub(crate) const RPC_METHOD_OTHER: &str = "_OTHER";
+
+/// HTTP methods the semantic conventions name; any other reads `_OTHER`.
+const KNOWN_HTTP_METHODS: &[&str] = &[
+    "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE",
+];
+
+/// Normalizes an HTTP request method for `http.request.method`: a known
+/// method in any case reads in uppercase, and any other reads `_OTHER`.
+pub(crate) fn normalize_http_method(method: &str) -> &'static str {
+    KNOWN_HTTP_METHODS
+        .iter()
+        .find(|known| method.eq_ignore_ascii_case(known))
+        .copied()
+        .unwrap_or("_OTHER")
 }
 
 /// Parses a gRPC status code and percent-decoded `grpc-message` from HTTP
@@ -245,6 +299,7 @@ enum EnvelopeState {
     },
     Capture {
         remaining: usize,
+        compressed: bool,
         buf: Vec<u8>,
     },
     Done,
@@ -255,18 +310,29 @@ enum EnvelopeState {
 ///
 /// Non-terminal message frames (of any size) are skipped by decrementing a
 /// remaining-bytes counter without allocating or buffering payload bytes.
-/// Only the single uncompressed terminal frame (`0x02` or `0x80`, up to
-/// [`MAX_INSPECT_BYTES`]) is buffered and parsed.
+/// Only the single terminal frame (`0x02` or `0x80`, up to
+/// [`MAX_INSPECT_BYTES`] on the wire) is buffered and parsed. A compressed
+/// terminal frame is decompressed with the response's codec, bounded by
+/// [`MAX_DECOMPRESSED_BYTES`](crate::codec::MAX_DECOMPRESSED_BYTES). In
+/// `application/grpc-web-text` mode the body is base64-decoded first.
+///
+/// A terminal frame that is oversized, corrupt, or compressed with a codec
+/// the inspector cannot read leaves [`Self::outcome`] empty, so callers
+/// fail closed rather than report success.
 pub(crate) struct EnvelopeInspector {
     kind: EnvelopeKind,
+    compression: Compression,
+    text: Option<Base64Decoder>,
     state: EnvelopeState,
     outcome: Option<RpcStatusOutcome>,
 }
 
 impl EnvelopeInspector {
-    pub(crate) const fn new(kind: EnvelopeKind) -> Self {
+    pub(crate) fn new(kind: EnvelopeKind, compression: Compression, framing: Framing) -> Self {
         Self {
             kind,
+            compression,
+            text: (framing == Framing::Base64).then(Base64Decoder::default),
             state: EnvelopeState::Header {
                 buf: [0; ENVELOPE_HEADER_LEN],
                 filled: 0,
@@ -275,8 +341,26 @@ impl EnvelopeInspector {
         }
     }
 
-    /// Feeds the next slice of response body bytes into the state machine.
-    pub(crate) fn feed(&mut self, mut bytes: &[u8]) {
+    /// Feeds the next slice of response body bytes into the state machine,
+    /// base64-decoding it first in `application/grpc-web-text` mode.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        if matches!(self.state, EnvelopeState::Done) {
+            return;
+        }
+        let Some(base64) = self.text.as_mut() else {
+            self.feed_frames(bytes);
+            return;
+        };
+        let mut decoded = Vec::with_capacity(bytes.len() / 4 * 3 + 3);
+        if base64.decode(bytes, &mut decoded) {
+            self.feed_frames(&decoded);
+        } else {
+            // Not base64: nothing after this point can be trusted.
+            self.state = EnvelopeState::Done;
+        }
+    }
+
+    fn feed_frames(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             match &mut self.state {
                 EnvelopeState::Done => return,
@@ -291,14 +375,17 @@ impl EnvelopeInspector {
                         let flags = buf[0];
                         let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
                         let is_terminal = self.kind.is_terminal(flags);
-                        let is_uncompressed = flags & ENVELOPE_COMPRESSED_FLAG == 0;
+                        let compressed = flags & ENVELOPE_COMPRESSED_FLAG != 0;
 
-                        if is_terminal && is_uncompressed && len <= MAX_INSPECT_BYTES {
-                            if len == 0 {
-                                self.finish_terminal(&[]);
+                        if is_terminal {
+                            if len > MAX_INSPECT_BYTES {
+                                self.state = EnvelopeState::Done;
+                            } else if len == 0 {
+                                self.finish_terminal(&[], compressed);
                             } else {
                                 self.state = EnvelopeState::Capture {
                                     remaining: len,
+                                    compressed,
                                     buf: Vec::with_capacity(len.min(1024)),
                                 };
                             }
@@ -320,25 +407,43 @@ impl EnvelopeInspector {
                         };
                     }
                 }
-                EnvelopeState::Capture { remaining, buf } => {
+                EnvelopeState::Capture {
+                    remaining,
+                    compressed,
+                    buf,
+                } => {
                     let take = bytes.len().min(*remaining);
                     buf.extend_from_slice(&bytes[..take]);
                     *remaining -= take;
                     bytes = &bytes[take..];
                     if *remaining == 0 {
+                        let compressed = *compressed;
                         let payload = std::mem::take(buf);
-                        self.finish_terminal(&payload);
+                        self.finish_terminal(&payload, compressed);
                     }
                 }
             }
         }
     }
 
-    fn finish_terminal(&mut self, payload: &[u8]) {
-        self.outcome = match self.kind {
+    fn finish_terminal(&mut self, payload: &[u8], compressed: bool) {
+        let decompressed;
+        let payload = if compressed {
+            // A compressed frame with no codec negotiated is a protocol
+            // error, and an unreadable codec leaves the status unknown.
+            if self.compression == Compression::Identity {
+                None
+            } else {
+                decompressed = self.compression.decompress(payload);
+                decompressed.as_deref()
+            }
+        } else {
+            Some(payload)
+        };
+        self.outcome = payload.and_then(|payload| match self.kind {
             EnvelopeKind::ConnectStream => parse_connect_end_stream_payload(payload),
             EnvelopeKind::GrpcWeb => parse_grpc_web_trailer_payload(payload),
-        };
+        });
         self.state = EnvelopeState::Done;
     }
 
@@ -518,6 +623,45 @@ mod tests {
     }
 
     #[test]
+    fn http_status_fallback_follows_the_connect_protocol_table() {
+        let cases = [
+            (200, None),
+            (304, None),
+            (400, Some(ErrorCode::Internal)),
+            (401, Some(ErrorCode::Unauthenticated)),
+            (403, Some(ErrorCode::PermissionDenied)),
+            (404, Some(ErrorCode::Unimplemented)),
+            (409, Some(ErrorCode::Unknown)),
+            (429, Some(ErrorCode::Unavailable)),
+            (499, Some(ErrorCode::Unknown)),
+            (500, Some(ErrorCode::Unknown)),
+            (501, Some(ErrorCode::Unknown)),
+            (502, Some(ErrorCode::Unavailable)),
+            (503, Some(ErrorCode::Unavailable)),
+            (504, Some(ErrorCode::Unavailable)),
+            (418, Some(ErrorCode::Unknown)),
+        ];
+        for (status, want) in cases {
+            let status = StatusCode::from_u16(status).expect("status");
+            assert_eq!(error_code_from_http_status(status), want, "{status}");
+        }
+    }
+
+    #[test]
+    fn http_methods_normalize_to_the_bounded_set() {
+        for (raw, want) in [
+            ("GET", "GET"),
+            ("post", "POST"),
+            ("Patch", "PATCH"),
+            ("PURGE", "_OTHER"),
+            ("", "_OTHER"),
+            ("x-random-1", "_OTHER"),
+        ] {
+            assert_eq!(normalize_http_method(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
     fn rpc_system_maps_protocols() {
         assert_eq!(rpc_system(Some(Protocol::Connect)), "connectrpc");
         assert_eq!(rpc_system(Some(Protocol::Grpc)), "grpc");
@@ -536,7 +680,11 @@ mod tests {
             CONNECT_END_STREAM_FLAG,
             br#"{"error":{"code":"internal","message":"boom"}}"#,
         );
-        let mut inspector = EnvelopeInspector::new(EnvelopeKind::ConnectStream);
+        let mut inspector = EnvelopeInspector::new(
+            EnvelopeKind::ConnectStream,
+            Compression::Identity,
+            Framing::Binary,
+        );
         for chunk in wire.chunks(7) {
             inspector.feed(chunk);
         }
@@ -549,7 +697,11 @@ mod tests {
         let mut ok_wire = Vec::new();
         push_frame(&mut ok_wire, 0x00, b"msg");
         push_frame(&mut ok_wire, CONNECT_END_STREAM_FLAG, b"{}");
-        let mut ok_insp = EnvelopeInspector::new(EnvelopeKind::ConnectStream);
+        let mut ok_insp = EnvelopeInspector::new(
+            EnvelopeKind::ConnectStream,
+            Compression::Identity,
+            Framing::Binary,
+        );
         ok_insp.feed(&ok_wire);
         assert_eq!(ok_insp.outcome(), Some(&Ok(())));
 
@@ -561,7 +713,11 @@ mod tests {
             GRPC_WEB_TRAILER_FLAG,
             b"grpc-status: 5\r\ngrpc-message: item%20not%20found\r\n",
         );
-        let mut gw_insp = EnvelopeInspector::new(EnvelopeKind::GrpcWeb);
+        let mut gw_insp = EnvelopeInspector::new(
+            EnvelopeKind::GrpcWeb,
+            Compression::Identity,
+            Framing::Binary,
+        );
         for chunk in gw_wire.chunks(13) {
             gw_insp.feed(chunk);
         }
@@ -572,6 +728,83 @@ mod tests {
                 Some("item not found".to_owned())
             )))
         );
+    }
+
+    fn scan(kind: EnvelopeKind, compression: Compression, wire: &[u8]) -> Option<RpcStatusOutcome> {
+        let mut inspector = EnvelopeInspector::new(kind, compression, Framing::Binary);
+        for chunk in wire.chunks(3) {
+            inspector.feed(chunk);
+        }
+        inspector.outcome().cloned()
+    }
+
+    #[test]
+    fn envelope_inspector_decompresses_and_fails_closed_on_unreadable_frames() {
+        use std::io::Write as _;
+
+        let gzip = |data: &[u8]| {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(data).expect("write");
+            enc.finish().expect("finish")
+        };
+        let end_flags = CONNECT_END_STREAM_FLAG | ENVELOPE_COMPRESSED_FLAG;
+        let mut wire = Vec::new();
+        push_frame(&mut wire, 0x00, b"msg");
+        push_frame(
+            &mut wire,
+            end_flags,
+            &gzip(br#"{"error":{"code":"not_found"}}"#),
+        );
+        assert_eq!(
+            scan(EnvelopeKind::ConnectStream, Compression::Gzip, &wire),
+            Some(Err((ErrorCode::NotFound, None)))
+        );
+        // A compressed frame with no codec negotiated, or an unreadable one.
+        assert_eq!(
+            scan(EnvelopeKind::ConnectStream, Compression::Identity, &wire),
+            None
+        );
+        assert_eq!(
+            scan(EnvelopeKind::ConnectStream, Compression::Unsupported, &wire),
+            None
+        );
+        // A gRPC-Web trailer frame compressed with gzip.
+        let mut web = Vec::new();
+        push_frame(
+            &mut web,
+            GRPC_WEB_TRAILER_FLAG | ENVELOPE_COMPRESSED_FLAG,
+            &gzip(b"grpc-status: 0\r\n"),
+        );
+        assert_eq!(
+            scan(EnvelopeKind::GrpcWeb, Compression::Gzip, &web),
+            Some(Ok(()))
+        );
+        // A terminal frame over the inspection cap is skipped unread.
+        let mut big = Vec::new();
+        push_frame(
+            &mut big,
+            CONNECT_END_STREAM_FLAG,
+            &vec![b' '; MAX_INSPECT_BYTES + 1],
+        );
+        assert_eq!(
+            scan(EnvelopeKind::ConnectStream, Compression::Identity, &big),
+            None
+        );
+    }
+
+    #[test]
+    fn body_framing_reads_grpc_web_text() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(body_framing(&headers), None);
+        for (value, want) in [
+            ("application/grpc-web-text", Framing::Base64),
+            ("Application/GRPC-Web-Text+proto; x=y", Framing::Base64),
+            ("application/grpc-web+proto", Framing::Binary),
+            ("application/connect+json", Framing::Binary),
+        ] {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(value));
+            assert_eq!(body_framing(&headers), Some(want), "{value}");
+        }
     }
 
     #[test]

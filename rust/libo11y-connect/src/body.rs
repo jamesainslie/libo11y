@@ -19,12 +19,27 @@ use opentelemetry::{Context, KeyValue};
 use pin_project_lite::pin_project;
 
 use crate::canonical::{CanonicalSummary, emit_canonical_line};
+use crate::codec::{Compression, Framing};
+use crate::error::code_from_error;
 use crate::semconv::{
-    ERROR_TYPE, EnvelopeInspector, EnvelopeKind, HTTP_RESPONSE_STATUS_CODE, MAX_INSPECT_BYTES,
-    RPC_RESPONSE_STATUS_CODE, RpcStatusOutcome, STATUS_CODE_OK, canonical_code,
-    error_code_from_http_status, is_server_fault, parse_connect_error_json,
-    parse_grpc_status_headers,
+    CONNECT_CONTENT_ENCODING, ERROR_TYPE, EnvelopeInspector, EnvelopeKind, GRPC_ENCODING,
+    HTTP_RESPONSE_STATUS_CODE, MAX_INSPECT_BYTES, RPC_METHOD, RPC_METHOD_ORIGINAL,
+    RPC_METHOD_OTHER, RPC_RESPONSE_STATUS_CODE, RpcStatusOutcome, STATUS_CODE_OK, body_framing,
+    canonical_code, error_code_from_http_status, is_server_fault, parse_connect_error_json,
+    parse_grpc_status_headers, rpc_system,
 };
+
+/// Status message for a Connect stream that ended without a readable
+/// end-of-stream frame, matching connect-go.
+const MISSING_END_STREAM: &str = "missing end-of-stream frame";
+/// Status message for a gRPC-Web stream that ended without `grpc-status`.
+const MISSING_GRPC_WEB_STATUS: &str = "missing grpc-status trailer";
+/// Status message for a gRPC stream that ended with no trailers at all,
+/// matching the `connectrpc` client.
+const GRPC_ENDED_WITHOUT_STATUS: &str = "stream ended without grpc-status";
+/// Status message for a gRPC stream whose trailers carried no
+/// `grpc-status`, matching the `connectrpc` client.
+const GRPC_TRAILERS_WITHOUT_STATUS: &str = "protocol error: grpc-status missing from trailers";
 
 /// Maximum number of vectored `IoSlice` slots allocated when inspecting a
 /// heavily segmented [`Buf`] without consuming it.
@@ -53,44 +68,85 @@ pub(crate) struct CanonicalState {
     pub(crate) http_method: String,
 }
 
+/// The server-side view of the called method, decided when the request
+/// arrives.
+pub(crate) struct ServerMethod {
+    /// The method the client named, recorded as `rpc.method_original` on
+    /// the span when `rpc.method` collapses to `_OTHER`.
+    pub(crate) original: Option<String>,
+    /// Whether the request is not a recognizable RPC (no Connect, gRPC, or
+    /// gRPC-Web content type and no Connect GET query, or no procedure
+    /// path), so its method collapses whatever the outcome.
+    pub(crate) unrecognized: bool,
+}
+
 enum BodyInspector {
     /// Body bytes do not carry protocol status (e.g., gRPC HTTP/2 trailers or
     /// Connect unary 200/304).
     None,
-    /// Connect unary non-200/non-304 response carrying a small JSON error body.
-    ConnectUnaryError { buf: Vec<u8>, overflow: bool },
+    /// Connect unary non-200/non-304 response carrying a small JSON error
+    /// body, possibly compressed per `Content-Encoding`.
+    ConnectUnaryError {
+        buf: Vec<u8>,
+        overflow: bool,
+        compression: Compression,
+    },
     /// Connect streaming (`0x02`) or gRPC-Web (`0x80`) incremental frame scanner.
     Envelope(EnvelopeInspector),
 }
 
 impl BodyInspector {
-    fn for_response(protocol: Option<Protocol>, is_unary: bool, status: StatusCode) -> Self {
+    fn for_response(
+        protocol: Option<Protocol>,
+        is_unary: bool,
+        request_framing: Framing,
+        status: StatusCode,
+        headers: &http::HeaderMap,
+    ) -> Self {
         match protocol {
-            Some(Protocol::GrpcWeb) => {
-                Self::Envelope(EnvelopeInspector::new(EnvelopeKind::GrpcWeb))
-            }
+            Some(Protocol::GrpcWeb) => Self::Envelope(EnvelopeInspector::new(
+                EnvelopeKind::GrpcWeb,
+                Compression::from_header(headers, GRPC_ENCODING),
+                body_framing(headers).unwrap_or(request_framing),
+            )),
             Some(Protocol::Connect) | None => {
                 if is_unary {
                     if status != StatusCode::OK && status != StatusCode::NOT_MODIFIED {
                         Self::ConnectUnaryError {
                             buf: Vec::new(),
                             overflow: false,
+                            compression: Compression::from_header(
+                                headers,
+                                http::header::CONTENT_ENCODING.as_str(),
+                            ),
                         }
                     } else {
                         Self::None
                     }
                 } else {
-                    Self::Envelope(EnvelopeInspector::new(EnvelopeKind::ConnectStream))
+                    Self::Envelope(EnvelopeInspector::new(
+                        EnvelopeKind::ConnectStream,
+                        Compression::from_header(headers, CONNECT_CONTENT_ENCODING),
+                        Framing::Binary,
+                    ))
                 }
             }
             Some(_) => Self::None,
         }
     }
 
+    /// Parses a buffered Connect unary error body, decompressing it first.
+    fn unary_error(buf: &[u8], compression: Compression) -> Option<(ErrorCode, Option<String>)> {
+        match compression {
+            Compression::Identity => parse_connect_error_json(buf),
+            other => parse_connect_error_json(&other.decompress(buf)?),
+        }
+    }
+
     fn feed(&mut self, chunk: &[u8]) {
         match self {
             Self::None => {}
-            Self::ConnectUnaryError { buf, overflow } => {
+            Self::ConnectUnaryError { buf, overflow, .. } => {
                 if *overflow {
                     return;
                 }
@@ -114,47 +170,111 @@ struct RpcStateInner {
     role: CallRole,
     protocol: Option<Protocol>,
     is_unary: bool,
+    request_framing: Framing,
+    server_method: Option<ServerMethod>,
     http_status: Option<StatusCode>,
     observed_grpc: Option<RpcStatusOutcome>,
+    saw_trailers: bool,
     inspector: BodyInspector,
     canonical: Option<CanonicalState>,
     seen_end_stream: bool,
 }
 
 impl RpcStateInner {
+    /// Resolves how the call ended once its response stream is over.
+    ///
+    /// A stream that ends on HTTP 200 or 304 without the terminal status its
+    /// protocol requires never reads as success: a Connect stream without a
+    /// readable end-of-stream frame reads `INTERNAL`, as connect-go reports
+    /// it; a gRPC-Web stream without `grpc-status` reads `UNKNOWN`; and a
+    /// gRPC stream reads `INTERNAL` with no trailers at all or `UNKNOWN`
+    /// with trailers that lack `grpc-status`, as the `connectrpc` client
+    /// classifies it.
     fn resolve_error(&self) -> Option<(ErrorCode, Option<String>)> {
-        // 1. Explicit gRPC status from HTTP headers or HTTP/2 trailers.
-        if let Some(grpc_res) = &self.observed_grpc {
-            return grpc_res.clone().err();
-        }
-
-        // 2. Protocol-specific body inspection.
-        match &self.inspector {
-            BodyInspector::Envelope(inspector) => {
-                if let Some(outcome) = inspector.outcome() {
+        let http_error = || {
+            self.http_status
+                .and_then(error_code_from_http_status)
+                .map(|c| (c, None))
+        };
+        match self.protocol {
+            Some(Protocol::Grpc) => {
+                if let Some(grpc_res) = &self.observed_grpc {
+                    return grpc_res.clone().err();
+                }
+                http_error().or_else(|| {
+                    Some(if self.saw_trailers {
+                        (
+                            ErrorCode::Unknown,
+                            Some(GRPC_TRAILERS_WITHOUT_STATUS.to_owned()),
+                        )
+                    } else {
+                        (
+                            ErrorCode::Internal,
+                            Some(GRPC_ENDED_WITHOUT_STATUS.to_owned()),
+                        )
+                    })
+                })
+            }
+            Some(Protocol::GrpcWeb) => {
+                // A trailer frame in the body is the final word; a
+                // trailers-only response carries the status in its headers.
+                if let BodyInspector::Envelope(inspector) = &self.inspector
+                    && let Some(outcome) = inspector.outcome()
+                {
                     return outcome.clone().err();
                 }
-            }
-            BodyInspector::ConnectUnaryError { buf, .. } => {
-                if let Some(parsed) = parse_connect_error_json(buf) {
-                    return Some(parsed);
+                if let Some(grpc_res) = &self.observed_grpc {
+                    return grpc_res.clone().err();
                 }
+                http_error().or_else(|| {
+                    Some((ErrorCode::Unknown, Some(MISSING_GRPC_WEB_STATUS.to_owned())))
+                })
             }
-            BodyInspector::None => {}
+            _ => {
+                if let Some(grpc_res) = &self.observed_grpc {
+                    return grpc_res.clone().err();
+                }
+                match &self.inspector {
+                    BodyInspector::Envelope(inspector) => {
+                        if let Some(outcome) = inspector.outcome() {
+                            return outcome.clone().err();
+                        }
+                    }
+                    BodyInspector::ConnectUnaryError {
+                        buf, compression, ..
+                    } => {
+                        if let Some(parsed) = BodyInspector::unary_error(buf, *compression) {
+                            return Some(parsed);
+                        }
+                    }
+                    BodyInspector::None => {}
+                }
+                let streaming = self.protocol == Some(Protocol::Connect) && !self.is_unary;
+                http_error().or_else(|| {
+                    streaming.then(|| (ErrorCode::Internal, Some(MISSING_END_STREAM.to_owned())))
+                })
+            }
         }
-
-        // 3. Fallback on non-200 HTTP status.
-        self.http_status
-            .and_then(error_code_from_http_status)
-            .map(|c| (c, None))
     }
 
-    fn finish(
-        mut self,
-        error: Option<(ErrorCode, Option<String>)>,
-        transport_error: Option<String>,
+    /// Reports whether a server call's `rpc.method` collapses to `_OTHER`:
+    /// the request was no recognizable RPC, or the server answered
+    /// `UNIMPLEMENTED`, so the path is the caller's text and a scanner's
+    /// random paths must not each become a span name, metric series, or
+    /// canonical method.
+    fn collapses_method(
+        &self,
+        error: Option<&(ErrorCode, Option<String>)>,
         panicked: bool,
-    ) {
+    ) -> bool {
+        let Some(method) = &self.server_method else {
+            return false;
+        };
+        method.unrecognized
+            || (!panicked && error.is_some_and(|(c, _)| *c == ErrorCode::Unimplemented))
+    }
+
+    fn finish(mut self, error: Option<(ErrorCode, Option<String>)>, panicked: bool) {
         let span = self.cx.span();
         if panicked {
             span.set_attribute(KeyValue::new(HTTP_RESPONSE_STATUS_CODE, 500_i64));
@@ -167,9 +287,6 @@ impl RpcStateInner {
 
         let (rpc_code, is_err, err_desc) = if panicked {
             ("INTERNAL", true, Some("panic".to_owned()))
-        } else if let Some(transport_msg) = transport_error {
-            let code = error.as_ref().map_or(ErrorCode::Unavailable, |(c, _)| *c);
-            (canonical_code(code), true, Some(transport_msg))
         } else if let Some((code, msg)) = error.as_ref() {
             let name = canonical_code(*code);
             (
@@ -180,6 +297,36 @@ impl RpcStateInner {
         } else {
             (STATUS_CODE_OK, false, None)
         };
+
+        let collapsed_method = self.collapses_method(error.as_ref(), panicked);
+        if self.role == CallRole::Server {
+            if collapsed_method {
+                // Semconv 1.41.0 names such a span after `rpc.system.name`
+                // and keeps the caller's method on the span alone.
+                span.update_name(rpc_system(self.protocol));
+                self.metric_attrs.retain(|kv| kv.key.as_str() != RPC_METHOD);
+                self.metric_attrs
+                    .push(KeyValue::new(RPC_METHOD, RPC_METHOD_OTHER));
+                if let Some(original) = self
+                    .server_method
+                    .as_mut()
+                    .and_then(|m| m.original.take())
+                    .filter(|m| !m.is_empty())
+                {
+                    span.set_attribute(KeyValue::new(RPC_METHOD_ORIGINAL, original));
+                }
+            }
+            // A server span gets `rpc.method` only now, once the outcome
+            // says whether the procedure exists: the SDK appends a repeated
+            // key rather than replacing it.
+            if let Some(method) = self
+                .metric_attrs
+                .iter()
+                .find(|kv| kv.key.as_str() == RPC_METHOD)
+            {
+                span.set_attribute(method.clone());
+            }
+        }
 
         let status_kv = KeyValue::new(RPC_RESPONSE_STATUS_CODE, rpc_code);
         span.set_attribute(status_kv.clone());
@@ -204,12 +351,17 @@ impl RpcStateInner {
         {
             let _guard = self.cx.clone().attach();
             if let Some(canonical) = self.canonical.take() {
+                let procedure = if collapsed_method {
+                    RPC_METHOD_OTHER
+                } else {
+                    &canonical.procedure
+                };
                 emit_canonical_line(
                     &self.cx,
                     &canonical.sdk,
                     &canonical.record,
                     &CanonicalSummary {
-                        procedure: &canonical.procedure,
+                        procedure,
                         protocol: self.protocol,
                         http_method: &canonical.http_method,
                         http_status: canonical_http_status,
@@ -226,11 +378,7 @@ impl RpcStateInner {
     }
 
     fn finish_panic(self) {
-        self.finish(
-            Some((ErrorCode::Internal, Some("panic".to_owned()))),
-            None,
-            true,
-        );
+        self.finish(Some((ErrorCode::Internal, Some("panic".to_owned()))), true);
     }
 
     fn finish_on_drop(self) {
@@ -240,7 +388,7 @@ impl RpcStateInner {
         }
         if self.seen_end_stream || self.observed_grpc.is_some() {
             let err = self.resolve_error();
-            self.finish(err, None, false);
+            self.finish(err, false);
             return;
         }
         // Clients may stop polling as soon as a terminal gRPC-Web trailer
@@ -250,19 +398,21 @@ impl RpcStateInner {
         match &self.inspector {
             BodyInspector::Envelope(inspector) => {
                 if let Some(outcome) = inspector.outcome().cloned() {
-                    self.finish(outcome.err(), None, false);
+                    self.finish(outcome.err(), false);
                     return;
                 }
             }
-            BodyInspector::ConnectUnaryError { buf, .. } => {
-                if let Some(err) = parse_connect_error_json(buf) {
-                    self.finish(Some(err), None, false);
+            BodyInspector::ConnectUnaryError {
+                buf, compression, ..
+            } => {
+                if let Some(err) = BodyInspector::unary_error(buf, *compression) {
+                    self.finish(Some(err), false);
                     return;
                 }
             }
             BodyInspector::None => {}
         }
-        self.finish(Some((ErrorCode::Canceled, None)), None, false);
+        self.finish(Some((ErrorCode::Canceled, None)), false);
     }
 }
 
@@ -296,8 +446,11 @@ impl RpcState {
                 role,
                 protocol,
                 is_unary,
+                request_framing: Framing::Binary,
+                server_method: None,
                 http_status: None,
                 observed_grpc: None,
+                saw_trailers: false,
                 inspector: BodyInspector::None,
                 canonical,
                 seen_end_stream: false,
@@ -309,11 +462,42 @@ impl RpcState {
         self.inner.as_deref().map(|i| &i.cx)
     }
 
-    pub(crate) fn set_http_status(&mut self, status: StatusCode) {
+    /// Records the request body's framing, assumed for a response that
+    /// names no content type.
+    pub(crate) fn set_request_framing(&mut self, framing: Framing) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.request_framing = framing;
+        }
+    }
+
+    /// Records the server's view of the called method (see
+    /// [`ServerMethod`]).
+    pub(crate) fn set_server_method(&mut self, method: ServerMethod) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.server_method = Some(method);
+        }
+    }
+
+    /// Records the response head and picks how its body is inspected.
+    pub(crate) fn set_response_head(&mut self, status: StatusCode, headers: &http::HeaderMap) {
         if let Some(inner) = self.inner.as_deref_mut() {
             inner.http_status = Some(status);
-            inner.inspector = BodyInspector::for_response(inner.protocol, inner.is_unary, status);
+            inner.inspector = BodyInspector::for_response(
+                inner.protocol,
+                inner.is_unary,
+                inner.request_framing,
+                status,
+                headers,
+            );
         }
+    }
+
+    /// Records the response's HTTP trailers.
+    fn inspect_trailers(&mut self, trailers: &http::HeaderMap) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.saw_trailers = true;
+        }
+        self.inspect_headers(trailers);
     }
 
     pub(crate) fn inspect_headers(&mut self, headers: &http::HeaderMap) {
@@ -370,17 +554,16 @@ impl RpcState {
         if let Some(mut inner) = self.inner.take() {
             inner.seen_end_stream = true;
             let err = inner.resolve_error();
-            inner.finish(err, None, false);
+            inner.finish(err, false);
         }
     }
 
-    pub(crate) fn finish_transport_error(&mut self, msg: String) {
+    /// Finishes the call as failed by the transport or body error `err`,
+    /// with the code it stands for.
+    pub(crate) fn finish_transport_error<E: fmt::Display + 'static>(&mut self, err: &E) {
         if let Some(inner) = self.inner.take() {
-            inner.finish(
-                Some((ErrorCode::Unavailable, Some(msg.clone()))),
-                Some(msg),
-                false,
-            );
+            let msg = err.to_string();
+            inner.finish(Some((code_from_error(err), Some(msg))), false);
         }
     }
 
@@ -470,7 +653,7 @@ impl<B> InstrumentedBody<B> {
 impl<B> Body for InstrumentedBody<B>
 where
     B: Body,
-    B::Error: fmt::Display,
+    B::Error: fmt::Display + 'static,
 {
     type Data = B::Data;
     type Error = B::Error;
@@ -504,7 +687,7 @@ where
                         state.inspect_buf(data);
                     }
                     if let Some(trailers) = frame.trailers_ref() {
-                        state.inspect_headers(trailers);
+                        state.inspect_trailers(trailers);
                     }
                 }
                 if this.inner.is_end_stream()
@@ -515,7 +698,7 @@ where
             }
             Some(Err(err)) => {
                 if let Some(mut state) = this.state.take() {
-                    state.finish_transport_error(err.to_string());
+                    state.finish_transport_error(err);
                 }
             }
             None => {
@@ -578,7 +761,7 @@ impl<F, ResBody, E> Future for ResponseFuture<F>
 where
     F: Future<Output = Result<Response<ResBody>, E>>,
     ResBody: Body,
-    E: fmt::Display,
+    E: fmt::Display + 'static,
 {
     type Output = Result<Response<InstrumentedBody<ResBody>>, E>;
 
@@ -614,7 +797,7 @@ where
                     let Some(mut state) = slot.take() else {
                         return Poll::Ready(Ok(response.map(InstrumentedBody::passthrough)));
                     };
-                    state.set_http_status(response.status());
+                    state.set_response_head(response.status(), response.headers());
                     state.inspect_headers(response.headers());
                     if response.body().is_end_stream() {
                         state.finish_from_stream_end();
@@ -627,7 +810,7 @@ where
                 }
                 Err(err) => {
                     if let Some(mut state) = slot.take() {
-                        state.finish_transport_error(err.to_string());
+                        state.finish_transport_error(&err);
                     }
                     Poll::Ready(Err(err))
                 }

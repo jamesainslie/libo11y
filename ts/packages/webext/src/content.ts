@@ -1,5 +1,5 @@
 /**
- * WP5 (webext). setupContentScript for content scripts and extension pages.
+ * setupContentScript for content scripts and extension pages.
  */
 import {
   createTelemetryWith,
@@ -30,6 +30,7 @@ import {
   type QueueOptions,
   type SignalEndpoints,
   setActiveConsent,
+  shutdownWithin,
   type VisibilitySource,
   type WebPlatformOptions,
   webPlatform,
@@ -134,7 +135,7 @@ async function cleanup(steps: readonly (() => unknown)[]): Promise<void> {
 }
 
 /**
- * setupContentScript over deps. Internal: the seam the unit tests and @libo11y/rum use. With install
+ * setupContentScript over deps. Internal: the seam the unit tests and `@libo11y/rum` use. With install
  * false it builds the telemetry as web's createTelemetry does: no globals, no instrumentation and
  * no active consent, still flushing on hide (tests that run two contexts in one process).
  */
@@ -160,7 +161,8 @@ export async function setupContentScriptWith(
     // Messaging the worker needs no network; the worker queues while the browser is offline.
     isOnline: () => true,
   });
-  steps.unshift(() => delivery.shutdown());
+  // Kept apart from steps: a working handle shuts the delivery down under its deadline itself.
+  const stopDelivery = (): unknown => delivery.shutdown();
 
   const endpoints: SignalEndpoints = {
     traces: WORKER_ENDPOINT,
@@ -187,7 +189,7 @@ export async function setupContentScriptWith(
       ? await setupWith(coreOptions, platform)
       : await createTelemetryWith(coreOptions, platform);
   } catch (err) {
-    await cleanup(steps);
+    await cleanup([stopDelivery, ...steps]);
     throw err;
   }
 
@@ -217,7 +219,8 @@ export async function setupContentScriptWith(
   let shutdownPromise: Promise<SignalReport> | undefined;
   handle.shutdown = (opts) => {
     shutdownPromise ??= (async () => {
-      const report = await coreShutdown(opts);
+      // One deadline: core's providers, then the delivery's drain in what is left of it.
+      const report = await shutdownWithin(coreShutdown, delivery, opts);
       await cleanup([
         ...uninstalls,
         () => {

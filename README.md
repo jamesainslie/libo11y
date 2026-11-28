@@ -9,6 +9,10 @@ with the exceptions that principle 3 lists. After initialization your code
 uses the standard OTEL APIs and your language's native logging facade, and
 everything is correlated and exported over OTLP.
 
+libo11y also has a second product, libo11y RUM, for real user monitoring of
+browsers, Manifest V3 extensions and React Native apps.
+[The RUM section](#libo11y-rum) lists its parts.
+
 ## Languages
 
 | Language | Status | Location |
@@ -19,9 +23,9 @@ everything is correlated and exported over OTLP.
 | Python | Implemented for Python 3.12, 3.13, and 3.14 (`python/v0.1.0`) | [`python/`](python/) |
 | C | Implemented for C11 (`c/v0.1.0`, pure C11 ABI backed by `zig/`) | [`c/`](c/) |
 | Rust | Implemented for Rust 1.88+ (`rust/v0.1.0`; `libo11y-sqlx` requires 1.94) | [`rust/`](rust/) |
-| Ruby | Implemented for Ruby 3.3 and 3.4 | [`ruby/`](ruby/) |
+| Ruby | Implemented for Ruby 3.3 and 3.4 (`ruby/v0.2.0`) | [`ruby/`](ruby/) |
 | .NET | Implemented for .NET 10 (C#, `dotnet/v0.1.0`) | [`dotnet/`](dotnet/) |
-| Java | Implemented for Java 21+ (OpenTelemetry, Micrometer, Spring Boot 4) | [`java/`](java/) |
+| Java | Implemented for Java 21+ (`java/v0.1.0`, OpenTelemetry, Micrometer, Spring Boot 4) | [`java/`](java/) |
 
 ## Design principles
 
@@ -75,6 +79,61 @@ everything is correlated and exported over OTLP.
    a typed error and installs nothing, and the application decides whether
    to carry on without telemetry.
 
+## libo11y RUM
+
+libo11y RUM is real user monitoring built on the libo11y core. It records
+sessions, views, actions, resources, errors and vitals in browsers,
+Manifest V3 extensions and React Native apps, and it joins each request
+the app makes to the backend trace it starts. It emits OTLP through the
+standard OpenTelemetry API, so any OTLP backend can store what it records.
+RUM records, stores and sends nothing until the application grants
+consent. [`docs/RUM.md`](docs/RUM.md) is its charter and the readable
+form of its conventions, and [o11y.ing/rum](https://o11y.ing/rum/)
+introduces it.
+
+| Part | What it does | Location | First release |
+|------|--------------|----------|---------------|
+| `@libo11y/rum` | RUM for browsers, and for MV3 extensions through `@libo11y/rum/webext` | [`ts/packages/rum`](ts/packages/rum) | `ts/v0.3.0` |
+| `@libo11y/rum-react` | React context for the RUM handle, and an error boundary that records render errors | [`ts/packages/rum-react`](ts/packages/rum-react) | `ts/v0.3.0` |
+| `@libo11y/rum-tanstack-router` | Names views by TanStack Router route template and times soft navigations | [`ts/packages/rum-tanstack-router`](ts/packages/rum-tanstack-router) | `ts/v0.3.0` |
+| `@libo11y/rum-connect` | Names the fetch spans of Connect and gRPC-Web calls by service and method | [`ts/packages/rum-connect`](ts/packages/rum-connect) | `ts/v0.3.0` |
+| `@libo11y/rum-replay` | Session replay with rrweb behind libo11y's scrubber, which masks all text by default and never records input values | [`ts/packages/rum-replay`](ts/packages/rum-replay) | `ts/v0.4.0` |
+| `@libo11y/sourcemaps` | Uploads source maps to the gateway, which uses them to symbolicate error stacks | [`ts/packages/sourcemaps`](ts/packages/sourcemaps) | `ts/v0.3.0` |
+| `@libo11y/rum-react-native` | RUM for React Native apps on Hermes, over `@libo11y/react-native` | [`ts/packages/rum-react-native`](ts/packages/rum-react-native) | In development |
+| `o11yrum-gateway` | Receives RUM OTLP, validates and enriches it, derives the RUM metrics, stores replay, and forwards the rest to your collector | [`go/o11yrum`](go/o11yrum) | `go/o11yrum/v0.1.0` |
+| RUM ops pack | Grafana dashboards and Prometheus recording and alert rules for the gateway's metrics, with a session explorer over Loki and Tempo | [`ops/`](ops/) | `ops/v0.1.0` |
+
+A browser app sets RUM up with one call, then grants consent when the
+user agrees:
+
+```ts
+import { actions, errors, resources, setupRum, views, vitals } from "@libo11y/rum";
+
+const telemetry = await setupRum({
+  serviceName: "storefront",
+  environment: "production",
+  serviceVersion: "1.4.0",
+  endpoint: "/_o11y",
+  rum: {
+    sessionSampleRate: 0.1,
+    clientToken: "pub-storefront",
+    collectors: [views(), actions(), errors(), vitals(), resources()],
+  },
+});
+
+// Later, once the user agrees:
+telemetry.consent.grant();
+```
+
+`endpoint` points at the gateway, and `clientToken` is the app's public
+token for it. The RUM packages are not on npm yet. Until their first npm
+publish, they install from the tarballs attached to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0).
+The gateway installs with `go install` or as the
+`ghcr.io/jamesainslie/o11yrum-gateway` image, as
+[Installation (Go)](#installation-go) shows. Every RUM group in the
+specification has development stability.
+
 ## The specification
 
 libo11y centralizes a versioned telemetry specification in
@@ -106,8 +165,9 @@ product, which [`docs/RUM.md`](docs/RUM.md) describes.
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the cross-language design
 contract, [`docs/SPEC.md`](docs/SPEC.md) for the telemetry specification,
 [`docs/CONVENTIONS.md`](docs/CONVENTIONS.md) for naming, versioning, and
-configuration conventions, and [`docs/PARITY.md`](docs/PARITY.md) for the
-feature-parity matrix across implementations.
+configuration conventions, [`docs/PARITY.md`](docs/PARITY.md) for the
+feature-parity matrix across implementations, and [`docs/RUM.md`](docs/RUM.md)
+for libo11y RUM.
 
 ## Installation (Go)
 
@@ -646,13 +706,25 @@ try (Telemetry telemetry = O11y.setup(O11yOptions.builder()
 }
 ```
 
+`O11y.setup` wires the tracer, meter, and logger providers with the
+sensitivity policy, installs the handle as `GlobalOpenTelemetry` with the
+egress-filtered W3C propagator, and runs the startup canary. A configuration
+error is an `O11yException` with a typed code. Closing the handle (`try` with
+resources) runs bounded concurrent shutdown across all three signals. Use
+`O11y.init` for non-global handles in tests and dependency injection.
+
 In Spring Boot applications, add `libo11y-spring-boot-starter` and set
-`spring.application.name` and `libo11y.environment`: auto-configuration wires a
+`spring.application.name` and `libo11y.environment`. Auto-configuration wires a
 single OTLP pipeline for OpenTelemetry, Micrometer (`O11yMeterRegistry` with
-sensitivity filtering and trace-based exemplars), `ObservationRegistry`, SLF4J/Logback,
-Spring MVC (`Server-Timing` and `o11y.request.summary` canonical lines),
-`RestClient`, JDBC `DataSource`, and `SmartLifecycle` graceful shutdown. See
-[`java/README.md`](java/README.md) for the full Java documentation.
+sensitivity filtering and trace-based exemplars), `ObservationRegistry`,
+SLF4J/Logback, Spring MVC (one `SERVER` span and an
+`http.server.request.duration` histogram per request), `RestClient`,
+`RestTemplate`, JDBC `DataSource`, and `SmartLifecycle` graceful shutdown. The
+`Server-Timing` header (`libo11y.http.server-timing`) and the
+`o11y.request.summary` canonical line (`libo11y.http.canonical-line`) are
+opt-in. The starter installs no process globals unless
+`libo11y.install-global=true`. See [`java/README.md`](java/README.md) for the
+full Java documentation.
 
 ## Versioning
 

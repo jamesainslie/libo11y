@@ -29,6 +29,8 @@
 //! ```
 
 mod body;
+mod error;
+mod grpc_web;
 mod layer;
 mod semconv;
 

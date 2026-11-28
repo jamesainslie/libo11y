@@ -17,11 +17,12 @@ use opentelemetry::{Context, KeyValue};
 use tower_layer::Layer;
 use tower_service::Service;
 
-use crate::body::{CallRole, InstrumentedBody, ResponseFuture, RpcState};
+use crate::body::{CallRole, InstrumentedBody, ResponseFuture, RpcState, ServerMethod};
 use crate::semconv::{
     CLIENT_CALL_DURATION, DURATION_BUCKETS, HEALTH_METHOD_PREFIX, HeaderExtractor, HeaderInjector,
-    RPC_METHOD, RPC_SYSTEM_GRPC, RPC_SYSTEM_NAME, SCOPE_NAME, SERVER_ADDRESS, SERVER_CALL_DURATION,
-    SERVER_PORT, parse_full_method, parse_server_address,
+    RPC_METHOD, RPC_METHOD_OTHER, RPC_SYSTEM_GRPC, RPC_SYSTEM_NAME, SCOPE_NAME, SERVER_ADDRESS,
+    SERVER_CALL_DURATION, SERVER_PORT, is_grpc_content_type, parse_full_method,
+    parse_server_address,
 };
 
 /// Predicate deciding whether an RPC method path (such as
@@ -35,7 +36,14 @@ pub type MethodFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// OpenTelemetry spans, W3C context propagation, and `rpc.server.call.duration`
 /// metrics carrying exemplars.
 ///
-/// Plugs directly into `tonic::transport::Server::builder().layer(...)`.
+/// Plugs directly into `tonic::transport::Server::builder().layer(...)`, on
+/// either side of `tonic_web::GrpcWebLayer`: outside it, the layer reads
+/// `grpc-status` from the gRPC-Web trailer frame in the response body.
+///
+/// A request with no gRPC content type or no method path, and a call that
+/// ends `UNIMPLEMENTED`, record `rpc.method` `_OTHER` on the span and the
+/// duration metric. Such a span is named `grpc` and carries the caller's
+/// method as `rpc.method_original` on the span only.
 #[derive(Clone)]
 pub struct ServerLayer {
     config: Arc<ServerConfig>,
@@ -169,7 +177,7 @@ impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for ServerService<S>
 where
     S: Service<Request<ReqBody>, Response = Response<ResBody>>,
     ResBody: Body,
-    S::Error: fmt::Display,
+    S::Error: fmt::Display + 'static,
 {
     type Response = Response<InstrumentedBody<ResBody>>;
     type Error = S::Error;
@@ -194,16 +202,35 @@ where
             return ResponseFuture::passthrough(fut, extracted);
         }
 
-        let (span_name, rpc_method) = parse_full_method(full_method);
+        let (parsed_name, rpc_method) = parse_full_method(full_method);
         let (server_addr, server_port) = parse_server_address(req.uri(), req.headers());
+
+        // A request with no gRPC content type, such as a scanner's form POST
+        // that the router rejects, or with no method path, names its span
+        // `grpc` and reads `rpc.method` `_OTHER` from the start, so its path
+        // never becomes a span name or a metric series.
+        let unrecognized = !is_grpc_content_type(req.headers()) || rpc_method.is_none();
+        let span_name = if unrecognized {
+            RPC_SYSTEM_GRPC
+        } else {
+            parsed_name
+        };
+        let server_method = ServerMethod {
+            original: Some(rpc_method.unwrap_or(parsed_name).to_owned()),
+            unrecognized,
+        };
 
         let mut base_attrs = Vec::with_capacity(4);
         base_attrs.push(KeyValue::new(RPC_SYSTEM_NAME, RPC_SYSTEM_GRPC));
-        if let Some(method) = rpc_method {
+        if unrecognized {
+            base_attrs.push(KeyValue::new(RPC_METHOD, RPC_METHOD_OTHER));
+        } else if let Some(method) = rpc_method {
             base_attrs.push(KeyValue::new(RPC_METHOD, method.to_owned()));
         }
 
-        let mut span_attrs = base_attrs.clone();
+        // `rpc.method` joins the server span when the call finishes, as
+        // `_OTHER` if the method turns out not to exist.
+        let mut span_attrs = vec![KeyValue::new(RPC_SYSTEM_NAME, RPC_SYSTEM_GRPC)];
         if let Some(addr) = server_addr {
             span_attrs.push(KeyValue::new(SERVER_ADDRESS, addr));
         }
@@ -229,13 +256,14 @@ where
 
         let span = tracer.build_with_context(builder, &parent_cx);
         let cx = parent_cx.with_span(span);
-        let state = RpcState::new(
+        let mut state = RpcState::new(
             cx.clone(),
             self.config.duration.clone(),
             base_attrs,
             Instant::now(),
             CallRole::Server,
         );
+        state.set_server_method(server_method);
 
         let fut = {
             let _guard = cx.attach();
@@ -395,7 +423,7 @@ impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for ClientService<S>
 where
     S: Service<Request<ReqBody>, Response = Response<ResBody>>,
     ResBody: Body,
-    S::Error: fmt::Display,
+    S::Error: fmt::Display + 'static,
 {
     type Response = Response<InstrumentedBody<ResBody>>;
     type Error = S::Error;

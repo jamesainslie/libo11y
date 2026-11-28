@@ -1,0 +1,12 @@
+# The libo11y-mcp image builds from go/o11ymcp (see Dockerfile). Only
+# the module's go.mod, go.sum, non-test Go sources, and embedded registry
+# and docs corpus assets are admitted.
+*
+!go.mod
+!go.sum
+!**/*.go
+!internal/registry/registry.json
+!internal/docs/corpus
+!internal/docs/corpus/**
+**/*_test.go
+**/testdata

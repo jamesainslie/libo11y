@@ -12,6 +12,138 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
 
 ## [Unreleased]
 
+### Added
+
+- `libo11y`: `Builder::span_level(tracing::Level)` to configure the minimum
+  `tracing` span verbosity exported to OpenTelemetry (defaults to `INFO`).
+- `libo11y-http`: `ServerLayer::with_server_timing()` emitting W3C
+  `Server-Timing: traceparent;desc="..."` on HTML responses matching Go's
+  `o11yhttp.WithServerTiming`, and `ServerLayer::with_tls()` so TLS-terminated
+  HTTP/1.1 servers report `url.scheme="https"` and default `server.port=443` on
+  origin-form requests.
+- `libo11y-sqlx`: read-only getters on `DbConfig` (`db_system`, `db_namespace`,
+  `pool_name`, `server_address`, `server_port`, `include_query_text`,
+  `record_unparented_spans`).
+- `libo11y-cli`: `run_os` accepting `OsStr` arguments so non-UTF-8 paths and
+  arguments exit cleanly instead of panicking.
+
+### Changed
+
+- `libo11y-spec`: spec 1.3.0. `SPEC_VERSION` is `1.3.0` and `SCHEMA_URL` is
+  `https://schemas.o11y.ing/libo11y/1.3.0`, so every resource carries the new
+  schema URL. The new constants cover the `o11y.rum.view.summary` event and its
+  attributes, the RUM span shape marker (`RumSpanShape`), the RUM detail
+  attributes and `o11y.rum.app.update_id`, and the sensitivity table classifies
+  `os.name` as public.
+- `libo11y`: **Breaking**: `Error::NoServiceName`, `Error::NoEnvironment`,
+  and `Error::PiiHashKey` display text now names Rust `Builder` methods
+  (`Builder::service_name`, `Builder::environment`, `PiiMode::Hash`,
+  `Builder::pii_hash_key`) instead of Go option names.
+- `libo11y`: the `tracing` span layer defaults to exporting `INFO` and higher
+  spans (filtering `DEBUG`/`TRACE` spans at callsite registration) and honors
+  `opentelemetry::Context::is_current_telemetry_suppressed()` on both spans and
+  logs.
+- `libo11y-http`: **Breaking**: `ServerService::Response` wraps the inner
+  response body in `ServerBody<B>` so server spans, `http.server.request.duration`,
+  and canonical `o11y.request.summary` lines finish when the response body ends
+  or drops instead of when headers are returned.
+- `libo11y-tonic` and `libo11y-connect`: **Breaking**: server and client
+  service error type parameters now require `'static` so transport and body
+  errors can be classified by downcast (`tonic::Status`, `ConnectError`,
+  connect, timeout, `h2`, `hyper`, and `std::io::Error`) instead of collapsing
+  every error to a fixed status code.
+- `libo11y-sqlx`: **Breaking**: `DbConfig` fields are now private behind its
+  builder methods and read-only getters, so `include_query_text` can only be
+  turned off via `DbConfig::without_query_text()`. `sqltext::sanitize` and
+  `sqltext::sanitize_lossy` now return `Sanitized { text, safe }` and fail
+  closed on ambiguous backslash quotes and MySQL/MariaDB versioned comments
+  (matching Go #173), and `sqltext::summarize` now takes `Dialect`.
+- `libo11y-cli`: **Breaking**: `libo11y registry check` validates each input
+  file independently, matching Go's `go/cmd/libo11y` and TypeScript's
+  `@libo11y/spec` without rejecting repeated namespaces across files.
+
+### Removed
+
+- `libo11y`: **Breaking**: removed `Sdk::sdk_meter_provider()` and
+  `Libo11yMeterProvider::sdk()` so callers cannot construct unclassified
+  instruments that bypass metric sensitivity enforcement.
+- `libo11y-sqlx`: **Breaking**: removed `DbConfig::with_query_text(bool)` so
+  callers cannot force `db.query.text` on for dialects without a SQL sanitizer.
+
+### Fixed
+
+- `libo11y`: queue `Sdk::shutdown` behind an active `force_flush` under one
+  shared deadline so in-flight flushes cannot race shutdown, open the
+  failure-recording window before waiting on an active flush (with an RAII drop
+  guard so panics never leak windows), and keep `o11y.telemetry.dropped`
+  reporting strictly within the remaining shutdown deadline.
+- `libo11y`: make libo11y-built OTLP headers (both ASCII and `*-bin` binary
+  metadata) authoritative over ambient `OTEL_EXPORTER_OTLP_*HEADERS` on HTTP
+  and gRPC exporters (including hermetic mode), validate malformed OTLP/HTTP
+  (with both `reqwest::Url` and `http::Uri`) and OTLP/gRPC endpoints at init
+  across all three signals with sanitized error text, sanitize
+  `OtlpHttpMetricSink` `Debug` output and strip URL credentials from OTLP/HTTP
+  metric transport errors, bound OTLP HTTP and gRPC metric retries with jitter
+  under one export deadline (honoring `Retry-After` and gRFC A6
+  `grpc-retry-pushback-ms`), and deliver OTLP HTTP/gRPC metrics partial-success
+  diagnostics directly to `ErrorHandler` even without a global `tracing`
+  subscriber.
+- `libo11y`: include instrumentation scope attributes in exemplar `ScopeKey`
+  so meters with distinct scope attributes do not collide, preserve exemplars
+  on original streams retained by other views while skipping renamed target
+  streams (decoding all Rust debug escapes in stream names), ignore
+  `OTEL_BLRP_*` and `OTEL_BSP_*` values below `1`, enforce active-context
+  `trace_id`/`span_id` correlation on direct `Sdk::logger_provider()` records,
+  normalize `log`-crate bridged metadata with `tracing_log::NormalizeEvent`
+  (dropping synthetic `log.*` fields), and suppress `sqlx::explain` events as
+  well as `log`-bridged `sqlx::query`/`sqlx::explain` events on logs and spans.
+- `libo11y`: correlate `tracing` events with explicit `parent: &span` to the
+  named span's OpenTelemetry context and leave `parent: None` events
+  uncorrelated, re-strip reserved keys (`trace_id`, `span_id`, and `event.name`
+  for `Sdk::event`) after `AttrReplacer`, strip raw SQL (`db.statement`,
+  `summary`) from `sqlx::query` tracing events on both logs and spans, and
+  preserve the carrier link at index 0 in `start_linked_with` even when
+  `configure` sets custom links.
+- `libo11y-macros` and `libo11y-redact`: hide enum variant names when an enum
+  or its container/field/caller floor is `mask` or `confidential`, and support
+  bare and module-qualified recursive generic types (such as `Node<T>`,
+  `self::Node<T>`, and `crate::...::Node<T>`) in `#[derive(Redact)]` without
+  hitting overflow errors.
+- `libo11y-http` and `libo11y-reqwest`: percent-decode query keys before
+  redaction, redact `X-Amz-Security-Token`, `X-Amz-Credential`, and
+  `X-Amz-Signature`, strip URL fragments from `url.full`, percent-decode
+  request paths before `with_ignore_paths` matching (matching Go's `path.Match`
+  for `/` inside `[...]`), clamp `url.scheme` to `http`/`https`, infer port
+  `443` for `wss://`, keep crate prefixes in `error.type` (mapping trait
+  objects and boxed errors to `_OTHER`), and record canceled server and client
+  futures with `error.type="canceled"` (and canonical status `499` on the
+  server).
+- `libo11y-tonic` and `libo11y-connect`: classify HTTP 200 gRPC responses
+  missing `grpc-status` as `UNKNOWN`, decode compressed and base64
+  `grpc-web-text` terminal frames and fail closed on truncated streams, clamp
+  undefined `grpc-status` integers to `UNKNOWN`, support gRPC-Web in
+  `libo11y-tonic`, collapse unrecognized and `UNIMPLEMENTED` `ServerLayer`
+  calls to `rpc.method="_OTHER"` with span name `{rpc.system.name}` and
+  span-only `rpc.method_original`, map Connect HTTP 409/499/501 fallbacks to
+  `Unknown`, and normalize canonical `http.request.method` values.
+- `libo11y-sqlx`: port Go #173 fail-closed SQL sanitization (omitting
+  `db.query.text` on ambiguous backslash quotes and MySQL/MariaDB versioned
+  comments), alias-before-comma multi-table detection, and SQLite `[bracket]`
+  identifiers; record canceled and panicking query futures and panicking result
+  streams as failed spans/metrics, fall back to `db.system.name` when both
+  operation and collection are empty (matching Go), handle `Dialect::Other` in
+  `collapse_in_lists`, and document SQL sanitizer limits, SQLx statement
+  logging, and transaction drop behavior.
+- `libo11y-cli` and `libo11y`: handle non-UTF-8 OS arguments without panicking
+  and preserve raw OS path bytes on Unix, normalize uncommon OS read errors,
+  verify all 46 `conformance/appregistry` `.want` outputs (including exact
+  parse error kinds) in CLI tests, and fail loudly if `conformance/` is missing
+  inside a repository checkout.
+- Packaging and docs: replace `LICENSE` symlinks in `libo11y-spec`,
+  `libo11y-redact`, and `libo11y-macros` with regular files, remove stale
+  unpublished notices from crate READMEs, compile workspace README snippets as
+  doctests, and align `docs/PARITY.md` with the Rust implementation.
+
 ## [0.1.0] - 2026-11-27
 
 ### Added

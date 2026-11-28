@@ -1,5 +1,5 @@
 /**
- * Remote configuration against the limits code sets (decision P16). The gateway serves
+ * Remote configuration against the limits code sets. The gateway serves
  * GET /_o11y/v1/config?service=<service.name> as {"version": "...", "config": {...}}; RUM owns
  * the keys inside config: enabled, sessionSampleRate, collectors and replay, whose object
  * `@libo11y/rum-replay` clamps itself. Unknown keys are ignored, so
@@ -20,7 +20,7 @@ export interface RemoteConfigDocument {
   readonly sessionSampleRate?: number;
   /** false switches an installed collector off. true never switches on one the app did not install. */
   readonly collectors?: Readonly<Partial<Record<CollectorName, boolean>>>;
-  /** Replay's remote settings, kept as an object for `@libo11y/rum-replay` to clamp (R6b). */
+  /** Replay's remote settings, kept as an object for `@libo11y/rum-replay` to clamp. */
   readonly replay?: Readonly<Record<string, unknown>>;
 }
 
@@ -51,7 +51,7 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 /**
  * The limits for a code sample rate. The default range is [rate, rate]: no change. Throws O11yError
- * INVALID_OPTION unless 0 <= min <= max <= 1.
+ * INVALID_OPTION unless `0 <= min <= max <= 1`.
  */
 export function resolveLimits(rate: number, limits: RemoteConfigLimits | undefined): ResolvedLimits {
   const range = limits?.sessionSampleRate;
