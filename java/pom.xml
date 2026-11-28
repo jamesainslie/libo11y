@@ -55,6 +55,9 @@
         <!-- OTLP protobuf bindings for the libo11y-test receiver. Built on the
              same protobuf-java line Spring Boot manages (4.36.x). -->
         <opentelemetry-proto.version>1.11.1-alpha</opentelemetry-proto.version>
+        <!-- The JSpecify nullness annotations every module's public API carries:
+             the version Spring Boot 4.2.0 manages. -->
+        <jspecify.version>1.0.1</jspecify.version>
         <maven-compiler-plugin.version>3.14.0</maven-compiler-plugin.version>
         <maven-surefire-plugin.version>3.5.3</maven-surefire-plugin.version>
         <maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
@@ -82,6 +85,11 @@
                 <version>${spring-boot.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.jspecify</groupId>
+                <artifactId>jspecify</artifactId>
+                <version>${jspecify.version}</version>
             </dependency>
             <dependency>
                 <groupId>io.opentelemetry.proto</groupId>
