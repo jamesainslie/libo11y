@@ -13,7 +13,7 @@ export {
   reactNativeBinding,
   rumLifecycle,
 } from "./binding.ts";
-export { preloadedStorage } from "./config-cache.ts";
+export { type PreloadedStorage, preloadedStorage } from "./config-cache.ts";
 export type { RumReactNativeEnv, StartupTimingLike } from "./contracts/env.ts";
 export type {
   ReactNativeRumTelemetry,
@@ -21,5 +21,5 @@ export type {
   RumReactNativeSetupOptions,
 } from "./options.ts";
 export { screensWith } from "./screens.ts";
-export { storageSessionStore } from "./session-store.ts";
+export { type DeviceSessionStore, storageSessionStore } from "./session-store.ts";
 export { APP_LOCATION, type RumReactNativeDeps, setupRumReactNativeWith } from "./setup.ts";

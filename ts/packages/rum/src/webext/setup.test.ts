@@ -551,3 +551,56 @@ test("a content script discards what a bootstrap in its world buffered", async (
   assert.deepEqual(replayed, []);
   assert.equal(takeBootstrap(), undefined, "the buffer was taken and dropped");
 });
+
+test("a resolved revoke has already removed the session and the configuration cache from chrome.storage", async () => {
+  const ext = createFakeExtension(EXT_ID);
+  ext.stored.set(CONSENT_STORAGE_KEY, "granted");
+  fakeWorker(ext);
+  const fetch = (async () =>
+    new Response(JSON.stringify({ version: "c1", config: {} }), {
+      status: 200,
+    })) as unknown as typeof globalThis.fetch;
+  const r = rig(ext, "page", { fetch });
+  const t = await start(
+    {
+      ...OPTS,
+      context: "page",
+      rum: { remoteConfig: remoteConfig({ url: "https://app.test/_o11y/v1/config" }) },
+    },
+    r.deps,
+  );
+  await until(
+    () => ext.sessionStored.has(SESSION_STORAGE_KEY) && ext.stored.has(CONFIG_STORAGE_KEY),
+    "the stored session and configuration",
+  );
+  await t.consent.revoke();
+  assert.equal(ext.sessionStored.has(SESSION_STORAGE_KEY), false);
+  assert.equal(ext.stored.has(CONFIG_STORAGE_KEY), false);
+});
+
+test("a context that starts denied has removed what an earlier context stored once setup resolves", async () => {
+  const ext = createFakeExtension(EXT_ID);
+  ext.stored.set(CONSENT_STORAGE_KEY, "denied");
+  ext.stored.set(CONFIG_STORAGE_KEY, JSON.stringify({ body: { version: "old", config: {} } }));
+  const now = Date.now();
+  ext.sessionStored.set(SESSION_STORAGE_KEY, {
+    v: 1,
+    id: "s-old",
+    startedAt: now,
+    lastActivityAt: now,
+    sampled: true,
+  });
+  fakeWorker(ext);
+  const r = rig(ext, "page", { fetch: (() => new Promise(() => {})) as unknown as typeof globalThis.fetch });
+  const t = await start(
+    {
+      ...OPTS,
+      context: "page",
+      rum: { remoteConfig: remoteConfig({ url: "https://app.test/_o11y/v1/config" }) },
+    },
+    r.deps,
+  );
+  assert.equal(t.consent.state(), "denied");
+  assert.equal(ext.sessionStored.has(SESSION_STORAGE_KEY), false);
+  assert.equal(ext.stored.has(CONFIG_STORAGE_KEY), false);
+});

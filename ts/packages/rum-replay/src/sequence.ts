@@ -19,7 +19,7 @@ export interface LockManagerLike {
 
 type Counter = { readonly session: string; readonly next: number };
 
-/** The counter of a storage that throws, kept per storage object. */
+/** Per-storage high-water counter, so mid-session storage failures and recoveries never reuse an index. */
 const memory = new WeakMap<object, Counter>();
 
 function read(raw: string | null, sessionId: string): number {
@@ -55,15 +55,19 @@ export function allocateSegment(
 ): Promise<number> {
   return locks.request(SEQUENCE_LOCK, () => {
     if (!proceed()) throw new Error("rum-replay: segment numbering is no longer allowed");
-    const counter: Counter = { session: sessionId, next: 0 };
+    const kept = memory.get(storage);
+    const floor = kept?.session === sessionId ? kept.next : 0;
+    let storedIfRead = 0;
     let next: number;
     try {
-      next = read(storage.getItem(SEQUENCE_KEY), sessionId);
-      storage.setItem(SEQUENCE_KEY, JSON.stringify({ ...counter, next: next + 1 }));
+      const stored = read(storage.getItem(SEQUENCE_KEY), sessionId);
+      storedIfRead = stored;
+      next = Math.max(stored, floor);
+      storage.setItem(SEQUENCE_KEY, JSON.stringify({ session: sessionId, next: next + 1 }));
+      memory.set(storage, { session: sessionId, next: next + 1 });
     } catch {
-      const kept = memory.get(storage);
-      next = kept?.session === sessionId ? kept.next : 0;
-      memory.set(storage, { ...counter, next: next + 1 });
+      next = Math.max(storedIfRead, floor);
+      memory.set(storage, { session: sessionId, next: next + 1 });
     }
     return next;
   });

@@ -17,9 +17,8 @@ from types import TracebackType
 from typing import Any, Final, TextIO, cast
 
 from opentelemetry import trace
-from opentelemetry.sdk._logs import LoggerProvider
 
-from libo11y._internal.logs_bridge import emit_otel_log
+from libo11y._internal.logs_bridge import LoggerProvider, emit_otel_log
 from libo11y._internal.policy import SensitivityPolicy
 from libo11y.options import AttrReplacer, ConsoleFormat, ErrorHandler
 

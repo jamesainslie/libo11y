@@ -1,5 +1,5 @@
 /**
- * The app_load span on React Native (decision N11): once per process, the app's start until its
+ * The app_load span on React Native: once per process, the app's start until its
  * first screen rendered. It starts at performance.rnStartupTiming.startTime when that is a finite
  * time before setup (React Native's measure of the native process start), else when
  * `@libo11y/rum-react-native` was first evaluated. The setup reports every rum.startView and
