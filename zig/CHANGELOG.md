@@ -88,6 +88,13 @@ Requires Zig 0.17.1.
   a Windows target, so the options compile there for `shutdownOnEvent`.
 - `OTEL_TRACES_SAMPLER_ARG=NaN` is an invalid argument: it is reported and
   a ratio of 1 applies. It was taken as a ratio and sampled nothing.
+- An HTTP server span with no known route is named by its request method
+  (`GET`, or `HTTP` for a method that is not a standard one), as section 3
+  of the specification asks and as Go now names it. It took the `operation`
+  option as its name. `o11yhttp.ServerOptions.operation` and
+  `o11yhttpz.Options.operation` are removed, because nothing else used them.
+- `Record.max` ignores NaN, as in Go. NaN replaced a recorded maximum and
+  could start one.
 
 ### Fixed
 

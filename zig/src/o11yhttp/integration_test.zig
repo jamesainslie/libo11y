@@ -162,6 +162,16 @@ fn LoopbackServer(comptime HandlerCtx: type, comptime handler_fn: anytype) type 
     };
 }
 
+/// The recorded span with this name and kind. A client span and an
+/// unrouted server span are both named by their method, so the name alone
+/// does not tell them apart.
+fn expectSpanOfKind(rec: *o11ytest.Recorder, name: []const u8, kind: o11y.SpanKind) !*const o11y.SpanData {
+    for (rec.spans()) |sp| {
+        if (sp.kind == kind and std.mem.eql(u8, sp.name, name)) return sp;
+    }
+    return error.SpanNotFound;
+}
+
 fn findAttr(attrs: []const o11y.Attribute, key: []const u8) ?o11y.AttributeValue {
     var i = attrs.len;
     while (i > 0) {
@@ -249,7 +259,7 @@ test "o11yhttp loopback: client-to-server distributed trace, baggage egress, rou
 
     // Expect 3 spans: caller, client ("GET"), server ("GET /users/{id}").
     const server_span = try rec.expectSpan("GET /users/{id}");
-    const client_span = try rec.expectSpan("GET");
+    const client_span = try expectSpanOfKind(rec, "GET", .client);
 
     try testing.expectEqual(o11y.SpanKind.server, server_span.kind);
     try testing.expectEqual(o11y.SpanKind.client, client_span.kind);
@@ -311,7 +321,6 @@ test "o11yhttp loopback: public_endpoint links inbound span instead of parenting
     const srv = try LoopbackServer(*bool, Handler.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
         .public_endpoint = true,
-        .operation = "public-api",
     }, &saw_tenant);
     defer srv.deinit();
 
@@ -330,8 +339,11 @@ test "o11yhttp loopback: public_endpoint links inbound span instead of parenting
     try testing.expectEqual(std.http.Status.ok, res.status);
     try testing.expect(saw_tenant);
 
-    const client_span = try rec.expectSpan("GET");
-    const server_span = try rec.expectSpan("public-api");
+    const client_span = try expectSpanOfKind(rec, "GET", .client);
+    // No route is known, so the server span is named by its method, as
+    // SPEC section 3 asks and as Go names it. An operation string is never
+    // a span name.
+    const server_span = try expectSpanOfKind(rec, "GET", .server);
 
     // Public endpoint MUST start a new root trace (no parent, different trace_id)
     // and link to the inbound remote client span!
@@ -510,7 +522,7 @@ test "o11yhttp loopback: canonical_line, Server-Timing, route_fn, and 200/404/50
         try testing.expectEqual(@as(?o11y.AttributeValue, null), findAttr(srv_sp.attributes.items, "error.type"));
         try testing.expectEqual(@as(i64, 404), findAttr(srv_sp.attributes.items, "http.response.status_code").?.int);
 
-        const cli_sp = try rec.expectSpan("GET");
+        const cli_sp = try expectSpanOfKind(rec, "GET", .client);
         try testing.expectEqual(o11y.StatusCode.@"error", cli_sp.status.code);
         try testing.expectEqualStrings("404", findAttr(cli_sp.attributes.items, "error.type").?.string);
 
@@ -661,7 +673,6 @@ test "o11yhttp client: strips credentials from url.full, honors propagate_fn, an
 
     const srv = try LoopbackServer(*bool, Handler.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "upstream",
     }, &saw_traceparent);
     defer srv.deinit();
 
@@ -687,7 +698,7 @@ test "o11yhttp client: strips credentials from url.full, honors propagate_fn, an
     try testing.expect(!saw_traceparent);
 
     // Client span url.full must NOT contain credentials.
-    const cli_span = try rec.expectSpan("GET");
+    const cli_span = try expectSpanOfKind(rec, "GET", .client);
     const url_full = findAttr(cli_span.attributes.items, "url.full").?.string;
     try testing.expect(std.mem.indexOf(u8, url_full, "alice") == null);
     try testing.expect(std.mem.indexOf(u8, url_full, "s3cr3t") == null);
@@ -707,7 +718,7 @@ test "o11yhttp client: strips credentials from url.full, honors propagate_fn, an
     const err_res = client.fetch(.background, .{ .location = .{ .url = dead_url } });
     try testing.expect(std.meta.isError(err_res));
 
-    const err_span = try rec.expectSpan("GET");
+    const err_span = try expectSpanOfKind(rec, "GET", .client);
     try testing.expectEqual(o11y.StatusCode.@"error", err_span.status.code);
     try testing.expect(findAttr(err_span.attributes.items, "error.type") != null);
     try testing.expectEqual(@as(usize, 1), err_span.events.items.len);
@@ -738,7 +749,6 @@ test "o11yhttp loopback: cross-origin redirect strips propagated trace and bagga
 
     const target_srv = try LoopbackServer(*LandingState, LandingHandler.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "cross-target",
     }, &cross_state);
     defer target_srv.deinit();
 
@@ -773,7 +783,6 @@ test "o11yhttp loopback: cross-origin redirect strips propagated trace and bagga
 
     const origin_srv = try LoopbackServer(*RedirectCtx, OriginHandler.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "origin",
     }, &rctx);
     defer origin_srv.deinit();
 
@@ -841,7 +850,6 @@ test "o11yhttp client: a redirect back to the first origin does not restore stri
     var bounce: Bounce = .{};
     const other = try LoopbackServer(*Bounce, Bounce.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "other",
     }, &bounce);
     defer other.deinit();
 
@@ -869,7 +877,6 @@ test "o11yhttp client: a redirect back to the first origin does not restore stri
     var origin_state: Origin = .{ .out_url = out_url };
     const origin = try LoopbackServer(*Origin, Origin.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "origin",
     }, &origin_state);
     defer origin.deinit();
     const back_url = try origin.url(testing.allocator, "/landing");
@@ -907,7 +914,6 @@ test "o11yhttp client: fetch keeps the span open while it reads the body" {
     };
     const srv = try LoopbackServer(void, Handler.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "upstream",
     }, {});
     defer srv.deinit();
 
@@ -930,7 +936,7 @@ test "o11yhttp client: fetch keeps the span open while it reads the body" {
 
     // The caller got an error, so the span says so. It used to end as a
     // clean 200 before the body was read.
-    const failed = try rec.expectSpan("GET");
+    const failed = try expectSpanOfKind(rec, "GET", .client);
     try testing.expectEqual(o11y.StatusCode.@"error", failed.status.code);
     try testing.expectEqualStrings("WriteFailed", findAttr(failed.attributes.items, "error.type").?.string);
 
@@ -940,7 +946,7 @@ test "o11yhttp client: fetch keeps the span open while it reads the body" {
     const ok = try client.fetch(.background, .{ .location = .{ .url = url }, .response_writer = &sink.writer });
     try testing.expectEqual(std.http.Status.ok, ok.status);
     try testing.expectEqualStrings("a body longer than the caller has room for", sink.written());
-    const done = try rec.expectSpan("GET");
+    const done = try expectSpanOfKind(rec, "GET", .client);
     try testing.expectEqual(o11y.StatusCode.unset, done.status.code);
     try testing.expectEqual(@as(i64, 200), findAttr(done.attributes.items, "http.response.status_code").?.int);
 }
@@ -961,7 +967,6 @@ test "o11yhttp client: a typed authorization header does not follow a redirect t
     var landing: Landing = .{};
     const other = try LoopbackServer(*Landing, Landing.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "other",
     }, &landing);
     defer other.deinit();
 
@@ -981,7 +986,6 @@ test "o11yhttp client: a typed authorization header does not follow a redirect t
     var origin_state: Origin = .{ .out_url = out_url };
     const origin = try LoopbackServer(*Origin, Origin.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "origin",
     }, &origin_state);
     defer origin.deinit();
 
@@ -1027,7 +1031,6 @@ test "o11yhttp client: a body that does not decode is an error, and a 304 with a
     };
     const srv = try LoopbackServer(void, Handler.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "upstream",
     }, {});
     defer srv.deinit();
 
@@ -1041,7 +1044,7 @@ test "o11yhttp client: a body that does not decode is an error, and a 304 with a
     defer sink.deinit();
     const corrupt = client.fetch(.background, .{ .location = .{ .url = corrupt_url }, .response_writer = &sink.writer });
     try testing.expect(std.meta.isError(corrupt));
-    const failed = try rec.expectSpan("GET");
+    const failed = try expectSpanOfKind(rec, "GET", .client);
     try testing.expectEqual(o11y.StatusCode.@"error", failed.status.code);
 
     // The connection stays open after the 304. Waiting for 4096 bytes that
@@ -1109,7 +1112,6 @@ test "o11yhttp client: a 304 and a redirect answer to HEAD are final responses, 
     };
     const srv = try LoopbackServer(void, Handler.run).start(testing.allocator, testing.io, .{
         .telemetry = rec.telemetry(),
-        .operation = "origin",
     }, {});
     defer srv.deinit();
 

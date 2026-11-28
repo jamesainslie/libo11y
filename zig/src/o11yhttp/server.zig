@@ -36,8 +36,6 @@ pub const RouteFn = *const fn (method: []const u8, path: []const u8) ?[]const u8
 pub const ServerOptions = struct {
     /// The SDK whose tracer, meter, propagator, and logger/event pipeline to use.
     telemetry: *o11y.Telemetry,
-    /// Fallback operation name when no route template is known.
-    operation: []const u8 = "",
     /// URL scheme stamped on `url.scheme` (default `"http"`).
     scheme: []const u8 = "http",
     /// Internet-facing endpoint: inbound trace context starts a new root span
@@ -163,8 +161,7 @@ pub const Server = struct {
             sreq.route = a.dupe(u8, r) catch r;
         }
 
-        const op: ?[]const u8 = if (self.options.operation.len > 0) self.options.operation else null;
-        const span_name = common.formatSpanName(a, norm.normalized, sreq.route, op) catch common.methodSpanToken(norm.normalized);
+        const span_name = common.formatSpanName(a, norm.normalized, sreq.route) catch common.methodSpanToken(norm.normalized);
 
         // Assemble initial HTTP server semconv attributes.
         var attrs_buf: [10]o11y.Attribute = undefined;
@@ -443,11 +440,10 @@ pub const ServerRequest = struct {
         if (!self.instrumented) return;
 
         const a = self.arena.allocator();
-        const op: ?[]const u8 = if (self.server.options.operation.len > 0) self.server.options.operation else null;
         const route_only: ?[]const u8 = if (self.route) |r| common.routeOnly(r) else null;
 
         if (self.route_updated) {
-            if (common.formatSpanName(a, self.normalized_method, self.route, op)) |new_name| {
+            if (common.formatSpanName(a, self.normalized_method, self.route)) |new_name| {
                 self.span.setName(new_name);
             } else |_| {}
             if (route_only) |ro| {
