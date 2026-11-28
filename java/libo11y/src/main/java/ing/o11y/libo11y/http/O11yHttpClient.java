@@ -34,7 +34,9 @@ import org.jspecify.annotations.Nullable;
  * <p>Each request gets a {@code CLIENT} span named after its method ({@code HTTP} for a method
  * outside the semantic-convention set, which is recorded as {@code _OTHER} with the raw value in
  * {@code http.request.method_original} on the span). A 4xx or 5xx response marks the span ERROR
- * and sets {@code error.type} to the status code; a failure sets it to the exception class.
+ * and sets {@code error.type} to the status code; a failure sets it to the exception class and
+ * marks the span ERROR with no description. The exception's message is never recorded, because it
+ * can quote the URL or other request values.
  */
 public final class O11yHttpClient {
     private static final AttributeKey<String> HTTP_METHOD = AttributeKey.stringKey("http.request.method");
@@ -119,7 +121,9 @@ public final class O11yHttpClient {
     /**
      * Sends {@code request} like {@link HttpClient#sendAsync(HttpRequest, HttpResponse.BodyHandler)}.
      * The span ends, and the duration is recorded, before the returned future completes. The span
-     * is never current on the calling thread after this method returns.
+     * is never current on the calling thread after this method returns. Cancelling the returned
+     * future cancels the underlying request, and the span then ends with {@code error.type} {@code
+     * java.util.concurrent.CancellationException}.
      *
      * @param <T> the response body type
      * @param request the request
@@ -134,8 +138,10 @@ public final class O11yHttpClient {
      * Sends {@code request} like
      * {@link HttpClient#sendAsync(HttpRequest, HttpResponse.BodyHandler, HttpResponse.PushPromiseHandler)}.
      * Only the initiating request is instrumented; pushed responses are not. A {@code null}
-     * {@code pushPromiseHandler} accepts no pushes. Cancelling the returned future cancels the
-     * underlying request.
+     * {@code pushPromiseHandler} accepts no pushes. The span ends, and the duration is recorded,
+     * before the returned future completes. Cancelling the returned future cancels the underlying
+     * request, and the span then ends with {@code error.type} {@code
+     * java.util.concurrent.CancellationException}.
      *
      * @param <T> the response body type
      * @param request the request
@@ -158,14 +164,19 @@ public final class O11yHttpClient {
             call.end(0, ex);
             throw ex;
         }
-        CompletableFuture<HttpResponse<T>> result = sent.whenComplete((response, failure) -> {
+        // The outcome is recorded by an action on a future the caller never sees, so the caller
+        // cannot cancel it away, and it runs exactly once, when the send completes.
+        CompletableFuture<HttpResponse<T>> recorded = sent.whenComplete((response, failure) -> {
             if (failure != null) {
                 call.end(0, unwrap(failure));
             } else {
                 call.end(response.statusCode(), null);
             }
         });
-        // Only the side effect matters: cancelling the returned future cancels the send.
+        // The caller gets a copy, which completes after the outcome is recorded. Cancelling it
+        // cancels the send, whose completion then records the cancellation.
+        CompletableFuture<HttpResponse<T>> result = recorded.copy();
+        // Only the side effect matters.
         CompletableFuture<HttpResponse<T>> unused = result.whenComplete((response, failure) -> {
             if (result.isCancelled()) {
                 sent.cancel(true);
@@ -222,14 +233,17 @@ public final class O11yHttpClient {
                     : request;
         }
 
-        /** Ends the span and records the duration, from a status code or a failure. */
+        /**
+         * Ends the span and records the duration, from a status code or a failure. A failure records
+         * its class name only, as {@code error.type}: its message can quote the URL, headers or other
+         * values, and the sensitivity policy does not classify span status descriptions.
+         */
         void end(int status, @Nullable Throwable failure) {
             if (failure != null) {
                 String errorType = failure.getClass().getName();
                 span.setAttribute(ERROR_TYPE, errorType);
                 metricAttrs.put(ERROR_TYPE, errorType);
-                span.recordException(failure);
-                span.setStatus(StatusCode.ERROR, failure.getMessage() == null ? "" : failure.getMessage());
+                span.setStatus(StatusCode.ERROR);
             } else {
                 span.setAttribute(HTTP_STATUS, (long) status);
                 metricAttrs.put(HTTP_STATUS, (long) status);
