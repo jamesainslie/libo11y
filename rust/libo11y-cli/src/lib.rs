@@ -65,13 +65,26 @@ where
         .fold(0, i32::max)
 }
 
+/// Writes `path` to `out` preserving raw OS bytes on Unix (matching Go without
+/// substituting `U+FFFD` replacement characters).
+fn write_path<W: Write>(out: &mut W, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        out.write_all(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        write!(out, "{}", path.display())
+    }
+}
+
 /// Validates one registry file and returns its exit status (`0`, `1`, or `2`).
 fn check_file<Out: Write, Err: Write>(path: &Path, stdout: &mut Out, stderr: &mut Err) -> i32 {
-    let display = path.display();
     let raw = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
-            let _ = writeln!(stderr, "{}", format_read_error(path, &err));
+            let _ = write_read_error(stderr, path, &err);
             return 2;
         }
     };
@@ -79,7 +92,7 @@ fn check_file<Out: Write, Err: Write>(path: &Path, stdout: &mut Out, stderr: &mu
     let reg = match Registry::parse(&raw) {
         Ok(reg) => reg,
         Err(err) => {
-            let _ = writeln!(stderr, "{display}: {err}");
+            let _ = write_path(stderr, path).and_then(|()| writeln!(stderr, ": {err}"));
             return 2;
         }
     };
@@ -87,7 +100,7 @@ fn check_file<Out: Write, Err: Write>(path: &Path, stdout: &mut Out, stderr: &mu
     let violations = reg.validate();
     if !violations.is_empty() {
         for violation in &violations {
-            let _ = writeln!(stdout, "{display}: {violation}");
+            let _ = write_path(stdout, path).and_then(|()| writeln!(stdout, ": {violation}"));
         }
         return 1;
     }
@@ -98,41 +111,46 @@ fn check_file<Out: Write, Err: Write>(path: &Path, stdout: &mut Out, stderr: &mu
     } else {
         "attributes"
     };
-    let _ = writeln!(
-        stdout,
-        "{display}: ok ({count} {noun} in namespace {})",
-        reg.namespace
-    );
+    let _ = write_path(stdout, path).and_then(|()| {
+        writeln!(
+            stdout,
+            ": ok ({count} {noun} in namespace {})",
+            reg.namespace
+        )
+    });
     0
 }
 
-/// Formats an I/O read error to match Go's `os.ReadFile` message text.
-fn format_read_error(path: &Path, err: &io::Error) -> String {
-    let display = path.display();
-    match err.kind() {
-        io::ErrorKind::NotFound => format!("open {display}: no such file or directory"),
-        io::ErrorKind::PermissionDenied => format!("open {display}: permission denied"),
-        io::ErrorKind::IsADirectory => format!("read {display}: is a directory"),
-        io::ErrorKind::NotADirectory => format!("open {display}: not a directory"),
-        io::ErrorKind::InvalidInput => format!("open {display}: invalid argument"),
+/// Formats an I/O read error to match Go's `os.ReadFile` message text,
+/// preserving raw OS path bytes on Unix.
+fn write_read_error<W: Write>(out: &mut W, path: &Path, err: &io::Error) -> io::Result<()> {
+    let (op, detail): (&str, std::borrow::Cow<'static, str>) = match err.kind() {
+        io::ErrorKind::NotFound => ("open", "no such file or directory".into()),
+        io::ErrorKind::PermissionDenied => ("open", "permission denied".into()),
+        io::ErrorKind::IsADirectory => ("read", "is a directory".into()),
+        io::ErrorKind::NotADirectory => ("open", "not a directory".into()),
+        io::ErrorKind::InvalidInput => ("open", "invalid argument".into()),
         _ => {
             let raw = err.to_string();
-            let detail = raw
+            let trimmed = raw
                 .find(" (os error ")
                 .map_or(raw.as_str(), |pos| &raw[..pos]);
-            let mut chars = detail.chars();
+            let mut chars = trimmed.chars();
             let normalized = match chars.next() {
                 Some(first) if first.is_ascii_uppercase() => {
-                    let mut out = String::with_capacity(detail.len());
-                    out.push(first.to_ascii_lowercase());
-                    out.push_str(chars.as_str());
-                    out
+                    let mut s = String::with_capacity(trimmed.len());
+                    s.push(first.to_ascii_lowercase());
+                    s.push_str(chars.as_str());
+                    s
                 }
-                _ => detail.to_owned(),
+                _ => trimmed.to_owned(),
             };
-            format!("open {display}: {normalized}")
+            ("open", normalized.into())
         }
-    }
+    };
+    write!(out, "{op} ")?;
+    write_path(out, path)?;
+    writeln!(out, ": {detail}")
 }
 
 #[cfg(test)]
@@ -325,6 +343,12 @@ mod tests {
         );
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
         assert!(
+            stdout
+                .windows(b"reg-\xff.yaml".len())
+                .any(|w| w == b"reg-\xff.yaml"),
+            "stdout should preserve raw OS path bytes without U+FFFD: {stdout:?}"
+        );
+        assert!(
             String::from_utf8_lossy(&stdout).contains("ok (1 attribute in namespace lor)"),
             "{}",
             String::from_utf8_lossy(&stdout)
@@ -345,6 +369,12 @@ mod tests {
         );
         assert_eq!(code, 2);
         assert!(stdout.is_empty());
+        assert!(
+            stderr
+                .windows(b"missing-\xfe.yaml".len())
+                .any(|w| w == b"missing-\xfe.yaml"),
+            "stderr should preserve raw OS path bytes without U+FFFD: {stderr:?}"
+        );
         assert!(String::from_utf8_lossy(&stderr).contains("no such file or directory"));
     }
 
@@ -354,14 +384,18 @@ mod tests {
         let file = dir.write("plain.yaml", "x");
         let not_a_dir = PathBuf::from(&file).join("child.yaml");
         let err = fs::read(&not_a_dir).expect_err("not a dir");
-        let msg = format_read_error(&not_a_dir, &err);
+        let mut buf = Vec::new();
+        write_read_error(&mut buf, &not_a_dir, &err).expect("write");
+        let msg = String::from_utf8(buf).expect("utf8");
         assert!(msg.starts_with("open "), "{msg}");
         assert!(!msg.contains("(os error"), "{msg}");
 
         let fallback = io::Error::other("Too many levels of symbolic links (os error 40)");
+        let mut buf = Vec::new();
+        write_read_error(&mut buf, Path::new("loop.yaml"), &fallback).expect("write");
         assert_eq!(
-            format_read_error(Path::new("loop.yaml"), &fallback),
-            "open loop.yaml: too many levels of symbolic links"
+            String::from_utf8(buf).expect("utf8"),
+            "open loop.yaml: too many levels of symbolic links\n"
         );
     }
 }

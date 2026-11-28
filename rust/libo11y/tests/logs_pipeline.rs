@@ -928,3 +928,117 @@ fn sqlx_query_logs_strip_raw_sql_fields_while_keeping_metadata() {
     assert!(!text.contains("\"summary\""), "summary leaked: {text}");
     assert!(text.contains("rows_affected"), "{text}");
 }
+
+#[test]
+fn sqlx_explain_events_are_suppressed_from_logs_and_spans() {
+    let console = SharedBuffer::default();
+    let extra = CaptureSink::default();
+    let otlp = KeptLogs::default();
+    let spans = common::Spans::default();
+    let sdk = hermetic("logs-sqlx-explain")
+        .log_level(tracing::Level::TRACE)
+        .console_writer(console.clone())
+        .with_extra_log_sink(extra.clone())
+        .with_log_exporter(otlp.clone())
+        .with_span_exporter(spans.clone())
+        .build()
+        .expect("SDK");
+
+    traced(&sdk, || {
+        let _span = tracing::info_span!("db.explain.op").entered();
+        tracing::trace!(
+            target: "sqlx::explain",
+            "EXPLAIN SELECT * FROM users WHERE secret = 'hunter2'"
+        );
+        tracing::error!(
+            target: "sqlx::explain",
+            "EXPLAIN SELECT * FROM users WHERE secret = 'hunter3'"
+        );
+        tracing::info!("ordinary event");
+    });
+    sdk.force_flush().expect("flush");
+
+    let recs = extra.records();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].message(), "ordinary event");
+    assert_eq!(otlp.records().len(), 1);
+    assert!(spans.named("db.explain.op").events.events.is_empty());
+    let text = console.text();
+    assert!(!text.contains("hunter2"), "sqlx::explain leaked: {text}");
+    assert!(!text.contains("hunter3"), "sqlx::explain leaked: {text}");
+}
+
+#[cfg(feature = "log")]
+#[test]
+fn log_crate_bridged_events_normalize_metadata_and_drop_synthetic_fields() {
+    let extra = CaptureSink::default();
+    let otlp = KeptLogs::default();
+    let spans = common::Spans::default();
+    let sdk = hermetic("logs-log-bridge")
+        .without_console_log()
+        .with_extra_log_sink(extra.clone())
+        .with_log_exporter(otlp.clone())
+        .with_span_exporter(spans.clone())
+        .build()
+        .expect("SDK");
+
+    let _ = tracing_log::LogTracer::init();
+    traced(&sdk, || {
+        log::info!(target: "my_service::bridge_mod", "hello from log crate");
+        let _span = tracing::info_span!("log.sqlx.guard").entered();
+        log::error!(target: "sqlx::explain", "EXPLAIN SELECT 'bridged-secret'");
+    });
+    sdk.force_flush().expect("flush");
+
+    let guard_span = spans.named("log.sqlx.guard");
+    assert!(
+        guard_span.events.events.is_empty(),
+        "log-bridged sqlx::explain must not reach span events: {:?}",
+        guard_span.events.events
+    );
+    assert!(
+        !matches!(
+            guard_span.status,
+            opentelemetry::trace::Status::Error { .. }
+        ),
+        "log-bridged sqlx::explain must not mark span error: {:?}",
+        guard_span.status
+    );
+
+    let recs = extra.records();
+    let rec = recs
+        .iter()
+        .find(|r| r.message() == "hello from log crate")
+        .unwrap_or_else(|| panic!("missing bridged log record: {recs:?}"));
+    assert_eq!(rec.target(), "my_service::bridge_mod");
+    for synthetic in ["log.target", "log.module_path", "log.file", "log.line"] {
+        assert!(
+            rec.attr(synthetic).is_none(),
+            "synthetic field {synthetic} leaked into record: {rec:?}"
+        );
+    }
+
+    let otlp_recs = otlp.records();
+    let otlp_rec = otlp_recs
+        .iter()
+        .find(|r| r.body() == Some(&AnyValue::from("hello from log crate")))
+        .unwrap_or_else(|| panic!("missing bridged OTLP record: {otlp_recs:?}"));
+    assert_eq!(
+        otlp_rec.target().map(AsRef::as_ref),
+        Some("my_service::bridge_mod")
+    );
+    assert!(
+        otlp_attr(otlp_rec, "code.file.path").is_some(),
+        "expected normalized code.file.path"
+    );
+    assert!(
+        otlp_attr(otlp_rec, "code.line.number").is_some(),
+        "expected normalized code.line.number"
+    );
+    for synthetic in ["log.target", "log.module_path", "log.file", "log.line"] {
+        assert!(
+            otlp_attr(otlp_rec, synthetic).is_none(),
+            "synthetic field {synthetic} leaked into OTLP record"
+        );
+    }
+}

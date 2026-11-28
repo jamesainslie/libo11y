@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "libo11y-agent-examples"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libo11y = { path = "../../../rust/libo11y" }
+libo11y-http = { path = "../../../rust/libo11y-http", features = ["axum"] }
+tracing = "0.1"
+
+[dev-dependencies]
+libo11y-test = { path = "../../../rust/libo11y-test" }

@@ -55,7 +55,11 @@ test("the resource, the gate, the exporters over the delivery, SHA-1 and UUIDs",
   platform.buildExporters({} as Parameters<typeof platform.buildExporters>[0]);
   assert.equal(calls[0]?.[1], delivery);
   assert.equal(calls[0]?.[2], endpoints);
-  assert.deepEqual(calls[0]?.[3] as ExporterOptions | undefined, undefined);
+  assert.deepEqual(
+    calls[0]?.[3] as ExporterOptions | undefined,
+    { gate },
+    "the gate sets the metric consent boundary",
+  );
   const digest = await platform.sha1(new TextEncoder().encode("abc"));
   assert.equal(Buffer.from(digest).toString("hex"), "a9993e364706816aba3e25717850c26c9cd0d89d");
   assert.equal(platform.randomUUID(), "01010101-0101-4101-8101-010101010101");

@@ -48,6 +48,9 @@ struct ServerConfig {
     public_endpoint: bool,
     canonical_line: bool,
     server_timing: bool,
+    /// `url.scheme` for a request target that names no scheme: `http`, or
+    /// `https` after [`ServerLayer::with_tls`].
+    default_scheme: &'static str,
     operation_name: Option<String>,
     filters: Vec<RequestFilter>,
     route_extractor: Option<RouteExtractor>,
@@ -91,6 +94,7 @@ impl fmt::Debug for ServerLayer {
             .field("public_endpoint", &self.config.public_endpoint)
             .field("canonical_line", &self.config.canonical_line)
             .field("server_timing", &self.config.server_timing)
+            .field("default_scheme", &self.config.default_scheme)
             .field("operation_name", &self.config.operation_name)
             .field("filters", &self.config.filters.len())
             .field(
@@ -119,6 +123,7 @@ impl ServerLayer {
                 public_endpoint: false,
                 canonical_line: false,
                 server_timing: false,
+                default_scheme: "http",
                 operation_name: None,
                 filters: Vec::new(),
                 route_extractor: None,
@@ -195,6 +200,22 @@ impl ServerLayer {
     #[must_use]
     pub fn with_server_timing(mut self) -> Self {
         Arc::make_mut(&mut self.config).server_timing = true;
+        self
+    }
+
+    /// Declares that the wrapped server terminates TLS, so requests whose
+    /// target carries no scheme report `url.scheme` `https` and default
+    /// `server.port` 443 instead of `http` and 80.
+    ///
+    /// An HTTP/1.1 request in origin form (`GET /users` with a `Host`
+    /// header) names no scheme, and the Tower service cannot see whether its
+    /// connection was TLS. Call this on a layer that serves an HTTPS
+    /// listener. A request target that names its own scheme, such as an
+    /// HTTP/2 `:scheme` pseudo-header or an absolute-form target, keeps
+    /// reporting that scheme, clamped to `http` or `https`.
+    #[must_use]
+    pub fn with_tls(mut self) -> Self {
+        Arc::make_mut(&mut self.config).default_scheme = "https";
         self
     }
 
@@ -342,7 +363,11 @@ impl RequestState {
             config.operation_name.as_deref(),
         );
 
-        let scheme = extract_scheme(parts);
+        let scheme = if parts.uri.scheme().is_none() {
+            config.default_scheme.to_owned()
+        } else {
+            extract_scheme(parts)
+        };
         let attrs = build_server_start_attrs(
             parts,
             method_normalized,

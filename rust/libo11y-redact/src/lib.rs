@@ -108,10 +108,14 @@
 //! and the derived impls apply exactly when every such field type has one.
 //! `Secret<T>` and `PhantomData<T>` satisfy the bound for any `T`. A
 //! redacted or omitted field is never rendered and adds no bound. A field
-//! whose type names the deriving type itself, such as
-//! `Option<Box<Node<T>>>` or `Vec<Self>`, adds no bound either, so a
-//! recursive generic type derives without overflowing the trait solver,
-//! and the field renders through the impl being derived.
+//! whose type directly names the deriving type itself (bare or module-qualified
+//! via `self::Node<T>`, `crate::...::Node<T>`, `super::...::Node<T>`, or
+//! `Self`) adds no self-bound, so direct recursive generic types derive
+//! without overflowing the trait solver while still bounding sibling type
+//! parameters. Detection is syntactic: avoid giving a field a distinct
+//! `crate::other::Node<T>` type with the same name as the deriving type, and
+//! implement `Redact` manually for type-alias or mutually recursive generic
+//! types.
 //!
 //! Each derived value, collection and pointer counts one level of
 //! nesting, and past 32 levels the rest renders `REDACTED` instead of

@@ -1,6 +1,7 @@
 /**
  * The consent gate.
  */
+import type { RecordingGate } from "@libo11y/core";
 import { diag } from "@opentelemetry/api";
 import type {
   Consent,
@@ -10,6 +11,13 @@ import type {
   PrivacySignalSource,
 } from "../contracts/consent.ts";
 import { privacySignalDenies } from "./privacy-signals.ts";
+
+const recordingGates = new WeakMap<Consent, RecordingGate>();
+
+/** The effective recording gate for a consent created by this module. */
+export function recordingGateOf(consent: Consent): RecordingGate | undefined {
+  return recordingGates.get(consent);
+}
 
 // defaultNavigator is globalThis.navigator, or undefined where the runtime has none.
 function defaultNavigator(): PrivacySignalSource | undefined {
@@ -108,7 +116,7 @@ export function createConsentController(opts: ConsentControllerOptions = {}): Co
     subscribe: (listener) => subscribeTo(stateListeners, listener),
   };
 
-  return {
+  const controller: ConsentController = {
     consent,
     recording: open,
     subscribe: (listener) => subscribeTo(gateListeners, listener),
@@ -120,4 +128,6 @@ export function createConsentController(opts: ConsentControllerOptions = {}): Co
       };
     },
   };
+  recordingGates.set(consent, controller);
+  return controller;
 }

@@ -3,7 +3,9 @@
 //! [`sanitize`] strips comments, replaces string, numeric, hex, bit, and
 //! dollar-quoted literals with `?`, and collapses repeated `IN (?, ?, ...)`
 //! lists so statements can be recorded as `db.query.text` without leaking
-//! values. [`summarize`] extracts bounded `db.operation.name` and
+//! values. It fails closed, reporting [`Sanitized::safe`] `false`, when a
+//! statement's literal or comment boundaries depend on server settings or
+//! version. [`summarize`] extracts bounded `db.operation.name` and
 //! `db.collection.name` values from sanitized SQL text.
 //!
 //! Ported from Go's `go/o11ysql/internal/sqltext`, with `IN (?, ?, ...)` list
@@ -31,13 +33,13 @@ pub enum Dialect {
     /// because `SQLite` falls back to string semantics when `"..."` matches no
     /// column.
     Sqlite,
-    /// `MySQL`: `"..."` quotes a string, backslash escapes the next byte inside
-    /// strings, `#` and `--` followed by whitespace start comments, `/*! ... */`
-    /// versioned comment bodies are lexed as SQL, and block comments do not
-    /// nest.
+    /// `MySQL`: `"..."` quotes a string, `#` and `--` followed by whitespace
+    /// start comments, and block comments do not nest. A backslash-escaped
+    /// quote and a `/*! ... */` or `/*M! ... */` versioned comment fail closed
+    /// (see [`sanitize`]), because their meaning depends on server mode and
+    /// version.
     Mysql,
-    /// `MariaDB`: same lexical rules as [`Dialect::Mysql`], including
-    /// `/*M! ... */` versioned comments.
+    /// `MariaDB`: same lexical rules as [`Dialect::Mysql`].
     Mariadb,
     /// Any other SQL database (for example `other_sql`, `microsoft.sql_server`,
     /// or `oracle.db`).
@@ -64,9 +66,9 @@ impl Dialect {
     /// Reports whether this dialect has a lexer that [`sanitize`] uses to
     /// strip literals, so instrumentation records `db.query.text` for it.
     ///
-    /// The lexer follows each server's default settings. Some server
-    /// settings change what counts as a literal, and under them part of a
-    /// value can be kept. See [`sanitize`] for the list.
+    /// The lexer follows each server's default settings and fails closed on
+    /// constructs whose meaning depends on server settings or version. See
+    /// [`sanitize`] for the list and its remaining limits.
     #[must_use]
     pub const fn supports_query_text(self) -> bool {
         matches!(
@@ -88,27 +90,54 @@ pub struct Summary {
     pub collection: String,
 }
 
+/// The result of [`sanitize`]: the sanitized statement text and whether it
+/// is unambiguous for the dialect it was lexed under.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use]
+pub struct Sanitized {
+    /// The statement with every literal replaced by `?` and every comment by
+    /// one space. When [`safe`](Self::safe) is `false`, the text ends at the
+    /// ambiguous construct, which is replaced by a single `?` or space.
+    pub text: String,
+    /// `false` when the statement contains a construct whose literal or
+    /// comment boundaries depend on server settings or version that
+    /// [`sanitize`] cannot observe. Callers must then omit `db.query.text`.
+    pub safe: bool,
+}
+
 /// Replaces every string, numeric, and dollar-quoted literal in `query` with
 /// `?`, replaces every comment with a single space, and collapses repeated
 /// `IN (?, ?, ...)` placeholder lists to `IN (?)`.
 ///
-/// The output is never longer than `query` in bytes.
+/// The output text is never longer than `query` in bytes.
+///
+/// # Fail-closed constructs
+///
+/// When `query` contains a construct whose literal or comment boundaries
+/// depend on server settings or version that `sanitize` cannot observe, it
+/// fails closed: it replaces the rest of the statement from that construct
+/// onward and returns [`Sanitized::safe`] `false`, so callers omit
+/// `db.query.text`. This covers:
+///
+/// - an odd run of backslashes before a closing quote in a plain
+///   `PostgreSQL` `'...'` string (read the other way when
+///   `standard_conforming_strings` is off) or in a `MySQL` `'...'` or `"..."`
+///   string (read the other way under `NO_BACKSLASH_ESCAPES` or
+///   `ANSI_QUOTES`);
+/// - a `MySQL` `/*! ... */` or `MariaDB` `/*M! ... */` versioned comment,
+///   whose body is run as SQL or skipped as a comment depending on the
+///   server version.
+///
+/// `PostgreSQL` `E'...'` strings always use backslash escapes, so they stay
+/// safe. `IN (?, ?, ...)` lists are collapsed only in safe text.
 ///
 /// # Limits
 ///
-/// Server settings that `sanitize` cannot see can change what counts as a
-/// literal, and under them part of a value can be kept:
+/// Some server settings still change what counts as a literal without a
+/// construct `sanitize` can detect:
 ///
-/// - `PostgreSQL` with `standard_conforming_strings` off, and `MySQL` with
-///   `NO_BACKSLASH_ESCAPES`, read a backslash in `'...'` the other way.
-/// - `MySQL` with `ANSI_QUOTES` reads `"..."` as an identifier, in which a
-///   backslash is an ordinary character.
 /// - A `MySQL` connection in a multibyte character set such as GBK, SJIS, or
 ///   Big5 can read a backslash byte as half of a character.
-/// - `MySQL` skips a `/*!NNNNN ... */` body when its own version is lower
-///   than `NNNNN`, and `MySQL`, unlike `MariaDB`, skips every `/*M! ... */`
-///   body. [`Dialect::Mysql`] and [`Dialect::Mariadb`] lex both bodies as
-///   SQL, as `MariaDB` does.
 /// - [`Dialect::Mysql`] and [`Dialect::Mariadb`] remove a `/*+ ... */`
 ///   optimizer hint as a comment that ends at the first `*/`, even inside a
 ///   quoted hint argument.
@@ -116,32 +145,42 @@ pub struct Summary {
 /// Turn `db.query.text` off with
 /// [`DbConfig::without_query_text`](crate::DbConfig::without_query_text)
 /// when a server runs with one of these settings.
-#[must_use]
 #[allow(
     clippy::too_many_lines,
     reason = "single-pass dialect lexer ported directly from Go sqltext.Sanitize"
 )]
-pub fn sanitize(query: &str, dialect: Dialect) -> String {
+pub fn sanitize(query: &str, dialect: Dialect) -> Sanitized {
     let bytes = query.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mysql = matches!(dialect, Dialect::Mysql | Dialect::Mariadb);
     let sqlite = matches!(dialect, Dialect::Sqlite);
     let pg = !mysql && !sqlite;
-    let mut in_versioned = false;
+    let mut safe = true;
 
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        if c == b'\'' {
-            let (end, _) = skip_quoted(bytes, i, b'\'', mysql);
-            out.push(b'?');
-            i = end;
+        if c == b'\'' || (c == b'"' && mysql) {
+            if pg || mysql {
+                let (end, ambiguous) = skip_quoted_checked(bytes, i, c);
+                out.push(b'?');
+                if ambiguous {
+                    safe = false;
+                    break;
+                }
+                i = end;
+            } else {
+                let (end, _) = skip_quoted(bytes, i, c, false);
+                out.push(b'?');
+                i = end;
+            }
         } else if pg && matches!(c, b'E' | b'e') && next_byte(bytes, i) == b'\'' {
+            // E'...' always uses backslash escapes, so it is never ambiguous.
             let (end, _) = skip_quoted(bytes, i + 1, b'\'', true);
             out.push(b'?');
             i = end;
-        } else if c == b'"' && !pg {
-            let (end, _) = skip_quoted(bytes, i, b'"', mysql);
+        } else if c == b'"' && sqlite {
+            let (end, _) = skip_quoted(bytes, i, b'"', false);
             out.push(b'?');
             i = end;
         } else if c == b'"' || (c == b'`' && !pg) || (c == b'[' && sqlite) {
@@ -160,17 +199,12 @@ pub fn sanitize(query: &str, dialect: Dialect) -> String {
             i = skip_line(bytes, i);
             out.push(b' ');
         } else if c == b'/' && next_byte(bytes, i) == b'*' {
-            if mysql && let Some(end) = skip_versioned_open(bytes, i) {
-                in_versioned = true;
-                i = end;
-            } else {
-                i = skip_block(bytes, i, pg);
+            out.push(b' ');
+            if mysql && is_versioned_comment(bytes, i) {
+                safe = false;
+                break;
             }
-            out.push(b' ');
-        } else if in_versioned && c == b'*' && next_byte(bytes, i) == b'/' {
-            in_versioned = false;
-            i += 2;
-            out.push(b' ');
+            i = skip_block(bytes, i, pg);
         } else if pg && c == b'$' {
             if let Some(end) = skip_dollar_quoted(bytes, i) {
                 out.push(b'?');
@@ -214,14 +248,18 @@ pub fn sanitize(query: &str, dialect: Dialect) -> String {
         Ok(s) => s,
         Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
     };
-    collapse_in_lists(&lexed, dialect)
+    let text = if safe {
+        collapse_in_lists(&lexed, dialect)
+    } else {
+        lexed
+    };
+    Sanitized { text, safe }
 }
 
 /// Sanitizes raw bytes (which may contain invalid UTF-8), replacing any
 /// invalid UTF-8 sequences with `U+FFFD` so the result is always valid UTF-8
 /// for OTLP protobuf string attributes.
-#[must_use]
-pub fn sanitize_lossy(query: &[u8], dialect: Dialect) -> String {
+pub fn sanitize_lossy(query: &[u8], dialect: Dialect) -> Sanitized {
     let text = String::from_utf8_lossy(query);
     sanitize(&text, dialect)
 }
@@ -339,18 +377,22 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 }
 
 /// Extracts `db.operation.name` and `db.collection.name` from sanitized SQL
-/// text (see [`sanitize`]).
+/// text (see [`sanitize`]) lexed under `dialect`.
 ///
 /// The operation is the upper-cased first token when it is a known SQL
 /// operation keyword (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, etc.). A
 /// statement starting with `WITH` returns an empty [`Summary`]. The collection
 /// is the single table named after `FROM`, `JOIN`, `INTO`, `UPDATE`, or
-/// `TABLE`, unquoted and qualified with its schema when present. It is empty
-/// when the statement names zero or multiple tables, a subquery, a table
-/// function, or a name exceeding [`MAX_COLLECTION_LEN`] bytes, and for `SHOW`.
+/// `TABLE`, unquoted and qualified with its schema when present (including
+/// `SQLite` `[bracket]` identifiers under [`Dialect::Sqlite`]). It is empty
+/// when the statement names zero or multiple tables (including
+/// comma-separated aliased tables such as `FROM users u, orders o`), a
+/// subquery, a table function, or a name exceeding [`MAX_COLLECTION_LEN`]
+/// bytes, and for `SHOW`.
 #[must_use]
-pub fn summarize(sanitized: &str) -> Summary {
-    let toks = tokenize(sanitized);
+pub fn summarize(sanitized: &str, dialect: Dialect) -> Summary {
+    let sqlite = dialect == Dialect::Sqlite;
+    let toks = tokenize(sanitized, sqlite);
     let Some(first_tok) = toks.first() else {
         return Summary::default();
     };
@@ -358,11 +400,12 @@ pub fn summarize(sanitized: &str) -> Summary {
     if !is_known_operation(&operation) {
         return Summary::default();
     }
+    let no_collection = |operation: String| Summary {
+        operation,
+        collection: String::new(),
+    };
     if operation == "SHOW" {
-        return Summary {
-            operation,
-            collection: String::new(),
-        };
+        return no_collection(operation);
     }
 
     let mut collection = String::new();
@@ -402,30 +445,19 @@ pub fn summarize(sanitized: &str) -> Summary {
         while j < toks.len() && is_table_modifier(toks[j]) {
             j += 1;
         }
-        if j >= toks.len() || !is_name(toks[j]) {
-            return Summary {
-                operation,
-                collection: String::new(),
-            };
+        if j >= toks.len() || !is_name(toks[j], sqlite) {
+            return no_collection(operation);
         }
-        if j + 1 < toks.len()
-            && (toks[j + 1] == ","
-                || (toks[j + 1] == "(" && (keyword == "FROM" || keyword == "JOIN")))
-        {
-            return Summary {
-                operation,
-                collection: String::new(),
-            };
+        let (after, multi) = check_table_follower(&keyword, &toks, j, sqlite);
+        if multi {
+            return no_collection(operation);
         }
-        let name = unquote_name(toks[j]);
+        let name = unquote_name(toks[j], sqlite);
         if !collection.is_empty() && collection != name {
-            return Summary {
-                operation,
-                collection: String::new(),
-            };
+            return no_collection(operation);
         }
         collection = name;
-        k += 1;
+        k = after.max(k + 1);
     }
 
     if collection.len() > MAX_COLLECTION_LEN {
@@ -435,6 +467,89 @@ pub fn summarize(sanitized: &str) -> Summary {
         operation,
         collection,
     }
+}
+
+/// Inspects the tokens after the table name at `toks[j]` for a table-list
+/// comma (directly or after an optional alias and column alias list) or a
+/// table-function call.
+///
+/// Returns the index past any skipped alias tokens (so [`summarize`] stays
+/// linear) and whether the table belongs to a multi-table list or a table
+/// function.
+fn check_table_follower(keyword: &str, toks: &[&str], j: usize, sqlite: bool) -> (usize, bool) {
+    let mut next = j + 1;
+    if next >= toks.len() {
+        return (next, false);
+    }
+    let from_or_join = keyword == "FROM" || keyword == "JOIN";
+    if toks[next] == "," {
+        return (next, true);
+    }
+    if toks[next] == "(" && from_or_join {
+        return (next, true);
+    }
+    if !from_or_join && keyword != "UPDATE" {
+        return (next, false);
+    }
+    if toks[next].eq_ignore_ascii_case("AS") {
+        if next + 1 >= toks.len() || !is_name(toks[next + 1], sqlite) {
+            return (next, false);
+        }
+        next += 2;
+    } else if is_name(toks[next], sqlite) && !is_clause_keyword(toks[next]) {
+        next += 1;
+    } else {
+        return (next, false);
+    }
+    if next < toks.len() && toks[next] == "(" && from_or_join {
+        // Skip an optional flat column alias list: FROM users u(a, b), orders o
+        let mut close = next + 1;
+        while close < toks.len() && toks[close] != ")" && toks[close] != "(" {
+            close += 1;
+        }
+        if close < toks.len() && toks[close] == ")" {
+            next = close + 1;
+        }
+    }
+    (next, next < toks.len() && toks[next] == ",")
+}
+
+/// Reports whether `tok` is a SQL clause keyword that cannot serve as an
+/// implicit (un-`AS`'d) table alias after a table name.
+fn is_clause_keyword(tok: &str) -> bool {
+    const CLAUSE_KEYWORDS: &[&str] = &[
+        "WHERE",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "NATURAL",
+        "OUTER",
+        "ON",
+        "USING",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "FOR",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "SET",
+        "VALUES",
+        "SELECT",
+        "RETURNING",
+        "WINDOW",
+        "INTO",
+        "FROM",
+    ];
+    CLAUSE_KEYWORDS
+        .iter()
+        .any(|kw| tok.eq_ignore_ascii_case(kw))
 }
 
 fn is_known_operation(op: &str) -> bool {
@@ -509,8 +624,12 @@ fn skip_if_exists(toks: &[&str], mut j: usize) -> usize {
     toks.len()
 }
 
-fn unquote_name(tok: &str) -> String {
-    if !tok.contains(['"', '`']) {
+/// Removes the quotes around each part of a possibly qualified name and turns
+/// each doubled quote inside them back into one. With `sqlite` set, `SQLite`
+/// `[bracket]` identifiers are unquoted too.
+fn unquote_name(tok: &str, sqlite: bool) -> String {
+    let quoted = tok.contains(['"', '`']) || (sqlite && tok.contains('['));
+    if !quoted {
         return tok.to_owned();
     }
     let bytes = tok.as_bytes();
@@ -518,6 +637,17 @@ fn unquote_name(tok: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let q = bytes[i];
+        if q == b'[' && sqlite {
+            let (end, closed) = skip_quoted_name(bytes, i);
+            let inner = if closed {
+                &tok[i + 1..end - 1]
+            } else {
+                &tok[i + 1..end]
+            };
+            out.push_str(inner);
+            i = end;
+            continue;
+        }
         if q != b'"' && q != b'`' {
             let ch = tok[i..].chars().next();
             if let Some(ch) = ch {
@@ -543,7 +673,9 @@ fn unquote_name(tok: &str) -> String {
     out
 }
 
-fn tokenize(s: &str) -> Vec<&str> {
+/// Splits sanitized SQL into names (possibly qualified and quoted) and single
+/// punctuation characters, dropping whitespace.
+fn tokenize(s: &str, sqlite: bool) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut toks = Vec::new();
     let mut i = 0;
@@ -551,8 +683,8 @@ fn tokenize(s: &str) -> Vec<&str> {
         let c = bytes[i];
         if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
             i += 1;
-        } else if is_name_start(c) {
-            let end = skip_name(bytes, i);
+        } else if is_name_start(c, sqlite) {
+            let end = skip_name(bytes, i, sqlite);
             toks.push(&s[i..end]);
             i = end;
         } else {
@@ -564,15 +696,18 @@ fn tokenize(s: &str) -> Vec<&str> {
     toks
 }
 
-fn skip_name(s: &[u8], mut i: usize) -> usize {
+/// Returns the end of a possibly qualified, possibly quoted name that starts
+/// at `s[i]`, such as `users`, `"Users"`, `public."Users"`, or `SQLite`'s
+/// `[users]`.
+fn skip_name(s: &[u8], mut i: usize, sqlite: bool) -> usize {
     loop {
-        if matches!(s[i], b'"' | b'`') {
-            let (end, _) = skip_quoted(s, i, s[i], false);
+        if matches!(s[i], b'"' | b'`') || (sqlite && s[i] == b'[') {
+            let (end, _) = skip_quoted_name(s, i);
             i = end;
         } else {
             i = skip_ident(s, i);
         }
-        if i + 1 < s.len() && s[i] == b'.' && is_name_start(s[i + 1]) {
+        if i + 1 < s.len() && s[i] == b'.' && is_name_start(s[i + 1], sqlite) {
             i += 1;
             continue;
         }
@@ -580,12 +715,14 @@ fn skip_name(s: &[u8], mut i: usize) -> usize {
     }
 }
 
-fn is_name(tok: &str) -> bool {
-    tok.as_bytes().first().is_some_and(|&c| is_name_start(c))
+fn is_name(tok: &str, sqlite: bool) -> bool {
+    tok.as_bytes()
+        .first()
+        .is_some_and(|&c| is_name_start(c, sqlite))
 }
 
-fn is_name_start(c: u8) -> bool {
-    is_ident_start(c) || c == b'"' || c == b'`'
+fn is_name_start(c: u8, sqlite: bool) -> bool {
+    is_ident_start(c) || c == b'"' || c == b'`' || (sqlite && c == b'[')
 }
 
 fn is_ident_start(c: u8) -> bool {
@@ -647,6 +784,39 @@ fn skip_quoted(s: &[u8], i: usize, quote: u8, backslash: bool) -> (usize, bool) 
     (s.len(), false)
 }
 
+/// Scans a quoted string where server configuration (`PostgreSQL`
+/// `standard_conforming_strings=off`, `MySQL` `NO_BACKSLASH_ESCAPES` or
+/// `ANSI_QUOTES`) decides whether a backslash escapes the closing quote.
+///
+/// Returns the index just past the string and whether it is ambiguous: when
+/// an odd run of backslashes immediately precedes `quote`, the two server
+/// modes disagree on whether the string ended, so the scan fails closed with
+/// `(s.len(), true)`. An unterminated string ends at the end of `s`.
+fn skip_quoted_checked(s: &[u8], i: usize, quote: u8) -> (usize, bool) {
+    let mut slashes = 0usize;
+    let mut j = i + 1;
+    while j < s.len() {
+        let b = s[j];
+        if b == b'\\' {
+            slashes += 1;
+        } else if b == quote {
+            if slashes % 2 == 1 {
+                return (s.len(), true);
+            }
+            if j + 1 < s.len() && s[j + 1] == quote {
+                j += 2;
+                slashes = 0;
+                continue;
+            }
+            return (j + 1, false);
+        } else {
+            slashes = 0;
+        }
+        j += 1;
+    }
+    (s.len(), false)
+}
+
 fn skip_quoted_name(s: &[u8], i: usize) -> (usize, bool) {
     if s[i] != b'[' {
         return skip_quoted(s, i, s[i], false);
@@ -688,15 +858,14 @@ fn skip_block(s: &[u8], i: usize, nested: bool) -> usize {
     s.len()
 }
 
-fn skip_versioned_open(s: &[u8], i: usize) -> Option<usize> {
+/// Reports whether `s[i]` opens a `MySQL` `/*!` or a `MariaDB` `/*M!`
+/// versioned comment.
+fn is_versioned_comment(s: &[u8], i: usize) -> bool {
     let mut j = i + 2;
     if j < s.len() && s[j] == b'M' {
         j += 1;
     }
-    if j >= s.len() || s[j] != b'!' {
-        return None;
-    }
-    Some(skip_digits(s, j + 1))
+    j < s.len() && s[j] == b'!'
 }
 
 fn skip_dollar_quoted(s: &[u8], i: usize) -> Option<usize> {
@@ -794,107 +963,166 @@ mod tests {
                 "SELECT * FROM users WHERE email = 'a@example.com' AND age > 30",
                 "SELECT * FROM users WHERE email = ? AND age > ?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "doubled quote and exponent",
                 "INSERT INTO t (a, b) VALUES ('it''s', 3.5e-2)",
                 "INSERT INTO t (a, b) VALUES (?, ?)",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "quoted identifiers and placeholders kept",
                 r#"SELECT "Name" FROM "Users" WHERE id = $1 AND x = ?"#,
                 r#"SELECT "Name" FROM "Users" WHERE id = $1 AND x = ?"#,
                 Dialect::Postgres,
+                true,
             ),
             (
                 "mysql double quotes are strings",
+                r#"SELECT * FROM t WHERE a = "secret" AND b = 'it''s'"#,
+                "SELECT * FROM t WHERE a = ? AND b = ?",
+                Dialect::Mysql,
+                true,
+            ),
+            (
+                "mysql backslash quote fails closed",
                 r#"SELECT * FROM t WHERE a = "secret" AND b = 'x\'y'"#,
                 "SELECT * FROM t WHERE a = ? AND b = ?",
                 Dialect::Mysql,
+                false,
             ),
             (
                 "mysql backticks kept",
                 "SELECT `order` FROM `t`",
                 "SELECT `order` FROM `t`",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "comments removed",
                 "SELECT 1 -- token=abc\nFROM t /* pw */",
                 "SELECT ?  \nFROM t  ",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "mysql hash comment",
                 "SELECT 1 # pw\nFROM t",
                 "SELECT ?  \nFROM t",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "dollar quoting",
                 "SELECT $tag$ secret $tag$, $$x$$, $2",
                 "SELECT ?, ?, $2",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "hex and leading dot",
                 "SELECT 0xFF, .5, t1.c2 FROM t1",
                 "SELECT ?, ?, t1.c2 FROM t1",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "unterminated string",
                 "SELECT 'abc",
                 "SELECT ?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "unterminated comment",
                 "SELECT a /* secret",
                 "SELECT a  ",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "named placeholders kept, colon digits are numbers",
                 "SELECT * FROM t WHERE id = :1 AND name = :name AND p = @p1",
                 "SELECT * FROM t WHERE id = :? AND name = :name AND p = @p1",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "array slices and times",
                 "SELECT data[1:5], data[:5] FROM t WHERE a = 12:34",
                 "SELECT data[?:?], data[:?] FROM t WHERE a = ?:?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "mysql colon digits are numbers",
                 "SELECT * FROM t WHERE a = 12:34 AND b = :5",
                 "SELECT * FROM t WHERE a = ?:? AND b = :?",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "sqlite colon digits are parameters",
                 "SELECT * FROM t WHERE b = :5",
                 "SELECT * FROM t WHERE b = :5",
                 Dialect::Sqlite,
+                true,
             ),
             (
-                "standard backslash is literal",
+                "standard backslash before quote fails closed",
                 r"SELECT 'C:\' FROM t",
+                "SELECT ?",
+                Dialect::Postgres,
+                false,
+            ),
+            (
+                "standard odd backslashes before quote fails closed",
+                r"SELECT 'C:\\\' FROM t",
+                "SELECT ?",
+                Dialect::Postgres,
+                false,
+            ),
+            (
+                "standard backslash before doubled quote fails closed",
+                r"SELECT 'a\''b' FROM t",
+                "SELECT ?",
+                Dialect::Postgres,
+                false,
+            ),
+            (
+                "standard backslash not before quote is safe",
+                r"SELECT 'C:\dir\file' FROM t",
                 "SELECT ? FROM t",
                 Dialect::Postgres,
+                true,
+            ),
+            (
+                "standard even backslashes before quote is safe",
+                r"SELECT 'C:\\' FROM t",
+                "SELECT ? FROM t",
+                Dialect::Postgres,
+                true,
             ),
             (
                 "unicode identifier",
                 "SELECT * FROM café WHERE x = 'é'",
                 "SELECT * FROM café WHERE x = ?",
                 Dialect::Postgres,
+                true,
             ),
         ];
 
-        for (name, input, want, dialect) in cases {
-            assert_eq!(sanitize(input, dialect), want, "{name}");
+        for (name, input, want, dialect, safe) in cases {
+            assert_eq!(
+                sanitize(input, dialect),
+                Sanitized {
+                    text: want.to_owned(),
+                    safe,
+                },
+                "{name}"
+            );
         }
     }
 
@@ -908,264 +1136,314 @@ mod tests {
                 r"SELECT E'it\'s secret', e'a\\' FROM t",
                 "SELECT ?, ? FROM t",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "escape string with doubled quote",
                 "SELECT E'it''s secret' FROM t",
                 "SELECT ? FROM t",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "unterminated escape string",
                 r"SELECT E'secret\'",
                 "SELECT ?",
                 Dialect::Postgres,
+                true,
             ),
             (
-                "e prefix only escapes in standard",
+                "e prefix in mysql with backslash quote fails closed",
                 r"SELECT e'a\'b'",
                 "SELECT e?",
                 Dialect::Mysql,
+                false,
             ),
             (
                 "nested block comment",
                 "SELECT a /* x /* y */ secret */ FROM t",
                 "SELECT a   FROM t",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "unterminated nested comment",
                 "SELECT a /* x /* y */ secret",
                 "SELECT a  ",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "mysql comments do not nest",
                 "SELECT a /* x /* y */ FROM t",
                 "SELECT a   FROM t",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "line comment at end",
                 "SELECT a -- secret",
                 "SELECT a  ",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "numeric forms",
                 "SELECT 1_000_000, 0b1010, 0o17, 0x1F_FF, 1.5e+10, 12abc, 1., 1e5",
                 "SELECT ?, ?, ?, ?, ?, ?, ?, ?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "negative number",
                 "SELECT * FROM t WHERE a = -5",
                 "SELECT * FROM t WHERE a = -?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "casts kept",
                 "SELECT '1'::int, $1::text",
                 "SELECT ?::int, $1::text",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "unterminated quoted identifier",
                 r#"SELECT "abc 'secret'"#,
                 "SELECT ?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "unterminated backtick identifier",
                 "SELECT `abc 'secret'",
                 "SELECT ?",
                 Dialect::Mysql,
+                true,
             ),
             (
-                "mysql escaped double quote",
+                "mysql escaped double quote fails closed",
                 r#"SELECT "a\"secret" FROM t"#,
-                "SELECT ? FROM t",
+                "SELECT ?",
                 Dialect::Mysql,
+                false,
             ),
             (
                 "mysql doubled quote",
                 "SELECT 'it''s secret' FROM t",
                 "SELECT ? FROM t",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "mysql trailing backslash",
                 r"SELECT 'abc\",
                 "SELECT ?",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "unterminated dollar quote",
                 "SELECT $$secret",
                 "SELECT ?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "dollar tags must match",
                 "SELECT $a$ x $b$ secret $a$ FROM t",
                 "SELECT ? FROM t",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "string prefixes",
                 "SELECT X'FF', B'01', N'abc', _utf8mb4'abc'",
                 "SELECT X?, B?, N?, _utf8mb4?",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "comment markers inside strings",
                 "SELECT '-- x', '/* y', $$ */ $$ FROM t",
                 "SELECT ?, ?, ? FROM t",
                 Dialect::Postgres,
+                true,
             ),
-            ("empty", "", "", Dialect::Postgres),
+            ("empty", "", "", Dialect::Postgres, true),
             (
                 "dollar inside identifier",
                 "SELECT a$b$, 'q', $b$ SECRET $b$",
                 "SELECT a$b$, ?, ?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "mysql has no dollar quoting",
                 "SELECT a$t$b, 'x $t$ SECRET'",
                 "SELECT a$t$b, ?",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "mysql dollar starts identifier",
                 "SELECT $$x$$ FROM t",
                 "SELECT $$x$$ FROM t",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "number before dollar quote",
                 "SELECT 1$t$ SECRET $t$",
                 "SELECT ??",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "number before escape string",
                 r"SELECT 1E'\'SECRET'",
                 "SELECT ??",
                 Dialect::Postgres,
+                true,
             ),
             (
-                "hex digit e before string",
+                "hex digit e before string with backslash fails closed",
                 r"SELECT 0x1E'C:\', 'SECRET'",
-                "SELECT ??, ?",
+                "SELECT ??",
                 Dialect::Postgres,
+                false,
             ),
             (
                 "backtick is an operator in standard",
                 "SELECT a ` 'SECRET' ` b",
                 "SELECT a ` ? ` b",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "hash is an operator in standard",
                 "SELECT a # 'SECRET'",
                 "SELECT a # ?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "nested comment ends after inner close",
                 "SELECT /* /* */ ' */ 'SECRET'",
                 "SELECT   ?",
                 Dialect::Postgres,
+                true,
             ),
             (
                 "mysql double minus before string",
                 "SELECT a--'x\nSECRET'",
                 "SELECT a--?",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "mysql double minus tab comment",
                 "SELECT a --\tx\nFROM t",
                 "SELECT a  \nFROM t",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "mysql double minus at end",
                 "SELECT a --",
                 "SELECT a  ",
                 Dialect::Mysql,
+                true,
             ),
             (
-                "mysql versioned comment",
+                "mysql versioned comment fails closed",
                 "SELECT /*!50000 'a*/SECRET' */ 1",
-                "SELECT   ?   ?",
+                "SELECT  ",
                 Dialect::Mysql,
+                false,
             ),
             (
-                "mariadb versioned comment",
+                "mariadb versioned comment fails closed",
                 "SELECT /*M!100100 'a*/SECRET' */ 1",
-                "SELECT   ?   ?",
+                "SELECT  ",
                 Dialect::Mariadb,
+                false,
             ),
             (
                 "mysql hint is a comment",
                 "SELECT /*+ BKA(t) */ a FROM t",
                 "SELECT   a FROM t",
                 Dialect::Mysql,
+                true,
             ),
             (
                 "sqlite comments do not nest",
                 "SELECT /* /* */ 'x */ SECRET'",
                 "SELECT   ?",
                 Dialect::Sqlite,
+                true,
             ),
             (
                 "sqlite bracket identifier",
                 "SELECT [O'Brien] FROM t WHERE a = 'SECRET'",
                 "SELECT [O'Brien] FROM t WHERE a = ?",
                 Dialect::Sqlite,
+                true,
             ),
             (
                 "sqlite unterminated bracket",
                 "SELECT [abc 'SECRET'",
                 "SELECT ?",
                 Dialect::Sqlite,
+                true,
             ),
             (
                 "sqlite has no escape strings",
                 r"SELECT e'C:\', 'SECRET'",
                 "SELECT e?, ?",
                 Dialect::Sqlite,
+                true,
             ),
             (
                 "sqlite double quotes may be strings",
                 r#"SELECT * FROM t WHERE name = "bob""#,
                 "SELECT * FROM t WHERE name = ?",
                 Dialect::Sqlite,
+                true,
             ),
             (
                 "sqlite backticks kept",
                 "SELECT `order` FROM t",
                 "SELECT `order` FROM t",
                 Dialect::Sqlite,
+                true,
             ),
             (
                 "sqlite parameters",
                 "SELECT $p$, 'a $p$ SECRET', ?1, :a, @b, #c, $d::e, $f(SECRET)",
                 "SELECT $p$, ?, ?1, :a, @b, #c, $d::e, ?",
                 Dialect::Sqlite,
+                true,
             ),
             (
                 "sqlite numbers",
                 "SELECT 1_000, 0x1F, .5e3",
                 "SELECT ?, ?, ?",
                 Dialect::Sqlite,
+                true,
             ),
         ];
 
-        for (name, input, want, dialect) in cases {
-            assert_eq!(sanitize(input, dialect), want, "{name}");
+        for (name, input, want, dialect, safe) in cases {
+            assert_eq!(
+                sanitize(input, dialect),
+                Sanitized {
+                    text: want.to_owned(),
+                    safe,
+                },
+                "{name}"
+            );
         }
     }
 
@@ -1175,43 +1453,46 @@ mod tests {
             sanitize(
                 "SELECT * FROM users WHERE id IN (1, 2, 3, 4)",
                 Dialect::Postgres
-            ),
+            )
+            .text,
             "SELECT * FROM users WHERE id IN (?)"
         );
         assert_eq!(
             sanitize(
                 "SELECT * FROM users WHERE email not in ('a', 'b', 'c')",
                 Dialect::Sqlite
-            ),
+            )
+            .text,
             "SELECT * FROM users WHERE email not in (?)"
         );
         assert_eq!(
-            sanitize("SELECT * FROM users WHERE id IN (?, ?, ?)", Dialect::Mysql),
+            sanitize("SELECT * FROM users WHERE id IN (?, ?, ?)", Dialect::Mysql).text,
             "SELECT * FROM users WHERE id IN (?)"
         );
         // Single-element IN, non-IN tuples, subqueries, and function names ending in `in` stay intact.
         assert_eq!(
-            sanitize("SELECT * FROM users WHERE id IN (1)", Dialect::Postgres),
+            sanitize("SELECT * FROM users WHERE id IN (1)", Dialect::Postgres).text,
             "SELECT * FROM users WHERE id IN (?)"
         );
         assert_eq!(
-            sanitize("INSERT INTO t (a, b) VALUES (1, 2)", Dialect::Postgres),
+            sanitize("INSERT INTO t (a, b) VALUES (1, 2)", Dialect::Postgres).text,
             "INSERT INTO t (a, b) VALUES (?, ?)"
         );
         assert_eq!(
             sanitize(
                 "SELECT * FROM t WHERE id IN (SELECT id FROM u)",
                 Dialect::Postgres
-            ),
+            )
+            .text,
             "SELECT * FROM t WHERE id IN (SELECT id FROM u)"
         );
         assert_eq!(
-            sanitize("SELECT foo_in(1, 2) FROM t", Dialect::Postgres),
+            sanitize("SELECT foo_in(1, 2) FROM t", Dialect::Postgres).text,
             "SELECT foo_in(?, ?) FROM t"
         );
         // SQLite numbered placeholders inside IN are preserved.
         assert_eq!(
-            sanitize("SELECT * FROM t WHERE id IN (?1, ?2)", Dialect::Sqlite),
+            sanitize("SELECT * FROM t WHERE id IN (?1, ?2)", Dialect::Sqlite).text,
             "SELECT * FROM t WHERE id IN (?1, ?2)"
         );
     }
@@ -1253,13 +1534,114 @@ mod tests {
         ];
 
         for (input, op, coll) in cases {
-            let got = summarize(input);
+            let got = summarize(input, Dialect::Postgres);
             assert_eq!(
                 (got.operation.as_str(), got.collection.as_str()),
                 (op, coll),
                 "{input}"
             );
         }
+    }
+
+    // go/o11ysql/internal/sqltext/sqltext_test.go TestSummarize (dialect cases)
+    #[test]
+    fn summarize_aliased_table_lists_and_sqlite_brackets() {
+        let cases = [
+            (
+                "SELECT a.id FROM users a, orders b",
+                "SELECT",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "SELECT a.id FROM users AS a, orders AS b",
+                "SELECT",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "SELECT * FROM users u(id, name), orders o",
+                "SELECT",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "UPDATE users u, orders o SET u.n = ?",
+                "UPDATE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "SELECT * FROM users u WHERE u.id = ?",
+                "SELECT",
+                "users",
+                Dialect::Postgres,
+            ),
+            (
+                "SELECT * FROM [users] WHERE id = ?",
+                "SELECT",
+                "users",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM [main].[user items] WHERE id = ?",
+                "SELECT",
+                "main.user items",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM [users] [u], [orders] [o]",
+                "SELECT",
+                "",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT arr[(SELECT id FROM u)] FROM t",
+                "SELECT",
+                "",
+                Dialect::Postgres,
+            ),
+        ];
+
+        for (input, op, coll, dialect) in cases {
+            let got = summarize(input, dialect);
+            assert_eq!(
+                (got.operation.as_str(), got.collection.as_str()),
+                (op, coll),
+                "{input} ({dialect:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_text_is_not_in_list_collapsed_and_still_summarizes() {
+        let got = sanitize(
+            r"SELECT * FROM users WHERE id IN (1, 2) AND name = 'C:\' AND x = 'SECRET'",
+            Dialect::Postgres,
+        );
+        assert!(!got.safe);
+        assert_eq!(
+            got.text,
+            "SELECT * FROM users WHERE id IN (?, ?) AND name = ?"
+        );
+        let summary = summarize(&got.text, Dialect::Postgres);
+        assert_eq!(summary.operation, "SELECT");
+        assert_eq!(summary.collection, "users");
+    }
+
+    #[test]
+    fn escape_string_backslash_quote_stays_safe() {
+        let got = sanitize(
+            r"SELECT id FROM users WHERE x = E'it\'s secret'",
+            Dialect::Postgres,
+        );
+        assert_eq!(
+            got,
+            Sanitized {
+                text: "SELECT id FROM users WHERE x = ?".to_owned(),
+                safe: true,
+            }
+        );
     }
 
     // go/o11ysql/internal/sqltext/sqltext_test.go TestSummarizeClauses
@@ -1318,7 +1700,7 @@ mod tests {
         ];
 
         for (input, op, coll) in cases {
-            let got = summarize(input);
+            let got = summarize(input, Dialect::Postgres);
             assert_eq!(
                 (got.operation.as_str(), got.collection.as_str()),
                 (op, coll),
@@ -1332,7 +1714,7 @@ mod tests {
     fn summarize_is_linear_on_repeated_table_if() {
         let q = format!("CREATE{} EXISTS t", " TABLE IF".repeat(50_000));
         let start = std::time::Instant::now();
-        let _ = summarize(&q);
+        let _ = summarize(&q, Dialect::Postgres);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
@@ -1358,8 +1740,12 @@ mod tests {
     fn sanitize_lossy_replaces_invalid_utf8() {
         let raw = b"SELECT a\xff FROM t\xfe WHERE b = 'x'";
         let sanitized = sanitize_lossy(raw, Dialect::Postgres);
-        assert_eq!(sanitized, "SELECT a\u{FFFD} FROM t\u{FFFD} WHERE b = ?");
-        let summary = summarize(&sanitized);
+        assert!(sanitized.safe);
+        assert_eq!(
+            sanitized.text,
+            "SELECT a\u{FFFD} FROM t\u{FFFD} WHERE b = ?"
+        );
+        let summary = summarize(&sanitized.text, Dialect::Postgres);
         assert_eq!(summary.operation, "SELECT");
         assert_eq!(summary.collection, "t\u{FFFD}");
     }
@@ -1540,16 +1926,21 @@ mod tests {
                         _ => q.push_str(&literal(&mut rng, d)),
                     }
                 }
-                let out = sanitize(&q, d);
+                let first = sanitize(&q, d);
+                let out = first.text;
                 assert!(
                     !out.contains(MARKER) && !out.contains(NUM_MARKER),
                     "dialect {d:?}: sanitize({q:?}) = {out:?} leaked marker"
                 );
                 assert!(out.len() <= q.len(), "output grew: {q:?} -> {out:?}");
-                assert!(summarize(&out).collection.len() <= MAX_COLLECTION_LEN);
+                assert!(summarize(&out, d).collection.len() <= MAX_COLLECTION_LEN);
 
-                let again = sanitize(&out, d);
-                if matches!(d, Dialect::Mysql | Dialect::Mariadb) && out.contains("--") {
+                let again = sanitize(&out, d).text;
+                // Unsafe text skips IN-list collapsing, and MySQL `--` runs
+                // can lex differently on a second pass, so both only shrink.
+                if !first.safe
+                    || (matches!(d, Dialect::Mysql | Dialect::Mariadb) && out.contains("--"))
+                {
                     assert!(again.len() <= out.len());
                 } else {
                     assert_eq!(again, out, "not idempotent for {d:?}: {q:?}");
@@ -1558,7 +1949,7 @@ mod tests {
                 // Prefix checks model truncated/unterminated queries.
                 for _ in 0..3 {
                     let cut = truncate_utf8(&q, rng.next_usize(q.len() + 1));
-                    let prefix_out = sanitize(cut, d);
+                    let prefix_out = sanitize(cut, d).text;
                     assert!(
                         !prefix_out.contains(MARKER) && !prefix_out.contains(NUM_MARKER),
                         "dialect {d:?}: prefix sanitize({cut:?}) = {prefix_out:?} leaked marker"
@@ -1574,21 +1965,24 @@ mod tests {
             sanitize(
                 r#"SELECT * FROM "t IN (?, ?)" WHERE id IN (1, 2, 3)"#,
                 Dialect::Postgres
-            ),
+            )
+            .text,
             r#"SELECT * FROM "t IN (?, ?)" WHERE id IN (?)"#
         );
         assert_eq!(
             sanitize(
                 "SELECT * FROM `t IN (?, ?)` WHERE id IN (1, 2)",
                 Dialect::Mysql
-            ),
+            )
+            .text,
             "SELECT * FROM `t IN (?, ?)` WHERE id IN (?)"
         );
         assert_eq!(
             sanitize(
                 "SELECT * FROM [t IN (?, ?)] WHERE id IN (1, 2)",
                 Dialect::Sqlite
-            ),
+            )
+            .text,
             "SELECT * FROM [t IN (?, ?)] WHERE id IN (?)"
         );
     }

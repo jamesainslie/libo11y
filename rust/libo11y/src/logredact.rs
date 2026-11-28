@@ -16,7 +16,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use opentelemetry::logs::{AnyValue, LogRecord as _, Logger as _, LoggerProvider as _};
-use opentelemetry::{InstrumentationScope, Key};
+use opentelemetry::trace::TraceContextExt as _;
+use opentelemetry::{Context, InstrumentationScope, Key};
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::logs::{LogProcessor, SdkLogRecord, SdkLogger, SdkLoggerProvider};
 
@@ -318,30 +319,52 @@ impl LogProcessor for RedactingLogProcessor {
         if is_pipeline_classified() {
             return;
         }
-        let needs = data.attributes_iter().any(|(k, v)| {
+        // Per the libo11y specification, trace_id/span_id are injected strictly
+        // from the active span context and are never caller-settable.
+        let active_tc = Context::map_current(|cx| {
+            let span = cx.span();
+            let sc = span.span_context();
+            sc.is_valid()
+                .then(|| (sc.trace_id(), sc.span_id(), sc.trace_flags()))
+        });
+        let tc_matches = match (data.trace_context(), active_tc) {
+            (None, None) => true,
+            (Some(tc), Some((tid, sid, flags))) => {
+                tc.trace_id == tid && tc.span_id == sid && tc.trace_flags == Some(flags)
+            }
+            _ => false,
+        };
+        let needs_classification = data.attributes_iter().any(|(k, v)| {
             attr_needs_classification(&self.policy, "", k.as_str(), v, 0, &mut WalkBudget::new())
         });
-        if !needs {
+        if !needs_classification && tc_matches {
             return;
         }
 
-        let mut violations = Violations::default();
-        let mut kept = Vec::new();
-        for (k, v) in data.attributes_iter() {
-            let mut walk = WalkBudget::new();
-            if let (Some(attr), _) = classify_attr(
-                &self.policy,
-                "",
-                k.clone(),
-                v.clone(),
-                0,
-                &mut walk,
-                &mut violations,
-            ) {
-                kept.push(attr);
+        let kept: Vec<(Key, AnyValue)> = if needs_classification {
+            let mut violations = Violations::default();
+            let mut out = Vec::new();
+            for (k, v) in data.attributes_iter() {
+                let mut walk = WalkBudget::new();
+                if let (Some(attr), _) = classify_attr(
+                    &self.policy,
+                    "",
+                    k.clone(),
+                    v.clone(),
+                    0,
+                    &mut walk,
+                    &mut violations,
+                ) {
+                    out.push(attr);
+                }
             }
-        }
-        self.recorder.add_all(Signal::Logs, &violations);
+            self.recorder.add_all(Signal::Logs, &violations);
+            out
+        } else {
+            data.attributes_iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
 
         let mut fresh = record_factory().create_log_record();
         if let Some(event_name) = data.event_name() {
@@ -356,8 +379,8 @@ impl LogProcessor for RedactingLogProcessor {
         if let Some(obs) = data.observed_timestamp() {
             fresh.set_observed_timestamp(obs);
         }
-        if let Some(tc) = data.trace_context() {
-            fresh.set_trace_context(tc.trace_id, tc.span_id, tc.trace_flags);
+        if let Some((tid, sid, flags)) = active_tc {
+            fresh.set_trace_context(tid, sid, Some(flags));
         }
         if let Some(st) = data.severity_text() {
             fresh.set_severity_text(st);
@@ -499,7 +522,16 @@ mod tests {
         let logger = provider.logger("bridge");
         let ts = SystemTime::now();
 
-        // Direct bridge record gets classified and metadata preserved.
+        // Direct bridge record gets classified and metadata preserved, taking
+        // trace correlation from the active span context.
+        let active_sc = opentelemetry::trace::SpanContext::new(
+            TraceId::from(1_u128),
+            SpanId::from(2_u64),
+            TraceFlags::SAMPLED,
+            false,
+            opentelemetry::trace::TraceState::default(),
+        );
+        let _active = Context::new().with_remote_span_context(active_sc).attach();
         let mut rec = logger.create_log_record();
         rec.set_event_name("custom.event");
         rec.set_target("bridge::mod");
@@ -508,11 +540,6 @@ mod tests {
         rec.set_severity_number(Severity::Warn);
         rec.set_severity_text("WARN");
         rec.set_body(AnyValue::from("hello"));
-        rec.set_trace_context(
-            TraceId::from(1_u128),
-            SpanId::from(2_u64),
-            Some(TraceFlags::SAMPLED),
-        );
         rec.add_attribute("host.ip", "10.0.0.1");
         rec.add_attribute("http.request.header.authorization", "Bearer secret");
         rec.add_attribute("safe", "keep");
@@ -575,5 +602,64 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn redacting_log_processor_rejects_caller_supplied_trace_context() {
+        let exporter = InMemoryLogExporter::default();
+        let reader = ViolationReader::new();
+        let recorder = ViolationRecorder::new(reader.provider());
+        let provider = SdkLoggerProvider::builder()
+            .with_log_processor(RedactingLogProcessor::new(policy(PiiMode::Drop), recorder))
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let logger = provider.logger("direct");
+
+        // 1. No active span: caller-supplied trace/span IDs must be stripped
+        // even when no attributes need classification.
+        let _uncorrelated = Context::new().attach();
+        let mut spoofed_no_span = logger.create_log_record();
+        spoofed_no_span.set_body(AnyValue::from("spoofed-no-span"));
+        spoofed_no_span.set_trace_context(
+            TraceId::from(0xdead_beef_u128),
+            SpanId::from(0x1234_u64),
+            Some(TraceFlags::SAMPLED),
+        );
+        spoofed_no_span.add_attribute("safe", "ok");
+        logger.emit(spoofed_no_span);
+
+        // 2. Active span: caller-supplied IDs must be overwritten with the
+        // active span's IDs.
+        let real_sc = opentelemetry::trace::SpanContext::new(
+            TraceId::from(0xaa_u128),
+            SpanId::from(0xbb_u64),
+            TraceFlags::SAMPLED,
+            false,
+            opentelemetry::trace::TraceState::default(),
+        );
+        {
+            let _active = Context::new().with_remote_span_context(real_sc).attach();
+            let mut spoofed_with_span = logger.create_log_record();
+            spoofed_with_span.set_body(AnyValue::from("spoofed-with-span"));
+            spoofed_with_span.set_trace_context(
+                TraceId::from(0x9999_u128),
+                SpanId::from(0x8888_u64),
+                Some(TraceFlags::default()),
+            );
+            spoofed_with_span.add_attribute("safe", "ok");
+            logger.emit(spoofed_with_span);
+        }
+
+        let logs = exporter.get_emitted_logs().expect("logs");
+        assert_eq!(logs.len(), 2);
+        assert!(
+            logs[0].record.trace_context().is_none(),
+            "caller-supplied trace context must be cleared without an active span: {:?}",
+            logs[0].record.trace_context()
+        );
+        let tc = logs[1].record.trace_context().expect("active span context");
+        assert_eq!(tc.trace_id, TraceId::from(0xaa_u128));
+        assert_eq!(tc.span_id, SpanId::from(0xbb_u64));
+        assert_eq!(tc.trace_flags, Some(TraceFlags::SAMPLED));
     }
 }

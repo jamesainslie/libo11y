@@ -13,5 +13,8 @@ OpenTelemetry HTTP semantic conventions 1.41.0.
   SDK's exemplar-aware meter.
 - Supports `with_filter(...)` and `with_ignore_paths(...)` (Go `path.Match`
   glob syntax).
+- Rust's `Future::drop` cannot tell an intentional caller cancellation from a
+  timeout such as `tokio::time::timeout`, so a request future dropped while in
+  flight records `error.type` `canceled` and span status `Error`.
 
 Licensed under the Apache License, Version 2.0.
