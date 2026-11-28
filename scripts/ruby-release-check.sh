@@ -132,10 +132,11 @@ else
 	[[ "$got_gem" == "$gem_version" ]] || fail "ruby/lib/libo11y/version.rb is at version $got, want $plain"
 
 	"$repo_root/scripts/release-notes.sh" "$plain" "$repo_root/ruby/CHANGELOG.md" >/dev/null
-	# release-notes.sh stops at the next version heading, so a section that
-	# appears twice would cut the notes short without failing.
-	repeated="$(grep -E '^## \[' "$repo_root/ruby/CHANGELOG.md" | sort | uniq -d)"
-	[[ -z "$repeated" ]] || fail "ruby/CHANGELOG.md has a heading more than once: $repeated"
+	# release-notes.sh stops at the next version heading, so a version that
+	# appears twice would cut the notes short without failing. Versions are
+	# compared without the date beside them.
+	repeated="$(grep -oE '^## \[[^]]+\]' "$repo_root/ruby/CHANGELOG.md" | sort | uniq -d)"
+	[[ -z "$repeated" ]] || fail "ruby/CHANGELOG.md has a version heading more than once: $(echo "$repeated" | tr '\n' ' ')"
 	echo "ruby-release-check: ruby/lib/libo11y/version.rb and ruby/CHANGELOG.md match $plain"
 
 	gem_file="$tmp/libo11y-$gem_version.gem"

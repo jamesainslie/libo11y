@@ -45,6 +45,15 @@ module Libo11y
         {}
       end
 
+      # A build info boolean: true, false, or the text of either. Anything
+      # else is nil, because the registry declares the attribute a boolean.
+      def build_flag(value)
+        return value if [true, false].include?(value)
+        return nil unless value.is_a?(String)
+
+        { "true" => true, "false" => false }[value.strip.downcase]
+      end
+
       # A build info value as text, or nil when it is missing or blank.
       def build_value(build_info, key)
         text = build_info[key].to_s.strip
@@ -138,7 +147,8 @@ module Libo11y
         attrs["vcs.ref.head.revision"] = revision if revision
         build_time = build_value(build_info, "build_time")
         attrs[Spec::ATTR_BUILD_TIME] = build_time if build_time
-        attrs[Spec::ATTR_BUILD_MODIFIED] = build_info["build_modified"] unless build_info["build_modified"].nil?
+        modified = build_flag(build_info["build_modified"])
+        attrs[Spec::ATTR_BUILD_MODIFIED] = modified unless modified.nil?
         attrs
       end
 

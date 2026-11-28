@@ -79,6 +79,36 @@ RSpec.describe "Libo11y integrations" do
   end
 
   describe Libo11y::DB::Client do
+    # The cases of Go's TestAmbiguousQueryTextIsOmitted. A nil text means
+    # db.query.text must be absent.
+    [
+      ["pg backslash quote in plain string", "postgresql", "SELECT id FROM users WHERE x = 'it\\'s secret' AND y = 'tail'", "SELECT users", nil],
+      ["pg trailing backslash in plain string", "postgresql", "SELECT id FROM users WHERE x = 'C:\\' AND y = 'secret'", "SELECT users", nil],
+      ["pg explicit escape string is unambiguous", "postgresql", "SELECT id FROM users WHERE x = E'it\\'s secret'", "SELECT users",
+       "SELECT id FROM users WHERE x = ?"],
+      ["mysql backslash single quote", "mysql", "SELECT id FROM users WHERE x = 'C:\\', 'secret'", "SELECT users", nil],
+      ["mysql backslash double quote", "mysql", "SELECT id FROM users WHERE x = \"a\\\"secret\"", "SELECT users", nil],
+      ["mysql versioned comment", "mysql", "SELECT /*!50000 secret_comment */ id FROM users", "SELECT", nil],
+      ["mariadb versioned comment", "mariadb", "SELECT /*M!100100 'a*/secret' */ id FROM users", "SELECT", nil],
+      ["sqlite backslash is never an escape", "sqlite", "SELECT id FROM users WHERE x = 'C:\\' AND y = 'secret'", "SELECT users",
+       "SELECT id FROM users WHERE x = ? AND y = ?"],
+      ["sqlite bracket table name", "sqlite", "SELECT id FROM [users] WHERE id = 1", "SELECT users", "SELECT id FROM [users] WHERE id = ?"],
+      ["aliased comma table list omits collection", "postgresql", "SELECT a.id FROM users a, orders b WHERE a.id = 1", "SELECT",
+       "SELECT a.id FROM users a, orders b WHERE a.id = ?"]
+    ].each do |name, system, query, span_name, text|
+      it "records no query text it cannot read with certainty: #{name}" do
+        Libo11y::Testing.start_recorder do |rec|
+          client = described_class.new(db_system: system, telemetry: rec.telemetry)
+          rec.telemetry.tracer("t").in_span("parent") { client.execute(query) { nil } }
+
+          span = rec.spans.find { |s| s.kind == :client }
+          expect(span.name).to eq(span_name)
+          expect(span.attributes["db.query.text"]).to eq(text)
+          expect(span.attributes.values.join(" ")).not_to include("secret")
+        end
+      end
+    end
+
     def db_span(rec)
       rec.spans.find { |s| s.kind == :client }
     end
@@ -128,8 +158,8 @@ RSpec.describe "Libo11y integrations" do
       Libo11y::Testing.start_recorder do |rec|
         statements = {
           "postgresql" => "SELECT $$s3cret$$, $tag$s3cret$tag$, E'it\\'s s3cret' FROM t",
-          "mysql" => "SELECT * FROM t WHERE a = \"s3cret\" AND b = 'x\\' OR s3cret' # s3cret",
-          "mariadb" => "SELECT /*!50000 's3cret' */ 1 FROM t",
+          "mysql" => "SELECT * FROM t WHERE a = \"s3cret\" AND b = 'x'' OR s3cret' # s3cret",
+          "mariadb" => "SELECT /* 's3cret' */ `s3` FROM t -- s3cret",
           "sqlite" => "SELECT * FROM t WHERE name = \"s3cret\" /* /* */ AND a = 's3cret'"
         }
         rec.telemetry.tracer("t").in_span("parent") do

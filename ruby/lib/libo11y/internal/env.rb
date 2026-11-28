@@ -104,20 +104,32 @@ module Libo11y
       #   which may hold credentials.
       def signal_endpoint(env_map, signal_var, path_suffix)
         specific = value(env_map, signal_var)
-        return checked_endpoint(specific, signal_var) if specific
+        if specific
+          uri = checked_endpoint(specific, signal_var)
+          # OTLP/HTTP sends to the root path when a signal's URL has none.
+          uri.path = "/" if uri.path.empty?
+          return uri.to_s
+        end
 
         base = value(env_map, "OTEL_EXPORTER_OTLP_ENDPOINT")
         return "http://localhost:4318#{path_suffix}" if base.nil?
 
-        "#{checked_endpoint(base, "OTEL_EXPORTER_OTLP_ENDPOINT").sub(%r{/+\z}, "")}#{path_suffix}"
+        uri = checked_endpoint(base, "OTEL_EXPORTER_OTLP_ENDPOINT")
+        uri.path = "#{uri.path.sub(%r{/+\z}, "")}#{path_suffix}"
+        uri.to_s
       end
 
+      # The parsed endpoint. The error is raised outside the rescue of the
+      # parser's own error, so it has no cause: that error's message quotes
+      # the value.
       def checked_endpoint(raw, variable)
-        uri = URI.parse(raw)
-        raise URI::InvalidURIError unless uri.is_a?(URI::HTTP) && !uri.host.to_s.empty?
+        uri = begin
+          URI.parse(raw)
+        rescue URI::InvalidURIError
+          nil
+        end
+        return uri if uri.is_a?(URI::HTTP) && !uri.host.to_s.empty?
 
-        raw
-      rescue URI::InvalidURIError
         raise ExporterError, "o11y: #{variable} is not an absolute http or https URL"
       end
 
@@ -224,14 +236,20 @@ module Libo11y
       end
 
       # Whether an OTLP exporter verifies the collector's certificate. It
-      # does, unless env_map holds OpenTelemetry Ruby's variable that turns
-      # verification off. The exporters' own default reads the process
-      # environment, so libo11y always passes this one.
+      # does, unless OpenTelemetry Ruby's variable that turns verification
+      # off is "true" in env_map and the one that turns it on is not. The
+      # upstream trace and metric exporters turn verification off when the
+      # first variable is set to anything, "false" included. libo11y reads
+      # it as the upstream log exporter does, for all three signals. The
+      # exporters' own default reads the process environment, so libo11y
+      # always passes this one.
       def ssl_verify_mode(env_map)
-        return OpenSSL::SSL::VERIFY_PEER if env_map.key?("OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_PEER")
-        return OpenSSL::SSL::VERIFY_NONE if env_map.key?("OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE")
+        off = flag?(env_map, "OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE") && !flag?(env_map, "OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_PEER")
+        off ? OpenSSL::SSL::VERIFY_NONE : OpenSSL::SSL::VERIFY_PEER
+      end
 
-        OpenSSL::SSL::VERIFY_PEER
+      def flag?(env_map, name)
+        env_map[name].to_s.strip.casecmp?("true")
       end
 
       # OpenTelemetry Ruby's switch for starting a batch processor's worker

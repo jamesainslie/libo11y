@@ -15,17 +15,30 @@ module Libo11y
     #
     # @param timeout [Numeric, nil] seconds for both steps together. nil
     #   uses the handle's shutdown_timeout.
+    # @raise [ArgumentError] for a timeout that is not a finite number above
+    #   0, before it waits
     def shutdown_on_signals(telemetry, timeout: nil, signals: %w[INT TERM], before_shutdown: nil)
-      secs = Float(timeout || telemetry.shutdown_timeout)
-      wait_for_signal(signals)
+      secs = timeout.nil? ? telemetry.shutdown_timeout : Telemetry.seconds(timeout, "timeout")
+      raise ArgumentError, "libo11y: timeout must be more than 0 seconds, got #{timeout.inspect}" unless secs.positive?
+
+      wait_for_signal(distinct(signals))
 
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + secs
       error = run_before_shutdown(before_shutdown, secs)
-      remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      report = telemetry.shutdown(timeout: [remaining, 0.001].max)
+      report = telemetry.shutdown_by(deadline, secs)
       raise error if error
 
       report
+    end
+
+    # The signals without repeats. "USR2", "SIGUSR2" and the number are one
+    # signal, and a second handler for it would save the first as the one
+    # to put back. A name Ruby does not know stays, for Signal.trap to refuse.
+    def distinct(signals)
+      signals.uniq do |signal|
+        name = signal.to_s.delete_prefix("SIG")
+        Signal.list.fetch(name) { signal.is_a?(Integer) ? signal : name }
+      end
     end
 
     # Signal handlers may not take locks, so they write one byte to a pipe

@@ -73,7 +73,8 @@ module Libo11y
         force = Libo11y.force_emit?
         return true if !force && severity < level
 
-        message = block_given? ? yield : progname if message.nil?
+        # As Logger#add: with no message and no block, the program name is the message.
+        message = block_given? ? yield : (progname || self.progname) if message.nil?
 
         body, attrs = extract_message_and_attrs(message)
         emit_record(
@@ -245,9 +246,13 @@ module Libo11y
       end
 
       def emit_otel(record, raise_on_sink_error:)
+        attributes = flatten_for_otel(record[:attributes])
+        # Over the attribute count limit the SDK drops the oldest entries, so
+        # the event's name goes last.
+        attributes[Spec::EVENT_NAME_KEY] = attributes.delete(Spec::EVENT_NAME_KEY) if attributes.key?(Spec::EVENT_NAME_KEY)
         @otel_logger.on_emit(
           **record.slice(:timestamp, :observed_timestamp, :severity_number, :severity_text, :body, :event_name),
-          attributes: flatten_for_otel(record[:attributes]),
+          attributes: attributes,
           context: Bridges::PolicyLogRecordProcessor.mark_classified(OpenTelemetry::Context.current)
         )
       rescue StandardError

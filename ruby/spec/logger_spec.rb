@@ -124,6 +124,29 @@ RSpec.describe "The libo11y logger as a Logger" do
     end
   end
 
+  it "logs the progname when a call gives no message, as Logger does" do
+    Libo11y::Testing.start_recorder do |rec|
+      logger = rec.telemetry.logger
+      logger.progname = "worker"
+      logger.info
+      logger.add(Logger::INFO)
+      logger.log(Logger::INFO)
+      logger.info("named")
+
+      expect(rec.logs.map(&:body)).to eq(%w[worker worker worker named])
+    end
+  end
+
+  it "keeps event.name on the OTLP record when the record has more attributes than the limit" do
+    Libo11y::Testing.start_recorder do |rec|
+      rec.telemetry.event("app.started", (1..140).to_h { |i| ["k#{i}", i] })
+
+      record = rec.logs.first
+      expect(record.attributes.length).to eq(128)
+      expect(record.attributes["event.name"]).to eq("app.started")
+    end
+  end
+
   it "keeps an event's name whatever the attribute replacer does with event.name" do
     replacers = {
       "drops" => ->(_groups, key, value) { key == "event.name" ? nil : [key, value] },

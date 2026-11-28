@@ -95,6 +95,42 @@ RSpec.describe "Option validation" do
     end
   end
 
+  describe "an OTLP endpoint" do
+    def endpoint(env, signal = "TRACES")
+      Libo11y::Internal::Env.signal_endpoint(env, "OTEL_EXPORTER_OTLP_#{signal}_ENDPOINT", "/v1/#{signal.downcase}")
+    end
+
+    it "gets the signal's path after its own path, before a query" do
+      expect(endpoint("OTEL_EXPORTER_OTLP_ENDPOINT" => "http://collector:4318")).to eq("http://collector:4318/v1/traces")
+      expect(endpoint("OTEL_EXPORTER_OTLP_ENDPOINT" => "http://collector:4318/otlp/?tenant=a")).to eq("http://collector:4318/otlp/v1/traces?tenant=a")
+    end
+
+    it "is used as given for one signal, with the root path when it has none" do
+      expect(endpoint("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => "http://collector:4318/custom")).to eq("http://collector:4318/custom")
+      expect(endpoint("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => "http://collector:4318")).to eq("http://collector:4318/")
+      expect(endpoint("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => "http://collector:4318?tenant=a")).to eq("http://collector:4318/?tenant=a")
+    end
+
+    it "keeps a malformed value out of the whole error report" do
+      env = { "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://user:placeholder@bad host:4318" }
+
+      expect { init(env: env) }.to raise_error(Libo11y::ExporterError) do |error|
+        expect(error.cause).to be_nil
+        expect(error.full_message(highlight: false)).not_to include("placeholder")
+      end
+    end
+
+    it "verifies the collector's certificate unless the variable that turns that off says true" do
+      mode = ->(env) { Libo11y::Internal::Env.ssl_verify_mode(env) }
+
+      expect(mode.call("OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE" => "false")).to eq(OpenSSL::SSL::VERIFY_PEER)
+      expect(mode.call("OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE" => "")).to eq(OpenSSL::SSL::VERIFY_PEER)
+      expect(mode.call("OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE" => " TRUE ")).to eq(OpenSSL::SSL::VERIFY_NONE)
+      expect(mode.call("OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE" => "true", "OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_PEER" => "true"))
+        .to eq(OpenSSL::SSL::VERIFY_PEER)
+    end
+  end
+
   describe "resource attributes" do
     it "keep a list of one primitive type as that type" do
       tel = init(resource_attributes: { "app.shards" => [1, 2, 3], "app.flags" => [true, false], "app.mixed" => [1, "a"] })
@@ -131,6 +167,17 @@ RSpec.describe "Option validation" do
       tel = init(build_info: { "vcs_revision" => " ", "build_time" => "" })
       expect(tel.resource.attributes.keys).not_to include("vcs.ref.head.revision", Libo11y::Spec::ATTR_BUILD_TIME)
       tel.shutdown
+    end
+
+    it "writes build_modified as a boolean, and not at all for anything else" do
+      modified = lambda do |value|
+        tel = init(build_info: { "build_modified" => value })
+        tel.shutdown
+        tel.resource.attributes.fetch(Libo11y::Spec::ATTR_BUILD_MODIFIED, :absent)
+      end
+
+      expect([true, false, "true", "False"].map(&modified)).to eq([true, false, true, false])
+      expect(["", "dirty", 1, nil].map(&modified)).to eq(%i[absent absent absent absent])
     end
   end
 end

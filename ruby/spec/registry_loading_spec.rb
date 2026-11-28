@@ -102,6 +102,13 @@ RSpec.describe "Application registries at setup" do
         .to raise_error(Libo11y::Spec::AppRegistry::ParseError, /unknown escape character/)
     end
 
+    it "are checked in a quoted scalar whose tag or anchor follows a flow indicator" do
+      ["[!!str \"a \\/ b\"]", "[x, &note \"a \\/ b\"]", "{k: v, !!str \"a \\/ b\": w}", "[ !!str  &n \"a \\/ b\"]"].each do |value|
+        expect { parse(registry("    brief: #{value}\n")) }
+          .to raise_error(Libo11y::Spec::AppRegistry::ParseError, /unknown escape character/), value
+      end
+    end
+
     it "are checked in a flow mapping and after a comment that holds a quote" do
       flow = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n  # the caller's id\n  " \
              "acme.id: {type: string, sensitivity: internal, cardinality: unbounded, brief: \"a \\/ b\"}\n"

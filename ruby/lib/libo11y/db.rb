@@ -45,7 +45,10 @@ module Libo11y
       # @param db_namespace [String, nil] the database name
       # @param query_text [Boolean] record the sanitized statement as
       #   db.query.text. It is recorded only for postgresql, sqlite, mysql and
-      #   mariadb, whose literals the sanitizer knows.
+      #   mariadb, whose literals the sanitizer knows, and not for a statement
+      #   whose literal or comment boundaries depend on a server setting or
+      #   version: a backslash before a quote in a plain PostgreSQL or MySQL
+      #   string, or a MySQL or MariaDB versioned comment.
       # @param telemetry [Libo11y::Telemetry, nil] the handle to record
       #   through. Without one the client uses the global providers.
       def initialize(db_system:, db_namespace: nil, server_address: nil, server_port: nil, query_text: true, telemetry: nil)
@@ -110,13 +113,15 @@ module Libo11y
         unless sql.nil?
           # OTLP sends attribute values as protobuf strings, which must be
           # valid UTF-8, and one invalid value fails the whole export batch.
-          sanitized = Internal::SqlText.sanitize(sql.to_s, @dialect).dup.force_encoding(Encoding::UTF_8).scrub("�")
-          found_operation, found_collection = Internal::SqlText.summarize(sanitized)
+          raw, safe = Internal::SqlText.sanitize(sql.to_s, @dialect)
+          sanitized = raw.dup.force_encoding(Encoding::UTF_8).scrub("�")
+          found_operation, found_collection = Internal::SqlText.summarize(sanitized, @dialect)
           if operation.nil?
             operation = found_operation
             collection ||= found_collection
           end
-          text = Internal::SqlText.truncate(sanitized) if @query_text
+          # No text for a statement the lexer could not read with certainty.
+          text = Internal::SqlText.truncate(sanitized) if @query_text && safe
         end
         name, attrs = named(operation.to_s, collection.to_s)
         [name, attrs, text]

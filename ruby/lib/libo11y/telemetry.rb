@@ -102,7 +102,15 @@ module Libo11y
     # @raise [ArgumentError] when timeout is not a number
     def shutdown(timeout: nil)
       secs = resolve_timeout(timeout)
-      deadline = monotonic + secs
+      shutdown_by(monotonic + secs, secs)
+    end
+
+    # Shuts down by a point on the monotonic clock that the caller has
+    # already set, as Libo11y.shutdown_on_signals does after before_shutdown
+    # has used part of the time. secs is the whole allowance, for messages.
+    #
+    # @api private
+    def shutdown_by(deadline, secs)
       @shutdown_mutex.synchronize do
         while @shutdown_in_progress
           remaining = deadline - monotonic
@@ -160,10 +168,11 @@ module Libo11y
     private
 
     SIGNALS = %i[logs metrics traces].freeze
-    # How long a shutdown that has used up its deadline still waits for the
-    # o11y.telemetry.dropped events to be written, in seconds.
-    DROPPED_EVENT_GRACE = 0.05
-    private_constant :SIGNALS, :DROPPED_EVENT_GRACE
+    # The part of a shutdown's time kept back for writing the
+    # o11y.telemetry.dropped events, in seconds. It is at most a quarter of
+    # the time.
+    DROPPED_EVENT_RESERVE = 0.05
+    private_constant :SIGNALS, :DROPPED_EVENT_RESERVE
 
     def monotonic
       Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -178,8 +187,12 @@ module Libo11y
       secs.positive? ? secs : @shutdown_timeout
     end
 
+    # The providers get the time up to the deadline less a reserve, so the
+    # events that report a signal as dropped are written inside the deadline.
     def run_shutdown(secs, deadline)
-      errors = each_signal("shutdown", secs, deadline) { |provider| provider.shutdown(timeout: secs) }
+      reserve = [DROPPED_EVENT_RESERVE, secs / 4.0].min
+      budget = [deadline - reserve - monotonic, 0.001].max
+      errors = each_signal("shutdown", secs, deadline - reserve) { |provider| provider.shutdown(timeout: budget) }
       report_dropped(errors, deadline)
       @on_global_shutdown&.call if @is_global
       ShutdownReport.new(traces_error: errors[:traces], metrics_error: errors[:metrics], logs_error: errors[:logs])
@@ -189,13 +202,13 @@ module Libo11y
     # leg is already down, so they reach the console and the extra sinks
     # only. A slow sink does not hold the shutdown past its deadline: the
     # events are written on their own thread, which the shutdown waits for
-    # until the deadline, or for a short grace when the deadline has passed.
+    # until the deadline and no longer.
     def report_dropped(errors, deadline)
       return if errors.empty?
 
       writer = Thread.new { errors.each { |signal, error| emit_dropped(signal, error) } }
       writer.report_on_exception = false
-      writer.join([deadline - monotonic, DROPPED_EVENT_GRACE].max)
+      writer.join([deadline - monotonic, 0].max)
     end
 
     def in_progress_report(secs)
@@ -364,13 +377,22 @@ module Libo11y
         raise CanaryRejected, "o11y: startup canary rejected by log pipeline: #{e.message}"
       end
 
-      GLOBALS = %i[tracer_provider meter_provider logger_provider propagation].freeze
+      # The propagator first. OpenTelemetry's first global providers are
+      # proxies that hand their tracers, meters and loggers to the first
+      # provider installed, once and for good. So everything that can still
+      # fail is done before a provider is installed, and a setup that fails
+      # leaves instrumentation created before it free for the setup that
+      # succeeds.
+      GLOBALS = %i[propagation tracer_provider meter_provider logger_provider].freeze
       private_constant :GLOBALS
 
-      # Installs the providers and the propagator as OpenTelemetry's globals.
+      # Installs the propagator and the providers as OpenTelemetry's globals.
       # When one of them cannot be installed, the ones already replaced are
       # put back, so a failed setup leaves the globals as it found them.
       def install_globals(pipeline, propagator)
+        missing = GLOBALS.reject { |name| OpenTelemetry.respond_to?(:"#{name}=") }
+        raise Error, "o11y: OpenTelemetry has no global #{missing.join(", ")}" unless missing.empty?
+
         ours = {
           tracer_provider: pipeline.tracer_provider, meter_provider: pipeline.meter_provider,
           logger_provider: pipeline.logger_provider, propagation: propagator

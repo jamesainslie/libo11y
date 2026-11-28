@@ -156,14 +156,17 @@ module Libo11y
       end
 
       # The context the server span starts in, and its links. A public
-      # endpoint starts a new trace and links the caller's span.
+      # endpoint starts a new trace and links the caller's span. It keeps
+      # the rest of the caller's context, the baggage included, as the Go
+      # and Python middleware do.
       def parent_context(env)
         propagator = @telemetry ? @telemetry.propagator : OpenTelemetry.propagation
         extracted = propagator.extract(request_headers(env), context: OpenTelemetry::Context.empty)
         return [extracted, nil] unless @public_endpoint
 
         remote = OpenTelemetry::Trace.current_span(extracted).context
-        [OpenTelemetry::Context.empty, remote.valid? ? [OpenTelemetry::Trace::Link.new(remote)] : nil]
+        rootless = OpenTelemetry::Trace.context_with_span(OpenTelemetry::Trace::Span::INVALID, parent_context: extracted)
+        [rootless, remote.valid? ? [OpenTelemetry::Trace::Link.new(remote)] : nil]
       end
 
       # Returns the response with a Server-Timing entry that names the server

@@ -8,15 +8,16 @@ require_relative "support/sql_text_cases"
 # go/o11ysql/internal/sqltext/sqltext_test.go, byte for byte.
 RSpec.describe Libo11y::Internal::SqlText do
   describe ".sanitize" do
-    SqlTextCases::SANITIZE_CASES.each do |name, input, want, dialect|
+    SqlTextCases::SANITIZE_CASES.each do |name, input, want, dialect, unsafe|
       it "handles #{name} (#{dialect})" do
-        expect(described_class.sanitize(input, dialect)).to eq(want)
+        expect(described_class.sanitize(input, dialect)).to eq([want, !unsafe])
       end
     end
 
     it "keeps bytes that are not UTF-8 without raising" do
       input = "SELECT \xFF FROM t WHERE a = 'x'".b
-      expect(described_class.sanitize(input, :standard).b).to eq("SELECT \xFF FROM t WHERE a = ?".b)
+      text, safe = described_class.sanitize(input, :standard)
+      expect([text.b, safe]).to eq(["SELECT \xFF FROM t WHERE a = ?".b, true])
     end
 
     it "rejects an unknown dialect" do
@@ -25,9 +26,9 @@ RSpec.describe Libo11y::Internal::SqlText do
   end
 
   describe ".summarize" do
-    SqlTextCases::SUMMARIZE_CASES.each do |input, operation, collection|
-      it "summarizes #{input.inspect}" do
-        expect(described_class.summarize(input)).to eq([operation, collection])
+    SqlTextCases::SUMMARIZE_CASES.each do |input, operation, collection, dialect|
+      it "summarizes #{input.inspect} (#{dialect})" do
+        expect(described_class.summarize(input, dialect)).to eq([operation, collection])
       end
     end
 
@@ -112,7 +113,7 @@ RSpec.describe Libo11y::Internal::SqlText do
         2000.times do
           lit = literal.call(rng)
           query = "SELECT a FROM t WHERE b = #{lit} AND c = 1"
-          got = described_class.sanitize(query, dialect)
+          got, = described_class.sanitize(query, dialect)
           expect(got).not_to include(marker), "#{query.inspect} sanitized to #{got.inspect}"
         end
       end
@@ -122,7 +123,7 @@ RSpec.describe Libo11y::Internal::SqlText do
         500.times do
           text = body.call(rng).delete("\n")
           query = "SELECT a -- #{text}\nFROM t"
-          got = described_class.sanitize(query, dialect)
+          got, = described_class.sanitize(query, dialect)
           expect(got).not_to include(marker), "#{query.inspect} sanitized to #{got.inspect}"
         end
       end

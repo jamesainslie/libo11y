@@ -47,6 +47,16 @@ RSpec.describe "Deadlines and global installation" do
       expect(seconds).to be < 0.4
     end
 
+    it "writes the dropped-telemetry events inside the deadline, not after it" do
+      slow_sink = ->(record) { sleep(1) if record[:event_name] == "o11y.telemetry.dropped" }
+      tel = init(span_exporter: SlowExporter.new(shutdown: 2), extra_log_sinks: [slow_sink])
+
+      seconds, report = elapsed { tel.shutdown(timeout: 0.4) }
+
+      expect(report.errors.keys).to eq([:traces])
+      expect(seconds).to be_between(0.3, 0.44)
+    end
+
     it "lets a caller that waits on a shutdown in progress give up at its own deadline" do
       tel = init(span_exporter: SlowExporter.new(shutdown: 1))
       first = Thread.new { tel.shutdown(timeout: 3) }
@@ -91,11 +101,50 @@ RSpec.describe "Deadlines and global installation" do
       end
     end
 
-    it "refuses a timeout that is not a number before it waits" do
+    it "refuses a timeout that is not a finite number before it waits" do
       tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
 
-      expect { Libo11y.shutdown_on_signals(tel, timeout: "soon") }.to raise_error(ArgumentError)
+      ["soon", Float::INFINITY, Float::NAN].each do |timeout|
+        expect { Libo11y.shutdown_on_signals(tel, timeout: timeout) }.to raise_error(ArgumentError, /timeout/), timeout.inspect
+      end
       tel.shutdown
+    end
+
+    it "installs one handler for a signal named twice, and puts the original back" do
+      script = <<~RUBY_SCRIPT
+        require "libo11y"
+        Signal.trap("USR2", "IGNORE")
+        tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+        Thread.new { sleep 0.2; Process.kill("USR2", Process.pid) }
+        report = Libo11y.shutdown_on_signals(tel, timeout: 2, signals: %w[USR2 SIGUSR2 USR2])
+        print [report.ok?, Signal.trap("USR2", "DEFAULT")].join(",")
+      RUBY_SCRIPT
+      output, status = Open3.capture2e(RbConfig.ruby, "-Ilib", "-e", script)
+
+      expect(status).to be_success, output
+      expect(output.lines.last).to eq("true,IGNORE")
+    end
+
+    it "gives a shutdown that follows a before_shutdown which used the whole deadline no time of its own" do
+      script = <<~RUBY_SCRIPT
+        require "libo11y"
+        slow = Class.new do
+          def export(*, **) = 0
+          def force_flush(**) = 0
+          def shutdown(**) = (sleep 3; 0)
+        end.new
+        tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                           span_exporter: slow)
+        Thread.new { sleep 0.2; Process.kill("TERM", Process.pid) }
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        report = Libo11y.shutdown_on_signals(tel, timeout: 0.3, before_shutdown: -> { sleep 5 })
+        waited = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        print [report.errors.keys.include?(:traces), waited < 1.0].join(",")
+      RUBY_SCRIPT
+      output, status = Open3.capture2e(RbConfig.ruby, "-Ilib", "-e", script)
+
+      expect(status).to be_success, output
+      expect(output.lines.last).to eq("true,true")
     end
 
     it "holds before_shutdown and the telemetry shutdown to one deadline" do
@@ -154,6 +203,35 @@ RSpec.describe "Deadlines and global installation" do
 
       expect(status).to be_success, output
       expect(output.lines.last).to eq("2,ok,true")
+    end
+
+    it "keeps a tracer taken before a failed setup working after the setup that succeeds" do
+      script = <<~RUBY_SCRIPT
+        require "libo11y"
+        early = OpenTelemetry.tracer_provider.tracer("early")
+        original = OpenTelemetry.method(:propagation=)
+        failures = 1
+        OpenTelemetry.define_singleton_method(:propagation=) do |value|
+          raise "cannot install" if (failures -= 1) >= 0
+          original.call(value)
+        end
+        options = { service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false }
+        first = begin
+          Libo11y.setup(**options)
+          "installed"
+        rescue RuntimeError => e
+          e.message
+        end
+        exporter = OpenTelemetry::SDK::Trace::Export::InMemorySpanExporter.new
+        tel = Libo11y.setup(span_exporter: exporter, **options)
+        early.in_span("early span") { nil }
+        print [first, exporter.finished_spans.map(&:name).join("+")].join(",")
+        tel.shutdown
+      RUBY_SCRIPT
+      output, status = Open3.capture2e(RbConfig.ruby, "-Ilib", "-e", script)
+
+      expect(status).to be_success, output
+      expect(output.lines.last).to eq("cannot install,early span")
     end
 
     it "puts the globals back when one of them cannot be installed" do

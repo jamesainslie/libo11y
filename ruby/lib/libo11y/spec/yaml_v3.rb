@@ -261,12 +261,17 @@ module Libo11y
         i + 2
       end
 
+      # A tag or an anchor at the end of the text before a scalar. It starts
+      # the line or follows whitespace or a flow indicator.
+      NODE_PROPERTY = /(?:\A|(?<=[\s\[{,]))[!&][^\s\[\]{},]*\z/
+      private_constant :NODE_PROPERTY
+
       # Whether a quote at index i opens a quoted scalar: it is the first
       # thing in a value, a sequence entry or a flow collection.
       def scalar_start?(line, i)
         before = line[0, i].rstrip
-        # A tag or an anchor may stand between the indicator and the scalar.
-        before = before.sub(/\s[!&]\S*\z/, "").rstrip while before.match?(/\s[!&]\S*\z/)
+        # Tags and anchors may stand between the indicator and the scalar.
+        before = before.sub(NODE_PROPERTY, "").rstrip while before.match?(NODE_PROPERTY)
         return true if before.empty? || before.end_with?("[", "{", ",")
 
         before.end_with?(":", "-", "?") && before.length < i

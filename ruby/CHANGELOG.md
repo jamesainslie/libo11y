@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An OTLP endpoint that is not an absolute `http` or `https` URL with a host fails `setup` and `init` with `Libo11y::ExporterError`. The message names the variable and never the value. 0.2.0 let `URI::InvalidURIError` or an exporter's own error through.
 - `Testing::Recorder` raises `ArgumentError` for `env`, `span_exporter`, `metric_reader`, `log_exporter` and `console_writer`, which it sets itself. 0.2.0 accepted them, and the recorder then read sinks that held nothing.
 - `Rack::Middleware` matches `ignore_paths` as Go's `path.Match` does: `*` and `?` stop at a slash, `**` has no recursive meaning, and a malformed pattern matches nothing. 0.2.0 used `File.fnmatch`, whose `**` and escapes differ.
+- `DB::Client` records no `db.query.text` for a statement it cannot read with certainty, as `go/o11ysql` now does: a backslash before a quote in a plain PostgreSQL or MySQL string, whose end depends on `standard_conforming_strings`, `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`, and a MySQL or MariaDB versioned comment. 0.2.0 chose one reading, and under the other a part of a value stayed in the text. The operation and table are still recorded. A list of tables with aliases names no single table, and SQLite's `[name]` is read as a table name.
+- `OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE` turns certificate verification off only when it is `true`. In 0.2.0 any value turned it off, `false` included, as in the upstream trace and metric exporters.
+- A shutdown writes the `o11y.telemetry.dropped` events inside its deadline. The providers get the time less a reserve of at most 50 ms. 0.2.0 could run 50 ms past the deadline.
+- `Rack::Middleware` with `public_endpoint: true` keeps the caller's baggage beside the new trace and the link, as the Go and Python middleware do. 0.2.0 dropped the whole inbound context.
 - An injected log processor owns the log export path, as an injected span processor owns the trace export path. With `log_processors` set, no OTLP log exporter is built from the environment, and the summary reports `o11y.config.logs=injected`.
 - A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
@@ -38,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A start that is interrupted by an `Interrupt` or another non-`StandardError` stops the providers it built and frees the global claim. 0.2.0 left `Libo11y.setup` refusing every later call.
 - A resource attribute that is a list of numbers or booleans keeps its type. 0.2.0 turned every list into strings. `build_info` takes a `Pathname`, ignores a file that holds no JSON object, and ignores blank values.
 - `require "libo11y/options"` works by itself.
+- The error for a malformed OTLP endpoint kept the URL parser's error as its cause, and that error's message quotes the value. The error has no cause now.
+- The general OTLP endpoint gets a signal's path after its own path when it has a query, and a signal's own endpoint with no path is sent to `/`.
+- A setup that fails before the providers are installed leaves a tracer, meter or logger taken from OpenTelemetry's global proxies free for the setup that succeeds. The propagator is installed first, since a proxy binds to the first provider for good.
+- `Libo11y.shutdown_on_signals` refuses a timeout that is infinite or not above 0 before it waits, installs one handler for a signal named twice, and gives a shutdown no fresh time when `before_shutdown` has used the deadline.
+- The registry YAML reader checks the escapes of a quoted scalar whose tag or anchor follows a flow indicator, as in `[!!str "a\/b"]`.
+- An event with more attributes than the limit kept its `event.name` on the console and lost it on OTLP. It is the last attribute the SDK would drop now.
+- `Telemetry#logger` writes the `progname` when a call gives no message, as `Logger` does.
+- `build_info` writes `o11y.build.modified` as a boolean, and not at all for a blank or other value.
 
 ### Added
 

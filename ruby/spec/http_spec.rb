@@ -227,3 +227,25 @@ RSpec.describe "HTTP instrumentation" do
     end
   end
 end
+
+RSpec.describe "A Rack public endpoint" do
+  it "starts a new trace, links the caller's span and keeps the caller's baggage" do
+    Libo11y::Testing.start_recorder do |rec|
+      tenant = nil
+      app = lambda do |_env|
+        tenant = OpenTelemetry::Baggage.value("tenant")
+        [200, {}, []]
+      end
+      Libo11y::Rack::Middleware.new(app, telemetry: rec.telemetry, public_endpoint: true).call(
+        "REQUEST_METHOD" => "GET", "PATH_INFO" => "/",
+        "HTTP_TRACEPARENT" => "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", "HTTP_BAGGAGE" => "tenant=acme"
+      )
+
+      span = rec.spans.first
+      expect(tenant).to eq("acme")
+      expect(span.hex_trace_id).not_to eq("0af7651916cd43dd8448eb211c80319c")
+      expect(span.hex_parent_span_id).to eq("0" * 16)
+      expect(span.links.map { |link| link.span_context.hex_span_id }).to eq(["b7ad6b7169203331"])
+    end
+  end
+end
