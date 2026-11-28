@@ -9,11 +9,20 @@ import type { KeyValueStorage } from "@libo11y/react-native";
 import type { ConfigCacheStorage } from "@libo11y/rum/core";
 import { diag } from "@opentelemetry/api";
 
+/** The remote configuration cache over device storage, whose background writes can be awaited. */
+export interface PreloadedStorage extends ConfigCacheStorage {
+  /**
+   * Resolves once every write already made has reached storage or failed. A failed write was
+   * reported through diag when it failed. Never rejects.
+   */
+  flush(): Promise<void>;
+}
+
 /** A synchronous cache of keys over storage, once their stored values are read. Never rejects. */
 export async function preloadedStorage(
   storage: KeyValueStorage,
   keys: readonly string[],
-): Promise<ConfigCacheStorage> {
+): Promise<PreloadedStorage> {
   const allowed = new Set(keys);
   const values = new Map<string, string>();
   for (const k of allowed) {
@@ -42,5 +51,6 @@ export async function preloadedStorage(
       values.delete(k);
       background(() => storage.removeItem(k));
     },
+    flush: () => last,
   };
 }
