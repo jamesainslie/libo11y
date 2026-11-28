@@ -48,7 +48,8 @@ module Libo11y
       def sampler(options, env_map)
         return options.sampler.description if options.sampler
 
-        (Env.value(env_map, "OTEL_TRACES_SAMPLER") || DEFAULT_SAMPLER).downcase
+        # The sampler that runs, so an unknown name is reported as the default.
+        Env.sampler_name(env_map)
       end
     end
   end

@@ -176,7 +176,7 @@ RSpec.describe "Deadlines and global installation" do
         tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
         Thread.new { sleep 0.2; Process.kill("TERM", Process.pid) }
         raised = begin
-          Libo11y.shutdown_on_signals(tel, timeout: 2, before_shutdown: -> { raise IOError, "server stop failed" })
+          Libo11y.shutdown_on_signals(tel, timeout: 2, signals: "TERM", before_shutdown: -> { raise IOError, "server stop failed" })
           "nothing"
         rescue IOError => e
           e.message

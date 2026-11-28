@@ -112,7 +112,8 @@ module Libo11y
         log_processors: [],
         shutdown_timeout: 5.0
       }
-      super(**defaults.merge(kwargs))
+      # nil for an option means its default, as nil does for env and timeout.
+      super(**defaults.merge(kwargs.compact))
     end
   end
 end

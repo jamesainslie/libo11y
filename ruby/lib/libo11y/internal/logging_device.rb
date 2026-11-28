@@ -10,6 +10,7 @@ require_relative "pii"
 module Libo11y
   FORCE_EMIT_FIBER_KEY = :libo11y_force_emit
   REENTRY_FIBER_KEY = :libo11y_logging_reentry
+  private_constant :FORCE_EMIT_FIBER_KEY, :REENTRY_FIBER_KEY
 
   # Runs the block with every log record in it passing the logger's level,
   # for records that must always be written, such as audit records. Returns

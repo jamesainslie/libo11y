@@ -86,6 +86,18 @@ RSpec.describe "What reaches the wire and the SDK" do
   end
 
   describe "the views option" do
+    it "replaces the built-in view of a duration histogram that its pattern matches" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      Libo11y::Testing.start_recorder(views: [{ name: "http.server.*", type: :histogram, aggregation: aggregation }]) do |rec|
+        Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry)
+                                 .call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+
+        streams = rec.metrics.select { |m| m.name == "http.server.request.duration" }
+        expect(streams.length).to eq(1)
+        expect(streams.first.data_points.first.explicit_bounds).to eq([1, 2])
+      end
+    end
+
     it "replaces the built-in view of a duration histogram it names" do
       aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
       view = { name: "http.server.request.duration", type: :histogram, aggregation: aggregation }

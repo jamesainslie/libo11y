@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A client certificate or key file that cannot be read or parsed fails `setup` and `init` with `Libo11y::ExporterError` that names the signal. 0.2.0 let `Errno::ENOENT` or an OpenSSL error through.
 - `Libo11y.shutdown_on_signals` raises `ArgumentError` for an empty list of signals, which it used to wait on for ever, and reads `timeout:` as `Telemetry#shutdown` does.
 - `Testing::Recorder#assert_correlated!` and `#assert_triangle!` no longer ask for a console record from a recorder built with `console_enabled: false`.
+- `Rack::Middleware` ends the span, the duration and the canonical line when the server closes the response body, for a body that is not an Array. The time a streamed body takes counts, and an error it raises is recorded with `error.type`. 0.2.0 ended them when the application returned, before a streamed body was produced. An Array body is complete at that point and ends the request there, as before.
+- An `OTEL_TRACES_SAMPLER` that names no sampler, an `OTEL_TRACES_SAMPLER_ARG` that is not a ratio from 0 to 1 and an `OTEL_METRICS_EXEMPLAR_FILTER` that names no filter give the default with a warning, as in Go and Python. 0.2.0 failed the start with `ExporterError`. The summary reports the sampler that runs.
+- `nil` for an option means the option's default. In 0.2.0 `strict_identity: nil` turned the identity check off.
+- `Testing::Recorder#metrics` returns the current collection, each metric once. 0.2.0 returned every collection made so far, so a look at the metrics could hide a later violation from `assert_conforms!`. `Recorder#exemplars` still returns the exemplars of every collection.
+- The fiber-local keys (`FORCE_EMIT_FIBER_KEY`, `REENTRY_FIBER_KEY`, `RECORD_FIBER_KEY`, `Rack::ROUTE_FIBER_KEY`) are private constants.
 - An injected log processor owns the log export path, as an injected span processor owns the trace export path. With `log_processors` set, no OTLP log exporter is built from the environment, and the summary reports `o11y.config.logs=injected`.
 - A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
@@ -60,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A block scalar whose header follows a tag or an anchor, as in `brief: !!str |`, was read as quoted text, so its content could be refused for an escape.
 - `Detached::Carrier` trims only a space or a tab around a baggage member, so a member with a newline is dropped, and refuses a bad escape in a repeated field.
 - `OTEL_BSP_MAX_QUEUE_SIZE` or `OTEL_BLRP_MAX_QUEUE_SIZE` below the batch size failed the start with a bare `ArgumentError`. The batch size is capped at the queue size. An export timeout that is not finite is ignored.
+- An injected span processor's `on_finishing` was never called. It is forwarded with the live span, as `on_start` is.
+- A view whose name is a pattern, such as `http.server.*`, replaces the built-in view of a duration histogram it matches.
+- `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION` is read from the `env` given and no longer from the process environment under `HERMETIC` or an explicit `env`.
+- `Libo11y.shutdown_on_signals` takes one signal name as well as a list.
 - One injected span processor that raises no longer keeps the others from seeing the span. An `Interrupt` while the globals are installed puts back the ones already replaced.
 
 ### Added

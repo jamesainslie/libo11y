@@ -190,8 +190,22 @@ module Libo11y
         when "always_on" then ExemplarFilter::ALWAYS_ON
         when "always_off" then ExemplarFilter::ALWAYS_OFF
         else
-          raise ExporterError, "o11y: unsupported exemplar filter #{raw.inspect}"
+          # As the Go and Python implementations: a name that is not known
+          # does not stop the service.
+          OpenTelemetry.logger.warn("libo11y: OTEL_METRICS_EXEMPLAR_FILTER=#{raw.inspect} names no exemplar filter, using trace_based")
+          ExemplarFilter::TRACE_BASED
         end
+      end
+
+      SAMPLERS = %w[always_on always_off traceidratio parentbased_always_on parentbased_always_off parentbased_traceidratio].freeze
+      DEFAULT_SAMPLER = "parentbased_always_on"
+
+      # The name of the sampler OTEL_TRACES_SAMPLER selects: the default when
+      # the variable is unset or names no sampler libo11y knows, which is the
+      # sampler that then runs.
+      def sampler_name(env_map)
+        name = value(env_map, "OTEL_TRACES_SAMPLER").to_s.strip.downcase
+        SAMPLERS.include?(name) ? name : DEFAULT_SAMPLER
       end
 
       # The span limits, from env_map and the SDK's defaults. The SDK's own

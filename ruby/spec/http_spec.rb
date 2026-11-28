@@ -249,3 +249,92 @@ RSpec.describe "A Rack public endpoint" do
     end
   end
 end
+
+RSpec.describe "A Rack response body" do
+  let(:env) { { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/report" } }
+
+  def middleware(rec, body)
+    Libo11y::Rack::Middleware.new(->(_env) { [200, { "content-type" => "text/plain" }, body] }, telemetry: rec.telemetry)
+  end
+
+  def duration_points(rec)
+    rec.metrics.find { |m| m.name == "http.server.request.duration" }&.data_points.to_a
+  end
+
+  it "that is an Array is complete when the application returns, so the span ends there" do
+    Libo11y::Testing.start_recorder do |rec|
+      _status, _headers, body = middleware(rec, ["ok"]).call(env)
+
+      expect(body).to eq(["ok"])
+      expect(rec.spans.map(&:name)).to eq(["GET"])
+    end
+  end
+
+  it "that is streamed keeps the span open until the server closes it, and its time counts" do
+    streamed = Class.new do
+      attr_reader :closed
+
+      def each
+        yield "a"
+        sleep 0.15
+        yield "b"
+      end
+
+      def close = @closed = true
+    end.new
+    Libo11y::Testing.start_recorder do |rec|
+      _status, _headers, body = middleware(rec, streamed).call(env)
+      expect(rec.spans).to be_empty
+      expect(body.respond_to?(:each) && !body.respond_to?(:to_ary) && !body.respond_to?(:call)).to be(true)
+
+      chunks = body.enum_for(:each).to_a
+      body.close
+      body.close
+
+      span = rec.spans.first
+      expect(chunks).to eq(%w[a b])
+      expect(streamed.closed).to be(true)
+      expect(rec.spans.length).to eq(1)
+      expect((span.end_timestamp - span.start_timestamp) / 1e9).to be >= 0.15
+      expect(duration_points(rec).map(&:count)).to eq([1])
+      expect(duration_points(rec).first.sum).to be >= 0.15
+      expect(rec.exemplars("http.server.request.duration").map { |e| e[:exemplar].span_id }).to eq([span.span_id])
+    end
+  end
+
+  it "that raises while it is sent marks the span and the measurement" do
+    failing = Class.new do
+      def each
+        yield "a"
+        raise IOError, "client went away"
+      end
+    end.new
+    Libo11y::Testing.start_recorder do |rec|
+      _status, _headers, body = middleware(rec, failing).call(env)
+      expect { body.each { |_chunk| nil } }.to raise_error(IOError)
+      body.close
+
+      span = rec.spans.first
+      expect(span.attributes).to include("error.type" => "IOError", "http.response.status_code" => 200)
+      expect(span.status.code).to eq(OpenTelemetry::Trace::Status::ERROR)
+      expect(duration_points(rec).first.attributes).to include("error.type" => "IOError")
+    end
+  end
+
+  it "that takes a stream is passed on as one, and closes the span when it is closed" do
+    stream_body = Class.new do
+      def call(stream) = stream << "x"
+    end.new
+    Libo11y::Testing.start_recorder do |rec|
+      _status, _headers, body = middleware(rec, stream_body).call(env)
+      expect(body.respond_to?(:call) && !body.respond_to?(:each)).to be(true)
+
+      out = []
+      body.call(out)
+      body.close
+
+      expect(out).to eq(["x"])
+      expect(rec.spans.length).to eq(1)
+    end
+  end
+end

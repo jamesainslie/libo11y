@@ -4,6 +4,7 @@ require "spec_helper"
 require "open3"
 require "pathname"
 require "rbconfig"
+require "stringio"
 require "tempfile"
 
 RSpec.describe "Option validation" do
@@ -17,6 +18,34 @@ RSpec.describe "Option validation" do
 
     expect(status).to be_success, output
     expect(output.lines.last).to eq(Logger::INFO.to_s)
+  end
+
+  it "reads nil for an option as the option's default" do
+    options = Libo11y::Options.new(strict_identity: nil, shutdown_timeout: nil, console_enabled: nil, service_name: nil)
+
+    expect([options.strict_identity, options.shutdown_timeout, options.console_enabled, options.service_name]).to eq([true, 5.0, true, nil])
+    expect { Libo11y.init(env: Libo11y::HERMETIC, strict_identity: nil) }.to raise_error(Libo11y::NoServiceName)
+  end
+
+  it "keeps its fiber-local keys out of the public namespace" do
+    expect(Libo11y.constants.grep(/FIBER_KEY/)).to be_empty
+    expect(Libo11y::Rack.constants.grep(/FIBER_KEY/)).to be_empty
+    expect { Libo11y::Rack::ROUTE_FIBER_KEY }.to raise_error(NameError)
+  end
+
+  it "takes the metric exporter's histogram aggregation from the env map and not from the process" do
+    variable = "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION"
+    build = ->(env) { Libo11y::Internal::Bridges.build_otlp_metric_exporter(env).default_aggregation[:histogram] }
+    aggregation = OpenTelemetry::SDK::Metrics::Aggregation
+    previous = ENV.fetch(variable, nil)
+    ENV[variable] = "base2_exponential_bucket_histogram"
+    begin
+      expect(build.call({})).to eq(aggregation::ExplicitBucketHistogram)
+    ensure
+      ENV[variable] = previous
+    end
+    expect(build.call(variable => " Base2_Exponential_Bucket_Histogram ")).to eq(aggregation::ExponentialBucketHistogram)
+    expect(build.call(variable => "nonsense")).to eq(aggregation::ExplicitBucketHistogram)
   end
 
   it "refuses a shutdown_timeout that is not a finite positive number of seconds" do
@@ -88,10 +117,26 @@ RSpec.describe "Option validation" do
       expect(sampled("OTEL_TRACES_SAMPLER" => "traceidratio", "OTEL_TRACES_SAMPLER_ARG" => "0")).to eq(0)
     end
 
-    it "still refuses an argument that is not a ratio" do
+    it "samples everything for an argument that is not a ratio, as the OpenTelemetry Go SDK does" do
       %w[abc 1.5 -0.1].each do |arg|
-        expect { init(env: { "OTEL_TRACES_SAMPLER" => "traceidratio", "OTEL_TRACES_SAMPLER_ARG" => arg }) }
-          .to raise_error(Libo11y::ExporterError, /invalid trace ratio/), arg
+        expect(sampled("OTEL_TRACES_SAMPLER" => "traceidratio", "OTEL_TRACES_SAMPLER_ARG" => arg)).to eq(1), arg
+      end
+    end
+
+    it "falls back to the default for a sampler or an exemplar filter it does not know, and says which runs" do
+      warnings = StringIO.new
+      previous = OpenTelemetry.logger
+      OpenTelemetry.logger = Logger.new(warnings)
+      begin
+        tel = init(env: { "OTEL_TRACES_SAMPLER" => "always_onn", "OTEL_METRICS_EXEMPLAR_FILTER" => "sometimes",
+                          "OTEL_TRACES_EXPORTER" => "none", "OTEL_METRICS_EXPORTER" => "none", "OTEL_LOGS_EXPORTER" => "none" })
+
+        expect(tel.effective_config).to include("o11y.config.sampler=parentbased_always_on")
+        expect(tel.meter_provider.exemplar_filter).to eq(OpenTelemetry::SDK::Metrics::Exemplar::TraceBasedExemplarFilter)
+        expect(warnings.string).to include("OTEL_TRACES_SAMPLER", "OTEL_METRICS_EXEMPLAR_FILTER")
+        tel.shutdown
+      ensure
+        OpenTelemetry.logger = previous
       end
     end
   end

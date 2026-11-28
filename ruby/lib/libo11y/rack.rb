@@ -15,6 +15,7 @@ module Libo11y
   module Rack
     HTTP_DURATION_BUCKETS = Internal::HttpCommon::DURATION_BUCKETS
     ROUTE_FIBER_KEY = :libo11y_http_route
+    private_constant :ROUTE_FIBER_KEY
     SCOPE_NAME = "libo11y.rack"
 
     # Sets the route template of the request this thread is serving, such as
@@ -79,7 +80,72 @@ module Libo11y
       private
 
       Request = Struct.new(:verb, :scheme, :path, :started, :status, :error)
-      private_constant :Request
+      # One request on its way to completion: what finish needs, and whether it ran.
+      Exchange = Struct.new(:span, :record, :request, :route, :done)
+      private_constant :Request, :Exchange
+
+      # A response body that tells the middleware when the server has closed
+      # it and whether sending it raised. It answers what the body it wraps
+      # answers, so a server still sees an enumerable body, a streaming body
+      # or a file as what it is.
+      class Body
+        def initialize(body, on_error, &on_close)
+          @body = body
+          @on_error = on_error
+          @on_close = on_close
+          @closed = false
+        end
+
+        def each(&)
+          @body.each(&)
+        rescue StandardError => e
+          @on_error.call(e)
+          raise
+        end
+
+        # A streaming body: the server calls it with the stream.
+        def call(stream)
+          @body.call(stream)
+        rescue StandardError => e
+          @on_error.call(e)
+          raise
+        end
+
+        # As Rack::BodyProxy: a caller that takes the Array has the whole body.
+        def to_ary
+          @body.to_ary
+        ensure
+          close
+        end
+
+        def close
+          return if @closed
+
+          @closed = true
+          begin
+            @body.close if @body.respond_to?(:close)
+          ensure
+            @on_close.call
+          end
+        end
+
+        def respond_to?(name, include_all = false) # rubocop:disable Style/OptionalBooleanParameter -- Object#respond_to?'s own signature
+          return @body.respond_to?(name, include_all) if %i[each call to_ary].include?(name.to_sym)
+
+          super
+        end
+
+        def respond_to_missing?(name, include_all = false)
+          name.to_sym != :to_str && @body.respond_to?(name, include_all)
+        end
+
+        def method_missing(name, ...)
+          return super unless @body.respond_to?(name)
+
+          @body.public_send(name, ...)
+        end
+      end
+      private_constant :Body
 
       def serve(env, path)
         method, original = Internal::HttpCommon.normalize_method(env["REQUEST_METHOD"].to_s)
@@ -94,32 +160,68 @@ module Libo11y
         attrs["server.address"] = env["SERVER_NAME"].to_s unless env["SERVER_NAME"].to_s.empty?
         attrs["server.port"] = env["SERVER_PORT"].to_i unless env["SERVER_PORT"].to_s.empty?
 
-        response = nil
         OpenTelemetry::Context.with_current(parent) do
           span = tracer.start_span(Internal::HttpCommon.span_name(method, route), attributes: attrs, links: links, kind: :server)
+          exchange = Exchange.new(span, nil, request, route, false)
+          returned = false
           begin
-            OpenTelemetry::Trace.with_span(span) do
+            response = OpenTelemetry::Trace.with_span(span) do
               Libo11y.start_record do |record|
-                response = @app.call(env)
-                request.status = response[0].to_i
-              rescue StandardError => e
-                request.error = e
-                raise
-              ensure
-                finish(span, record, request, route || resolve_route(env))
+                exchange.record = record
+                @app.call(env)
               end
             end
-            response = with_server_timing(response, span) if @server_timing
+            request.status = response[0].to_i
+            returned = true
+          rescue StandardError => e
+            request.error = e
+            raise
           ensure
-            span.finish
+            # Read here: the route a router set is cleared when call returns.
+            exchange.route = Thread.current[ROUTE_FIBER_KEY] || route || resolve_route(env)
+            # The application raised or was unwound, so no body follows.
+            complete(exchange) unless returned
           end
+          response = with_server_timing(response, span) if @server_timing
+          deliver(response, exchange)
         end
-        response
       end
 
-      # Completes the span, records the duration and writes the canonical line.
+      # The response the server gets. An Array body is complete when the
+      # application returns, so the request ends here. Any other body is
+      # produced while the server sends it: it is wrapped, and the request
+      # ends when the server closes it, as the Rack specification requires
+      # of a server. The time it takes to send counts, and an error it
+      # raises is recorded.
+      def deliver(response, exchange)
+        status, headers, body = response
+        if body.is_a?(Array)
+          complete(exchange)
+          return response
+        end
+
+        failed = ->(error) { exchange.request.error ||= error }
+        [status, headers, Body.new(body, failed) { complete(exchange) }]
+      end
+
+      # Ends the request once: the span's last attributes, the duration and
+      # the canonical line, written with the span current so that the
+      # measurement's exemplar and the line name it.
+      def complete(exchange)
+        return if exchange.done
+
+        exchange.done = true
+        begin
+          OpenTelemetry::Trace.with_span(exchange.span) do
+            finish(exchange.span, exchange.record, exchange.request, exchange.route)
+          end
+        ensure
+          exchange.span.finish
+        end
+      end
+
+      # Sets the span's last attributes, records the duration and writes the canonical line.
       def finish(span, record, request, route)
-        route = Thread.current[ROUTE_FIBER_KEY] || route
         route = nil if route.to_s.empty?
         if route
           span.set_attribute("http.route", route)

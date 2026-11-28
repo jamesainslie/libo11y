@@ -230,6 +230,7 @@ The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 - **Prose and commits.** Never use the em dash character anywhere in Ruby
   sources, docs, or commit messages. Commits use
   `ruby: <type>: <description>` and release tags use `ruby/vX.Y.Z`.
+
 ## Java toolchain
 
 The Java reactor in `java/` targets Java 21 and builds with Maven 3.9. Its

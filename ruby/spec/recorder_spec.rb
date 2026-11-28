@@ -114,6 +114,19 @@ RSpec.describe Libo11y::Testing::Recorder do
       end
     end
 
+    it "sees a secret emitted after an earlier look at the metrics" do
+      Libo11y::Testing.start_recorder do |rec|
+        rec.telemetry.logger.info("x", { "http.request.header.cookie" => "sid=1" })
+        rec.metrics
+        rec.telemetry.tracer("t").in_span("s", attributes: { "http.request.header.cookie" => "sid=1" }) { nil }
+
+        expect { rec.assert_conforms! }.to raise_error(Libo11y::Testing::AssertionError) do |error|
+          expect(error.message).to include("on logs", "on traces")
+        end
+        expect(rec.metrics.count { |metric| metric.name == Libo11y::Spec::METRIC_SCHEMA_VIOLATIONS }).to eq(1)
+      end
+    end
+
     it "fails for a registered event that lacks a required attribute" do
       Libo11y::Testing.start_recorder do |rec|
         rec.telemetry.event(Libo11y::Spec::EVENT_REQUEST_SUMMARY, { "http.request.method" => "GET" })

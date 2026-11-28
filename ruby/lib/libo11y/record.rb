@@ -43,6 +43,7 @@ module Libo11y
   end
 
   RECORD_FIBER_KEY = :libo11y_current_record
+  private_constant :RECORD_FIBER_KEY
 
   def self.current_record
     Thread.current[RECORD_FIBER_KEY]

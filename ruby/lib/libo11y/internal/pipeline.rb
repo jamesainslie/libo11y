@@ -163,9 +163,6 @@ module Libo11y
         )
       end
 
-      # One view per histogram with boundaries: libo11y's own duration
-      # histograms, then the histogram_buckets option, which wins for a name
-      # both give. Then the views option.
       # Registers the boundaries of libo11y's duration histograms and the
       # views option. A view the caller gives for one of those histograms
       # replaces the built-in one, because the SDK writes one stream per
@@ -179,10 +176,11 @@ module Libo11y
 
           arguments.merge(name: arguments[:name].to_s)
         end
-        named = views.map { |view| view[:name] }
+        # A view's name may be a pattern, so the SDK's own matching decides.
+        patterns = views.map { |view| OpenTelemetry::SDK::Metrics::View::RegisteredView.new(view[:name]) }
         buckets = HistogramBuckets::DEFAULTS.merge((@options.histogram_buckets || {}).to_h.transform_keys(&:to_s))
         buckets.each do |name, boundaries|
-          next if named.include?(name)
+          next if patterns.any? { |pattern| pattern.name_match(name) }
 
           aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: Array(boundaries))
           raw.add_view(name, type: :histogram, aggregation: aggregation)

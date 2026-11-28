@@ -80,14 +80,22 @@ module Libo11y
         end
       end
 
+      # The metrics as they stand now: what this collection returns, each
+      # metric once, with its current cumulative value. The pull exporter
+      # also keeps every earlier collection, which this leaves out.
       def metrics
+        collected = @metric_reader.metric_snapshots.length
         @metric_reader.pull
-        @metric_reader.metric_snapshots
+        @metric_reader.metric_snapshots.drop(collected)
       end
 
+      # The exemplars recorded so far, with their metric and data point. The
+      # SDK hands an exemplar out in one collection only, so this reads every
+      # collection.
       def exemplars(metric_name = nil)
+        metrics
         out = []
-        metrics.each do |m|
+        @metric_reader.metric_snapshots.each do |m|
           next if metric_name && m.name != metric_name
 
           Array(m.data_points).each do |dp|

@@ -174,6 +174,13 @@ module Libo11y
           each_processor("on_start") { |processor| processor.on_start(span, parent_context) }
         end
 
+        # The SDK calls this, when a processor defines it, as a span is about
+        # to end. Like on_start it gets the live span, which the policy has
+        # not classified yet.
+        def on_finishing(span)
+          each_processor("on_finishing") { |processor| processor.on_finishing(span) if processor.respond_to?(:on_finishing) }
+        end
+
         def on_finish(span)
           finished = FinishedSpan.new(PolicySpanExporter.redact_span_data(span.to_span_data, @policy), span.context)
           each_processor("on_finish") { |processor| processor.on_finish(finished) }
@@ -413,44 +420,39 @@ module Libo11y
 
       module_function
 
+      # The sampler: the option, else the one OTEL_TRACES_SAMPLER names. A
+      # name libo11y does not know gives the default with a warning, as the
+      # OpenTelemetry Go SDK and the Go and Python implementations do, so a
+      # typo in a standard variable does not stop the service.
       def build_sampler(opt_sampler, env_map)
         return opt_sampler unless opt_sampler.nil?
 
-        raw = env_map["OTEL_TRACES_SAMPLER"]
-        return OpenTelemetry::SDK::Trace::Samplers.parent_based(root: OpenTelemetry::SDK::Trace::Samplers::ALWAYS_ON) if raw.nil? || raw.strip.empty?
+        raw = Env.value(env_map, "OTEL_TRACES_SAMPLER")
+        name = Env.sampler_name(env_map)
+        OpenTelemetry.logger.warn("libo11y: OTEL_TRACES_SAMPLER=#{raw.inspect} names no sampler, using #{name}") if raw && raw.strip.downcase != name
 
-        arg = env_map["OTEL_TRACES_SAMPLER_ARG"].to_s.strip
-        case raw.strip.downcase
-        when "always_on"
-          OpenTelemetry::SDK::Trace::Samplers::ALWAYS_ON
-        when "always_off"
-          OpenTelemetry::SDK::Trace::Samplers::ALWAYS_OFF
-        when "traceidratio"
-          OpenTelemetry::SDK::Trace::Samplers.trace_id_ratio_based(parse_ratio(arg))
-        when "parentbased_always_on"
-          OpenTelemetry::SDK::Trace::Samplers.parent_based(root: OpenTelemetry::SDK::Trace::Samplers::ALWAYS_ON)
-        when "parentbased_always_off"
-          OpenTelemetry::SDK::Trace::Samplers.parent_based(root: OpenTelemetry::SDK::Trace::Samplers::ALWAYS_OFF)
-        when "parentbased_traceidratio"
-          OpenTelemetry::SDK::Trace::Samplers.parent_based(
-            root: OpenTelemetry::SDK::Trace::Samplers.trace_id_ratio_based(parse_ratio(arg))
-          )
-        else
-          raise ExporterError, "o11y: unsupported trace sampler #{raw.inspect}"
+        samplers = OpenTelemetry::SDK::Trace::Samplers
+        ratio = -> { samplers.trace_id_ratio_based(parse_ratio(env_map["OTEL_TRACES_SAMPLER_ARG"].to_s.strip)) }
+        case name
+        when "always_on" then samplers::ALWAYS_ON
+        when "always_off" then samplers::ALWAYS_OFF
+        when "traceidratio" then ratio.call
+        when "parentbased_always_off" then samplers.parent_based(root: samplers::ALWAYS_OFF)
+        when "parentbased_traceidratio" then samplers.parent_based(root: ratio.call)
+        else samplers.parent_based(root: samplers::ALWAYS_ON)
         end
       end
 
-      # The ratio of a ratio sampler. With no argument it is 1, as in the
-      # OpenTelemetry SDKs.
+      # The ratio of a ratio sampler. With no argument, or one that is not a
+      # number from 0 to 1, it is 1, as in the OpenTelemetry Go SDK.
       def parse_ratio(arg)
         return 1.0 if arg.empty?
 
-        val = Float(arg)
-        raise ExporterError, "o11y: invalid trace ratio #{arg.inspect}" if val.nan? || val.negative? || val > 1.0
+        ratio = Float(arg, exception: false)
+        return ratio if ratio && !ratio.nan? && ratio.between?(0.0, 1.0)
 
-        val
-      rescue ArgumentError
-        raise ExporterError, "o11y: invalid trace ratio #{arg.inspect}"
+        OpenTelemetry.logger.warn("libo11y: OTEL_TRACES_SAMPLER_ARG=#{arg.inspect} is not a ratio from 0 to 1, using 1")
+        1.0
       end
 
       def configure_exemplar_filter(meter_provider, filter_sym)
@@ -531,9 +533,19 @@ module Libo11y
           compression: Env.signal_compression(env_map, "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION"),
           timeout: Env.signal_timeout(env_map, "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT"),
           ssl_verify_mode: Env.ssl_verify_mode(env_map),
+          default_aggregation: { histogram: histogram_aggregation(env_map) },
           **tls
         )
         stamp_schema_url(exporter, Opentelemetry::Proto::Collector::Metrics::V1::ExportMetricsServiceRequest, :resource_metrics)
+      end
+
+      # The histogram aggregation OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+      # selects in env_map. It is always passed, because the exporter's own
+      # default reads the process environment.
+      def histogram_aggregation(env_map)
+        aggregation = OpenTelemetry::SDK::Metrics::Aggregation
+        name = Env.value(env_map, "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION").to_s.strip.downcase
+        name == "base2_exponential_bucket_histogram" ? aggregation::ExponentialBucketHistogram : aggregation::ExplicitBucketHistogram
       end
 
       def build_otlp_log_exporter(env_map)

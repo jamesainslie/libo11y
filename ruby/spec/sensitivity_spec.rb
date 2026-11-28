@@ -109,8 +109,9 @@ RSpec.describe "Sensitivity classification on every signal" do
         later.register_callback(-> { 3 })
         listed = meter.create_observable_up_down_counter("jobs.active", callback: [-> { 2 }])
 
-        expect(rec.metrics.find { |m| m.name == "jobs.done" }.data_points.map(&:value)).to eq([3])
-        expect(rec.metrics.find { |m| m.name == "jobs.active" }.data_points.map(&:value)).to eq([2])
+        metrics = rec.metrics
+        expect(metrics.find { |m| m.name == "jobs.done" }.data_points.map(&:value)).to eq([3])
+        expect(metrics.find { |m| m.name == "jobs.active" }.data_points.map(&:value)).to eq([2])
         expect(listed).to respond_to(:unregister)
       end
     end
@@ -343,6 +344,18 @@ RSpec.describe "Injected span processors" do
       def force_flush(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
       def shutdown(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
     end.new
+  end
+
+  it "get on_finishing with the live span, when they define it" do
+    seen = []
+    processor = recording
+    processor.define_singleton_method(:on_finishing) { |span| seen << [span.name, span.recording?] }
+    tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                       span_processors: [processor])
+    tel.tracer("t").in_span("work") { nil }
+    tel.shutdown
+
+    expect(seen).to eq([["work", true]])
   end
 
   it "are isolated from one another, as the SDK isolates its processors" do
