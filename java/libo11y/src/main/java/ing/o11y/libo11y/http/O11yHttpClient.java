@@ -25,6 +25,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Predicate;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Instrumented wrapper over {@link java.net.http.HttpClient} injecting W3C trace/baggage headers,
@@ -51,25 +52,32 @@ public final class O11yHttpClient {
     private final Tracer tracer;
     private final DoubleHistogram duration;
     private final Predicate<URI> propagatePredicate;
-    private final String peerService;
+    private final @Nullable String peerService;
 
-    /** Instruments {@code delegate} (a new default client when {@code null}), propagating to every destination. */
-    public O11yHttpClient(HttpClient delegate, Telemetry telemetry) {
+    /**
+     * Instruments {@code delegate}, propagating trace context and baggage to every destination.
+     *
+     * @param delegate the client that sends the requests, or {@code null} for a new default client
+     * @param telemetry the handle whose tracer, meter and propagators to use
+     */
+    public O11yHttpClient(@Nullable HttpClient delegate, Telemetry telemetry) {
         this(delegate, telemetry, uri -> true, null);
     }
 
     /**
-     * Instruments {@code delegate} (a new default client when {@code null}).
+     * Instruments {@code delegate}.
      *
+     * @param delegate the client that sends the requests, or {@code null} for a new default client
+     * @param telemetry the handle whose tracer, meter and propagators to use
      * @param propagatePredicate decides per destination whether trace and baggage headers are
      *     injected; {@code null} propagates everywhere
      * @param peerService the {@code peer.service} span attribute, or {@code null} for none
      */
     public O11yHttpClient(
-            HttpClient delegate,
+            @Nullable HttpClient delegate,
             Telemetry telemetry,
-            Predicate<URI> propagatePredicate,
-            String peerService) {
+            @Nullable Predicate<URI> propagatePredicate,
+            @Nullable String peerService) {
         this.delegate = delegate == null ? HttpClient.newHttpClient() : delegate;
         this.telemetry = telemetry;
         this.tracer = telemetry.tracer("libo11y.http.client");
@@ -83,7 +91,17 @@ public final class O11yHttpClient {
         this.peerService = peerService;
     }
 
-    /** Sends {@code request} like {@link HttpClient#send}, inside a {@code CLIENT} span. */
+    /**
+     * Sends {@code request} like {@link HttpClient#send}, inside a {@code CLIENT} span, and
+     * records its duration.
+     *
+     * @param <T> the response body type
+     * @param request the request; credentials in its URL are stripped from the span
+     * @param handler the response body handler
+     * @return the response
+     * @throws IOException when sending or receiving fails
+     * @throws InterruptedException when the calling thread is interrupted while waiting
+     */
     public <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> handler)
             throws IOException, InterruptedException {
         Call call = start(request);
@@ -101,6 +119,11 @@ public final class O11yHttpClient {
      * Sends {@code request} like {@link HttpClient#sendAsync(HttpRequest, HttpResponse.BodyHandler)}.
      * The span ends, and the duration is recorded, before the returned future completes. The span
      * is never current on the calling thread after this method returns.
+     *
+     * @param <T> the response body type
+     * @param request the request
+     * @param handler the response body handler
+     * @return the future response
      */
     public <T> CompletableFuture<HttpResponse<T>> sendAsync(
             HttpRequest request, HttpResponse.BodyHandler<T> handler) {
@@ -113,11 +136,17 @@ public final class O11yHttpClient {
      * Only the initiating request is instrumented; pushed responses are not. A {@code null}
      * {@code pushPromiseHandler} accepts no pushes. Cancelling the returned future cancels the
      * underlying request.
+     *
+     * @param <T> the response body type
+     * @param request the request
+     * @param handler the response body handler
+     * @param pushPromiseHandler the handler for server pushes, or {@code null} to accept none
+     * @return the future response
      */
     public <T> CompletableFuture<HttpResponse<T>> sendAsync(
             HttpRequest request,
             HttpResponse.BodyHandler<T> handler,
-            HttpResponse.PushPromiseHandler<T> pushPromiseHandler) {
+            HttpResponse.@Nullable PushPromiseHandler<T> pushPromiseHandler) {
         Call call = start(request);
         CompletableFuture<HttpResponse<T>> sent;
         try (Scope ignored = call.span.makeCurrent()) {
@@ -193,7 +222,7 @@ public final class O11yHttpClient {
         }
 
         /** Ends the span and records the duration, from a status code or a failure. */
-        void end(int status, Throwable failure) {
+        void end(int status, @Nullable Throwable failure) {
             if (failure != null) {
                 String errorType = failure.getClass().getName();
                 span.setAttribute(ERROR_TYPE, errorType);

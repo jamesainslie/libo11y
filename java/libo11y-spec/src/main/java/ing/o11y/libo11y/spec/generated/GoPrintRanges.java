@@ -6,6 +6,7 @@ package ing.o11y.libo11y.spec.generated;
 public final class GoPrintRanges {
     private GoPrintRanges() {}
 
+    /** Inclusive {@code [low, high]} code point pairs, in ascending order, that Go's unicode.IsPrint accepts. */
     public static final int[] RANGES = new int[] {
         32, 126,
         161, 172,

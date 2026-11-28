@@ -27,8 +27,8 @@ import java.util.regex.Pattern;
 /** Composes the single schema-stamped OpenTelemetry Resource with tier-0 validation and sensitivity filtering. */
 public final class ResourceComposer {
     private static final String UNKNOWN_VERSION = "0.0.0-unknown";
-    /** The OpenTelemetry Go container detector's pattern, applied to each /proc/self/cgroup line. */
-    private static final Pattern CONTAINER_ID_RE = Pattern.compile("^.*/(?:.*[-:])?([0-9a-f]+)(?:\\.|[\\t\\n\\f\\r ]*$)");
+    /** A container ID as the OpenTelemetry Java cgroup v1 detector accepts it: 64 lowercase hex digits. */
+    private static final Pattern CONTAINER_ID_RE = Pattern.compile("[0-9a-f]{64}");
     private static final Path CGROUP_PATH = Path.of("/proc/self/cgroup");
     private static final Path MOUNTINFO_PATH = Path.of("/proc/self/mountinfo");
     /*
@@ -223,19 +223,44 @@ public final class ResourceComposer {
     }
 
     /**
-     * Extracts the container ID from /proc/self/cgroup content the way the OpenTelemetry Go
-     * container detector does: the first line whose last path segment ends in a hex run (after an
-     * optional prefix ending in '-' or ':') followed by '.' or the end of the line. Returns null when
-     * no line matches.
+     * Extracts the container ID from /proc/self/cgroup content the way the OpenTelemetry Java
+     * cgroup v1 detector (CgroupV1ContainerIdExtractor) does. For each line in turn it takes the
+     * last path segment, then the part after its last ':' (containerd under the systemd cgroup
+     * driver), or else the part between its last '-' and its last '.' (as in
+     * {@code crio-<id>.scope}). The first such part that is exactly 64 lowercase hex digits is the
+     * ID, so a host path such as {@code /user.slice/user-1000.slice/session-3.scope} names no
+     * container. Returns null when no line holds one.
      */
     public static String containerIdFromCgroup(String cgroup) {
         for (String line : cgroup.split("\\r?\\n")) {
-            Matcher m = CONTAINER_ID_RE.matcher(line);
-            if (m.find()) {
-                return m.group(1);
+            String id = containerIdFromCgroupLine(line);
+            if (id != null) {
+                return id;
             }
         }
         return null;
+    }
+
+    private static String containerIdFromCgroupLine(String line) {
+        int slash = line.lastIndexOf('/');
+        if (slash < 0) {
+            return null;
+        }
+        String last = line.substring(slash + 1);
+        String candidate;
+        int colon = last.lastIndexOf(':');
+        if (colon >= 0) {
+            candidate = last.substring(colon + 1);
+        } else {
+            int start = last.lastIndexOf('-') + 1;
+            int dot = last.lastIndexOf('.');
+            int end = dot < 0 ? last.length() : dot;
+            if (start > end) {
+                return null;
+            }
+            candidate = last.substring(start, end);
+        }
+        return CONTAINER_ID_RE.matcher(candidate).matches() ? candidate : null;
     }
 
     private static String detectContainerId() {

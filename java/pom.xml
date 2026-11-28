@@ -52,9 +52,18 @@
         <project.build.outputTimestamp>2026-11-28T00:00:00Z</project.build.outputTimestamp>
         <maven.compiler.release>21</maven.compiler.release>
         <spring-boot.version>4.2.0</spring-boot.version>
+        <!-- The OpenTelemetry, Micrometer and Micrometer Tracing lines libo11y is built and
+             tested on. Their BOMs are imported ahead of Spring Boot's, so these versions win
+             for the modules that do not use Spring Boot and for every consumer of this POM. -->
+        <opentelemetry.version>1.68.0</opentelemetry.version>
+        <micrometer.version>1.18.0</micrometer.version>
+        <micrometer-tracing.version>1.8.0</micrometer-tracing.version>
         <!-- OTLP protobuf bindings for the libo11y-test receiver. Built on the
              same protobuf-java line Spring Boot manages (4.36.x). -->
         <opentelemetry-proto.version>1.11.1-alpha</opentelemetry-proto.version>
+        <!-- The JSpecify nullness annotations every module's public API carries:
+             the version Spring Boot 4.2.0 manages. -->
+        <jspecify.version>1.0.1</jspecify.version>
         <maven-compiler-plugin.version>3.14.0</maven-compiler-plugin.version>
         <maven-surefire-plugin.version>3.5.3</maven-surefire-plugin.version>
         <maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
@@ -77,11 +86,37 @@
     <dependencyManagement>
         <dependencies>
             <dependency>
+                <groupId>io.opentelemetry</groupId>
+                <artifactId>opentelemetry-bom</artifactId>
+                <version>${opentelemetry.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.micrometer</groupId>
+                <artifactId>micrometer-bom</artifactId>
+                <version>${micrometer.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.micrometer</groupId>
+                <artifactId>micrometer-tracing-bom</artifactId>
+                <version>${micrometer-tracing.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-dependencies</artifactId>
                 <version>${spring-boot.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.jspecify</groupId>
+                <artifactId>jspecify</artifactId>
+                <version>${jspecify.version}</version>
             </dependency>
             <dependency>
                 <groupId>io.opentelemetry.proto</groupId>
@@ -151,6 +186,11 @@
                             <manifest>
                                 <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
                             </manifest>
+                            <!-- A stable module name on the module path. Every jar module sets
+                                 libo11y.module.name; scripts/java-release-check.sh checks each. -->
+                            <manifestEntries>
+                                <Automatic-Module-Name>${libo11y.module.name}</Automatic-Module-Name>
+                            </manifestEntries>
                         </archive>
                     </configuration>
                 </plugin>
@@ -164,7 +204,13 @@
                     <artifactId>maven-javadoc-plugin</artifactId>
                     <version>${maven-javadoc-plugin.version}</version>
                     <configuration>
-                        <doclint>all,-missing</doclint>
+                        <!-- Every public and protected member of the public API needs a doc
+                             comment: a missing one fails the release build. The internal
+                             packages are implementation detail, so they are left out of the
+                             published Javadoc and of the check. -->
+                        <doclint>all</doclint>
+                        <failOnWarnings>true</failOnWarnings>
+                        <excludePackageNames>ing.o11y.libo11y.internal</excludePackageNames>
                         <quiet>true</quiet>
                     </configuration>
                 </plugin>

@@ -32,6 +32,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.logging.Logger;
 import javax.sql.DataSource;
+import org.jspecify.annotations.Nullable;
 
 /**
  * JDBC {@link DataSource} wrapper that follows the database client semantic conventions, matching
@@ -83,17 +84,17 @@ public final class O11yDataSource implements DataSource {
             "executeLargeUpdate", "executeLargeBatch");
 
     private final DataSource delegate;
-    private final String dbNamespace;
+    private final @Nullable String dbNamespace;
     private final Tracer tracer;
     private final DoubleHistogram durationHistogram;
     /** The database system, or {@code null} until it is read from the first connection's URL. */
-    private volatile DbSystem system;
+    private volatile @Nullable DbSystem system;
 
     /** A {@code db.system.name} value and its lexer, which is {@code null} when no lexer is known. */
-    private record DbSystem(String name, Dialect dialect) {
+    private record DbSystem(String name, SqlSanitizer.@Nullable Dialect dialect) {
         static final DbSystem OTHER = new DbSystem(OTHER_SQL, null);
 
-        static DbSystem of(String name) {
+        static DbSystem of(@Nullable String name) {
             return name == null || name.isEmpty() ? OTHER : new DbSystem(name, SqlSanitizer.dialectFor(name));
         }
 
@@ -118,11 +119,13 @@ public final class O11yDataSource implements DataSource {
      *     empty means {@code other_sql}
      * @param dbNamespace the {@code db.namespace} value, or {@code null} to leave it off
      */
-    public O11yDataSource(DataSource delegate, Telemetry telemetry, String dbSystem, String dbNamespace) {
+    public O11yDataSource(
+            DataSource delegate, Telemetry telemetry, @Nullable String dbSystem, @Nullable String dbNamespace) {
         this(delegate, telemetry, DbSystem.of(dbSystem), dbNamespace);
     }
 
-    private O11yDataSource(DataSource delegate, Telemetry telemetry, DbSystem system, String dbNamespace) {
+    private O11yDataSource(
+            DataSource delegate, Telemetry telemetry, @Nullable DbSystem system, @Nullable String dbNamespace) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         Objects.requireNonNull(telemetry, "telemetry");
         this.system = system;
@@ -147,7 +150,8 @@ public final class O11yDataSource implements DataSource {
      * @param dbNamespace the {@code db.namespace} value, or {@code null} to leave it off
      * @return the instrumented data source
      */
-    public static O11yDataSource detectingSystem(DataSource delegate, Telemetry telemetry, String dbNamespace) {
+    public static O11yDataSource detectingSystem(
+            DataSource delegate, Telemetry telemetry, @Nullable String dbNamespace) {
         return new O11yDataSource(delegate, telemetry, (DbSystem) null, dbNamespace);
     }
 
@@ -157,7 +161,7 @@ public final class O11yDataSource implements DataSource {
      * @param url a JDBC URL such as {@code jdbc:postgresql://host/db}; may be {@code null}
      * @return the {@code db.system.name} value
      */
-    static String systemForJdbcUrl(String url) {
+    static String systemForJdbcUrl(@Nullable String url) {
         if (url == null) {
             return OTHER_SQL;
         }
@@ -506,12 +510,12 @@ public final class O11yDataSource implements DataSource {
     }
 
     @Override
-    public PrintWriter getLogWriter() throws SQLException {
+    public @Nullable PrintWriter getLogWriter() throws SQLException {
         return delegate.getLogWriter();
     }
 
     @Override
-    public void setLogWriter(PrintWriter out) throws SQLException {
+    public void setLogWriter(@Nullable PrintWriter out) throws SQLException {
         delegate.setLogWriter(out);
     }
 

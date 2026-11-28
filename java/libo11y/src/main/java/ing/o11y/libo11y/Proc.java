@@ -8,10 +8,12 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import org.jspecify.annotations.Nullable;
 
 /**
- * Child-process ({@code TRACEPARENT}/{@code TRACESTATE}, never baggage) and
- * framed-socket trace propagation without depending on process globals.
+ * Trace propagation across a process boundary without process globals: to a child process through
+ * the {@code TRACEPARENT} and {@code TRACESTATE} environment variables (never baggage), and over a
+ * framed socket through a header map that carries the handle's propagators, baggage included.
  */
 public final class Proc {
     private static final W3CTraceContextPropagator TRACE_ONLY = W3CTraceContextPropagator.getInstance();
@@ -30,12 +32,12 @@ public final class Proc {
     private static final TextMapGetter<Map<String, String>> ENV_GETTER = new TextMapGetter<>() {
         @Override
         @SuppressWarnings("deprecation")
-        public Iterable<String> keys(Map<String, String> carrier) {
+        public Iterable<String> keys(@Nullable Map<String, String> carrier) {
             return carrier == null ? java.util.List.of() : carrier.keySet();
         }
 
         @Override
-        public String get(Map<String, String> carrier, String key) {
+        public @Nullable String get(@Nullable Map<String, String> carrier, String key) {
             if (carrier == null || key == null) {
                 return null;
             }
@@ -56,12 +58,12 @@ public final class Proc {
     private static final TextMapGetter<Map<String, String>> FRAME_GETTER = new TextMapGetter<>() {
         @Override
         @SuppressWarnings("deprecation")
-        public Iterable<String> keys(Map<String, String> carrier) {
+        public Iterable<String> keys(@Nullable Map<String, String> carrier) {
             return carrier == null ? java.util.List.of() : carrier.keySet();
         }
 
         @Override
-        public String get(Map<String, String> carrier, String key) {
+        public @Nullable String get(@Nullable Map<String, String> carrier, String key) {
             if (carrier == null || key == null) {
                 return null;
             }
@@ -78,35 +80,68 @@ public final class Proc {
         }
     };
 
-    /** Returns {@code TRACEPARENT} and optional {@code TRACESTATE} environment entries (never baggage). */
-    public static Map<String, String> envEntries(Context context) {
+    /**
+     * Returns the {@code TRACEPARENT} entry, and {@code TRACESTATE} when the span has trace state,
+     * for {@code context}'s span. Baggage is never included.
+     *
+     * @param context the context whose span to propagate, or {@code null} for the current context
+     * @return the entries, unmodifiable; empty when the context has no valid span
+     */
+    public static Map<String, String> envEntries(@Nullable Context context) {
         Map<String, String> out = new LinkedHashMap<>();
         TRACE_ONLY.inject(context == null ? Context.current() : context, out, ENV_SETTER);
         return Collections.unmodifiableMap(out);
     }
 
-    /** Injects {@code TRACEPARENT}/{@code TRACESTATE} into a mutable environment map (e.g. ProcessBuilder.environment()). */
-    public static void injectEnv(Context context, Map<String, String> env) {
+    /**
+     * Writes {@link #envEntries(Context)} into a mutable environment map, such as {@code
+     * ProcessBuilder.environment()}, first removing any {@code TRACEPARENT} and {@code TRACESTATE}
+     * it already holds, so a child never inherits a stale parent.
+     *
+     * @param context the context whose span to propagate, or {@code null} for the current context
+     * @param env the environment to change
+     */
+    public static void injectEnv(@Nullable Context context, Map<String, String> env) {
         env.remove("TRACEPARENT");
         env.remove("TRACESTATE");
         env.putAll(envEntries(context));
     }
 
-    /** Extracts trace context from {@code TRACEPARENT}/{@code TRACESTATE} environment variables. */
-    public static Context extractEnv(Map<String, String> env) {
+    /**
+     * Reads the parent span context a parent process passed in {@code TRACEPARENT} and {@code
+     * TRACESTATE}, such as {@code System.getenv()}. The variable names must be upper case.
+     *
+     * @param env the environment, or {@code null}
+     * @return the root context with the remote parent span, or the root context when there is none
+     */
+    public static Context extractEnv(@Nullable Map<String, String> env) {
         return TRACE_ONLY.extract(Context.root(), env, ENV_GETTER);
     }
 
-    /** Injects trace and egress-filtered baggage headers into a framed-socket header map using the given Telemetry. */
-    public static Map<String, String> injectFrame(Telemetry telemetry, Context context) {
+    /**
+     * Returns the headers that carry {@code context} over a framed socket, written by the
+     * handle's propagators: trace context and baggage, with baggage filtered by the egress policy.
+     *
+     * @param telemetry the handle whose propagators to use
+     * @param context the context to propagate, or {@code null} for the current context
+     * @return the headers, unmodifiable
+     */
+    public static Map<String, String> injectFrame(Telemetry telemetry, @Nullable Context context) {
         Map<String, String> frame = new LinkedHashMap<>();
         telemetry.propagators().getTextMapPropagator().inject(
                 context == null ? Context.current() : context, frame, FRAME_SETTER);
         return Collections.unmodifiableMap(frame);
     }
 
-    /** Extracts trace and baggage context from a framed-socket header map using the given Telemetry. */
-    public static Context extractFrame(Telemetry telemetry, Map<String, String> frame) {
+    /**
+     * Reads the trace context and baggage that {@link #injectFrame} wrote. Header names are
+     * matched exactly first and then case-insensitively.
+     *
+     * @param telemetry the handle whose propagators to use
+     * @param frame the received headers, or {@code null}
+     * @return the root context with what the headers carry
+     */
+    public static Context extractFrame(Telemetry telemetry, @Nullable Map<String, String> frame) {
         return telemetry.propagators().getTextMapPropagator().extract(Context.root(), frame, FRAME_GETTER);
     }
 }

@@ -33,10 +33,13 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.jspecify.annotations.Nullable;
 
 /**
- * Owned telemetry handle returned by {@link O11y#setup(O11yOptions)} and {@link O11y#init(O11yOptions)}.
- * Implements {@link AutoCloseable} with idempotent, bounded, concurrent per-signal shutdown.
+ * The telemetry handle {@link O11y#setup(O11yOptions)} and {@link O11y#init(O11yOptions)} return:
+ * one resource, one sensitivity policy and one pipeline per signal, owned by the caller. Closing
+ * it shuts every signal down concurrently, once, within a bounded time. Every method is
+ * thread-safe.
  */
 public final class Telemetry implements AutoCloseable {
     private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(5);
@@ -53,14 +56,14 @@ public final class Telemetry implements AutoCloseable {
             SensitivityPolicy policy,
             StructuredLogger logger,
             Map<String, Object> effectiveConfig,
-            PolicyBridges.JvmRuntimeMetrics runtimeMetrics,
-            Duration defaultShutdownTimeout,
+            PolicyBridges.@Nullable JvmRuntimeMetrics runtimeMetrics,
+            @Nullable Duration defaultShutdownTimeout,
             boolean disabled,
             ExportFailures spanFailures,
             ExportFailures metricFailures,
             ExportFailures logFailures,
             Map<Spec.Signal, List<Supplier<CompletableResultCode>>> unownedParts,
-            Consumer<Telemetry> onShutdownComplete) {}
+            @Nullable Consumer<Telemetry> onShutdownComplete) {}
 
     private final SdkTracerProvider sdkTracerProvider;
     private final TracerProvider tracerProvider;
@@ -73,13 +76,13 @@ public final class Telemetry implements AutoCloseable {
     private final SensitivityPolicy policy;
     private final StructuredLogger logger;
     private final Map<String, Object> effectiveConfig;
-    private final PolicyBridges.JvmRuntimeMetrics runtimeMetrics;
+    private final PolicyBridges.@Nullable JvmRuntimeMetrics runtimeMetrics;
     private final Duration defaultShutdownTimeout;
     private final ExportFailures spanFailures;
     private final ExportFailures metricFailures;
     private final ExportFailures logFailures;
     private final Map<Spec.Signal, List<Supplier<CompletableResultCode>>> unownedParts;
-    private final Consumer<Telemetry> onShutdownComplete;
+    private final @Nullable Consumer<Telemetry> onShutdownComplete;
 
     private final AtomicReference<CompletableFuture<ShutdownReport>> shutdownFuture = new AtomicReference<>();
 
@@ -131,7 +134,13 @@ public final class Telemetry implements AutoCloseable {
         };
     }
 
-    /** Returns an OpenTelemetry facade backed by this handle's single pipeline and policy-enforcing meter provider. */
+    /**
+     * Returns an {@link OpenTelemetry} view of this handle, for instrumentation that takes one:
+     * its tracer provider, its sensitivity-enforcing meter provider, its logger provider and its
+     * propagators.
+     *
+     * @return the view; the same instance on every call
+     */
     public OpenTelemetry openTelemetry() {
         return openTelemetry;
     }
@@ -139,11 +148,19 @@ public final class Telemetry implements AutoCloseable {
     /**
      * Returns the SDK tracer provider. While {@code OTEL_SDK_DISABLED} switches the SDK off it has
      * no processor and samples nothing, and {@link #tracerProvider()} hands out the no-op provider.
+     *
+     * @return the SDK tracer provider
      */
     public SdkTracerProvider sdkTracerProvider() {
         return sdkTracerProvider;
     }
 
+    /**
+     * Returns the SDK logger provider, whose processors apply the sensitivity policy to every
+     * record before export.
+     *
+     * @return the SDK logger provider
+     */
     public SdkLoggerProvider sdkLoggerProvider() {
         return sdkLoggerProvider;
     }
@@ -152,6 +169,8 @@ public final class Telemetry implements AutoCloseable {
      * Returns the tracer provider: the SDK's, or the OpenTelemetry no-op provider while
      * {@code OTEL_SDK_DISABLED} switches the SDK off, which records nothing and keeps the
      * parent's span context so context still propagates.
+     *
+     * @return the tracer provider
      */
     public TracerProvider tracerProvider() {
         return tracerProvider;
@@ -162,43 +181,102 @@ public final class Telemetry implements AutoCloseable {
      * attributes unless the PII mode is {@link PiiMode#KEEP}, from every measurement before the SDK
      * sees it, so neither data points nor exemplars carry them. This and {@link #openTelemetry()}
      * are the only ways to get a meter; the SDK meter provider itself is not exposed.
+     *
+     * @return the sensitivity-enforcing meter provider
      */
     public MeterProvider meterProvider() {
         return policyMeterProvider;
     }
 
+    /**
+     * Returns the logger provider for log bridges, the same provider as {@link
+     * #sdkLoggerProvider()}.
+     *
+     * @return the logger provider
+     */
     public LoggerProvider loggerProvider() {
         return sdkLoggerProvider;
     }
 
+    /**
+     * Returns the propagators: W3C trace context and baggage by default, or the ones {@code
+     * OTEL_PROPAGATORS} names, with outgoing baggage filtered by the egress policy.
+     *
+     * @return the propagators
+     */
     public ContextPropagators propagators() {
         return propagators;
     }
 
+    /**
+     * Returns a tracer for an instrumentation scope.
+     *
+     * @param instrumentationScopeName the instrumenting library or component, such as {@code
+     *     com.example.orders}
+     * @return the tracer
+     */
     public Tracer tracer(String instrumentationScopeName) {
         return tracerProvider.get(instrumentationScopeName);
     }
 
+    /**
+     * Returns a sensitivity-enforcing meter for an instrumentation scope.
+     *
+     * @param instrumentationScopeName the instrumenting library or component, such as {@code
+     *     com.example.orders}
+     * @return the meter
+     */
     public Meter meter(String instrumentationScopeName) {
         return policyMeterProvider.get(instrumentationScopeName);
     }
 
+    /**
+     * Returns the structured logger that writes to the console, the extra sinks and the OTLP log
+     * leg, through the sensitivity policy.
+     *
+     * @return the logger
+     */
     public StructuredLogger logger() {
         return logger;
     }
 
-    public void event(String eventName, Map<String, Object> attrs) {
+    /**
+     * Emits an event through {@link #logger()}, as {@link StructuredLogger#event} does:
+     * force-emitted whatever the minimum level.
+     *
+     * @param eventName the event name, carried as {@code event.name}
+     * @param attrs the event's attributes, or {@code null}
+     */
+    public void event(String eventName, @Nullable Map<String, Object> attrs) {
         logger.event(eventName, attrs);
     }
 
+    /**
+     * Returns the resource every signal carries: the schema URL, the resolved service identity
+     * and the detected host, process and container attributes, after the sensitivity policy.
+     *
+     * @return the resource
+     */
     public Resource resource() {
         return resource;
     }
 
-    public SensitivityPolicy policy() {
+    /**
+     * Returns the sensitivity classifier this handle's pipelines enforce: the specification's
+     * registry merged with the application registries in the options.
+     *
+     * @return the handle's classifier
+     */
+    public SensitivityClassifier policy() {
         return policy;
     }
 
+    /**
+     * Returns the configuration this handle resolved from the options and the environment, as the
+     * {@code o11y.telemetry.configured} startup event reports it, keyed by attribute name.
+     *
+     * @return an unmodifiable map
+     */
     public Map<String, Object> effectiveConfig() {
         return effectiveConfig;
     }
@@ -210,10 +288,10 @@ public final class Telemetry implements AutoCloseable {
      * failed while the call ran, including a batch a background worker exported that the call did
      * not start.
      *
-     * @param timeout the longest the call waits
+     * @param timeout the longest the call waits, or {@code null} for the shutdown timeout
      * @return the per-signal result
      */
-    public ShutdownReport forceFlush(Duration timeout) {
+    public ShutdownReport forceFlush(@Nullable Duration timeout) {
         long deadlineNanos = System.nanoTime() + budget(timeout).toNanos();
         ExportFailures.Window traces = spanFailures.open();
         ExportFailures.Window metrics = metricFailures.open();
@@ -228,7 +306,8 @@ public final class Telemetry implements AutoCloseable {
                 flushOutcome(Spec.Signal.LOGS, l, started[2], logs, deadlineNanos));
     }
 
-    private static CompletableResultCode start(Supplier<CompletableResultCode> call, Throwable[] thrown, int i) {
+    private static @Nullable CompletableResultCode start(
+            Supplier<CompletableResultCode> call, @Nullable Throwable[] thrown, int i) {
         try {
             return call.get();
         } catch (RuntimeException ex) {
@@ -237,10 +316,10 @@ public final class Telemetry implements AutoCloseable {
         }
     }
 
-    private static Throwable flushOutcome(
+    private static @Nullable Throwable flushOutcome(
             Spec.Signal signal,
-            CompletableResultCode result,
-            Throwable thrown,
+            @Nullable CompletableResultCode result,
+            @Nullable Throwable thrown,
             ExportFailures.Window window,
             long deadlineNanos) {
         Throwable err = thrown;
@@ -255,6 +334,12 @@ public final class Telemetry implements AutoCloseable {
         return combine(err, window.close());
     }
 
+    /**
+     * Shuts down with the shutdown timeout ({@link O11yOptions.Builder#shutdownTimeout}, 5 seconds
+     * by default), as {@link #shutdown(Duration)} does.
+     *
+     * @return the per-signal result
+     */
     public ShutdownReport shutdown() {
         return shutdown(defaultShutdownTimeout);
     }
@@ -272,10 +357,10 @@ public final class Telemetry implements AutoCloseable {
      * returns the same report, except that a caller still waiting when its own deadline passes
      * gets a report whose every signal is a {@link TimeoutException}.
      *
-     * @param timeout the longest the call waits
+     * @param timeout the longest the call waits, or {@code null} for the shutdown timeout
      * @return the per-signal result
      */
-    public ShutdownReport shutdown(Duration timeout) {
+    public ShutdownReport shutdown(@Nullable Duration timeout) {
         long deadlineNanos = System.nanoTime() + budget(timeout).toNanos();
         CompletableFuture<ShutdownReport> mine = new CompletableFuture<>();
         CompletableFuture<ShutdownReport> existing = shutdownFuture.compareAndExchange(null, mine);
@@ -371,7 +456,8 @@ public final class Telemetry implements AutoCloseable {
         return done;
     }
 
-    private static Throwable await(Spec.Signal signal, CompletableFuture<Throwable> step, long deadlineNanos) {
+    private static @Nullable Throwable await(
+            Spec.Signal signal, CompletableFuture<Throwable> step, long deadlineNanos) {
         try {
             return step.get(Math.max(0L, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (TimeoutException ex) {
@@ -402,7 +488,7 @@ public final class Telemetry implements AutoCloseable {
     }
 
     /** Emits o11y.telemetry.dropped for a signal that failed, as Go does: its signal and the error's type. */
-    private void emitDropped(Spec.Signal signal, Throwable err) {
+    private void emitDropped(Spec.Signal signal, @Nullable Throwable err) {
         if (err == null) {
             return;
         }
@@ -422,7 +508,7 @@ public final class Telemetry implements AutoCloseable {
     }
 
     /** Returns {@code first}, with {@code next} suppressed onto it, or whichever is not {@code null}. */
-    private static Throwable combine(Throwable first, Throwable next) {
+    private static @Nullable Throwable combine(@Nullable Throwable first, @Nullable Throwable next) {
         if (first == null) {
             return next;
         }
@@ -432,7 +518,7 @@ public final class Telemetry implements AutoCloseable {
         return first;
     }
 
-    private Duration budget(Duration timeout) {
+    private Duration budget(@Nullable Duration timeout) {
         return (timeout == null || timeout.isNegative() || timeout.isZero()) ? defaultShutdownTimeout : timeout;
     }
 

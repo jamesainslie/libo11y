@@ -168,6 +168,27 @@ check_artifact() {
 	manifest="$(unzip_entry "$base.jar" META-INF/MANIFEST.MF | tr -d '\r')"
 	grep -qxF "Implementation-Version: $plain" <<<"$manifest" ||
 		fail "$artifact-$plain.jar has no Implementation-Version: $plain in its manifest"
+	local module_name
+	module_name="$(module_name_of "$artifact")"
+	grep -qxF "Automatic-Module-Name: $module_name" <<<"$manifest" ||
+		fail "$artifact-$plain.jar has no Automatic-Module-Name: $module_name in its manifest"
+	# The packages that hold classes, one per line, tagged with the jar, for the split check.
+	grep -E '\.class$' <<<"$listing" | grep -v '^META-INF/' | sed -E 's#/[^/]+$##; s#/#.#g' | sort -u |
+		sed "s#\$# $artifact#" >>"$tmp/packages"
+}
+
+# module_name_of ARTIFACT: the Automatic-Module-Name each jar must carry, its
+# root package. A new jar module must be added here.
+module_name_of() {
+	case "$1" in
+	libo11y-spec) echo ing.o11y.libo11y.spec ;;
+	libo11y) echo ing.o11y.libo11y ;;
+	libo11y-test) echo ing.o11y.libo11y.test ;;
+	libo11y-micrometer) echo ing.o11y.libo11y.micrometer ;;
+	libo11y-spring-boot-starter) echo ing.o11y.libo11y.spring ;;
+	libo11y-cli) echo ing.o11y.libo11y.cli ;;
+	*) fail "$1 is a jar with no expected Automatic-Module-Name; add it to module_name_of" ;;
+	esac
 }
 
 # unzip_entry ARCHIVE ENTRY: print one entry, using the JDK so the script
@@ -189,6 +210,10 @@ done
 require_pom_elements "$group_dir/libo11y-bom/$plain/libo11y-bom-$plain.pom" url licenses developers scm
 [[ "${#jar_modules[@]}" -gt 0 ]] || fail "the reactor built no jars"
 echo "java-release-check: ${#jar_modules[@]} jars with sources and javadoc, and every POM, are in the repository layout"
+# A package in two jars would stop them loading as modules side by side.
+split="$(awk '{jars[$1] = jars[$1] " " $2; n[$1]++} END {for (p in n) if (n[p] > 1) print p ":" jars[p]}' "$tmp/packages")"
+[[ -z "$split" ]] || fail "packages split across jars: $split"
+echo "java-release-check: every jar has its Automatic-Module-Name, and no package is in two jars"
 
 # Build and run a consumer outside the repository.
 consumer="$tmp/consumer"

@@ -16,9 +16,10 @@ import (
 
 // Where the Java artifacts land, inside java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated.
 const (
-	javaSpecPath    = "java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated/Spec.java"
-	javaTablesPath  = "java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated/SpecTables.java"
-	javaGoPrintPath = "java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated/GoPrintRanges.java"
+	javaSpecPath        = "java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated/Spec.java"
+	javaTablesPath      = "java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated/SpecTables.java"
+	javaGoPrintPath     = "java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated/GoPrintRanges.java"
+	javaPackageInfoPath = "java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated/package-info.java"
 )
 
 // javaReservedTypes are nested type names a generated enum class may not take inside Spec.
@@ -353,12 +354,12 @@ const javaSpecTypes = `
          * @param value the value, or {@code null}
          * @return the wire value, or {@code null} when {@code value} is {@code null}
          */
-        public Object wireValue(T value) {
+        public @Nullable Object wireValue(@Nullable T value) {
             return value instanceof WireValue w ? w.value() : value;
         }
 
         @Override
-        public boolean equals(Object o) {
+        public boolean equals(@Nullable Object o) {
             return o instanceof Key<?> other
                     && key.equals(other.key)
                     && type == other.type
@@ -438,7 +439,7 @@ const javaSpecTypes = `
         }
 
         @Override
-        public boolean equals(Object o) {
+        public boolean equals(@Nullable Object o) {
             return o instanceof TemplateKey<?> other
                     && key.equals(other.key)
                     && type == other.type
@@ -504,7 +505,7 @@ func writeJavaEnum(b *strings.Builder, e javaEnum) {
 	b.WriteString("         * @param value an untrusted wire value, or {@code null}\n")
 	b.WriteString("         * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list\n")
 	b.WriteString("         */\n")
-	fmt.Fprintf(b, "        public static Optional<%s> fromValue(String value) {\n", e.typeName)
+	fmt.Fprintf(b, "        public static Optional<%s> fromValue(@Nullable String value) {\n", e.typeName)
 	b.WriteString("            if (value == null) {\n                return Optional.empty();\n            }\n")
 	b.WriteString("            return switch (value) {\n")
 	for i, member := range e.members {
@@ -517,7 +518,7 @@ func writeJavaEnum(b *strings.Builder, e javaEnum) {
 	b.WriteString("         * @param value an untrusted wire value, or {@code null}\n")
 	b.WriteString("         * @return whether {@link #fromValue(String)} finds a constant for it\n")
 	b.WriteString("         */\n")
-	b.WriteString("        public static boolean isValid(String value) {\n")
+	b.WriteString("        public static boolean isValid(@Nullable String value) {\n")
 	b.WriteString("            return value != null && WIRE_VALUES.contains(value);\n")
 	b.WriteString("        }\n")
 	b.WriteString("    }\n")
@@ -542,7 +543,7 @@ func writeJavaEnvironment(b *strings.Builder, e *javaEnum) {
 	b.WriteString("         * @param value the value, or {@code null}\n")
 	b.WriteString("         * @return whether {@link #REGISTERED} holds {@code value}\n")
 	b.WriteString("         */\n")
-	b.WriteString("        public static boolean isRegistered(String value) {\n")
+	b.WriteString("        public static boolean isRegistered(@Nullable String value) {\n")
 	b.WriteString("            return value != null && REGISTERED.contains(value);\n")
 	b.WriteString("        }\n")
 	b.WriteString("    }\n")
@@ -564,7 +565,7 @@ func genJavaSpec(m *model) (string, error) {
 	}
 	var b strings.Builder
 	javaHeader(&b, m)
-	b.WriteString("import java.util.Objects;\nimport java.util.Optional;\nimport java.util.Set;\n\n")
+	b.WriteString("import java.util.Objects;\nimport java.util.Optional;\nimport java.util.Set;\nimport org.jspecify.annotations.Nullable;\n\n")
 	b.WriteString("/** Generated libo11y specification constants, typed attribute keys, events, metrics, and closed enums. */\n")
 	b.WriteString("public final class Spec {\n")
 	b.WriteString("    private Spec() {}\n\n")
@@ -722,33 +723,61 @@ import java.util.Set;
 public final class SpecTables {
     private SpecTables() {}
 
+    /** How sensitive an attribute's value is, which decides what each signal may carry. */
     public enum Sensitivity {
+        /** Safe to show anyone. */
         PUBLIC,
+        /** Operational detail for the service's own operators; the default for an unregistered key. */
         INTERNAL,
+        /** Personal data: dropped, tokenized or kept per the PII mode, and never put on a metric unless kept. */
         PII,
+        /** A credential or secret: dropped from every signal. */
         SECRET
     }
 
+    /** How many distinct values an attribute takes, which decides whether it may label a metric. */
     public enum Cardinality {
+        /** A closed set the registry lists. */
         ENUM,
+        /** A small set that does not grow with traffic. */
         BOUNDED,
+        /** A set that grows with traffic, such as an ID. */
         UNBOUNDED
     }
 
+    /** How strongly the specification asks for an attribute. */
     public enum Requirement {
+        /** Always present. */
         REQUIRED,
+        /** Present when the condition in its registry entry holds. */
         CONDITIONALLY_REQUIRED,
+        /** Present when the information is available. */
         RECOMMENDED,
+        /** Present only when the application turns it on. */
         OPT_IN
     }
 
+    /** The OpenTelemetry instrument a registered metric uses. */
     public enum InstrumentKind {
+        /** A monotonic sum. */
         COUNTER,
+        /** A distribution of measurements. */
         HISTOGRAM,
+        /** The last observed value. */
         GAUGE,
+        /** A sum that goes up and down. */
         UP_DOWN_COUNTER
     }
 
+    /**
+     * A resource attribute the specification defines.
+     *
+     * @param key the attribute key
+     * @param tier the resource tier that defines it, such as {@code tier0}
+     * @param requirement how strongly the specification asks for it
+     * @param source where its value comes from, or the empty string
+     * @param role what it identifies, or the empty string
+     */
     public record ResourceAttr(
             String key,
             String tier,
@@ -756,11 +785,25 @@ public final class SpecTables {
             String source,
             String role) {}
 
+    /**
+     * An event the specification defines.
+     *
+     * @param name the event name
+     * @param required the attributes every such event carries
+     * @param requiredTemplates the template prefixes every such event carries at least one key under
+     */
     public record EventInfo(
             String name,
             List<String> required,
             List<String> requiredTemplates) {}
 
+    /**
+     * A metric the specification defines.
+     *
+     * @param name the metric name
+     * @param instrument the instrument it uses
+     * @param unit its UCUM unit
+     */
     public record MetricInfo(
             String name,
             InstrumentKind instrument,
@@ -774,6 +817,7 @@ func genJavaTables(m *model) (string, error) {
 	javaHeader(&b, m)
 	b.WriteString(javaTablesPreamble)
 
+	b.WriteString("    /** Every resource attribute the specification defines, by key, in tier order. */\n")
 	b.WriteString("    public static final Map<String, ResourceAttr> RESOURCE = buildResource();\n")
 	var tier0 []string
 	for _, a := range m.tiers["tier0"] {
@@ -781,10 +825,15 @@ func genJavaTables(m *model) (string, error) {
 			tier0 = append(tier0, a.name())
 		}
 	}
+	b.WriteString("    /** The tier-0 resource attributes every resource must carry. */\n")
 	fmt.Fprintf(&b, "    public static final List<String> REQUIRED_TIER0 = %s;\n", javaStringList(tier0))
+	b.WriteString("    /** The registered values of {@code deployment.environment.name}. */\n")
 	fmt.Fprintf(&b, "    public static final Set<String> ENVIRONMENT_VALUES = Set.copyOf(%s);\n", javaStringList(m.environmentValues()))
+	b.WriteString("    /** The sensitivity class of every registered attribute, by key. */\n")
 	b.WriteString("    public static final Map<String, Sensitivity> SENSITIVITY_OF = buildSensitivity();\n")
+	b.WriteString("    /** The cardinality class of every registered attribute, by key. */\n")
 	b.WriteString("    public static final Map<String, Cardinality> CARDINALITY_OF = buildCardinality();\n")
+	b.WriteString("    /** Deprecated attribute keys, each mapped to the key that replaces it. */\n")
 	b.WriteString("    public static final Map<String, String> LEGACY_KEYS = buildLegacyKeys();\n")
 	b.WriteString("    /** The registry type of every attribute that has a key in {@code Spec.Attributes}: string, boolean, int, double, enum or template[...]. */\n")
 	b.WriteString("    public static final Map<String, String> ATTRIBUTE_TYPES = buildAttributeTypes();\n")
@@ -793,12 +842,19 @@ func genJavaTables(m *model) (string, error) {
 	for i, a := range m.metricLabels {
 		labels[i] = a.name()
 	}
+	b.WriteString("    /** The resource attributes copied onto metric data points as labels. */\n")
 	fmt.Fprintf(&b, "    public static final List<String> METRIC_RESOURCE_LABELS = %s;\n", javaStringList(labels))
+	b.WriteString("    /** Every event the specification defines, by name. */\n")
 	b.WriteString("    public static final Map<String, EventInfo> EVENTS = buildEvents();\n")
+	b.WriteString("    /** Every metric the specification defines, by name. */\n")
 	b.WriteString("    public static final Map<String, MetricInfo> METRICS = buildMetrics();\n")
+	b.WriteString("    /** The attributes each server-side span kind must carry, by span kind. */\n")
 	b.WriteString("    public static final Map<String, List<String>> SPAN_REQUIRED = buildSpanRequired();\n")
+	b.WriteString("    /** The attributes each RUM span must carry, by RUM span name. */\n")
 	b.WriteString("    public static final Map<String, List<String>> RUM_SPAN_REQUIRED = buildRumSpanRequired();\n")
+	b.WriteString("    /** The schema identifier an application registry file declares. */\n")
 	fmt.Fprintf(&b, "    public static final String APP_REGISTRY_SCHEMA = %s;\n", javaQuote(appregistry.SchemaV1))
+	b.WriteString("    /** The attribute namespaces an application registry may not declare. */\n")
 	b.WriteString("    public static final Set<String> APP_RESERVED_NAMESPACES = buildAppReservedNamespaces();\n")
 
 	b.WriteString("\n    private static Map<String, ResourceAttr> buildResource() {\n")
@@ -919,10 +975,28 @@ func genJavaGoPrint() string {
 	b.WriteString("/** Generated Unicode printable-range pairs matching Go's unicode.IsPrint. */\n")
 	b.WriteString("public final class GoPrintRanges {\n")
 	b.WriteString("    private GoPrintRanges() {}\n\n")
+	b.WriteString("    /** Inclusive {@code [low, high]} code point pairs, in ascending order, that Go's unicode.IsPrint accepts. */\n")
 	b.WriteString("    public static final int[] RANGES = new int[] {\n")
 	for i := 0; i+1 < len(ranges); i += 2 {
 		fmt.Fprintf(&b, "        %s, %s,\n", strconv.Itoa(int(ranges[i])), strconv.Itoa(int(ranges[i+1])))
 	}
 	b.WriteString("    };\n}\n")
+	return b.String()
+}
+
+// genJavaPackageInfo renders the generated package's package-info.java: its
+// description and the JSpecify @NullMarked annotation, so every generated
+// type is non-null unless it says @Nullable.
+func genJavaPackageInfo(m *model) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "// Code generated by specgen from spec/registry (spec %s). DO NOT EDIT.\n\n", m.specVersion)
+	b.WriteString("/**\n")
+	b.WriteString(" * The libo11y specification as Java: {@link Spec} holds the typed attribute keys, event and\n")
+	b.WriteString(" * metric names and closed enums, and {@link SpecTables} the registry tables libo11y validates\n")
+	b.WriteString(" * against. Generated from {@code spec/registry}; do not edit.\n")
+	b.WriteString(" */\n")
+	b.WriteString("@NullMarked\n")
+	b.WriteString("package ing.o11y.libo11y.spec.generated;\n\n")
+	b.WriteString("import org.jspecify.annotations.NullMarked;\n")
 	return b.String()
 }

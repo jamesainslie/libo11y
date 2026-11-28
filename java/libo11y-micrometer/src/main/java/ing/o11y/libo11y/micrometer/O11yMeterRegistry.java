@@ -58,7 +58,7 @@ import java.util.function.ToLongFunction;
  * OpenTelemetry {@code MeterProvider} pipeline:
  * <ul>
  *   <li>Zero dual-export split: Micrometer and OTel instruments share one resource and OTLP pipeline.</li>
- *   <li>Enforces {@code SensitivityPolicy} via {@link SensitivityMeterFilter} and the policy meter.</li>
+ *   <li>Enforces the handle's sensitivity policy via {@link SensitivityMeterFilter} and the policy meter.</li>
  *   <li>Propagates {@link Context#current()} on every measurement so trace-based exemplars attach natively.</li>
  *   <li>Uses seconds ({@link TimeUnit#SECONDS}) as base time unit to match OpenTelemetry semantic conventions.</li>
  * </ul>
@@ -87,10 +87,23 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
 
     private final io.opentelemetry.api.metrics.Meter otelMeter;
 
+    /**
+     * Creates a registry that exports through {@code telemetry} on the system clock.
+     *
+     * @param telemetry the handle whose sensitivity-enforcing meter provider receives every meter
+     */
     public O11yMeterRegistry(Telemetry telemetry) {
         this(telemetry, Clock.SYSTEM);
     }
 
+    /**
+     * Creates a registry that exports through {@code telemetry} under the instrumentation scope
+     * {@code libo11y.micrometer}, with a {@link SensitivityMeterFilter} for the handle's policy
+     * already registered.
+     *
+     * @param telemetry the handle whose sensitivity-enforcing meter provider receives every meter
+     * @param clock the clock Micrometer times with
+     */
     public O11yMeterRegistry(Telemetry telemetry, Clock clock) {
         super(clock);
         this.otelMeter = telemetry.meter("libo11y.micrometer");

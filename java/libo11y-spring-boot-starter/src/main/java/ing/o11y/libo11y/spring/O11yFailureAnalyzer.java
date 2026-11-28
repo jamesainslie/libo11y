@@ -6,6 +6,9 @@ import org.springframework.boot.diagnostics.FailureAnalysis;
 
 /** Spring Boot startup {@code FailureAnalyzer} presenting actionable guidance for {@link O11yException}. */
 public final class O11yFailureAnalyzer extends AbstractFailureAnalyzer<O11yException> {
+    /** Creates the analyzer; Spring Boot loads it from {@code META-INF/spring.factories}. */
+    public O11yFailureAnalyzer() {}
+
     @Override
     protected FailureAnalysis analyze(Throwable rootFailure, O11yException cause) {
         String description = "libo11y failed to initialize (" + cause.code() + "): " + cause.getMessage();

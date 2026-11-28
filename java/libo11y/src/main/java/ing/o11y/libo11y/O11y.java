@@ -76,8 +76,13 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import org.jspecify.annotations.Nullable;
 
-/** Entry points for initializing libo11y ({@link #setup(O11yOptions)} and {@link #init(O11yOptions)}). */
+/**
+ * The entry points that build a {@link Telemetry} handle: {@link #setup(O11yOptions)}, which also
+ * installs it as the process global, and {@link #init(O11yOptions)}, which does not. Every method
+ * is thread-safe.
+ */
 public final class O11y {
     /** Guards {@link #globalClaimed}, {@link #installedGlobal} and writes of {@link #globalTelemetry}. */
     private static final Object GLOBAL_LOCK = new Object();
@@ -86,14 +91,18 @@ public final class O11y {
     private static boolean globalClaimed;
 
     /** The instance libo11y registered with {@link GlobalOpenTelemetry}, once one setup has succeeded. */
-    private static GlobalDelegate installedGlobal;
+    private static @Nullable GlobalDelegate installedGlobal;
 
-    private static volatile Telemetry globalTelemetry;
+    private static volatile @Nullable Telemetry globalTelemetry;
 
     private O11y() {}
 
-    /** Returns the currently installed global {@link Telemetry} handle, or {@code null} if {@link #setup} was not called. */
-    public static Telemetry global() {
+    /**
+     * Returns the handle the last successful {@link #setup} installed, until it shuts down.
+     *
+     * @return the global handle, or {@code null} when no setup handle is active
+     */
+    public static @Nullable Telemetry global() {
         return globalTelemetry;
     }
 
@@ -121,7 +130,7 @@ public final class O11y {
      * @return the installed handle
      * @throws O11yException on any configuration error, with nothing left running or installed
      */
-    public static Telemetry setup(O11yOptions options) {
+    public static Telemetry setup(@Nullable O11yOptions options) {
         O11yOptions opts = options == null ? O11yOptions.builder().build() : options;
         String conflict;
         synchronized (GLOBAL_LOCK) {
@@ -172,7 +181,7 @@ public final class O11y {
     }
 
     /** Describes a {@link GlobalOpenTelemetry} instance libo11y did not install, or returns {@code null}. Holds the lock. */
-    private static String foreignGlobal() {
+    private static @Nullable String foreignGlobal() {
         if (installedGlobal == null && GlobalOpenTelemetry.isSet()) {
             return "GlobalOpenTelemetry already holds an instance libo11y did not install"
                     + " (the OpenTelemetry Java agent, another library, or a GlobalOpenTelemetry.get() call before setup);"
@@ -224,13 +233,31 @@ public final class O11y {
      * @throws O11yException on any configuration error, with nothing left running; the parts
      *     {@code options} injected are shut down too, since the caller handed them over
      */
-    public static Telemetry init(O11yOptions options) {
+    public static Telemetry init(@Nullable O11yOptions options) {
         return build(options == null ? O11yOptions.builder().build() : options, null);
     }
 
     /**
-     * Resets global state in tests: shuts the global handle down and clears
-     * {@link GlobalOpenTelemetry} with its test-only reset, the one place libo11y uses it.
+     * Resets the process-global state {@link #setup(O11yOptions)} creates, so the next test can
+     * call {@code setup} again. <strong>For tests only: do not call it in production code.</strong>
+     * Like {@link GlobalOpenTelemetry#resetForTest()}, which it calls, it breaks the guarantee that
+     * the global is set once, and tracers and meters already obtained from the global keep pointing
+     * at the old handle.
+     *
+     * <p>It resets exactly this:
+     *
+     * <ul>
+     *   <li>the handle {@link #global()} returns, if any, is shut down with its default timeout, and
+     *       {@link #global()} returns {@code null};
+     *   <li>the guard that makes a second {@code setup} fail with
+     *       {@link O11yException.ErrorCode#ALREADY_SETUP} is released;
+     *   <li>libo11y forgets the instance it registered with {@link GlobalOpenTelemetry}, and
+     *       {@link GlobalOpenTelemetry#resetForTest()} clears the OpenTelemetry global, including
+     *       an instance libo11y did not install.
+     * </ul>
+     *
+     * <p>Handles from {@link #init(O11yOptions)} are not global and are not touched. It is public
+     * because the libo11y test module and tests in other packages need it.
      */
     public static void resetForTesting() {
         Telemetry current;
@@ -352,7 +379,7 @@ public final class O11y {
      * @param exporters the environment exporters to build, {@code otlp} and {@code console}
      * @param otlp the OTLP settings when {@code exporters} lists {@code otlp}
      */
-    private record Plan(String reported, List<String> exporters, O11yEnvParser.SignalConfig otlp) {
+    private record Plan(String reported, List<String> exporters, O11yEnvParser.@Nullable SignalConfig otlp) {
         static final Plan NONE = new Plan(O11yEnvParser.NONE, List.of(), null);
         static final Plan INJECTED = new Plan("injected", List.of(), null);
 
@@ -373,7 +400,7 @@ public final class O11y {
         }
     }
 
-    private static Telemetry build(O11yOptions options, Consumer<Telemetry> onShutdownComplete) {
+    private static Telemetry build(O11yOptions options, @Nullable Consumer<Telemetry> onShutdownComplete) {
         Owned owned = Owned.injected(options);
         try {
             return assemble(options, owned, onShutdownComplete);
@@ -383,7 +410,7 @@ public final class O11y {
         }
     }
 
-    private static Telemetry assemble(O11yOptions options, Owned owned, Consumer<Telemetry> onShutdownComplete) {
+    private static Telemetry assemble(O11yOptions options, Owned owned, @Nullable Consumer<Telemetry> onShutdownComplete) {
         O11yEnvParser.ParsedEnv env = O11yEnvParser.parse(options.env());
         boolean disabled = env.sdkDisabled();
 

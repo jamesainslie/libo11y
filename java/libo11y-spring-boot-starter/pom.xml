@@ -14,7 +14,16 @@
     <name>libo11y Spring Boot Starter</name>
     <description>Spring Boot 4 auto-configuration for libo11y OpenTelemetry, Micrometer, MVC, RestClient, and JDBC.</description>
 
+    <properties>
+        <!-- The jar's Automatic-Module-Name: its root package. -->
+        <libo11y.module.name>ing.o11y.libo11y.spring</libo11y.module.name>
+    </properties>
+
     <dependencies>
+        <dependency>
+            <groupId>org.jspecify</groupId>
+            <artifactId>jspecify</artifactId>
+        </dependency>
         <dependency>
             <groupId>ing.o11y</groupId>
             <artifactId>libo11y</artifactId>
