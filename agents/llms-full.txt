@@ -3636,8 +3636,9 @@ The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 ## Java toolchain
 
 The Java reactor in `java/` targets Java 21 and builds with Maven 3.9. Its
-parent POM imports `spring-boot-dependencies` 4.2.0, which manages
-OpenTelemetry Java 1.68.0, Micrometer 1.18.0 and Micrometer Tracing 1.8.0.
+parent POM imports the OpenTelemetry Java 1.68.0, Micrometer 1.18.0 and
+Micrometer Tracing 1.8.0 BOMs ahead of `spring-boot-dependencies` 4.2.0, so
+those three versions come from their own BOMs and not from Spring Boot.
 The seven artifacts under the `ing.o11y` group share one version:
 `libo11y-bom`, `libo11y-spec`, `libo11y`, `libo11y-micrometer`,
 `libo11y-spring-boot-starter`, `libo11y-test` and `libo11y-cli`. On NixOS
@@ -3667,12 +3668,13 @@ on Linux and macOS.
   Spring Boot suites, the CLI test, and an OTLP/HTTP wire test against an
   in-process receiver.
 - **Hygiene gate.** `scripts/java-hygiene.sh` rejects `System.out` and
-  `System.err` printing and `printStackTrace` outside tests, the CLI and
-  generated code.
+  `System.err` printing and `printStackTrace` outside tests and generated
+  code. `scripts/java-hygiene_test.sh` tests the gate against fixture trees.
 - **Packaging.** The `release` Maven profile attaches the sources and
-  javadoc jars. Javadoc runs with `doclint` on, apart from the
-  missing-comment check, so a malformed doc comment fails the release
-  build. `project.build.outputTimestamp` fixes the timestamp of every jar
+  javadoc jars. Javadoc runs with every `doclint` check on and fails on a
+  warning, so a malformed or missing doc comment on public API fails the
+  release build. The `internal` package is left out of the Javadoc.
+  `project.build.outputTimestamp` fixes the timestamp of every jar
   entry. `libo11y-bom` has no parent POM, so importing it brings in only the
   libo11y versions.
 - **Prose and commits.** Never use the em dash character anywhere in Java
@@ -7862,13 +7864,18 @@ requires.
 
 Java 21+ implementation of the libo11y telemetry contract ([docs/DESIGN.md](../docs/DESIGN.md)) built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer Tracing 1.8.0, and Spring Boot 4.2.0 (spec 1.3.0).
 
+This README describes the code on `main`, which has changes that are not
+released yet. [CHANGELOG.md](CHANGELOG.md) lists them under `Unreleased`.
+The README for the latest release is at the
+[`java/v0.1.0` tag](https://github.com/jamesainslie/libo11y/blob/java/v0.1.0/java/README.md).
+
 ## Modules (`groupId: ing.o11y`)
 
 | Artifact | Purpose |
 |---|---|
 | `libo11y-bom` | Bill of Materials aligning all `libo11y-*` modules |
-| `libo11y-spec` | Generated spec constants, enums, validation tables, and strict `yaml.v3`-compatible application registry validator |
-| `libo11y` | Core Java 21+ SDK (`O11y.setup` / `O11y.init`, `Telemetry`, `ShutdownReport`, `O11yException`, `SensitivityPolicy`, `Redact`, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `Signals`, SLF4J/Logback bridge, `O11yDataSource`, `O11yHttpClient`) |
+| `libo11y-spec` | Generated spec constants, closed Java enums, typed attribute keys, validation tables, and strict `yaml.v3`-compatible application registry validator |
+| `libo11y` | Core Java 21+ SDK (`O11y.setup` / `O11y.init`, `Telemetry`, `ShutdownReport`, `O11yException`, `SensitivityClassifier`, `Redact`, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `Signals`, SLF4J/Logback bridge, `O11yDataSource`, `O11yHttpClient`) |
 | `libo11y-micrometer` | Single-pipeline Micrometer `O11yMeterRegistry` (with `SensitivityMeterFilter` and trace-based exemplars), `O11yMicrometerTracing`, and `O11yObservationHandler` |
 | `libo11y-spring-boot-starter` | Spring Boot 4 auto-configuration (`@ConfigurationProperties("libo11y")` with configuration metadata, `SmartLifecycle` graceful shutdown, `O11yFailureAnalyzer`, MVC `O11yServletFilter`, `O11yRestClientInterceptor` for `RestClient` and `RestTemplate`, `DataSource` instrumentation that keeps the bean type and never connects at startup) |
 | `libo11y-test` | Hermetic `O11yRecorder`, JUnit 5 `O11yExtension`, `assertConforms` / `assertCorrelated` / `assertTriangle`, and the in-process `OtlpHttpReceiver`, which decodes OTLP/HTTP protobuf into the `opentelemetry-proto` types |
@@ -7906,6 +7913,24 @@ the dependencies:
 ```
 
 The artifacts are on Maven Central, so no repository needs declaring.
+
+Every jar declares an `Automatic-Module-Name` in its manifest:
+
+| Artifact | Module name |
+|---|---|
+| `libo11y-spec` | `ing.o11y.libo11y.spec` |
+| `libo11y` | `ing.o11y.libo11y` |
+| `libo11y-micrometer` | `ing.o11y.libo11y.micrometer` |
+| `libo11y-spring-boot-starter` | `ing.o11y.libo11y.spring` |
+| `libo11y-test` | `ing.o11y.libo11y.test` |
+| `libo11y-cli` | `ing.o11y.libo11y.cli` |
+
+The public API carries JSpecify nullness annotations. Every package is
+`@NullMarked`, and a parameter, return value or field that can be null is
+`@Nullable`. Each jar depends on `org.jspecify:jspecify` 1.0.1. The parent
+POM imports the OpenTelemetry 1.68.0, Micrometer 1.18.0 and Micrometer
+Tracing 1.8.0 BOMs ahead of Spring Boot's, so the modules are built against
+those versions.
 
 ### Installing from a GitHub Release
 
@@ -8094,6 +8119,39 @@ try (Telemetry telemetry = O11y.setup(O11yOptions.builder()
 }
 ```
 
+## Typed spec API
+
+`libo11y-spec` generates `Spec` from the registry. Each attribute key in
+`Spec.Attributes` is a `Spec.Key<T>`, where `T` is the key's registry type:
+`String`, `Long`, `Double`, `Boolean`, or the enum of a closed value set. A
+template key such as `Spec.Attributes.LABEL` (`o11y.label`) is a
+`Spec.TemplateKey<T>`, and `of(suffix)` builds the typed key for
+`<prefix>.<suffix>`. `getKey()` returns the attribute name as a `String`.
+
+Each closed value set, such as `Spec.Outcome`, is a Java enum. `value()` and
+`toString()` return the wire string. `fromValue(String)` returns an
+`Optional` that is empty for null or an unlisted value, and `isValid(String)`
+and `WIRE_VALUES` check untrusted input. `Spec.DeploymentEnvironment` stays
+an open set of `String` constants, because an application can register more
+environments. `REGISTERED` and `isRegistered(String)` cover the ones the
+spec lists.
+
+`O11yRecord.set(Spec.Key<T>, T)` checks the value against the key's type at
+compile time and stores an enum as its wire string. `add(Spec.Key<Long>,
+long)` and `max(Spec.Key<Double>, double)` accept only a key of that type,
+and `setOutcome` takes a `Spec.Outcome`:
+
+```java
+O11yRecord.current()
+        .set(Spec.Attributes.DURATION, 0.25)
+        .set(Spec.Attributes.LABEL.of("region"), "emea")
+        .setOutcome(Spec.Outcome.FAILURE);
+```
+
+`set(Spec.Attributes.DURATION, "slow")` and `setOutcome("failure")` do not
+compile. The `String` forms of `set`, `add` and `max` still take any key,
+such as one from an application registry.
+
 ## Setup and shutdown
 
 - `O11y.setup` builds a `Telemetry` handle, runs the `o11y.telemetry.configured`
@@ -8182,6 +8240,16 @@ reads none of these variables. Only options and library defaults apply, and a
 signal with nothing injected exports nothing. `env(Map)` reads the given map
 instead of the process environment. `-Dotel.*` system properties are not read.
 
+## Container ID
+
+The resource carries `container.id` when libo11y finds one, following the
+OpenTelemetry Java container detectors. On cgroup v1 it reads the ID from
+`/proc/self/cgroup`. On cgroup v2, where that file names no container, it
+reads `/proc/self/mountinfo` and takes a CRI-O scope, then a containerd
+cgroup, then the ID in a mount root under a `containers` directory, as
+Docker writes. Only a 64-digit lowercase hex ID is accepted, so a host that
+is not a container gets no `container.id`.
+
 ## Sensitivity and redaction
 
 The registry classifies every attribute key. libo11y applies that
@@ -8201,11 +8269,24 @@ classification to spans, metrics and logs before anything is exported.
   global provider applies the policy to data points and exemplars.
   `O11yOptions.Builder.addView` registers a view, and the policy still applies
   to the stream the view produces.
+- `Telemetry.policy()` returns the handle's `SensitivityClassifier`, which
+  answers `sensitivityOf(key)` and `isMetricDisallowed(key)`.
+  `SensitivityMeterFilter` takes one to strip Micrometer tags.
 - `Redact.Secret`, `Redact.Masked` and `@Redact.O11yRedact` protect a value
   when it is captured. A protected value renders as `REDACTED`, as a run of
   `X` of the same length, or as nothing. A record's generated `toString()`
   still prints raw component values. Keep such a value in `Secret` or
   `Masked`, or log the record through the structured logger, which scrubs it.
+- `Redact.scrub` renders a `Throwable` as its `toString()`, masked under a
+  mask, when nothing reachable from it could carry protection. That covers
+  its fields, its cause chain and its suppressed errors. Otherwise it renders
+  `REDACTED`, because the exception's message may fold a protected value into
+  its text.
+- Application registries add classifications for an application's own keys.
+  `O11yOptions.Builder.addAppRegistryFile` reads a file,
+  `addAppRegistryYaml` takes the text, and `addAppRegistryBytes` takes the
+  raw bytes, such as a classpath resource. Bytes are decoded as a registry
+  file is, so invalid UTF-8 fails setup with `INVALID_APP_REGISTRY`.
 
 ## Logging
 
@@ -8220,6 +8301,10 @@ classification to spans, metrics and logs before anything is exported.
   installation to close restores them. Message arguments are scrubbed before
   the message is formatted. An ERROR record with a throwable carries
   `error.type` and `exception.stacktrace`.
+- Events from the `io.opentelemetry` logger namespace, the SDK's own
+  diagnostics, reach the console and the extra sinks but stay off the OTLP
+  log leg. An export failure the SDK logs would otherwise be queued for
+  export again on each failed export.
 - `O11yRecord.current()` never returns null. Outside a request it returns a
   record that ignores writes. `O11yRecord.fromContext(context)` returns null
   when no record is active.
@@ -8284,7 +8369,9 @@ record. The code that started the record sets those.
 
 `Detached.capture` stores the current trace context and baggage in a carrier
 for work that runs later, such as a queued job. `Detached.startLinked` starts
-a new root span linked to the captured one and restores the baggage.
+a new root span linked to the captured one and restores the baggage. Unless
+the caller passes a `Tracer`, the span uses the `libo11y` instrumentation
+scope, as the structured logger does.
 `Carrier.marshal()` writes the same text format as the Go implementation, so
 one language can capture a carrier and another can resume from it.
 `Carrier.unmarshal` rejects a malformed carrier with an `O11yException` whose
@@ -8368,7 +8455,7 @@ try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
 }
 ```
 
-## Not in this release
+## Not implemented
 
 - No gRPC or Connect RPC instrumentation.
 - No Spring WebFlux instrumentation. The HTTP server instrumentation covers
@@ -8379,12 +8466,26 @@ try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
 ## Building locally
 
 ```sh
-make java-check          # compile with lint warnings as errors, and run every suite
+make java-check          # check formatting, compile with every gate, and run every suite
+make java-format         # rewrite the sources in the enforced format
 make java-release-check  # build the release artifacts and run a consumer against them
 ```
 
-Both need JDK 21 and Maven 3.9. [docs/CONVENTIONS.md](../docs/CONVENTIONS.md)
-describes the toolchain and the release steps.
+`make java-check` compiles with lint warnings as errors and runs Error Prone,
+NullAway on main code, the Maven Enforcer rules and a Spotless format check
+before the test suites. `make java-format` fixes what the format check
+reports.
+
+To build one module, include the modules it depends on with `-am`, as in
+`mvn -pl libo11y-cli -am test` from `java/`. Without `-am`, a libo11y module
+it depends on can resolve to a published jar in the local Maven repository,
+and the enforcer fails the build when that happens.
+`java/mvnw` downloads and runs the pinned Maven, 3.10.2, after checking its
+SHA-256.
+
+The builds need JDK 21 and Maven 3.9 or later.
+[docs/CONVENTIONS.md](../docs/CONVENTIONS.md) describes the toolchain and the
+release steps.
 
 ---
 
