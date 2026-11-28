@@ -945,6 +945,140 @@ test "o11yhttp client: fetch keeps the span open while it reads the body" {
     try testing.expectEqual(@as(i64, 200), findAttr(done.attributes.items, "http.response.status_code").?.int);
 }
 
+test "o11yhttp client: a typed authorization header does not follow a redirect to another origin" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const Landing = struct {
+        saw_authorization: bool = false,
+        fn run(self: *@This(), sreq: *o11yhttp.ServerRequest) !void {
+            self.saw_authorization = sreq.header("authorization") != null;
+            try sreq.respond("landed", .{ .status = .ok });
+        }
+    };
+    var landing: Landing = .{};
+    const other = try LoopbackServer(*Landing, Landing.run).start(testing.allocator, testing.io, .{
+        .telemetry = rec.telemetry(),
+        .operation = "other",
+    }, &landing);
+    defer other.deinit();
+
+    const Origin = struct {
+        out_url: []const u8,
+        saw_authorization: bool = false,
+        fn run(self: *@This(), sreq: *o11yhttp.ServerRequest) !void {
+            self.saw_authorization = sreq.header("authorization") != null;
+            try sreq.respond("", .{
+                .status = .found,
+                .extra_headers = &.{.{ .name = "location", .value = self.out_url }},
+            });
+        }
+    };
+    const out_url = try other.url(testing.allocator, "/landing");
+    defer testing.allocator.free(out_url);
+    var origin_state: Origin = .{ .out_url = out_url };
+    const origin = try LoopbackServer(*Origin, Origin.run).start(testing.allocator, testing.io, .{
+        .telemetry = rec.telemetry(),
+        .operation = "origin",
+    }, &origin_state);
+    defer origin.deinit();
+
+    var std_client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer std_client.deinit();
+    const client = o11yhttp.Client.init(&std_client, .{ .telemetry = rec.telemetry() });
+
+    const start_url = try origin.url(testing.allocator, "/out");
+    defer testing.allocator.free(start_url);
+    const res = try client.fetch(.background, .{
+        .location = .{ .url = start_url },
+        .headers = .{ .authorization = .{ .override = "Bearer first-origin-only" } },
+    });
+    try other.waitHandled(1);
+    try testing.expectEqual(std.http.Status.ok, res.status);
+    try testing.expect(origin_state.saw_authorization);
+    try testing.expect(!landing.saw_authorization);
+}
+
+test "o11yhttp client: a body that does not decode is an error, and a 304 with a content length has no body" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const Handler = struct {
+        fn run(sreq: *o11yhttp.ServerRequest) !void {
+            if (std.mem.eql(u8, sreq.path(), "/corrupt")) {
+                try sreq.respond("this is not gzip", .{
+                    .extra_headers = &.{.{ .name = "content-encoding", .value = "gzip" }},
+                });
+                return;
+            }
+            // A 304 may name the length of the body it does not send.
+            const out = sreq.raw.server.out;
+            try out.writeAll("HTTP/1.1 304 Not Modified\r\ncontent-length: 4096\r\netag: \"v1\"\r\n\r\n");
+            try out.flush();
+            sreq.recordStatus(.not_modified);
+        }
+    };
+    const srv = try LoopbackServer(void, Handler.run).start(testing.allocator, testing.io, .{
+        .telemetry = rec.telemetry(),
+        .operation = "upstream",
+    }, {});
+    defer srv.deinit();
+
+    var std_client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer std_client.deinit();
+    const client = o11yhttp.Client.init(&std_client, .{ .telemetry = rec.telemetry() });
+
+    const corrupt_url = try srv.url(testing.allocator, "/corrupt");
+    defer testing.allocator.free(corrupt_url);
+    var sink: Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    const corrupt = client.fetch(.background, .{ .location = .{ .url = corrupt_url }, .response_writer = &sink.writer });
+    try testing.expect(std.meta.isError(corrupt));
+    const failed = try rec.expectSpan("GET");
+    try testing.expectEqual(o11y.StatusCode.@"error", failed.status.code);
+
+    // The connection stays open after the 304. Waiting for 4096 bytes that
+    // never come would hang here.
+    rec.reset();
+    const cached_url = try srv.url(testing.allocator, "/cached");
+    defer testing.allocator.free(cached_url);
+    sink.clearRetainingCapacity();
+    const cached = try client.fetch(.background, .{
+        .location = .{ .url = cached_url },
+        .response_writer = &sink.writer,
+        .extra_headers = &.{.{ .name = "if-none-match", .value = "\"v1\"" }},
+    });
+    try testing.expectEqual(std.http.Status.not_modified, cached.status);
+    try testing.expectEqual(@as(usize, 0), sink.written().len);
+}
+
+test "o11yhttp client: a request that fails while it is set up still ends its span" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const uri = try std.Uri.parse("http://127.0.0.1:9/never-dialed");
+    var failures: usize = 0;
+    var fail_index: usize = 0;
+    while (fail_index < 6) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+        var std_client: std.http.Client = .{ .allocator = failing.allocator(), .io = testing.io };
+        defer std_client.deinit();
+        const client = o11yhttp.Client.init(&std_client, .{ .telemetry = rec.telemetry() });
+        var req = client.request(.background, .GET, uri, .{
+            .extra_headers = &.{.{ .name = "x-custom", .value = "1" }},
+            .privileged_headers = &.{.{ .name = "x-secret", .value = "2" }},
+        }) catch |err| {
+            if (err == error.OutOfMemory) failures += 1;
+            continue;
+        };
+        req.deinit();
+    }
+    try testing.expect(failures > 0);
+    // Every attempt started a span, and every span ended. A span that is
+    // never ended is never recorded, and its memory is never released.
+    try testing.expectEqual(@as(usize, 6), rec.spans().len);
+}
+
 test "o11yhttp client: a 304 and a redirect answer to HEAD are final responses, as in std.http.Client" {
     const rec = try o11ytest.start(testing.allocator, testing.io, .{});
     defer rec.deinit();
