@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "opentelemetry"
+require_relative "internal/error_type"
 require_relative "internal/histogram_buckets"
 require_relative "internal/sql_text"
 
@@ -35,7 +36,7 @@ module Libo11y
       state = error.sqlstate if error.respond_to?(:sqlstate)
       return state if state.is_a?(String) && !state.empty?
 
-      error.class.name || error.class.to_s
+      Internal::ErrorType.of(error)
     end
 
     # Wraps database calls. One client describes one database, so it is safe

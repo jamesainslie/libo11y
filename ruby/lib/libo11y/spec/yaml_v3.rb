@@ -302,7 +302,7 @@ module Libo11y
       def escape_problem(source, starts, location)
         from_line, from_column, to_line, to_column = location
         raw = source[(starts.fetch(from_line) + from_column)...(starts.fetch(to_line) + to_column)]
-        opening = raw.index(/(?<=\A|\s)"/)
+        opening = opening_quote(raw)
         return nil if opening.nil?
 
         i = opening + 1
@@ -314,6 +314,23 @@ module Libo11y
             i += 1
           end
           i += 1
+        end
+        nil
+      end
+
+      # The index of the quote that opens the scalar in raw. Before it may
+      # stand the scalar's tag and anchor, white space, and comments, each
+      # of which runs to the end of its line and may hold a quote of its own.
+      def opening_quote(raw)
+        i = 0
+        while i < raw.length
+          case raw[i]
+          when "\"" then return i
+          when "#" then i = raw.index(LINE_BREAK, i) || raw.length
+          when "!", "&" then i = raw.index(/\s/, i) || raw.length
+          when /\s/ then i += 1
+          else return nil
+          end
         end
         nil
       end

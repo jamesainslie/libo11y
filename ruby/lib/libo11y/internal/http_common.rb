@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "error_type"
+
 require_relative "histogram_buckets"
 
 module Libo11y

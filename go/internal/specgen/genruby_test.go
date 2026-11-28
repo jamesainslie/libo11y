@@ -108,8 +108,8 @@ func TestGenRbRejectsNamesOfFixedConstants(t *testing.T) {
 	}
 	event := base()
 	event.events = []group{{Name: "o11y.name_key"}}
-	if _, err := genRbSpec(event); !errors.Is(err, errRbName) {
-		t.Errorf("genRbSpec with event o11y.name_key: error = %v, want errRbName", err)
+	if _, err := genRbSpec(event); !errors.Is(err, errRbName) || !strings.Contains(err.Error(), "EVENT_NAME_KEY") {
+		t.Errorf("genRbSpec with event o11y.name_key: error = %v, want errRbName naming EVENT_NAME_KEY", err)
 	}
 	out, err := genRbSpec(base())
 	if err != nil {
@@ -122,6 +122,45 @@ func TestGenRbRejectsNamesOfFixedConstants(t *testing.T) {
 		if !strings.Contains(out, "    "+fixed[0]+" = "+rbQuote(fixed[1])+"\n") {
 			t.Errorf("genRbSpec does not write the fixed constant %s", fixed[0])
 		}
+	}
+}
+
+// TestGenRbReservesTheConstantsOfEveryGeneratedFile requires genRbSpec to
+// refuse a registry name that would generate a constant another generated
+// Ruby file defines in Libo11y::Spec. tables.rb writes METRIC_RESOURCE_LABELS,
+// which a metric named o11y.resource.labels would otherwise redefine. Every
+// constant the generators write at the top of the module must be reserved.
+func TestGenRbReservesTheConstantsOfEveryGeneratedFile(t *testing.T) {
+	m, err := load("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tables, err := genRbTables(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A constant directly inside `module Libo11y` / `module Spec` sits at four spaces.
+	constant := regexp.MustCompile(`(?m)^    ([A-Z][A-Z0-9_]*) = `)
+	found := 0
+	for _, out := range []string{tables, genRbGoPrint()} {
+		for _, match := range constant.FindAllStringSubmatch(out, -1) {
+			found++
+			if !rbTableConsts[match[1]] {
+				t.Errorf("generated constant %s is not in rbTableConsts", match[1])
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatal("found no generated constant, so the check proves nothing")
+	}
+	metric := &model{
+		specVersion:    "1.2.0",
+		schemaURL:      "https://schemas.o11y.ing/libo11y/1.2.0",
+		semconvVersion: "1.41.0",
+		metrics:        []group{{MetricName: "o11y.resource.labels"}},
+	}
+	if _, err := genRbSpec(metric); !errors.Is(err, errRbName) || !strings.Contains(err.Error(), "METRIC_RESOURCE_LABELS") {
+		t.Errorf("genRbSpec with metric o11y.resource.labels: error = %v, want errRbName naming METRIC_RESOURCE_LABELS", err)
 	}
 }
 

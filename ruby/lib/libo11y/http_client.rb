@@ -55,7 +55,7 @@ module Libo11y
           response
         rescue StandardError => e
           span.record_exception(e)
-          failed(span, metric_attrs, e.class.name)
+          failed(span, metric_attrs, Internal::ErrorType.of(e))
           raise
         ensure
           # Inside the client span's context, so the measurement's exemplar names this span.

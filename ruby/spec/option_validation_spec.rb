@@ -100,6 +100,13 @@ RSpec.describe "Option validation" do
       end
     end
 
+    it "lets a signal's header replace the general one of the same name, whatever its case" do
+      env = { "OTEL_EXPORTER_OTLP_HEADERS" => "X-Api-Key=general,Other=1", "OTEL_EXPORTER_OTLP_TRACES_HEADERS" => "x-api-key=specific" }
+
+      expect(Libo11y::Internal::Env.signal_headers(env, "OTEL_EXPORTER_OTLP_TRACES_HEADERS")).to eq("Other" => "1", "x-api-key" => "specific")
+      expect(Libo11y::Internal::Env.signal_headers(env, "OTEL_EXPORTER_OTLP_LOGS_HEADERS")).to eq("X-Api-Key" => "general", "Other" => "1")
+    end
+
     it "reports a certificate file it cannot read as an exporter error" do
       env = { "OTEL_EXPORTER_OTLP_ENDPOINT" => "https://127.0.0.1:9", "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE" => "/nonexistent.pem",
               "OTEL_EXPORTER_OTLP_CLIENT_KEY" => "/nonexistent.key" }

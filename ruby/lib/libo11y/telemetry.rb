@@ -9,6 +9,7 @@ require_relative "errors"
 require_relative "options"
 require_relative "spec"
 require_relative "internal/env"
+require_relative "internal/error_type"
 require_relative "internal/endpoint"
 require_relative "internal/histogram_buckets"
 require_relative "internal/policy"
@@ -288,7 +289,7 @@ module Libo11y
     # error.type names the error that failed the signal, as in Go, and not
     # the error that wraps it for the report.
     def emit_dropped(signal, error, deadline)
-      attributes = { Spec::ATTR_SIGNAL => signal.to_s, "error.type" => (error.cause || error).class.name }
+      attributes = { Spec::ATTR_SIGNAL => signal.to_s, "error.type" => Internal::ErrorType.of(error.cause || error) }
       @logger.log_with_attrs(::Logger::INFO, Spec::EVENT_TELEMETRY_DROPPED, attributes,
                              event_name: Spec::EVENT_TELEMETRY_DROPPED, force: true, deadline: deadline, otel: false)
     rescue StandardError

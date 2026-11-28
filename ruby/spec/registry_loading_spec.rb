@@ -140,6 +140,14 @@ RSpec.describe "Application registries at setup" do
       expect { parse(registry("    brief: \"it\\'s \\q\"\n")) }.to raise_error(Libo11y::Spec::AppRegistry::ParseError, /unknown escape character/)
     end
 
+    it "are not looked for in a comment between a tag or an anchor and its scalar" do
+      ["!!str # \"C:\\/tmp\"\n      \"ok\"", "&note # \"a\\/b\" and \"\\uD800\"\n      \"ok\"", "!!str   # it's \"x\n      \"ok\""].each do |value|
+        expect(brief(parse(registry("    brief: #{value}\n")), "acme.id")).to eq("ok"), value
+      end
+      expect { parse(registry("    brief: !!str # fine\n      \"a \\/ b\"\n")) }
+        .to raise_error(Libo11y::Spec::AppRegistry::ParseError, /unknown escape character/)
+    end
+
     it "are checked in a JSON document, where no space follows the colon" do
       json = lambda do |brief|
         "{\"schema\":\"libo11y.app-registry/v1\",\"namespace\":\"acme\",\"attributes\":{\"acme.id\":{\"type\":\"string\"," \

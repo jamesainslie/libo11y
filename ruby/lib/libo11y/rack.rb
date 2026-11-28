@@ -258,7 +258,7 @@ module Libo11y
         end
         span.set_attribute("http.response.status_code", request.status)
 
-        error_type = request.error.class.name if request.error
+        error_type = Internal::ErrorType.of(request.error) if request.error
         error_type ||= request.status.to_s if request.status >= 500
         if error_type
           span.record_exception(request.error) if request.error

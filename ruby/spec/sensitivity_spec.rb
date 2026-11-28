@@ -80,6 +80,18 @@ RSpec.describe "Sensitivity classification on every signal" do
     end
   end
 
+  describe "an instrument made with the SDK meter's create_instrument" do
+    it "is classified like one made with a factory" do
+      Libo11y::Testing.start_recorder do |rec|
+        meter = rec.telemetry.meter("m")
+        counter = meter.create_instrument(:counter, "direct.count", nil, nil, nil, nil, nil, nil)
+        counter.add(1, attributes: { "http.request.header.cookie" => "sid=placeholder", "ok" => "1" })
+
+        expect(rec.metrics.find { |m| m.name == "direct.count" }.data_points.first.attributes).to eq("ok" => "1")
+      end
+    end
+  end
+
   describe "observable instruments" do
     it "classifies attributes added to the instrument" do
       Libo11y::Testing.start_recorder do |rec|

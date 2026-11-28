@@ -209,6 +209,21 @@ RSpec.describe "Telemetry lifecycle" do
       expect(report.logs_error.cause).to be_a(Timeout::Error)
     end
 
+    it "are called without a keyword when their shutdown takes its timeout by position" do
+      positional = Class.new do
+        attr_reader :got
+
+        def shutdown(timeout = :none)
+          @got = timeout
+          0
+        end
+      end.new
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" }, span_processors: [positional])
+
+      expect(tel.shutdown(timeout: 2)).to be_ok
+      expect(positional.got).to eq(:none)
+    end
+
     it "cannot switch a disabled SDK back on through the handle's providers" do
       tel = init(env: { "OTEL_SDK_DISABLED" => "true" })
       reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
@@ -360,6 +375,43 @@ RSpec.describe "Telemetry lifecycle" do
       expect(error.message).to include("shutdown traces", "socket closed")
       expect(error.cause).to be_a(IOError)
       expect(dropped.map { |rec| rec["error.type"] }).to eq(["IOError"])
+    end
+  end
+
+  describe "an error of a class that has no name" do
+    let(:anonymous) { Class.new(IOError) }
+
+    it "is reported as the nearest class that has one, on the dropped event, a Rack body and the HTTP client" do
+      error_class = anonymous
+      raising = Class.new do
+        define_method(:shutdown) { |**| raise error_class, "gone" }
+        def export(*, **) = 0
+        def force_flush(**) = 0
+      end.new
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_exporter: raising)
+      tel.shutdown(timeout: 2)
+      dropped = console.string.lines.map { |line| JSON.parse(line) }.select { |rec| rec["event.name"] == "o11y.telemetry.dropped" }
+      expect(dropped.map { |rec| rec["error.type"] }).to eq(["IOError"])
+
+      Libo11y::Testing.start_recorder do |rec|
+        body = Class.new do
+          define_method(:each) { |&_block| raise error_class, "gone" }
+        end.new
+        _status, _headers, served = Libo11y::Rack::Middleware.new(->(_env) { [200, {}, body] }, telemetry: rec.telemetry)
+                                                             .call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+        expect { served.each { |_chunk| nil } }.to raise_error(error_class)
+        served.close
+
+        span = rec.spans.first
+        expect(span.attributes["error.type"]).to eq("IOError")
+        expect(span.status.code).to eq(OpenTelemetry::Trace::Status::ERROR)
+
+        allow(Net::HTTP).to receive(:new).and_raise(error_class.new("no route"))
+        expect { Libo11y::HttpClient.new(telemetry: rec.telemetry).request(:get, "http://127.0.0.1:9/") }.to raise_error(error_class)
+        expect(rec.spans.last.attributes["error.type"]).to eq("IOError")
+      end
     end
   end
 

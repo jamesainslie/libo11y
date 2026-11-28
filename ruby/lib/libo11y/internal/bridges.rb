@@ -438,6 +438,14 @@ module Libo11y
         end
 
         # explicit_bucket_boundaries is shorthand for the advisory of that name.
+        # Public on the SDK's meter, though not part of the OpenTelemetry
+        # API. What it returns is wrapped as a factory's result is.
+        def create_instrument(kind, ...)
+          instrument = @inner.create_instrument(kind, ...)
+          wrapper = kind.to_s.start_with?("observable") ? PolicyAsyncInstrument : PolicySyncInstrument
+          wrapper.new(instrument, @policy)
+        end
+
         def create_histogram(name, explicit_bucket_boundaries: nil, **options)
           options[:advisory] = (options[:advisory] || {}).merge(explicit_bucket_boundaries: explicit_bucket_boundaries) if explicit_bucket_boundaries
           PolicySyncInstrument.new(@inner.create_histogram(name, **options), @policy)
@@ -537,7 +545,8 @@ module Libo11y
       # and force_flush methods do. The SDK's in-memory pull exporter is one
       # whose do not.
       def takes_timeout?(object, name)
-        object.method(name).parameters.any? { |kind, parameter| kind == :keyrest || parameter == :timeout }
+        # A keyword, not a positional parameter that happens to be named timeout.
+        object.method(name).parameters.any? { |kind, parameter| kind == :keyrest || (%i[key keyreq].include?(kind) && parameter == :timeout) }
       end
 
       # An injected metric reader as the SDK's meter provider needs it: one

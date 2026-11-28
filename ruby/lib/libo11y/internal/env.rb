@@ -136,10 +136,14 @@ module Libo11y
         raise ExporterError, "o11y: #{variable} is not an absolute http or https URL"
       end
 
+      # The headers a signal's OTLP exporter sends: the general ones, with
+      # the signal's own laid over them. A header name is not case-sensitive,
+      # so the signal's header replaces a general one of the same name in
+      # another case. Two of them would go out as one header with both values.
       def signal_headers(env_map, signal_var)
         base = parse_headers(env_map["OTEL_EXPORTER_OTLP_HEADERS"])
         specific = parse_headers(env_map[signal_var])
-        base.merge(specific)
+        base.reject { |name, _| specific.keys.any? { |own| own.casecmp?(name) } }.merge(specific)
       end
 
       def signal_timeout(env_map, signal_var, default: 10.0)

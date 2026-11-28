@@ -95,6 +95,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The built-in view of a duration histogram selects it by libo11y's meter too, so a histogram of the same name in the caller's own meter keeps the caller's view alone.
 - A Rack response body's `to_path` runs in the request's context, and an error it raises is recorded.
 - The registry YAML reader parses the text once, however many `\'` escapes it holds, and reports a second document before anything a third one holds, as Go does.
+- A signal's OTLP header replaces the general header of the same name in another case. 0.2.0 kept both, and they went out as one header with both values.
+- `create_instrument`, which the SDK's meter makes public, returned an instrument whose measurements were not classified. It is wrapped as a factory's result is.
+- `error.type` is the nearest named class for an error whose class has no name, such as one made with `Class.new`. 0.2.0 wrote `nil` there, which left a failed Rack request unmarked.
+- An injected part whose `shutdown` takes its timeout by position is called without a keyword.
+- The registry YAML reader no longer takes a quote in a comment between a tag or an anchor and its scalar for the scalar.
+- The Ruby generator also refuses a registry name that would generate a constant of `tables.rb` or `goprint.rb`, such as a metric named `o11y.resource.labels` and `METRIC_RESOURCE_LABELS`.
 - One injected log processor whose shutdown raises no longer keeps the processors after it from being shut down. Each processor of a shutdown or a flush gets the time that is left, and its error is in the report.
 - An `o11y.telemetry.dropped` event is not handed to a further sink once the shutdown's deadline has passed. 0.2.0 went on to the remaining sinks after `shutdown` had returned.
 - The registry YAML reader takes libyaml's own word for what is a double-quoted scalar, so a quote after a comma or a bracket inside a plain scalar is plain text. A problem in the first document is reported before a later document that does not parse, as the conformance contract says.
