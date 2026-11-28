@@ -16,13 +16,17 @@ module Libo11y
     # @param timeout [Numeric, nil] seconds for both steps together. nil
     #   and a timeout that is not positive use the handle's shutdown_timeout.
     # @raise [ArgumentError] before it waits, for a timeout that is not a
-    #   finite number and for an empty list of signals
+    #   finite number, for an empty list of signals, and for a
+    #   before_shutdown that cannot be called
     def shutdown_on_signals(telemetry, timeout: nil, signals: %w[INT TERM], before_shutdown: nil)
       # The rule of Telemetry#shutdown: nil and a timeout that is not
       # positive give the handle's shutdown_timeout.
       secs = telemetry.resolve_timeout(timeout)
       names = distinct(Array(signals))
       raise ArgumentError, "libo11y: signals must name at least one signal" if names.empty?
+      unless before_shutdown.nil? || before_shutdown.respond_to?(:call)
+        raise ArgumentError, "libo11y: before_shutdown must respond to call, got #{before_shutdown.class}"
+      end
 
       wait_for_signal(names)
 

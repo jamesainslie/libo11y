@@ -358,6 +358,41 @@ RSpec.describe "A Rack response body" do
     end
   end
 
+  it "that raises from close or to_ary marks the span, and a route it sets is the span's route" do
+    failing_close = Class.new do
+      def each = yield("x")
+      def close = raise(IOError, "close failed")
+    end
+    failing_to_ary = Class.new do
+      def each = yield("x")
+      def to_ary = raise(IOError, "to_ary failed")
+    end
+    routed = Class.new do
+      def each
+        Libo11y::Rack.set_route("/reports/:id")
+        yield "x"
+      end
+    end
+
+    [[failing_close, :close], [failing_to_ary, :to_ary]].each do |klass, method|
+      Libo11y::Testing.start_recorder do |rec|
+        _status, _headers, body = middleware(rec, klass.new).call(env)
+        expect { body.public_send(method) }.to raise_error(IOError)
+        body.close if method == :to_ary
+
+        expect(rec.spans.first.attributes).to include("error.type" => "IOError"), method.to_s
+      end
+    end
+    Libo11y::Testing.start_recorder do |rec|
+      _status, _headers, body = middleware(rec, routed.new).call(env)
+      body.each { |_chunk| nil }
+      body.close
+
+      expect(rec.spans.first.name).to eq("GET /reports/:id")
+      expect(rec.spans.first.attributes).to include("http.route" => "/reports/:id")
+    end
+  end
+
   it "that takes a stream is passed on as one, and closes the span when it is closed" do
     stream_body = Class.new do
       def call(stream) = stream << "x"

@@ -20,6 +20,21 @@ RSpec.describe "Option validation" do
     expect(output.lines.last).to eq(Logger::INFO.to_s)
   end
 
+  it "refuses an env that is neither a Hash nor HERMETIC" do
+    expect { Libo11y.init(service_name: "s", environment: "test", env: "production") }.to raise_error(ArgumentError, /env/)
+    expect { Libo11y.init(service_name: "s", environment: "test", env: [%w[A b]]) }.to raise_error(ArgumentError, /env/)
+  end
+
+  it "reads nil for one of the recorder's own defaults as that default" do
+    Libo11y::Testing.start_recorder(console_enabled: nil, runtime_metrics: nil) do |rec|
+      rec.telemetry.tracer("t").in_span("s") { rec.telemetry.logger.info("x") }
+
+      expect(rec.telemetry.effective_config).to include("o11y.config.console=json", "o11y.config.runtime_metrics=false")
+      expect(rec.console_records.map { |record| record["msg"] }).to include("x")
+      expect(rec.assert_correlated!).to be(true)
+    end
+  end
+
   it "reads nil for an option as the option's default" do
     options = Libo11y::Options.new(strict_identity: nil, shutdown_timeout: nil, console_enabled: nil, service_name: nil)
 

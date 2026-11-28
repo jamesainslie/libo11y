@@ -45,7 +45,9 @@ module Libo11y
         end
         @log_exporter = OpenTelemetry::SDK::Logs::Export::InMemoryLogRecordExporter.new
         @console_io = StringIO.new
-        @console_enabled = extra_opts.fetch(:console_enabled, true)
+        # nil for an option means its default, here as in Options.
+        given = extra_opts.compact
+        @console_enabled = given.fetch(:console_enabled, true)
 
         @telemetry = Libo11y.init(
           service_name: service_name,
@@ -56,8 +58,8 @@ module Libo11y
           metric_reader: @metric_reader,
           log_exporter: @log_exporter,
           console_writer: @console_io,
-          runtime_metrics: extra_opts.fetch(:runtime_metrics, false),
-          **extra_opts.except(:runtime_metrics)
+          runtime_metrics: given.fetch(:runtime_metrics, false),
+          **given.except(:runtime_metrics)
         )
       end
 

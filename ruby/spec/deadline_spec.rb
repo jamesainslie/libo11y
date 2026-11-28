@@ -57,6 +57,13 @@ RSpec.describe "Deadlines and global installation" do
       expect(seconds).to be_between(0.3, 0.44)
     end
 
+    it "gives the signals what is left of a deadline that is nearly used up, and does not fail them at once" do
+      tel = init
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 0.03
+
+      expect(tel.shutdown_by(deadline, 1.0)).to be_ok
+    end
+
     it "lets a caller that waits on a shutdown in progress give up at its own deadline" do
       tel = init(span_exporter: SlowExporter.new(shutdown: 1))
       first = Thread.new { tel.shutdown(timeout: 3) }
@@ -107,6 +114,13 @@ RSpec.describe "Deadlines and global installation" do
       ["soon", false, Float::INFINITY, Float::NAN].each do |timeout|
         expect { Libo11y.shutdown_on_signals(tel, timeout: timeout) }.to raise_error(ArgumentError, /timeout/), timeout.inspect
       end
+      tel.shutdown
+    end
+
+    it "refuses a before_shutdown that cannot be called, before it waits" do
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+
+      expect { Libo11y.shutdown_on_signals(tel, before_shutdown: "stop the server") }.to raise_error(ArgumentError, /before_shutdown/)
       tel.shutdown
     end
 

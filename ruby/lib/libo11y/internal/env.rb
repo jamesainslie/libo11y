@@ -14,9 +14,12 @@ module Libo11y
 
       module_function
 
+      # @raise [ArgumentError] for an env option that is neither nil, a Hash
+      #   nor HERMETIC
       def resolve_map(env_opt)
         return {} if env_opt.equal?(Libo11y::HERMETIC)
         return ENV.to_h if env_opt.nil?
+        raise ArgumentError, "libo11y: env must be a Hash or Libo11y::HERMETIC, got #{env_opt.class}" unless env_opt.is_a?(Hash)
 
         env_opt.transform_keys(&:to_s).transform_values(&:to_s)
       end

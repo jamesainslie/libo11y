@@ -184,7 +184,7 @@ module Libo11y
     SIGNALS = %i[logs metrics traces].freeze
     # The part of a shutdown's time kept back for writing the
     # o11y.telemetry.dropped events, in seconds. It is at most a quarter of
-    # the time.
+    # the time that is left.
     DROPPED_EVENT_RESERVE = 0.05
     private_constant :SIGNALS, :DROPPED_EVENT_RESERVE
 
@@ -194,9 +194,12 @@ module Libo11y
 
     # The providers get the time up to the deadline less a reserve, so the
     # events that report a signal as dropped are written inside the deadline.
+    # The reserve is taken from the time that is left, which is less than
+    # secs when Libo11y.shutdown_on_signals has spent some on before_shutdown.
     def run_shutdown(secs, deadline)
-      reserve = [DROPPED_EVENT_RESERVE, secs / 4.0].min
-      budget = [deadline - reserve - monotonic, 0.001].max
+      remaining = [deadline - monotonic, 0.0].max
+      reserve = [DROPPED_EVENT_RESERVE, remaining / 4.0].min
+      budget = [remaining - reserve, 0.001].max
       errors = each_signal("shutdown", secs, deadline - reserve) do |provider, signal|
         status = provider.shutdown(timeout: budget)
         # What the options injected and no provider took, as under OTEL_SDK_DISABLED.

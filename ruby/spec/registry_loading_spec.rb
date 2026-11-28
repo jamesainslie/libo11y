@@ -140,6 +140,16 @@ RSpec.describe "Application registries at setup" do
       expect { parse(registry("    brief: \"it\\'s \\q\"\n")) }.to raise_error(Libo11y::Spec::AppRegistry::ParseError, /unknown escape character/)
     end
 
+    it "are checked in a JSON document, where no space follows the colon" do
+      json = lambda do |brief|
+        "{\"schema\":\"libo11y.app-registry/v1\",\"namespace\":\"acme\",\"attributes\":{\"acme.id\":{\"type\":\"string\"," \
+          "\"sensitivity\":\"internal\",\"cardinality\":\"unbounded\",\"brief\":\"#{brief}\"}}}"
+      end
+
+      expect { parse(json.call("a\\/b")) }.to raise_error(Libo11y::Spec::AppRegistry::ParseError, /unknown escape character/)
+      expect(brief(parse(json.call("it\\'s")), "acme.id")).to eq("it's")
+    end
+
     it "are checked in a flow mapping and after a comment that holds a quote" do
       flow = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n  # the caller's id\n  " \
              "acme.id: {type: string, sensitivity: internal, cardinality: unbounded, brief: \"a \\/ b\"}\n"

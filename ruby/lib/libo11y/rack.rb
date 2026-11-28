@@ -99,23 +99,17 @@ module Libo11y
         end
 
         def each(&)
-          @within.call { @body.each(&) }
-        rescue StandardError => e
-          @on_error.call(e)
-          raise
+          produce { @body.each(&) }
         end
 
         # A streaming body: the server calls it with the stream.
         def call(stream)
-          @within.call { @body.call(stream) }
-        rescue StandardError => e
-          @on_error.call(e)
-          raise
+          produce { @body.call(stream) }
         end
 
         # As Rack::BodyProxy: a caller that takes the Array has the whole body.
         def to_ary
-          @body.to_ary
+          produce { @body.to_ary }
         ensure
           close
         end
@@ -125,11 +119,21 @@ module Libo11y
 
           @closed = true
           begin
-            @body.close if @body.respond_to?(:close)
+            produce { @body.close } if @body.respond_to?(:close)
           ensure
             @on_close.call
           end
         end
+
+        # Runs a step of the body in the request's context, and reports an
+        # error it raises before raising it again.
+        def produce(&)
+          @within.call(&)
+        rescue StandardError => e
+          @on_error.call(e)
+          raise
+        end
+        private :produce
 
         def respond_to?(name, include_all = false) # rubocop:disable Style/OptionalBooleanParameter -- Object#respond_to?'s own signature
           return @body.respond_to?(name, include_all) if %i[each call to_ary].include?(name.to_sym)
@@ -206,10 +210,21 @@ module Libo11y
         end
 
         failed = ->(error) { exchange.request.error ||= error }
-        within = lambda do |&work|
+        [status, headers, Body.new(body, ->(&work) { resume(exchange, &work) }, failed) { complete(exchange) }]
+      end
+
+      # Runs the block in the request's context, as while the application
+      # ran: the span, the baggage and the wide record are current, and a
+      # route the block sets with Rack.set_route becomes the request's.
+      def resume(exchange, &work)
+        previous_route = Thread.current[ROUTE_FIBER_KEY]
+        Thread.current[ROUTE_FIBER_KEY] = nil
+        begin
           OpenTelemetry::Context.with_current(exchange.context) { Libo11y.with_record(exchange.record, &work) }
+        ensure
+          exchange.route = Thread.current[ROUTE_FIBER_KEY] || exchange.route
+          Thread.current[ROUTE_FIBER_KEY] = previous_route
         end
-        [status, headers, Body.new(body, within, failed) { complete(exchange) }]
       end
 
       # Ends the request once: the span's last attributes, the duration and
