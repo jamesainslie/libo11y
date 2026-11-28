@@ -74,6 +74,27 @@ export function consentAllows(consent: Consent | undefined): boolean {
   return gate !== undefined ? gate.recording() : consent.state() === "granted";
 }
 
+/** Tracks whether a request still belongs to the grant under which its span started. */
+export function trackRequestConsent(consent: Consent | undefined): {
+  readonly recording: () => boolean;
+  readonly unsubscribe: () => void;
+} {
+  let revoked = !consentAllows(consent);
+  const gate = consent === undefined ? undefined : recordingGateOf(consent);
+  const unsubscribe =
+    gate === undefined
+      ? consent?.subscribe((state) => {
+          if (state !== "granted") revoked = true;
+        })
+      : gate.subscribe((open) => {
+          if (!open) revoked = true;
+        });
+  return {
+    recording: () => !revoked && consentAllows(consent),
+    unsubscribe: () => unsubscribe?.(),
+  };
+}
+
 /**
  * Returns a resolver of the instruments for each request: from telemetry when given (its consent
  * when it is a WebTelemetry), else the global providers, the global propagator and activeConsent().

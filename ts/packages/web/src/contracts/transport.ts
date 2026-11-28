@@ -51,10 +51,10 @@ export type DeliveryOutcome =
   | "sent"
   /** Stored in the queue for a later attempt; it is durable when kind is "indexeddb". */
   | "queued"
-  /** Not sent and not kept: the gate was closed, the error was fatal, or the queue refused it. */
+  /** Not sent and not kept: delivery was disabled, the gate was closed, or the batch was lost. */
   | "dropped";
 
-/** The result of Delivery.deliver. error is set when outcome is "dropped" for a reason other than the gate. */
+/** The result of Delivery.deliver. An intentional drop has no error. */
 export interface DeliveryResult {
   readonly outcome: DeliveryOutcome;
   readonly error?: Error;
@@ -67,6 +67,8 @@ export interface DeliveryOptions {
   readonly queue?: PersistentQueue;
   /** The consent gate. While closed nothing is sent, queued or drained. */
   readonly gate: RecordingGate;
+  /** Disables sending, queueing and draining. clear() still erases the queue. Default false. */
+  readonly disabled?: boolean;
   /**
    * Put every batch into the queue (leased) before its first attempt, and remove it after. The
    * webext service worker sets it, because the worker can be stopped at any moment. Default false:
@@ -114,16 +116,17 @@ export interface Delivery {
   deliver(batch: OtlpBatch): Promise<DeliveryResult>;
   /**
    * Claims and sends every due queued entry, round after round, until none is due, then arms one
-   * timer for queue.nextDue(). A no-op while the gate is closed or another drain runs.
+   * timer for queue.nextDue(). A no-op while delivery is disabled, the gate is closed or another
+   * drain runs.
    */
   drain(): Promise<void>;
-  /** Cancels the retry timer and clears the queue. Consent revocation calls it. */
+  /** Aborts current sends, cancels the retry timer and clears the queue after pending writes settle. */
   clear(): Promise<void>;
   /**
    * Cancels the timer and stops listening, then waits for the drain in progress. With
    * opts.timeoutMillis it also waits for the deliveries in flight, and only until that deadline:
-   * then it aborts every attempt still in flight, releases the leases of their queued entries, which
-   * stay for the next page or wake like every other queued entry, and reports their signals. Later
+   * then it aborts every attempt still in flight and reports their signals. It tries to release
+   * their queue leases within the same deadline. Queued entries stay for the next page or wake. Later
    * calls return the first call's promise. Never rejects.
    */
   shutdown(opts?: DeliveryShutdownOptions): Promise<DeliveryShutdownReport>;

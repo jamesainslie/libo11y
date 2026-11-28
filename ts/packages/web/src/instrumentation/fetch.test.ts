@@ -259,6 +259,42 @@ test("without a telemetry the active consent is honoured", async () => {
   });
 });
 
+test("fetch records duration and exemplars only under its starting grant", async () => {
+  await withRec(async (rec) => {
+    const { consent } = createConsentController({ initial: "granted" });
+    let respond: (response: Response) => void = () => {};
+    const response = new Promise<Response>((resolve) => {
+      respond = resolve;
+    });
+    const traced = instrumentFetch(() => response, { telemetry: withConsent(rec.telemetry, consent) });
+    const pending = traced("https://before.example/items");
+    await consent.revoke();
+    consent.grant();
+    respond(new Response(null, { status: 200 }));
+    await pending;
+
+    assert.deepEqual(
+      {
+        points: await durationPoints(rec),
+        exemplars: await rec.exemplars(DURATION_METRIC),
+      },
+      { points: [], exemplars: [] },
+    );
+
+    await traced("https://after.example/items");
+    assert.deepEqual(
+      (await durationPoints(rec)).map((point) => point.attributes["server.address"]),
+      ["after.example"],
+    );
+    const [, after] = clientSpans(rec);
+    assert.ok(after);
+    assert.deepEqual(
+      (await rec.exemplars(DURATION_METRIC)).map((e) => e.spanId),
+      [after.spanContext().spanId],
+    );
+  });
+});
+
 test("an ignored URL gets no span and no context", async () => {
   await withRec(async (rec) => {
     const fake = fakeFetch();

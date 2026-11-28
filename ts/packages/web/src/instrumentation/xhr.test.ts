@@ -198,6 +198,46 @@ test("an async same-origin request gets a CLIENT span ended on loadend, with con
   });
 });
 
+test("XHR records duration and exemplars only under its starting grant", async () => {
+  await withXhr(async ({ rec, install }) => {
+    const { consent } = createConsentController({ initial: "granted" });
+    install({ telemetry: withConsent(rec.telemetry, consent) });
+    const send = (url: string): FakeXhr => {
+      const xhr = new FakeXhr();
+      xhr.open("GET", url);
+      xhr.send();
+      return xhr;
+    };
+    const durationHosts = async () =>
+      (await rec.metrics()).scopeMetrics.flatMap((scope) =>
+        scope.metrics
+          .filter((metric) => metric.descriptor.name === DURATION_METRIC)
+          .flatMap((metric) => metric.dataPoints.map((point) => point.attributes["server.address"])),
+      );
+
+    const pending = send("https://before.example/items");
+    await consent.revoke();
+    consent.grant();
+    pending.respond(200);
+    assert.deepEqual(
+      {
+        hosts: await durationHosts(),
+        exemplars: await rec.exemplars(DURATION_METRIC),
+      },
+      { hosts: [], exemplars: [] },
+    );
+
+    send("https://after.example/items").respond(200);
+    assert.deepEqual(await durationHosts(), ["after.example"]);
+    const [, after] = clientSpans(rec);
+    assert.ok(after);
+    assert.deepEqual(
+      (await rec.exemplars(DURATION_METRIC)).map((e) => e.spanId),
+      [after.spanContext().spanId],
+    );
+  });
+});
+
 test("a traceparent the caller set is kept, not doubled, and the request still gets its span", async () => {
   await withXhr(async ({ rec, install }) => {
     install();

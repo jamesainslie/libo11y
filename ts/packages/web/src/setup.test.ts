@@ -771,6 +771,45 @@ test("a page set up pending keeps the earlier queue for a grant", async () => {
   }
 });
 
+for (const hermetic of [false, true]) {
+  test(`web retry delivery with OTEL_SDK_DISABLED and hermetic=${hermetic}`, async () => {
+    const transport = createFakeTransport();
+    const events = new EventTarget();
+    const { h, queue } = seededHarness({
+      createHttpTransport: () => transport,
+      createDelivery: (opts) => createDelivery({ ...opts, events, isOnline: () => true }),
+    });
+    const web = await setupWithDeps(
+      {
+        ...BASE,
+        hermetic,
+        env: { OTEL_SDK_DISABLED: " TRUE " },
+        consent: { initial: "granted" },
+      },
+      h.deps,
+      false,
+    );
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      await settle();
+      assert.equal(transport.requests.length, hermetic ? 1 : 0, "startup");
+      await queue.put({ signal: "traces", body: "online" });
+      events.dispatchEvent(new Event("online"));
+      await settle();
+      assert.equal(transport.requests.length, hermetic ? 2 : 0, "online");
+      if (!hermetic) assert.equal(queue.entries.size, 2);
+      await web.consent.revoke();
+      assert.equal(queue.entries.size, 0, "revocation still erases the queue");
+      await queue.put({ signal: "traces", body: "grant" });
+      web.consent.grant();
+      await settle();
+      assert.equal(transport.requests.length, hermetic ? 3 : 0, "grant");
+    } finally {
+      await web.shutdown();
+    }
+  });
+}
+
 test("shutdown keeps its deadline with a drain send held open, and reports the timeout", async () => {
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => {

@@ -374,6 +374,38 @@ test("a pending start keeps what an earlier launch left in the queue", async () 
   }
 });
 
+for (const hermetic of [false, true]) {
+  test(`React Native retry delivery with OTEL_SDK_DISABLED and hermetic=${hermetic}`, async () => {
+    const storage = await seededStorage();
+    const h = await rnHarness(
+      {
+        hermetic,
+        env: { OTEL_SDK_DISABLED: "true" },
+        consent: { initial: "granted" },
+      },
+      { storage },
+    );
+    try {
+      await settle();
+      assert.equal(h.transport.requests.length, hermetic ? 1 : 0, "startup");
+      await h.queue().put({ signal: "logs", body: "foreground" });
+      h.env.setAppState("background");
+      h.env.setAppState("active");
+      await settle();
+      assert.equal(h.transport.requests.length, hermetic ? 2 : 0, "foreground");
+      if (!hermetic) assert.equal((await h.queue().size()).entries, 2);
+      await h.telemetry.consent.revoke();
+      assert.equal((await h.queue().size()).entries, 0, "revocation still erases the queue");
+      await h.queue().put({ signal: "logs", body: "grant" });
+      h.telemetry.consent.grant();
+      await settle();
+      assert.equal(h.transport.requests.length, hermetic ? 3 : 0, "grant");
+    } finally {
+      await h.telemetry.shutdown();
+    }
+  });
+}
+
 test("revoking empties the queue at once, while the flush into the closed gate is still pending", async () => {
   let release: () => void = () => {};
   const stalled = new Promise<void>((r) => {

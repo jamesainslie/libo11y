@@ -6,9 +6,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { exemplarStoreOf } from "@libo11y/core/testing";
 import { context, trace } from "@opentelemetry/api";
+import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import type { Delivery, SendRequest, SendResult } from "./contracts/transport.ts";
 import type { WebSetupOptions, WebTelemetry } from "./options.ts";
-import { defaultSetupDeps, type SetupDeps, setupWithDeps } from "./setup.ts";
+import { createTelemetry, defaultSetupDeps, type SetupDeps, setupWithDeps } from "./setup.ts";
 import { createFakeQueue, createFakeTransport } from "./test-support/index.ts";
 import { createDelivery } from "./transport/delivery.ts";
 
@@ -115,6 +117,46 @@ function nanos(v: unknown): bigint {
   return BigInt(String(v));
 }
 
+test("revocation drops buffered spans and logs before calling injected exporters", async () => {
+  const spanExporter = new InMemorySpanExporter();
+  const logExporter = new InMemoryLogRecordExporter();
+  const web = await createTelemetry({
+    ...OPTIONS,
+    hermetic: true,
+    transport: { offlineQueue: false },
+    spanExporter,
+    logExporter,
+  });
+  try {
+    const tracer = web.tracerProvider.getTracer("t");
+    tracer.startSpan("before").end();
+    web.logger.info("before");
+    assert.deepEqual(spanExporter.getFinishedSpans(), []);
+    assert.deepEqual(logExporter.getFinishedLogRecords(), []);
+
+    await web.consent.revoke();
+    assert.deepEqual(
+      [spanExporter.getFinishedSpans().length, logExporter.getFinishedLogRecords().length],
+      [0, 0],
+    );
+
+    web.consent.grant();
+    tracer.startSpan("after").end();
+    web.logger.info("after");
+    await web.forceFlush();
+    assert.deepEqual(
+      spanExporter.getFinishedSpans().map((span) => span.name),
+      ["after"],
+    );
+    assert.deepEqual(
+      logExporter.getFinishedLogRecords().map((record) => record.body),
+      ["after"],
+    );
+  } finally {
+    await web.shutdown();
+  }
+});
+
 test("an immediate regrant exports no span, log record or metric point from before the revoke", async () => {
   const { web, collector } = await start();
   try {
@@ -139,6 +181,32 @@ test("an immediate regrant exports no span, log record or metric point from befo
     for (const name of ["pre.counter", "pre.histogram", "pre.gauge"]) {
       assert.deepEqual(points(collector, name), [], name);
     }
+  } finally {
+    await web.shutdown();
+  }
+});
+
+test("console metrics export only measurements made since revocation", async (t) => {
+  const printed = t.mock.method(console, "dir", () => {});
+  const { web } = await start({ env: { OTEL_METRICS_EXPORTER: "console" } });
+  const values = (): number[] =>
+    printed.mock.calls.flatMap(({ arguments: [entry] }) => {
+      const metric = entry as { descriptor: { name: string }; dataPoints: { value: number }[] };
+      return metric.descriptor.name === "console.counter"
+        ? metric.dataPoints.map((point) => point.value)
+        : [];
+    });
+  try {
+    const counter = web.meterProvider.getMeter("m").createCounter("console.counter");
+    counter.add(10);
+    await web.consent.revoke();
+    web.consent.grant();
+    await web.forceFlush();
+    assert.deepEqual(values(), []);
+
+    counter.add(2);
+    await web.forceFlush();
+    assert.deepEqual(values(), [2]);
   } finally {
     await web.shutdown();
   }
