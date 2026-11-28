@@ -301,7 +301,9 @@ public class O11yAutoConfiguration {
 
     /**
      * Records observation timers with trace exemplars. Ordered ahead of Boot's default meter
-     * handler, which Boot groups with it so only the first one runs.
+     * handler, which Boot groups with it so only the first one runs. Package-private, like the
+     * type it returns: the declared type lets Spring match the bean and its condition before it
+     * is created.
      *
      * @param meterRegistry the registry the timers are recorded in
      * @return the meter handler
@@ -309,7 +311,7 @@ public class O11yAutoConfiguration {
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE + 1)
     @ConditionalOnMissingBean(ExemplarPreservingMeterObservationHandler.class)
-    public ExemplarPreservingMeterObservationHandler libo11yMeterObservationHandler(MeterRegistry meterRegistry) {
+    ExemplarPreservingMeterObservationHandler libo11yMeterObservationHandler(MeterRegistry meterRegistry) {
         return new ExemplarPreservingMeterObservationHandler(meterRegistry);
     }
 
