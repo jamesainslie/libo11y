@@ -1,10 +1,10 @@
 /**
- * replay(): the session replay collector for @libo11y/rum (design decisions P4 to P9). Installing it
+ * replay(): the session replay collector for @libo11y/rum. Installing it
  * is the opt-in. RUM starts it only while consent is granted, and stops it on revoke, shutdown and
  * the remote kill switch.
  *
  * - It refuses to start, logging once, in an extension content script (it must not record the host
- *   page), without Web Locks or CompressionStream, and without a service name.
+ *   page), without Web Locks, CompressionStream or localStorage, and without a service name.
  * - Each session is configured once, when it starts: the code settings clamped by the replay object
  *   of the remote document the session started under, which can only make replay stricter. A
  *   session records when replay is on and fnv1a32("replay:" + session.id) / 2^32 is below the
