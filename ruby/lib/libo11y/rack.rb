@@ -16,7 +16,7 @@ module Libo11y
     HTTP_DURATION_BUCKETS = Internal::HttpCommon::DURATION_BUCKETS
     ROUTE_FIBER_KEY = :libo11y_http_route
     private_constant :ROUTE_FIBER_KEY
-    SCOPE_NAME = "libo11y.rack"
+    SCOPE_NAME = Internal::HistogramBuckets::RACK_SCOPE
 
     # Sets the route template of the request this thread is serving, such as
     # "/orders/:id", for a router the middleware does not know.

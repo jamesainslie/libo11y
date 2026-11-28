@@ -13,7 +13,7 @@ module Libo11y
   # statement values.
   module DB
     DB_DURATION_BUCKETS = Internal::HistogramBuckets::DB
-    SCOPE_NAME = "libo11y.db"
+    SCOPE_NAME = Internal::HistogramBuckets::DB_SCOPE
 
     # The lexer for a db.system.name value, and whether that lexer is known to
     # find every literal the database reads. An unknown system gets the

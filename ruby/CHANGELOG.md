@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Telemetry#logger` writes what `<<` is given, as a record at INFO. 0.2.0 discarded it, so `Rack::CommonLogger` logged nothing through it.
 - Under `OTEL_SDK_DISABLED=true` a metric reader or a log processor added to the handle's providers after the start is not registered.
 - `add_view` on the handle's meter provider raises `ArgumentError` for a view without one of the SDK's aggregations, as the `views` option does.
+- The gemspec holds the three OTLP exporters, the metrics SDK and the logs SDK to the minor versions the suite runs against (`opentelemetry-metrics-sdk` 0.22, `opentelemetry-exporter-otlp` 0.37 and so on). libo11y uses parts of those 0.x gems that they call internal, so a newer minor version needs a libo11y release. 0.2.0 allowed any later 0.x.
+- `add_view` on the handle's meter provider raises `ArgumentError` for a view that selects a histogram libo11y has registered a view for. The SDK cannot take a view back and would write the histogram as two streams. Give such a view in the `views` option.
 - An injected log processor owns the log export path, as an injected span processor owns the trace export path. With `log_processors` set, no OTLP log exporter is built from the environment, and the summary reports `o11y.config.logs=injected`.
 - A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
@@ -109,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every option is documented: in YARD on `Libo11y::Options` and in an "Options" table in the README, with its type, its default and the error it raises.
 - The release check asserts the specification's schema URL on the resource of each signal and a metric exemplar that names the span, on the installed gem over OTLP.
 
 ## [0.2.0] - 2026-11-28

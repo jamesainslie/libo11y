@@ -209,6 +209,16 @@ RSpec.describe "Telemetry lifecycle" do
       expect(report.logs_error.cause).to be_a(Timeout::Error)
     end
 
+    it "report every error of the parts no provider took, not only the first" do
+      parts = [part.new(IOError.new("first gone")), part.new(IOError.new("second gone"))]
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" }, span_processors: parts)
+
+      report = tel.shutdown(timeout: 2)
+
+      expect(parts.map(&:shutdowns)).to eq([1, 1])
+      expect(report.traces_error.message).to include("first gone", "second gone")
+    end
+
     it "are called without a keyword when their shutdown takes its timeout by position" do
       positional = Class.new do
         attr_reader :got

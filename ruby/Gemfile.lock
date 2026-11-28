@@ -5,13 +5,13 @@ PATH
       logger (~> 1.6)
       opentelemetry-api (~> 1.11)
       opentelemetry-common (~> 0.25)
-      opentelemetry-exporter-otlp (~> 0.37)
-      opentelemetry-exporter-otlp-logs (~> 0.7)
-      opentelemetry-exporter-otlp-metrics (~> 0.15)
+      opentelemetry-exporter-otlp (>= 0.37.0, < 0.38)
+      opentelemetry-exporter-otlp-logs (>= 0.7.0, < 0.8)
+      opentelemetry-exporter-otlp-metrics (>= 0.15.0, < 0.16)
       opentelemetry-logs-api (~> 0.7)
-      opentelemetry-logs-sdk (~> 0.8)
+      opentelemetry-logs-sdk (>= 0.8.1, < 0.9)
       opentelemetry-metrics-api (~> 0.10)
-      opentelemetry-metrics-sdk (~> 0.22)
+      opentelemetry-metrics-sdk (>= 0.22.0, < 0.23)
       opentelemetry-sdk (~> 1.13)
 
 GEM

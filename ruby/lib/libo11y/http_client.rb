@@ -11,7 +11,7 @@ module Libo11y
   # trace context into the request headers. It patches nothing globally.
   class HttpClient
     HTTP_DURATION_BUCKETS = Internal::HttpCommon::DURATION_BUCKETS
-    SCOPE_NAME = "libo11y.http"
+    SCOPE_NAME = Internal::HistogramBuckets::HTTP_SCOPE
 
     # @param telemetry [Libo11y::Telemetry, nil] the handle to record
     #   through. Without one the client uses the global providers.

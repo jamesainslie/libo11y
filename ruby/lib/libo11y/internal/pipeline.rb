@@ -148,7 +148,9 @@ module Libo11y
           add_views(raw)
         end
 
-        @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy, disabled: @disabled)
+        # The histograms libo11y has a view for, which add_view may not select again.
+        bucketed = @disabled ? [] : HistogramBuckets::DEFAULTS.keys | (@options.histogram_buckets || {}).to_h.keys.map(&:to_s)
+        @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy, disabled: @disabled, bucketed: bucketed)
         count_violations(raw)
         RuntimeMetrics.register(@meter_provider) if runtime_metrics?
       end
@@ -177,7 +179,7 @@ module Libo11y
         views = Array(@options.views).map { |view| checked_view(view) }
         buckets = HistogramBuckets::DEFAULTS.merge((@options.histogram_buckets || {}).to_h.transform_keys(&:to_s))
         buckets.each do |name, boundaries|
-          next if views.any? { |view| selects?(view, name) }
+          next if views.any? { |view| HistogramBuckets.selected_by?(view, name) }
 
           aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: Array(boundaries))
           # Selected by its meter too, so a histogram of the same name in
@@ -199,22 +201,6 @@ module Libo11y
         end
 
         Bridges.classified_view(arguments.merge(name: arguments[:name].to_s), @policy)
-      end
-
-      HistogramStream = Struct.new(:name, :instrument_kind, :unit, :instrumentation_scope)
-      Scope = Struct.new(:name, :version)
-      private_constant :HistogramStream, :Scope
-
-      # Whether a view selects the duration histogram of that name, by the
-      # SDK's own rules: name pattern, kind, unit, and the meter's name and
-      # version. A histogram from the histogram_buckets option has no known
-      # meter, so its name decides.
-      def selects?(view, name)
-        registered = OpenTelemetry::SDK::Metrics::View::RegisteredView.new(view[:name], **view.except(:name))
-        scope = HistogramBuckets::SCOPES[name]
-        return registered.name_match(name) if scope.nil?
-
-        registered.match_instrument?(HistogramStream.new(name, :histogram, "s", Scope.new(scope, Libo11y::VERSION)))
       end
 
       # Feeds the o11y.schema.violations counter, the violations recorded

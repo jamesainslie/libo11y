@@ -28,18 +28,21 @@ module Libo11y
       end
 
       # Shuts down the parts of signal that no provider owns, each once.
-      # Every part gets its shutdown, and the first error is raised after. A
-      # part that answers with the SDK's timeout or failure code is an error.
+      # Every part gets its shutdown. A part that raises, or answers with
+      # the SDK's timeout or failure code, is an error. One error is raised
+      # as it is, and several as one ExporterError that holds each message.
       def stop_unused(signal, timeout:)
-        first = nil
-        unclaimed(signal).each do |part|
+        errors = unclaimed(signal).filter_map do |part|
           status = Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: timeout) : part.shutdown
           raise Timeout::Error, "the injected #{part.class} timed out" if status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
           raise ExporterError, "the injected #{part.class} answered #{status}" if status.is_a?(Integer) && !status.zero?
+
+          nil
         rescue StandardError => e
-          first ||= e
+          e
         end
-        raise first if first
+        raise errors.first if errors.length == 1
+        raise ExporterError, errors.map(&:message).join("; ") unless errors.empty?
       end
 
       # Shuts down every part no provider owns, for a start that failed.

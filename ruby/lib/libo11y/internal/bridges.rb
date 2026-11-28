@@ -368,10 +368,13 @@ module Libo11y
       class PolicyMeterProvider
         # @param disabled [Boolean] OTEL_SDK_DISABLED switched the SDK off,
         #   so a reader added later is not registered
-        def initialize(inner, policy, disabled: false)
+        # @param bucketed [Array<String>] the histograms libo11y has
+        #   registered a view for
+        def initialize(inner, policy, disabled: false, bucketed: [])
           @inner = inner
           @policy = policy
           @disabled = disabled
+          @bucketed = bucketed
           @mutex = Mutex.new
           @meters = {}
         end
@@ -389,11 +392,24 @@ module Libo11y
           @inner.add_metric_reader(Bridges.reader_for_provider(reader))
         end
 
-        # The SDK adds a view's attribute_keys to every measurement of the
-        # instruments it matches, after the meter has classified them. So
-        # they are classified here.
+        # Adds a view, under the rules of the views option. The SDK adds a
+        # view's attribute_keys to every measurement of the instruments it
+        # matches, after the meter has classified them, so they are
+        # classified here.
+        #
+        # @raise [ArgumentError] for a view without one of the SDK's
+        #   aggregations, and for one that selects a histogram libo11y has
+        #   registered a view for. The SDK cannot take that view back, and
+        #   would write the histogram as two streams.
         def add_view(name, **)
-          @inner.add_view(name, **Bridges.classified_view({ ** }, @policy))
+          options = Bridges.classified_view({ ** }, @policy)
+          taken = @bucketed.select { |histogram| HistogramBuckets.selected_by?(options.merge(name: name.to_s), histogram) }
+          unless taken.empty?
+            raise ArgumentError,
+                  "libo11y: #{taken.join(", ")} has a view already. Give this one in the views option, or its boundaries in histogram_buckets"
+          end
+
+          @inner.add_view(name, **options)
         end
 
         def resource

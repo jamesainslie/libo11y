@@ -129,6 +129,42 @@ RSpec.describe "What reaches the wire and the SDK" do
       expect { Libo11y::Testing::Recorder.new(views: [{ name: "x", aggregation: "explicit" }]) }.to raise_error(ArgumentError, /aggregation/)
     end
 
+    it "replaces the built-in view with one that selects the histogram by libo11y's own meter, version and unit" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      view = { name: "http.server.request.duration", meter_name: Libo11y::Rack::SCOPE_NAME, meter_version: Libo11y::VERSION, unit: "s",
+               type: :histogram, aggregation: aggregation }
+      Libo11y::Testing.start_recorder(views: [view]) do |rec|
+        rack_call(rec)
+
+        streams = rec.metrics.select { |m| m.name == "http.server.request.duration" }
+        expect(streams.map { |m| m.data_points.first.explicit_bounds }).to eq([[1, 2]])
+      end
+    end
+
+    it "falls back to the view's name when the SDK's selector cannot be asked, and says so" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      buckets = Libo11y::Internal::HistogramBuckets
+      allow_any_instance_of(OpenTelemetry::SDK::Metrics::View::RegisteredView).to receive(:match_instrument?).and_raise(NoMethodError)
+
+      expect(buckets.selected_by?({ name: "http.server.*", aggregation: aggregation }, "http.server.request.duration")).to be(true)
+      expect(buckets.selected_by?({ name: "db.*", aggregation: aggregation }, "http.server.request.duration")).to be(false)
+      expect(otel_log).to include("libo11y: could not ask the SDK whether a view selects http.server.request.duration")
+    end
+
+    it "refuses a view added to the handle's meter provider that selects a histogram libo11y already has a view for" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      Libo11y::Testing.start_recorder(histogram_buckets: { "payload.size" => [10, 100] }) do |rec|
+        provider = rec.telemetry.meter_provider
+
+        ["http.server.request.duration", "db.client.*", "payload.size"].each do |name|
+          expect { provider.add_view(name, type: :histogram, aggregation: aggregation) }
+            .to raise_error(ArgumentError, /views.*histogram_buckets/), name
+        end
+        provider.add_view("orders.size", type: :histogram, aggregation: aggregation)
+        provider.add_view("http.server.request.duration", meter_name: "orders", aggregation: aggregation)
+      end
+    end
+
     it "leaves a histogram of the same name in another meter to the caller's view alone" do
       aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
       view = { name: "http.server.request.duration", meter_name: "orders", aggregation: aggregation }
