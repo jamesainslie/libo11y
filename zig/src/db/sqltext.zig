@@ -15,9 +15,11 @@ pub const Dialect = enum {
     /// `'...'` is an ordinary character, `E'...'` is a backslash-escape string,
     /// `$tag$...$tag$` quotes a string, and block comments nest.
     standard,
-    /// MySQL and MariaDB: `"..."` quotes a string, backslash escapes in strings,
-    /// `#` and `--` followed by whitespace start comments, `/*! ... */` bodies
-    /// are lexed as SQL, and block comments do not nest.
+    /// MySQL and MariaDB: `"..."` quotes a string, `#` and `--` followed by
+    /// whitespace start comments, and block comments do not nest.
+    /// Backslash-escaped quotes and `/*! ... */` or `/*M! ... */` versioned
+    /// comments fail closed (see `sanitize`), because their meaning depends on
+    /// server mode and version.
     mysql,
     /// SQLite: `` `...` `` and `[...]` quote identifiers, backslash inside
     /// `'...'` is ordinary, `$`, `@`, `:`, and `#` start parameter names, block
@@ -32,33 +34,73 @@ pub const max_collection: usize = 128;
 /// Maximum byte length of `db.query.text` (cut on a UTF-8 codepoint boundary).
 pub const max_query_text: usize = 4096;
 
+/// The result of `sanitize`: the sanitized text, owned by the caller, and
+/// whether it is unambiguous for the dialect.
+pub const Sanitized = struct {
+    text: []u8,
+    /// False when the statement contains a construct whose literal or comment
+    /// boundaries depend on server settings or version. Callers must then omit
+    /// `db.query.text`.
+    safe: bool,
+};
+
 /// Replaces every string, number, and dollar-quoted literal in `query` with `?`
 /// and every comment with a single space, following the lexical rules of
-/// `dialect`. Identifiers, keywords, operators, and placeholders (`$1`, `?`,
-/// `:name`, `@p1`, and SQLite's `?1` / `:1`) are preserved. Unterminated
-/// literals, comments, or quoted identifiers are removed to the end of `query`.
-/// The output is never longer than `query`.
-pub fn sanitize(allocator: Allocator, query: []const u8, dialect: Dialect) Allocator.Error![]u8 {
+/// `dialect`, and reports whether the result is unambiguous for `dialect`.
+/// Identifiers, keywords, operators, and placeholders (`$1`, `?`, `:name`,
+/// `@p1`, and SQLite's `?1` / `:1`) are preserved. Unterminated literals,
+/// comments, or quoted identifiers are removed to the end of `query`. The
+/// output is never longer than `query`.
+///
+/// When `query` contains a construct whose literal or comment boundaries
+/// depend on server settings or version that `sanitize` cannot observe, it
+/// fails closed. It replaces the rest of the statement from that construct
+/// onward and returns `safe = false` so callers omit `db.query.text`. This
+/// covers an odd run of backslashes before a closing quote in a plain
+/// PostgreSQL `'...'` string (affected by `standard_conforming_strings=off`)
+/// or a MySQL `'...'` or `"..."` string (affected by `NO_BACKSLASH_ESCAPES`
+/// and `ANSI_QUOTES`). It also covers a MySQL `/*! ... */` or MariaDB
+/// `/*M! ... */` versioned comment, whose body may run as SQL or be skipped as
+/// a comment depending on server version.
+pub fn sanitize(allocator: Allocator, query: []const u8, dialect: Dialect) Allocator.Error!Sanitized {
     var out: std.ArrayList(u8) = try .initCapacity(allocator, query.len);
     errdefer out.deinit(allocator);
 
     const mysql = dialect == .mysql;
     const sqlite = dialect == .sqlite;
     const pg = !mysql and !sqlite;
-    var in_versioned = false;
 
     var i: usize = 0;
     while (i < query.len) {
         const c = query[i];
         if (c == '\'') {
-            i = skipQuoted(query, i, '\'', mysql).end;
-            out.appendAssumeCapacity('?');
+            if (pg or mysql) {
+                const res = skipQuotedChecked(query, i, '\'');
+                out.appendAssumeCapacity('?');
+                if (res.ambiguous) {
+                    return .{ .text = try out.toOwnedSlice(allocator), .safe = false };
+                }
+                i = res.end;
+            } else {
+                i = skipQuoted(query, i, '\'', false).end;
+                out.appendAssumeCapacity('?');
+            }
         } else if (pg and (c == 'E' or c == 'e') and nextByte(query, i) == '\'') {
+            // An E'...' string always uses backslash escapes.
             i = skipQuoted(query, i + 1, '\'', true).end;
             out.appendAssumeCapacity('?');
         } else if (c == '"' and !pg) {
-            i = skipQuoted(query, i, '"', mysql).end;
-            out.appendAssumeCapacity('?');
+            if (mysql) {
+                const res = skipQuotedChecked(query, i, '"');
+                out.appendAssumeCapacity('?');
+                if (res.ambiguous) {
+                    return .{ .text = try out.toOwnedSlice(allocator), .safe = false };
+                }
+                i = res.end;
+            } else {
+                i = skipQuoted(query, i, '"', false).end;
+                out.appendAssumeCapacity('?');
+            }
         } else if (c == '"' or (c == '`' and !pg) or (c == '[' and sqlite)) {
             const res = skipQuotedName(query, i);
             if (res.closed) {
@@ -71,20 +113,11 @@ pub fn sanitize(allocator: Allocator, query: []const u8, dialect: Dialect) Alloc
             i = skipLine(query, i);
             out.appendAssumeCapacity(' ');
         } else if (c == '/' and nextByte(query, i) == '*') {
-            if (mysql) {
-                if (skipVersionedOpen(query, i)) |end| {
-                    in_versioned = true;
-                    i = end;
-                } else {
-                    i = skipBlock(query, i, false);
-                }
-            } else {
-                i = skipBlock(query, i, pg);
+            if (mysql and isVersionedComment(query, i)) {
+                out.appendAssumeCapacity(' ');
+                return .{ .text = try out.toOwnedSlice(allocator), .safe = false };
             }
-            out.appendAssumeCapacity(' ');
-        } else if (in_versioned and c == '*' and nextByte(query, i) == '/') {
-            in_versioned = false;
-            i += 2;
+            i = skipBlock(query, i, pg);
             out.appendAssumeCapacity(' ');
         } else if (pg and c == '$') {
             if (skipDollarQuoted(query, i)) |end| {
@@ -122,7 +155,7 @@ pub fn sanitize(allocator: Allocator, query: []const u8, dialect: Dialect) Alloc
         }
     }
 
-    return out.toOwnedSlice(allocator);
+    return .{ .text = try out.toOwnedSlice(allocator), .safe = true };
 }
 
 /// Replaces each run of invalid UTF-8 bytes in `input` with U+FFFD so OTLP
@@ -221,12 +254,35 @@ fn isTableModifier(tok: []const u8) bool {
         std.ascii.eqlIgnoreCase(tok, "IGNORE");
 }
 
+/// Reports whether `tok` is a SQL clause keyword that cannot serve as an
+/// implicit table alias (one without `AS`) after a table name.
+fn isClauseKeyword(tok: []const u8) bool {
+    const words = [_][]const u8{
+        "WHERE",     "JOIN",      "INNER",  "LEFT",   "RIGHT",  "FULL",
+        "CROSS",     "NATURAL",   "OUTER",  "ON",     "USING",  "GROUP",
+        "ORDER",     "HAVING",    "LIMIT",  "OFFSET", "FETCH",  "FOR",
+        "UNION",     "INTERSECT", "EXCEPT", "SET",    "VALUES", "SELECT",
+        "RETURNING", "WINDOW",    "INTO",   "FROM",
+    };
+    for (words) |w| {
+        if (std.ascii.eqlIgnoreCase(tok, w)) return true;
+    }
+    return false;
+}
+
 /// Derives the SQL operation keyword and target collection (table) name from
 /// sanitized SQL text (matching `go/o11ysql/internal/sqltext.Summarize`).
 ///
+/// The collection is the one table the statement names after FROM, JOIN,
+/// INTO, UPDATE, or TABLE, without quotes and with its schema when qualified.
+/// SQLite `[bracket]` identifiers count as names under the sqlite dialect. It
+/// is empty when the statement names no table, more than one (including
+/// comma-separated aliased tables), a subquery, or a table function.
+///
 /// Any allocated unquoted collection string lives in `arena`.
-pub fn summarize(arena: Allocator, sanitized: []const u8) Allocator.Error!Summary {
-    const toks = try tokenize(arena, sanitized);
+pub fn summarize(arena: Allocator, sanitized: []const u8, dialect: Dialect) Allocator.Error!Summary {
+    const sqlite = dialect == .sqlite;
+    const toks = try tokenize(arena, sanitized, sqlite);
     if (toks.len == 0) return .{};
 
     const operation = matchKnownOperation(toks[0]) orelse return .{};
@@ -265,22 +321,23 @@ pub fn summarize(arena: Allocator, sanitized: []const u8) Allocator.Error!Summar
         while (j < toks.len and isTableModifier(toks[j])) {
             j += 1;
         }
-        if (j >= toks.len or !isName(toks[j])) {
+        if (j >= toks.len or !isName(toks[j], sqlite)) {
+            // A subquery or something unrecognized.
             return .{ .operation = operation, .collection = "" };
         }
-        if (j + 1 < toks.len) {
-            const next_tok = toks[j + 1];
-            if (std.mem.eql(u8, next_tok, ",") or
-                (std.mem.eql(u8, next_tok, "(") and (kw_kind == .from or kw_kind == .join)))
-            {
-                return .{ .operation = operation, .collection = "" };
-            }
+        const follower = checkTableFollower(kw_kind, toks, j, sqlite);
+        if (follower.multi) {
+            // A list of tables, or a table function.
+            return .{ .operation = operation, .collection = "" };
         }
-        const name = try unquoteName(arena, toks[j]);
+        const name = try unquoteName(arena, toks[j], sqlite);
         if (collection.len > 0 and !std.mem.eql(u8, collection, name)) {
             return .{ .operation = operation, .collection = "" };
         }
         collection = name;
+        if (follower.after > k) {
+            k = follower.after - 1;
+        }
     }
 
     if (collection.len > max_collection) {
@@ -290,6 +347,61 @@ pub fn summarize(arena: Allocator, sanitized: []const u8) Allocator.Error!Summar
 }
 
 const TableKeyword = enum { from, join, into, update, table };
+
+const Follower = struct {
+    /// The index past any skipped alias tokens, so `summarize` stays linear.
+    after: usize,
+    /// Whether the table belongs to a multi-table list or is a table function.
+    multi: bool,
+};
+
+/// Inspects the tokens after the table name at `toks[j]` for a table-list
+/// comma, directly or after an optional alias and column alias list, or for a
+/// table-function call.
+fn checkTableFollower(keyword: TableKeyword, toks: []const []const u8, j: usize, sqlite: bool) Follower {
+    const from_or_join = keyword == .from or keyword == .join;
+    var next_idx = j + 1;
+    if (next_idx >= toks.len) {
+        return .{ .after = next_idx, .multi = false };
+    }
+    if (std.mem.eql(u8, toks[next_idx], ",")) {
+        // A list of tables.
+        return .{ .after = next_idx, .multi = true };
+    }
+    if (std.mem.eql(u8, toks[next_idx], "(") and from_or_join) {
+        // A table function.
+        return .{ .after = next_idx, .multi = true };
+    }
+    if (!from_or_join and keyword != .update) {
+        return .{ .after = next_idx, .multi = false };
+    }
+    if (std.ascii.eqlIgnoreCase(toks[next_idx], "AS")) {
+        if (next_idx + 1 >= toks.len or !isName(toks[next_idx + 1], sqlite)) {
+            return .{ .after = next_idx, .multi = false };
+        }
+        next_idx += 2;
+    } else if (isName(toks[next_idx], sqlite) and !isClauseKeyword(toks[next_idx])) {
+        next_idx += 1;
+    } else {
+        return .{ .after = next_idx, .multi = false };
+    }
+    if (next_idx < toks.len and std.mem.eql(u8, toks[next_idx], "(") and from_or_join) {
+        // Skip an optional flat column alias list, as in
+        // FROM users u(a, b), orders o.
+        var close_idx = next_idx + 1;
+        while (close_idx < toks.len and
+            !std.mem.eql(u8, toks[close_idx], ")") and
+            !std.mem.eql(u8, toks[close_idx], "(")) : (close_idx += 1)
+        {}
+        if (close_idx < toks.len and std.mem.eql(u8, toks[close_idx], ")")) {
+            next_idx = close_idx + 1;
+        }
+    }
+    return .{
+        .after = next_idx,
+        .multi = next_idx < toks.len and std.mem.eql(u8, toks[next_idx], ","),
+    };
+}
 
 fn namesTable(toks: []const []const u8, k: usize) ?TableKeyword {
     const tok = toks[k];
@@ -322,12 +434,22 @@ fn skipIfExists(toks: []const []const u8, start: usize) usize {
     return toks.len;
 }
 
-fn unquoteName(arena: Allocator, tok: []const u8) Allocator.Error![]const u8 {
-    if (std.mem.indexOfAny(u8, tok, "\"`") == null) return tok;
+/// Removes the quotes around each part of a possibly qualified name and turns
+/// each doubled quote inside them back into one. With `sqlite` set, SQLite
+/// `[bracket]` identifiers are unquoted too.
+fn unquoteName(arena: Allocator, tok: []const u8, sqlite: bool) Allocator.Error![]const u8 {
+    if (std.mem.indexOfAny(u8, tok, "\"`[") == null) return tok;
     var out: std.ArrayList(u8) = try .initCapacity(arena, tok.len);
     var i: usize = 0;
     while (i < tok.len) {
         const q = tok[i];
+        if (q == '[' and sqlite) {
+            const res = skipQuotedName(tok, i);
+            const inner = if (res.closed) tok[i + 1 .. res.end - 1] else tok[i + 1 .. res.end];
+            out.appendSliceAssumeCapacity(inner);
+            i = res.end;
+            continue;
+        }
         if (q != '"' and q != '`') {
             out.appendAssumeCapacity(q);
             i += 1;
@@ -349,15 +471,15 @@ fn unquoteName(arena: Allocator, tok: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-fn tokenize(arena: Allocator, s: []const u8) Allocator.Error![]const []const u8 {
+fn tokenize(arena: Allocator, s: []const u8, sqlite: bool) Allocator.Error![]const []const u8 {
     var toks: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
         if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
             i += 1;
-        } else if (isNameStart(c)) {
-            const end = skipName(s, i);
+        } else if (isNameStart(c, sqlite)) {
+            const end = skipName(s, i, sqlite);
             try toks.append(arena, s[i..end]);
             i = end;
         } else {
@@ -368,15 +490,18 @@ fn tokenize(arena: Allocator, s: []const u8) Allocator.Error![]const []const u8 
     return toks.items;
 }
 
-fn skipName(s: []const u8, start: usize) usize {
+/// Returns the end of a possibly qualified, possibly quoted name that starts
+/// at `s[start]`, such as `users`, `"Users"`, `public."Users"`, or SQLite's
+/// `[users]`.
+fn skipName(s: []const u8, start: usize, sqlite: bool) usize {
     var i = start;
     while (true) {
-        if (s[i] == '"' or s[i] == '`') {
-            i = skipQuoted(s, i, s[i], false).end;
+        if (s[i] == '"' or s[i] == '`' or (sqlite and s[i] == '[')) {
+            i = skipQuotedName(s, i).end;
         } else {
             i = skipIdent(s, i);
         }
-        if (i + 1 < s.len and s[i] == '.' and isNameStart(s[i + 1])) {
+        if (i + 1 < s.len and s[i] == '.' and isNameStart(s[i + 1], sqlite)) {
             i += 1;
             continue;
         }
@@ -384,12 +509,12 @@ fn skipName(s: []const u8, start: usize) usize {
     }
 }
 
-fn isName(tok: []const u8) bool {
-    return tok.len > 0 and isNameStart(tok[0]);
+fn isName(tok: []const u8, sqlite: bool) bool {
+    return tok.len > 0 and isNameStart(tok[0], sqlite);
 }
 
-fn isNameStart(c: u8) bool {
-    return isIdentStart(c) or c == '"' or c == '`';
+fn isNameStart(c: u8, sqlite: bool) bool {
+    return isIdentStart(c) or c == '"' or c == '`' or (sqlite and c == '[');
 }
 
 fn isIdentStart(c: u8) bool {
@@ -450,6 +575,40 @@ fn skipQuoted(s: []const u8, i: usize, quote: u8, backslash: bool) QuotedResult 
     return .{ .end = s.len, .closed = false };
 }
 
+const CheckedResult = struct {
+    end: usize,
+    ambiguous: bool,
+};
+
+/// Scans a quoted string where server configuration (PostgreSQL
+/// `standard_conforming_strings=off`, MySQL `NO_BACKSLASH_ESCAPES` or
+/// `ANSI_QUOTES`) decides whether a backslash escapes the closing quote. If an
+/// odd run of backslashes immediately precedes `quote`, the two server modes
+/// disagree on whether the string ended, so it fails closed and reports
+/// `ambiguous`.
+fn skipQuotedChecked(s: []const u8, i: usize, quote: u8) CheckedResult {
+    var slashes: usize = 0;
+    var j = i + 1;
+    while (j < s.len) : (j += 1) {
+        if (s[j] == '\\') {
+            slashes += 1;
+        } else if (s[j] == quote) {
+            if (slashes % 2 == 1) {
+                return .{ .end = s.len, .ambiguous = true };
+            }
+            if (j + 1 < s.len and s[j + 1] == quote) {
+                j += 1;
+                slashes = 0;
+                continue;
+            }
+            return .{ .end = j + 1, .ambiguous = false };
+        } else {
+            slashes = 0;
+        }
+    }
+    return .{ .end = s.len, .ambiguous = false };
+}
+
 fn skipQuotedName(s: []const u8, i: usize) QuotedResult {
     if (s[i] != '[') {
         return skipQuoted(s, i, s[i], false);
@@ -489,13 +648,14 @@ fn skipBlock(s: []const u8, i: usize, nested: bool) usize {
     return s.len;
 }
 
-fn skipVersionedOpen(s: []const u8, i: usize) ?usize {
+/// Reports whether `s[i]` opens a MySQL `/*!` or a MariaDB `/*M!` versioned
+/// comment.
+fn isVersionedComment(s: []const u8, i: usize) bool {
     var j = i + 2;
     if (j < s.len and s[j] == 'M') {
         j += 1;
     }
-    if (j >= s.len or s[j] != '!') return null;
-    return skipDigits(s, j + 1);
+    return j < s.len and s[j] == '!';
 }
 
 fn skipDollarQuoted(s: []const u8, i: usize) ?usize {
@@ -568,12 +728,14 @@ test "sqltext.sanitize matches Go cases across standard, mysql, and sqlite diale
         in: []const u8,
         want: []const u8,
         dialect: Dialect,
+        unsafe: bool = false,
     };
     const cases = [_]Case{
         .{ .in = "SELECT * FROM users WHERE email = 'a@example.com' AND age > 30", .want = "SELECT * FROM users WHERE email = ? AND age > ?", .dialect = .standard },
         .{ .in = "INSERT INTO t (a, b) VALUES ('it''s', 3.5e-2)", .want = "INSERT INTO t (a, b) VALUES (?, ?)", .dialect = .standard },
         .{ .in = "SELECT \"Name\" FROM \"Users\" WHERE id = $1 AND x = ?", .want = "SELECT \"Name\" FROM \"Users\" WHERE id = $1 AND x = ?", .dialect = .standard },
-        .{ .in = "SELECT * FROM t WHERE a = \"secret\" AND b = 'x\\'y'", .want = "SELECT * FROM t WHERE a = ? AND b = ?", .dialect = .mysql },
+        .{ .in = "SELECT * FROM t WHERE a = \"secret\" AND b = 'it''s'", .want = "SELECT * FROM t WHERE a = ? AND b = ?", .dialect = .mysql },
+        .{ .in = "SELECT * FROM t WHERE a = \"secret\" AND b = 'x\\'y'", .want = "SELECT * FROM t WHERE a = ? AND b = ?", .dialect = .mysql, .unsafe = true },
         .{ .in = "SELECT `order` FROM `t`", .want = "SELECT `order` FROM `t`", .dialect = .mysql },
         .{ .in = "SELECT 1 -- token=abc\nFROM t /* pw */", .want = "SELECT ?  \nFROM t  ", .dialect = .standard },
         .{ .in = "SELECT 1 # pw\nFROM t", .want = "SELECT ?  \nFROM t", .dialect = .mysql },
@@ -585,13 +747,19 @@ test "sqltext.sanitize matches Go cases across standard, mysql, and sqlite diale
         .{ .in = "SELECT data[1:5], data[:5] FROM t WHERE a = 12:34", .want = "SELECT data[?:?], data[:?] FROM t WHERE a = ?:?", .dialect = .standard },
         .{ .in = "SELECT * FROM t WHERE a = 12:34 AND b = :5", .want = "SELECT * FROM t WHERE a = ?:? AND b = :?", .dialect = .mysql },
         .{ .in = "SELECT * FROM t WHERE b = :5", .want = "SELECT * FROM t WHERE b = :5", .dialect = .sqlite },
-        .{ .in = "SELECT 'C:\\' FROM t", .want = "SELECT ? FROM t", .dialect = .standard },
+        .{ .in = "SELECT 'C:\\' FROM t", .want = "SELECT ?", .dialect = .standard, .unsafe = true },
+        .{ .in = "SELECT 'C:\\\\\\' FROM t", .want = "SELECT ?", .dialect = .standard, .unsafe = true },
+        .{ .in = "SELECT 'a\\''b' FROM t", .want = "SELECT ?", .dialect = .standard, .unsafe = true },
+        .{ .in = "SELECT 'C:\\dir\\file' FROM t", .want = "SELECT ? FROM t", .dialect = .standard },
+        .{ .in = "SELECT 'C:\\\\' FROM t", .want = "SELECT ? FROM t", .dialect = .standard },
         .{ .in = "SELECT * FROM café WHERE x = 'é'", .want = "SELECT * FROM café WHERE x = ?", .dialect = .standard },
+        // The PostgreSQL case the o11ypg integration could export before the fix.
+        .{ .in = "SELECT 'prefix\\'private_marker'", .want = "SELECT ?", .dialect = .standard, .unsafe = true },
         // Edge cases from Go TestSanitizeEdgeCases.
         .{ .in = "SELECT E'it\\'s secret', e'a\\\\' FROM t", .want = "SELECT ?, ? FROM t", .dialect = .standard },
         .{ .in = "SELECT E'it''s secret' FROM t", .want = "SELECT ? FROM t", .dialect = .standard },
         .{ .in = "SELECT E'secret\\'", .want = "SELECT ?", .dialect = .standard },
-        .{ .in = "SELECT e'a\\'b'", .want = "SELECT e?", .dialect = .mysql },
+        .{ .in = "SELECT e'a\\'b'", .want = "SELECT e?", .dialect = .mysql, .unsafe = true },
         .{ .in = "SELECT a /* x /* y */ secret */ FROM t", .want = "SELECT a   FROM t", .dialect = .standard },
         .{ .in = "SELECT a /* x /* y */ secret", .want = "SELECT a  ", .dialect = .standard },
         .{ .in = "SELECT a /* x /* y */ FROM t", .want = "SELECT a   FROM t", .dialect = .mysql },
@@ -601,7 +769,7 @@ test "sqltext.sanitize matches Go cases across standard, mysql, and sqlite diale
         .{ .in = "SELECT '1'::int, $1::text", .want = "SELECT ?::int, $1::text", .dialect = .standard },
         .{ .in = "SELECT \"abc 'secret'", .want = "SELECT ?", .dialect = .standard },
         .{ .in = "SELECT `abc 'secret'", .want = "SELECT ?", .dialect = .mysql },
-        .{ .in = "SELECT \"a\\\"secret\" FROM t", .want = "SELECT ? FROM t", .dialect = .mysql },
+        .{ .in = "SELECT \"a\\\"secret\" FROM t", .want = "SELECT ?", .dialect = .mysql, .unsafe = true },
         .{ .in = "SELECT 'it''s secret' FROM t", .want = "SELECT ? FROM t", .dialect = .mysql },
         .{ .in = "SELECT 'abc\\", .want = "SELECT ?", .dialect = .mysql },
         .{ .in = "SELECT $$secret", .want = "SELECT ?", .dialect = .standard },
@@ -614,15 +782,15 @@ test "sqltext.sanitize matches Go cases across standard, mysql, and sqlite diale
         .{ .in = "SELECT $$x$$ FROM t", .want = "SELECT $$x$$ FROM t", .dialect = .mysql },
         .{ .in = "SELECT 1$t$ SECRET $t$", .want = "SELECT ??", .dialect = .standard },
         .{ .in = "SELECT 1E'\\'SECRET'", .want = "SELECT ??", .dialect = .standard },
-        .{ .in = "SELECT 0x1E'C:\\', 'SECRET'", .want = "SELECT ??, ?", .dialect = .standard },
+        .{ .in = "SELECT 0x1E'C:\\', 'SECRET'", .want = "SELECT ??", .dialect = .standard, .unsafe = true },
         .{ .in = "SELECT a ` 'SECRET' ` b", .want = "SELECT a ` ? ` b", .dialect = .standard },
         .{ .in = "SELECT a # 'SECRET'", .want = "SELECT a # ?", .dialect = .standard },
         .{ .in = "SELECT /* /* */ ' */ 'SECRET'", .want = "SELECT   ?", .dialect = .standard },
         .{ .in = "SELECT a--'x\nSECRET'", .want = "SELECT a--?", .dialect = .mysql },
         .{ .in = "SELECT a --\tx\nFROM t", .want = "SELECT a  \nFROM t", .dialect = .mysql },
         .{ .in = "SELECT a --", .want = "SELECT a  ", .dialect = .mysql },
-        .{ .in = "SELECT /*!50000 'a*/SECRET' */ 1", .want = "SELECT   ?   ?", .dialect = .mysql },
-        .{ .in = "SELECT /*M!100100 'a*/SECRET' */ 1", .want = "SELECT   ?   ?", .dialect = .mysql },
+        .{ .in = "SELECT /*!50000 'a*/SECRET' */ 1", .want = "SELECT  ", .dialect = .mysql, .unsafe = true },
+        .{ .in = "SELECT /*M!100100 'a*/SECRET' */ 1", .want = "SELECT  ", .dialect = .mysql, .unsafe = true },
         .{ .in = "SELECT /*+ BKA(t) */ a FROM t", .want = "SELECT   a FROM t", .dialect = .mysql },
         .{ .in = "SELECT /* /* */ 'x */ SECRET'", .want = "SELECT   ?", .dialect = .sqlite },
         .{ .in = "SELECT [O'Brien] FROM t WHERE a = 'SECRET'", .want = "SELECT [O'Brien] FROM t WHERE a = ?", .dialect = .sqlite },
@@ -636,8 +804,9 @@ test "sqltext.sanitize matches Go cases across standard, mysql, and sqlite diale
 
     for (cases) |tc| {
         const got = try sanitize(testing.allocator, tc.in, tc.dialect);
-        defer testing.allocator.free(got);
-        try testing.expectEqualStrings(tc.want, got);
+        defer testing.allocator.free(got.text);
+        try testing.expectEqualStrings(tc.want, got.text);
+        try testing.expectEqual(!tc.unsafe, got.safe);
     }
 }
 
@@ -646,6 +815,7 @@ test "sqltext.summarize matches Go cases and clauses" {
         in: []const u8,
         op: []const u8,
         coll: []const u8,
+        dialect: Dialect = .standard,
     };
     const cases = [_]Case{
         .{ .in = "SELECT id FROM users WHERE email = ?", .op = "SELECT", .coll = "users" },
@@ -656,6 +826,15 @@ test "sqltext.summarize matches Go cases and clauses" {
         .{ .in = "SELECT * FROM a JOIN b ON a.id = b.id", .op = "SELECT", .coll = "" },
         .{ .in = "SELECT * FROM a x JOIN a y ON x.p = y.id", .op = "SELECT", .coll = "a" },
         .{ .in = "SELECT * FROM a, b", .op = "SELECT", .coll = "" },
+        .{ .in = "SELECT a.id FROM users a, orders b", .op = "SELECT", .coll = "" },
+        .{ .in = "SELECT a.id FROM users AS a, orders AS b", .op = "SELECT", .coll = "" },
+        .{ .in = "SELECT * FROM users u(id, name), orders o", .op = "SELECT", .coll = "" },
+        .{ .in = "UPDATE users u, orders o SET u.n = ?", .op = "UPDATE", .coll = "" },
+        .{ .in = "SELECT * FROM users u WHERE u.id = ?", .op = "SELECT", .coll = "users" },
+        .{ .in = "SELECT * FROM [users] WHERE id = ?", .op = "SELECT", .coll = "users", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM [main].[user items] WHERE id = ?", .op = "SELECT", .coll = "main.user items", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM [users] [u], [orders] [o]", .op = "SELECT", .coll = "", .dialect = .sqlite },
+        .{ .in = "SELECT arr[(SELECT id FROM u)] FROM t", .op = "SELECT", .coll = "" },
         .{ .in = "SELECT * FROM generate_series(?, ?)", .op = "SELECT", .coll = "" },
         .{ .in = "SELECT * FROM jobs FOR UPDATE NOWAIT", .op = "SELECT", .coll = "jobs" },
         .{ .in = "CREATE TABLE IF NOT EXISTS widgets (id INTEGER)", .op = "CREATE", .coll = "widgets" },
@@ -695,14 +874,14 @@ test "sqltext.summarize matches Go cases and clauses" {
     defer arena.deinit();
 
     for (cases) |tc| {
-        const s = try summarize(arena.allocator(), tc.in);
+        const s = try summarize(arena.allocator(), tc.in, tc.dialect);
         try testing.expectEqualStrings(tc.op, s.operation);
         try testing.expectEqualStrings(tc.coll, s.collection);
     }
 
     // Oversized table name (> 128 bytes) returns empty collection.
     const long_tbl = "SELECT * FROM " ++ @as([200]u8, @splat('t'));
-    const s = try summarize(arena.allocator(), long_tbl);
+    const s = try summarize(arena.allocator(), long_tbl, .standard);
     try testing.expectEqualStrings("SELECT", s.operation);
     try testing.expectEqualStrings("", s.collection);
 }
@@ -756,7 +935,7 @@ test "sqltext.sanitize leaks no planted markers across generated statements and 
             try buf.appendSlice(testing.allocator, " FROM users WHERE id = $1");
 
             const q = buf.items;
-            const out = try sanitize(testing.allocator, q, d);
+            const out = (try sanitize(testing.allocator, q, d)).text;
             defer testing.allocator.free(out);
             try testing.expect(out.len <= q.len);
             try testing.expect(std.mem.indexOf(u8, out, marker) == null);
@@ -765,7 +944,7 @@ test "sqltext.sanitize leaks no planted markers across generated statements and 
             // Check random prefixes (models truncated/unterminated literals).
             for (0..3) |_| {
                 const cut = rand.uintAtMost(usize, q.len);
-                const pout = try sanitize(testing.allocator, q[0..cut], d);
+                const pout = (try sanitize(testing.allocator, q[0..cut], d)).text;
                 defer testing.allocator.free(pout);
                 try testing.expect(pout.len <= cut);
                 try testing.expect(std.mem.indexOf(u8, pout, marker) == null);
@@ -784,11 +963,11 @@ test "sqltext fuzz: bounded length, bounded collection, and idempotence" {
             defer arena.deinit();
             const a = arena.allocator();
             for ([_]Dialect{ .standard, .sqlite, .mysql }) |d| {
-                const out = try sanitize(a, input, d);
+                const out = (try sanitize(a, input, d)).text;
                 try testing.expect(out.len <= input.len);
-                const sum = try summarize(a, out);
+                const sum = try summarize(a, out, d);
                 try testing.expect(sum.collection.len <= max_collection);
-                const again = try sanitize(a, out, d);
+                const again = (try sanitize(a, out, d)).text;
                 if (d == .mysql and std.mem.indexOf(u8, out, "--") != null) {
                     try testing.expect(again.len <= out.len);
                 } else {
@@ -804,6 +983,10 @@ test "sqltext fuzz: bounded length, bounded collection, and idempotence" {
             "SELECT $tag$ secret $tag$, $$x$$, $2",
             "SELECT [O'Brien], $p$, ?1, #c, $d::e, $f(x), \"s\"",
             "$a$'x'$/**/$-/**/-:/**/1.'x'5E'",
+            "SELECT * FROM t WHERE a = \"secret\" AND b = 'x\\'y'",
+            "SELECT E'it\\'s', e'\\\\'",
+            "SELECT a--'x\nSECRET', /*!50000 'a*/b' */ 1, /*M!1 2 */",
+            "SELECT 1E'\\'x', 1$t$ y $t$, a$t$",
         },
     });
 }
