@@ -98,12 +98,6 @@ impl Libo11yMeterProvider {
         }
     }
 
-    /// Returns the underlying [`SdkMeterProvider`].
-    #[must_use]
-    pub fn sdk(&self) -> &SdkMeterProvider {
-        &self.inner.sdk
-    }
-
     /// Returns the active [`ExemplarFilter`].
     #[must_use]
     pub fn exemplar_filter(&self) -> ExemplarFilter {
