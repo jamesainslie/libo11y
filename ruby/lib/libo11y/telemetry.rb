@@ -232,9 +232,9 @@ module Libo11y
           status, failed = @failures.fetch(signal).during { yield providers.fetch(signal) }
           cause = failed.first&.message
           cause ||= "the provider answered #{status}" if status.is_a?(Integer) && !status.zero?
-          lock.synchronize { errors[signal] = ExporterError.new("o11y: #{action} #{signal}: #{cause}") } if cause
+          lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{cause}", failed.first) } if cause
         rescue StandardError => e
-          lock.synchronize { errors[signal] = ExporterError.new("o11y: #{action} #{signal}: #{e.message}") }
+          lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{e.message}", e) }
         end
         [signal, thread]
       end
@@ -247,8 +247,22 @@ module Libo11y
       lock.synchronize { errors.dup }
     end
 
+    # A signal's error for the report. It wraps the error that failed the
+    # signal as its cause, when that is an error of another kind.
+    def signal_error(message, original)
+      return ExporterError.new(message) if original.nil? || original.is_a?(ExporterError)
+
+      begin
+        raise ExporterError, message, cause: original
+      rescue ExporterError => e
+        e
+      end
+    end
+
+    # error.type names the error that failed the signal, as in Go, and not
+    # the error that wraps it for the report.
     def emit_dropped(signal, error)
-      event(Spec::EVENT_TELEMETRY_DROPPED, { Spec::ATTR_SIGNAL => signal.to_s, "error.type" => error.class.name })
+      event(Spec::EVENT_TELEMETRY_DROPPED, { Spec::ATTR_SIGNAL => signal.to_s, "error.type" => (error.cause || error).class.name })
     rescue StandardError
       nil
     end

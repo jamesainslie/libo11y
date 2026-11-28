@@ -106,6 +106,52 @@ RSpec.describe "Telemetry lifecycle" do
     end
   end
 
+  describe "the dropped-telemetry event" do
+    it "names the error that failed the signal, which the report's error wraps" do
+      raising = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+        def shutdown(**) = raise(IOError, "socket closed")
+      end.new
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_exporter: raising)
+      tel.tracer("t").in_span("work") { nil }
+
+      error = tel.shutdown(timeout: 2).errors.fetch(:traces)
+      dropped = console.string.lines.map { |line| JSON.parse(line) }.select { |rec| rec["event.name"] == "o11y.telemetry.dropped" }
+
+      expect(error).to be_a(Libo11y::ExporterError)
+      expect(error.message).to include("shutdown traces", "socket closed")
+      expect(error.cause).to be_a(IOError)
+      expect(dropped.map { |rec| rec["error.type"] }).to eq(["IOError"])
+    end
+  end
+
+  describe "the derived service.instance.id" do
+    it "is one random id for every handle of the process, and a new one in a forked child" do
+      ids = Array.new(2) do
+        tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+        tel.shutdown
+        tel.resource.attributes["service.instance.id"]
+      end
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        writer.write(Libo11y::Internal::Identity.random_instance_id)
+        exit!(0)
+      end
+      writer.close
+      child = reader.read
+      Process.wait(pid)
+
+      expect(ids.uniq.length).to eq(1)
+      expect(ids.first).to match(/\A\h{8}-\h{4}-4\h{3}-[89ab]\h{3}-\h{12}\z/)
+      expect(child).to match(/\A\h{8}-/)
+      expect(child).not_to eq(ids.first)
+    end
+  end
+
   describe "#force_flush" do
     it "returns true when every export succeeds and false when the collector rejects one" do
       receiver = Libo11y::Testing::OtlpHttpReceiver.new

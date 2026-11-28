@@ -26,8 +26,17 @@ module Libo11y
         nil
       end
 
+      INSTANCE_LOCK = Mutex.new
+      private_constant :INSTANCE_LOCK
+
+      # The random service.instance.id of this process: one UUIDv4 for every
+      # handle the process builds, as the specification asks. A forked child
+      # is another process and draws its own.
       def random_instance_id
-        SecureRandom.uuid
+        INSTANCE_LOCK.synchronize do
+          @process_instance = [Process.pid, SecureRandom.uuid] unless @process_instance&.first == Process.pid
+          @process_instance.last
+        end
       end
     end
   end

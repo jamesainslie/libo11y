@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nil` for an option means the option's default. In 0.2.0 `strict_identity: nil` turned the identity check off.
 - `Testing::Recorder#metrics` returns the current collection, each metric once. 0.2.0 returned every collection made so far, so a look at the metrics could hide a later violation from `assert_conforms!`. `Recorder#exemplars` still returns the exemplars of every collection.
 - The fiber-local keys (`FORCE_EMIT_FIBER_KEY`, `REENTRY_FIBER_KEY`, `RECORD_FIBER_KEY`, `Rack::ROUTE_FIBER_KEY`) are private constants.
+- The derived `service.instance.id` is one random UUID for every handle of a process, as the specification says and as Go now does. A forked child draws its own. 0.2.0 drew one for each handle.
+- `error.type` on `o11y.telemetry.dropped` names the error that failed the signal, such as `IOError`, as in Go. The error in the `ShutdownReport` is still a `Libo11y::ExporterError` and has that error as its `cause`.
 - An injected log processor owns the log export path, as an injected span processor owns the trace export path. With `log_processors` set, no OTLP log exporter is built from the environment, and the summary reports `o11y.config.logs=injected`.
 - A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
