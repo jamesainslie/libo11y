@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Resources;
 using Xunit;
@@ -125,6 +126,36 @@ public sealed class ResourceAndConfigTests
         };
 
         Assert.Equal(expected.OrderBy(pair => pair.Key), telemetry.EffectiveConfig().OrderBy(pair => pair.Key));
+    }
+
+    [Theory]
+    [InlineData(false, "alpha,zeta")]
+    [InlineData(true, "first,zeta,alpha")]
+    public void EffectiveConfig_OrdersFieldsWithinEachPropagator(bool compose, string expected)
+    {
+        var propagator = new ReverseFieldsPropagator("alpha", "zeta");
+        using var telemetry = O11y.Init(new O11yOptions
+        {
+            ServiceName = "propagator-summary",
+            Environment = "test",
+            Env = O11yEnv.Hermetic,
+            ConsoleEnabled = false,
+            RuntimeMetrics = false,
+            Propagators = compose ? [new ReverseFieldsPropagator("first", "zeta"), propagator] : [propagator],
+        });
+
+        Assert.Equal(expected, telemetry.EffectiveConfig()["propagators"]);
+    }
+
+    private sealed class ReverseFieldsPropagator(params string[] fields) : TextMapPropagator
+    {
+        public override ISet<string> Fields { get; } = new SortedSet<string>(
+            fields, Comparer<string>.Create((left, right) => StringComparer.Ordinal.Compare(right, left)));
+
+        public override PropagationContext Extract<T>(
+            PropagationContext context, T carrier, Func<T, string, IEnumerable<string>?> getter) => context;
+
+        public override void Inject<T>(PropagationContext context, T carrier, Action<T, string, string> setter) { }
     }
 
     [Theory]

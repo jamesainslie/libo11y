@@ -138,9 +138,9 @@ public static class O11y
         var policy = new SensitivityPolicy(options.PiiMode, options.PiiHashKey, appClasses, violationRecorder);
 
         var res = ResourceComposer.Build(options, envMap, policy, violationRecorder);
-        var propagator = BaggageEgressPropagator.Build(options.Propagators, options.BaggageEgressAllow);
+        var (propagator, propagatorSummary) = BaggageEgressPropagator.BuildWithSummary(
+            options.Propagators, options.BaggageEgressAllow);
         var (sampler, samplerName) = BuildSampler(options.Sampler, envMap);
-        var propagatorFields = propagator.Fields;
 
         var cfg = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -149,7 +149,7 @@ public static class O11y
             ["console"] = options.ConsoleEnabled ? "json" : "off",
             ["level"] = options.ConsoleLevel == LogLevel.None ? "NONE" : O11yLogRouter.MapSeverity(options.ConsoleLevel).Text,
             ["sampler"] = samplerName,
-            ["propagators"] = propagatorFields is { Count: > 0 } ? string.Join(",", propagatorFields) : "custom",
+            ["propagators"] = propagatorSummary,
             ["runtime_metrics"] = options.RuntimeMetrics && !sdkDisabled ? "true" : "false",
         };
         if (res.ServiceVersionFallback) cfg["service_version_fallback"] = "true";
