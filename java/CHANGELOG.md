@@ -7,18 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-11-27
+## [0.1.0] - 2026-11-28
 
 The first release. It implements spec 1.3.0.
 
 ### Added
 
-- Multi-module Maven reactor targeting Java 21+ aligned on Spring Boot 4.2.0, OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, and Micrometer Tracing 1.8.0 (spec 1.3.0).
-- `libo11y-spec`: code-generated `Spec`, `SpecTables`, and `GoPrintRanges` plus `GoQuote` and strict `yaml.v3`-compatible `AppRegistryValidator` passing all shared `conformance/appregistry/*.yaml` cases.
-- `libo11y`: core SDK (`O11y.setup` / `O11y.init`, `Telemetry`, `O11yOptions`, `O11yEnv.HERMETIC`, `SensitivityPolicy`, `PiiTokenizer`, `EndpointSanitizer`, `InstanceId`, `Redact`, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `Signals`, JVM runtime metrics, `O11yLogbackAppender`, `O11yDataSource` + `SqlSanitizer`, and `O11yHttpClient`).
-- `libo11y-micrometer`: single-pipeline `O11yMeterRegistry` with `SensitivityMeterFilter` and trace-based exemplars, `O11yMicrometerTracing` with exemplar-preserving observation handler, and `O11yObservationHandler`.
-- `libo11y-spring-boot-starter`: Spring Boot 4 `@AutoConfiguration`, `@ConfigurationProperties("libo11y")`, `SmartLifecycle` graceful shutdown, `O11yFailureAnalyzer`, `O11yServletFilter`, `O11yRestClientInterceptor`, and `O11yDataSourceBeanPostProcessor`.
-- `libo11y-test` and `libo11y-cli`: hermetic `O11yRecorder`, JUnit 5 `O11yExtension`, in-process `OtlpHttpReceiver`, and `libo11y registry check` CLI.
+- A multi-module Maven reactor for Java 21 and later, aligned on Spring Boot 4.2.0, OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0 and Micrometer Tracing 1.8.0. `libo11y-bom` aligns the versions of every module.
+- `libo11y-spec`: the generated `Spec`, `SpecTables` and `GoPrintRanges`, `GoQuote`, and an application registry validator that matches `yaml.v3` and passes every shared `conformance/appregistry` case.
+- `libo11y`: the core SDK. `O11y.setup` and `O11y.init`, `Telemetry`, `O11yOptions` with `histogramBuckets` and `addView`, hermetic mode, `StructuredLogger`, `O11yRecord`, `ForceEmit`, `Redact`, `Detached`, `Proc`, `Signals`, JVM runtime metrics, `O11yLogbackAppender`, `O11yDataSource` with `SqlSanitizer`, and `O11yHttpClient`.
+- Traces, metrics and logs over OTLP `http/protobuf` (the default) or `grpc`, and the `console` exporter.
+- Typed setup errors. Every configuration error is an `O11yException` whose `code()` names it, from `ALREADY_SETUP` to `INVALID_OPTION`. A failed `setup` or `init` stops everything it built and the parts the options injected, so no thread is left running.
+- `O11y.setup` installs the handle as `GlobalOpenTelemetry` and fails with `ALREADY_SETUP` when a libo11y global is active or the global holds an instance libo11y did not install. `O11y.init` touches no global.
+- Bounded shutdown. `Telemetry.shutdown(Duration)` shuts the three signals down on their own threads under one deadline and returns a `ShutdownReport` that includes failed exports. `Telemetry.forceFlush(Duration)` returns the same report. A failed signal emits `o11y.telemetry.dropped`, and `close()` never throws.
+- The standard `OTEL_*` variables, read by libo11y's own parser: the kill switch, identity, exporter selection with lists, the general and per-signal OTLP settings, metrics, sampling, the batch processors, span and log record limits, and `OTEL_PROPAGATORS`. Code options win over them, and hermetic mode (`O11yEnv.HERMETIC`) reads none.
+- TLS for the OTLP exporters through `OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` and `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, and their per-signal forms.
+- The sensitivity policy on every signal. Secrets are dropped, PII follows `PiiMode`, and both rules apply to spans, to every meter and its exemplars, and to log records from any bridge on `Telemetry.loggerProvider()`. `o11y.schema.violations` counts each drop from a span, a log record or the resource under its registered rule.
+- Capture-time redaction that follows the redaction contract: `REDACTED` for a secret, a run of `X` of the same length for a mask, and the strictest protection through nested values.
+- `Detached.Carrier` in the text format the Go implementation writes, so a carrier captured in one language can be resumed in another. A malformed carrier fails with `INVALID_CARRIER`.
+- `O11yHttpClient`, which instruments `send` and both `sendAsync` overloads of `java.net.http.HttpClient`. A method outside the semantic-convention set is recorded as `_OTHER` with the raw value in `http.request.method_original`.
+- `O11yDataSource` with a port of the Go SQL lexer. `db.query.text` keeps no literal and no comment, and driver error messages are never recorded.
+- `libo11y-micrometer`: `O11yMeterRegistry`, which exports every Micrometer meter type through the one OpenTelemetry meter provider with `SensitivityMeterFilter` and trace-based exemplars, `O11yMicrometerTracing`, and `O11yObservationHandler`.
+- `libo11y-spring-boot-starter`: Spring Boot 4 auto-configuration, `@ConfigurationProperties("libo11y")` with configuration metadata, graceful shutdown through `SmartLifecycle`, `O11yFailureAnalyzer`, `O11yServletFilter`, `O11yRestClientInterceptor` for `RestClient` and `RestTemplate`, and `O11yDataSourceBeanPostProcessor`, which keeps each `DataSource` bean's type and opens no connection at startup.
+- The starter gives each request one route-aware `SERVER` span that finishes when the response completes, asynchronous requests included, and an `http.server.request.duration` histogram with the semantic-convention buckets and trace exemplars. `libo11y.http.canonical-line` turns on one `o11y.request.summary` per request, and `libo11y.http.server-timing` adds a `Server-Timing` entry to HTML responses. Both are off by default.
+- While the starter instruments a side of HTTP, Spring's own HTTP observations for that side are off. `libo11y.http.enabled=false` and `libo11y.http.client-enabled=false` hand a side back to Spring.
+- The starter installs no process globals unless `libo11y.install-global=true`, so several application contexts can run in one JVM. libo11y's console output is off by default when the Logback appender is installed. The starter adds its handlers to Boot's `ObservationRegistry` and defines a registry only when none exists. `libo11y.http.ignore-paths` takes Go `path.Match` patterns, and a malformed one fails startup.
+- `libo11y-test`: the hermetic `O11yRecorder` and the JUnit 5 `O11yExtension`. `assertConforms()` fails with one error that lists every problem it finds: a missing schema URL or tier-0 attribute, secret attributes the code tried to emit or that are in the clear on logs, spans, span events, links, metric points or exemplars, skipped identity rules, and registered events missing required attributes.
+- `OtlpHttpReceiver`, which decodes OTLP/HTTP protobuf, plain or gzip, into the `opentelemetry-proto` types, with `spans`, `logRecords`, `metrics` and `metricPoints` and the `assertNoAttributeKey`, `assertNoAttributeValue` and `assertLogsCorrelated` assertions. There is no OTLP/gRPC receiver.
+- `libo11y-cli`: `libo11y registry check`, with the same output and exit statuses as the Go binary. The jar runs with `java -jar` when its dependency jars sit beside it.
 
 [Unreleased]: https://github.com/jamesainslie/libo11y/compare/java/v0.1.0...HEAD
 [0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/java/v0.1.0

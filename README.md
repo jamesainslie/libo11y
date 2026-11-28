@@ -21,7 +21,7 @@ everything is correlated and exported over OTLP.
 | Rust | Implemented for Rust 1.88+ (`rust/v0.1.0`; `libo11y-sqlx` requires 1.94) | [`rust/`](rust/) |
 | Ruby | Implemented for Ruby 3.3 and 3.4 (`ruby/v0.2.0`) | [`ruby/`](ruby/) |
 | .NET | Implemented for .NET 10 (C#, `dotnet/v0.1.0`) | [`dotnet/`](dotnet/) |
-| Java | Implemented for Java 21+ (OpenTelemetry, Micrometer, Spring Boot 4) | [`java/`](java/) |
+| Java | Implemented for Java 21+ (`java/v0.1.0`, OpenTelemetry, Micrometer, Spring Boot 4) | [`java/`](java/) |
 
 ## Design principles
 
@@ -646,13 +646,25 @@ try (Telemetry telemetry = O11y.setup(O11yOptions.builder()
 }
 ```
 
+`O11y.setup` wires the tracer, meter, and logger providers with the
+sensitivity policy, installs the handle as `GlobalOpenTelemetry` with the
+egress-filtered W3C propagator, and runs the startup canary. A configuration
+error is an `O11yException` with a typed code. Closing the handle (`try` with
+resources) runs bounded concurrent shutdown across all three signals. Use
+`O11y.init` for non-global handles in tests and dependency injection.
+
 In Spring Boot applications, add `libo11y-spring-boot-starter` and set
-`spring.application.name` and `libo11y.environment`: auto-configuration wires a
+`spring.application.name` and `libo11y.environment`. Auto-configuration wires a
 single OTLP pipeline for OpenTelemetry, Micrometer (`O11yMeterRegistry` with
-sensitivity filtering and trace-based exemplars), `ObservationRegistry`, SLF4J/Logback,
-Spring MVC (`Server-Timing` and `o11y.request.summary` canonical lines),
-`RestClient`, JDBC `DataSource`, and `SmartLifecycle` graceful shutdown. See
-[`java/README.md`](java/README.md) for the full Java documentation.
+sensitivity filtering and trace-based exemplars), `ObservationRegistry`,
+SLF4J/Logback, Spring MVC (one `SERVER` span and an
+`http.server.request.duration` histogram per request), `RestClient`,
+`RestTemplate`, JDBC `DataSource`, and `SmartLifecycle` graceful shutdown. The
+`Server-Timing` header (`libo11y.http.server-timing`) and the
+`o11y.request.summary` canonical line (`libo11y.http.canonical-line`) are
+opt-in. The starter installs no process globals unless
+`libo11y.install-global=true`. See [`java/README.md`](java/README.md) for the
+full Java documentation.
 
 ## Versioning
 
