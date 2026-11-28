@@ -430,10 +430,30 @@ fn collect_field_bounds(
 }
 
 fn is_self_type_path(tp: &syn::TypePath, own: &Ident) -> bool {
-    tp.qself.is_none()
-        && tp.path.leading_colon.is_none()
-        && tp.path.segments.len() == 1
-        && (tp.path.segments[0].ident == "Self" || tp.path.segments[0].ident == *own)
+    if tp.qself.is_some() || tp.path.leading_colon.is_some() {
+        return false;
+    }
+    let segs = &tp.path.segments;
+    let Some(last) = segs.last() else {
+        return false;
+    };
+    if segs.len() == 1 {
+        return last.ident == "Self" || last.ident == *own;
+    }
+    if last.ident != *own
+        || !segs
+            .iter()
+            .take(segs.len() - 1)
+            .all(|s| s.arguments.is_empty())
+    {
+        return false;
+    }
+    match segs[0].ident.to_string().as_str() {
+        "self" => segs.len() == 2,
+        "crate" => segs.len() >= 2,
+        "super" => segs.len() >= 3,
+        _ => false,
+    }
 }
 
 fn contains_self_type(ty: &Type, own: &Ident) -> bool {

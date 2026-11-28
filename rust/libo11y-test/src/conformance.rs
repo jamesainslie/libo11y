@@ -559,23 +559,18 @@ mod tests {
         );
         assert!(keys.contains(&"http.list.cookie".to_owned()), "{keys:?}");
         assert!(keys.contains(&"http.inline".to_owned()), "{keys:?}");
+        assert!(
+            keys.iter()
+                .any(|k| sensitivity_of(k) == Some(Sensitivity::Secret)),
+            "nested map/list walk must surface secret-classified dotted keys: {keys:?}"
+        );
     }
 
     #[test]
-    fn check_conforms_detects_planted_nested_secret_in_log_map_and_list() {
-        // Produce a clean LogRecord with a nested map bypassing classification
-        // by rewriting an unclassified key into a nested secret map via a
-        // replacer-free planted record. Since LogRecord's constructor is
-        // pub(crate) in libo11y, use a custom AttrReplacer on a throwaway SDK
-        // whose policy only runs after replacer? Wait: classification runs
-        // after replacer, so we build a map under an unclassified key? No,
-        // classification walks maps too. Instead test walk_attr_keys + planted
-        // span + planted log from a recorder with a non-secret event.
-        // For planted log with nested secret in the clear, verify through
-        // direct walk + planted LogRecord via PiiMode::Allow? Secrets always
-        // drop in libo11y, so verify nested secret detection directly via
-        // `check_log_attrs_in_clear` AND via a real `SpanData` planted into
-        // `Recorder::push_raw_span`.
+    fn check_conforms_detects_planted_secret_on_span() {
+        // libo11y's live pipeline strips secret-classified attributes before
+        // export, so plant a raw SpanData directly into the recorder to prove
+        // `check_conforms` catches clear-text secrets on spans.
         let rec = Recorder::start("planted-span");
         let sc = SpanContext::new(
             TraceId::from(1_u128),

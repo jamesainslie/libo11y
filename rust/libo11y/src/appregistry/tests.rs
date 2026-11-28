@@ -55,7 +55,7 @@ fn passes_every_conformance_case() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
         .collect();
     cases.sort();
-    assert!(cases.len() >= 20, "found {} cases", cases.len());
+    assert_eq!(cases.len(), 46, "found {} cases", cases.len());
     let mut failures = Vec::new();
     for path in &cases {
         let raw = std::fs::read(path).expect("the case is readable");
