@@ -145,7 +145,7 @@ fn startRecorder(opts: c.TestOptions, diag_out: ?*c.Diagnostic) (o11y.SetupError
         diag_out,
     );
     const extra_envs = try abi.buildExtraEnvs(arena, opts.extra_environments, opts.extra_environments_len, diag_out);
-    const res_attrs = try abi.convertAttrs(arena, opts.resource_attributes, opts.resource_attributes_len);
+    const res_attrs = try abi.convertAttrsStrict(arena, opts.resource_attributes, opts.resource_attributes_len, diag_out);
     const extra_sinks = try abi.buildExtraSinks(arena, opts.extra_log_sinks, opts.extra_log_sinks_len, diag_out);
     const app_regs = try abi.buildAppRegistries(arena, opts.app_registries, opts.app_registries_len, diag_out);
     const hist_buckets = try abi.buildHistogramBuckets(arena, opts.histogram_buckets, opts.histogram_buckets_len, diag_out);
@@ -186,6 +186,7 @@ fn startRecorder(opts: c.TestOptions, diag_out: ?*c.Diagnostic) (o11y.SetupError
         .diagnostic = &zig_diag,
         .sdk_language = "c",
         .sdk_version = rt.c_version,
+        .scope_name = "github.com/jamesainslie/libo11y/c",
         .emit_process_runtime = false,
     }) catch |err| {
         abi.writeDiagnostic(diag_out, &zig_diag);

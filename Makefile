@@ -431,8 +431,10 @@ c-check:
 	@tmp="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmp"' EXIT; \
 	set -eu; \
-	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include c/examples/quickstart.c c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/qs-static" && "$$tmp/qs-static"; \
-	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include c/examples/quickstart.c -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/qs-shared" && "$$tmp/qs-shared"; \
+	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include c/examples/quickstart.c c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/qs-static"; \
+	"$$tmp/qs-static"; \
+	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include c/examples/quickstart.c -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/qs-shared"; \
+	"$$tmp/qs-shared"; \
 	printf '%s\n' \
 		'#include "o11y/o11y.h"' \
 		'#include "o11y/test.h"' \
@@ -457,7 +459,8 @@ c-check:
 		'    o11y_destroy(sdk);' \
 		'    return (serr == O11Y_OK && o11y_shutdown_report_ok(report)) ? 0 : 2;' \
 		'}' >"$$tmp/cpp_smoke.cc"; \
-	c++ -std=c++17 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/cpp_smoke.cc" -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/qs-cpp" && "$$tmp/qs-cpp"; \
+	c++ -std=c++17 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/cpp_smoke.cc" -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/qs-cpp"; \
+	"$$tmp/qs-cpp"; \
 	printf '%s\n' \
 		'#include <string.h>' \
 		'#include "o11y/test.h"' \
@@ -476,9 +479,12 @@ c-check:
 		'    o11y_test_destroy(rec);' \
 		'    return 0;' \
 		'}' >"$$tmp/recorder_only.c"; \
-	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11ytest.a c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/tl-static1" && "$$tmp/tl-static1"; \
-	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/recorder_only.c" c/zig-out/lib/libo11ytest.a c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/tl-recorder-only" && "$$tmp/tl-recorder-only"; \
-	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11ytest.a -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/tl-shared" && "$$tmp/tl-shared"; \
+	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11ytest.a c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/tl-static1"; \
+	"$$tmp/tl-static1"; \
+	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/recorder_only.c" c/zig-out/lib/libo11ytest.a c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/tl-recorder-only"; \
+	"$$tmp/tl-recorder-only"; \
+	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11ytest.a -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/tl-shared"; \
+	"$$tmp/tl-shared"; \
 	plain="$$(sed -nE 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' c/build.zig.zon | head -n 1)"; \
 	base_ver="$${plain%%-*}"; \
 	major="$${base_ver%%.*}"; \
