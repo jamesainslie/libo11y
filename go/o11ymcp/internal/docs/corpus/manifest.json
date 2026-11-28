@@ -11,8 +11,8 @@
       "path": "c/README.md",
       "title": "libo11y for C11",
       "category": "readme",
-      "sha256": "3e656b1d3cee7686fb6a0fc1a2ede2d10cc1590fa01dccfec803dd33ddcbed33",
-      "bytes": 18081
+      "sha256": "0cb04b9b24a398d7ea14ad7274d1e2a21a1a6d677acbb551b956aaeb1100d26b",
+      "bytes": 18082
     },
     {
       "path": "docs/CONVENTIONS.md",
@@ -214,8 +214,8 @@
       "path": "ts/packages/rum/README.md",
       "title": "@libo11y/rum",
       "category": "readme",
-      "sha256": "6cf8a9e991bad1f567ab20d0cb48bd1b5bfeb11424bc25f5bc6bad62f1c084d2",
-      "bytes": 21139
+      "sha256": "8c7401dbc857d99ecfcd672b979d1284ffed74d9538ce4ffeb803331cf150631",
+      "bytes": 22048
     },
     {
       "path": "ts/packages/server/README.md",
@@ -249,15 +249,15 @@
       "path": "ts/packages/web/README.md",
       "title": "@libo11y/web",
       "category": "readme",
-      "sha256": "b5ee19e1054db818adab48cc2c3908ec15a357ea0ce92a9b9851cd3ba6d3569e",
-      "bytes": 20793
+      "sha256": "aa631d3d0af6f233e7b44243083465dc0a091c51239742193cb671f5bd4582e6",
+      "bytes": 20840
     },
     {
       "path": "ts/packages/webext/README.md",
       "title": "@libo11y/webext",
       "category": "readme",
-      "sha256": "c22faf7a28ce51cbd617ba786162081d9f8a2c34c4bf96eb195b7255574c6b90",
-      "bytes": 13261
+      "sha256": "b280bfbf0ce30a582879fe614805b9179332583c9761460f166bda6152f41a54",
+      "bytes": 13329
     },
     {
       "path": "zig/README.md",
