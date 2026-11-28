@@ -11,7 +11,7 @@ import {
 import { createFakeQueue, testPlatform } from "../../web/src/test-support/index.ts";
 import { CONSENT_STORAGE_KEY } from "./consent-sync.ts";
 import { type ContentDeps, setupContentScriptWith, WORKER_ENDPOINT } from "./content.ts";
-import { createTracedMessaging } from "./messaging.ts";
+import { createTracedMessaging, sendTracedTabMessage } from "./messaging.ts";
 import type { ContentScriptSetupOptions, ContentScriptTelemetry } from "./options.ts";
 import { isExportMessage } from "./protocol.ts";
 import { createFakeExtension } from "./test-support/fake-chrome.ts";
@@ -320,6 +320,29 @@ test("the handle is core's, with consent, the active consent and traced messagin
     assert.ok("carrier" in sent);
   });
   assert.equal(activeConsent(), undefined);
+});
+
+test("shutdown removes the content script's traced listeners before the next setup", async () => {
+  const r = rig({ stored: "granted" });
+  const received: unknown[] = [];
+  const send = (h: ContentScriptTelemetry, payload: string) =>
+    sendTracedTabMessage(r.worker.chrome, h.propagator, 4, payload);
+  await withContent(r, BASE, async (h) => {
+    h.onMessage((payload) => {
+      received.push(payload);
+      return "first";
+    });
+    const unsubscribe = h.onMessage(() => assert.fail("an unsubscribed listener received a message"));
+    unsubscribe();
+    assert.equal(await send(h, "before shutdown"), "first");
+  });
+
+  await withContent(r, BASE, async (h) => {
+    h.onMessage(() => "second");
+    assert.equal(await send(h, "after restart"), "second");
+    assert.deepEqual(received, ["before shutdown"]);
+  });
+  assert.equal(r.content.listeners().length, 0);
 });
 
 test("shutdown stops the delivery and closes the queue, once", async () => {

@@ -6,10 +6,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { exemplarStoreOf } from "@libo11y/core/testing";
 import { context, trace } from "@opentelemetry/api";
-import type { SendRequest } from "./contracts/transport.ts";
+import type { Delivery, SendRequest, SendResult } from "./contracts/transport.ts";
 import type { WebSetupOptions, WebTelemetry } from "./options.ts";
 import { defaultSetupDeps, type SetupDeps, setupWithDeps } from "./setup.ts";
 import { createFakeQueue, createFakeTransport } from "./test-support/index.ts";
+import { createDelivery } from "./transport/delivery.ts";
 
 const OPTIONS: WebSetupOptions = {
   serviceName: "shop",
@@ -160,6 +161,63 @@ test("a regrant after an awaited revoke, with no new measurement, exports no met
     await web.forceFlush();
     for (const name of ["c", "u", "h", "g"]) assert.deepEqual(points(collector, name), [], name);
   } finally {
+    await web.shutdown();
+  }
+});
+
+test("a span held across revocation is discarded when it ends after regrant", async () => {
+  const { web, collector } = await start();
+  try {
+    const tracer = web.tracerProvider.getTracer("t");
+    const pre = tracer.startSpan("pre-revoke");
+    await web.consent.revoke();
+    web.consent.grant();
+    pre.end();
+    tracer.startSpan("post-regrant").end();
+    await web.forceFlush();
+    assert.deepEqual(spanNames(collector), ["post-regrant"]);
+  } finally {
+    await web.shutdown();
+  }
+});
+
+test("a delivery retry that settles after regrant cannot resend a pre-revoke batch", async () => {
+  const collector: Collector = { requests: [] };
+  const queue = createFakeQueue();
+  let reply: (result: SendResult) => void = () => {};
+  const response = new Promise<SendResult>((resolve) => (reply = resolve));
+  let delivery: Delivery | undefined;
+  const web = await setupWithDeps(
+    OPTIONS,
+    {
+      ...deps(collector),
+      openQueue: async () => queue,
+      createHttpTransport: () => ({
+        send(req) {
+          collector.requests.push(req);
+          return response;
+        },
+      }),
+      createDelivery(opts) {
+        delivery = createDelivery({ ...opts, isOnline: () => true });
+        return delivery;
+      },
+    },
+    false,
+  );
+  try {
+    assert.ok(delivery);
+    const first = delivery.deliver({ signal: "traces", body: '{"resourceSpans":[]}' });
+    assert.equal(collector.requests.length, 1);
+
+    await web.consent.revoke();
+    assert.equal(web.consent.grant(), "granted");
+    reply({ kind: "retry", reason: "HTTP 503" });
+    assert.deepEqual(await first, { outcome: "dropped" });
+    assert.equal((await queue.size()).entries, 0);
+    assert.equal(collector.requests.length, 1);
+  } finally {
+    reply({ kind: "ok" });
     await web.shutdown();
   }
 });
