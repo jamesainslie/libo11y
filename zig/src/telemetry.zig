@@ -270,8 +270,14 @@ pub const Telemetry = struct {
     scope_name: []const u8 = policy_runtime.scope_name,
 
     shutdown_started: std.atomic.Value(bool) = .init(false),
+    /// Set when the shutdown result is published.
     shutdown_done: Io.Event = .unset,
+    /// Set when the call that performed the shutdown has returned, after
+    /// which nothing of its still uses the SDK.
+    shutdown_returned: Io.Event = .unset,
     shutdown_report: ShutdownReport = .{},
+    shutdown_tasks: [3]SignalTask = undefined,
+    shutdown_tasks_started: bool = false,
 
     /// Shuts down the pipeline if not already shut down, then frees all owned
     /// memory.
@@ -279,8 +285,11 @@ pub const Telemetry = struct {
         if (!self.shutdown_started.load(.acquire)) {
             _ = self.shutdown(null);
         } else {
-            self.shutdown_done.waitUncancelable(self.io);
+            // Not `shutdown_done`: the call that shut down is still writing
+            // its dropped events after it has published the result.
+            self.shutdown_returned.waitUncancelable(self.io);
         }
+        self.joinShutdownTasks();
         self.destroyOwned();
     }
 
@@ -290,13 +299,46 @@ pub const Telemetry = struct {
     /// `ShutdownReport`. A caller whose own timeout passes while the first
     /// call is still running stops waiting and gets `error.Timeout` for every
     /// signal.
+    ///
+    /// The first caller returns by its deadline too. A signal that is still
+    /// shutting down then, for example because an injected processor
+    /// ignores its deadline, is reported as `error.Timeout`, and that is the
+    /// result every later call returns. Its shutdown keeps running, and
+    /// `deinit` waits for it.
     pub fn shutdown(self: *Telemetry, timeout: ?Io.Duration) ShutdownReport {
         const dl = deadline_mod.after(self.io, timeout orelse signals_mod.default_shutdown_timeout);
         return self.shutdownBy(dl);
     }
 
+    /// One signal's shutdown, run as its own task so a signal that hangs
+    /// holds neither the others nor the caller.
+    const SignalTask = struct {
+        telemetry: *Telemetry,
+        signal: spec.Signal,
+        deadline: Deadline,
+        done: Io.Event = .unset,
+        result: ?processor.ExportError = null,
+        future: ?Io.Future(void) = null,
+
+        fn run(task: *SignalTask) void {
+            const t = task.telemetry;
+            task.result = switch (task.signal) {
+                .logs => if (t.logger_provider) |p| errorOf(p.shutdown(task.deadline)) else null,
+                .metrics => if (t.meter_provider) |p| errorOf(p.shutdown(task.deadline)) else null,
+                .traces => if (t.tracer_provider) |p| errorOf(p.shutdown(task.deadline)) else null,
+                else => null,
+            };
+            task.done.set(t.io);
+        }
+
+        fn errorOf(result: processor.ExportError!void) ?processor.ExportError {
+            result catch |err| return err;
+            return null;
+        }
+    };
+
     /// Shuts down logs, metrics, and traces concurrently under `deadline`.
-    /// See `shutdown` for what a concurrent or later caller receives.
+    /// See `shutdown` for what each caller receives.
     pub fn shutdownBy(self: *Telemetry, deadline: Deadline) ShutdownReport {
         if (self.shutdown_started.swap(true, .acq_rel)) {
             // A finished shutdown wins over an expired deadline: the event
@@ -310,62 +352,56 @@ pub const Telemetry = struct {
             };
             return self.shutdown_report;
         }
-        defer self.shutdown_done.set(self.io);
+        defer self.shutdown_returned.set(self.io);
+
+        // The signals stop a little ahead of the caller's deadline, a tenth
+        // of the time left and at most 100 ms, as in Go. A signal that only
+        // runs out of time then reports its own error before the caller
+        // stops waiting for it.
+        const left = deadline_mod.remaining(self.io, deadline).nanoseconds;
+        const margin = @min(@divTrunc(@max(left, 0), 10), 100 * std.time.ns_per_ms);
+        const signal_deadline = if (left > 0) deadline_mod.after(self.io, .fromNanoseconds(left - margin)) else deadline;
+
+        const signals = [_]spec.Signal{ .logs, .metrics, .traces };
+        for (&self.shutdown_tasks, signals) |*task, signal| {
+            task.* = .{ .telemetry = self, .signal = signal, .deadline = signal_deadline };
+            task.future = self.io.concurrent(SignalTask.run, .{task}) catch null;
+        }
+        self.shutdown_tasks_started = true;
+        // Without a task to run it in, a signal shuts down on this one.
+        // Skipping it would drop what it has buffered.
+        for (&self.shutdown_tasks) |*task| {
+            if (task.future == null) SignalTask.run(task);
+        }
 
         var report: ShutdownReport = .{};
-        const TaskArg = struct { t: *Telemetry, dl: Deadline };
-        const arg: TaskArg = .{ .t = self, .dl = deadline };
-
-        const log_task = self.io.concurrent(struct {
-            fn run(a: TaskArg) ?processor.ExportError {
-                const lp = a.t.logger_provider orelse return null;
-                lp.shutdown(a.dl) catch |err| return err;
-                return null;
+        for (&self.shutdown_tasks) |*task| {
+            const result: ?processor.ExportError = if (task.done.waitTimeout(self.io, deadline_mod.timeout(deadline))) |_| blk: {
+                if (task.future) |*future| {
+                    future.await(self.io);
+                    task.future = null;
+                }
+                break :blk task.result;
+            } else |err| switch (err) {
+                error.Timeout => error.Timeout,
+                error.Canceled => error.Canceled,
+            };
+            switch (task.signal) {
+                .logs => report.logs = result,
+                .metrics => report.metrics = result,
+                .traces => report.traces = result,
+                else => {},
             }
-        }.run, .{arg});
+        }
 
-        const metric_task = self.io.concurrent(struct {
-            fn run(a: TaskArg) ?processor.ExportError {
-                const mp = a.t.meter_provider orelse return null;
-                mp.shutdown(a.dl) catch |err| return err;
-                return null;
-            }
-        }.run, .{arg});
-
-        const trace_task = self.io.concurrent(struct {
-            fn run(a: TaskArg) ?processor.ExportError {
-                const tp = a.t.tracer_provider orelse return null;
-                tp.shutdown(a.dl) catch |err| return err;
-                return null;
-            }
-        }.run, .{arg});
-
-        report.logs = if (log_task) |f| blk: {
-            var fut = f;
-            break :blk fut.await(self.io);
-        } else |_| blk: {
-            const lp = self.logger_provider orelse break :blk null;
-            lp.shutdown(deadline) catch |err| break :blk err;
-            break :blk null;
-        };
-
-        report.metrics = if (metric_task) |f| blk: {
-            var fut = f;
-            break :blk fut.await(self.io);
-        } else |_| blk: {
-            const mp = self.meter_provider orelse break :blk null;
-            mp.shutdown(deadline) catch |err| break :blk err;
-            break :blk null;
-        };
-
-        report.traces = if (trace_task) |f| blk: {
-            var fut = f;
-            break :blk fut.await(self.io);
-        } else |_| blk: {
-            const tp = self.tracer_provider orelse break :blk null;
-            tp.shutdown(deadline) catch |err| break :blk err;
-            break :blk null;
-        };
+        self.shutdown_report = report;
+        if (self.global) {
+            log_pipeline_mod.clearStdLogTarget(&self.log_pipeline);
+            setup_active.store(false, .release);
+        }
+        // The result is published before the dropped events are written,
+        // so a slow log sink does not hold the other callers.
+        self.shutdown_done.set(self.io);
 
         // Emit o11y.telemetry.dropped to surviving sinks (console + extra) for
         // any signal that failed to shut down cleanly.
@@ -373,14 +409,21 @@ pub const Telemetry = struct {
         if (report.metrics) |err| self.emitDropped(.metrics, err);
         if (report.traces) |err| self.emitDropped(.traces, err);
 
-        self.shutdown_report = report;
-
-        if (self.global) {
-            log_pipeline_mod.clearStdLogTarget(&self.log_pipeline);
-            setup_active.store(false, .release);
-        }
-
         return report;
+    }
+
+    /// Waits for a signal shutdown that outlived its caller's deadline. It
+    /// asks the task to stop first. A part that ignores both its deadline
+    /// and cancellation holds `deinit` until it returns, because the SDK
+    /// cannot be freed under a task that still uses it.
+    fn joinShutdownTasks(self: *Telemetry) void {
+        if (!self.shutdown_tasks_started) return;
+        for (&self.shutdown_tasks) |*task| {
+            if (task.future) |*future| {
+                future.cancel(self.io);
+                task.future = null;
+            }
+        }
     }
 
     /// Flushes logs, metrics, and traces sequentially under one shared timeout
@@ -576,6 +619,7 @@ pub const Telemetry = struct {
     /// Stops internal workers promptly when setup/init fails partway through.
     fn abandon(self: *Telemetry) void {
         if (self.shutdown_started.swap(true, .acq_rel)) return;
+        defer self.shutdown_returned.set(self.io);
         defer self.shutdown_done.set(self.io);
         const past = deadline_mod.after(self.io, .zero);
         if (self.logger_provider) |lp| lp.shutdown(past) catch {};
@@ -1652,6 +1696,56 @@ test "a later shutdown caller stops waiting at its own deadline" {
     first_done = true;
     try testing.expect(report.ok());
     try testing.expectEqual(report, t.shutdown(.fromMilliseconds(20)));
+}
+
+test "the first shutdown caller returns by its deadline when a part ignores it" {
+    // A span processor whose shutdown ignores its deadline.
+    const Stuck = struct {
+        release: Io.Event = .unset,
+
+        fn spanProcessor(self: *@This()) processor.SpanProcessor {
+            return .{ .ptr = self, .vtable = &.{ .onStart = onStart, .onEnd = onEnd, .forceFlush = flush, .shutdown = shutdownFn } };
+        }
+        fn onStart(_: *anyopaque, _: Context, _: *span_mod.SpanData) void {}
+        fn onEnd(_: *anyopaque, _: *const span_mod.SpanData) void {}
+        fn flush(_: *anyopaque, _: Deadline) processor.ExportError!void {}
+        fn shutdownFn(ptr: *anyopaque, _: Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.release.waitUncancelable(testing.io);
+        }
+    };
+    var stuck: Stuck = .{};
+    var reader = metric_reader.ManualReader.init(testing.io, .{});
+    var console: TestConsole = .{ .gpa = testing.allocator };
+    defer console.deinit();
+
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "svc",
+        .environment = "test",
+        .metric_reader = reader.reader(),
+        .span_processor = stuck.spanProcessor(),
+        .log_export = false,
+        .console_writer = console.writer(),
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    // deinit waits for the stuck part, so it is released first.
+    defer t.deinit();
+    defer stuck.release.set(testing.io);
+
+    const started = Io.Clock.awake.now(testing.io);
+    const report = t.shutdown(.fromMilliseconds(100));
+    const waited = started.durationTo(Io.Clock.awake.now(testing.io));
+    try testing.expect(waited.toMilliseconds() < 5_000);
+
+    // The signal that did not finish is reported, not passed off as clean.
+    try testing.expectEqual(@as(?processor.ExportError, error.Timeout), report.traces);
+    try testing.expectEqual(@as(?processor.ExportError, null), report.metrics);
+    try testing.expectEqual(@as(?processor.ExportError, null), report.logs);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, "\"event.name\":\"o11y.telemetry.dropped\"") != null);
+
+    // Every later call returns that result.
+    try testing.expectEqual(report, t.shutdown(.fromMilliseconds(10)));
 }
 
 test "concurrent shutdown races emits safely and shares the same ShutdownReport" {
