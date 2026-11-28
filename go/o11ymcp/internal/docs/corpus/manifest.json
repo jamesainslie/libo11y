@@ -32,8 +32,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "af042804075fdbabc1ab3cfd6892429eb4152191480a688f8f9123151dd9ef7d",
-      "bytes": 108024
+      "sha256": "3dafbb2a833998358dc1315f03044b2ce5b7c007d630b9dab4de0a6d23b5c7d9",
+      "bytes": 113222
     },
     {
       "path": "docs/RUM.md",
@@ -67,8 +67,8 @@
       "path": "go/README.md",
       "title": "libo11y for Go",
       "category": "readme",
-      "sha256": "41f6e5d8816b14db1cec87c935f83c60e6e78c61f4b1293d48c5fff8145583ef",
-      "bytes": 42437
+      "sha256": "00dc6b6753f3547fb926adf4ae9ee9acc643ce3c235cf8b698460f79b7a8158b",
+      "bytes": 42597
     },
     {
       "path": "go/o11yrum/README.md",
@@ -102,8 +102,8 @@
       "path": "python/README.md",
       "title": "libo11y (Python)",
       "category": "readme",
-      "sha256": "fb0d931af464e61e3af4f1e0fc79d71c221f47ff037e231d68d5fc89d10b29ae",
-      "bytes": 7761
+      "sha256": "696348272727b22840ca4e2454b1a01e15cef2c6db07dfdf3afce83fede98268",
+      "bytes": 11746
     },
     {
       "path": "ruby/README.md",
@@ -186,8 +186,8 @@
       "path": "ts/packages/rum-react-native/README.md",
       "title": "@libo11y/rum-react-native",
       "category": "readme",
-      "sha256": "3772222a52fbc520967115bba0bfe2061a04caf46b58922f64cfdd12a5228b63",
-      "bytes": 4911
+      "sha256": "4606398b3de308768823e9d8d7d74c046e0c5111d8637cd0049f1526137c0319",
+      "bytes": 5154
     },
     {
       "path": "ts/packages/rum-react/README.md",
@@ -200,8 +200,8 @@
       "path": "ts/packages/rum-replay/README.md",
       "title": "@libo11y/rum-replay",
       "category": "readme",
-      "sha256": "ef868706aaef566b49a0284b87518953109d18419426b60ea644d7e8281bc27f",
-      "bytes": 15463
+      "sha256": "42e0110fd5ddb6479e9fe738eaf13908d978fcc8c63709c089a9af34ffc00755",
+      "bytes": 15578
     },
     {
       "path": "ts/packages/rum-tanstack-router/README.md",
