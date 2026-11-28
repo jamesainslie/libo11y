@@ -2,14 +2,18 @@
  * The remote configuration cache in an extension: chrome.storage.local, shared by every context of
  * the extension and never the host page's localStorage. Remote configuration reads its cache
  * synchronously, so this reads the stored value once, keeps it in memory and follows other
- * contexts' writes through storage.onChanged. Writes go to memory at once and to storage after.
+ * contexts' writes through storage.onChanged. Writes go to memory at once and to storage after,
+ * and flush resolves once they reached storage.
  */
 import { diag } from "@opentelemetry/api";
 import { CONFIG_STORAGE_KEY } from "../config/remote.ts";
 import type { RumChromeLike, StorageChangeListener } from "./chrome.ts";
 
-/** The synchronous storage remote configuration caches in. */
-export type ConfigStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+/** The synchronous storage remote configuration caches in, with flush for its writes to chrome.storage.local. */
+export type ConfigStorage = Pick<Storage, "getItem" | "setItem" | "removeItem"> & {
+  /** Resolves once every earlier write reached storage. Never rejects. */
+  flush(): Promise<void>;
+};
 
 /** A cache over chrome.storage.local once the stored value is read, or undefined without the area. Never rejects. */
 export async function chromeConfigStorage(
@@ -33,15 +37,26 @@ export async function chromeConfigStorage(
   chrome.storage?.onChanged.addListener(onChanged);
   const failed = (err: unknown): void =>
     diag.debug("o11y: rum: remote configuration cache write failed", err);
+  /** Writes not yet in storage. */
+  const writes = new Set<Promise<void>>();
+  const track = (write: Promise<void>): void => {
+    const done: Promise<void> = write.catch(failed).then(() => {
+      writes.delete(done);
+    });
+    writes.add(done);
+  };
   return {
     getItem: (key) => values.get(key) ?? null,
     setItem(key, value) {
       values.set(key, value);
-      area.set({ [key]: value }).catch(failed);
+      track(area.set({ [key]: value }));
     },
     removeItem(key) {
       values.delete(key);
-      area.remove(key).catch(failed);
+      track(area.remove(key));
+    },
+    async flush() {
+      await Promise.all([...writes]);
     },
     /** Stops following other contexts' writes. */
     close: () => chrome.storage?.onChanged.removeListener(onChanged),
