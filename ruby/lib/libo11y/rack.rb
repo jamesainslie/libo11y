@@ -157,7 +157,7 @@ module Libo11y
         end
 
         def method_missing(name, ...)
-          return super unless @body.respond_to?(name)
+          return super if name.to_sym == :to_str || !@body.respond_to?(name)
 
           @body.public_send(name, ...)
         end
@@ -206,7 +206,8 @@ module Libo11y
       end
 
       # The response the server gets. An Array body is complete when the
-      # application returns, so the request ends here. Any other body is
+      # application returns, so the request ends here, as it does for no
+      # body and for a hijacked connection. Any other body is
       # produced while the server sends it: it is wrapped, and the request
       # ends when the server closes it, as the Rack specification requires
       # of a server. The body is produced in the request's context, with
@@ -215,7 +216,10 @@ module Libo11y
       # recorded.
       def deliver(response, exchange)
         status, headers, body = response
-        if body.is_a?(Array)
+        # Nothing of these is produced later: an Array is whole, a 204 or a
+        # HEAD response may have no body, and after a hijack the server
+        # ignores the body and never closes it.
+        if body.is_a?(Array) || body.nil? || (headers.is_a?(Hash) && headers.key?("rack.hijack"))
           complete(exchange)
           return response
         end

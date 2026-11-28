@@ -13,21 +13,82 @@ module Libo11y
   module Internal
     module ResourceBuilder
       UNKNOWN_VERSION = "0.0.0-unknown"
-      CGROUP_ID_RE = /\b([0-9a-f]{64})\b/i
+      # A container ID: 64 lower-case hex digits, and nothing beside them.
+      CONTAINER_ID = /\A[0-9a-f]{64}\z/
 
       Result = Data.define(:resource, :attributes, :service_name, :environment, :service_version, :instance_id, :version_fallback)
 
       module_function
 
-      def detect_container_id
-        return nil unless File.readable?("/proc/self/cgroup")
+      # The container ID of this process, or nil outside a container. The
+      # cgroup file names it under cgroup v1 and under cgroup v2 with
+      # systemd. Under cgroup v2 with a cgroup namespace that file shows
+      # only the namespace's root, and the mount table still names it. The
+      # rules are those of the Python implementation.
+      #
+      # @param read [#call, nil] reads a file under /proc and returns its
+      #   text, or nil. Without one the files of this process are read, on
+      #   Linux only.
+      def detect_container_id(read = nil)
+        if read.nil?
+          return nil unless RUBY_PLATFORM.include?("linux")
 
-        File.foreach("/proc/self/cgroup") do |line|
-          m = CGROUP_ID_RE.match(line)
-          return m[1].downcase if m
+          read = method(:read_proc)
+        end
+        cgroup = read.call("/proc/self/cgroup")
+        found = container_id_from_cgroup(cgroup) if cgroup
+        return found if found
+
+        mountinfo = read.call("/proc/self/mountinfo")
+        container_id_from_mountinfo(mountinfo) if mountinfo
+      end
+
+      def read_proc(path)
+        File.read(path, encoding: Encoding::UTF_8).scrub
+      rescue SystemCallError, IOError
+        nil
+      end
+
+      # The container ID in the text of /proc/self/cgroup. Each line is
+      # hierarchy:controllers:path, for cgroup v1 and v2 alike. The ID is the
+      # innermost path segment that names one, on the first line that has
+      # one. A run of 64 hex digits inside a longer segment is not an ID.
+      def container_id_from_cgroup(text)
+        text.each_line do |line|
+          parts = line.split(":", 3)
+          next unless parts.length == 3
+
+          parts[2].strip.split("/").reverse_each do |segment|
+            found = container_id_in_segment(segment)
+            return found if found
+          end
         end
         nil
-      rescue StandardError
+      end
+
+      # The container ID a cgroup path segment names, if it names one: the
+      # bare ID, or a runtime prefix joined to it by a dash or a colon
+      # (docker-, crio-, libpod-, cri-containerd-, cri-containerd:), each
+      # with or without systemd's .scope suffix.
+      def container_id_in_segment(segment)
+        candidate = segment.delete_suffix(".scope")
+        cut = [candidate.rindex("-") || -1, candidate.rindex(":") || -1].max
+        candidate = candidate[(cut + 1)..]
+        CONTAINER_ID.match?(candidate) ? candidate : nil
+      end
+
+      # The container ID in the text of /proc/self/mountinfo. A container
+      # runtime bind-mounts /etc/hostname from a directory named after the
+      # container. Only that mount is read: overlay layers and volumes have
+      # 64-digit IDs of their own.
+      def container_id_from_mountinfo(text)
+        text.each_line do |line|
+          fields = line.split
+          next if fields.length < 5 || fields[4] != "/etc/hostname"
+
+          found = fields[3].split("/").find { |segment| CONTAINER_ID.match?(segment) }
+          return found if found
+        end
         nil
       end
 

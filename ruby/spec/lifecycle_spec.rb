@@ -148,6 +148,17 @@ RSpec.describe "Telemetry lifecycle" do
       expect(report.logs_error.cause).to be_a(IOError)
     end
 
+    it "all get their shutdown when the span exporter's shutdown raises" do
+      exporter = part.new(IOError.new("span exporter gone"))
+      processor = part.new
+      tel = init(env: Libo11y::HERMETIC, span_exporter: exporter, span_processors: [processor])
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([exporter.shutdowns, processor.shutdowns]).to eq([1, 1])
+      expect(report.traces_error.message).to include("span exporter gone")
+    end
+
     it "all get their shutdown when the log exporter's shutdown raises" do
       exporter = part.new(IOError.new("exporter gone"))
       processor = part.new

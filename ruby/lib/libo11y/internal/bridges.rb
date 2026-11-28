@@ -198,6 +198,36 @@ module Libo11y
         end
       end
 
+      # One span processor of libo11y's own, the one that exports, behind
+      # the same isolation. The SDK's tracer provider stops at the first
+      # processor whose shutdown or flush raises, which would leave the
+      # injected processors after it running.
+      class IsolatedSpanProcessor
+        include ProcessorFanOut
+        include QuietInspect
+
+        def initialize(processor, failures)
+          @processors = [processor]
+          @failures = failures
+        end
+
+        def on_start(span, parent_context)
+          each_processor("on_start") { |processor, _| processor.on_start(span, parent_context) }
+        end
+
+        def on_finish(span)
+          each_processor("on_finish") { |processor, _| processor.on_finish(span) }
+        end
+
+        def force_flush(timeout: nil)
+          worst(each_processor("force_flush", timeout) { |processor, left| processor.force_flush(timeout: left) })
+        end
+
+        def shutdown(timeout: nil)
+          worst(each_processor("shutdown", timeout) { |processor, left| processor.shutdown(timeout: left) })
+        end
+      end
+
       # The injected log record processors, behind one processor the SDK
       # calls. The SDK's logger provider stops at the first processor whose
       # shutdown raises, which would leave the others running.
@@ -500,10 +530,6 @@ module Libo11y
 
         def force_flush(timeout: nil)
           @inner.force_flush(timeout: timeout)
-        end
-
-        def sdk_provider
-          @inner
         end
       end
 

@@ -35,9 +35,10 @@ module Libo11y
     # slowest downstream call of a request, for example. NaN is ignored. A
     # key that holds something other than a number is replaced.
     #
-    # @raise [ArgumentError] for a value that is not a number
+    # @raise [ArgumentError] for a value that is not a real number
     def max(key, value)
-      raise ArgumentError, "libo11y: max takes a number, got #{value.inspect}" unless value.is_a?(Numeric)
+      # Complex is a Numeric too, and has no order.
+      raise ArgumentError, "libo11y: max takes a real number, got #{value.inspect}" unless value.is_a?(Numeric) && value.real?
 
       candidate = value.to_f
       return self if candidate.nan?
@@ -45,7 +46,7 @@ module Libo11y
       k = key.to_s
       @mutex.synchronize do
         current = @attrs[k]
-        @attrs[k] = candidate unless current.is_a?(Numeric) && current >= candidate
+        @attrs[k] = candidate unless current.is_a?(Numeric) && current.real? && current >= candidate
         @attrs[k] = @attrs[k].to_f
       end
       self

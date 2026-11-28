@@ -45,6 +45,15 @@ RSpec.describe Libo11y::Testing::Recorder do
     end
   end
 
+  it "is given a meter provider with no public way to the SDK's own" do
+    Libo11y::Testing.start_recorder do |rec|
+      provider = rec.telemetry.meter_provider
+
+      expect(provider).not_to respond_to(:sdk_provider)
+      expect { provider.sdk_provider }.to raise_error(NoMethodError)
+    end
+  end
+
   describe "#assert_correlated!" do
     it "does not ask for a console record from a recorder whose console is off" do
       Libo11y::Testing.start_recorder(console_enabled: false) do |rec|
@@ -90,7 +99,7 @@ RSpec.describe Libo11y::Testing::Recorder do
 
     it "fails for a secret key on a metric data point that did not pass the policy" do
       Libo11y::Testing.start_recorder do |rec|
-        raw_meter = rec.telemetry.meter_provider.sdk_provider.meter("raw")
+        raw_meter = rec.telemetry.meter_provider.instance_variable_get(:@inner).meter("raw")
         raw_meter.create_counter("leaky").add(1, attributes: { "http.request.header.cookie" => "sid=1" })
 
         expect { rec.assert_conforms! }
@@ -106,7 +115,7 @@ RSpec.describe Libo11y::Testing::Recorder do
           acme.api.token: {type: string, sensitivity: secret, cardinality: unbounded}
       YAML
       Libo11y::Testing.start_recorder(app_registries: [registry]) do |rec|
-        raw_meter = rec.telemetry.meter_provider.sdk_provider.meter("raw")
+        raw_meter = rec.telemetry.meter_provider.instance_variable_get(:@inner).meter("raw")
         raw_meter.create_counter("leaky").add(1, attributes: { "acme.api.token" => "placeholder" })
 
         expect { rec.assert_conforms! }

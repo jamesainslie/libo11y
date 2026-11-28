@@ -485,6 +485,32 @@ RSpec.describe "A Rack response body" do
     end
   end
 
+  it "that is absent, or handed over to the application by a hijack, ends the request when the application returns" do
+    Libo11y::Testing.start_recorder do |rec|
+      absent = Libo11y::Rack::Middleware.new(->(_env) { [204, {}, nil] }, telemetry: rec.telemetry).call(env)
+      hijacked_body = Object.new
+      hijack = Libo11y::Rack::Middleware.new(->(_env) { [200, { "rack.hijack" => ->(_io) {} }, hijacked_body] }, telemetry: rec.telemetry).call(env)
+
+      expect(absent[2]).to be_nil
+      expect(hijack[2]).to equal(hijacked_body)
+      expect(rec.spans.length).to eq(2)
+    end
+  end
+
+  it "that is wrapped does not pass for a String" do
+    Libo11y::Testing.start_recorder do |rec|
+      stringish = Class.new do
+        def each = yield("x")
+        def to_str = "x"
+      end.new
+      _status, _headers, body = middleware(rec, stringish).call(env)
+
+      expect(body).not_to respond_to(:to_str)
+      expect { body.to_str }.to raise_error(NoMethodError)
+      body.close
+    end
+  end
+
   it "that takes a stream is passed on as one, and closes the span when it is closed" do
     stream_body = Class.new do
       def call(stream) = stream << "x"

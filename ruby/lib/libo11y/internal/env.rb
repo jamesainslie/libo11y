@@ -71,8 +71,13 @@ module Libo11y
         str.b.gsub(/%([0-9A-Fa-f]{2})/) { Regexp.last_match(1).hex.chr }.force_encoding(Encoding::UTF_8).scrub
       end
 
+      # The headers of an OTLP header variable. A header name is not
+      # case-sensitive, so of two that differ in case only the later stays.
       def parse_headers(raw)
-        parse_pairs(raw)
+        parse_pairs(raw).each_with_object({}) do |(name, value), headers|
+          headers.delete_if { |known, _| known.casecmp?(name) }
+          headers[name] = value
+        end
       end
 
       def parse_exporter_choice(env_map, var_name, default:)

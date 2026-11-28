@@ -130,6 +130,7 @@ RSpec.describe "Option validation" do
 
       expect(Libo11y::Internal::Env.signal_headers(env, "OTEL_EXPORTER_OTLP_TRACES_HEADERS")).to eq("Other" => "1", "x-api-key" => "specific")
       expect(Libo11y::Internal::Env.signal_headers(env, "OTEL_EXPORTER_OTLP_LOGS_HEADERS")).to eq("X-Api-Key" => "general", "Other" => "1")
+      expect(Libo11y::Internal::Env.parse_headers("X-Api-Key=a,Other=1,x-api-key=b")).to eq("Other" => "1", "x-api-key" => "b")
     end
 
     it "reports a certificate file it cannot read as an exporter error" do

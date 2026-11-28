@@ -131,7 +131,7 @@ module Libo11y
 
         exporting = span_export_processor(mode)
         if exporting
-          @tracer_provider.register(exporting)
+          @tracer_provider.register(Bridges::IsolatedSpanProcessor.new(exporting, @failures.fetch(:traces)))
           # A span's violations are counted once: by the exporter path when
           # there is one, else by the group of injected processors.
           @tracer_provider.export_path_counts!
