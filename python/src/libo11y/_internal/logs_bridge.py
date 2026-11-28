@@ -29,6 +29,7 @@ from opentelemetry.sdk._logs import (
 from opentelemetry.sdk._logs.export import (
     BatchLogRecordProcessor,
     ConsoleLogRecordExporter,
+    InMemoryLogRecordExporter,
     LogRecordExporter,
     LogRecordExportResult,
 )
@@ -54,11 +55,15 @@ from libo11y.options import Options
 
 __all__ = [
     "GlobalLoggerProvider",
+    "InMemoryLogRecordExporter",
     "LogPipeline",
     "LogRecordExporter",
+    "LogRecordProcessor",
     "LoggerProvider",
     "ObservedLogExporter",
     "PolicyLogRecordProcessor",
+    "ReadWriteLogRecord",
+    "ReadableLogRecord",
     "build_log_exporter",
     "build_logger_provider",
     "emit_otel_log",

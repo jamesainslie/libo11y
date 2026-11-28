@@ -225,7 +225,7 @@ def test_buildinfo_command_stamps_the_resource(git_repo: Path, tmp_path: Path, d
     out = tmp_path / "build-info.json"
 
     res = _module("libo11y.buildinfo", str(out), cwd=git_repo)
-    assert (res.returncode, res.stdout) == (0, "")
+    assert (res.returncode, res.stdout, res.stderr) == (0, "", "")
 
     tel = libo11y.init(
         env=libo11y.HERMETIC,
