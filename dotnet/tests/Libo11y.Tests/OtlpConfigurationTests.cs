@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -138,6 +139,49 @@ public sealed class OtlpConfigurationTests
         finally
         {
             System.Environment.SetEnvironmentVariable(variable, original);
+        }
+    }
+
+    [Theory]
+    [InlineData("50", "512")]
+    [InlineData("60000", "1")]
+    [InlineData(null, null)]
+    public async Task LogBatching_UsesTheSelectedEnvironment(string? delay, string? batchSize)
+    {
+        const string delayVariable = "OTEL_BLRP_SCHEDULE_DELAY";
+        const string batchVariable = "OTEL_BLRP_MAX_EXPORT_BATCH_SIZE";
+        string? originalDelay = System.Environment.GetEnvironmentVariable(delayVariable);
+        string? originalBatchSize = System.Environment.GetEnvironmentVariable(batchVariable);
+        try
+        {
+            System.Environment.SetEnvironmentVariable(delayVariable, "60000");
+            System.Environment.SetEnvironmentVariable(batchVariable, "512");
+            using var receiver = new OtlpHttpReceiver();
+            var env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_TRACES_EXPORTER"] = "none",
+                ["OTEL_METRICS_EXPORTER"] = "none",
+            };
+            if (delay is not null) env[delayVariable] = delay;
+            if (batchSize is not null) env[batchVariable] = batchSize;
+            using var telemetry = O11y.Init(OtlpOptions("otlp-log-batching", env));
+
+            const string message = "scheduled log record";
+            telemetry.Log(LogLevel.Information, message);
+            var elapsed = Stopwatch.StartNew();
+            while (receiver.LogRequests.Count == 0 && elapsed.Elapsed < TimeSpan.FromSeconds(4))
+            {
+                await Task.Delay(20);
+            }
+
+            Assert.Contains(receiver.LogRequests, request =>
+                Encoding.UTF8.GetString(request.Body).Contains(message, StringComparison.Ordinal));
+        }
+        finally
+        {
+            System.Environment.SetEnvironmentVariable(delayVariable, originalDelay);
+            System.Environment.SetEnvironmentVariable(batchVariable, originalBatchSize);
         }
     }
 
