@@ -15,8 +15,13 @@ and in a Manifest V3 extension
 [`@libo11y/webext`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/webext).
 
 ```sh
-npm install @libo11y/server @libo11y/core @opentelemetry/api
+npm install @libo11y/server @libo11y/core '@opentelemetry/api@>=1.10.0 <1.11.0'
 ```
+
+`@opentelemetry/api` is a peer dependency. npm 7 and later and Bun install
+it automatically. If your application already depends on it, use a version
+that satisfies `>=1.10.0 <1.11.0`. The example declares it directly because
+the code below imports it.
 
 An application calls `setup` from `@libo11y/server`, which also re-exports
 the `Telemetry`, `TelemetryOptions`, `Logger`, `SignalReport` and
@@ -92,7 +97,7 @@ keeps its own rule.
 | `environment`, `environmentValues`                  | `deployment.environment.name`, and values accepted beyond production, staging, development and test                              |
 | `strictIdentity`                                    | default `true`. With `false`, a missing or invalid identity is counted as a violation instead of thrown                          |
 | `resourceAttributes`                                | extra resource attributes. They beat every other layer and are still classified                                                  |
-| `registry`                                          | one or more application registries, raw or compiled. A raw registry is validated first                                           |
+| `registry`                                          | one or more application registries, raw or compiled. Each is validated first, a compiled one with the rules that apply to it     |
 | `piiMode`, `piiHashKey`                             | `"drop"` (default), `"hash"` or `"allow"`. Hash mode needs `piiHashKey`, a `Uint8Array` of at least 32 bytes, never a string     |
 | `logLevel`                                          | the lowest level logged: `"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"` or `"fatal"`. Default `"info"`                      |
 | `console`                                           | `"json"` (default), `"text"`, or `false` for no console sink                                                                     |
@@ -110,6 +115,10 @@ keeps its own rule.
 | `metricReader`                                      | inject a metric reader instead of the platform's                                                                                 |
 | `logExporter`                                       | inject a log exporter. Records are batched and classified                                                                        |
 | `logProcessor`                                      | a log record processor after the redacting processor, which sees each classified record synchronously (Go `WithExtraLogHandler`) |
+
+An injected `logProcessor` is a leg beside the log exporter. It does not
+change where records are exported, and it runs with `logExport: false` and
+in hermetic mode too. Only `OTEL_SDK_DISABLED=true` turns it off.
 
 `OTEL_PROPAGATORS` selects the propagators when the `propagators` option
 is absent or empty. It is a comma-separated list. Each entry is trimmed,
@@ -131,6 +140,23 @@ supported name. Go resolves those names. These packages ship no propagator
 for them, so pass one through the `propagators` option. `hermetic` ignores
 the variable. `effectiveConfig()` and the canary report the header fields
 in the configured order, or `none`.
+
+`OTEL_SDK_DISABLED=true` (matched case-insensitively) turns off every
+export, including injected exporters, readers and processors, as well as
+runtime metrics and exemplars. `tracerProvider` is a no-op tracer provider,
+which `setupWith` installs globally, so no spans are recorded while context
+propagation and inbound trace correlation on console logs keep working. An
+injected `metricReader` is shut down immediately during setup, and any other
+discarded injected exporter or processor is shut down once in `shutdown`.
+The same cleanup applies when a build throws or `setupWith` fails with
+`ALREADY_SETUP`, without touching anything a live telemetry still owns. A
+value other than `true`, `false` or empty warns once through the telemetry's
+error handler and leaves the SDK enabled. `hermetic` ignores the variable.
+
+Integer `OTEL_*` variables (`OTEL_BSP_*`, `OTEL_BLRP_*` and
+`OTEL_METRIC_EXPORT_*`) accept only an untrimmed base-10 integer with an
+optional sign, matching Go's `strconv.Atoi`. Negative or malformed values
+keep the default.
 
 ## Identity
 
@@ -175,7 +201,9 @@ batch log processor and periodic metric reader report a failed export to
 the error handler only, so core watches each exporter itself. `shutdown`
 also writes one `o11y.telemetry.dropped` event to the console for each
 signal in the report, or to the diagnostic stream when the console sink is
-off. Those events are never rate limited.
+off. Those events are never rate limited. Its `error.type` is the class of
+the error the signal failed with, such as `CollectorError`. A signal that
+missed the deadline says `TimeoutError`.
 
 An export that fails outside any `forceFlush` or `shutdown`, such as one
 the batch timer or the periodic reader started, is not in any report. Core
@@ -380,6 +408,9 @@ itself. The meter provider offers each synchronous measurement to an
 data points of each collection. `OtlpJsonMetricsSerializer` here and
 `OtlpProtobufMetricsSerializer` in `@libo11y/server` write them to OTLP.
 With several metric readers, the first reader to collect gets each sample.
+A stream that a view in the `views` option renames gets the exemplars of
+the instrument it derives from, and so does every other stream of that
+instrument.
 
 ## Writing a platform
 

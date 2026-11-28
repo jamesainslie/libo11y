@@ -17,6 +17,10 @@ It has no RUM features. Those belong to `@libo11y/rum`.
 npm install @libo11y/web
 ```
 
+`@opentelemetry/api` is a peer dependency. npm 7 and later and Bun install
+it automatically. If your application already depends on it, use a version
+that satisfies `>=1.10.0 <1.11.0`.
+
 ## Quick start
 
 ```ts
@@ -56,9 +60,14 @@ and drains the queue. Pass its handle as `telemetry` to `instrumentFetch`.
 The console sink defaults to off in the browser. `console: "json"` or
 `console: "text"` turns it on.
 
-`telemetry.shutdown()` shuts the providers down, then removes the
-instrumentation and the page listeners, stops the delivery and closes the
-queue.
+`telemetry.shutdown({ timeoutMillis })` shuts the providers down, then
+stops the delivery, then removes the instrumentation and the page
+listeners and closes the queue. One deadline, 5000 ms by default, covers
+the providers and the delivery. A send still in flight when it passes is
+aborted. Its batch stays in the IndexedDB queue for the next page load,
+with its lease released, and the report has
+`o11y: shutdown <signal>: deadline exceeded` for its signal. The promise
+never rejects, and every later call returns the first call's promise.
 
 ## Consent
 
@@ -86,6 +95,11 @@ create no span and inject no header while consent is not granted.
   succeeds, fails or runs to its deadline. The promise resolves when the
   queues are clear and never rejects. A request already on the wire is not
   recalled.
+- A `grant()` while a revocation is still clearing the queues and flushing
+  shows at once: `state()` returns `granted` and the subscribers hear it.
+  Recording and sending start only when every revocation in progress has
+  finished, so the flush always drains into a closed gate. Nothing
+  recorded between the regrant and the end of the cleanup is kept.
 - `consent.state()` returns the current state.
 - `consent.subscribe(listener)` calls `listener` after every change and
   returns a function that unsubscribes.
@@ -100,6 +114,33 @@ The package does not store the consent state. Each page load starts at
 `initial`, so call `grant()` on every load from the decision the consent
 platform stored.
 
+A page that starts `denied`, from `initial` or from a respected privacy
+signal, clears the IndexedDB queue that an earlier page load left before
+anything can send it. A page that starts `pending` keeps the queue for a
+later grant, because nothing was refused.
+
+### Metrics after a revocation
+
+The SDK keeps the running total of every cumulative series and cannot
+reset it. So the metric collection that the revocation flush drains into
+the closed gate becomes the consent boundary, and every later export is
+measured from it. Nothing recorded before the revoke is exported after it.
+
+| Instrument                                  | Exported after the boundary                                  |
+| ------------------------------------------- | ------------------------------------------------------------ |
+| counter, histogram, observable counter      | the amount recorded since the boundary                       |
+| up-down counter, observable up-down counter | the net change since the boundary                            |
+| gauge, observable gauge                     | the reading, unless it equals the reading at the boundary    |
+| any instrument with delta temporality       | as recorded, because the revocation flush already drained it |
+
+Every point starts no earlier than the boundary. A series with no change
+since the boundary is left out, and so is a collection with nothing left.
+Histograms carry no `min` and `max` after a boundary, because a difference
+cannot give them. A gauge reading equal to the one at the boundary cannot
+be told apart from it, so it is left out too. Exemplars sampled before the
+revoke are taken by the revocation flush and never exported. The next
+revocation moves the boundary.
+
 The deferred canary is the one record kept for a later grant. When setup
 runs with consent closed, the `o11y.telemetry.configured` event goes to the
 OTLP leg once, on the first grant.
@@ -110,21 +151,24 @@ Browsers have no process environment, so the OTLP endpoint is an option.
 Each signal resolves its URL in this order:
 
 1. `tracesEndpoint`, `metricsEndpoint` or `logsEndpoint`, used as is.
-2. `env.OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT`, used as is.
-3. `endpoint` joined with `v1/traces`, `v1/metrics` or `v1/logs`.
+2. `endpoint` joined with `v1/traces`, `v1/metrics` or `v1/logs`.
+3. `env.OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT`, used as is.
 4. `env.OTEL_EXPORTER_OTLP_ENDPOINT`, joined the same way.
 
 A relative URL resolves against the page. A signal with no URL is off. A
 URL that cannot be parsed turns its signal off and is reported through the
-OpenTelemetry diag logger. The protocol is always `http/json`. A
-per-signal protocol variable in `env` that names any other protocol fails
-setup with `UNSUPPORTED_PROTOCOL`.
+OpenTelemetry diag logger. The protocol defaults to `http/json`. An OTLP
+signal uses its per-signal protocol variable first, then the common
+`OTEL_EXPORTER_OTLP_PROTOCOL` variable. If the resolved protocol is
+anything other than `http/json`, setup fails with `UNSUPPORTED_PROTOCOL`.
 
 `env` stands in for `process.env`. It takes the same `OTEL_*` variables the
 server reads, such as `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER` and
 `OTEL_BSP_*`. Options beat it, and `hermetic: true` ignores it.
 
-`headers` are sent with every export request.
+The transport sets `Content-Type` to `application/json` on every export
+request and `Content-Encoding` to `gzip` when it compresses the body.
+These values override matching keys in `headers` regardless of case.
 
 A collector on another origin must answer the CORS preflight for `POST`
 with the `Content-Type` and `Content-Encoding` request headers, plus any
