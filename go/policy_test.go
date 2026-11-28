@@ -94,6 +94,18 @@ func TestCanonicalRenderingMatchesAcrossValueKinds(t *testing.T) {
 			attribute.SliceValue(attribute.StringSliceValue([]string{"a"}), attribute.StringSliceValue([]string{"b", "c"})),
 			`[["a"],["b","c"]]`,
 		},
+		{"duration", slog.DurationValue(time.Second), attribute.Int64Value(time.Second.Nanoseconds()), "1000000000"},
+		{
+			"time", slog.TimeValue(time.Unix(1700000000, 123).UTC()),
+			attribute.Int64Value(time.Unix(1700000000, 123).UTC().UnixNano()),
+			"1700000000000000123",
+		},
+		{
+			"group with duration and time",
+			slog.GroupValue(slog.Duration("d", time.Second), slog.Time("t", time.Unix(1700000000, 123).UTC())),
+			attribute.MapValue(attribute.Int64("d", time.Second.Nanoseconds()), attribute.Int64("t", time.Unix(1700000000, 123).UTC().UnixNano())),
+			`{"d":"1000000000","t":"1700000000000000123"}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := canonicalSlog(tc.slog); got != tc.want {
