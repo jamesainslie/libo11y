@@ -81,7 +81,7 @@ module Libo11y
 
       Request = Struct.new(:verb, :scheme, :path, :started, :status, :error)
       # One request on its way to completion: what finish needs, and whether it ran.
-      Exchange = Struct.new(:span, :record, :request, :route, :done)
+      Exchange = Struct.new(:span, :context, :record, :request, :route, :done)
       private_constant :Request, :Exchange
 
       # A response body that tells the middleware when the server has closed
@@ -89,15 +89,17 @@ module Libo11y
       # answers, so a server still sees an enumerable body, a streaming body
       # or a file as what it is.
       class Body
-        def initialize(body, on_error, &on_close)
+        # @param within [Proc] runs its block in the request's context
+        def initialize(body, within, on_error, &on_close)
           @body = body
+          @within = within
           @on_error = on_error
           @on_close = on_close
           @closed = false
         end
 
         def each(&)
-          @body.each(&)
+          @within.call { @body.each(&) }
         rescue StandardError => e
           @on_error.call(e)
           raise
@@ -105,7 +107,7 @@ module Libo11y
 
         # A streaming body: the server calls it with the stream.
         def call(stream)
-          @body.call(stream)
+          @within.call { @body.call(stream) }
         rescue StandardError => e
           @on_error.call(e)
           raise
@@ -162,7 +164,8 @@ module Libo11y
 
         OpenTelemetry::Context.with_current(parent) do
           span = tracer.start_span(Internal::HttpCommon.span_name(method, route), attributes: attrs, links: links, kind: :server)
-          exchange = Exchange.new(span, nil, request, route, false)
+          # The request's context: the caller's, with the server span current.
+          exchange = Exchange.new(span, OpenTelemetry::Trace.context_with_span(span), nil, request, route, false)
           returned = false
           begin
             response = OpenTelemetry::Trace.with_span(span) do
@@ -191,8 +194,10 @@ module Libo11y
       # application returns, so the request ends here. Any other body is
       # produced while the server sends it: it is wrapped, and the request
       # ends when the server closes it, as the Rack specification requires
-      # of a server. The time it takes to send counts, and an error it
-      # raises is recorded.
+      # of a server. The body is produced in the request's context, with
+      # the span, the baggage and the wide record current, so what it logs
+      # is correlated. The time it takes counts, and an error it raises is
+      # recorded.
       def deliver(response, exchange)
         status, headers, body = response
         if body.is_a?(Array)
@@ -201,7 +206,10 @@ module Libo11y
         end
 
         failed = ->(error) { exchange.request.error ||= error }
-        [status, headers, Body.new(body, failed) { complete(exchange) }]
+        within = lambda do |&work|
+          OpenTelemetry::Context.with_current(exchange.context) { Libo11y.with_record(exchange.record, &work) }
+        end
+        [status, headers, Body.new(body, within, failed) { complete(exchange) }]
       end
 
       # Ends the request once: the span's last attributes, the duration and
@@ -212,7 +220,7 @@ module Libo11y
 
         exchange.done = true
         begin
-          OpenTelemetry::Trace.with_span(exchange.span) do
+          OpenTelemetry::Context.with_current(exchange.context) do
             finish(exchange.span, exchange.record, exchange.request, exchange.route)
           end
         ensure

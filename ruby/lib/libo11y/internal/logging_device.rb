@@ -95,7 +95,11 @@ module Libo11y
 
       # Returns true whether or not the record passed the level, as
       # Logger#add does.
-      def log_with_attrs(severity, body, attrs = {}, event_name: nil, force: nil, raise_on_sink_error: false)
+      #
+      # @param deadline [Float, nil] a point on the monotonic clock after
+      #   which no further sink is started, for a record written during a
+      #   shutdown
+      def log_with_attrs(severity, body, attrs = {}, event_name: nil, force: nil, raise_on_sink_error: false, deadline: nil)
         forced = force.nil? ? Libo11y.force_emit? : force
         emit_record(
           severity: severity,
@@ -103,7 +107,8 @@ module Libo11y
           attrs: attrs || {},
           event_name: event_name,
           force: forced,
-          raise_on_sink_error: raise_on_sink_error
+          raise_on_sink_error: raise_on_sink_error,
+          deadline: deadline
         )
         true
       end
@@ -156,7 +161,7 @@ module Libo11y
         end
       end
 
-      def emit_record(severity:, body:, attrs:, event_name:, force:, raise_on_sink_error:)
+      def emit_record(severity:, body:, attrs:, event_name:, force:, raise_on_sink_error:, deadline: nil)
         return if Thread.current[REENTRY_FIBER_KEY]
         # One level gates every sink. force_emit and events pass it.
         return unless force || severity >= level
@@ -164,12 +169,22 @@ module Libo11y
         Thread.current[REENTRY_FIBER_KEY] = true
         begin
           record = build_record(severity, body, attrs, event_name)
-          write_console(raise_on_sink_error: raise_on_sink_error) { console_line(record) } if @console_enabled && @console_writer
-          emit_otel(record, raise_on_sink_error: raise_on_sink_error) if @otel_logger
-          @extra_sinks.each { |sink| emit_extra(sink, record, raise_on_sink_error: raise_on_sink_error) }
+          sinks(record, raise_on_sink_error).each do |write|
+            break if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+            write.call
+          end
         ensure
           Thread.current[REENTRY_FIBER_KEY] = false
         end
+      end
+
+      # One step per sink that is on: the console, OTLP, then the extra sinks.
+      def sinks(record, raise_on_sink_error)
+        steps = []
+        steps << -> { write_console(raise_on_sink_error: raise_on_sink_error) { console_line(record) } } if @console_enabled && @console_writer
+        steps << -> { emit_otel(record, raise_on_sink_error: raise_on_sink_error) } if @otel_logger
+        steps + @extra_sinks.map { |sink| -> { emit_extra(sink, record, raise_on_sink_error: raise_on_sink_error) } }
       end
 
       # The record every sink gets: the trace identity of the active span,

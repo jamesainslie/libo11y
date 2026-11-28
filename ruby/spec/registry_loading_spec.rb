@@ -117,11 +117,61 @@ RSpec.describe "Application registries at setup" do
       end
     end
 
+    it "are not looked for in a plain scalar that holds a quote after a comma or a bracket" do
+      ["Use the id, \"as \\/ given\", here.", "see [\"a\\/b\"] and {\"c\\/d\"}", "it said, \"x\\/y\" twice"].each do |text|
+        reg = parse(registry("    brief: #{text}\n"))
+
+        expect(brief(reg, "acme.id")).to eq(text), text
+      end
+    end
+
+    it "are checked in a quoted mapping key and in a scalar that spans lines" do
+      key = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n  " \
+            "\"acme.\\/id\": {type: string, sensitivity: internal, cardinality: unbounded}\n"
+      spanning = registry("    brief: \"first line\n      second \\/ line\"\n")
+
+      [key, spanning].each do |text|
+        expect { parse(text) }.to raise_error(Libo11y::Spec::AppRegistry::ParseError, /unknown escape character/)
+      end
+      expect(brief(parse(registry("    brief: \"first\n      it\\'s second\"\n")), "acme.id")).to eq("first it's second")
+    end
+
+    it "are still refused when libyaml knows no such escape" do
+      expect { parse(registry("    brief: \"it\\'s \\q\"\n")) }.to raise_error(Libo11y::Spec::AppRegistry::ParseError, /unknown escape character/)
+    end
+
     it "are checked in a flow mapping and after a comment that holds a quote" do
       flow = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n  # the caller's id\n  " \
              "acme.id: {type: string, sensitivity: internal, cardinality: unbounded, brief: \"a \\/ b\"}\n"
 
       expect { parse(flow) }.to raise_error(Libo11y::Spec::AppRegistry::ParseError, /unknown escape character/)
+    end
+  end
+  describe "a file with more than one document" do
+    let(:unknown_key) { "schema: libo11y.app-registry/v1\nnamespace: acme\nsurprise: 1\nattributes: {}\n" }
+    let(:valid) { "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes: {}\n" }
+
+    def kind(text)
+      Libo11y::Spec::AppRegistry.parse(text)
+      "ok"
+    rescue Libo11y::Spec::AppRegistry::ParseError => e
+      e.kind
+    end
+
+    it "reports an error of the first document before anything about a later one" do
+      expect(kind("#{unknown_key}---\nkey: [unclosed\n")).to eq("unknown-key")
+      expect(kind("#{unknown_key}---\nb: \"a \\/ b\"\n")).to eq("unknown-key")
+      expect(kind("#{unknown_key}---\nb: 1\n")).to eq("unknown-key")
+    end
+
+    it "reports a later document that does not parse as a syntax error, and one that does as a second document" do
+      expect(kind("#{valid}---\nkey: [unclosed\n")).to eq("syntax")
+      expect(kind("#{valid}---\nb: \"a \\/ b\"\n")).to eq("syntax")
+      expect(kind("#{valid}---\nb: 1\n")).to eq("second-document")
+    end
+
+    it "reports a syntax error of the first document before everything else" do
+      expect(kind("schema: \"a \\/ b\"\nsurprise: 1\n---\nb: 1\n")).to eq("syntax")
     end
   end
 end

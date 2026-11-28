@@ -16,6 +16,13 @@ module Libo11y
         "http.client.request.duration" => HTTP,
         "db.client.operation.duration" => DB
       }.freeze
+
+      # The instrumentation scope of each, which a view may select by.
+      SCOPES = {
+        "http.server.request.duration" => "libo11y.rack",
+        "http.client.request.duration" => "libo11y.http",
+        "db.client.operation.duration" => "libo11y.db"
+      }.freeze
     end
   end
 end

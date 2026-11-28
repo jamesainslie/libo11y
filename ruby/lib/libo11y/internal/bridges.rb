@@ -164,51 +164,86 @@ module Libo11y
       # snapshot. on_start gets the live span. The span is classified once,
       # before any processor sees it, so its violations are counted once
       # whichever processor reads it.
-      class PolicySpanProcessor
-        def initialize(processors, policy)
-          @processors = processors
-          @policy = policy
-        end
-
-        def on_start(span, parent_context)
-          each_processor("on_start") { |processor| processor.on_start(span, parent_context) }
-        end
-
-        # The SDK calls this, when a processor defines it, as a span is about
-        # to end. Like on_start it gets the live span, which the policy has
-        # not classified yet.
-        def on_finishing(span)
-          each_processor("on_finishing") { |processor| processor.on_finishing(span) if processor.respond_to?(:on_finishing) }
-        end
-
-        def on_finish(span)
-          finished = FinishedSpan.new(PolicySpanExporter.redact_span_data(span.to_span_data, @policy), span.context)
-          each_processor("on_finish") { |processor| processor.on_finish(finished) }
-        end
-
-        def force_flush(timeout: nil)
-          worst(each_processor("force_flush") { |processor| processor.force_flush(timeout: timeout) })
-        end
-
-        def shutdown(timeout: nil)
-          worst(each_processor("shutdown") { |processor| processor.shutdown(timeout: timeout) })
-        end
-
+      # Calls a list of injected processors so that one that raises does not
+      # keep the others from running, as the SDK's tracer provider does for
+      # its own. A shutdown or a flush gives each the time that is left.
+      module ProcessorFanOut
         private
 
-        # Calls the block for every processor. One that raises does not keep
-        # the others from running, as in the SDK's tracer provider.
-        def each_processor(action)
+        # Calls the block with each processor and the seconds left, or nil
+        # without a timeout. An error is kept for the signal's report, sent
+        # to OpenTelemetry's error handler, and counted as a failure.
+        def each_processor(action, timeout = nil)
+          deadline = timeout && (Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout)
           @processors.map do |processor|
-            yield processor
+            yield processor, deadline && [deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max
           rescue StandardError => e
-            OpenTelemetry.handle_error(exception: e, message: "libo11y: span processor #{processor.class} raised in #{action}")
+            @failures&.record(e)
+            OpenTelemetry.handle_error(exception: e, message: "libo11y: #{processor.class} raised in #{action}")
             OpenTelemetry::SDK::Trace::Export::FAILURE
           end
         end
 
         def worst(results)
           results.grep(Integer).max || OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end
+
+      # The injected log record processors, behind one processor the SDK
+      # calls. The SDK's logger provider stops at the first processor whose
+      # shutdown raises, which would leave the others running.
+      class IsolatedLogProcessors
+        include ProcessorFanOut
+
+        def initialize(processors, failures)
+          @processors = processors
+          @failures = failures
+        end
+
+        def on_emit(log_record, context)
+          each_processor("on_emit") { |processor, _| processor.on_emit(log_record, context) }
+        end
+
+        def force_flush(timeout: nil)
+          worst(each_processor("force_flush", timeout) { |processor, left| processor.force_flush(timeout: left) })
+        end
+
+        def shutdown(timeout: nil)
+          worst(each_processor("shutdown", timeout) { |processor, left| processor.shutdown(timeout: left) })
+        end
+      end
+
+      class PolicySpanProcessor
+        include ProcessorFanOut
+
+        def initialize(processors, policy, failures = nil)
+          @processors = processors
+          @policy = policy
+          @failures = failures
+        end
+
+        def on_start(span, parent_context)
+          each_processor("on_start") { |processor, _| processor.on_start(span, parent_context) }
+        end
+
+        # The SDK calls this, when a processor defines it, as a span is about
+        # to end. Like on_start it gets the live span, which the policy has
+        # not classified yet.
+        def on_finishing(span)
+          each_processor("on_finishing") { |processor, _| processor.on_finishing(span) if processor.respond_to?(:on_finishing) }
+        end
+
+        def on_finish(span)
+          finished = FinishedSpan.new(PolicySpanExporter.redact_span_data(span.to_span_data, @policy), span.context)
+          each_processor("on_finish") { |processor, _| processor.on_finish(finished) }
+        end
+
+        def force_flush(timeout: nil)
+          worst(each_processor("force_flush", timeout) { |processor, left| processor.force_flush(timeout: left) })
+        end
+
+        def shutdown(timeout: nil)
+          worst(each_processor("shutdown", timeout) { |processor, left| processor.shutdown(timeout: left) })
         end
       end
 
@@ -301,8 +336,11 @@ module Libo11y
           @inner.add_metric_reader(reader)
         end
 
-        def add_view(*, **)
-          @inner.add_view(*, **)
+        # The SDK adds a view's attribute_keys to every measurement of the
+        # instruments it matches, after the meter has classified them. So
+        # they are classified here.
+        def add_view(name, **)
+          @inner.add_view(name, **Bridges.classified_view({ ** }, @policy))
         end
 
         def resource
@@ -419,6 +457,15 @@ module Libo11y
       end
 
       module_function
+
+      # A view's options with its attribute_keys classified as metric
+      # attributes are: a secret or PII key is dropped.
+      def classified_view(options, policy)
+        keys = options[:attribute_keys]
+        return options unless keys.is_a?(Hash)
+
+        options.merge(attribute_keys: policy.classify_metric_attrs(keys))
+      end
 
       # The sampler: the option, else the one OTEL_TRACES_SAMPLER names. A
       # name libo11y does not know gives the default with a warning, as the

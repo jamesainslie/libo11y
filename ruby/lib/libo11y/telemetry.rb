@@ -37,6 +37,7 @@ module Libo11y
       shutdown_timeout:,
       is_global:,
       failures:,
+      injected:,
       on_global_shutdown: nil
     )
       @tracer_provider = tracer_provider
@@ -50,6 +51,7 @@ module Libo11y
       @shutdown_timeout = shutdown_timeout
       @is_global = is_global
       @failures = failures
+      @injected = injected
       @on_global_shutdown = on_global_shutdown
       @shutdown_mutex = Mutex.new
       @shutdown_done = false
@@ -195,7 +197,12 @@ module Libo11y
     def run_shutdown(secs, deadline)
       reserve = [DROPPED_EVENT_RESERVE, secs / 4.0].min
       budget = [deadline - reserve - monotonic, 0.001].max
-      errors = each_signal("shutdown", secs, deadline - reserve) { |provider| provider.shutdown(timeout: budget) }
+      errors = each_signal("shutdown", secs, deadline - reserve) do |provider, signal|
+        status = provider.shutdown(timeout: budget)
+        # What the options injected and no provider took, as under OTEL_SDK_DISABLED.
+        @injected.stop_unused(signal, timeout: budget)
+        status
+      end
       report_dropped(errors, deadline)
       @on_global_shutdown&.call if @is_global
       ShutdownReport.new(traces_error: errors[:traces], metrics_error: errors[:metrics], logs_error: errors[:logs])
@@ -209,7 +216,14 @@ module Libo11y
     def report_dropped(errors, deadline)
       return if errors.empty?
 
-      writer = Thread.new { errors.each { |signal, error| emit_dropped(signal, error) } }
+      writer = Thread.new do
+        errors.each do |signal, error|
+          # Nothing is started after the deadline: not an event, not a sink.
+          break if monotonic >= deadline
+
+          emit_dropped(signal, error, deadline)
+        end
+      end
       writer.report_on_exception = false
       writer.join([deadline - monotonic, 0].max)
     end
@@ -229,7 +243,7 @@ module Libo11y
       lock = Mutex.new
       threads = SIGNALS.to_h do |signal|
         thread = Thread.new do
-          status, failed = @failures.fetch(signal).during { yield providers.fetch(signal) }
+          status, failed = @failures.fetch(signal).during { yield providers.fetch(signal), signal }
           cause = failed.first&.message
           cause ||= "the provider answered #{status}" if status.is_a?(Integer) && !status.zero?
           lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{cause}", failed.first) } if cause
@@ -261,8 +275,10 @@ module Libo11y
 
     # error.type names the error that failed the signal, as in Go, and not
     # the error that wraps it for the report.
-    def emit_dropped(signal, error)
-      event(Spec::EVENT_TELEMETRY_DROPPED, { Spec::ATTR_SIGNAL => signal.to_s, "error.type" => (error.cause || error).class.name })
+    def emit_dropped(signal, error, deadline)
+      attributes = { Spec::ATTR_SIGNAL => signal.to_s, "error.type" => (error.cause || error).class.name }
+      @logger.log_with_attrs(::Logger::INFO, Spec::EVENT_TELEMETRY_DROPPED, attributes,
+                             event_name: Spec::EVENT_TELEMETRY_DROPPED, force: true, deadline: deadline)
     rescue StandardError
       nil
     end
@@ -282,26 +298,29 @@ module Libo11y
         # and builds nothing.
         claim_global! if is_global
         built = []
+        injected = Internal::InjectedParts.new(opts)
         started = false
         begin
-          telemetry = construct(opts, is_global, built)
+          telemetry = construct(opts, is_global, built, injected)
           started = true
           telemetry
         ensure
           # In an ensure, so an Interrupt or a LoadError cleans up as an
           # ordinary error does.
-          abandon(built, is_global) unless started
+          abandon(built, injected, is_global) unless started
         end
       end
 
       # Stops the workers of every provider a failed start built, and frees
       # the global claim.
-      def abandon(built, is_global)
+      def abandon(built, injected, is_global)
         built.each do |provider|
           provider.shutdown(timeout: 1.0)
         rescue StandardError
           nil
         end
+        # The injected parts no provider had taken yet.
+        injected.discard
         reset_global! if is_global
       end
 
@@ -319,7 +338,7 @@ module Libo11y
         end
       end
 
-      def construct(options, is_global, built)
+      def construct(options, is_global, built, injected)
         shutdown_timeout = Telemetry.seconds(options.shutdown_timeout, "shutdown_timeout")
         unless shutdown_timeout.positive?
           raise ArgumentError, "libo11y: shutdown_timeout must be more than 0 seconds, got #{options.shutdown_timeout.inspect}"
@@ -337,7 +356,7 @@ module Libo11y
         propagator = Internal::Propagators.build(options.propagators, options.baggage_egress_allow)
         pipeline = Internal::Pipeline.new(
           options: options, env_map: env_map, hermetic: Internal::Env.hermetic?(options.env),
-          policy: policy, resource: identity.resource, violations: violations, built: built
+          policy: policy, resource: identity.resource, violations: violations, built: built, injected: injected
         ).build
         logger = build_logger(options, policy, pipeline)
 
@@ -362,6 +381,7 @@ module Libo11y
           shutdown_timeout: shutdown_timeout,
           is_global: is_global,
           failures: pipeline.failures,
+          injected: injected,
           on_global_shutdown: method(:reset_global!)
         )
       end

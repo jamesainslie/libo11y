@@ -6,6 +6,7 @@ require "opentelemetry-logs-sdk"
 require_relative "bridges"
 require_relative "env"
 require_relative "histogram_buckets"
+require_relative "injected"
 require_relative "runtime_metrics"
 
 module Libo11y
@@ -26,8 +27,11 @@ module Libo11y
 
       # @param built [Array] receives each provider as it is created, so the
       #   caller can stop the ones that exist when a later step raises
-      def initialize(options:, env_map:, hermetic:, policy:, resource:, violations:, built:)
+      # @param injected [InjectedParts] told which signals' injected parts a
+      #   provider now owns
+      def initialize(options:, env_map:, hermetic:, policy:, resource:, violations:, built:, injected:)
         @options = options
+        @injected = injected
         @env = env_map
         @hermetic = hermetic
         # OTEL_SDK_DISABLED beats every exporter, reader and processor, the injected ones included.
@@ -106,13 +110,14 @@ module Libo11y
 
         exporting = span_export_processor(mode)
         @tracer_provider.add_span_processor(exporting) if exporting
-        return if processors.empty?
-
-        # The injected processors get a redacted snapshot of each finished
-        # span. A span's violations are counted once: by the exporter path
-        # when there is one, else here.
-        policy = exporting ? @policy.silent : @policy
-        @tracer_provider.add_span_processor(Bridges::PolicySpanProcessor.new(processors, policy))
+        unless processors.empty?
+          # The injected processors get a redacted snapshot of each finished
+          # span. A span's violations are counted once: by the exporter path
+          # when there is one, else here.
+          policy = exporting ? @policy.silent : @policy
+          @tracer_provider.add_span_processor(Bridges::PolicySpanProcessor.new(processors, policy, @failures.fetch(:traces)))
+        end
+        @injected.hand_over(:traces)
       end
 
       def span_export_processor(mode)
@@ -139,6 +144,7 @@ module Libo11y
         unless @disabled
           reader = metric_reader(mode)
           raw.add_metric_reader(reader) if reader
+          @injected.hand_over(:metrics)
           add_views(raw)
         end
 
@@ -164,28 +170,50 @@ module Libo11y
       end
 
       # Registers the boundaries of libo11y's duration histograms and the
-      # views option. A view the caller gives for one of those histograms
-      # replaces the built-in one, because the SDK writes one stream per
-      # matching view.
+      # views option. The SDK writes one stream per matching view, so a view
+      # of the caller that selects one of those histograms takes the place
+      # of the built-in one.
       def add_views(raw)
-        views = Array(@options.views).map do |view|
-          arguments = view.is_a?(Hash) ? view.transform_keys(&:to_sym) : {}
-          unless arguments[:name]
-            raise ArgumentError, "libo11y: views takes Hashes of MeterProvider#add_view arguments with a :name, got #{view.inspect}"
-          end
-
-          arguments.merge(name: arguments[:name].to_s)
-        end
-        # A view's name may be a pattern, so the SDK's own matching decides.
-        patterns = views.map { |view| OpenTelemetry::SDK::Metrics::View::RegisteredView.new(view[:name]) }
+        views = Array(@options.views).map { |view| checked_view(view) }
         buckets = HistogramBuckets::DEFAULTS.merge((@options.histogram_buckets || {}).to_h.transform_keys(&:to_s))
         buckets.each do |name, boundaries|
-          next if patterns.any? { |pattern| pattern.name_match(name) }
+          next if views.any? { |view| selects?(view, name) }
 
           aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: Array(boundaries))
           raw.add_view(name, type: :histogram, aggregation: aggregation)
         end
         views.each { |view| raw.add_view(view[:name], **view.except(:name)) }
+      end
+
+      # One entry of the views option, with its added attributes classified.
+      #
+      # @raise [ArgumentError] for an entry without a :name or an
+      #   :aggregation. The SDK records nothing through a view that names
+      #   no aggregation, and writes an empty stream for it.
+      def checked_view(view)
+        arguments = view.is_a?(Hash) ? view.transform_keys(&:to_sym) : {}
+        unless arguments[:name] && arguments[:aggregation]
+          raise ArgumentError,
+                "libo11y: views takes Hashes of MeterProvider#add_view arguments with a :name and an :aggregation, got #{view.inspect}"
+        end
+
+        Bridges.classified_view(arguments.merge(name: arguments[:name].to_s), @policy)
+      end
+
+      HistogramStream = Struct.new(:name, :instrument_kind, :unit, :instrumentation_scope)
+      Scope = Struct.new(:name, :version)
+      private_constant :HistogramStream, :Scope
+
+      # Whether a view selects the duration histogram of that name, by the
+      # SDK's own rules: name pattern, kind, unit, and the meter's name and
+      # version. A histogram from the histogram_buckets option has no known
+      # meter, so its name decides.
+      def selects?(view, name)
+        registered = OpenTelemetry::SDK::Metrics::View::RegisteredView.new(view[:name], **view.except(:name))
+        scope = HistogramBuckets::SCOPES[name]
+        return registered.name_match(name) if scope.nil?
+
+        registered.match_instrument?(HistogramStream.new(name, :histogram, "s", Scope.new(scope, Libo11y::VERSION)))
       end
 
       # Feeds the o11y.schema.violations counter, the violations recorded
@@ -214,7 +242,8 @@ module Libo11y
         @logger_provider.add_log_record_processor(Bridges::PolicyLogRecordProcessor.new(@policy))
         exporting = log_export_processor(mode)
         @logger_provider.add_log_record_processor(exporting) if exporting
-        processors.each { |processor| @logger_provider.add_log_record_processor(processor) }
+        @logger_provider.add_log_record_processor(Bridges::IsolatedLogProcessors.new(processors, @failures.fetch(:logs))) unless processors.empty?
+        @injected.hand_over(:logs)
       end
 
       def log_export_processor(mode)

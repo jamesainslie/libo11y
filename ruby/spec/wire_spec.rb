@@ -86,6 +86,47 @@ RSpec.describe "What reaches the wire and the SDK" do
   end
 
   describe "the views option" do
+    let(:secret_and_plain) { { "http.request.header.cookie" => "sid=placeholder", "tier" => "gold" } }
+
+    def rack_call(rec)
+      Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry).call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+    end
+
+    it "classifies the attributes a view adds to every measurement, from the option and from add_view" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      view = { type: :histogram, aggregation: aggregation, attribute_keys: secret_and_plain }
+      attributes = lambda do |rec|
+        rec.telemetry.meter("m").create_histogram("payload.size").record(1)
+        rec.metrics.find { |m| m.name == "payload.size" }.data_points.first.attributes
+      end
+
+      Libo11y::Testing.start_recorder(views: [view.merge(name: "payload.size")]) do |rec|
+        expect(attributes.call(rec)).to eq("tier" => "gold")
+      end
+      Libo11y::Testing.start_recorder do |rec|
+        rec.telemetry.meter_provider.add_view("payload.size", **view)
+        expect(attributes.call(rec)).to eq("tier" => "gold")
+      end
+    end
+
+    it "keeps the built-in boundaries when a view of that name selects another meter, unit or kind" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      elsewhere = [{ meter_name: "another.meter" }, { unit: "ms" }, { type: :counter }, { meter_version: "0.0.0" }]
+      elsewhere.each do |selector|
+        view = { name: "http.server.request.duration", aggregation: aggregation }.merge(selector)
+        Libo11y::Testing.start_recorder(views: [view]) do |rec|
+          rack_call(rec)
+
+          expect(bounds(rec, "http.server.request.duration")).to eq(Libo11y::Rack::HTTP_DURATION_BUCKETS), selector.inspect
+        end
+      end
+    end
+
+    it "refuses a view that names no aggregation, through which the SDK would record nothing" do
+      expect { Libo11y::Testing::Recorder.new(views: [{ name: "http.server.*", attribute_keys: { "tier" => "gold" } }]) }
+        .to raise_error(ArgumentError, /:aggregation/)
+    end
+
     it "replaces the built-in view of a duration histogram that its pattern matches" do
       aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
       Libo11y::Testing.start_recorder(views: [{ name: "http.server.*", type: :histogram, aggregation: aggregation }]) do |rec|

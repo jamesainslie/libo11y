@@ -321,6 +321,43 @@ RSpec.describe "A Rack response body" do
     end
   end
 
+  it "is produced in the request's context: its logs name the span, and it sees the baggage and the record" do
+    seen = {}
+    lazy = Class.new do
+      def initialize(telemetry, seen)
+        @telemetry = telemetry
+        @seen = seen
+      end
+
+      def each
+        @telemetry.logger.info("in body")
+        @seen[:tenant] = OpenTelemetry::Baggage.value("tenant")
+        @seen[:record] = Libo11y.current_record
+        yield "x"
+      end
+    end
+    Libo11y::Testing.start_recorder do |rec|
+      app = lambda do |_env|
+        seen[:app_record] = Libo11y.current_record
+        [200, {}, lazy.new(rec.telemetry, seen)]
+      end
+      middleware = Libo11y::Rack::Middleware.new(app, telemetry: rec.telemetry)
+      _status, _headers, body = middleware.call(env.merge("HTTP_BAGGAGE" => "tenant=acme"))
+      expect(OpenTelemetry::Trace.current_span.context).not_to be_valid
+
+      body.each { |_chunk| nil }
+      expect(OpenTelemetry::Trace.current_span.context).not_to be_valid
+      expect(Libo11y.current_record).to be_nil
+      body.close
+
+      span = rec.spans.first
+      record = rec.logs.find { |log| log.body == "in body" }
+      expect(record.span_id).to eq(span.span_id)
+      expect(seen[:tenant]).to eq("acme")
+      expect(seen[:record]).to be_a(Libo11y::Record).and equal(seen[:app_record])
+    end
+  end
+
   it "that takes a stream is passed on as one, and closes the span when it is closed" do
     stream_body = Class.new do
       def call(stream) = stream << "x"

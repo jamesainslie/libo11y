@@ -106,7 +106,101 @@ RSpec.describe "Telemetry lifecycle" do
     end
   end
 
+  describe "injected components" do
+    let(:part) do
+      Class.new do
+        attr_reader :shutdowns
+
+        def initialize(error = nil)
+          @error = error
+          @shutdowns = 0
+        end
+
+        def shutdown(**)
+          @shutdowns += 1
+          raise @error if @error
+
+          0
+        end
+
+        def force_flush(**) = 0
+        def export(*, **) = 0
+        def on_emit(*) = nil
+        def on_start(*) = nil
+        def on_finish(*) = nil
+      end
+    end
+
+    def init(**)
+      Libo11y.init(service_name: "s", environment: "test", console_enabled: false, runtime_metrics: false, **)
+    end
+
+    it "all get their shutdown when one log processor's shutdown raises, and the report names that error" do
+      failing = part.new(IOError.new("disk full"))
+      later = part.new
+      tel = init(env: Libo11y::HERMETIC, log_processors: [failing, later])
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([failing.shutdowns, later.shutdowns]).to eq([1, 1])
+      expect(report.errors.keys).to eq([:logs])
+      expect(report.logs_error.message).to include("disk full")
+      expect(report.logs_error.cause).to be_a(IOError)
+    end
+
+    it "are shut down once when OTEL_SDK_DISABLED leaves them unused" do
+      reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      reader_shutdowns = 0
+      reader.define_singleton_method(:shutdown) do
+        reader_shutdowns += 1
+        super()
+      end
+      parts = Array.new(4) { part.new }
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" }, span_exporter: parts[0], span_processors: [parts[1]], log_exporter: parts[2],
+                 log_processors: [parts[3]], metric_reader: reader)
+
+      expect(tel.shutdown(timeout: 2)).to be_ok
+      tel.shutdown
+
+      expect(parts.map(&:shutdowns)).to eq([1, 1, 1, 1])
+      expect(reader_shutdowns).to eq(1)
+    end
+
+    it "are shut down when the start fails before a provider takes them" do
+      exporter = part.new
+      env = { "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://127.0.0.1:9", "OTEL_TRACES_EXPORTER" => "prometheus" }
+
+      expect { init(env: env, log_exporter: exporter) }.to raise_error(Libo11y::UnsupportedProtocol)
+      expect(exporter.shutdowns).to eq(1)
+    end
+  end
+
   describe "the dropped-telemetry event" do
+    it "is not handed to another sink once the shutdown's deadline has passed" do
+      release = Queue.new
+      late = []
+      blocking = ->(record) { release.pop if record[:event_name] == "o11y.telemetry.dropped" }
+      second = ->(record) { late << record[:event_name] if record[:event_name] == "o11y.telemetry.dropped" }
+      slow = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+
+        def shutdown(**)
+          (sleep 1
+           0)
+        end
+      end.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                         span_exporter: slow, extra_log_sinks: [blocking, second])
+
+      report = tel.shutdown(timeout: 0.2)
+      release << true
+      sleep 0.2
+
+      expect(report.errors.keys).to eq([:traces])
+      expect(late).to be_empty
+    end
+
     it "names the error that failed the signal, which the report's error wraps" do
       raising = Class.new do
         def export(*, **) = 0

@@ -94,6 +94,37 @@ func TestGenRbRejectsCollidingConstNames(t *testing.T) {
 	}
 }
 
+// TestGenRbRejectsNamesOfFixedConstants requires a registry name that would
+// generate one of the constants the generator always writes to be refused.
+// An event named o11y.name_key would otherwise redefine EVENT_NAME_KEY, the
+// "event.name" key the Ruby logger writes.
+func TestGenRbRejectsNamesOfFixedConstants(t *testing.T) {
+	base := func() *model {
+		return &model{
+			specVersion:    "1.2.0",
+			schemaURL:      "https://schemas.o11y.ing/libo11y/1.2.0",
+			semconvVersion: "1.41.0",
+		}
+	}
+	event := base()
+	event.events = []group{{Name: "o11y.name_key"}}
+	if _, err := genRbSpec(event); !errors.Is(err, errRbName) {
+		t.Errorf("genRbSpec with event o11y.name_key: error = %v, want errRbName", err)
+	}
+	out, err := genRbSpec(base())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fixed := range rbFixedConsts(base()) {
+		if !rbConstPattern.MatchString(fixed[0]) {
+			t.Errorf("fixed constant %q is not a Ruby constant name", fixed[0])
+		}
+		if !strings.Contains(out, "    "+fixed[0]+" = "+rbQuote(fixed[1])+"\n") {
+			t.Errorf("genRbSpec does not write the fixed constant %s", fixed[0])
+		}
+	}
+}
+
 // TestRbReservedTypesCoverHandWrittenModules reads the hand-written files
 // under ruby/lib/libo11y/spec and requires every module they define in
 // Libo11y::Spec to be reserved, so a registry enum can never generate a

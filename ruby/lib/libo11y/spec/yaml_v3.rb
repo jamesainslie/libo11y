@@ -58,11 +58,15 @@ module Libo11y
       MAX_DEPTH = 10_000
 
       class Handler < Psych::Handler
-        attr_reader :docs
+        # double_quoted holds, for each double-quoted scalar, the index of
+        # its document and libyaml's location of it.
+        attr_reader :docs, :double_quoted
 
         def initialize
           super
           @docs = []
+          @double_quoted = []
+          @location = nil
           @stack = []
           @anchors = {}
           @aliases = {}.compare_by_identity
@@ -91,7 +95,13 @@ module Libo11y
           )
         end
 
+        # Psych calls this before each event with where the event is.
+        def event_location(start_line, start_column, end_line, end_column)
+          @location = [start_line, start_column, end_line, end_column]
+        end
+
         def scalar(value, anchor, tag, plain, quoted, style) # rubocop:disable Metrics/ParameterLists -- Psych::Handler's signature
+          @double_quoted << [@docs.length, *@location] if style == Psych::Nodes::Scalar::DOUBLE_QUOTED && @location
           quoted_or_block = quoted || !plain || (style != Psych::Nodes::Scalar::PLAIN)
           node = ScalarNode.new(tag: tag, value: value, quoted_or_block: quoted_or_block, anchor: anchor)
           @anchors[anchor] = node if anchor
@@ -185,114 +195,121 @@ module Libo11y
         raise SyntaxError, format("control characters are not allowed: U+%04X", cp)
       end
 
-      # Checks the escapes of double-quoted scalars as yaml.v3 does, before
-      # the text reaches Psych: \/ is not an escape, \' is one, and \u may
-      # not name a surrogate. A quote opens a scalar only where a scalar can
-      # start, so an apostrophe inside a plain scalar ("the user's id") or
-      # anywhere in a block scalar is ordinary text.
-      def preprocess_double_quoted_escapes(text)
-        out = String.new(encoding: Encoding::UTF_8, capacity: text.bytesize)
-        quote = nil        # the quote character of an open quoted scalar, which may span lines
-        block_indent = nil # the indentation of the line that opened a block scalar
-        text.each_line do |line|
-          if quote.nil? && block_indent
-            if line.strip.empty? || line[/\A */].length > block_indent
-              out << line
-              next
-            end
-            block_indent = nil
-          end
-          quote, opens_block = scan_escapes(line, quote, out)
-          block_indent = line[/\A */].length if opens_block
+      # The line breaks libyaml counts in the positions it reports.
+      LINE_BREAK = /\r\n|[\r\n\u0085  ]/
+      # What may follow a backslash in a double-quoted scalar for libyaml.
+      LIBYAML_ESCAPES = "0abt\tnvfre \"/\\N_LPxuU\r\n\u0085  ".chars.freeze
+      private_constant :LINE_BREAK, :LIBYAML_ESCAPES
+
+      # Parses every document of text. Returns the documents and, when a
+      # document after the first does not parse, the SyntaxError for it. An
+      # error in the first document is raised: it wins over everything else.
+      #
+      # Psych reads YAML as libyaml does, and yaml.v3 differs in two escapes
+      # of a double-quoted scalar: it knows \' and does not know \/. Which
+      # text is a double-quoted scalar is libyaml's own answer, taken from
+      # its scalar events and from the position of its error, so a quote in
+      # a plain or block scalar is never mistaken for one.
+      def parse_documents(text)
+        check_characters(text)
+        source, handler, failure = parse_events(text)
+        starts = line_starts(source)
+        problems = handler.double_quoted.filter_map do |document, *location|
+          message = escape_problem(source, starts, location)
+          [document, message] if message
         end
-        out
+        first = problems.find { |document, _| document.zero? }
+        raise SyntaxError, first.last if first
+        raise failure if failure && handler.docs.empty?
+
+        later = problems.first
+        [handler.docs, later ? SyntaxError.new(later.last) : failure]
       end
 
-      # Copies one line to out with its double-quoted escapes checked.
-      # Returns the quote still open at the end of the line, and whether the
-      # line opens a block scalar.
-      def scan_escapes(line, quote, out)
-        i = 0
-        while i < line.length
-          ch = line[i]
-          if quote == "'"
-            out << ch
-            if ch == "'" && line[i + 1] == "'"
-              out << "'"
-              i += 1
-            elsif ch == "'"
-              quote = nil
-            end
-          elsif quote == "\""
-            if ch == "\\"
-              i = copy_escape(line, i, out)
-              next
-            end
-            out << ch
-            quote = nil if ch == "\""
-          elsif ch == "#" && (i.zero? || [" ", "\t"].include?(line[i - 1]))
-            out << line[i..]
-            break
-          else
-            quote = ch if ["'", "\""].include?(ch) && scalar_start?(line, i)
-            out << ch
+      # Runs Psych over text. Returns the text as parsed, the handler, and
+      # the error that stopped the parse, if one did. libyaml refuses \',
+      # which yaml.v3 reads as an apostrophe, so each one it stops at is
+      # replaced by the apostrophe and the parse runs again.
+      def parse_events(text)
+        source = text
+        loop do
+          handler = Handler.new
+          begin
+            Psych::Parser.new(handler).parse(source)
+            return [source, handler, nil]
+          rescue SyntaxError => e
+            return [source, handler, e]
+          rescue Psych::SyntaxError => e
+            rewritten = without_apostrophe_escape(source, e)
+            return [source, handler, SyntaxError.new(e.message)] if rewritten.nil?
+
+            source = rewritten
+          rescue Psych::Exception => e
+            return [source, handler, SyntaxError.new(e.message)]
+          end
+        end
+      end
+
+      # The index of the first character of each line.
+      def line_starts(source)
+        starts = [0]
+        source.scan(LINE_BREAK) { starts << Regexp.last_match.end(0) }
+        starts
+      end
+
+      # When libyaml stopped at an escape it does not know, and that escape
+      # is \', returns source with it written as an apostrophe. The error
+      # names the first character of the scalar, one past its opening quote.
+      def without_apostrophe_escape(source, error)
+        return nil unless error.problem == "found unknown escape character"
+
+        start = line_starts(source)[error.line - 1]
+        return nil if start.nil?
+
+        i = start + error.column
+        return nil unless i.positive? && source[i - 1] == "\""
+
+        while i < source.length
+          case source[i]
+          when "\"" then return nil
+          when "\\"
+            following = source[i + 1]
+            return source[0, i] + source[(i + 1)..] if following == "'"
+            return nil unless LIBYAML_ESCAPES.include?(following)
+
+            i += 1
           end
           i += 1
         end
-        [quote, quote.nil? && block_header?(line)]
+        nil
       end
 
-      # Copies the escape that starts at i, and returns the index after it.
-      def copy_escape(line, i, out)
-        nxt = line[i + 1]
-        raise SyntaxError, "unterminated escape in double-quoted scalar" if nxt.nil? && !line.end_with?("\n")
-        raise SyntaxError, "found unknown escape character '/'" if nxt == "/"
+      # The message for an escape yaml.v3 refuses in the double-quoted
+      # scalar at location, or nil. The location is libyaml's: it starts at
+      # the scalar's tag or anchor, when it has one, and ends after the
+      # closing quote.
+      def escape_problem(source, starts, location)
+        from_line, from_column, to_line, to_column = location
+        raw = source[(starts.fetch(from_line) + from_column)...(starts.fetch(to_line) + to_column)]
+        opening = raw.index(/(?<=\A|\s)"/)
+        return nil if opening.nil?
 
-        if nxt == "'"
-          out << "'"
-        else
-          hex = line[i + 2, 4].to_s
-          if nxt == "u" && /\A[0-9a-fA-F]{4}\z/.match?(hex) && hex.to_i(16).between?(0xD800, 0xDFFF)
-            raise SyntaxError, "found invalid Unicode character escape code"
+        i = opening + 1
+        while i < raw.length
+          if raw[i] == "\\"
+            return "found unknown escape character '/'" if raw[i + 1] == "/"
+            return "found invalid Unicode character escape code" if surrogate_escape?(raw, i)
+
+            i += 1
           end
-
-          out << "\\" << nxt.to_s
+          i += 1
         end
-        i + 2
+        nil
       end
 
-      # A tag or an anchor at the end of the text before a scalar. It starts
-      # the line or follows whitespace or a flow indicator.
-      NODE_PROPERTY = /(?:\A|(?<=[\s\[{,]))[!&][^\s\[\]{},]*\z/
-      private_constant :NODE_PROPERTY
-
-      # Whether a quote at index i opens a quoted scalar: it is the first
-      # thing in a value, a sequence entry or a flow collection.
-      def scalar_start?(line, i)
-        before = line[0, i].rstrip
-        # Tags and anchors may stand between the indicator and the scalar.
-        before = before.sub(NODE_PROPERTY, "").rstrip while before.match?(NODE_PROPERTY)
-        return true if before.empty? || before.end_with?("[", "{", ",")
-
-        before.end_with?(":", "-", "?") && before.length < i
-      end
-
-      # Whether the line's value is a block scalar header, such as "key: |" or "- >-".
-      def block_header?(line)
-        code = line.sub(/(\A|\s)#.*\z/m, "").rstrip
-        # Tags and anchors may stand between the indicator and the header.
-        code.match?(/(\A\s*|[:-]\s+)(?:[!&]\S*\s+)*[|>][-+0-9]*\z/)
-      end
-
-      def parse_documents(text)
-        check_characters(text)
-        normalized = preprocess_double_quoted_escapes(text)
-        handler = Handler.new
-        parser = Psych::Parser.new(handler)
-        parser.parse(normalized)
-        handler.docs
-      rescue Psych::Exception => e
-        raise SyntaxError, e.message
+      def surrogate_escape?(raw, i)
+        hex = raw[i + 2, 4].to_s
+        raw[i + 1] == "u" && hex.match?(/\A\h{4}\z/) && hex.to_i(16).between?(0xD800, 0xDFFF)
       end
 
       def short_tag(tag)

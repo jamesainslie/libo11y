@@ -57,10 +57,18 @@ module Libo11y
     raise ArgumentError, "libo11y: start_record needs a block" unless block_given?
 
     record = Record.new
+    with_record(record) { yield record }
+  end
+
+  # Runs the block with record as the current one again, as the Rack
+  # middleware does while a response body is produced.
+  #
+  # @api private
+  def self.with_record(record)
     previous = Thread.current[RECORD_FIBER_KEY]
     Thread.current[RECORD_FIBER_KEY] = record
     begin
-      yield record
+      yield
     ensure
       Thread.current[RECORD_FIBER_KEY] = previous
     end

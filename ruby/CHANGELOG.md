@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The fiber-local keys (`FORCE_EMIT_FIBER_KEY`, `REENTRY_FIBER_KEY`, `RECORD_FIBER_KEY`, `Rack::ROUTE_FIBER_KEY`) are private constants.
 - The derived `service.instance.id` is one random UUID for every handle of a process, as the specification says and as Go now does. A forked child draws its own. 0.2.0 drew one for each handle.
 - `error.type` on `o11y.telemetry.dropped` names the error that failed the signal, such as `IOError`, as in Go. The error in the `ShutdownReport` is still a `Libo11y::ExporterError` and has that error as its `cause`.
+- An entry of the `views` option must name an `:aggregation`, and raises `ArgumentError` without one. The OpenTelemetry Ruby SDK records nothing through a view that names none and writes an empty stream for it.
+- Injected parts that no provider takes are shut down by the handle, once: under `OTEL_SDK_DISABLED=true`, where 0.2.0 never shut them down, and after a start that fails before a provider is built around them.
 - An injected log processor owns the log export path, as an injected span processor owns the trace export path. With `log_processors` set, no OTLP log exporter is built from the environment, and the summary reports `o11y.config.logs=injected`.
 - A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
@@ -71,6 +73,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A view whose name is a pattern, such as `http.server.*`, replaces the built-in view of a duration histogram it matches.
 - `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION` is read from the `env` given and no longer from the process environment under `HERMETIC` or an explicit `env`.
 - `Libo11y.shutdown_on_signals` takes one signal name as well as a list.
+- A view's `attribute_keys`, which the SDK adds to every measurement after the meter has classified it, could put a secret or PII key on a data point. They are classified, from the `views` option and from `add_view` on the handle's meter provider.
+- A view replaces the built-in view of a duration histogram only when it selects that histogram by the SDK's own rules: name, kind, unit, and the meter's name and version. A view scoped to another meter no longer removed the built-in boundaries.
+- A Rack response body that is produced while it is sent runs in the request's context: its logs name the server span, and it sees the caller's baggage and the request's `Libo11y.current_record`.
+- One injected log processor whose shutdown raises no longer keeps the processors after it from being shut down. Each processor of a shutdown or a flush gets the time that is left, and its error is in the report.
+- An `o11y.telemetry.dropped` event is not handed to a further sink once the shutdown's deadline has passed. 0.2.0 went on to the remaining sinks after `shutdown` had returned.
+- The registry YAML reader takes libyaml's own word for what is a double-quoted scalar, so a quote after a comma or a bracket inside a plain scalar is plain text. A problem in the first document is reported before a later document that does not parse, as the conformance contract says.
+- The Ruby generator refuses a registry name that would generate one of its own constants, such as an event named `o11y.name_key` and `EVENT_NAME_KEY`.
 - One injected span processor that raises no longer keeps the others from seeing the span. An `Interrupt` while the globals are installed puts back the ones already replaced.
 
 ### Added
