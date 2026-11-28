@@ -550,3 +550,19 @@ def test_detached_sdk_scoped_capture_and_start_linked_work_without_globals() -> 
         assert job.links[0].context.span_id == orig_sc.span_id
     finally:
         propagate.set_global_textmap(prev)
+
+
+def test_zero_carrier_with_baggage_does_not_restore_baggage() -> None:
+    zero = detached.Carrier(traceparent="", baggage="tenant=acme")
+    assert zero.is_zero()
+    assert zero.to_text() == ""
+
+    base = Context()
+    assert detached.restore_baggage(zero, ctx=base) is base
+    assert baggage.get_all(detached.restore_baggage(zero, ctx=base)) == {}
+
+    with start_recorder(service_name="zero-carrier-bag") as rec:
+        with detached.start_linked(zero, "unlinked-job", ctx=base, telemetry=rec.telemetry):
+            assert baggage.get_all() == {}
+        (span,) = rec.spans()
+        assert span.links == ()

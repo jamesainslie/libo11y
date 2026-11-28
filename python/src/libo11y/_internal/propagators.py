@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import importlib
+import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.metadata import entry_points
+from types import ModuleType
+from typing import Any, cast
 
 from opentelemetry import baggage
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
@@ -167,3 +172,59 @@ def build_propagator(
     """
     selected, fields = _select(propagators, env)
     return BuiltPropagator(BaggageEgressFilterPropagator(selected, allow=baggage_allow), fields)
+
+
+_PROPAGATE_IMPORT_LOCK = threading.Lock()
+
+
+def _load_propagate_module(*, allow_env_bypass: bool = False) -> ModuleType:
+    """Import ``opentelemetry.propagate`` on demand.
+
+    OpenTelemetry Python loads ``OTEL_PROPAGATORS`` at import time and raises
+    ``ValueError`` on an unknown entry. Deferring the import keeps package
+    import, CLI commands, hermetic ``init()``, and explicit ``propagators=``
+    working under an invalid ambient ``OTEL_PROPAGATORS``.
+    """
+    existing = sys.modules.get("opentelemetry.propagate")
+    if existing is not None:
+        return existing
+    with _PROPAGATE_IMPORT_LOCK:
+        existing = sys.modules.get("opentelemetry.propagate")
+        if existing is not None:
+            return existing
+        try:
+            return importlib.import_module("opentelemetry.propagate")
+        except ValueError as exc:
+            if not allow_env_bypass:
+                raise UnknownPropagator(f"o11y: loading global propagator: {exc}") from exc
+            # setup() already resolved its own propagator (for example via
+            # env=HERMETIC or explicit propagators=). Bootstrap the upstream
+            # module without touching os.environ by temporarily pointing its
+            # env-var name constant at an unset key, then overwrite the global.
+            otel_env: Any = importlib.import_module("opentelemetry.environment_variables")
+            orig_key: object = getattr(otel_env, "OTEL_PROPAGATORS", ENV_PROPAGATORS)
+            otel_env.OTEL_PROPAGATORS = ""
+            try:
+                return importlib.import_module("opentelemetry.propagate")
+            finally:
+                otel_env.OTEL_PROPAGATORS = orig_key
+
+
+def get_global_propagator() -> TextMapPropagator:
+    """Return OpenTelemetry's global TextMapPropagator, raising UnknownPropagator on bad env."""
+    mod = _load_propagate_module(allow_env_bypass=False)
+    return cast(TextMapPropagator, mod.get_global_textmap())
+
+
+def set_global_propagator(propagator: TextMapPropagator) -> None:
+    """Install propagator as OpenTelemetry's global TextMapPropagator."""
+    mod = _load_propagate_module(allow_env_bypass=True)
+    mod.set_global_textmap(propagator)
+
+
+def swap_global_propagator(propagator: TextMapPropagator) -> TextMapPropagator:
+    """Install propagator as the global TextMapPropagator and return the previous one."""
+    mod = _load_propagate_module(allow_env_bypass=True)
+    prev = cast(TextMapPropagator, mod.get_global_textmap())
+    mod.set_global_textmap(propagator)
+    return prev

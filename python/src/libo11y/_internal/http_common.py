@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit, urlunsplit
 
-from opentelemetry import metrics, propagate, trace
+from opentelemetry import metrics, trace
 from opentelemetry.context import Context
 from opentelemetry.metrics import Histogram, MeterProvider
 from opentelemetry.propagators.textmap import Getter, Setter, TextMapPropagator
@@ -27,6 +27,7 @@ from opentelemetry.trace import (
 from opentelemetry.util.types import AttributeValue
 
 from libo11y._internal.logging_handler import default_error_handler
+from libo11y._internal.propagators import get_global_propagator
 from libo11y.record import Record
 from libo11y.spec import ATTR_DURATION, ATTR_OUTCOME, EVENT_REQUEST_SUMMARY, Outcome
 
@@ -362,7 +363,7 @@ class InstrumentResolver:
         return HTTPInstruments(
             tracer=cached.tracer,
             duration=cached.duration,
-            propagator=propagate.get_global_textmap(),
+            propagator=get_global_propagator(),
         )
 
     def _histogram(self, meter_provider: MeterProvider) -> Histogram:

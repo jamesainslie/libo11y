@@ -346,8 +346,14 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           got="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' python/pyproject.toml | head -n 1)"
-          if [[ "$got" != "$VERSION" ]]; then
-            echo "::error::python/pyproject.toml is at version ${got:-unset}, not $VERSION"
+          if [[ -z "$got" ]]; then
+            echo "::error::python/pyproject.toml is missing a version"
+            exit 1
+          fi
+          got_pep440="$(scripts/python-release-check.sh --pep440 "$got")"
+          want_pep440="$(scripts/python-release-check.sh --pep440 "$VERSION")"
+          if [[ "$got_pep440" != "$want_pep440" ]]; then
+            echo "::error::python/pyproject.toml is at version ${got} (PEP 440: ${got_pep440}), not $VERSION (PEP 440: ${want_pep440})"
             exit 1
           fi
       - name: Check the Python changelog has release notes
@@ -1430,14 +1436,15 @@ jobs:
           python-version: "3.13"
       - name: Wait for PyPI to serve libo11y at the released version
         run: |
+          pep440="$(scripts/python-release-check.sh --pep440 "$VERSION")"
           for attempt in $(seq 1 20); do
-            if curl -fsS "https://pypi.org/pypi/libo11y/${VERSION}/json" >/dev/null 2>&1; then
+            if curl -fsS "https://pypi.org/pypi/libo11y/${pep440}/json" >/dev/null 2>&1; then
               exit 0
             fi
-            echo "attempt $attempt: PyPI does not serve libo11y $VERSION yet" >&2
+            echo "attempt $attempt: PyPI does not serve libo11y $pep440 yet" >&2
             sleep 30
           done
-          echo "::error::PyPI did not serve libo11y $VERSION"
+          echo "::error::PyPI did not serve libo11y $pep440"
           exit 1
       - name: Install from PyPI into a fresh venv and run consumer smoke test
         run: scripts/python-release-check.sh "v$VERSION" --from-pypi

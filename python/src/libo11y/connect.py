@@ -15,7 +15,7 @@ from connectrpc.errors import ConnectError
 from connectrpc.interceptor import MetadataInterceptor, MetadataInterceptorSync
 from connectrpc.method import StreamType
 from connectrpc.request import RequestContext
-from opentelemetry import context, metrics, propagate, trace
+from opentelemetry import context, metrics, trace
 from opentelemetry.context import Context
 from opentelemetry.metrics import Histogram, MeterProvider
 from opentelemetry.propagators.textmap import TextMapPropagator
@@ -37,6 +37,7 @@ from libo11y._internal.http_common import (
     HTTP_DURATION_BUCKETS,
     error_type_for_exception,
 )
+from libo11y._internal.propagators import get_global_propagator
 from libo11y.record import Record, start_record
 from libo11y.spec import ATTR_DURATION, ATTR_OUTCOME, EVENT_REQUEST_SUMMARY, Outcome
 
@@ -125,7 +126,7 @@ class _InstrumentSource:
     def propagator(self) -> TextMapPropagator:
         if self._telemetry is not None:
             return self._telemetry.propagator
-        return propagate.get_global_textmap()
+        return get_global_propagator()
 
 
 def _server_address_attributes(address: str | None) -> dict[str, AttributeValue]:
