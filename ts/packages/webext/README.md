@@ -200,7 +200,8 @@ with the listener's result. It rejects with the listener's error message,
 or when no traced listener answered. `onMessage` runs the listener inside
 the sender's context, so spans it starts are children of the sender's
 active span. A returned promise is awaited, and its value is the reply.
-`onMessage` returns a function that removes the listener.
+`onMessage` returns a function that removes the listener. Shutting down
+either handle removes its remaining traced listeners.
 
 Payloads cross `chrome.runtime.sendMessage`, so they must survive the
 browser's JSON serialization of runtime messages.

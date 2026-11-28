@@ -110,7 +110,9 @@ export type CollectorName = "views" | "actions" | "errors" | "vitals" | "resourc
 export const CONFIG_STORAGE_KEY = "libo11y.rum.config";
 
 // @public
-export type ConfigCacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+export type ConfigCacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem"> & {
+    flush?(): Promise<void>;
+};
 
 // @public (undocumented)
 export function createBreadcrumbs(max?: number): Breadcrumbs;
@@ -727,6 +729,7 @@ export interface SessionState {
 export interface SessionStore {
     // (undocumented)
     close(): void;
+    flush?(): Promise<void>;
     load(): Promise<SessionState | undefined>;
     onChange(listener: (state: SessionState | undefined) => void): () => void;
     save(state: SessionState | undefined): void;

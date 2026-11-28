@@ -84,7 +84,7 @@ export interface RumSettings {
 }
 
 /**
- * What a context limits the collectors to (R3f). Unset fields limit nothing. setupRumExtension sets
+ * What a context limits the collectors to. Unset fields limit nothing. setupRumExtension sets
  * them in a content script, whose document is the host page's.
  */
 export interface RumScope {

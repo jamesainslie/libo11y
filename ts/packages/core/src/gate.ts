@@ -4,7 +4,12 @@
  * pipelines share.
  */
 import type { LogRecordProcessor } from "@opentelemetry/sdk-logs";
-import { type Sampler, SamplingDecision, type SpanProcessor } from "@opentelemetry/sdk-trace";
+import {
+  type ReadableSpan,
+  type Sampler,
+  SamplingDecision,
+  type SpanProcessor,
+} from "@opentelemetry/sdk-trace";
 import type { RecordingGate } from "./platform.ts";
 
 /**
@@ -41,18 +46,27 @@ export function gatedLogRecordProcessor(inner: LogRecordProcessor, gate: Recordi
 }
 
 /**
- * A span processor that drops every span ending while the gate is closed, so a span started under
- * consent and ended after revocation is neither buffered nor exported, as the log processor drops
- * records. onStart, onEnding, flush and shutdown always reach inner.
+ * A span processor that forwards ended spans only when they started under the current grant.
+ * onStart, onEnding, flush and shutdown always reach inner.
  */
 export function gatedSpanProcessor(inner: SpanProcessor, gate: RecordingGate): SpanProcessor {
+  let activeSpans = new WeakSet<ReadableSpan>();
+  const unsubscribe = gate.subscribe((recording) => {
+    if (!recording) activeSpans = new WeakSet();
+  });
   const processor: SpanProcessor = {
-    onStart: (span, ctx) => inner.onStart(span, ctx),
+    onStart(span, ctx) {
+      if (gate.recording()) activeSpans.add(span);
+      inner.onStart(span, ctx);
+    },
     onEnd(span) {
-      if (gate.recording()) inner.onEnd(span);
+      if (gate.recording() && activeSpans.delete(span)) inner.onEnd(span);
     },
     forceFlush: () => inner.forceFlush(),
-    shutdown: () => inner.shutdown(),
+    shutdown() {
+      unsubscribe();
+      return inner.shutdown();
+    },
   };
   if (inner.onEnding !== undefined) {
     const onEnding = inner.onEnding.bind(inner);

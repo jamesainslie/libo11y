@@ -225,10 +225,11 @@ test("setupWith writes the canary to the console at once and defers its OTLP leg
     gate.set(true);
     await t.forceFlush();
     assert.equal(canaries(logBodies()), 1, "sent once");
-    assert.equal(gate.listeners(), 0, "the canary stops listening after the first open");
+    assert.equal(gate.listeners(), 1, "only the span processor listens after the first open");
   } finally {
     await t.shutdown();
   }
+  assert.equal(gate.listeners(), 0);
 });
 
 test("setupWith with the gate open at setup sends the canary once, at once", async () => {
@@ -252,7 +253,7 @@ test("shutdown stops waiting for the gate to open", async () => {
   const { platform } = rig(gate);
   const t = await setupWith(OPTIONS, platform);
   try {
-    assert.equal(gate.listeners(), 1);
+    assert.equal(gate.listeners(), 2, "the canary and span processor are listening");
   } finally {
     await t.shutdown();
   }
@@ -265,13 +266,14 @@ test("startupSummary false defers nothing", async () => {
   const { platform, logBodies } = rig(gate);
   const t = await setupWith({ ...OPTIONS, startupSummary: false }, platform);
   try {
-    assert.equal(gate.listeners(), 0);
+    assert.equal(gate.listeners(), 1, "only the span processor is listening");
     gate.set(true);
     await t.forceFlush();
     assert.equal(canaries(logBodies()), 0);
   } finally {
     await t.shutdown();
   }
+  assert.equal(gate.listeners(), 0);
 });
 
 test("a span that ends after the gate closed is neither buffered nor exported, even after a re-open", async () => {

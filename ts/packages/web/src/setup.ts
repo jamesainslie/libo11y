@@ -169,7 +169,7 @@ export async function setupWithDeps(
     endpoints = deps.resolveEndpoints(options, options.hermetic === true);
     const transport = deps.createHttpTransport(transportOptions(options, endpoints));
 
-    // The send mode follows visibility (decision 7). pagehide also counts as hidden until
+    // The send mode follows visibility. pagehide also counts as hidden until
     // pageshow, for browsers that fire it while the document still reports visible.
     const doc = deps.document;
     const win = deps.window;
