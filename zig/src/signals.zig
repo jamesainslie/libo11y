@@ -141,17 +141,19 @@ fn disarm(signals: []const std.posix.SIG) void {
     signal_pipe_write_fd.store(-1, .release);
 }
 
-/// Returns once the handler has seen a signal. With a pipe it blocks on a
-/// read. Without one it polls the flag the handler sets, and also returns
-/// when the calling task is canceled.
+/// Returns once the handler has seen a signal, or once the calling task is
+/// canceled, as Go's helper returns when its context ends. With a pipe it
+/// waits on a read through `io`, which cancellation interrupts. Without one
+/// it polls the flag the handler sets.
 fn waitForSignal(io: Io, read_fd: ?std.posix.fd_t) void {
     if (read_fd) |fd| {
-        var buf: [1]u8 = undefined;
-        while (true) {
-            const rc = std.posix.system.read(fd, &buf, 1);
-            if (std.posix.errno(rc) == .INTR) continue;
-            return;
-        }
+        const pipe_end: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        var byte: [1]u8 = undefined;
+        var buffers = [_][]u8{&byte};
+        // Any outcome ends the wait: a byte from the handler, cancellation,
+        // or a read error, after which nothing more would arrive.
+        _ = pipe_end.readStreaming(io, &buffers) catch {};
+        return;
     }
     while (!signal_seen.load(.acquire)) {
         io.sleep(poll_interval, .awake) catch return;
@@ -162,9 +164,14 @@ fn waitForSignal(io: Io, read_fd: ?std.posix.fd_t) void {
 /// restores default signal handling (`SIG.DFL`), runs `options.before_shutdown`
 /// (if set), and shuts down `telemetry` under one shared deadline.
 ///
+/// The wait also ends when the calling task is canceled. The shutdown then
+/// runs as it does after a signal, as Go's helper shuts down when its
+/// context ends.
+///
 /// POSIX only: calling it for a Windows target is a compile error. One call
 /// may be active per process at a time. A signal in `options.signals` that
-/// cannot be caught, such as SIGKILL, is skipped. When the process has no
+/// cannot be caught, such as SIGKILL, is skipped. With no signal that can
+/// be caught, only cancellation ends the wait. When the process has no
 /// file descriptor left for the self-pipe, the wait polls instead, so a
 /// signal is still seen within 20 ms.
 pub fn shutdownOnSignals(io: Io, telemetry: anytype, options: Options) @TypeOf(telemetry.shutdownBy(undefined)) {
@@ -321,4 +328,26 @@ test "without a pipe the wait still returns once a signal arrives" {
     try std.posix.raise(.USR1);
     waitForSignal(testing.io, null);
     try testing.expect(signal_seen.load(.acquire));
+}
+
+test "canceling the task ends the wait for a signal" {
+    if (builtin.os.tag == .windows) return;
+
+    const pipe = Pipe.open() orelse return error.SkipZigTest;
+    defer pipe.close();
+    _ = arm(pipe.write, &.{.USR1}, null);
+    defer disarm(&.{.USR1});
+
+    // No signal arrives. As Go's helper returns when its context ends, the
+    // wait returns when its task is canceled.
+    var entered: Io.Event = .unset;
+    var waiter = try testing.io.concurrent(struct {
+        fn run(read_fd: std.posix.fd_t, started: *Io.Event) void {
+            started.set(testing.io);
+            waitForSignal(testing.io, read_fd);
+        }
+    }.run, .{ pipe.read, &entered });
+    try entered.wait(testing.io);
+    waiter.cancel(testing.io);
+    try testing.expect(!signal_seen.load(.acquire));
 }

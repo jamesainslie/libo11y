@@ -5,6 +5,13 @@
 //! and the libo11y logger's attribute walk so protected forms render
 //! identically across every surface. Unknown comptime tags on `Struct(T)` are
 //! a `@compileError`.
+//!
+//! Format a wrapper with `{f}`, which calls its `format` method:
+//! `try w.print("{f}", .{secret})`. `{any}` is Zig's structural formatter.
+//! It prints the fields of any value, a wrapper's included, and no type can
+//! opt out of it. The same holds for a wrapper inside a container that is
+//! itself printed with `{any}`. Use `{f}` on the wrapper, or put the
+//! container in `Struct(T)` and print that with `{f}`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
