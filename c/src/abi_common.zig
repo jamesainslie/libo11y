@@ -60,6 +60,13 @@ pub fn abiFingerprint() u64 {
             @offsetOf(o11y.Telemetry, "tracer_provider"),
             @offsetOf(o11y.Telemetry, "logger_provider"),
             @offsetOf(o11y.Telemetry, "log_pipeline"),
+            @sizeOf(o11y.Meter),
+            @alignOf(o11y.Meter),
+            @offsetOf(o11y.Meter, "provider"),
+            @offsetOf(o11y.Meter, "scope"),
+            @sizeOf(o11y.MeterProvider),
+            @alignOf(o11y.MeterProvider),
+            @offsetOf(o11y.MeterProvider, "is_shutdown"),
             @sizeOf(o11y.SpanData),
             @alignOf(o11y.SpanData),
             @sizeOf(o11y.Context),
@@ -363,19 +370,86 @@ pub fn convertAttrs(arena: Allocator, raw: ?[*]const c.Attr, len: usize) Allocat
     return out.items;
 }
 
+pub fn convertAttrsStrict(
+    arena: Allocator,
+    raw: ?[*]const c.Attr,
+    len: usize,
+    diag_out: ?*c.Diagnostic,
+) OptionError![]o11y.Attribute {
+    if (len == 0) return &.{};
+    const ptr = raw orelse return invalidOption(diag_out, "resource_attributes pointer must not be null when resource_attributes_len > 0");
+    const slice = ptr[0..len];
+    var out = try std.ArrayList(o11y.Attribute).initCapacity(arena, len);
+    for (slice) |a| {
+        const key = rt.cStrOrEmpty(a.key);
+        const val: o11y.AttributeValue = switch (a.kind) {
+            .string => .{ .string = try arena.dupe(u8, rt.cStrOrEmpty(a.value.str_val)) },
+            .bool => .{ .bool = a.value.bool_val },
+            .int => .{ .int = a.value.int_val },
+            .double => .{ .double = a.value.double_val },
+            .string_array => blk: {
+                const n = a.value.str_array.len;
+                if (n > 0 and a.value.str_array.items == null) {
+                    return invalidOption(diag_out, "resource attribute string_array items pointer must not be null when len > 0");
+                }
+                if (n == 0) break :blk .{ .string_array = &.{} };
+                const items = a.value.str_array.items.?[0..n];
+                const duped = try arena.alloc([]const u8, n);
+                for (items, duped) |src, *dst| {
+                    dst.* = try arena.dupe(u8, rt.cStrOrEmpty(src));
+                }
+                break :blk .{ .string_array = duped };
+            },
+            .bool_array => blk: {
+                const n = a.value.bool_array.len;
+                if (n > 0 and a.value.bool_array.items == null) {
+                    return invalidOption(diag_out, "resource attribute bool_array items pointer must not be null when len > 0");
+                }
+                if (n == 0) break :blk .{ .bool_array = &.{} };
+                break :blk .{ .bool_array = try arena.dupe(bool, a.value.bool_array.items.?[0..n]) };
+            },
+            .int_array => blk: {
+                const n = a.value.int_array.len;
+                if (n > 0 and a.value.int_array.items == null) {
+                    return invalidOption(diag_out, "resource attribute int_array items pointer must not be null when len > 0");
+                }
+                if (n == 0) break :blk .{ .int_array = &.{} };
+                break :blk .{ .int_array = try arena.dupe(i64, a.value.int_array.items.?[0..n]) };
+            },
+            .double_array => blk: {
+                const n = a.value.double_array.len;
+                if (n > 0 and a.value.double_array.items == null) {
+                    return invalidOption(diag_out, "resource attribute double_array items pointer must not be null when len > 0");
+                }
+                if (n == 0) break :blk .{ .double_array = &.{} };
+                break :blk .{ .double_array = try arena.dupe(f64, a.value.double_array.items.?[0..n]) };
+            },
+            _ => return invalidOption(diag_out, "unknown resource attribute kind"),
+        };
+        out.appendAssumeCapacity(.{ .key = try arena.dupe(u8, key), .value = val });
+    }
+    return out.items;
+}
+
 pub const composite_walk_budget: usize = o11y.pii.walk_budget;
+
+pub const WalkAncestor = struct {
+    kind: c.LogValueKind,
+    addr: usize,
+    len: usize,
+};
 
 pub const WalkState = struct {
     remaining: usize,
-    ancestors: [o11y.pii.max_depth + 2]usize = undefined,
+    ancestors: [o11y.pii.max_depth + 2]WalkAncestor = undefined,
     ancestor_len: usize = 0,
 
-    pub fn enter(self: *WalkState, addr: usize) bool {
+    pub fn enter(self: *WalkState, kind: c.LogValueKind, addr: usize, len: usize) bool {
         for (self.ancestors[0..self.ancestor_len]) |seen| {
-            if (seen == addr) return false;
+            if (seen.kind == kind and seen.addr == addr and seen.len == len) return false;
         }
         if (self.ancestor_len >= self.ancestors.len) return false;
-        self.ancestors[self.ancestor_len] = addr;
+        self.ancestors[self.ancestor_len] = .{ .kind = kind, .addr = addr, .len = len };
         self.ancestor_len += 1;
         return true;
     }
@@ -411,7 +485,7 @@ pub fn convertLogValueBounded(arena: Allocator, v: c.LogValue, depth: usize, wal
             if (depth >= o11y.pii.max_depth) break :blk null;
             const av = v.value.array_val;
             if (av.len == 0 or av.items == null) break :blk .{ .array = &.{} };
-            if (!walk.enter(@intFromPtr(av.items.?))) break :blk null;
+            if (!walk.enter(.array, @intFromPtr(av.items.?), av.len)) break :blk null;
             defer walk.leave();
             var kept: std.ArrayList(o11y.LogValue) = .empty;
             for (av.items.?[0..av.len]) |item| {
@@ -428,7 +502,7 @@ pub fn convertLogValueBounded(arena: Allocator, v: c.LogValue, depth: usize, wal
             if (depth >= o11y.pii.max_depth) break :blk null;
             const mv = v.value.map_val;
             if (mv.len == 0 or mv.items == null) break :blk .{ .map = &.{} };
-            if (!walk.enter(@intFromPtr(mv.items.?))) break :blk null;
+            if (!walk.enter(.map, @intFromPtr(mv.items.?), mv.len)) break :blk null;
             defer walk.leave();
             var kept: std.ArrayList(o11y.LogAttribute) = .empty;
             for (mv.items.?[0..mv.len]) |src| {
@@ -485,7 +559,7 @@ pub fn convertLogValueStrict(
             if (av.len > 0 and av.items == null) return error.InvalidArgument;
             if (av.len == 0) break :blk .{ .array = &.{} };
             if (av.len > walk.remaining) return error.InvalidArgument;
-            if (!walk.enter(@intFromPtr(av.items.?))) return error.InvalidArgument;
+            if (!walk.enter(.array, @intFromPtr(av.items.?), av.len)) return error.InvalidArgument;
             defer walk.leave();
             const out = try arena.alloc(o11y.LogValue, av.len);
             for (av.items.?[0..av.len], out) |item, *dst| {
@@ -499,7 +573,7 @@ pub fn convertLogValueStrict(
             if (mv.len > 0 and mv.items == null) return error.InvalidArgument;
             if (mv.len == 0) break :blk .{ .map = &.{} };
             if (mv.len > walk.remaining) return error.InvalidArgument;
-            if (!walk.enter(@intFromPtr(mv.items.?))) return error.InvalidArgument;
+            if (!walk.enter(.map, @intFromPtr(mv.items.?), mv.len)) return error.InvalidArgument;
             defer walk.leave();
             const out = try arena.alloc(o11y.LogAttribute, mv.len);
             for (mv.items.?[0..mv.len], out) |src, *dst| {

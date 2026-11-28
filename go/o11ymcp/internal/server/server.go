@@ -15,7 +15,9 @@ import (
 	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/docs"
 	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/doctor"
 	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/platforms"
+	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/probe"
 	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/registry"
+	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/symbolicate"
 	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/validate"
 )
 
@@ -425,6 +427,38 @@ func (h *handlers) registerLocalTools(s *mcp.Server) {
 			return nil, doctor.Report{}, err
 		}
 		out, err := checkResponseSize(rep, h.opts.MaxResponseBytes)
+		return nil, out, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "symbolicate",
+		Description: "Map a minified JavaScript stack trace to original source frames using a local directory of .map files or a gateway filesystem source map store.",
+		Annotations: readOnlyAnnotations("Symbolicate Stack"),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in symbolicate.Request) (*mcp.CallToolResult, symbolicate.Result, error) {
+		res, err := symbolicate.Run(ctx, in)
+		if err != nil {
+			return nil, symbolicate.Result{}, err
+		}
+		out, err := checkResponseSize(res, h.opts.MaxResponseBytes)
+		return nil, out, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "gateway_probe",
+		Description: "Repeat the RUM gateway smoke test against a URL: allowed config returns 200 with an ETag, a foreign origin returns 403, and an unknown service returns 403.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Gateway Probe",
+			ReadOnlyHint:    true,
+			IdempotentHint:  true,
+			DestructiveHint: boolPtr(false),
+			OpenWorldHint:   boolPtr(true),
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in probe.Request) (*mcp.CallToolResult, probe.Result, error) {
+		res, err := probe.Run(ctx, in)
+		if err != nil {
+			return nil, probe.Result{}, err
+		}
+		out, err := checkResponseSize(res, h.opts.MaxResponseBytes)
 		return nil, out, err
 	})
 }

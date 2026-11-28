@@ -1,5 +1,5 @@
 /**
- * Session sampling (design D4). The decision is a hash of session.id, so every tab of a session,
+ * Session sampling. The decision is a hash of session.id, so every tab of a session,
  * and every client language, agrees: kept when fnv1a32(utf8(id)) / 2^32 < rate.
  */
 const encoder = new TextEncoder();
