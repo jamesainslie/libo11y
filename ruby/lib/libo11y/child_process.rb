@@ -4,7 +4,9 @@ require "opentelemetry"
 
 module Libo11y
   # Child-process environment and framed-map propagation (TRACEPARENT/TRACESTATE only; never baggage).
-  module Proc
+  # Go names its package o11yproc. The Ruby name is not Proc, which inside
+  # this namespace would hide Ruby's own Proc.
+  module ChildProcess
     TRACEPARENT_ENV = "TRACEPARENT"
     TRACESTATE_ENV = "TRACESTATE"
 

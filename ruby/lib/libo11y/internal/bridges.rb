@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "timeout"
 require "opentelemetry/sdk"
 require "opentelemetry-metrics-sdk"
 require "opentelemetry-logs-sdk"
@@ -70,9 +71,11 @@ module Libo11y
 
         def export(data, timeout: nil)
           result = @inner.export(data, timeout: timeout)
-          unless result == SUCCESS
-            outcome = result == TIMEOUT ? "timed out" : "failed"
-            @failures.record(ExporterError.new("the #{@signal} export #{outcome}"))
+          if result == TIMEOUT
+            # Named as a timeout, so that error.type tells it from a rejection.
+            @failures.record(Timeout::Error.new("the #{@signal} export timed out"))
+          elsif result != SUCCESS
+            @failures.record(ExporterError.new("the #{@signal} export failed"))
           end
           result
         rescue StandardError => e

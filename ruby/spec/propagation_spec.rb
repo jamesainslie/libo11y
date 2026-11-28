@@ -164,7 +164,7 @@ RSpec.describe "Propagation beyond a request" do
     end
   end
 
-  describe Libo11y::Proc do
+  describe Libo11y::ChildProcess do
     it "gives a child process the current trace and no stale trace state" do
       Libo11y::Testing.start_recorder do |rec|
         stale = { "TRACEPARENT" => "00-11111111111111111111111111111111-2222222222222222-01", "TRACESTATE" => "stale=1" }

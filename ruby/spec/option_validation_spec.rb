@@ -135,6 +135,7 @@ RSpec.describe "Option validation" do
     it "samples everything for an argument that is not a ratio, as the OpenTelemetry Go SDK does" do
       %w[abc 1.5 -0.1].each do |arg|
         expect(sampled("OTEL_TRACES_SAMPLER" => "traceidratio", "OTEL_TRACES_SAMPLER_ARG" => arg)).to eq(1), arg
+        expect(otel_log).to include("OTEL_TRACES_SAMPLER_ARG=#{arg.inspect} is not a ratio")
       end
     end
 

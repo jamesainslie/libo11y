@@ -235,8 +235,10 @@ module Libo11y
         )
       end
 
-      # A count limit: the first of the named variables that holds a
-      # positive integer, else the OpenTelemetry default of 128.
+      # A count limit: the first of the named variables that is set, when
+      # it holds a positive integer, else the OpenTelemetry default of 128.
+      # A first variable that holds anything else does not fall through to
+      # the next, as in the OpenTelemetry Go SDK.
       def count_limit(env_map, *names)
         count = Integer(value(env_map, *names) || "", 10)
         count.positive? ? count : 128

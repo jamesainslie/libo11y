@@ -121,6 +121,9 @@ RSpec.describe "The libo11y logger as a Logger" do
 
       expect(rec.logs.map(&:body)).to eq(%w[odd plain])
       expect(rec.logs.first.attributes).to include("k" => 1)
+      # Ruby ranks UNKNOWN above FATAL and prints it as ANY.
+      expect(rec.logs.map { |record| [record.severity_number, record.severity_text] }.uniq).to eq([[21, "ANY"]])
+      expect(rec.console_records.map { |record| record["level"] }.uniq).to eq(["ANY"])
     end
   end
 

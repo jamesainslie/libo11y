@@ -44,7 +44,7 @@ The Rust columns describe the eleven-crate `rust/` workspace (`rust/v0.1.0`:
 Ruby (`ruby/`, `ruby/v0.2.0`) targets Ruby 3.3+ over
 OpenTelemetry Ruby (`opentelemetry-sdk`, `opentelemetry-metrics-sdk`,
 `opentelemetry-logs-sdk`), shipping Rack, `Net::HTTP`, DB, `Detached`,
-`Proc`, `Redact`, `exe/libo11y`, and `Libo11y::Testing` (`Recorder` and
+`ChildProcess`, `Redact`, `exe/libo11y`, and `Libo11y::Testing` (`Recorder` and
 `OtlpHttpReceiver`). The "Ruby status" section lists its capabilities row
 by row. .NET (`dotnet/`, `dotnet/v0.1.0`)
 targets .NET 10 over `OpenTelemetry` 1.21.0 (`Activity`, `Meter`, `ILogger`),
@@ -224,7 +224,7 @@ are the capabilities of the matrix above, in the same order.
 | Middleware: Connect RPC | excluded | no Connect RPC implementation exists for Ruby |
 | Database client instrumentation | idiom | `Libo11y::DB::Client#execute(sql) { ... }` wraps one call of any driver: parent-gated client spans, `db.client.operation.duration` with exemplars, and sanitized `db.query.text` for `postgresql`, `sqlite`, `mysql` and `mariadb` with the lexer of `go/o11ysql`, which records no text for a statement whose literal or comment boundaries depend on a server setting or version. No pool metrics |
 | Detached work (jobs, queues) | full | `Libo11y::Detached`: `Carrier` with Go's text form (at most 32 KiB, egress-filtered baggage), `capture`, `restore_baggage`, and `start_linked`, which starts a linked root span and merges the carrier's baggage |
-| Child-process and framed-socket propagation | full | `Libo11y::Proc`: `child_env` and `extract_env` for `TRACEPARENT`/`TRACESTATE` (never baggage), and `inject_frame`/`extract_frame` over Hashes |
+| Child-process and framed-socket propagation | full | `Libo11y::ChildProcess`: `child_env` and `extract_env` for `TRACEPARENT`/`TRACESTATE` (never baggage), and `inject_frame`/`extract_frame` over Hashes |
 | Application attribute registry at runtime | full | the `app_registries` option (a path, YAML text or a compiled registry): strict YAML parser and Go-compatible validator passing all 46 conformance cases, keys classified like spec keys on every signal. Sensitivity only, not cardinality |
 | Ignore lists for noise endpoints | full | `ignore_paths` patterns on the Rack middleware, matched like Go `path.Match` against the decoded path, and `filter` |
 | Resource: host/process detectors | full | telemetry SDK, `process.runtime.*` (`ruby`) and `host.name`. Never the command line, the pid or `host.id` |

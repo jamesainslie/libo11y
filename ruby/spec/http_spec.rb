@@ -410,3 +410,31 @@ RSpec.describe "A Rack response body" do
     end
   end
 end
+
+RSpec.describe "The route of a Rack request" do
+  def served(rec, env)
+    Libo11y::Rack::Middleware.new(lambda { |_env|
+      [200, {}, []]
+    }, telemetry: rec.telemetry).call({ "REQUEST_METHOD" => "GET", "PATH_INFO" => "/orders/7" }.merge(env))
+    rec.spans.last
+  end
+
+  it "is the template Rails gives, without its optional format" do
+    Libo11y::Testing.start_recorder do |rec|
+      span = served(rec, "action_dispatch.route_uri_pattern" => "/orders/:id(.:format)")
+
+      expect(span.name).to eq("GET /orders/:id")
+      expect(span.attributes["http.route"]).to eq("/orders/:id")
+      expect(served(rec, "action_dispatch.route_uri_pattern" => "/files/*path").attributes["http.route"]).to eq("/files/*path")
+    end
+  end
+
+  it "is the template Sinatra gives, without the method before it" do
+    Libo11y::Testing.start_recorder do |rec|
+      span = served(rec, "sinatra.route" => "GET /orders/:id")
+
+      expect(span.name).to eq("GET /orders/:id")
+      expect(span.attributes["http.route"]).to eq("/orders/:id")
+    end
+  end
+end

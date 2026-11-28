@@ -44,7 +44,8 @@ module Libo11y
         ::Logger::WARN => [13, "WARN"],
         ::Logger::ERROR => [17, "ERROR"],
         ::Logger::FATAL => [21, "FATAL"],
-        ::Logger::UNKNOWN => [9, "INFO"]
+        # Ruby ranks UNKNOWN above FATAL and prints it as ANY.
+        ::Logger::UNKNOWN => [21, "ANY"]
       }.freeze
 
       def initialize(

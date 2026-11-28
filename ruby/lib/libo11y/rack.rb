@@ -350,8 +350,10 @@ module Libo11y
       def resolve_route(env)
         return @route_fn.call(env) if @route_fn.respond_to?(:call)
 
-        # Sinatra and Rails
-        env["sinatra.route"]&.split(" ", 2)&.last || env["action_dispatch.route_uri_pattern"]
+        # Sinatra gives "GET /orders/:id". Rails gives "/orders/:id(.:format)",
+        # whose optional format is the router's notation and no part of the
+        # route template.
+        env["sinatra.route"]&.split(" ", 2)&.last || env["action_dispatch.route_uri_pattern"]&.delete_suffix("(.:format)")
       end
 
       def tracer

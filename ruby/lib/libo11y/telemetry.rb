@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "time"
+require "timeout"
 require "opentelemetry/sdk"
 require "opentelemetry-metrics-sdk"
 require "opentelemetry-logs-sdk"
@@ -259,7 +260,8 @@ module Libo11y
       threads.each do |signal, thread|
         next if thread.join([deadline - monotonic, 0].max)
 
-        lock.synchronize { errors[signal] ||= ExporterError.new("o11y: #{action} #{signal}: timed out after #{secs}s") }
+        timeout = Timeout::Error.new("timed out after #{secs}s")
+        lock.synchronize { errors[signal] ||= signal_error("o11y: #{action} #{signal}: #{timeout.message}", timeout) }
       end
       lock.synchronize { errors.dup }
     end

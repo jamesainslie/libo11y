@@ -222,6 +222,31 @@ RSpec.describe "Telemetry lifecycle" do
     end
   end
 
+  describe "a signal that misses the deadline" do
+    it "is reported with a Timeout::Error as its cause, which the dropped event names" do
+      slow = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+
+        def shutdown(**)
+          (sleep 1
+           0)
+        end
+      end.new
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_exporter: slow)
+
+      error = tel.shutdown(timeout: 0.2).errors.fetch(:traces)
+      dropped = console.string.lines.map { |line| JSON.parse(line) }.select { |rec| rec["event.name"] == "o11y.telemetry.dropped" }
+
+      expect(error).to be_a(Libo11y::ExporterError)
+      expect(error.message).to include("timed out after 0.2s")
+      expect(error.cause).to be_a(Timeout::Error)
+      expect(dropped.map { |rec| rec["error.type"] }).to eq(["Timeout::Error"])
+    end
+  end
+
   describe "the derived service.instance.id" do
     it "is one random id for every handle of the process, and a new one in a forked child" do
       ids = Array.new(2) do

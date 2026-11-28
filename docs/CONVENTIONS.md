@@ -208,8 +208,9 @@ container (`O11Y_PG_TEST_DSN`).
 The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 (`opentelemetry-sdk`, `opentelemetry-metrics-sdk` and
 `opentelemetry-logs-sdk`) and uses Bundler with a committed
-`ruby/Gemfile.lock`. CI installs Ruby with `ruby/setup-ruby` and runs
-`make ruby-check` on Linux and macOS across Ruby 3.3 and 3.4.
+`ruby/Gemfile.lock`. CI installs Ruby with `ruby/setup-ruby`, pinned by
+commit, and runs `make ruby-check` on Linux and macOS across Ruby 3.3 and
+3.4.
 
 - **Linting.** `bundle exec rubocop` enforces the rules in
   `ruby/.rubocop.yml` with zero offenses. It skips the generated files

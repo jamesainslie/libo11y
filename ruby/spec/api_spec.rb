@@ -87,4 +87,10 @@ RSpec.describe "The public API's edges" do
       expect(Libo11y::Internal::RuntimeMetrics::PAGE_SIZE).to eq(Etc.sysconf(Etc::SC_PAGESIZE))
     end
   end
+  it "defines no constant that hides a core class inside its namespace" do
+    hidden = Libo11y.constants.select { |name| Object.const_defined?(name) && !Libo11y.const_get(name).equal?(Object.const_get(name)) }
+
+    # Rack is the name the ecosystem gives a gem's Rack integration.
+    expect(hidden - [:Rack]).to be_empty
+  end
 end
