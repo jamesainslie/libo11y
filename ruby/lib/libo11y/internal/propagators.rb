@@ -63,8 +63,19 @@ module Libo11y
       end
 
       class CompositePropagator
+        # The header names the propagators own, read once here. A propagator
+        # whose fields raises is reported and counted as owning none, so it
+        # can fail neither the start nor a later call.
+        attr_reader :fields
+
         def initialize(propagators)
           @propagators = propagators
+          @fields = propagators.flat_map do |propagator|
+            propagator.respond_to?(:fields) ? Array(propagator.fields).map(&:to_s) : []
+          rescue StandardError => e
+            OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in fields")
+            []
+          end.uniq.freeze
         end
 
         # A propagator that raises is reported to OpenTelemetry's error
@@ -87,10 +98,6 @@ module Libo11y
             OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in extract")
             extracted
           end
-        end
-
-        def fields
-          @propagators.flat_map { |p| p.respond_to?(:fields) ? p.fields : [] }.uniq
         end
       end
     end

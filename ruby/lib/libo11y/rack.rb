@@ -179,6 +179,7 @@ module Libo11y
         attrs["server.address"] = env["SERVER_NAME"].to_s unless env["SERVER_NAME"].to_s.empty?
         attrs["server.port"] = env["SERVER_PORT"].to_i unless env["SERVER_PORT"].to_s.empty?
 
+        taken = watch_hijack(env)
         OpenTelemetry::Context.with_current(parent) do
           span = tracer.start_span(Internal::HttpCommon.span_name(method, route), attributes: attrs, links: links, kind: :server)
           # The request's context: the caller's, with the server span current.
@@ -203,7 +204,7 @@ module Libo11y
             complete(exchange) unless returned
           end
           response = with_server_timing(response, span) if @server_timing
-          deliver(response, exchange)
+          deliver(response, exchange, taken: taken.call)
         end
       end
 
@@ -216,18 +217,34 @@ module Libo11y
       # the span, the baggage and the wide record current, so what it logs
       # is correlated. The time it takes counts, and an error it raises is
       # recorded.
-      def deliver(response, exchange)
+      def deliver(response, exchange, taken:)
         status, headers, body = response
         # Nothing of these is produced later: an Array is whole, a 204 or a
         # HEAD response may have no body, and after a hijack the server
         # ignores the body and never closes it.
-        if body.is_a?(Array) || body.nil? || (headers.is_a?(Hash) && headers.key?("rack.hijack"))
+        if taken || body.is_a?(Array) || body.nil? || (headers.is_a?(Hash) && headers.key?("rack.hijack"))
           complete(exchange)
           return response
         end
 
         failed = ->(error) { exchange.request.error ||= error }
         [status, headers, Body.new(body, ->(&work) { resume(exchange, &work) }, failed) { complete(exchange) }]
+      end
+
+      # Puts a wrapper around the request's hijack callback and returns a
+      # callable that says whether the application called it. After a full
+      # hijack the server ignores the response and closes no body, so the
+      # request ends when the application returns.
+      def watch_hijack(env)
+        hijack = env["rack.hijack"]
+        return -> { false } unless hijack.respond_to?(:call)
+
+        called = false
+        env["rack.hijack"] = lambda do |*arguments|
+          called = true
+          hijack.call(*arguments)
+        end
+        -> { called }
       end
 
       # Runs the block in the request's context, as while the application
@@ -367,6 +384,9 @@ module Libo11y
         end
       end
 
+      # The route template, or nil. A route callable that raises is reported and
+      # read as giving none: it must not replace the application's own
+      # error, nor keep the request from ending.
       def resolve_route(env)
         return @route_fn.call(env) if @route_fn.respond_to?(:call)
 
@@ -374,6 +394,9 @@ module Libo11y
         # whose optional format is the router's notation and no part of the
         # route template.
         env["sinatra.route"]&.split(" ", 2)&.last || env["action_dispatch.route_uri_pattern"]&.delete_suffix("(.:format)")
+      rescue StandardError => e
+        OpenTelemetry.handle_error(exception: e, message: "libo11y: the route resolver raised")
+        nil
       end
 
       def tracer

@@ -167,6 +167,27 @@ RSpec.describe "What reaches the wire and the SDK" do
       end
     end
 
+    it "refuses views that add attributes and may select one instrument together, which the SDK would mix up" do
+      sum = -> { OpenTelemetry::SDK::Metrics::Aggregation::Sum.new }
+      one = { name: "jobs", aggregation: sum.call, attribute_keys: { "stream.one" => "1" } }
+      overlapping = [{ name: "jobs", aggregation: sum.call, attribute_keys: { "stream.two" => "2" } }, { name: "job*", aggregation: sum.call },
+                     { name: nil, type: :counter, aggregation: sum.call }]
+
+      overlapping.each do |other|
+        expect { Libo11y::Testing::Recorder.new(views: [one, other.merge(name: other[:name] || "*")]) }
+          .to raise_error(ArgumentError, /attribute_keys/), other.inspect
+      end
+      Libo11y::Testing.start_recorder(views: [one, { name: "tasks", aggregation: sum.call, attribute_keys: { "stream.two" => "2" } }]) do |rec|
+        rec.telemetry.meter("m").create_counter("jobs").add(1)
+        rec.telemetry.meter("m").create_counter("tasks").add(1)
+        points = rec.metrics.select { |m| %w[jobs tasks].include?(m.name) }.to_h { |m| [m.name, m.data_points.first.attributes] }
+
+        expect(points).to eq("jobs" => { "stream.one" => "1" }, "tasks" => { "stream.two" => "2" })
+        expect { rec.telemetry.meter_provider.add_view("jobs", aggregation: sum.call) }.to raise_error(ArgumentError, /attribute_keys/)
+        rec.telemetry.meter_provider.add_view("others", aggregation: sum.call, attribute_keys: { "x" => "1" })
+      end
+    end
+
     it "leaves a histogram of the same name in another meter to the caller's view alone" do
       aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
       view = { name: "http.server.request.duration", meter_name: "orders", aggregation: aggregation }

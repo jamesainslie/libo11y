@@ -226,6 +226,12 @@ module Libo11y
           @failures = failures
         end
 
+        # Adds a processor to the group, once. The list is replaced and not
+        # changed, since records are emitted on other threads.
+        def add(processor)
+          @processors = [*@processors, processor] unless @processors.any? { |known| known.equal?(processor) }
+        end
+
         def on_emit(log_record, context)
           each_processor("on_emit") { |processor, _| processor.on_emit(log_record, context) }
         end
@@ -336,6 +342,7 @@ module Libo11y
 
         def on_emit(log_record, context)
           take_identity_from(log_record, context)
+          fill_required_fields(log_record)
           return if context&.value(CLASSIFIED_KEY)
 
           attrs = log_record.attributes
@@ -352,6 +359,20 @@ module Libo11y
 
         private
 
+        SEVERITY_TEXT = %w[TRACE DEBUG INFO WARN ERROR FATAL].freeze
+        private_constant :SEVERITY_TEXT
+
+        # Every exported record carries a timestamp and a severity number
+        # and text. The OpenTelemetry log API lets a caller leave them out.
+        # A record without them is an INFO record of the moment it was
+        # observed, and a number without a text gets the text of its range.
+        def fill_required_fields(log_record)
+          log_record.timestamp ||= log_record.observed_timestamp || Time.now
+          log_record.severity_number ||= 9
+          number = log_record.severity_number
+          log_record.severity_text ||= SEVERITY_TEXT[(number.clamp(1, 24) - 1) / 4] if number.is_a?(Integer)
+        end
+
         # A record's trace identity is the active span's and nothing else.
         # The OpenTelemetry log API lets a caller pass trace and span ids of
         # its own, which the specification reserves for the context.
@@ -364,10 +385,19 @@ module Libo11y
         end
       end
 
-      # A metric reader behind shutdown and force_flush methods that take a
-      # timeout, which the reader's own may not.
-      class TimeoutTolerantReader < SimpleDelegator
+      # A metric reader as the handle's meter provider registers it. Its
+      # shutdown and force_flush take the timeout the provider passes, also
+      # when the reader's own take none, as the SDK's in-memory pull
+      # exporter's do not. An error either raises is kept for the report and
+      # answered with the SDK's failure code: the SDK's provider stops at
+      # the first reader that raises, which would leave the others running.
+      class IsolatedReader < SimpleDelegator
         include QuietInspect
+
+        def initialize(reader, failures)
+          super(reader)
+          @failures = failures
+        end
 
         def shutdown(timeout: nil)
           forward(:shutdown, timeout)
@@ -384,6 +414,10 @@ module Libo11y
           return OpenTelemetry::SDK::Metrics::Export::SUCCESS unless reader.respond_to?(name)
 
           Bridges.takes_timeout?(reader, name) ? reader.public_send(name, timeout: timeout) : reader.public_send(name)
+        rescue StandardError => e
+          @failures&.record(e)
+          OpenTelemetry.handle_error(exception: e, message: "libo11y: #{reader.class} raised in #{name}")
+          OpenTelemetry::SDK::Metrics::Export::FAILURE
         end
       end
 
@@ -431,10 +465,38 @@ module Libo11y
         end
       end
 
-      # The handle's logger provider. It differs from the SDK's in what
-      # inspecting it shows.
+      # The handle's logger provider. A log record processor added to it, at
+      # the start or later by the application, joins one group that calls
+      # each whatever another does: the SDK's provider stops a shutdown at
+      # the first processor that raises.
       class QuietLoggerProvider < OpenTelemetry::SDK::Logs::LoggerProvider
         include QuietInspect
+
+        # @param failures [ExportFailures] where a processor's error is kept
+        #   for the shutdown report
+        def initialize(failures: nil, **)
+          super(**)
+          @failures = failures
+          @group = nil
+          @group_lock = Mutex.new
+        end
+
+        # Registers a processor of libo11y's own, outside the group.
+        #
+        # @api private
+        def register(processor)
+          OpenTelemetry::SDK::Logs::LoggerProvider.instance_method(:add_log_record_processor).bind_call(self, processor)
+        end
+
+        def add_log_record_processor(processor)
+          @group_lock.synchronize do
+            if @group.nil?
+              @group = IsolatedLogProcessors.new([], @failures)
+              register(@group)
+            end
+            @group.add(processor)
+          end
+        end
       end
 
       # The log provider of a handle that OTEL_SDK_DISABLED switched off. A
@@ -455,11 +517,16 @@ module Libo11y
         #   so a reader added later is not registered
         # @param bucketed [Array<String>] the histograms libo11y has
         #   registered a view for
-        def initialize(inner, policy, disabled: false, bucketed: [])
+        # @param views [Array<Hash>] the views of the views option
+        # @param failures [ExportFailures] where a reader's error is kept
+        #   for the shutdown report
+        def initialize(inner, policy, disabled: false, bucketed: [], views: [], failures: nil)
           @inner = inner
           @policy = policy
           @disabled = disabled
           @bucketed = bucketed
+          @views = views.dup
+          @failures = failures
           @mutex = Mutex.new
           @meters = {}
         end
@@ -474,7 +541,7 @@ module Libo11y
         def add_metric_reader(reader)
           return nil if @disabled
 
-          @inner.add_metric_reader(Bridges.reader_for_provider(reader))
+          @inner.add_metric_reader(Bridges.reader_for_provider(reader, @failures))
         end
 
         # Adds a view, under the rules of the views option. The SDK adds a
@@ -485,7 +552,8 @@ module Libo11y
         # @raise [ArgumentError] for a view without one of the SDK's
         #   aggregations, and for one that selects a histogram libo11y has
         #   registered a view for. The SDK cannot take that view back, and
-        #   would write the histogram as two streams.
+        #   would write the histogram as two streams. Also for one that
+        #   Bridges.refuse_mixed_views refuses.
         def add_view(name, **)
           options = Bridges.classified_view({ ** }, @policy)
           # The name as the SDK will get it: nil selects by the other fields alone.
@@ -495,6 +563,11 @@ module Libo11y
                   "libo11y: #{taken.join(", ")} has a view already. Give this one in the views option, or its boundaries in histogram_buckets"
           end
 
+          named = options.merge(name: name)
+          @mutex.synchronize do
+            Bridges.refuse_mixed_views(named, @views)
+            @views << named
+          end
           @inner.add_view(name, **options)
         end
 
@@ -653,10 +726,44 @@ module Libo11y
         object.method(name).parameters.any? { |kind, parameter| kind == :keyrest || (%i[key keyreq].include?(kind) && parameter == :timeout) }
       end
 
-      # An injected metric reader as the SDK's meter provider needs it: one
-      # whose shutdown and force_flush take the timeout the provider passes.
-      def reader_for_provider(reader)
-        %i[shutdown force_flush].all? { |name| reader.respond_to?(name) && takes_timeout?(reader, name) } ? reader : TimeoutTolerantReader.new(reader)
+      # A metric reader as the SDK's meter provider gets it from libo11y.
+      def reader_for_provider(reader, failures)
+        reader.is_a?(IsolatedReader) ? reader : IsolatedReader.new(reader, failures)
+      end
+
+      # Whether two views, each the arguments of add_view with its :name,
+      # may select one instrument together. Only what is certain says no:
+      # two different names without a pattern, a name its pattern does not
+      # match, or a kind, unit or meter both give and give differently.
+      def may_select_together?(one, other)
+        return false if %i[type unit meter_name meter_version].any? { |field| one[field] && other[field] && one[field] != other[field] }
+
+        names = [one[:name], other[:name]]
+        return true if names.any?(&:nil?)
+
+        patterns, plain = names.map(&:to_s).partition { |name| name.match?(/[*?]/) }
+        case plain.length
+        when 2 then plain.first == plain.last
+        when 1 then OpenTelemetry::SDK::Metrics::View::RegisteredView.new(patterns.first).name_match(plain.first)
+        else true
+        end
+      end
+
+      # Refuses a view that adds attributes when another view may select
+      # the same instrument. The SDK adds a view's attribute_keys to the
+      # measurement itself, so the next view of that instrument gets them
+      # too, and a point already recorded can change under them.
+      #
+      # @raise [ArgumentError]
+      def refuse_mixed_views(view, others)
+        clash = others.find do |other|
+          may_select_together?(view, other) && [view, other].any? { |each| !each[:attribute_keys].to_h.empty? }
+        end
+        return if clash.nil?
+
+        raise ArgumentError,
+              "libo11y: the views #{view[:name].inspect} and #{clash[:name].inspect} may select one instrument and one of them has attribute_keys, " \
+              "which the OpenTelemetry Ruby SDK would add to both streams"
       end
 
       # The sampler: the option, else the one OTEL_TRACES_SAMPLER names. A

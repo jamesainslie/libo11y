@@ -345,21 +345,23 @@ module Libo11y
       FAILED_START_CLEANUP = 1.5
       private_constant :FAILED_START_CLEANUP
 
-      # Stops what a failed start built, on a thread it waits for briefly:
-      # a part that ignores its timeout must not hold up the error the
-      # caller is about to get.
+      # Stops what a failed start built: each provider and the injected
+      # parts no provider had taken, each on its own thread, so that one
+      # that blocks keeps none of the others from stopping. The start waits
+      # for them briefly and no longer: a part that ignores its timeout
+      # must not hold up the error the caller is about to get.
       def abandon(built, injected, is_global)
-        cleanup = Thread.new do
-          built.each do |provider|
-            provider.shutdown(timeout: 1.0)
+        stops = built.map { |provider| -> { provider.shutdown(timeout: 1.0) } }
+        stops << -> { injected.discard }
+        threads = stops.map do |stop|
+          Thread.new do
+            stop.call
           rescue StandardError
             nil
           end
-          # The injected parts no provider had taken yet.
-          injected.discard
         end
-        cleanup.report_on_exception = false
-        cleanup.join(FAILED_START_CLEANUP)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + FAILED_START_CLEANUP
+        threads.each { |thread| thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }
         reset_global! if is_global
       end
 

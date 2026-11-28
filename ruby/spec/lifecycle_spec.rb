@@ -190,6 +190,41 @@ RSpec.describe "Telemetry lifecycle" do
       expect(calls).to eq([[:force_flush, true], [:shutdown, true]])
     end
 
+    it "are each shut down after a failed start, whatever another one of them does" do
+      stuck = part.new
+      stuck.define_singleton_method(:shutdown) { |**| sleep 5 }
+      logs = part.new
+      rejecting = ->(_record) { raise IOError, "sink down" }
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      expect do
+        Libo11y.setup(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                      span_processors: [stuck], log_processors: [logs], extra_log_sinks: [rejecting])
+      end.to raise_error(Libo11y::CanaryRejected)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.5
+      expect(logs.shutdowns).to eq(1)
+    end
+
+    it "are each shut down when one added to the handle's providers later raises" do
+      reader = part.new(IOError.new("reader gone"))
+      late_reader = part.new
+      late_logs = [part.new(IOError.new("late log processor gone")), part.new]
+      [reader, late_reader].each do |fake|
+        fake.define_singleton_method(:metric_store) { @metric_store ||= OpenTelemetry::SDK::Metrics::State::MetricStore.new }
+        fake.define_singleton_method(:collect) { [] }
+      end
+      tel = init(env: Libo11y::HERMETIC, metric_reader: reader)
+      tel.meter_provider.add_metric_reader(late_reader)
+      late_logs.each { |processor| tel.logger_provider.add_log_record_processor(processor) }
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([reader.shutdowns, late_reader.shutdowns]).to eq([1, 1])
+      expect(late_logs.map(&:shutdowns)).to eq([1, 1])
+      expect(report.metrics_error.message).to include("reader gone")
+      expect(report.logs_error.message).to include("late log processor gone")
+    end
+
     it "are shut down when the last metric flush raises, and the report names that error" do
       calls = []
       reader = OpenTelemetry::SDK::Metrics::Export::MetricReader.new

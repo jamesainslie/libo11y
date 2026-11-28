@@ -122,8 +122,10 @@ module Libo11y
   #     :aggregation of the SDK, since the SDK records nothing through a
   #     view without one. A view that selects one of libo11y's duration
   #     histograms takes the place of its built-in view. A view's
-  #     :attribute_keys are classified as metric attributes are. A bad
-  #     entry raises ArgumentError.
+  #     :attribute_keys are classified as metric attributes are. Two views
+  #     that may select one instrument are refused when either has
+  #     :attribute_keys, because the SDK would add them to both streams. A
+  #     bad entry raises ArgumentError.
   # @!attribute runtime_metrics
   #   @return [Boolean] Ruby runtime metrics. Default: true.
   #

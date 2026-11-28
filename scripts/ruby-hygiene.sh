@@ -8,8 +8,9 @@
 # is never a finding. Findings, one line each on stderr as
 # FILE:LINE: WHAT in library code:
 #   puts, print, pp        a write to standard output, on any receiver
-#   p                      as a call. A local variable or a parameter named p,
-#                          and a method p of another object, are not findings
+#   p                      as a call, also Kernel.p. A local variable or a
+#                          parameter named p, and a method p of another object,
+#                          are not findings
 #   binding.pry, binding.irb, binding.break, binding.b, debugger, byebug
 #   rescue Exception       it also catches SignalException and SystemExit
 # A method defined with one of those names is not a finding. Exits 0 with a
@@ -39,6 +40,9 @@ def findings(tokens)
     if type == :on_ident && CALLS.include?(text)
       # Not a call: the name of a method being defined, or a symbol.
       named = previous && ((previous[1] == :on_kw && previous[2] == "def") || previous[1] == :on_symbeg)
+      # def self.print: the name of a singleton method being defined.
+      owner = index >= 3 ? code[index - 3] : nil
+      named ||= previous && previous[1] == :on_period && owner && owner[1] == :on_kw && owner[2] == "def"
       found << [position[0], text] unless named
     elsif type == :on_ident && text == "binding" && following && following[1] == :on_period
       debugger = code[index + 2]
@@ -59,9 +63,17 @@ def p_calls(tree, found = [])
 
   if %i[command fcall vcall].include?(tree[0]) && tree[1].is_a?(Array) && tree[1][0] == :@ident && tree[1][1] == "p"
     found << tree[1][2][0]
+  elsif %i[command_call call].include?(tree[0]) && kernel?(tree[1]) && tree[3].is_a?(Array) && tree[3][0] == :@ident && tree[3][1] == "p"
+    # Kernel.p value, with or without parentheses.
+    found << tree[3][2][0]
   end
   tree.each { |node| p_calls(node, found) }
   found
+end
+
+# Whether a receiver node is the constant Kernel or ::Kernel.
+def kernel?(node)
+  node.is_a?(Array) && %i[var_ref top_const_ref].include?(node[0]) && node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Kernel"
 end
 
 # Whether the rescue clause that starts at index lists ::Exception itself.

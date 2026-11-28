@@ -71,6 +71,8 @@ expect_failure "fails print on a receiver" 1 "a.rb:1: print in library code" "$(
 expect_failure "fails p with an argument" 1 "a.rb:2: p in library code" "$(tree p-command 'a.rb=def f(value)\n  p value\nend')"
 expect_failure "fails p with parentheses" 1 "a.rb:1: p in library code" "$(tree p-call 'a.rb=p(value)')"
 expect_failure "fails a bare p" 1 "a.rb:2: p in library code" "$(tree p-bare 'a.rb=def f\n  p\nend')"
+expect_failure "fails p on Kernel" 1 "a.rb:1: p in library code" "$(tree p-kernel 'a.rb=Kernel.p value')"
+expect_failure "fails p on Kernel with parentheses" 1 "a.rb:1: p in library code" "$(tree p-kernel-call 'a.rb=::Kernel.p(value)')"
 expect_failure "fails binding.break" 1 "a.rb:1: binding.break in library code" "$(tree break 'a.rb=binding.break')"
 expect_failure "fails binding.b" 1 "a.rb:1: binding.b in library code" "$(tree b 'a.rb=binding.b')"
 expect_failure "fails pp" 1 "a.rb:1: pp in library code" "$(tree pp 'a.rb=pp(value)')"
@@ -92,6 +94,7 @@ expect_pass "passes rescue of a namespaced Exception class" "$(tree namespaced '
 expect_pass "passes identifiers that only contain a listed name" "$(tree idents 'a.rb=inputs = outputs\nppid = Process.pid\ndebugger_enabled = false')"
 expect_pass "passes p as a local variable, a parameter and a method of another object" "$(tree p-var \
 	'a.rb=def f(list)\n  p = list.first\n  q = p + 1\n  list.each { |p| q += p }\n  point.p\n  q\nend')"
+expect_pass "passes a singleton method that is defined with a listed name" "$(tree def-self 'a.rb=class Sink\n  def self.print(value) = value\n  def self.puts(line)\n    line\n  end\nend')"
 expect_pass "skips generated files" "$(tree generated 'spec/generated/tables.rb=puts 1' 'a.rb=x = 1')"
 
 expect_failure "fails on a file that does not parse" 1 "a.rb: does not parse" "$(tree broken 'a.rb=def f(')"

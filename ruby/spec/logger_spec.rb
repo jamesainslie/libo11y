@@ -152,6 +152,22 @@ RSpec.describe "The libo11y logger as a Logger" do
     end
   end
 
+  it "gives a record on the OpenTelemetry log API the fields every record must have, and keeps the ones it brings" do
+    Libo11y::Testing.start_recorder do |rec|
+      otel_logger = rec.telemetry.logger_provider.logger(name: "direct")
+      at = Time.utc(2026, 1, 2, 3, 4, 5)
+      otel_logger.on_emit(body: "bare")
+      otel_logger.on_emit(body: "full", timestamp: at, severity_number: 17, severity_text: "ERROR")
+
+      bare, full = %w[bare full].map { |body| rec.logs.find { |record| record.body == body } }
+      expect([bare.severity_number, bare.severity_text]).to eq([9, "INFO"])
+      expect(bare.timestamp).to be_a(Integer).and be_positive
+      expect(bare.observed_timestamp).to be_positive
+      expect([full.severity_number, full.severity_text]).to eq([17, "ERROR"])
+      expect(full.timestamp).to eq((at.to_r * 1_000_000_000).to_i)
+    end
+  end
+
   it "logs the progname when a call gives no message, as Logger does" do
     Libo11y::Testing.start_recorder do |rec|
       logger = rec.telemetry.logger

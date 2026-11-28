@@ -497,6 +497,21 @@ RSpec.describe "A Rack response body" do
     end
   end
 
+  it "is ignored after the application has taken the connection over, so the request ends when the application returns" do
+    Libo11y::Testing.start_recorder do |rec|
+      taken = []
+      app = lambda do |rack_env|
+        taken << rack_env["rack.hijack"].call
+        [-1, {}, Enumerator.new { |out| out << "never sent" }]
+      end
+      response = Libo11y::Rack::Middleware.new(app, telemetry: rec.telemetry).call(env.merge("rack.hijack" => -> { :io }))
+
+      expect(taken).to eq([:io])
+      expect(response[2]).to be_a(Enumerator)
+      expect(rec.spans.length).to eq(1)
+    end
+  end
+
   it "that is wrapped does not pass for a String" do
     Libo11y::Testing.start_recorder do |rec|
       stringish = Class.new do
@@ -582,6 +597,25 @@ RSpec.describe "The canonical line of a Rack request" do
       summaries = rec.logs.select { |record| record.event_name == Libo11y::Spec::EVENT_REQUEST_SUMMARY }.map(&:attributes)
       expect(summaries.first).to include("http.request.method" => "_OTHER", "http.request.method_original" => "PURGE")
       expect(summaries.last).not_to have_key("http.request.method_original")
+    end
+  end
+end
+
+RSpec.describe "A route resolver that raises" do
+  it "does not replace the application's error, and the request still ends" do
+    Libo11y::Testing.start_recorder do |rec|
+      calls = 0
+      resolver = lambda do |_env|
+        calls += 1
+        raise "router not ready" if calls > 1
+
+        nil
+      end
+      app = Libo11y::Rack::Middleware.new(->(_env) { raise ArgumentError, "app failed" }, telemetry: rec.telemetry, route: resolver)
+
+      expect { app.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/x") }.to raise_error(ArgumentError, "app failed")
+      expect(rec.spans.map { |span| span.attributes["error.type"] }).to eq(["ArgumentError"])
+      expect(otel_log).to include("router not ready")
     end
   end
 end

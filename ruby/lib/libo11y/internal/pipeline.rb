@@ -171,13 +171,14 @@ module Libo11y
 
         # The histograms libo11y has a view for, which add_view may not select again.
         bucketed = @disabled ? [] : HistogramBuckets::DEFAULTS.keys | (@options.histogram_buckets || {}).to_h.keys.map(&:to_s)
-        @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy, disabled: @disabled, bucketed: bucketed)
+        @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy, disabled: @disabled, bucketed: bucketed, views: @views || [],
+                                                                         failures: @failures.fetch(:metrics))
         count_violations(raw)
         RuntimeMetrics.register(@meter_provider) if runtime_metrics?
       end
 
       def metric_reader(mode)
-        return Bridges.reader_for_provider(@options.metric_reader) if @options.metric_reader
+        return Bridges.reader_for_provider(@options.metric_reader, @failures.fetch(:metrics)) if @options.metric_reader
 
         exporter = case mode
                    when "otlp" then observe(Bridges.build_otlp_metric_exporter(@env), :metrics)
@@ -198,6 +199,8 @@ module Libo11y
       # of the built-in one.
       def add_views(raw)
         views = Array(@options.views).map { |view| checked_view(view) }
+        views.each_with_index { |view, index| Bridges.refuse_mixed_views(view, views.first(index)) }
+        @views = views
         buckets = HistogramBuckets::DEFAULTS.merge((@options.histogram_buckets || {}).to_h.transform_keys(&:to_s))
         buckets.each do |name, boundaries|
           next if views.any? { |view| HistogramBuckets.selected_by?(view, name) }
@@ -238,7 +241,9 @@ module Libo11y
 
       def build_logs
         provider = @disabled ? Bridges::DisabledLoggerProvider : Bridges::QuietLoggerProvider
-        @logger_provider = track(provider.new(resource: @resource, log_record_limits: Env.log_record_limits(@env)))
+        @logger_provider = track(
+          provider.new(failures: @failures.fetch(:logs), resource: @resource, log_record_limits: Env.log_record_limits(@env))
+        )
         # An injected processor owns the export path, as an injected
         # exporter does, so no exporter is built from the environment beside it.
         processors = Array(@options.log_processors)
@@ -246,13 +251,11 @@ module Libo11y
         return if @disabled
 
         # First, so every later processor sees the classified record.
-        @logger_provider.add_log_record_processor(Bridges::PolicyLogRecordProcessor.new(@policy))
-        # The exporting processor and the injected ones behind one that
-        # isolates them: the SDK's provider stops at the first whose
-        # shutdown raises.
-        # An injected processor listed twice is registered once.
-        group = [log_export_processor(mode), *processors].compact.uniq(&:object_id)
-        @logger_provider.add_log_record_processor(Bridges::IsolatedLogProcessors.new(group, @failures.fetch(:logs))) unless group.empty?
+        @logger_provider.register(Bridges::PolicyLogRecordProcessor.new(@policy))
+        # The exporting processor and the injected ones go into the
+        # provider's group, which isolates them from one another and takes
+        # each once.
+        [log_export_processor(mode), *processors].compact.each { |processor| @logger_provider.add_log_record_processor(processor) }
         @injected.hand_over(:logs)
       end
 

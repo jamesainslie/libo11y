@@ -213,6 +213,20 @@ RSpec.describe "Propagation beyond a request" do
       end.new
     end
 
+    it "from fields does not fail the start, the summary or an outbound call" do
+      nameless = Class.new do
+        def inject(*, **) = nil
+        def extract(_carrier, context:, **) = context
+        def fields = raise("no fields")
+      end.new
+      trace_context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator
+      Libo11y::Testing.start_recorder(propagators: [nameless, trace_context]) do |rec|
+        expect(rec.telemetry.effective_config).to include("o11y.config.propagators=traceparent,tracestate")
+        expect(rec.telemetry.propagator.fields).to eq(%w[traceparent tracestate])
+        expect(otel_log).to include("no fields")
+      end
+    end
+
     it "does not fail a request, an outbound call or the handle's own inject and extract" do
       trace_context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator
       Libo11y::Testing.start_recorder(propagators: [bad, trace_context]) do |rec|
