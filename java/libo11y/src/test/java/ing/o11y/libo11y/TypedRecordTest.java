@@ -47,6 +47,33 @@ class TypedRecordTest {
     }
 
     @Test
+    void typedAddAndMaxAccumulateAtTheKeysName() {
+        O11yRecord rec = O11yRecord.create(null, "typed");
+        rec.add(Spec.Attributes.RUM_SUMMARY_REQUESTS, 2L)
+                .add(Spec.Attributes.RUM_SUMMARY_REQUESTS, 3L)
+                .max(Spec.Attributes.DURATION, 0.5)
+                .max(Spec.Attributes.DURATION, 0.25)
+                .max(Spec.Attributes.DURATION, 0.75);
+        Map<String, Object> attrs = rec.snapshot();
+        assertEquals(5L, attrs.get("o11y.rum.summary.requests"));
+        assertEquals(0.75, attrs.get("o11y.duration"));
+    }
+
+    @Test
+    void typedAddAndMaxIgnoreANullKey() {
+        O11yRecord rec = O11yRecord.create(null, "typed");
+        rec.add((Spec.Key<Long>) null, 1L).max((Spec.Key<Double>) null, 1.0);
+        assertTrue(rec.snapshot().isEmpty());
+    }
+
+    @Test
+    void typedAddAndMaxAreNoOpsOnTheNoOpRecord() {
+        O11yRecord rec = O11yRecord.current();
+        rec.add(Spec.Attributes.RUM_SUMMARY_REQUESTS, 1L).max(Spec.Attributes.DURATION, 1.0);
+        assertTrue(rec.snapshot().isEmpty());
+    }
+
+    @Test
     void recordErrorSetsTheFailureOutcome() {
         O11yRecord rec = O11yRecord.create(null, "typed");
         rec.recordError(new IllegalStateException("boom"));
@@ -55,13 +82,17 @@ class TypedRecordTest {
 
     @Test
     void theCompilerRejectsAValueOfTheWrongType(@TempDir Path out) throws Exception {
-        assertTrue(compiles(out, "r.set(Spec.Attributes.DURATION, 0.5).setOutcome(Spec.Outcome.SUCCESS);"),
+        assertTrue(compiles(out, "r.set(Spec.Attributes.DURATION, 0.5).setOutcome(Spec.Outcome.SUCCESS)"
+                + ".add(Spec.Attributes.RUM_SUMMARY_REQUESTS, 1L).max(Spec.Attributes.DURATION, 0.5);"),
                 "the well-typed control must compile, or the probe proves nothing");
         for (String call : List.of(
                 "r.set(Spec.Attributes.DURATION, \"slow\");",
                 "r.set(Spec.Attributes.RUM_SUMMARY_SEQ, \"3\");",
                 "r.set(Spec.Attributes.RULE, 7L);",
                 "r.set(Spec.Attributes.OUTCOME, \"success\");",
+                "r.add(Spec.Attributes.DURATION, 1L);",
+                "r.add(Spec.Attributes.RULE, 1L);",
+                "r.max(Spec.Attributes.RUM_SUMMARY_REQUESTS, 1.0);",
                 "r.setOutcome(\"success\");")) {
             assertFalse(compiles(out, call), () -> "compiled, but the value type is wrong: " + call);
         }

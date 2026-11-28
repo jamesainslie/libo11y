@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Wide-event accumulator bound to the active OpenTelemetry {@link Context}.
@@ -120,6 +121,32 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
                 ? ((Number) v).doubleValue()
                 : value);
         return this;
+    }
+
+    /**
+     * Adds {@code delta} to the integer counter at a generated typed key, as {@link #add(String,
+     * long)} does at the key's name. Only a key whose registry type is an integer compiles. A null
+     * key is ignored.
+     *
+     * @param key the attribute key, from {@link Spec.Attributes}
+     * @param delta the amount to add
+     * @return this record
+     */
+    public O11yRecord add(Spec.@Nullable Key<Long> key, long delta) {
+        return key == null ? this : add(key.getKey(), delta);
+    }
+
+    /**
+     * Records the larger of the existing and the new value at a generated typed key, as {@link
+     * #max(String, double)} does at the key's name. Only a key whose registry type is a
+     * floating-point number compiles. A null key is ignored.
+     *
+     * @param key the attribute key, from {@link Spec.Attributes}
+     * @param value the candidate maximum
+     * @return this record
+     */
+    public O11yRecord max(Spec.@Nullable Key<Double> key, double value) {
+        return key == null ? this : max(key.getKey(), value);
     }
 
     public O11yRecord setAll(Map<String, Object> values) {
