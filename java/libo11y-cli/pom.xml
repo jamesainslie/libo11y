@@ -14,6 +14,11 @@
     <name>libo11y CLI</name>
     <description>Command-line tools for libo11y application registries.</description>
 
+    <properties>
+        <!-- The jar's Automatic-Module-Name: its root package. -->
+        <libo11y.module.name>ing.o11y.libo11y.cli</libo11y.module.name>
+    </properties>
+
     <dependencies>
         <dependency>
             <groupId>org.jspecify</groupId>

@@ -14,6 +14,11 @@
     <name>libo11y Test</name>
     <description>Hermetic test recorder, JUnit 5 extension, and in-process OTLP/HTTP receiver that decodes exported payloads, for libo11y Java.</description>
 
+    <properties>
+        <!-- The jar's Automatic-Module-Name: its root package. -->
+        <libo11y.module.name>ing.o11y.libo11y.test</libo11y.module.name>
+    </properties>
+
     <dependencies>
         <dependency>
             <groupId>org.jspecify</groupId>

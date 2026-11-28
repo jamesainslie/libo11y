@@ -14,6 +14,11 @@
     <name>libo11y Micrometer</name>
     <description>Single-pipeline Micrometer metrics, Micrometer Tracing, and Observation API bridge for libo11y.</description>
 
+    <properties>
+        <!-- The jar's Automatic-Module-Name: its root package. -->
+        <libo11y.module.name>ing.o11y.libo11y.micrometer</libo11y.module.name>
+    </properties>
+
     <dependencies>
         <dependency>
             <groupId>org.jspecify</groupId>

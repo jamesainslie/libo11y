@@ -186,6 +186,11 @@
                             <manifest>
                                 <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
                             </manifest>
+                            <!-- A stable module name on the module path. Every jar module sets
+                                 libo11y.module.name; scripts/java-release-check.sh checks each. -->
+                            <manifestEntries>
+                                <Automatic-Module-Name>${libo11y.module.name}</Automatic-Module-Name>
+                            </manifestEntries>
                         </archive>
                     </configuration>
                 </plugin>

@@ -14,6 +14,11 @@
     <name>libo11y Spec</name>
     <description>Generated libo11y specification constants, tables, and strict application registry validator.</description>
 
+    <properties>
+        <!-- The jar's Automatic-Module-Name: its root package. -->
+        <libo11y.module.name>ing.o11y.libo11y.spec</libo11y.module.name>
+    </properties>
+
     <dependencies>
         <dependency>
             <groupId>org.jspecify</groupId>
