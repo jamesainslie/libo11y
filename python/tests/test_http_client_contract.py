@@ -459,3 +459,154 @@ def test_requests_4xx_and_5xx_mark_the_client_span_failed(status: int, failed: b
         [span] = _client_spans(rec)
     assert (span.status.status_code == StatusCode.ERROR) is failed
     assert span.status.description is None
+
+
+def _not_b_host(req: httpx.Request) -> bool:
+    return req.url.host != "b.test"
+
+
+def _not_redirect_here(req: requests.PreparedRequest) -> bool:
+    return "/redirect-here" not in (req.url or "")
+
+
+def test_httpx_filtered_cross_origin_redirect_strips_trace_and_baggage() -> None:
+    from opentelemetry import baggage, context
+
+    seen = _Seen()
+    bag_ctx = baggage.set_baggage("tenant", "acme")
+    tok = context.attach(bag_ctx)
+    try:
+        with (
+            start_recorder() as rec,
+            _sync_client(rec, seen, filter=_not_b_host) as client,
+        ):
+            resp = client.get("http://a.test/redirect", params={"to": "http://b.test/landing"})
+            assert resp.status_code == 200
+        a_hdrs = seen.headers_for("a.test", "/redirect")
+        b_hdrs = seen.headers_for("b.test", "/landing")
+        assert "traceparent" in a_hdrs and "baggage" in a_hdrs
+        assert "traceparent" not in b_hdrs and "baggage" not in b_hdrs
+    finally:
+        context.detach(tok)
+
+
+async def test_httpx_async_filtered_cross_origin_redirect_strips_trace_and_baggage() -> None:
+    from opentelemetry import baggage, context
+
+    seen = _Seen()
+    bag_ctx = baggage.set_baggage("tenant", "acme")
+    tok = context.attach(bag_ctx)
+    try:
+        with start_recorder() as rec:
+            async with _async_client(rec, seen, filter=_not_b_host) as client:
+                resp = await client.get(
+                    "http://a.test/redirect", params={"to": "http://b.test/landing"}
+                )
+                assert resp.status_code == 200
+        b_hdrs = seen.headers_for("b.test", "/landing")
+        assert "traceparent" not in b_hdrs and "baggage" not in b_hdrs
+    finally:
+        context.detach(tok)
+
+
+def test_requests_multi_hop_and_filtered_cross_origin_redirects_strip_trace_and_baggage() -> None:
+    from opentelemetry import baggage, context
+
+    seen_b = _Seen()
+    seen_a = _Seen()
+    bag_ctx = baggage.set_baggage("tenant", "acme")
+    tok = context.attach(bag_ctx)
+    try:
+        with (
+            _loopback(seen_b) as base_b,
+            _loopback(seen_a, redirect_to=f"{base_b}/redirect-here") as base_a,
+            start_recorder() as rec,
+        ):
+            # Case 1: all hops admitted, a -> b/redirect-here -> b/landing
+            with _session(rec) as sess:
+                assert sess.get(f"{base_a}/redirect-away", timeout=5).status_code == 200
+            assert "traceparent" in seen_a.requests[0][2]
+            assert "baggage" in seen_a.requests[0][2]
+            assert len(seen_b.requests) == 2
+            for _host, _path, hdrs in seen_b.requests:
+                assert "traceparent" not in hdrs
+                assert "baggage" not in hdrs
+
+            # Case 2: first cross-origin hop excluded by filter, still strips both b hops.
+            seen_b.requests.clear()
+            with _session(rec, filter=_not_redirect_here) as sess:
+                assert sess.get(f"{base_a}/redirect-away", timeout=5).status_code == 200
+            assert len(seen_b.requests) == 2
+            for _host, _path, hdrs in seen_b.requests:
+                assert "traceparent" not in hdrs
+                assert "baggage" not in hdrs
+    finally:
+        context.detach(tok)
+
+
+async def test_httpx_async_cancellation_finalizes_span_and_duration() -> None:
+    import asyncio
+
+    class _Slow(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            del request
+            await asyncio.sleep(10)
+            return httpx.Response(200)
+
+    with start_recorder() as rec:
+        transport = o11y_httpx.AsyncTransport(_Slow(), telemetry=rec.telemetry)
+        async with httpx.AsyncClient(transport=transport) as client:
+            task = asyncio.create_task(client.get("http://api.local/slow"))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        [span] = _client_spans(rec)
+        [pt] = rec.metric_points("http.client.request.duration")
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description is None
+    assert _attrs(span)["error.type"] == "asyncio.exceptions.CancelledError"
+    assert pt["attributes"]["error.type"] == "asyncio.exceptions.CancelledError"
+
+
+def test_httpx_sync_and_requests_base_exception_finalize_span_and_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests.adapters
+
+    def _boom_httpx(request: httpx.Request) -> httpx.Response:
+        del request
+        raise GeneratorExit("aborted")
+
+    with start_recorder() as rec:
+        transport = o11y_httpx.SyncTransport(
+            httpx.MockTransport(_boom_httpx), telemetry=rec.telemetry
+        )
+        with httpx.Client(transport=transport) as client, pytest.raises(GeneratorExit):
+            client.get("http://api.local/abort")
+        [span] = _client_spans(rec)
+        [pt] = rec.metric_points("http.client.request.duration")
+    assert span.status.status_code == StatusCode.ERROR
+    assert _attrs(span)["error.type"] == "GeneratorExit"
+    assert pt["attributes"]["error.type"] == "GeneratorExit"
+
+    with start_recorder() as rec:
+        adapter = o11y_requests.HTTPAdapter(telemetry=rec.telemetry)
+
+        def _raise_gen_exit(self: Any, *args: Any, **kwargs: Any) -> requests.Response:
+            del self, args, kwargs
+            raise GeneratorExit("aborted")
+
+        monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", _raise_gen_exit)
+        sess = requests.Session()
+        sess.mount("http://", adapter)
+        try:
+            with pytest.raises(GeneratorExit):
+                sess.get("http://api.local/abort")
+        finally:
+            sess.close()
+        [span2] = _client_spans(rec)
+        [pt2] = rec.metric_points("http.client.request.duration")
+    assert span2.status.status_code == StatusCode.ERROR
+    assert _attrs(span2)["error.type"] == "GeneratorExit"
+    assert pt2["attributes"]["error.type"] == "GeneratorExit"

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import time
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from types import TracebackType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit, urlunsplit
 
@@ -457,7 +459,7 @@ def error_type_for_exception(exc: BaseException) -> str:
     return cls.__qualname__
 
 
-def _mark_failed(span: Span, error: Exception | None, error_type: str) -> None:
+def _mark_failed(span: Span, error: BaseException | None, error_type: str) -> None:
     """Record error once: one exception event, error.type, and an ERROR status.
 
     The status has no description. Exception text is free text the
@@ -467,6 +469,31 @@ def _mark_failed(span: Span, error: Exception | None, error_type: str) -> None:
         span.record_exception(error)
     span.set_attribute("error.type", error_type)
     span.set_status(StatusCode.ERROR)
+
+
+def safe_format_span_name[T](
+    formatter: Callable[[T, str | None], str] | None,
+    target: T,
+    route: str | None,
+) -> str | None:
+    """Invoke a user span_name_formatter without letting it mask request outcomes."""
+    if formatter is None:
+        return None
+    try:
+        return formatter(target, route)
+    except Exception as exc:
+        default_error_handler(
+            RuntimeError(
+                f"span_name_formatter raised {type(exc).__name__}, using default span name"
+            )
+        )
+        return None
+
+
+def strip_headers(propagator: TextMapPropagator, headers: MutableMapping[str, str]) -> None:
+    """Remove every header propagator injects, such as traceparent and baggage."""
+    for name in propagator.fields:
+        headers.pop(name, None)
 
 
 # ---------------------------------------------------------------- server requests
@@ -572,7 +599,7 @@ class ServerExchange:
         self.route_slot = RouteSlot()
         self.record: Record | None = None
         self.status_code: int | None = None
-        self.error: Exception | None = None
+        self.error: BaseException | None = None
         self._start_ns = time.perf_counter_ns()
 
     def server_timing(self, content_type: str | None) -> str | None:
@@ -581,10 +608,14 @@ class ServerExchange:
             return None
         return server_timing_header(self.span.get_span_context())
 
-    def fail(self, error: Exception) -> None:
+    def fail(self, error: BaseException) -> None:
         """Note an error the application raised; the first one is the one recorded."""
         if self.error is None:
             self.error = error
+
+    def capture_error(self) -> _CaptureServerError:
+        """Context manager recording any raised Exception or BaseException without swallowing it."""
+        return _CaptureServerError(self)
 
     def chosen_route(self, detect: Callable[[], str | None]) -> str | None:
         """Return the route set with set_route, or else the one detect finds."""
@@ -607,8 +638,9 @@ class ServerExchange:
             )
             if http_route:
                 span.set_attribute("http.route", http_route)
+            is_cancelled = isinstance(self.error, asyncio.CancelledError)
             status = self.status_code
-            if status is None and self.error is not None:
+            if status is None and self.error is not None and not is_cancelled:
                 status = 500
             if status is not None:
                 span.set_attribute("http.response.status_code", status)
@@ -635,17 +667,38 @@ class ServerExchange:
             self._instruments.duration.record(elapsed_s, metric_attrs, context=self.context)
 
             if self._canonical_line and self._telemetry is not None and self.record is not None:
+                summary_status = status if status is not None else (499 if is_cancelled else 200)
                 emit_http_summary(
                     self.record,
                     self._telemetry,
                     method_raw=self._method_raw,
-                    status_code=status if status is not None else 200,
+                    status_code=summary_status,
                     duration_s=elapsed_s,
                     route=http_route,
                     failed=self.error is not None,
                 )
         finally:
             span.end()
+
+
+class _CaptureServerError:
+    __slots__ = ("_exchange",)
+
+    def __init__(self, exchange: ServerExchange) -> None:
+        self._exchange = exchange
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, tb
+        if exc is not None:
+            self._exchange.fail(exc)
 
 
 # ---------------------------------------------------------------- client requests
@@ -692,7 +745,7 @@ class ClientExchange:
     the error.
     """
 
-    __slots__ = ("_instruments", "_metric_attrs", "_start_ns", "context", "span")
+    __slots__ = ("_finished", "_instruments", "_metric_attrs", "_start_ns", "context", "span")
 
     def __init__(
         self,
@@ -704,6 +757,7 @@ class ClientExchange:
         port: int | None,
         peer_service: str | None,
     ) -> None:
+        self._finished = False
         self._instruments = instruments
         method, exact = normalize_method(method_raw)
         attrs: dict[str, AttributeValue] = {"http.request.method": method, "url.full": url_full}
@@ -729,17 +783,23 @@ class ClientExchange:
 
     def strip(self, headers: MutableMapping[str, str]) -> None:
         """Remove every header the propagator injects, such as traceparent and baggage."""
-        for name in self._instruments.propagator.fields:
-            headers.pop(name, None)
+        strip_headers(self._instruments.propagator, headers)
+
+    def observe(self) -> _ObserveClientExchange:
+        """Run with span active, finalizing on any Exception or BaseException."""
+        return _ObserveClientExchange(self)
 
     def finish(
         self,
         *,
         status_code: int | None = None,
         protocol_version: str | None = None,
-        error: Exception | None = None,
+        error: BaseException | None = None,
     ) -> None:
-        """Record the outcome, measure the duration and end the span."""
+        """Record the outcome, measure the duration and end the span (idempotent)."""
+        if self._finished:
+            return
+        self._finished = True
         elapsed_s = (time.perf_counter_ns() - self._start_ns) / 1e9
         span = self.span
         metric_attrs = dict(self._metric_attrs)
@@ -761,6 +821,31 @@ class ClientExchange:
             self._instruments.duration.record(elapsed_s, metric_attrs, context=self.context)
         finally:
             span.end()
+
+
+class _ObserveClientExchange:
+    __slots__ = ("_cm", "_exchange")
+
+    def __init__(self, exchange: ClientExchange) -> None:
+        self._exchange = exchange
+        self._cm = trace.use_span(
+            exchange.span, record_exception=False, set_status_on_exception=False
+        )
+
+    def __enter__(self) -> None:
+        self._cm.__enter__()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        try:
+            if exc is not None:
+                self._exchange.finish(error=exc)
+        finally:
+            self._cm.__exit__(exc_type, exc, tb)
 
 
 # ---------------------------------------------------------------- propagation carriers

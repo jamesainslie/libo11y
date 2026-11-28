@@ -976,3 +976,109 @@ async def test_asgi_html_response_from_starlette_carries_server_timing() -> None
         mw = o11y_asgi.ASGIMiddleware(app, telemetry=rec.telemetry, server_timing=True)
         [resp] = await _asgi_get(mw, "/page")
         assert resp.headers["server-timing"].startswith('traceparent;desc="00-')
+
+
+async def test_asgi_cancellation_before_headers_records_failure_without_200() -> None:
+    import asyncio
+
+    async def slow(
+        scope: o11y_asgi.ASGIScope, receive: o11y_asgi.ASGIReceive, send: o11y_asgi.ASGISend
+    ) -> None:
+        del scope, receive, send
+        await asyncio.sleep(10)
+
+    async def noop_receive() -> o11y_asgi.ASGIMessage:
+        return {"type": "http.request", "body": b""}
+
+    async def noop_send(_msg: o11y_asgi.ASGIMessage) -> None:
+        return None
+
+    with start_recorder() as rec:
+        mw = o11y_asgi.ASGIMiddleware(slow, telemetry=rec.telemetry, canonical_line=True)
+        scope: o11y_asgi.ASGIScope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/slow",
+            "scheme": "http",
+            "headers": [],
+            "query_string": b"",
+        }
+        task = asyncio.create_task(mw(scope, noop_receive, noop_send))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        [span] = _server_spans(rec)
+        [pt] = rec.metric_points("http.server.request.duration")
+        [summary] = _summaries(rec)
+        rec.assert_conforms()
+
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description is None
+    assert _attrs(span)["error.type"] == "asyncio.exceptions.CancelledError"
+    assert "http.response.status_code" not in _attrs(span)
+    assert pt["attributes"]["error.type"] == "asyncio.exceptions.CancelledError"
+    assert "http.response.status_code" not in pt["attributes"]
+    assert summary["http.response.status_code"] == 499
+    assert summary["o11y.outcome"] == "failure"
+
+
+async def test_asgi_throwing_span_name_formatter_preserves_app_outcome_and_ends_span() -> None:
+    def bad_formatter(_scope: o11y_asgi.ASGIScope, _route: str | None) -> str:
+        raise RuntimeError("formatter boom")
+
+    async def failing_app(
+        scope: o11y_asgi.ASGIScope, receive: o11y_asgi.ASGIReceive, send: o11y_asgi.ASGISend
+    ) -> None:
+        del scope, receive, send
+        raise ValueError("app boom")
+
+    with start_recorder() as rec:
+        mw = o11y_asgi.ASGIMiddleware(
+            failing_app, telemetry=rec.telemetry, span_name_formatter=bad_formatter
+        )
+        with pytest.raises(ValueError, match="app boom"):
+            await _asgi_get(mw, "/boom")
+        [span] = _server_spans(rec)
+    assert span.name == "GET"
+    assert span.status.status_code == StatusCode.ERROR
+    assert _attrs(span)["error.type"] == "ValueError"
+
+
+def test_wsgi_throwing_span_name_formatter_preserves_app_outcome_and_ends_span() -> None:
+    def bad_formatter(_env: WSGIEnvironment, _route: str | None) -> str:
+        raise RuntimeError("formatter boom")
+
+    def failing_app(environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
+        del environ, start_response
+        raise ValueError("app boom")
+
+    with start_recorder() as rec:
+        mw = o11y_wsgi.WSGIMiddleware(
+            failing_app, telemetry=rec.telemetry, span_name_formatter=bad_formatter
+        )
+        with pytest.raises(ValueError, match="app boom"):
+            mw(_environ(), _StartResponse())
+        [span] = rec.spans()
+    assert span.name == "GET"
+    assert span.status.status_code == StatusCode.ERROR
+    assert _attrs(span)["error.type"] == "ValueError"
+
+
+def test_wsgi_base_exception_ends_span_without_leaking_record_context() -> None:
+    import gc
+
+    def aborting_app(environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
+        del environ, start_response
+        raise GeneratorExit("wsgi aborted")
+
+    with start_recorder() as rec:
+        mw = o11y_wsgi.WSGIMiddleware(aborting_app, telemetry=rec.telemetry)
+        with pytest.raises(GeneratorExit):
+            mw(_environ(), _StartResponse())
+        gc.collect()
+        [span] = rec.spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert _attrs(span)["error.type"] == "GeneratorExit"
+    _assert_no_current_span()

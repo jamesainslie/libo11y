@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager
+from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol, cast
 from wsgiref.types import StartResponse, WSGIApplication, WSGIEnvironment
 
@@ -19,6 +20,7 @@ from libo11y._internal.http_common import (
     django_route,
     is_django_handler,
     is_path_ignored,
+    safe_format_span_name,
     set_current_route,
 )
 from libo11y.record import Record, start_record
@@ -154,7 +156,7 @@ class _Request:
         """Call fn with the request's context current."""
         return self._ctx.run(fn, *args, **kwargs)
 
-    def finish(self, error: Exception | None = None) -> None:
+    def finish(self, error: BaseException | None = None) -> None:
         """End the request once; later calls do nothing."""
         if self._finished:
             return
@@ -169,6 +171,38 @@ class _Request:
             self._finish_route()
         finally:
             self._record_cm.__exit__(None, None, None)
+
+
+class _FinishOnError:
+    """Invoke a callback with any raised Exception or BaseException without swallowing it."""
+
+    __slots__ = ("_on_error", "_on_stop")
+
+    def __init__(
+        self,
+        on_error: Callable[[BaseException], None],
+        *,
+        on_stop: Callable[[], None] | None = None,
+    ) -> None:
+        self._on_error = on_error
+        self._on_stop = on_stop
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, tb
+        if exc is None:
+            return
+        if isinstance(exc, StopIteration) and self._on_stop is not None:
+            self._on_stop()
+            return
+        self._on_error(exc)
 
 
 class _ResponseBody:
@@ -192,34 +226,31 @@ class _ResponseBody:
     def __next__(self) -> bytes:
         if self._done:
             raise StopIteration
-        try:
+        with _FinishOnError(self._end, on_stop=lambda: self._end(None)):
             if self._iterator is None:
                 self._iterator = self._request.run(iter, self._body)
             return self._request.run(next, self._iterator)
-        except StopIteration:
-            self._end(None)
-            raise
-        except Exception as exc:
-            self._end(exc)
-            raise
 
     def close(self) -> None:
         """Close the application's iterable and end the request span."""
         if not self._done:
             self._end(None)
 
-    def _end(self, error: Exception | None) -> None:
+    def _end(self, error: BaseException | None) -> None:
         self._done = True
-        close_error: Exception | None = None
+        close_error: BaseException | None = None
+
+        def _record_close_error(exc: BaseException) -> None:
+            nonlocal close_error
+            close_error = exc
+
         close = getattr(self._body, "close", None)
-        if callable(close):
-            try:
-                self._request.run(cast(Callable[[], object], close))
-            except Exception as exc:
-                close_error = exc
-        self._request.finish(error if error is not None else close_error)
-        if close_error is not None:
-            raise close_error
+        try:
+            if callable(close):
+                with _FinishOnError(_record_close_error):
+                    self._request.run(cast(Callable[[], object], close))
+        finally:
+            self._request.finish(error if error is not None else close_error)
 
 
 class WSGIMiddleware:
@@ -293,9 +324,7 @@ class WSGIMiddleware:
             route = exchange.chosen_route(
                 lambda: _resolve_route(self._app, environ, path, self._django)
             )
-            name = None
-            if self._span_name_formatter is not None:
-                name = self._span_name_formatter(environ, route)
+            name = safe_format_span_name(self._span_name_formatter, environ, route)
             exchange.finish(route, name)
 
         def start_response_with_status(
@@ -319,11 +348,8 @@ class WSGIMiddleware:
             return start_response(status, response_headers)
 
         request = _Request(exchange, finish_route)
-        try:
+        with _FinishOnError(request.finish):
             body = request.run(self._app, environ, start_response_with_status)
-        except Exception as exc:
-            request.finish(exc)
-            raise
         return _ResponseBody(request, body)
 
 

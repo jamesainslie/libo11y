@@ -18,6 +18,7 @@ from libo11y._internal.http_common import (
     is_django_handler,
     is_path_ignored,
     reset_route_slot,
+    safe_format_span_name,
     set_current_route,
 )
 from libo11y.record import start_record
@@ -338,17 +339,13 @@ class ASGIMiddleware:
             with start_record() as record:
                 exchange.record = record
                 try:
-                    await self._app(scope, receive, send_with_status)
-                except Exception as exc:
-                    exchange.fail(exc)
-                    raise
+                    with exchange.capture_error():
+                        await self._app(scope, receive, send_with_status)
                 finally:
                     route = exchange.chosen_route(
                         lambda: _resolve_route(scope, start, self._django)
                     )
-                    name = None
-                    if self._span_name_formatter is not None:
-                        name = self._span_name_formatter(scope, route)
+                    name = safe_format_span_name(self._span_name_formatter, scope, route)
                     exchange.finish(route, name)
         finally:
             reset_route_slot(slot_token)
