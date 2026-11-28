@@ -265,6 +265,7 @@ export interface RemoteConfigClient {
     clear(): void;
     current(): RemoteConfigDocument | undefined;
     find(version: string | undefined): RemoteConfigDocument | undefined;
+    pin?(doc: RemoteConfigDocument): void;
     refresh(): Promise<boolean>;
     start(onChange: (doc: RemoteConfigDocument | undefined) => void): () => void;
 }
@@ -505,6 +506,8 @@ export interface RumPlatformOptions {
     readonly instrumentations?: {
         readonly ignoreUrls?: readonly UrlMatcher[];
     };
+    // (undocumented)
+    readonly logExporter?: LogRecordExporter;
     // (undocumented)
     readonly spanExporter?: SpanExporter;
     // (undocumented)

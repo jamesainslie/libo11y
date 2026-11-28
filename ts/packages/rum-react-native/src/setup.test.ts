@@ -301,3 +301,49 @@ test("an awaited revoke resolves only once the session, the config cache and the
   assert.equal(storage.map.has(CONFIG_STORAGE_KEY), false, "the config cache");
   assert.deepEqual(retained(storage), [], "the retention buffer");
 });
+
+// OTEL_SDK_DISABLED: RUM records nothing, but a denial and a revoke still remove what was stored.
+
+const DISABLED = { OTEL_SDK_DISABLED: "true" } as const;
+
+test("with OTEL_SDK_DISABLED a denied start removes what an earlier launch stored", async () => {
+  const storage = fakeStorage();
+  await earlierLaunch(storage);
+  await started({ env: DISABLED, consent: { initial: "denied" } }, { storage });
+  assert.equal(storage.map.has(SESSION_STORAGE_KEY), false);
+  assert.equal(storage.map.has(CONFIG_STORAGE_KEY), false);
+  assert.deepEqual(retained(storage), []);
+});
+
+test("with OTEL_SDK_DISABLED a pending start keeps what an earlier launch stored, a grant starts nothing, and a revoke removes it", async () => {
+  const storage = fakeStorage();
+  const id = await earlierLaunch(storage);
+  const before = new Map(storage.map);
+  const writes = storage.writes();
+  const h = await started({ env: DISABLED, consent: { initial: "pending" } }, { storage });
+  await h.idle();
+  assert.equal(storage.writes(), writes, "no storage write");
+  assert.deepEqual(storage.map, before);
+  h.telemetry.consent.grant();
+  await h.idle();
+  assert.equal(h.telemetry.rum.sessionId(), undefined, "a grant starts nothing");
+  assert.equal(storage.writes(), writes, "nor writes");
+  assert.ok(storage.map.get(SESSION_STORAGE_KEY)?.includes(id));
+  await h.telemetry.consent.revoke();
+  assert.equal(storage.map.has(SESSION_STORAGE_KEY), false);
+  assert.equal(storage.map.has(CONFIG_STORAGE_KEY), false);
+  assert.deepEqual(retained(storage), []);
+});
+
+test("a revoke after shutdown of a launch that never granted touches no storage", async () => {
+  const storage = fakeStorage();
+  await earlierLaunch(storage);
+  const h = await harness({ consent: { initial: "pending" } }, { storage });
+  await h.telemetry.shutdown();
+  const before = new Map(storage.map);
+  const writes = storage.writes();
+  await h.telemetry.consent.revoke();
+  await h.idle();
+  assert.equal(storage.writes(), writes, "no storage write");
+  assert.deepEqual(storage.map, before);
+});
