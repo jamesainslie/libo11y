@@ -96,6 +96,13 @@ adhere to [Semantic Versioning](https://semver.org/).
   `"1s"`), matching direct `time.Duration` fields and the text surface.
 - Updated `PIIAllow` godoc and stale `go/README.md` entries for
   `WithLogExporter`, `WithErrorHandler`, and `o11y.rum.element.text`.
+- `o11yhttp`: when a route matches, the default span name formatter now
+  combines the normalized request method (or `HTTP` for unknown methods)
+  with `http.route`, so `HEAD` requests on a `GET` route and host-qualified
+  ServeMux patterns do not carry the registered method or host in the
+  span name.
+- `o11ysql`: SQLite collection inference now skips `INDEXED BY <index>`
+  and `NOT INDEXED` hints before checking for a table-list comma.
 
 ## [0.4.0] - 2026-11-27
 
