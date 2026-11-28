@@ -198,9 +198,10 @@ impl DbConfig {
     }
 
     /// Disables recording sanitized `db.query.text` on spans. It is recorded
-    /// by default. See the [`sanitize`](crate::sqltext::sanitize) docs for
-    /// the server settings under which the sanitizer can keep part of a
-    /// literal.
+    /// by default, and omitted for any statement the sanitizer cannot lex
+    /// unambiguously. See the [`sanitize`](crate::sqltext::sanitize) docs for
+    /// the constructs that fail closed and the server settings under which
+    /// the sanitizer can still keep part of a literal.
     #[must_use]
     pub fn without_query_text(mut self) -> Self {
         self.include_query_text = false;
@@ -372,12 +373,16 @@ impl Instrumenter {
         &self.config
     }
 
+    /// Sanitizes and summarizes `sql`. When [`sanitize`] reports a lexical
+    /// ambiguity that depends on server settings or version, `db.query.text`
+    /// is omitted so no literal or comment can leak, while the operation and
+    /// collection are still derived from the text before the ambiguity.
     pub(crate) fn describe(&self, sql: &str) -> StatementInfo {
         let sanitized = sanitize(sql, self.dialect);
-        let summary = summarize(&sanitized);
+        let summary = summarize(&sanitized.text, self.dialect);
         let mut info = self.named(&summary.operation, &summary.collection);
-        if self.record_query_text && !sanitized.is_empty() {
-            info.query_text = Some(truncate_utf8(&sanitized, MAX_QUERY_TEXT).to_owned());
+        if self.record_query_text && sanitized.safe && !sanitized.text.is_empty() {
+            info.query_text = Some(truncate_utf8(&sanitized.text, MAX_QUERY_TEXT).to_owned());
         }
         info
     }
@@ -597,5 +602,89 @@ mod tests {
         let ins = Instrumenter::new(rec.sdk(), cfg);
         let info = ins.named("", "");
         assert_eq!(info.span_name, "postgresql");
+    }
+
+    // go/o11ysql/o11ysql_test.go TestAmbiguousQueryTextIsOmitted
+    #[test]
+    fn ambiguous_query_text_is_omitted() {
+        let rec = libo11y_test::Recorder::start("sqlx-ambiguous-query-text");
+        let cases = [
+            (
+                "pg backslash quote in plain string",
+                "postgresql",
+                r"SELECT id FROM users WHERE x = 'it\'s secret' AND y = 'tail'",
+                "SELECT users",
+                None,
+            ),
+            (
+                "pg trailing backslash in plain string",
+                "postgresql",
+                r"SELECT id FROM users WHERE x = 'C:\' AND y = 'secret'",
+                "SELECT users",
+                None,
+            ),
+            (
+                "pg explicit escape string is unambiguous",
+                "postgresql",
+                r"SELECT id FROM users WHERE x = E'it\'s secret'",
+                "SELECT users",
+                Some("SELECT id FROM users WHERE x = ?"),
+            ),
+            (
+                "mysql backslash single quote",
+                "mysql",
+                r"SELECT id FROM users WHERE x = 'C:\', 'secret'",
+                "SELECT users",
+                None,
+            ),
+            (
+                "mysql backslash double quote",
+                "mysql",
+                r#"SELECT id FROM users WHERE x = "a\"secret""#,
+                "SELECT users",
+                None,
+            ),
+            (
+                "mysql versioned comment",
+                "mysql",
+                "SELECT /*!50000 secret_comment */ id FROM users",
+                "SELECT",
+                None,
+            ),
+            (
+                "mariadb versioned comment",
+                "mariadb",
+                "SELECT /*M!100100 'a*/secret' */ id FROM users",
+                "SELECT",
+                None,
+            ),
+            (
+                "sqlite backslash is never an escape",
+                "sqlite",
+                r"SELECT id FROM users WHERE x = 'C:\' AND y = 'secret'",
+                "SELECT users",
+                Some("SELECT id FROM users WHERE x = ? AND y = ?"),
+            ),
+            (
+                "sqlite bracket table name",
+                "sqlite",
+                "SELECT id FROM [users] WHERE id = 1",
+                "SELECT users",
+                Some("SELECT id FROM [users] WHERE id = ?"),
+            ),
+            (
+                "aliased comma table list omits collection",
+                "postgresql",
+                "SELECT a.id FROM users a, orders b WHERE a.id = 1",
+                "SELECT",
+                Some("SELECT a.id FROM users a, orders b WHERE a.id = ?"),
+            ),
+        ];
+        for (name, system, query, want_span, want_text) in cases {
+            let ins = Instrumenter::new(rec.sdk(), DbConfig::new(system));
+            let info = ins.describe(query);
+            assert_eq!(info.span_name, want_span, "{name}");
+            assert_eq!(info.query_text.as_deref(), want_text, "{name}");
+        }
     }
 }

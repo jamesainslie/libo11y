@@ -151,17 +151,27 @@ pub fn extract_scheme(parts: &Parts) -> String {
 }
 
 /// Extracts `(server.address, server.port)` from request URI authority or the
-/// `Host` header, falling back to the default port for `http` (80) or `https`
-/// (443) when a host is present without an explicit port.
+/// `Host` header, falling back to a default port when a host is present
+/// without an explicit port.
+///
+/// The default port comes from the request URI's own scheme when it has one
+/// (80 for `http` and `ws`, 443 for `https` and `wss`), so
+/// `wss://example.com/ws` reads 443 even though its metric-bound
+/// `url.scheme` is clamped to `http`. A URI with no scheme, or one with no
+/// known default port, falls back to `scheme`.
 #[must_use]
 pub fn extract_server_address_port(parts: &Parts, scheme: &str) -> (Option<String>, Option<i64>) {
+    let default_port = || {
+        parts
+            .uri
+            .scheme_str()
+            .and_then(default_port_for_scheme)
+            .or_else(|| default_port_for_scheme(scheme))
+    };
     if let Some(authority) = parts.uri.authority() {
         let host = strip_ipv6_brackets(authority.host());
         if !host.is_empty() {
-            let port = authority
-                .port_u16()
-                .or_else(|| default_port_for_scheme(scheme))
-                .map(i64::from);
+            let port = authority.port_u16().or_else(default_port).map(i64::from);
             return (Some(host.to_owned()), port);
         }
     }
@@ -174,9 +184,7 @@ pub fn extract_server_address_port(parts: &Parts, scheme: &str) -> (Option<Strin
     {
         let (host, explicit_port) = parse_host_port(raw_host);
         if !host.is_empty() {
-            let port = explicit_port
-                .or_else(|| default_port_for_scheme(scheme))
-                .map(i64::from);
+            let port = explicit_port.or_else(default_port).map(i64::from);
             return (Some(host.to_owned()), port);
         }
     }
@@ -191,12 +199,13 @@ pub fn strip_ipv6_brackets(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-/// Returns the default TCP port for `http` (80) and `https` (443).
+/// Returns the default TCP port for `http` and `ws` (80) and for `https`
+/// and `wss` (443), compared case-insensitively.
 #[must_use]
 pub fn default_port_for_scheme(scheme: &str) -> Option<u16> {
-    if scheme.eq_ignore_ascii_case("http") {
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
         Some(80)
-    } else if scheme.eq_ignore_ascii_case("https") {
+    } else if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
         Some(443)
     } else {
         None
@@ -380,6 +389,46 @@ mod tests {
         assert_eq!(
             extract_server_address_port(&parts, "http"),
             (Some("::1".to_owned()), Some(9090))
+        );
+    }
+
+    #[test]
+    fn websocket_schemes_infer_their_default_port() {
+        for (uri, want_scheme, want_port) in [
+            ("wss://example.com/ws", "http", 443),
+            ("WSS://example.com/ws", "http", 443),
+            ("ws://example.com/ws", "http", 80),
+            ("https://example.com/", "https", 443),
+        ] {
+            let (parts, ()) = Request::builder()
+                .uri(uri)
+                .body(())
+                .expect("req")
+                .into_parts();
+            let scheme = extract_scheme(&parts);
+            assert_eq!(scheme, want_scheme, "{uri}");
+            assert_eq!(
+                extract_server_address_port(&parts, &scheme),
+                (Some("example.com".to_owned()), Some(want_port)),
+                "{uri}"
+            );
+        }
+        assert_eq!(default_port_for_scheme("wss"), Some(443));
+        assert_eq!(default_port_for_scheme("ws"), Some(80));
+        assert_eq!(default_port_for_scheme("ftp"), None);
+    }
+
+    #[test]
+    fn origin_form_falls_back_to_the_given_scheme_port() {
+        let (parts, ()) = Request::builder()
+            .uri("/users")
+            .header(HOST, "api.example.com")
+            .body(())
+            .expect("req")
+            .into_parts();
+        assert_eq!(
+            extract_server_address_port(&parts, "https"),
+            (Some("api.example.com".to_owned()), Some(443))
         );
     }
 }

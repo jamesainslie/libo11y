@@ -1223,22 +1223,28 @@ fn grpc_request(uri: &str) -> http::Request<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn truncated_grpc_http_200_without_grpc_status_reads_unknown() {
+async fn truncated_grpc_http_200_without_grpc_status_fails_closed() {
     use std::convert::Infallible;
 
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
+    // `None`: no trailers at all. `Some(None)`: trailers without
+    // `grpc-status`. `Some(Some(code))`: trailers carrying `code`.
     let rec = Recorder::start("connect-grpc-truncated");
     for (layered_as_server, path, trailers) in [
         (true, "/test.v1.EchoService/Cut", None),
         (false, "/test.v1.EchoService/ClientCut", None),
-        (true, "/test.v1.EchoService/Whole", Some("0")),
+        (true, "/test.v1.EchoService/NoStatus", Some(None)),
+        (true, "/test.v1.EchoService/Whole", Some(Some("0"))),
     ] {
         let respond = move |_req: http::Request<()>| async move {
-            let trailers = trailers.map(|code| {
+            let trailers = trailers.map(|code: Option<&'static str>| {
                 let mut map = http::HeaderMap::new();
-                map.insert("grpc-status", http::HeaderValue::from_static(code));
+                map.insert("x-other", http::HeaderValue::from_static("1"));
+                if let Some(code) = code {
+                    map.insert("grpc-status", http::HeaderValue::from_static(code));
+                }
                 map
             });
             Ok::<_, Infallible>(http::Response::new(GrpcBody {
@@ -1264,27 +1270,41 @@ async fn truncated_grpc_http_200_without_grpc_status_reads_unknown() {
         let _ = resp.into_body().collect().await.expect("collect");
     }
 
+    // As the `connectrpc` client classifies a gRPC stream end: no trailers
+    // reads INTERNAL, trailers without grpc-status read UNKNOWN.
     let spans = rec.spans();
-    for (kind, name) in [
-        (SpanKind::Server, "test.v1.EchoService/Cut"),
-        (SpanKind::Client, "test.v1.EchoService/ClientCut"),
+    for (kind, name, code, message) in [
+        (
+            SpanKind::Server,
+            "test.v1.EchoService/Cut",
+            "INTERNAL",
+            "stream ended without grpc-status",
+        ),
+        (
+            SpanKind::Client,
+            "test.v1.EchoService/ClientCut",
+            "INTERNAL",
+            "stream ended without grpc-status",
+        ),
+        (
+            SpanKind::Server,
+            "test.v1.EchoService/NoStatus",
+            "UNKNOWN",
+            "protocol error: grpc-status missing from trailers",
+        ),
     ] {
         let span = find_span(&spans, &kind, name).expect("span");
         assert_eq!(
             span_attr(&span, "rpc.response.status_code").as_deref(),
-            Some("UNKNOWN"),
+            Some(code),
             "{name}"
         );
         assert_eq!(
             span_attr(&span, "error.type").as_deref(),
-            Some("UNKNOWN"),
+            Some(code),
             "{name}"
         );
-        assert_eq!(
-            span.status,
-            SpanStatus::error("missing grpc-status trailer"),
-            "{name}"
-        );
+        assert_eq!(span.status, SpanStatus::error(message), "{name}");
     }
     let whole = find_span(&spans, &SpanKind::Server, "test.v1.EchoService/Whole").expect("whole");
     assert_eq!(
@@ -1293,6 +1313,47 @@ async fn truncated_grpc_http_200_without_grpc_status_reads_unknown() {
     );
     assert_eq!(whole.status, SpanStatus::Unset);
     rec.assert_conforms();
+}
+
+/// Returns the attribute keys of every latest data point of the histogram
+/// `name`.
+fn metric_attr_keys(rec: &Recorder, name: &str) -> Vec<Vec<String>> {
+    use libo11y::opentelemetry_proto::tonic::metrics::v1::metric::Data;
+
+    let mut latest = Vec::new();
+    for batch in rec.metrics() {
+        for rm in batch.resource_metrics {
+            for sm in rm.scope_metrics {
+                for m in sm.metrics {
+                    if m.name != name {
+                        continue;
+                    }
+                    let Some(Data::Histogram(hist)) = m.data else {
+                        continue;
+                    };
+                    latest = hist
+                        .data_points
+                        .into_iter()
+                        .map(|dp| dp.attributes.into_iter().map(|kv| kv.key).collect())
+                        .collect();
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// Asserts that no `rpc.server.call.duration` point carries
+/// `rpc.method_original`, which belongs on spans alone.
+fn assert_no_metric_method_original(rec: &Recorder) {
+    let points = metric_attr_keys(rec, "rpc.server.call.duration");
+    assert!(!points.is_empty(), "server duration recorded");
+    for keys in points {
+        assert!(
+            !keys.iter().any(|k| k == "rpc.method_original"),
+            "metric carries rpc.method_original: {keys:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1333,10 +1394,12 @@ async fn unrouted_procedures_collapse_to_other_on_unimplemented() {
     .await
     .expect("echo ok");
 
+    // Semconv 1.41.0 names the span after rpc.system.name and keeps the
+    // caller's method as rpc.method_original on the span alone.
     let spans = rec.spans();
     let others: Vec<_> = spans
         .iter()
-        .filter(|s| s.span_kind == SpanKind::Server && s.name.as_ref() == "_OTHER")
+        .filter(|s| s.span_kind == SpanKind::Server && s.name.as_ref() == "connectrpc")
         .collect();
     assert_eq!(
         others.len(),
@@ -1344,6 +1407,12 @@ async fn unrouted_procedures_collapse_to_other_on_unimplemented() {
         "{:?}",
         spans.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
+    let mut originals: Vec<_> = others
+        .iter()
+        .map(|s| span_attr(s, "rpc.method_original").expect("rpc.method_original"))
+        .collect();
+    originals.sort();
+    assert_eq!(originals, ["scan.a1/X", "scan.b2/Y", "scan.c3/Z"]);
     for span in &others {
         assert_eq!(span_attr(span, "rpc.method").as_deref(), Some("_OTHER"));
         assert_eq!(
@@ -1378,6 +1447,8 @@ async fn unrouted_procedures_collapse_to_other_on_unimplemented() {
         canonical_methods,
         ["_OTHER", "_OTHER", "_OTHER", ECHO_METHOD]
     );
+    assert_eq!(span_attr(&echo, "rpc.method_original"), None);
+    assert_no_metric_method_original(&rec);
     rec.assert_conforms();
 }
 
@@ -1473,4 +1544,434 @@ async fn canonical_line_normalizes_the_http_method() {
         .map(|l| l.attr_str("http.request.method").expect("method"))
         .collect();
     assert_eq!(methods, ["POST", "_OTHER", "_OTHER"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_layer_collapses_unrecognized_requests_to_other() {
+    use std::convert::Infallible;
+
+    use bytes::Bytes;
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    let rec = Recorder::start("connect-unrecognized");
+    let router = build_router(&rec, CapturedContexts::default());
+    let svc = ServiceBuilder::new()
+        .layer(ServerLayer::new(rec.sdk()).with_canonical_line())
+        .service(ConnectRpcService::new(router));
+
+    // A scanner's form POSTs to random paths are no RPC: connectrpc rejects
+    // them, and none of their paths may mint a span name or series.
+    for path in ["/x9a1b", "/wp-login.php", "/random/deep/path"] {
+        let resp = svc
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri(path)
+                    .header(
+                        http::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(http_body_util::Full::new(Bytes::from_static(b"user=a")))
+                    .expect("req"),
+            )
+            .await
+            .expect("response");
+        assert!(resp.status().is_client_error(), "{path}: {}", resp.status());
+        let _ = resp.into_body().collect().await;
+    }
+
+    // A plain web route behind the layer collapses the same way.
+    let plain = ServiceBuilder::new()
+        .layer(ServerLayer::new(rec.sdk()))
+        .service_fn(|_req: http::Request<()>| async move {
+            Ok::<_, Infallible>(http::Response::new(http_body_util::Empty::<Bytes>::new()))
+        });
+    let resp = plain
+        .oneshot(
+            http::Request::builder()
+                .uri("/healthz")
+                .body(())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let _ = resp.into_body().collect().await.expect("collect");
+
+    let spans = rec.spans();
+    let servers: Vec<_> = spans
+        .iter()
+        .filter(|s| s.span_kind == SpanKind::Server)
+        .collect();
+    assert_eq!(servers.len(), 4);
+    let mut originals = Vec::new();
+    for span in &servers {
+        assert_eq!(span.name.as_ref(), "connectrpc");
+        assert_eq!(span_attr(span, "rpc.method").as_deref(), Some("_OTHER"));
+        assert_eq!(
+            span_attr(span, "rpc.system.name").as_deref(),
+            Some("connectrpc")
+        );
+        originals.push(span_attr(span, "rpc.method_original").expect("original"));
+    }
+    originals.sort();
+    assert_eq!(
+        originals,
+        ["healthz", "random/deep/path", "wp-login.php", "x9a1b"]
+    );
+
+    let points = metric_points(&rec, "rpc.server.call.duration");
+    assert!(
+        points
+            .iter()
+            .all(|(method, _)| method.as_deref() == Some("_OTHER")),
+        "{points:?}"
+    );
+    assert_no_metric_method_original(&rec);
+    let canonical: Vec<_> = summaries(&rec)
+        .iter()
+        .map(|l| l.attr_str("rpc.method").expect("rpc.method"))
+        .collect();
+    assert_eq!(canonical, ["_OTHER", "_OTHER", "_OTHER"]);
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_interceptor_keeps_the_routed_method_on_unimplemented() {
+    let rec = Recorder::start("connect-interceptor-unimplemented");
+    let router = Router::new().route(
+        "test.v1.EchoService",
+        "Echo",
+        handler_fn(|_ctx: RequestContext, _req: StringValue| async move {
+            Err::<Response<StringValue>, _>(ConnectError::new(ErrorCode::Unimplemented, "not yet"))
+        }),
+    );
+    let service =
+        ConnectRpcService::new(router).with_interceptor(ServerInterceptor::new(rec.sdk()));
+    let transport = ServiceTransport::new(service);
+    let config = ClientConfig::new("http://localhost:8080".parse().expect("uri")).json();
+    let err = call_unary::<_, StringValue, StringValueView>(
+        &transport,
+        &config,
+        ECHO_CLIENT_SPEC,
+        StringValue::from("hi"),
+        CallOptions::default(),
+    )
+    .await
+    .expect_err("unimplemented");
+    assert_eq!(err.code, ErrorCode::Unimplemented);
+
+    let server = find_span(&rec.spans(), &SpanKind::Server, ECHO_METHOD).expect("server");
+    assert_eq!(
+        span_attr(&server, "rpc.method").as_deref(),
+        Some(ECHO_METHOD)
+    );
+    assert_eq!(span_attr(&server, "rpc.method_original"), None);
+}
+
+/// A body that yields each of a list of chunks as its own data frame.
+type ChunkedBody = http_body_util::StreamBody<
+    futures_util::stream::Iter<
+        std::vec::IntoIter<Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>>,
+    >,
+>;
+
+/// A response body that yields each chunk as its own data frame.
+fn chunked_body(chunks: Vec<Vec<u8>>) -> ChunkedBody {
+    let frames: Vec<_> = chunks
+        .into_iter()
+        .map(|c| Ok(http_body::Frame::data(bytes::Bytes::from(c))))
+        .collect();
+    http_body_util::StreamBody::new(futures_util::stream::iter(frames))
+}
+
+/// Sends one call through `ClientLayer` to a service answering with
+/// `response_headers` and `chunks`, and returns the client span.
+async fn client_span_for(
+    rec: &Recorder,
+    path: &str,
+    request_content_type: &'static str,
+    response_headers: &[(&'static str, &'static str)],
+    chunks: Vec<Vec<u8>>,
+) -> SpanData {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    let headers: Vec<_> = response_headers.to_vec();
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(move |_req: http::Request<()>| {
+            let headers = headers.clone();
+            let chunks = chunks.clone();
+            async move {
+                let mut builder = http::Response::builder();
+                for (k, v) in headers {
+                    builder = builder.header(k, v);
+                }
+                Ok::<_, std::convert::Infallible>(builder.body(chunked_body(chunks)).expect("resp"))
+            }
+        })
+        .oneshot(
+            http::Request::builder()
+                .method(http::Method::POST)
+                .uri(format!("http://rpc.local{path}"))
+                .header(http::header::CONTENT_TYPE, request_content_type)
+                .body(())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let _ = resp.into_body().collect().await.expect("collect");
+    let name = path.trim_start_matches('/');
+    find_span(&rec.spans(), &SpanKind::Client, name).expect("client span")
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).expect("write");
+    enc.finish().expect("finish")
+}
+
+fn assert_code(span: &SpanData, code: &str, message: Option<&str>) {
+    assert_eq!(
+        span_attr(span, "rpc.response.status_code").as_deref(),
+        Some(code),
+        "{}",
+        span.name
+    );
+    if code == "OK" {
+        assert_eq!(span.status, SpanStatus::Unset, "{}", span.name);
+        assert_eq!(span_attr(span, "error.type"), None, "{}", span.name);
+    } else {
+        assert_eq!(
+            span_attr(span, "error.type").as_deref(),
+            Some(code),
+            "{}",
+            span.name
+        );
+        if let Some(message) = message {
+            assert_eq!(
+                span.status,
+                SpanStatus::error(message.to_owned()),
+                "{}",
+                span.name
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_streams_read_compressed_end_stream_and_fail_closed_without_one() {
+    const CT: &str = "application/connect+json";
+    let rec = Recorder::start("connect-end-stream");
+    let msg = encode_connect_frame(0x00, br#"{"value":"hi"}"#);
+    let headers = [("content-type", CT), ("connect-content-encoding", "gzip")];
+
+    let mut gz_err = msg.clone();
+    gz_err.extend(encode_connect_frame(
+        0x03,
+        &gzip(br#"{"error":{"code":"data_loss","message":"corrupt"}}"#),
+    ));
+    let span = client_span_for(&rec, "/c.S/GzErr", CT, &headers, vec![gz_err]).await;
+    assert_code(&span, "DATA_LOSS", Some("corrupt"));
+
+    let mut gz_ok = msg.clone();
+    gz_ok.extend(encode_connect_frame(0x03, &gzip(b"{}")));
+    // Split mid-frame so the compressed terminal frame spans two chunks.
+    let (a, b) = gz_ok.split_at(gz_ok.len() - 7);
+    let span = client_span_for(
+        &rec,
+        "/c.S/GzOk",
+        CT,
+        &headers,
+        vec![a.to_vec(), b.to_vec()],
+    )
+    .await;
+    assert_code(&span, "OK", None);
+
+    // A terminal frame over the 16 KiB inspection cap cannot be read.
+    let mut oversized = msg.clone();
+    let big = format!(
+        r#"{{"error":{{"code":"not_found","message":"{}"}}}}"#,
+        "x".repeat(17 * 1024)
+    );
+    oversized.extend(encode_connect_frame(0x02, big.as_bytes()));
+    let span = client_span_for(
+        &rec,
+        "/c.S/Oversized",
+        CT,
+        &[("content-type", CT)],
+        vec![oversized],
+    )
+    .await;
+    assert_code(&span, "INTERNAL", Some("missing end-of-stream frame"));
+
+    // A stream cut before its end-of-stream frame never reads OK.
+    let span = client_span_for(
+        &rec,
+        "/c.S/Cut",
+        CT,
+        &[("content-type", CT)],
+        vec![msg.clone()],
+    )
+    .await;
+    assert_code(&span, "INTERNAL", Some("missing end-of-stream frame"));
+
+    // A codec the inspector cannot read fails closed too.
+    let mut zstd = msg.clone();
+    zstd.extend(encode_connect_frame(0x03, b"\x28\xb5\x2f\xfd opaque"));
+    let span = client_span_for(
+        &rec,
+        "/c.S/Zstd",
+        CT,
+        &[("content-type", CT), ("connect-content-encoding", "zstd")],
+        vec![zstd],
+    )
+    .await;
+    assert_code(&span, "INTERNAL", Some("missing end-of-stream frame"));
+
+    // A gzip bomb over the decompression cap is unreadable, not OK.
+    let mut bomb = msg;
+    let huge = format!(r#"{{"metadata":{{"k":["{}"]}}}}"#, "a".repeat(128 * 1024));
+    bomb.extend(encode_connect_frame(0x03, &gzip(huge.as_bytes())));
+    let span = client_span_for(&rec, "/c.S/Bomb", CT, &headers, vec![bomb]).await;
+    assert_code(&span, "INTERNAL", Some("missing end-of-stream frame"));
+    rec.assert_conforms();
+}
+
+/// Base64-encodes `data` with padding.
+fn base64(data: &[u8]) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ALPHABET[usize::try_from((n >> shift) & 0x3f).expect("idx")]);
+            } else {
+                out.push(b'=');
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_web_text_trailers_decode_and_missing_trailers_fail_closed() {
+    const TEXT: &str = "application/grpc-web-text+proto";
+    const BINARY: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("connect-grpc-web-text");
+    let msg = encode_connect_frame(0x00, b"\x0a\x02hi");
+
+    // Each frame base64-encoded on its own, as a server encoding frame by
+    // frame sends it, and re-chunked at odd boundaries.
+    let mut wire = base64(&msg);
+    wire.extend(base64(&encode_connect_frame(
+        0x80,
+        b"grpc-status: 5\r\ngrpc-message: item%20gone\r\n",
+    )));
+    let chunks: Vec<Vec<u8>> = wire.chunks(5).map(<[u8]>::to_vec).collect();
+    let span = client_span_for(
+        &rec,
+        "/w.S/TextErr",
+        TEXT,
+        &[("content-type", TEXT)],
+        chunks,
+    )
+    .await;
+    assert_code(&span, "NOT_FOUND", Some("item gone"));
+
+    let mut ok = base64(&msg);
+    ok.extend(base64(&encode_connect_frame(0x80, b"grpc-status: 0\r\n")));
+    let span = client_span_for(
+        &rec,
+        "/w.S/TextOk",
+        TEXT,
+        &[("content-type", TEXT)],
+        vec![ok],
+    )
+    .await;
+    assert_code(&span, "OK", None);
+
+    // A binary gRPC-Web stream cut before its trailer frame.
+    let span = client_span_for(
+        &rec,
+        "/w.S/Cut",
+        BINARY,
+        &[("content-type", BINARY)],
+        vec![msg.clone()],
+    )
+    .await;
+    assert_code(&span, "UNKNOWN", Some("missing grpc-status trailer"));
+
+    // A text stream cut before its trailer frame, and one that is not base64.
+    let span = client_span_for(
+        &rec,
+        "/w.S/TextCut",
+        TEXT,
+        &[("content-type", TEXT)],
+        vec![base64(&msg)],
+    )
+    .await;
+    assert_code(&span, "UNKNOWN", Some("missing grpc-status trailer"));
+    let span = client_span_for(
+        &rec,
+        "/w.S/NotBase64",
+        TEXT,
+        &[("content-type", TEXT)],
+        vec![b"!!not-base64!!".to_vec()],
+    )
+    .await;
+    assert_code(&span, "UNKNOWN", Some("missing grpc-status trailer"));
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_layer_reads_grpc_web_text_trailers() {
+    use bytes::Bytes;
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    const TEXT: &str = "application/grpc-web-text+proto";
+    let rec = Recorder::start("connect-server-grpc-web-text");
+    let mut wire = base64(&encode_connect_frame(0x00, b"\x0a\x02hi"));
+    wire.extend(base64(&encode_connect_frame(
+        0x80,
+        b"grpc-status: 13\r\ngrpc-message: boom\r\n",
+    )));
+    let resp = ServiceBuilder::new()
+        .layer(ServerLayer::new(rec.sdk()))
+        .service_fn(move |_req: http::Request<Bytes>| {
+            let wire = wire.clone();
+            async move {
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .header(http::header::CONTENT_TYPE, TEXT)
+                        .body(chunked_body(vec![wire]))
+                        .expect("resp"),
+                )
+            }
+        })
+        .oneshot(
+            http::Request::builder()
+                .method(http::Method::POST)
+                .uri("/w.S/Server")
+                .header(http::header::CONTENT_TYPE, TEXT)
+                .body(Bytes::new())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let _ = resp.into_body().collect().await.expect("collect");
+    let span = find_span(&rec.spans(), &SpanKind::Server, "w.S/Server").expect("server span");
+    assert_code(&span, "INTERNAL", Some("boom"));
+    assert_eq!(span_attr(&span, "rpc.system.name").as_deref(), Some("grpc"));
 }
