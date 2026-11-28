@@ -1,5 +1,5 @@
 /**
- * screens(): the views collector of React Native (decision N10). Every view is a screen. The first
+ * screens(): the views collector of React Native. Every view is a screen. The first
  * screen is the load view, and its span is a child of app_load; every later screen span is a root
  * linked to the action that caused it. An app has no URL to follow, so a screen starts only when
  * rum.startView starts it (a router adapter or the app), and a screen span ends at the first frame

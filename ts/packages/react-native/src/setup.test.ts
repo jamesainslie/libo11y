@@ -292,3 +292,146 @@ test("a failure while setting up shuts down what was built and closes the queue"
   );
   assert.equal(closed, true);
 });
+
+type Json = Record<string, unknown>;
+
+/** The values of every exported point of the metric named name, in order. */
+function metricValues(bodies: readonly string[], name: string): number[] {
+  return bodies.flatMap((body) =>
+    ((JSON.parse(body) as Json).resourceMetrics as Json[]).flatMap((rm) =>
+      (rm.scopeMetrics as Json[]).flatMap((sm) =>
+        (sm.metrics as Json[])
+          .filter((m) => m.name === name)
+          .flatMap((m) =>
+            ((m.sum ?? m.gauge ?? m.histogram) as { dataPoints: Json[] }).dataPoints.map((p) =>
+              Number(p.asInt ?? p.asDouble),
+            ),
+          ),
+      ),
+    ),
+  );
+}
+
+/** The queue's keys in storage, under the libo11y database. */
+const queueKeys = (storage: { readonly map: Map<string, string> }): string[] =>
+  [...storage.map.keys()].filter((k) => k.startsWith("libo11y/libo11y/"));
+
+/** A storage holding one logs batch an earlier launch left in the queue. */
+async function seededStorage(): Promise<ReturnType<typeof fakeStorage>> {
+  const storage = fakeStorage();
+  const earlier = await openStorageQueue({ storage, databaseName: "libo11y" });
+  await earlier.put({ signal: "logs", body: '{"left":"behind"}' });
+  earlier.close();
+  return storage;
+}
+
+test("after a revoke and a regrant a cumulative counter exports only what was recorded since", async () => {
+  const h = await rnHarness({ consent: { initial: "granted" } });
+  try {
+    const counter = h.telemetry.meterProvider.getMeter("m").createCounter("c");
+    counter.add(73);
+    await h.telemetry.consent.revoke();
+    h.telemetry.consent.grant();
+    counter.add(2);
+    await h.telemetry.forceFlush();
+    await until(() => h.sent("metrics").length > 0);
+    await settle();
+    assert.deepEqual(
+      metricValues(
+        h.sent("metrics").map((r) => r.body),
+        "c",
+      ),
+      [2],
+    );
+  } finally {
+    await h.telemetry.shutdown();
+  }
+});
+
+test("a denied start deletes what an earlier launch left before anything can send it", async () => {
+  const storage = await seededStorage();
+  const h = await rnHarness({ consent: { initial: "denied" } }, { storage });
+  try {
+    assert.deepEqual(queueKeys(storage), [], "cleared during setup");
+    h.telemetry.consent.grant();
+    await h.telemetry.forceFlush();
+    await settle();
+    assert.equal(h.sent("logs").length, 0, "nothing from the earlier launch is sent");
+  } finally {
+    await h.telemetry.shutdown();
+  }
+});
+
+test("a pending start keeps what an earlier launch left in the queue", async () => {
+  const storage = await seededStorage();
+  const h = await rnHarness({}, { storage });
+  try {
+    await settle();
+    assert.equal((await h.queue().size()).entries, 1);
+    assert.equal(h.transport.requests.length, 0);
+  } finally {
+    await h.telemetry.shutdown();
+  }
+});
+
+test("revoking empties the queue at once, while the flush into the closed gate is still pending", async () => {
+  let release: () => void = () => {};
+  const stalled = new Promise<void>((r) => {
+    release = r;
+  });
+  const h = await rnHarness({
+    consent: { initial: "granted" },
+    spanProcessor: {
+      onStart: () => {},
+      onEnd: () => {},
+      forceFlush: () => stalled,
+      shutdown: async () => {},
+    },
+  });
+  try {
+    await h.queue().put({ signal: "logs", body: "queued" });
+    assert.equal(queueKeys(h.storage).length > 0, true);
+    const revoked = h.telemetry.consent.revoke();
+    await until(() => queueKeys(h.storage).length === 0);
+    release();
+    await revoked;
+  } finally {
+    release();
+    await h.telemetry.shutdown();
+  }
+});
+
+test("shutdown keeps to its deadline with a send in flight, aborts it and keeps the batch", async () => {
+  const storage = await seededStorage();
+  let aborted: AbortSignal | undefined;
+  const h = await rnHarness(
+    { consent: { initial: "granted" } },
+    {
+      storage,
+      deps: {
+        createHttpTransport: () => ({
+          send: (req) => {
+            aborted = req.abortSignal;
+            return new Promise(() => {});
+          },
+        }),
+      },
+    },
+  );
+  await until(() => aborted !== undefined);
+  const started = Date.now();
+  const report = await h.telemetry.shutdown({ timeoutMillis: 50 });
+  const took = Date.now() - started;
+  assert.ok(took < 1000, `shutdown took ${took} ms`);
+  assert.equal(aborted?.aborted, true, "the send in flight was aborted");
+  assert.equal(report.ok, false);
+  assert.deepEqual(
+    report.errors.map((e) => [e.signal, (e.error as Error).message]),
+    [["logs", "o11y: shutdown logs: deadline exceeded"]],
+  );
+  assert.equal(
+    [...storage.map.keys()].filter((k) => k.startsWith("libo11y/libo11y/b/")).length,
+    1,
+    "the batch stays queued for the next launch",
+  );
+});

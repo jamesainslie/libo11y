@@ -24,6 +24,7 @@ import {
   pristineFetch,
   resolveEndpoints,
   type SignalEndpoints,
+  shutdownWithin,
   type Transport,
 } from "@libo11y/web/portable";
 import { diag } from "@opentelemetry/api";
@@ -122,11 +123,13 @@ async function cleanup(steps: readonly (() => unknown)[]): Promise<void> {
  * always online), reactNativePlatform, then core with console defaulting to false. The handle is
  * core's Telemetry extended in place with consent and traceFetch.
  *
- * Going to the background flushes every provider; coming back drains the queue. Revoking consent
- * flushes into the closed gate and empties the queue, also when consent was never granted, which
- * deletes what an earlier launch left. Shutdown shuts core down, then removes the
- * patches and the lifecycle subscription, shuts the delivery down and closes the queue. After
- * setup the queue is drained once, so batches an earlier launch left go out once consent allows.
+ * Going to the background flushes every provider; coming back drains the queue. Starting denied
+ * empties the queue before the delivery is built. Revoking consent starts emptying the queue, then
+ * flushes into the closed gate, also when consent was never granted, which deletes what an earlier
+ * launch left. Shutdown shuts core down and then the delivery under the one timeoutMillis deadline,
+ * aborting a send still in flight at it and reporting that signal's deadline as missed, then removes
+ * the patches and the lifecycle subscription and closes the queue. After setup the queue is drained
+ * once, so batches an earlier launch left go out once consent allows.
  */
 export async function setupReactNativeWith(
   options: ReactNativeSetupOptions,
@@ -154,6 +157,9 @@ export async function setupReactNativeWith(
   let telemetry: Telemetry;
   let built: Telemetry | undefined;
   try {
+    // A denied start deletes what an earlier launch left before a delivery exists to send it, so a
+    // grant later in this launch cannot send batches recorded before the denial. Pending keeps them.
+    if (controller.consent.state() === "denied") await queue.clear();
     endpoints = resolveEndpoints(options, hermetic);
     const transport = deps.createHttpTransport({
       endpoints,
@@ -211,14 +217,17 @@ export async function setupReactNativeWith(
   }
 
   const activeDelivery = delivery;
-  // Revocation: the gate is already closed, so flushing drains the SDK buffers into it and they
-  // are dropped; then the persistent queue is emptied.
+  // Revocation: the gate is already closed. The persistent queue is emptied first, whatever the
+  // flush does: a flush waits for exports in flight, up to its deadline, and an app killed in that
+  // time would otherwise keep the queue for a later grant to send. The flush then drains the SDK
+  // buffers into the closed gate, which drops them.
   // Revoking while still pending clears too: it deletes only what an earlier launch left.
   const unregisterRevoke = controller.onRevoke(async () => {
+    const cleared = activeDelivery.clear();
     try {
       await telemetry.forceFlush();
     } finally {
-      await activeDelivery.clear();
+      await cleared;
     }
   });
   const uninstalls: (() => void)[] = [];
@@ -234,14 +243,9 @@ export async function setupReactNativeWith(
   let shutdownPromise: Promise<SignalReport> | undefined;
   handle.shutdown = (opts) => {
     shutdownPromise ??= (async () => {
-      const report = await coreShutdown(opts);
-      await cleanup([
-        ...uninstalls,
-        ...listeners,
-        unregisterRevoke,
-        () => activeDelivery.shutdown(),
-        () => queue.close(),
-      ]);
+      // One deadline: core's providers, then the delivery's drain in what is left of it.
+      const report = await shutdownWithin(coreShutdown, activeDelivery, opts);
+      await cleanup([...uninstalls, ...listeners, unregisterRevoke, () => queue.close()]);
       return report;
     })();
     return shutdownPromise;

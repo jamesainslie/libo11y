@@ -74,6 +74,7 @@ export {
 } from "./queue/bounds.ts";
 export { createMemoryQueue } from "./queue/memory.ts";
 export { parseResourceAttributes } from "./resource-env.ts";
+export { shutdownWithin } from "./shutdown.ts";
 export { createDelivery } from "./transport/delivery.ts";
 export { resolveEndpoints, type SignalEndpoints } from "./transport/endpoints.ts";
 export { browserEnv } from "./transport/env.ts";
