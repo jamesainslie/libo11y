@@ -229,8 +229,26 @@ public final class O11y {
     }
 
     /**
-     * Resets global state in tests: shuts the global handle down and clears
-     * {@link GlobalOpenTelemetry} with its test-only reset, the one place libo11y uses it.
+     * Resets the process-global state {@link #setup(O11yOptions)} creates, so the next test can
+     * call {@code setup} again. <strong>For tests only: do not call it in production code.</strong>
+     * Like {@link GlobalOpenTelemetry#resetForTest()}, which it calls, it breaks the guarantee that
+     * the global is set once, and tracers and meters already obtained from the global keep pointing
+     * at the old handle.
+     *
+     * <p>It resets exactly this:
+     *
+     * <ul>
+     *   <li>the handle {@link #global()} returns, if any, is shut down with its default timeout, and
+     *       {@link #global()} returns {@code null};
+     *   <li>the guard that makes a second {@code setup} fail with
+     *       {@link O11yException.ErrorCode#ALREADY_SETUP} is released;
+     *   <li>libo11y forgets the instance it registered with {@link GlobalOpenTelemetry}, and
+     *       {@link GlobalOpenTelemetry#resetForTest()} clears the OpenTelemetry global, including
+     *       an instance libo11y did not install.
+     * </ul>
+     *
+     * <p>Handles from {@link #init(O11yOptions)} are not global and are not touched. It is public
+     * because the libo11y test module and tests in other packages need it.
      */
     public static void resetForTesting() {
         Telemetry current;

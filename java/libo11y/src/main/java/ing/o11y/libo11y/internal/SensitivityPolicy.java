@@ -2,6 +2,7 @@ package ing.o11y.libo11y.internal;
 
 import ing.o11y.libo11y.O11yException;
 import ing.o11y.libo11y.PiiMode;
+import ing.o11y.libo11y.SensitivityClassifier;
 import ing.o11y.libo11y.spec.AppRegistryValidator;
 import ing.o11y.libo11y.spec.GoQuote;
 import ing.o11y.libo11y.spec.generated.Spec;
@@ -23,7 +24,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Key-based sensitivity classifier shared across resource, traces, metrics, and logs. */
-public final class SensitivityPolicy {
+public final class SensitivityPolicy implements SensitivityClassifier {
     public static final int MAX_DEPTH = 16;
     public static final int MAX_NODES = 2048;
 
@@ -110,6 +111,7 @@ public final class SensitivityPolicy {
         return piiMode;
     }
 
+    @Override
     public SpecTables.Sensitivity sensitivityOf(String key) {
         return classes.getOrDefault(key, SpecTables.Sensitivity.INTERNAL);
     }
@@ -119,6 +121,7 @@ public final class SensitivityPolicy {
      * mode is {@link PiiMode#KEEP}. Hash mode drops PII on metrics, because a token per value would
      * multiply series cardinality. Metric-side removals are never counted.
      */
+    @Override
     public boolean isMetricDisallowed(String key) {
         return switch (sensitivityOf(key)) {
             case SECRET -> true;

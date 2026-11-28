@@ -1,5 +1,6 @@
 package ing.o11y.libo11y.test;
 
+import ing.o11y.libo11y.SensitivityClassifier;
 import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.internal.SensitivityPolicy;
 import ing.o11y.libo11y.spec.generated.Spec;
@@ -111,7 +112,7 @@ final class ConformanceChecks {
      * entry, and every registered event record lacking an attribute its contract requires.
      */
     static void checkLogs(
-            SensitivityPolicy policy,
+            SensitivityClassifier policy,
             Collection<LogRecordData> records,
             Collection<StructuredLogger.LogEntry> entries,
             List<String> problems) {
@@ -171,7 +172,7 @@ final class ConformanceChecks {
     }
 
     /** Reports every secret-classified attribute in the clear on a span, a span event or a span link. */
-    static void checkSpans(SensitivityPolicy policy, Collection<SpanData> spans, List<String> problems) {
+    static void checkSpans(SensitivityClassifier policy, Collection<SpanData> spans, List<String> problems) {
         for (SpanData span : spans) {
             span.getAttributes().forEach((k, v) -> {
                 if (isSecret(policy, k.getKey())) {
@@ -202,7 +203,7 @@ final class ConformanceChecks {
      * Reports every metric data point and exemplar carrying an attribute the policy removes from
      * metrics: secret always, and PII unless the PII mode keeps it.
      */
-    static void checkMetrics(SensitivityPolicy policy, Collection<MetricData> metrics, List<String> problems) {
+    static void checkMetrics(SensitivityClassifier policy, Collection<MetricData> metrics, List<String> problems) {
         for (MetricData md : metrics) {
             for (PointData pt : md.getData().getPoints()) {
                 pt.getAttributes().forEach((k, v) -> {
@@ -225,7 +226,7 @@ final class ConformanceChecks {
         }
     }
 
-    private static boolean isSecret(SensitivityPolicy policy, String key) {
+    private static boolean isSecret(SensitivityClassifier policy, String key) {
         return policy.sensitivityOf(key) == SpecTables.Sensitivity.SECRET;
     }
 

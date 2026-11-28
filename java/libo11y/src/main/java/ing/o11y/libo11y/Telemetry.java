@@ -195,7 +195,13 @@ public final class Telemetry implements AutoCloseable {
         return resource;
     }
 
-    public SensitivityPolicy policy() {
+    /**
+     * Returns the sensitivity classifier this handle's pipelines enforce: the specification's
+     * registry merged with the application registries in the options.
+     *
+     * @return the handle's classifier
+     */
+    public SensitivityClassifier policy() {
         return policy;
     }
 
