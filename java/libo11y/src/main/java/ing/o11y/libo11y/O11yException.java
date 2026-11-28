@@ -7,6 +7,8 @@ import org.jspecify.annotations.Nullable;
  * which contract failed, so a caller can branch on it.
  */
 public final class O11yException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
     /** What went wrong, for callers that branch on the failure. */
     public enum ErrorCode {
         /**

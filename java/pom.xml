@@ -66,6 +66,11 @@
         <jspecify.version>1.0.1</jspecify.version>
         <!-- Static analysis run inside javac on main and test code. Error Prone needs
              the jdk.compiler exports in .mvn/jvm.config. -->
+        <!-- The javac lint set for main and test code; warnings fail the build (-Werror).
+             try stays off: try (Scope ignored = span.makeCurrent()) is the OpenTelemetry
+             idiom, javac warns that the resource is never referenced, and Java 21 has no
+             unnamed variable to say so. The Spring Boot starter also turns processing off. -->
+        <libo11y.javac.lint>-Xlint:all,-try</libo11y.javac.lint>
         <errorprone.version>2.52.0</errorprone.version>
         <nullaway.version>0.14.3</nullaway.version>
         <maven-compiler-plugin.version>3.14.0</maven-compiler-plugin.version>
@@ -174,7 +179,7 @@
                              with main code, so they read as @NullMarked, and they pass null on
                              purpose. -->
                         <compilerArgs>
-                            <arg>-Xlint:all,-processing,-serial,-try</arg>
+                            <arg>${libo11y.javac.lint}</arg>
                             <arg>-Werror</arg>
                             <arg>-XDcompilePolicy=simple</arg>
                             <!-- Error Prone needs this on JDK 21 to read type-use annotations
@@ -203,7 +208,7 @@
                             <id>default-compile</id>
                             <configuration>
                                 <compilerArgs>
-                                    <arg>-Xlint:all,-processing,-serial,-try</arg>
+                                    <arg>${libo11y.javac.lint}</arg>
                                     <arg>-Werror</arg>
                                     <arg>-XDcompilePolicy=simple</arg>
                                     <arg>-XDaddTypeAnnotationsToSymbol=true</arg>

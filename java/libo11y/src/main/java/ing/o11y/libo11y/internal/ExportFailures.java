@@ -40,6 +40,8 @@ public final class ExportFailures {
 
     /** Raised for an export that failed without saying why. */
     public static final class ExportFailedException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
         ExportFailedException(String message) {
             super(message);
         }

@@ -2,6 +2,7 @@ package ing.o11y.libo11y.spec;
 
 import ing.o11y.libo11y.spec.generated.SpecTables;
 import java.io.IOException;
+import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -71,7 +72,7 @@ public final class AppRegistryValidator {
     public record AppRegistryViolation(
             String ruleId,
             @Nullable String attribute,
-            String detail) {
+            String detail) implements Serializable {
         /**
          * Returns the violation as the CLI prints it: {@code RULE: attribute KEY: DETAIL}, or
          * {@code RULE: DETAIL} for a registry-wide rule.
@@ -101,6 +102,8 @@ public final class AppRegistryValidator {
      * one YAML document, invalid YAML, or a key or value the schema does not allow.
      */
     public static final class AppRegistryParseException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
         private static final Map<String, String> MESSAGES = Map.of(
                 "empty", "the file holds no YAML document",
                 "second-document", "an application registry holds one YAML document, found a second",
@@ -157,7 +160,10 @@ public final class AppRegistryValidator {
 
     /** Thrown by {@link #compile} when a parsed registry breaks one or more rules. */
     public static final class AppRegistryValidationException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
         /** The rules the registry breaks. */
+        @SuppressWarnings("serial") // List is not Serializable as a type; List.copyOf always is
         private final List<AppRegistryViolation> violations;
 
         /**

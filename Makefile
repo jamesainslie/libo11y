@@ -521,8 +521,9 @@ dotnet-check:
 	cd dotnet && dotnet run --project src/Libo11y.Cli --configuration Release --no-build -- registry check ../conformance/appregistry/valid.yaml
 	scripts/dotnet-hygiene.sh dotnet/src
 
-# Java Maven reactor (java/): compile on Java 21 with -Xlint:all minus the
-# processing, serial and try categories, and -Werror; run all unit, shared
+# Java Maven reactor (java/): compile on Java 21 with -Xlint:all minus the try
+# category (and processing in the Spring Boot starter), Error Prone, NullAway
+# on main code, and -Werror; run all unit, shared
 # conformance, Micrometer, Spring Boot, CLI, and OTLP wire suites; run the CLI
 # from the built classes against a valid registry; then the hygiene gate and
 # its test.

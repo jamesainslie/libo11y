@@ -18,7 +18,9 @@ public final class EndpointSanitizer {
         FRAGMENT
     }
 
-    private static final class InvalidUrlException extends RuntimeException {}
+    private static final class InvalidUrlException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
 
     private static final class ParsedUrl {
         String scheme = "";

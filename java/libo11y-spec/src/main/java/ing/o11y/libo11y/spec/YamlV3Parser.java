@@ -44,6 +44,8 @@ final class YamlV3Parser {
     private YamlV3Parser() {}
 
     static final class SyntaxException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
         SyntaxException(String message) {
             super(message);
         }
