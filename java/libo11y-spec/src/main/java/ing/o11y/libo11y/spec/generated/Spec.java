@@ -5,6 +5,7 @@ package ing.o11y.libo11y.spec.generated;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 
 /** Generated libo11y specification constants, typed attribute keys, events, metrics, and closed enums. */
 public final class Spec {
@@ -93,12 +94,12 @@ public final class Spec {
          * @param value the value, or {@code null}
          * @return the wire value, or {@code null} when {@code value} is {@code null}
          */
-        public Object wireValue(T value) {
+        public @Nullable Object wireValue(@Nullable T value) {
             return value instanceof WireValue w ? w.value() : value;
         }
 
         @Override
-        public boolean equals(Object o) {
+        public boolean equals(@Nullable Object o) {
             return o instanceof Key<?> other
                     && key.equals(other.key)
                     && type == other.type
@@ -178,7 +179,7 @@ public final class Spec {
         }
 
         @Override
-        public boolean equals(Object o) {
+        public boolean equals(@Nullable Object o) {
             return o instanceof TemplateKey<?> other
                     && key.equals(other.key)
                     && type == other.type
@@ -240,7 +241,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<Outcome> fromValue(String value) {
+        public static Optional<Outcome> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -258,7 +259,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -294,7 +295,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RecordClass> fromValue(String value) {
+        public static Optional<RecordClass> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -310,7 +311,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -352,7 +353,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<DataClassification> fromValue(String value) {
+        public static Optional<DataClassification> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -371,7 +372,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -413,7 +414,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<Signal> fromValue(String value) {
+        public static Optional<Signal> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -432,7 +433,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -470,7 +471,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<LogSource> fromValue(String value) {
+        public static Optional<LogSource> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -487,7 +488,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -525,7 +526,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumVitalAttributionInteractionType> fromValue(String value) {
+        public static Optional<RumVitalAttributionInteractionType> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -542,7 +543,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -584,7 +585,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumVitalAttributionLoadState> fromValue(String value) {
+        public static Optional<RumVitalAttributionLoadState> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -603,7 +604,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -651,7 +652,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumResourceType> fromValue(String value) {
+        public static Optional<RumResourceType> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -673,7 +674,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -717,7 +718,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumPlatform> fromValue(String value) {
+        public static Optional<RumPlatform> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -737,7 +738,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -777,7 +778,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumSpanShape> fromValue(String value) {
+        public static Optional<RumSpanShape> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -795,7 +796,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -839,7 +840,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumViewKind> fromValue(String value) {
+        public static Optional<RumViewKind> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -859,7 +860,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -909,7 +910,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumActionType> fromValue(String value) {
+        public static Optional<RumActionType> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -932,7 +933,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -972,7 +973,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumFrustrationType> fromValue(String value) {
+        public static Optional<RumFrustrationType> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -990,7 +991,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -1046,7 +1047,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumErrorSource> fromValue(String value) {
+        public static Optional<RumErrorSource> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -1072,7 +1073,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -1118,7 +1119,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumDeviceClass> fromValue(String value) {
+        public static Optional<RumDeviceClass> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -1139,7 +1140,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -1183,7 +1184,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumConnectionType> fromValue(String value) {
+        public static Optional<RumConnectionType> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -1203,7 +1204,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -1245,7 +1246,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumConnectionEffective> fromValue(String value) {
+        public static Optional<RumConnectionEffective> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -1264,7 +1265,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -1304,7 +1305,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumVitalRating> fromValue(String value) {
+        public static Optional<RumVitalRating> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -1322,7 +1323,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -1362,7 +1363,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return the constant, or an empty {@code Optional} for {@code null} or a value the registry does not list
          */
-        public static Optional<RumSessionRetained> fromValue(String value) {
+        public static Optional<RumSessionRetained> fromValue(@Nullable String value) {
             if (value == null) {
                 return Optional.empty();
             }
@@ -1380,7 +1381,7 @@ public final class Spec {
          * @param value an untrusted wire value, or {@code null}
          * @return whether {@link #fromValue(String)} finds a constant for it
          */
-        public static boolean isValid(String value) {
+        public static boolean isValid(@Nullable String value) {
             return value != null && WIRE_VALUES.contains(value);
         }
     }
@@ -1408,7 +1409,7 @@ public final class Spec {
          * @param value the value, or {@code null}
          * @return whether {@link #REGISTERED} holds {@code value}
          */
-        public static boolean isRegistered(String value) {
+        public static boolean isRegistered(@Nullable String value) {
             return value != null && REGISTERED.contains(value);
         }
     }

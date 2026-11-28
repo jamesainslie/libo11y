@@ -538,6 +538,7 @@ func render(m *model) (map[string]string, error) {
 	outputs[javaSpecPath] = javaSpec
 	outputs[javaTablesPath] = javaTables
 	outputs[javaGoPrintPath] = genJavaGoPrint()
+	outputs[javaPackageInfoPath] = genJavaPackageInfo(m)
 	goSources := []struct{ rel, src string }{
 		{"go/spec/spec.go", genSpec(m)},
 		{"go/internal/spectables/tables.go", tables},
