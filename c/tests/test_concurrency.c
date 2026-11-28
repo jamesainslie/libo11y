@@ -349,6 +349,22 @@ static void test_concurrent_observable_register_and_shutdown(void) {
     ASSERT_TRUE(o11y_test_has_metric(direct_rec, "direct.gauge"));
     ASSERT_TRUE(atomic_load(&direct_calls) >= 1);
     o11y_test_destroy(direct_rec);
+    ASSERT_TRUE(atomic_load(&direct_calls) >= 1);
+
+    /* Direct o11y_destroy without prior explicit o11y_shutdown on a standalone
+     * SDK also tears down registered observable callbacks without leaks. */
+    o11y_options_t direct_opts = o11y_options_default();
+    direct_opts.env_mode = O11Y_ENV_HERMETIC;
+    direct_opts.service_name = "obs-direct-sdk";
+    direct_opts.environment = O11Y_ENVIRONMENT_TEST;
+    direct_opts.console_enabled = false;
+    direct_opts.runtime_metrics = false;
+    o11y_sdk_t *direct_sdk = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_init(&direct_opts, &direct_sdk, NULL));
+    atomic_int direct_sdk_calls = 0;
+    o11y_meter_t *dsm = o11y_meter(direct_sdk, "obs-direct-sdk");
+    ASSERT_EQ_ERR(O11Y_OK, o11y_meter_observable_gauge_i64(dsm, "direct.sdk.gauge", NULL, obs_race_cb, &direct_sdk_calls));
+    o11y_destroy(direct_sdk);
 }
 
 int main(void) {

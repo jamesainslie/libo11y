@@ -1,0 +1,13 @@
+# snippet:begin gateway-config-yaml
+listen: ":8080"
+sinks:
+  otlp:
+    endpoint: "http://otel-collector:4318"
+edge:
+  trusted_proxies: ["10.0.0.0/8"]
+apps:
+  - service_name: storefront
+    origins: ["https://shop.example"]
+    client_token: "pub-storefront"
+    remote_config_file: "remote-config.json"
+# snippet:end gateway-config-yaml

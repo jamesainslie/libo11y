@@ -1,6 +1,7 @@
 go 1.26.0
 
 use (
+	./agents/examples/go
 	./go
 	./go/o11yconnect
 	./go/o11ygin

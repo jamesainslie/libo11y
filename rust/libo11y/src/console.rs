@@ -148,10 +148,9 @@ pub(crate) fn format_text(record: &LogRecord) -> String {
     out
 }
 
-/// Writes `value` as JSON. Finite doubles render with Go's shortest `'g'`
-/// format; NaN and infinities render as JSON strings, as Go's
-/// `slog.JSONHandler` does. Map keys sort in UTF-8 byte order for
-/// deterministic output.
+/// Writes `value` as JSON. Finite doubles render in shortest `%g` form; NaN
+/// and infinities render as JSON strings (`"NaN"`, `"+Inf"`, `"-Inf"`). Map
+/// keys sort in UTF-8 byte order for deterministic output.
 fn append_json_any(value: &AnyValue, out: &mut String) {
     match value {
         AnyValue::Int(i) => {

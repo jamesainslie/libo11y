@@ -6,7 +6,12 @@ import type { OtlpBatch } from "@libo11y/web/internal";
 import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from "@opentelemetry/sdk-logs";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import type { SessionDecision } from "../contracts/session.ts";
-import { retainingLogExporter, retainingSpanExporter, withRetention } from "./exporters.ts";
+import {
+  holdingSpanExporter,
+  retainingLogExporter,
+  retainingSpanExporter,
+  withRetention,
+} from "./exporters.ts";
 
 function routing(decisions: Record<string, SessionDecision>, current: SessionDecision) {
   const buffered: OtlpBatch[] = [];
@@ -72,4 +77,63 @@ test("withRetention wraps traces and logs and leaves the metric reader alone", (
   assert.equal(set.metricReader, reader);
   assert.notEqual(set.spanExporter, spans);
   assert.equal(set.logExporter, undefined);
+});
+
+test("a holding exporter keeps the current unkept session's spans in memory and releases them in order once kept", async () => {
+  const inner = new InMemorySpanExporter();
+  const decisions: Record<string, SessionDecision> = {
+    kept: "send",
+    now: "buffer",
+    old: "drop",
+    ended: "buffer",
+  };
+  const held = holdingSpanExporter(
+    inner,
+    (id) => (id === undefined ? "buffer" : (decisions[id] ?? "drop")),
+    3,
+  );
+  const tp = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter: held })] });
+  const tracer = tp.getTracer("t");
+  for (const [name, id] of [
+    ["k", "kept"],
+    ["n1", "now"],
+    ["o", "old"],
+    ["e", "ended"],
+    ["n2", "now"],
+    ["n3", "now"],
+    ["n4", "now"],
+  ] as const) {
+    tracer.startSpan(name, { attributes: { "session.id": id } }).end();
+  }
+  tracer.startSpan("none").end();
+  await tp.forceFlush();
+  assert.deepEqual(
+    inner.getFinishedSpans().map((s) => s.name),
+    ["k"],
+  );
+  held.discard("ended");
+  decisions.now = "send";
+  held.release();
+  assert.deepEqual(
+    inner.getFinishedSpans().map((s) => s.name),
+    ["k", "n3", "n4"],
+    "at most 3 held, the oldest dropped first, and a span without a session never released",
+  );
+  held.release();
+  assert.equal(inner.getFinishedSpans().length, 3, "a released span goes out once");
+});
+
+test("a holding exporter's discard without a session drops every held span", async () => {
+  const inner = new InMemorySpanExporter();
+  const decisions: Record<string, SessionDecision> = { now: "buffer" };
+  const held = holdingSpanExporter(inner, (id) => decisions[id ?? ""] ?? "drop");
+  const tp = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter: held })] });
+  tp.getTracer("t")
+    .startSpan("n", { attributes: { "session.id": "now" } })
+    .end();
+  await tp.forceFlush();
+  held.discard();
+  decisions.now = "send";
+  held.release();
+  assert.deepEqual(inner.getFinishedSpans(), []);
 });

@@ -9,6 +9,7 @@ import type { Telemetry } from "@libo11y/core";
 import { createRecorder, type Recorder } from "@libo11y/test";
 import {
   context,
+  propagation,
   type Span,
   SpanKind,
   SpanStatusCode,
@@ -18,6 +19,7 @@ import {
 import type { DataPoint, Histogram } from "@opentelemetry/sdk-metrics";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace";
 import { setActiveConsent } from "../consent/active.ts";
+import { createConsentController } from "../consent/controller.ts";
 import type { Consent, ConsentState } from "../contracts/consent.ts";
 import type { HttpRequestInfo } from "../options.ts";
 import { capturingErrors } from "../test-support/errors.ts";
@@ -199,6 +201,41 @@ test("while consent is pending or denied there is no span, no metric and no inje
     await inParent(rec, () => traced("/c"));
     assert.equal(clientSpans(rec).length, 1);
     assert.ok(fake.calls[2]?.headers.has("traceparent"));
+  });
+});
+
+test("fetch waits for revoke hooks before propagating context after regrant", async () => {
+  await withRec(async (rec) => {
+    const controller = createConsentController({ initial: "granted" });
+    let finishRevoke: () => void = () => {};
+    controller.onRevoke(() => new Promise<void>((resolve) => (finishRevoke = resolve)));
+    const fake = fakeFetch();
+    const traced = instrumentFetch(fake.fetch, {
+      telemetry: withConsent(rec.telemetry, controller.consent),
+    });
+    const send = () =>
+      inParent(rec, () => {
+        const baggage = propagation.createBaggage({ cart: { value: "test" } });
+        return context.with(propagation.setBaggage(context.active(), baggage), () => traced("/api/items"));
+      });
+
+    const revoking = controller.consent.revoke();
+    try {
+      assert.equal(controller.consent.grant(), "granted");
+      assert.equal(controller.recording(), false);
+      await send();
+    } finally {
+      finishRevoke();
+      await revoking;
+    }
+    await send();
+    assert.deepEqual(
+      fake.calls.map(({ headers }) => [headers.has("traceparent"), headers.get("baggage")]),
+      [
+        [false, null],
+        [true, "cart=test"],
+      ],
+    );
   });
 });
 

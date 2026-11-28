@@ -1318,6 +1318,7 @@ dependencies = [
  "libo11y-redact",
  "libo11y-spec",
  "libyaml-safer",
+ "log",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",
