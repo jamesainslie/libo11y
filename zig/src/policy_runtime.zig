@@ -189,6 +189,14 @@ pub const Policy = struct {
         return "pii_attribute";
     }
 
+    /// What the policy does with `key`, without recording anything. For
+    /// code that only needs to know, such as the log walk that leaves a
+    /// hashed value whole. The leg that drops or rewrites the value calls
+    /// `decide`, which counts it.
+    pub fn actionOf(self: *const Policy, key: []const u8) Action {
+        return self.actionFor(self.lookup(key));
+    }
+
     /// Classifies `key` and records a violation when dropped or rewritten.
     pub fn decide(self: *const Policy, signal: spec.Signal, key: []const u8) Action {
         const class = self.lookup(key);

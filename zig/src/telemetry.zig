@@ -1910,6 +1910,77 @@ test "an event carries exactly one event.name, which a replacer cannot see or ad
     try testing.expect(std.mem.indexOf(u8, console.buf.items, "\"event.name\":\"rewritten\"") != null);
 }
 
+test "a hashed composite counts one violation per leg" {
+    var reader = metric_reader.ManualReader.init(testing.io, .{});
+    var console: TestConsole = .{ .gpa = testing.allocator };
+    defer console.deinit();
+
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "svc",
+        .environment = "test",
+        .metric_reader = reader.reader(),
+        .console_writer = console.writer(),
+        .log_export = false,
+        .runtime_metrics = false,
+        .startup_summary = false,
+        .pii_mode = .hash,
+        .pii_hash_key = "0123456789abcdef0123456789abcdef",
+    });
+    defer t.deinit();
+
+    // One PII list, one leg (the console): one violation.
+    t.logger().info(.background, "req", .{ .@"host.ip" = [_][]const u8{ "10.0.0.1", "10.0.0.2" } });
+
+    var rm = try reader.collect(testing.allocator);
+    defer rm.deinit();
+    var count: i64 = 0;
+    for (rm.scope_metrics) |sm| {
+        for (sm.metrics) |m| {
+            if (!std.mem.eql(u8, m.name, spec.metric.schema_violations)) continue;
+            for (m.data.sum.data_points) |pt| {
+                const sig = attribute.find(pt.attributes, spec.Signal.key).?.string;
+                if (std.mem.eql(u8, sig, "logs")) count += pt.value.int;
+            }
+        }
+    }
+    try testing.expectEqual(@as(i64, 1), count);
+}
+
+test "the derived service.instance.id is one per process, and an explicit one still wins" {
+    const Id = struct {
+        fn of(t: *Telemetry) []const u8 {
+            return attribute.find(t.owned_resource.resource.attributes, "service.instance.id").?.string;
+        }
+    };
+    const a = try init(testing.allocator, testing.io, .{ .service_name = "a", .environment = "test", .console_enabled = false, .runtime_metrics = false });
+    defer a.deinit();
+    const b = try init(testing.allocator, testing.io, .{ .service_name = "b", .environment = "test", .console_enabled = false, .runtime_metrics = false });
+    defer b.deinit();
+    // SPEC section 2: outside Kubernetes, a random UUIDv4 per process.
+    try testing.expectEqualStrings(Id.of(a), Id.of(b));
+    try testing.expectEqual(@as(usize, 36), Id.of(a).len);
+
+    const explicit = try init(testing.allocator, testing.io, .{
+        .service_name = "c",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .resource_attributes = &.{attribute.kv("service.instance.id", "fixed-id")},
+    });
+    defer explicit.deinit();
+    try testing.expectEqualStrings("fixed-id", Id.of(explicit));
+
+    const pod = try init(testing.allocator, testing.io, .{
+        .service_name = "d",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .resource_attributes = &.{attribute.kv(spec.attr.k8s_pod_uid, "6f1c3e2a-0b7d-4c55-9a3e-2f0d9b1c7e11")},
+    });
+    defer pod.deinit();
+    try testing.expect(!std.mem.eql(u8, Id.of(pod), Id.of(a)));
+}
+
 test "propagator wraps custom propagator in baggage egress filter without globals" {
     const t = try init(testing.allocator, testing.io, .{
         .service_name = "svc",

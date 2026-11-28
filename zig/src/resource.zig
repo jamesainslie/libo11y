@@ -93,6 +93,32 @@ pub const Diagnostic = struct {
 };
 
 /// Resource identity validation errors.
+/// The random `service.instance.id` of this process, drawn once. SPEC
+/// section 2 asks for one UUIDv4 per process outside Kubernetes, so every
+/// SDK in the process reports the same instance, as in Go.
+var process_instance_id: [identity.uuid_text_len]u8 = undefined;
+var process_instance_state: std.atomic.Value(u8) = .init(0);
+
+fn processInstanceId(io: Io) []const u8 {
+    const unset = 0;
+    const drawing = 1;
+    const ready = 2;
+    if (process_instance_state.cmpxchgStrong(unset, drawing, .acquire, .acquire)) |seen| {
+        // Another SDK is drawing the ID. That takes microseconds.
+        var state = seen;
+        while (state != ready) : (state = process_instance_state.load(.acquire)) {
+            std.atomic.spinLoopHint();
+        }
+    } else {
+        var seed: u64 = 0;
+        io.random(std.mem.asBytes(&seed));
+        var prng: std.Random.DefaultPrng = .init(seed);
+        _ = identity.randomV4(&process_instance_id, prng.random());
+        process_instance_state.store(ready, .release);
+    }
+    return &process_instance_id;
+}
+
 pub const IdentityError = error{
     NoServiceName,
     NoEnvironment,
@@ -245,12 +271,7 @@ pub fn build(
         const pod_name = findString(merged.items, spec.attr.k8s_pod_name);
         const k8s_ns = findString(merged.items, spec.attr.k8s_namespace_name);
         var id_buf: [identity.uuid_text_len]u8 = undefined;
-        const derived = identity.instanceId(&id_buf, pod_uid, pod_name, k8s_ns) orelse blk: {
-            var seed: u64 = 0;
-            io.random(std.mem.asBytes(&seed));
-            var prng: std.Random.DefaultPrng = .init(seed);
-            break :blk identity.randomV4(&id_buf, prng.random());
-        };
+        const derived = identity.instanceId(&id_buf, pod_uid, pod_name, k8s_ns) orelse processInstanceId(io);
         try setOrAppend(arena, &merged, attribute.kv("service.instance.id", try arena.dupe(u8, derived)));
     }
 
