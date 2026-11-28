@@ -204,4 +204,29 @@ RSpec.describe "Propagation beyond a request" do
       end
     end
   end
+  describe "a propagator that raises" do
+    let(:bad) do
+      Class.new do
+        def inject(*, **) = raise("bad inject")
+        def extract(*, **) = raise("bad extract")
+        def fields = ["x-bad"]
+      end.new
+    end
+
+    it "does not fail a request, an outbound call or the handle's own inject and extract" do
+      trace_context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator
+      Libo11y::Testing.start_recorder(propagators: [bad, trace_context]) do |rec|
+        status, = Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry)
+                                           .call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "HTTP_TRACEPARENT" => traceparent)
+        carrier = {}
+        rec.telemetry.tracer("t").in_span("out") { rec.telemetry.inject(carrier) }
+
+        expect(status).to eq(200)
+        expect(rec.spans.first.hex_trace_id).to eq("0af7651916cd43dd8448eb211c80319c")
+        expect(carrier).to have_key("traceparent")
+        expect(rec.telemetry.extract({ "traceparent" => traceparent })).to be_a(OpenTelemetry::Context)
+        expect(otel_log).to include("bad extract", "bad inject")
+      end
+    end
+  end
 end

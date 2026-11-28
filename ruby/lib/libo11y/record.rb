@@ -32,8 +32,10 @@ module Libo11y
     end
 
     # Keeps the larger of the value under key and value, as a Float: the
-    # slowest downstream call of a request, for example. NaN is ignored. A
-    # key that holds something other than a number is replaced.
+    # slowest downstream call of a request, for example. NaN is ignored. The
+    # rule is Go's Record.Max: a Float under the key that is at least as
+    # large stays as it is, and anything else under the key, an Integer set
+    # by add included, is replaced.
     #
     # @raise [ArgumentError] for a value that is not a real number
     def max(key, value)
@@ -46,8 +48,7 @@ module Libo11y
       k = key.to_s
       @mutex.synchronize do
         current = @attrs[k]
-        @attrs[k] = candidate unless current.is_a?(Numeric) && current.real? && current >= candidate
-        @attrs[k] = @attrs[k].to_f
+        @attrs[k] = candidate unless current.is_a?(Float) && current >= candidate
       end
       self
     end

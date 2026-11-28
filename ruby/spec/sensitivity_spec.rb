@@ -80,6 +80,25 @@ RSpec.describe "Sensitivity classification on every signal" do
     end
   end
 
+  describe "a span whose attributes the policy changes" do
+    it "keeps every other member of its data, whatever the SDK's struct holds" do
+      Libo11y::Testing.start_recorder do |rec|
+        rec.telemetry.tracer("t").in_span("work", attributes: { "http.request.header.cookie" => "sid=placeholder", "ok" => "1" },
+                                                  kind: :client) do |span|
+          span.add_event("step", attributes: { "http.request.header.cookie" => "sid=placeholder" })
+        end
+        exported = rec.spans.first
+        members = OpenTelemetry::SDK::Trace::SpanData.members - %i[attributes events links]
+
+        expect(exported.attributes).to eq("ok" => "1")
+        expect(exported.events.first.attributes).to eq({})
+        expect(members.reject { |member| exported[member].nil? }).to include(:name, :kind, :resource, :instrumentation_scope, :trace_id, :span_id,
+                                                                             :start_timestamp, :end_timestamp, :total_recorded_attributes)
+        expect(exported.kind).to eq(:client)
+      end
+    end
+  end
+
   describe "an instrument made with the SDK meter's create_instrument" do
     it "is classified like one made with a factory" do
       Libo11y::Testing.start_recorder do |rec|

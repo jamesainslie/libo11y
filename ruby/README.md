@@ -57,6 +57,30 @@ bundle exec libo11y registry check o11y-registry.yaml
 | `Libo11y::Redact` | `Secret`, `Masked`, and `Fields` mixin (`mask`, `redact`, `omit`, `confidential`, `secret`) |
 | `Libo11y::Testing` | Hermetic `Recorder` (`assert_conforms!`, `assert_correlated!`, `assert_triangle!`) and in-process `OtlpHttpReceiver`. The receiver serves through WEBrick, which the gem does not depend on, so add `gem "webrick"` to your test group to use it |
 
+## Wide events
+
+A wide event is one log record that carries everything a unit of work learned about itself. `Libo11y.start_record` opens a `Libo11y::Record` for the block, and `Libo11y.current_record` returns it from anywhere inside.
+
+```ruby
+Libo11y.start_record do |record|
+  record.set("order.id", order.id)          # a value
+  record.add("db.queries", 1)               # a count that adds up
+  record.max("db.slowest_seconds", elapsed) # the largest value seen
+  record.emit_event(tel, "order.placed")    # one event with all of it
+end
+```
+
+The Rack middleware opens a record for each request. With `canonical_line: true` it writes the record as the `o11y.request.summary` event when the request ends, beside the method, the route, the status and the duration:
+
+```ruby
+use Libo11y::Rack::Middleware, telemetry: tel, canonical_line: true
+
+# anywhere in the request
+Libo11y.current_record&.set("tenant.plan", plan)
+```
+
+The record's attributes are classified as any log attributes are.
+
 ## Options
 
 Every option is a keyword of `Libo11y.setup` and `Libo11y.init`, and a member of `Libo11y::Options`. `nil` for an option means its default. A keyword that is not an option raises `ArgumentError`.

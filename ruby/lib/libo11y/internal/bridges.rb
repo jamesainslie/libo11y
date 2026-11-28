@@ -145,27 +145,13 @@ module Libo11y
 
           return sd unless attrs_changed || events_changed || links_changed
 
-          OpenTelemetry::SDK::Trace::SpanData.new(
-            sd.name,
-            sd.kind,
-            sd.status,
-            sd.parent_span_id,
-            sd.total_recorded_attributes,
-            sd.total_recorded_events,
-            sd.total_recorded_links,
-            sd.start_timestamp,
-            sd.end_timestamp,
-            attrs,
-            new_links,
-            new_events,
-            sd.resource,
-            sd.instrumentation_scope,
-            sd.span_id,
-            sd.trace_id,
-            sd.trace_flags,
-            sd.tracestate,
-            sd.parent_span_is_remote
-          )
+          # A copy with the three members set, so every other member stays,
+          # also one a later SDK release adds to the struct.
+          redacted = sd.dup
+          redacted.attributes = attrs
+          redacted.events = new_events
+          redacted.links = new_links
+          redacted
         end
       end
 

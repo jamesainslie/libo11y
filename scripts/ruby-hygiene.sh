@@ -7,8 +7,10 @@
 # Ruby's own lexer, so a word in a comment, a string, a symbol or a heredoc
 # is never a finding. Findings, one line each on stderr as
 # FILE:LINE: WHAT in library code:
-#   puts, pp               a write to standard output, on any receiver
-#   binding.pry, binding.irb, debugger, byebug
+#   puts, print, pp        a write to standard output, on any receiver
+#   p                      as a call. A local variable or a parameter named p,
+#                          and a method p of another object, are not findings
+#   binding.pry, binding.irb, binding.break, binding.b, debugger, byebug
 #   rescue Exception       it also catches SignalException and SystemExit
 # A method defined with one of those names is not a finding. Exits 0 with a
 # summary line when there are none, 1 when there are findings or a file does
@@ -23,7 +25,8 @@ fi
 
 ruby -rripper - "$root" <<'RUBY'
 root = ARGV.fetch(0)
-CALLS = %w[puts pp debugger byebug].freeze
+CALLS = %w[puts print pp debugger byebug].freeze
+BREAKPOINTS = %w[pry irb break b].freeze
 BLANK = %i[on_sp on_ignored_nl on_comment].freeze
 
 # The findings of one file's tokens, as [line, what] pairs.
@@ -39,11 +42,25 @@ def findings(tokens)
       found << [position[0], text] unless named
     elsif type == :on_ident && text == "binding" && following && following[1] == :on_period
       debugger = code[index + 2]
-      found << [position[0], "binding.#{debugger[2]}"] if debugger && %w[pry irb].include?(debugger[2])
+      found << [position[0], "binding.#{debugger[2]}"] if debugger && BREAKPOINTS.include?(debugger[2])
     elsif type == :on_kw && text == "rescue"
       found << [position[0], "rescue Exception"] if rescues_exception?(code, index + 1)
     end
   end
+  found
+end
+
+# The lines on which p is called as Kernel#p. The lexer cannot tell that
+# call from a local variable named p, and the parser can: a call with
+# arguments is a :command or an :fcall, a bare one a :vcall, and a variable
+# a :var_ref.
+def p_calls(tree, found = [])
+  return found unless tree.is_a?(Array)
+
+  if %i[command fcall vcall].include?(tree[0]) && tree[1].is_a?(Array) && tree[1][0] == :@ident && tree[1][1] == "p"
+    found << tree[1][2][0]
+  end
+  tree.each { |node| p_calls(node, found) }
   found
 end
 
@@ -69,12 +86,13 @@ failed = false
 files = Dir.glob(File.join(root, "**", "*.rb")).reject { |path| path.split(File::SEPARATOR).include?("generated") }.sort
 files.each do |path|
   source = File.read(path)
-  if Ripper.sexp(source).nil?
+  tree = Ripper.sexp(source)
+  if tree.nil?
     warn "ruby-hygiene: #{path}: does not parse"
     failed = true
     next
   end
-  findings(Ripper.lex(source)).each do |line, what|
+  (findings(Ripper.lex(source)) + p_calls(tree).map { |line| [line, "p"] }).sort.each do |line, what|
     warn "ruby-hygiene: #{path}:#{line}: #{what} in library code"
     failed = true
   end

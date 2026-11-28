@@ -557,6 +557,20 @@ RSpec.describe "The route of a Rack request" do
   end
 end
 
+RSpec.describe "The path of a Rack request" do
+  it "is recorded decoded, as Go and Python record it and as ignore_paths matches it" do
+    Libo11y::Testing.start_recorder do |rec|
+      app = Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry, canonical_line: true)
+      app.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/users/caf%C3%A9")
+      app.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/files/100%zz")
+
+      expect(rec.spans.map { |span| span.attributes["url.path"] }).to eq(["/users/café", "/files/100%zz"])
+      summary = rec.logs.find { |record| record.event_name == Libo11y::Spec::EVENT_REQUEST_SUMMARY }
+      expect(summary.attributes["url.path"]).to eq("/users/café")
+    end
+  end
+end
+
 RSpec.describe "The canonical line of a Rack request" do
   it "carries the method as it was sent when that is not a standard one, as the Go and Python summaries do" do
     Libo11y::Testing.start_recorder do |rec|

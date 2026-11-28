@@ -68,8 +68,10 @@ module Libo11y
       end
 
       def call(env)
-        path = env["PATH_INFO"].to_s
-        return @app.call(env) if ignored?(decode_path(path), env)
+        # The decoded path, as Go and Python record it: url.path, the
+        # summary and ignore_paths all see the same text.
+        path = decode_path(env["PATH_INFO"].to_s)
+        return @app.call(env) if ignored?(path, env)
 
         previous_route = Thread.current[ROUTE_FIBER_KEY]
         Thread.current[ROUTE_FIBER_KEY] = nil
@@ -350,9 +352,11 @@ module Libo11y
       end
 
       def decode_path(raw)
-        URI.decode_www_form_component(raw.gsub("+", "%2B"))
+        # Bytes that are not UTF-8 are replaced: one such attribute value
+        # fails a whole OTLP export.
+        URI.decode_www_form_component(raw.gsub("+", "%2B")).scrub
       rescue ArgumentError
-        raw
+        raw.scrub
       end
 
       def request_headers(env)

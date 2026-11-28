@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `add_view` on the handle's meter provider raises `ArgumentError` for a view that selects a histogram libo11y has registered a view for. The SDK cannot take a view back and would write the histogram as two streams. Give such a view in the `views` option.
 - `inspect` and `pp` on the handle's logger, its providers, a meter, an instrument, the HTTP client, the DB client and the Rack middleware show the class only. Ruby's own `inspect` followed their instance variables to the OTLP exporters and printed their headers. `Options#inspect` shows a Hash, an Array and any other object by its size or class, so an `env` with OTLP headers is not printed.
 - `sdk_provider` on the handle's meter provider is gone. It handed out the SDK's own provider, whose meters are not classified.
+- `url.path` on a Rack request's span and summary is the decoded path, as Go and Python record it and as `ignore_paths` already matched it. 0.2.0 recorded the percent-encoded `PATH_INFO`.
 - An injected log processor owns the log export path, as an injected span processor owns the trace export path. With `log_processors` set, no OTLP log exporter is built from the environment, and the summary reports `o11y.config.logs=injected`.
 - A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
@@ -116,7 +117,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `container.id` was not detected under cgroup v2 with a cgroup namespace, which is what current Docker, containerd, Podman and Kubernetes run, and a run of 64 hex digits anywhere in a cgroup line was taken for one. The cgroup path is read segment by segment, and the mount of `/etc/hostname` in `/proc/self/mountinfo` is read when the cgroup file names no container, as the Python implementation does.
 - A span exporter whose shutdown or flush raises no longer keeps the injected span processors from being shut down.
 - A Rack response with no body, or one whose connection the application hijacks, ends the request when the application returns. The middleware wrapped it and waited for a close that never comes. A wrapped body no longer answers `to_str`.
-- `Record#max` raises `ArgumentError` for a `Complex`, and replaces one under the key. Of two OTLP headers in one variable that differ in case only, the later stays.
+- `Record#max` raises `ArgumentError` for a `Complex`. Of two OTLP headers in one variable that differ in case only, the later stays.
+- A propagator that raises no longer fails the request, the outbound call or `Telemetry#inject` and `#extract`. It is reported to OpenTelemetry's error handler and skipped, as OpenTelemetry's own composite propagator does.
+- A span the policy changes keeps every other member of its data, also one a later SDK release adds. The data was rebuilt from a fixed list of members.
 - One injected log processor whose shutdown raises no longer keeps the processors after it from being shut down. Each processor of a shutdown or a flush gets the time that is left, and its error is in the report.
 - An `o11y.telemetry.dropped` event is not handed to a further sink once the shutdown's deadline has passed. 0.2.0 went on to the remaining sinks after `shutdown` had returned.
 - The registry YAML reader takes libyaml's own word for what is a double-quoted scalar, so a quote after a comma or a bracket inside a plain scalar is plain text. A problem in the first document is reported before a later document that does not parse, as the conformance contract says.
@@ -125,7 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Record#max` keeps the larger of the value under a key and a new one, as `Record.Max` does in Go and `max` in Python. NaN is ignored.
+- `Record#max` keeps the larger of the value under a key and a new one, by the rule of Go's `Record.Max`: a Float under the key that is at least as large stays, and anything else under the key is replaced. NaN is ignored.
+- A "Wide events" section in the README shows `Libo11y.start_record`, `Record#set`, `add`, `max` and `emit_event`, and the record of a Rack request.
 - Every option is documented: in YARD on `Libo11y::Options` and in an "Options" table in the README, with its type, its default and the error it raises.
 - The release check asserts the specification's schema URL on the resource of each signal and a metric exemplar that names the span, on the installed gem over OTLP.
 

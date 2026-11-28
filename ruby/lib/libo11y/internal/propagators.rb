@@ -67,12 +67,26 @@ module Libo11y
           @propagators = propagators
         end
 
+        # A propagator that raises is reported to OpenTelemetry's error
+        # handler and skipped, as OpenTelemetry's own composite propagator
+        # does: a fault in telemetry must not fail the request or the call
+        # it rides on.
         def inject(carrier, context: OpenTelemetry::Context.current, setter: OpenTelemetry::Context::Propagation.text_map_setter)
-          @propagators.each { |p| p.inject(carrier, context: context, setter: setter) }
+          @propagators.each do |propagator|
+            propagator.inject(carrier, context: context, setter: setter)
+          rescue StandardError => e
+            OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in inject")
+          end
+          nil
         end
 
         def extract(carrier, context: OpenTelemetry::Context.current, getter: OpenTelemetry::Context::Propagation.text_map_getter)
-          @propagators.reduce(context) { |ctx, p| p.extract(carrier, context: ctx, getter: getter) }
+          @propagators.reduce(context) do |extracted, propagator|
+            propagator.extract(carrier, context: extracted, getter: getter)
+          rescue StandardError => e
+            OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in extract")
+            extracted
+          end
         end
 
         def fields

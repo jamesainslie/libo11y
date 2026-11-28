@@ -106,6 +106,15 @@ RSpec.describe "The public API's edges" do
       expect(record.attributes).to eq("db.slowest" => 0.9, "kept" => 12.0, "nan_first" => 5.0, "replaced" => 3.0, "whole" => 7.0)
     end
 
+    it "replaces a value that is not a Float, as Go does, and leaves one that wins as it is" do
+      record = described_class.new
+      record.add("n", 10).max("n", 5)
+      record.set("big", (2**60) + 1).max("big", 1)
+      record.max("f", 2.5).max("f", 1)
+
+      expect(record.attributes).to eq("n" => 5.0, "big" => 1.0, "f" => 2.5)
+    end
+
     it "refuses a max that is not a real number" do
       expect { described_class.new.max("k", "9") }.to raise_error(ArgumentError, /max/)
       expect { described_class.new.max("k", Complex(1, 2)) }.to raise_error(ArgumentError, /max/)
