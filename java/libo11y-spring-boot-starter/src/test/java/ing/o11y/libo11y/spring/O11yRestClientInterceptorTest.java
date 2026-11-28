@@ -102,6 +102,9 @@ class O11yRestClientInterceptorTest {
                 () -> interceptor.intercept(request, new byte[0], (req, body) -> {
                     throw new IOException("refused");
                 }));
+        assertEquals(StatusCode.ERROR, onlyClientSpan().getStatus().getStatusCode());
+        // Status descriptions are not classified, and an exception message can quote request data.
+        assertEquals("", onlyClientSpan().getStatus().getDescription());
         assertEquals(
                 IOException.class.getName(), onlyClientSpan().getAttributes().get(ERROR_TYPE));
         assertEquals(
