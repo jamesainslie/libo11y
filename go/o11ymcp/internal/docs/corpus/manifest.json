@@ -428,6 +428,13 @@
       "bytes": 29219
     },
     {
+      "path": "ts/packages/mcp/README.md",
+      "title": "`@libo11y/mcp`",
+      "category": "readme",
+      "sha256": "cc9b562d9f2aeccc0c05d38ce4d59c6899f5dfac73c3e11f7253443bf9f248d4",
+      "bytes": 1186
+    },
+    {
       "path": "ts/packages/react-native/README.md",
       "title": "@libo11y/react-native",
       "category": "readme",

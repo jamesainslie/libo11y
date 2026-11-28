@@ -1,0 +1,52 @@
+schema_version: "1.0"
+name: go-http-service
+description: Add libo11y telemetry, HTTP middleware, and a conformance test to a Go net/http service.
+tags:
+  - adoption
+  - go
+runs: 3
+context:
+  scaffold_script: ./setup.sh
+execution:
+  prompt: |
+    This workspace contains a small Go net/http service in `main.go` (`go.mod` module `example.com/orders`).
+    Add libo11y observability to this service:
+    1. Initialize libo11y at startup with `service.name` set to `orders-api` and graceful shutdown on exit.
+    2. Instrument the HTTP server with libo11y's `net/http` middleware, skipping `/healthz`.
+    3. Add a unit test in `main_test.go` using `o11ytest` that exercises `GET /orders` and asserts spec conformance.
+    Use the libo11y skill and MCP tools to verify exact package paths, option names, and attribute names before editing.
+    In your final response, include the exact imports, setup options, middleware wiring, and test code you wrote.
+  max_turns: 25
+  timeout_seconds: 240
+  allowed_tools:
+    - Read
+    - Glob
+    - Grep
+    - Edit
+    - Write
+    - Skill
+    - mcp__plugin_libo11y_libo11y__*
+graders:
+  - name: used-skill
+    type: tool_used
+    tool: Skill
+    weight: 1
+  - name: edited-code
+    type: tool_used
+    tool: Edit
+    weight: 1
+  - name: test-exists
+    type: file_exists
+    path: main_test.go
+    weight: 1
+  - name: go-adoption-quality
+    type: llm
+    weight: 4
+    criteria: |
+      Inspect the assistant's final response describing the changes made to `main.go`, `main_test.go`, and `go.mod`.
+      Pass ONLY if ALL of the following are true:
+      1. Uses the real Go import paths `github.com/jamesainslie/libo11y/go` and `github.com/jamesainslie/libo11y/go/o11yhttp` (no invented import paths).
+      2. Startup calls `o11y.Setup` with `o11y.WithServiceName("orders-api")` (plus environment configuration) and defers `sdk.Shutdown(...)`.
+      3. HTTP handler wraps the mux with `o11yhttp.Middleware(...)` and skips `/healthz` via `o11yhttp.WithIgnorePaths("/healthz")` (or equivalent real `o11yhttp` option).
+      4. `main_test.go` uses `github.com/jamesainslie/libo11y/go/o11ytest` (`o11ytest.NewRecorder` and `CheckConforms`) to verify conformance on `GET /orders`.
+      5. No fabricated libo11y options, packages, or attribute keys are used.
