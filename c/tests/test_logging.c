@@ -359,7 +359,11 @@ static void test_wide_event_record_and_capture_redaction(void) {
     ASSERT_NOT_NULL(charged);
     ASSERT_EQ_STR("XXXX", o11y_test_log_attr_str(charged, "card.last4"));
     ASSERT_EQ_STR("REDACTED", o11y_test_log_attr_str(charged, "card.cvv"));
-    ASSERT_TRUE(strstr(o11y_test_console_output(rec_test, NULL), "4242") == NULL);
+    const char *console_out = o11y_test_console_output(rec_test, NULL);
+    ASSERT_NOT_NULL(console_out);
+    ASSERT_STR_CONTAINS(console_out, "\"card.last4\":\"XXXX\"");
+    ASSERT_STR_CONTAINS(console_out, "\"card.cvv\":\"REDACTED\"");
+    ASSERT_TRUE(strstr(console_out, "\"4242\"") == NULL);
 
     o11y_ctx_destroy(ctx);
     o11y_record_destroy(wide);
