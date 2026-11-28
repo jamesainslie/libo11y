@@ -46,6 +46,7 @@ const checkedPiiMode = abi.checkedPiiMode;
 const checkedSampler = abi.checkedSampler;
 const checkedExemplarFilter = abi.checkedExemplarFilter;
 const convertAttrs = abi.convertAttrs;
+const convertAttrsStrict = abi.convertAttrsStrict;
 const WalkState = abi.WalkState;
 const composite_walk_budget = abi.composite_walk_budget;
 const convertLogValueBounded = abi.convertLogValueBounded;
@@ -373,7 +374,7 @@ fn buildSdk(is_setup: bool, opts: c.Options, diag_out: ?*c.Diagnostic) (o11y.Set
         diag_out,
     );
     const extra_envs = try buildExtraEnvs(arena, opts.extra_environments, opts.extra_environments_len, diag_out);
-    const res_attrs = try convertAttrs(arena, opts.resource_attributes, opts.resource_attributes_len);
+    const res_attrs = try convertAttrsStrict(arena, opts.resource_attributes, opts.resource_attributes_len, diag_out);
     const extra_sinks = try buildExtraSinks(arena, opts.extra_log_sinks, opts.extra_log_sinks_len, diag_out);
     const app_regs = try buildAppRegistries(arena, opts.app_registries, opts.app_registries_len, diag_out);
     const hist_buckets = try buildHistogramBuckets(arena, opts.histogram_buckets, opts.histogram_buckets_len, diag_out);
@@ -417,6 +418,7 @@ fn buildSdk(is_setup: bool, opts: c.Options, diag_out: ?*c.Diagnostic) (o11y.Set
         .diagnostic = &zig_diag,
         .sdk_language = "c",
         .sdk_version = rt.c_version,
+        .scope_name = "github.com/jamesainslie/libo11y/c",
         .emit_process_runtime = false,
     };
 
@@ -520,9 +522,13 @@ const BeforeShutdownTrampoline = struct {
     }
 };
 
+/// Process-wide single-waiter guard for `o11y_shutdown_on_signals`.
+var signal_waiter_active: std.atomic.Value(bool) = .init(false);
+
 export fn o11y_shutdown_on_signals(sdk: ?*SdkHandle, opts_ptr: ?*const c.SignalOptions, out_report: ?*c.ShutdownReport) c.Err {
     if (out_report) |dst| dst.* = .{};
     const h = sdk orelse return .invalid_argument;
+    if (comptime builtin.os.tag == .windows) return .invalid_argument;
     const opts = if (opts_ptr) |p| p.* else c.SignalOptions{};
 
     var tramp: BeforeShutdownTrampoline = undefined;
@@ -534,7 +540,7 @@ export fn o11y_shutdown_on_signals(sdk: ?*SdkHandle, opts_ptr: ?*const c.SignalO
 
     var sig_buf: [max_signals]std.posix.SIG = undefined;
     var sigs: []const std.posix.SIG = &.{ .INT, .TERM };
-    if (builtin.os.tag != .windows and opts.signals_len > 0) {
+    if (opts.signals_len > 0) {
         const raw = opts.signals orelse return .invalid_argument;
         if (opts.signals_len > sig_buf.len) return .invalid_argument;
         const kill_num: c_int = @intCast(@backingInt(std.posix.SIG.KILL));
@@ -550,6 +556,9 @@ export fn o11y_shutdown_on_signals(sdk: ?*SdkHandle, opts_ptr: ?*const c.SignalO
         }
         sigs = sig_buf[0..opts.signals_len];
     }
+
+    if (signal_waiter_active.swap(true, .acq_rel)) return .already_setup;
+    defer signal_waiter_active.store(false, .release);
 
     const report = o11y.shutdownOnSignals(h.telemetry.io, h.telemetry, .{
         .timeout = if (opts.timeout_ms == 0) .fromSeconds(5) else .fromMilliseconds(@intCast(@min(opts.timeout_ms, std.math.maxInt(i64)))),
@@ -1550,7 +1559,7 @@ fn logValueToPiiValue(arena: Allocator, v: c.LogValue, depth: usize, walk: *Walk
             const av = v.value.array_val;
             if (av.len > 0 and av.items == null) return error.InvalidArgument;
             if (av.len == 0) break :blk .{ .array = &.{} };
-            if (!walk.enter(@intFromPtr(av.items.?))) break :blk .{ .string = o11y.pii.truncated };
+            if (!walk.enter(.array, @intFromPtr(av.items.?), av.len)) break :blk .{ .string = o11y.pii.truncated };
             defer walk.leave();
             const out = try arena.alloc(o11y.pii.Value, av.len);
             for (av.items.?[0..av.len], out) |item, *dst| {
@@ -1565,7 +1574,7 @@ fn logValueToPiiValue(arena: Allocator, v: c.LogValue, depth: usize, walk: *Walk
             const mv = v.value.map_val;
             if (mv.len > 0 and mv.items == null) return error.InvalidArgument;
             if (mv.len == 0) break :blk .{ .map = &.{} };
-            if (!walk.enter(@intFromPtr(mv.items.?))) break :blk .{ .string = o11y.pii.truncated };
+            if (!walk.enter(.map, @intFromPtr(mv.items.?), mv.len)) break :blk .{ .string = o11y.pii.truncated };
             defer walk.leave();
             const items = mv.items.?[0..mv.len];
             const keys = try arena.alloc([]const u8, mv.len);
@@ -1602,7 +1611,9 @@ export fn o11y_pii_hash_value(
     if (out_canonical) |oc| oc.* = null;
     if (out_token) |ot| ot[0] = 0;
     const vp = value_ptr orelse return .invalid_argument;
-    if (key == null or key_len < o11y.pii.min_key_len) return .pii_hash_key;
+    if (key_len > 0 and key == null) return .invalid_argument;
+    const raw_key = key orelse return .pii_hash_key;
+    if (key_len < o11y.pii.min_key_len) return .pii_hash_key;
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -1619,7 +1630,7 @@ export fn o11y_pii_hash_value(
     }
     if (out_token) |ot| {
         var tok_buf: [o11y.pii.token_len]u8 = undefined;
-        const tok = o11y.pii.token(&tok_buf, key.?[0..key_len], canon);
+        const tok = o11y.pii.token(&tok_buf, raw_key[0..key_len], canon);
         @memcpy(ot[0..tok.len], tok);
         ot[tok.len] = 0;
     }

@@ -7,6 +7,7 @@ import json
 import logging
 import queue
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -209,7 +210,19 @@ def test_shutdown_on_signals_honors_cancel() -> None:
     assert result.get(timeout=1.0).ok
 
 
-def test_build_info_attrs_in_resource() -> None:
-    with start_recorder(service_name="build-info-parity") as rec:
-        assert rec.telemetry.resource is not None
-        assert rec.telemetry.resource.attributes["service.name"] == "build-info-parity"
+def test_build_info_attrs_in_resource(tmp_path: Path) -> None:
+    info_file = tmp_path / "buildinfo.json"
+    libo11y.buildinfo.write_build_info(
+        info_file,
+        libo11y.buildinfo.BuildInfo(
+            revision="deadbeef1234567890",
+            build_time="2026-11-28T12:00:00Z",
+            modified=True,
+        ),
+    )
+    with start_recorder(service_name="build-info-parity", build_info=info_file) as rec:
+        attrs = rec.telemetry.resource.attributes
+        assert attrs["service.name"] == "build-info-parity"
+        assert attrs["vcs.ref.head.revision"] == "deadbeef1234567890"
+        assert attrs["o11y.build.time"] == "2026-11-28T12:00:00Z"
+        assert attrs["o11y.build.modified"] is True

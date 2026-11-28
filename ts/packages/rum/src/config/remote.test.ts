@@ -123,9 +123,24 @@ test("find returns the newest document or the one before it, so a session keeps 
   assert.equal(c.find("c2")?.version, "c2");
   assert.equal(c.find("c1")?.version, "c1");
   assert.equal(c.find(undefined), undefined);
-  assert.equal(c.find("c0")?.version, "c2", "an unknown version falls back to the newest");
+  assert.equal(c.find("c0"), undefined, "an unknown version finds no document, never another version");
   const later = client(scripted().f, storage).c;
   assert.equal(later.find("c1")?.version, "c1", "the earlier document survives a reload");
+});
+
+test("find gives no document for a version pushed out of the cache, never the newest in its place", async () => {
+  const { f } = scripted(
+    new Response(body("c1"), { status: 200 }),
+    new Response(body("c2"), { status: 200 }),
+    new Response(body("c3"), { status: 200 }),
+  );
+  const { c } = client(f);
+  await c.refresh();
+  await c.refresh();
+  await c.refresh();
+  assert.equal(c.find("c3")?.version, "c3");
+  assert.equal(c.find("c2")?.version, "c2");
+  assert.equal(c.find("c1"), undefined);
 });
 
 test("clear removes the cache, and a response that arrives after it is not cached", async () => {

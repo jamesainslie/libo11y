@@ -981,7 +981,7 @@ mod http_wire {
     }
 }
 
-#[cfg(feature = "otlp-grpc")]
+#[cfg(all(feature = "otlp-grpc", feature = "tokio"))]
 mod grpc_wire {
     use super::*;
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceResponse;

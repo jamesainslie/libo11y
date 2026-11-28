@@ -83,9 +83,10 @@ option.
   `POST <url>?service=&session=&segment=&sent_at=&client_token=`, without
   credentials and uninstrumented, one at a time and in order. Segment
   numbers count per session across tabs, under a Web Lock. `429` and `503`
-  retry after `Retry-After`, at most three attempts, and any other `4xx`
-  drops the segment. At most 4 segments and 4 MiB wait to upload; the
-  oldest goes first past either bound.
+  retry after `Retry-After` and a network error retries after 5 seconds,
+  for at most three attempts. Any other non-2xx status drops the segment.
+  At most 4 segments and 4 MiB wait to upload; the oldest goes first past
+  either bound.
 - **Errors point at the replay.** While a session uploads, its
   `o11y.rum.error` and `o11y.rum.frustration` events carry
   `o11y.rum.replay.segment`, the number of the segment being sent or last
@@ -94,8 +95,9 @@ option.
   yet sent and removes the shared segment counter.
 - **Where it runs.** Replay records pages and extension pages. It refuses
   to start, with one warning, in an extension content script, which must
-  not record the host page, and in a browser without Web Locks or
-  `CompressionStream`.
+  not record the host page, in a browser without Web Locks,
+  `CompressionStream` or `localStorage`, and when the telemetry has no
+  `service.name`.
 
 ## Privacy model
 

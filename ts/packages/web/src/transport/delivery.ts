@@ -3,7 +3,7 @@
  */
 import { diag } from "@opentelemetry/api";
 import type { OtlpBatch, OtlpSignal } from "../contracts/otlp.ts";
-import type { QueueEntry } from "../contracts/queue.ts";
+import type { NewQueueEntry, QueueEntry } from "../contracts/queue.ts";
 import type {
   Delivery,
   DeliveryOptions,
@@ -95,6 +95,8 @@ function dropped(signal: string, reason: string, cause?: unknown): DeliveryResul
  * longer ("queued"),
  * and a fatal one is "dropped" with an error. When isOnline() is false the batch skips the attempt
  * and is queued. Every "queued" outcome schedules a drain.
+ * Closing the gate or clearing the queue invalidates deliveries and drains already in flight.
+ * clear waits for any pending writes before emptying the queue.
  *
  * drain(): as the contract says. Each claimed entry is sent; ok and fatal remove it, retry
  * reschedules it after backoffDelay(attempts + 1), or Retry-After when that is longer. A round stops
@@ -126,6 +128,9 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   let timer: unknown;
   let hasTimer = false;
   let draining: Promise<void> | undefined;
+  let grantEpoch = 0;
+  let clearing = 0;
+  let stopping = false;
   let stopped = false;
   // Set when shutdown's deadline passed: an attempt that settles later touches nothing.
   let expired = false;
@@ -138,6 +143,11 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   const leased = new Set<string>();
   // The deliver calls that have not settled yet.
   const delivering = new Set<Promise<DeliveryResult>>();
+  const pendingWrites = new Set<Promise<QueueEntry | undefined>>();
+
+  function isCurrent(epoch: number): boolean {
+    return epoch === grantEpoch && !expired && !stopped && gate.recording();
+  }
 
   function cancelTimer(): void {
     if (!hasTimer) return;
@@ -159,13 +169,13 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
     );
   }
 
-  // arm keeps exactly one timer, for the queue's next due entry, or none when it is empty.
-  async function arm(): Promise<void> {
-    if (queue === undefined || stopped) return;
+  // arm keeps one timer for the next due entry, delayed further while the page is hidden.
+  async function arm(epoch: number, minDelay = 0): Promise<void> {
+    if (queue === undefined || stopping || !isCurrent(epoch)) return;
     const due = await queue.nextDue();
-    if (stopped) return;
+    if (stopping || !isCurrent(epoch)) return;
     if (due === undefined) cancelTimer();
-    else armIn(due - now());
+    else armIn(Math.max(due - now(), minDelay));
   }
 
   // retryDelay honours Retry-After (clamped to maxRetryAfterMillis) as a lower bound on the backoff,
@@ -193,37 +203,50 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
     }
   }
 
-  // enqueue stores a batch that failed retryably for a later attempt.
-  async function enqueue(batch: OtlpBatch, notBefore: number, reason: string): Promise<DeliveryResult> {
-    if (queue === undefined) return dropped(batch.signal, `${reason}, and there is no retry queue`);
-    // Consent may have been revoked, and the queue cleared, while the attempt was on the wire. The
-    // check and the put run in one turn, so a clear() issued after the gate closed comes after it.
-    if (!gate.recording()) return GATE_DROP;
-    const entry = await queue.put({ signal: batch.signal, body: batch.body, notBefore });
-    if (entry === undefined) return dropped(batch.signal, `${reason}, and the retry queue refused it`);
-    diag.debug(`libo11y: ${batch.signal} batch queued for retry: ${reason}`);
-    await arm();
-    return QUEUED;
+  async function put(batch: NewQueueEntry): Promise<QueueEntry | undefined> {
+    const write = queue?.put(batch);
+    if (write === undefined) return undefined;
+    pendingWrites.add(write);
+    try {
+      return await write;
+    } finally {
+      pendingWrites.delete(write);
+    }
   }
 
-  async function deliverPersisted(batch: OtlpBatch): Promise<DeliveryResult> {
-    if (queue === undefined) return deliverDirect(batch);
-    const entry = await queue.put({ signal: batch.signal, body: batch.body, leaseMillis });
-    if (!gate.recording()) {
-      if (entry !== undefined) await queue.remove([entry.id]);
-      return GATE_DROP;
-    }
+  // enqueue stores a batch that failed retryably for a later attempt.
+  async function enqueue(
+    batch: OtlpBatch,
+    notBefore: number,
+    reason: string,
+    epoch: number,
+  ): Promise<DeliveryResult> {
+    if (!isCurrent(epoch)) return GATE_DROP;
+    if (queue === undefined) return dropped(batch.signal, `${reason}, and there is no retry queue`);
+    const entry = await put({ signal: batch.signal, body: batch.body, notBefore });
+    if (!isCurrent(epoch)) return GATE_DROP;
+    if (entry === undefined) return dropped(batch.signal, `${reason}, and the retry queue refused it`);
+    diag.debug(`libo11y: ${batch.signal} batch queued for retry: ${reason}`);
+    await arm(epoch);
+    return isCurrent(epoch) ? QUEUED : GATE_DROP;
+  }
+
+  async function deliverPersisted(batch: OtlpBatch, epoch: number): Promise<DeliveryResult> {
+    if (queue === undefined) return deliverDirect(batch, epoch);
+    const entry = await put({ signal: batch.signal, body: batch.body, leaseMillis });
+    if (!isCurrent(epoch)) return GATE_DROP;
     if (entry === undefined) {
       // The queue refused it (larger than the queue's bound): one attempt, no retry.
       const result = await attempt(batch, mode());
+      if (!isCurrent(epoch)) return GATE_DROP;
       if (result.kind === "ok") return SENT;
       return dropped(batch.signal, `${result.reason}, and the queue refused it`);
     }
     if (!isOnline()) {
       // Release the lease so the drain on "online" can claim it at once.
       await queue.reschedule(entry.id, now());
-      await arm();
-      return QUEUED;
+      await arm(epoch);
+      return isCurrent(epoch) ? QUEUED : GATE_DROP;
     }
     leased.add(entry.id);
     let result: SendResult;
@@ -232,9 +255,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
     } finally {
       leased.delete(entry.id);
     }
-    // Shutdown's deadline passed while it was on the wire: shutdown released the lease, and the
-    // entry stays for the next page or wake.
-    if (expired) return QUEUED;
+    if (!isCurrent(epoch)) return GATE_DROP;
     if (result.kind === "ok") {
       await queue.remove([entry.id]);
       return SENT;
@@ -243,27 +264,29 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
       await queue.remove([entry.id]);
       return dropped(batch.signal, result.reason);
     }
-    if (!gate.recording()) {
-      // Revoked while the attempt was on the wire: keep nothing.
-      await queue.remove([entry.id]);
-      return GATE_DROP;
-    }
     await queue.reschedule(entry.id, now() + retryDelay(result, 1));
-    await arm();
-    return QUEUED;
+    await arm(epoch);
+    return isCurrent(epoch) ? QUEUED : GATE_DROP;
   }
 
-  async function deliverDirect(batch: OtlpBatch): Promise<DeliveryResult> {
-    if (!isOnline()) return enqueue(batch, now(), "offline");
+  async function deliverDirect(batch: OtlpBatch, epoch: number): Promise<DeliveryResult> {
+    if (!isOnline()) return enqueue(batch, now(), "offline", epoch);
     const result = await attempt(batch, mode());
+    if (!isCurrent(epoch)) return GATE_DROP;
     if (result.kind === "ok") return SENT;
-    if (expired) return dropped(batch.signal, "the shutdown deadline passed while it was in flight");
     if (result.kind === "fatal") return dropped(batch.signal, result.reason);
-    return enqueue(batch, now() + retryDelay(result, 1), result.reason);
+    return enqueue(batch, now() + retryDelay(result, 1), result.reason, epoch);
   }
 
   function canDrain(): boolean {
-    return queue !== undefined && !stopped && gate.recording() && mode() !== "unload" && isOnline();
+    return (
+      queue !== undefined &&
+      !stopping &&
+      clearing === 0 &&
+      gate.recording() &&
+      mode() !== "unload" &&
+      isOnline()
+    );
   }
 
   // settleEntry applies one drain attempt's result; true when it was a retry.
@@ -280,18 +303,20 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
 
   async function drainRounds(): Promise<void> {
     if (queue === undefined) return;
+    const epoch = grantEpoch;
     // Round after round while the collector accepts; a round with a retry ends the drain, and the
     // timer picks up the rescheduled entries when they are due.
     let more = true;
-    while (more && canDrain()) {
+    while (more && isCurrent(epoch) && canDrain()) {
       const entries = await queue.claim(now(), drainBatch, leaseMillis);
+      if (!isCurrent(epoch)) return;
       if (entries.length === 0) break;
       for (const entry of entries) leased.add(entry.id);
       let retried = false;
       try {
         for (const entry of entries) {
           // A claimed entry left unsent keeps its lease, which simply runs out.
-          if (!gate.recording() || stopped) return;
+          if (!isCurrent(epoch) || stopping) return;
           // The entries of a round are sent one after another, so a slow collector can use up the
           // lease. Once less than half of it is left, another tab could claim the entry while this
           // attempt is still on the wire and send it twice; leave the rest for when the lease ends.
@@ -300,8 +325,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
             break;
           }
           const result = await attempt(entry, "normal");
-          // Shutdown's deadline passed while it was on the wire, and shutdown released the lease.
-          if (expired) return;
+          if (!isCurrent(epoch)) return;
           retried = (await settleEntry(entry, result)) || retried;
           leased.delete(entry.id);
         }
@@ -310,25 +334,15 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
       }
       if (retried) more = false;
     }
-    await arm();
-  }
-
-  // armHidden looks again later while the page is hidden, no sooner than the initial backoff, and
-  // only while something is queued, so an idle hidden page keeps no timer.
-  async function armHidden(): Promise<void> {
-    if (queue === undefined || stopped) return;
-    const due = await queue.nextDue();
-    if (stopped) return;
-    if (due === undefined) cancelTimer();
-    else armIn(Math.max(due - now(), initialBackoffMillis));
+    await arm(epoch);
   }
 
   function drain(): Promise<void> {
     if (draining !== undefined) return draining;
     if (!canDrain()) {
       // A hidden page does not drain; look again later rather than wait for the next event.
-      if (queue !== undefined && !stopped && gate.recording() && mode() === "unload") {
-        return armHidden().catch((err: unknown) => {
+      if (!stopping && clearing === 0 && gate.recording() && mode() === "unload") {
+        return arm(grantEpoch, initialBackoffMillis).catch((err: unknown) => {
           diag.warn(`libo11y: scheduling the retry queue failed: ${message(err)}`);
         });
       }
@@ -351,13 +365,19 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   events?.addEventListener("online", onOnline);
   const unsubscribe = gate.subscribe((open) => {
     if (open) void drain();
+    else {
+      grantEpoch++;
+      cancelTimer();
+    }
   });
 
   async function deliverOnce(batch: OtlpBatch): Promise<DeliveryResult> {
-    if (!gate.recording()) return GATE_DROP;
+    if (stopping || clearing > 0 || !gate.recording()) return GATE_DROP;
+    const epoch = grantEpoch;
     try {
-      return persistFirst ? await deliverPersisted(batch) : await deliverDirect(batch);
+      return persistFirst ? await deliverPersisted(batch, epoch) : await deliverDirect(batch, epoch);
     } catch (err) {
+      if (!isCurrent(epoch)) return GATE_DROP;
       return dropped(batch.signal, message(err), err);
     }
   }
@@ -365,7 +385,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   // stop is shutdown. With a deadline, the drain and the deliveries in flight get until then; the
   // attempts still in flight are aborted and their entries' leases released.
   async function stop(timeoutMillis: number | undefined): Promise<DeliveryShutdownReport> {
-    stopped = true;
+    stopping = true;
     cancelTimer();
     events?.removeEventListener("online", onOnline);
     unsubscribe();
@@ -404,17 +424,24 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
     },
     drain,
     async clear() {
+      grantEpoch++;
+      clearing++;
       cancelTimer();
-      while (draining !== undefined) await draining;
       try {
+        while (draining !== undefined) await draining;
+        if (pendingWrites.size > 0) await Promise.allSettled(pendingWrites);
         await queue?.clear();
       } catch (err) {
         diag.warn(`libo11y: clearing the retry queue failed: ${message(err)}`);
+      } finally {
+        clearing--;
+        cancelTimer();
       }
-      cancelTimer();
     },
     shutdown(opts) {
-      shutdownPromise ??= stop(opts?.timeoutMillis);
+      shutdownPromise ??= stop(opts?.timeoutMillis).finally(() => {
+        stopped = true;
+      });
       return shutdownPromise;
     },
   };

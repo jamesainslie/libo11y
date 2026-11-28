@@ -36,10 +36,10 @@ use opentelemetry::Context;
 use opentelemetry::trace::SpanBuilder;
 use opentelemetry_sdk::trace::SdkTracer;
 use tracing::subscriber::Interest;
-use tracing::{Level, Metadata, Subscriber};
+use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_subscriber::Layer;
-use tracing_subscriber::filter::{dynamic_filter_fn, filter_fn};
-use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::{Context as LayerContext, Filter, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 
 use crate::Error;
@@ -101,12 +101,19 @@ impl opentelemetry::trace::Tracer for CellTracer {
     }
 }
 
+fn is_sqlx_raw_sql_target(target: &str) -> bool {
+    target == "sqlx::query"
+        || target.starts_with("sqlx::query::")
+        || target == "sqlx::explain"
+        || target.starts_with("sqlx::explain::")
+}
+
 /// Whether `metadata` is eligible for the span layer at `span_level`:
 /// non-diagnostic spans at or above `span_level`, and only `ERROR` events, so
 /// an error event sets the span's status and every other event is a log record
-/// only. `sqlx::query` events are excluded so raw SQL in `db.statement` or
-/// `summary` cannot reach span events when a caller lowers `SQLx`'s query log
-/// level to `ERROR`.
+/// only. `sqlx::query` and `sqlx::explain` events are excluded so raw SQL in
+/// `db.statement`, `summary`, or explain message bodies cannot reach span
+/// events when a caller lowers `SQLx`'s query log level.
 fn span_layer_eligible(metadata: &Metadata<'_>, span_level: Level) -> bool {
     if is_diagnostic(metadata) {
         return false;
@@ -114,11 +121,44 @@ fn span_layer_eligible(metadata: &Metadata<'_>, span_level: Level) -> bool {
     if metadata.is_span() {
         *metadata.level() <= span_level
     } else {
-        let target = metadata.target();
         metadata.is_event()
             && *metadata.level() == Level::ERROR
-            && target != "sqlx::query"
-            && !target.starts_with("sqlx::query::")
+            && !is_sqlx_raw_sql_target(metadata.target())
+    }
+}
+
+/// Per-layer filter for the span layer that checks telemetry suppression,
+/// `span_level`, and both native `tracing` and `log`-bridged `sqlx::query` /
+/// `sqlx::explain` targets.
+struct SpanFilter {
+    cell: Arc<PartsCell>,
+}
+
+impl<S: Subscriber> Filter<S> for SpanFilter {
+    fn enabled(&self, metadata: &Metadata<'_>, _cx: &LayerContext<'_, S>) -> bool {
+        !Context::is_current_telemetry_suppressed()
+            && span_layer_eligible(metadata, self.cell.current().span_level)
+    }
+
+    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
+        if span_layer_eligible(metadata, self.cell.current().span_level) {
+            Interest::sometimes()
+        } else {
+            Interest::never()
+        }
+    }
+
+    fn event_enabled(&self, event: &Event<'_>, _cx: &LayerContext<'_, S>) -> bool {
+        if Context::is_current_telemetry_suppressed() {
+            return false;
+        }
+        #[cfg(feature = "log")]
+        if let Some(norm) = tracing_log::NormalizeEvent::normalized_metadata(event)
+            && is_sqlx_raw_sql_target(norm.target())
+        {
+            return false;
+        }
+        !is_sqlx_raw_sql_target(event.metadata().target())
     }
 }
 
@@ -137,19 +177,9 @@ where
     let for_handler = Arc::clone(&cell);
     let diagnostics = DiagnosticsLayer::new(move || Arc::clone(&for_handler.current().handler))
         .with_filter(filter_fn(reports));
-    let for_spans = Arc::clone(&cell);
-    let for_callsite = Arc::clone(&cell);
-    let span_filter = dynamic_filter_fn(move |metadata, _ctx| {
-        !Context::is_current_telemetry_suppressed()
-            && span_layer_eligible(metadata, for_spans.current().span_level)
-    })
-    .with_callsite_filter(move |metadata| {
-        if span_layer_eligible(metadata, for_callsite.current().span_level) {
-            Interest::sometimes()
-        } else {
-            Interest::never()
-        }
-    });
+    let span_filter = SpanFilter {
+        cell: Arc::clone(&cell),
+    };
     let spans = tracing_opentelemetry::OpenTelemetryLayer::new(CellTracer(Arc::clone(&cell)))
         .with_context_activation(true)
         .with_error_events_to_status(true)

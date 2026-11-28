@@ -2,7 +2,7 @@
 # python-release-check.sh: validate the libo11y Python distribution as an
 # external consumer installs and runs it.
 #
-# Usage: python-release-check.sh [VERSION] [--from-pypi]
+# Usage: python-release-check.sh [VERSION] [--from-pypi] [--out-dir DIR]
 #
 # Defaults:
 #   VERSION  v0.1.0 (leading v is optional; `make python-release-check` passes
@@ -10,11 +10,11 @@
 #
 # Without --from-pypi:
 #   Verifies python/pyproject.toml carries VERSION and python/CHANGELOG.md has
-#   release notes for VERSION, builds sdist and wheel with `uv build`, verifies
-#   neither ships conformance/ or tests/ and that LICENSE and py.typed are
-#   present, installs the wheel into a throwaway venv, and runs a consumer smoke
-#   test against an in-process OTLPHTTPReceiver and `python -m libo11y registry
-#   check`.
+#   release notes for VERSION, builds sdist and wheel with `uv build` (into
+#   --out-dir when given, else a throwaway directory), verifies neither ships
+#   conformance/ or tests/ and that LICENSE and py.typed are present, installs
+#   the wheel into a throwaway venv, and runs a consumer smoke test against an
+#   in-process OTLPHTTPReceiver and `python -m libo11y registry check`.
 #
 # With --from-pypi (used by the release workflow's pypi-smoke job):
 #   Installs `libo11y==VERSION` directly from PyPI into a throwaway venv and
@@ -24,6 +24,7 @@ set -euo pipefail
 version="v0.1.0"
 version_set=false
 from_pypi=false
+out_dir=""
 
 while (($# > 0)); do
 	case "$1" in
@@ -31,8 +32,16 @@ while (($# > 0)); do
 		from_pypi=true
 		shift
 		;;
+	--out-dir)
+		[[ $# -ge 2 ]] || {
+			echo "python-release-check: --out-dir requires a directory" >&2
+			exit 2
+		}
+		out_dir="$2"
+		shift 2
+		;;
 	-h | --help)
-		echo "usage: python-release-check.sh [VERSION] [--from-pypi]" >&2
+		echo "usage: python-release-check.sh [VERSION] [--from-pypi] [--out-dir DIR]" >&2
 		exit 0
 		;;
 	-*)
@@ -41,7 +50,7 @@ while (($# > 0)); do
 		;;
 	*)
 		if [[ "$version_set" == true ]]; then
-			echo "usage: python-release-check.sh [VERSION] [--from-pypi]" >&2
+			echo "usage: python-release-check.sh [VERSION] [--from-pypi] [--out-dir DIR]" >&2
 			exit 2
 		fi
 		version="$1"
@@ -83,7 +92,12 @@ else
 	"$repo_root/scripts/release-notes.sh" "$plain" "$repo_root/python/CHANGELOG.md" >/dev/null
 	echo "python-release-check: python/pyproject.toml and python/CHANGELOG.md match $plain"
 
-	dist="$tmp/dist"
+	if [[ -n "$out_dir" ]]; then
+		mkdir -p "$out_dir"
+		dist="$out_dir"
+	else
+		dist="$tmp/dist"
+	fi
 	uv build --quiet --out-dir "$dist" "$repo_root/python"
 
 	wheel="$(find "$dist" -maxdepth 1 -name "libo11y-${plain}-*.whl" | head -n 1)"

@@ -4,22 +4,22 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "95903b8e188d0613c1ebd8e8f772d0782fc8d007783482f6166680843fd02e71",
-      "bytes": 36999
+      "sha256": "58d6dfeba1ef6a45088d80c1993b544199b6c959db8461fc32e74de5b5155fec",
+      "bytes": 37717
     },
     {
       "path": "c/README.md",
       "title": "libo11y for C11",
       "category": "readme",
-      "sha256": "3e656b1d3cee7686fb6a0fc1a2ede2d10cc1590fa01dccfec803dd33ddcbed33",
-      "bytes": 18081
+      "sha256": "0cb04b9b24a398d7ea14ad7274d1e2a21a1a6d677acbb551b956aaeb1100d26b",
+      "bytes": 18082
     },
     {
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "b8607da646eee8444fbdc076e1bb79e097f4cae80bbbd8076814d6418107bc3f",
-      "bytes": 57145
+      "sha256": "f78eab8ed17ae77324c5120e99af8009be68492cef7bd250846fb78aba05bb56",
+      "bytes": 58481
     },
     {
       "path": "docs/DESIGN.md",
@@ -32,8 +32,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "6be7344c31b6d00f5076862c1eab0063bfdfcd6fea43cf3f08c6b6f734c90482",
-      "bytes": 91656
+      "sha256": "3dafbb2a833998358dc1315f03044b2ce5b7c007d630b9dab4de0a6d23b5c7d9",
+      "bytes": 113222
     },
     {
       "path": "docs/RUM.md",
@@ -67,8 +67,8 @@
       "path": "go/README.md",
       "title": "libo11y for Go",
       "category": "readme",
-      "sha256": "41f6e5d8816b14db1cec87c935f83c60e6e78c61f4b1293d48c5fff8145583ef",
-      "bytes": 42437
+      "sha256": "00dc6b6753f3547fb926adf4ae9ee9acc643ce3c235cf8b698460f79b7a8158b",
+      "bytes": 42597
     },
     {
       "path": "go/o11yrum/README.md",
@@ -88,8 +88,8 @@
       "path": "java/README.md",
       "title": "libo11y Java",
       "category": "readme",
-      "sha256": "2436e74c709eedb2db083f1062766c122abbda4d86aa7c7abc8dd7810f2957e0",
-      "bytes": 6535
+      "sha256": "075201c0a9027719ef920576c35cc13e7b5e4138f588bbd25a9d52b150c5d306",
+      "bytes": 26286
     },
     {
       "path": "ops/README.md",
@@ -102,8 +102,8 @@
       "path": "python/README.md",
       "title": "libo11y (Python)",
       "category": "readme",
-      "sha256": "fb0d931af464e61e3af4f1e0fc79d71c221f47ff037e231d68d5fc89d10b29ae",
-      "bytes": 7761
+      "sha256": "696348272727b22840ca4e2454b1a01e15cef2c6db07dfdf3afce83fede98268",
+      "bytes": 11746
     },
     {
       "path": "ruby/README.md",
@@ -186,8 +186,8 @@
       "path": "ts/packages/rum-react-native/README.md",
       "title": "@libo11y/rum-react-native",
       "category": "readme",
-      "sha256": "3772222a52fbc520967115bba0bfe2061a04caf46b58922f64cfdd12a5228b63",
-      "bytes": 4911
+      "sha256": "4606398b3de308768823e9d8d7d74c046e0c5111d8637cd0049f1526137c0319",
+      "bytes": 5154
     },
     {
       "path": "ts/packages/rum-react/README.md",
@@ -200,8 +200,8 @@
       "path": "ts/packages/rum-replay/README.md",
       "title": "@libo11y/rum-replay",
       "category": "readme",
-      "sha256": "ef868706aaef566b49a0284b87518953109d18419426b60ea644d7e8281bc27f",
-      "bytes": 15463
+      "sha256": "42e0110fd5ddb6479e9fe738eaf13908d978fcc8c63709c089a9af34ffc00755",
+      "bytes": 15578
     },
     {
       "path": "ts/packages/rum-tanstack-router/README.md",
@@ -214,8 +214,8 @@
       "path": "ts/packages/rum/README.md",
       "title": "@libo11y/rum",
       "category": "readme",
-      "sha256": "6cf8a9e991bad1f567ab20d0cb48bd1b5bfeb11424bc25f5bc6bad62f1c084d2",
-      "bytes": 21139
+      "sha256": "8c7401dbc857d99ecfcd672b979d1284ffed74d9538ce4ffeb803331cf150631",
+      "bytes": 22048
     },
     {
       "path": "ts/packages/server/README.md",
@@ -249,15 +249,15 @@
       "path": "ts/packages/web/README.md",
       "title": "@libo11y/web",
       "category": "readme",
-      "sha256": "b5ee19e1054db818adab48cc2c3908ec15a357ea0ce92a9b9851cd3ba6d3569e",
-      "bytes": 20793
+      "sha256": "aa631d3d0af6f233e7b44243083465dc0a091c51239742193cb671f5bd4582e6",
+      "bytes": 20840
     },
     {
       "path": "ts/packages/webext/README.md",
       "title": "@libo11y/webext",
       "category": "readme",
-      "sha256": "c22faf7a28ce51cbd617ba786162081d9f8a2c34c4bf96eb195b7255574c6b90",
-      "bytes": 13261
+      "sha256": "b280bfbf0ce30a582879fe614805b9179332583c9761460f166bda6152f41a54",
+      "bytes": 13329
     },
     {
       "path": "zig/README.md",

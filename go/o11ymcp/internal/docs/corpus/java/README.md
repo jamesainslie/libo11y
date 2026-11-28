@@ -8,11 +8,11 @@ Java 21+ implementation of the libo11y telemetry contract ([docs/DESIGN.md](../d
 |---|---|
 | `libo11y-bom` | Bill of Materials aligning all `libo11y-*` modules |
 | `libo11y-spec` | Generated spec constants, enums, validation tables, and strict `yaml.v3`-compatible application registry validator |
-| `libo11y` | Core Java 21+ SDK (`O11y.setup` / `O11y.init`, `Telemetry`, `SensitivityPolicy`, `Redact`, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `Signals`, SLF4J/Logback bridge, `O11yDataSource`, `O11yHttpClient`) |
+| `libo11y` | Core Java 21+ SDK (`O11y.setup` / `O11y.init`, `Telemetry`, `ShutdownReport`, `O11yException`, `SensitivityPolicy`, `Redact`, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `Signals`, SLF4J/Logback bridge, `O11yDataSource`, `O11yHttpClient`) |
 | `libo11y-micrometer` | Single-pipeline Micrometer `O11yMeterRegistry` (with `SensitivityMeterFilter` and trace-based exemplars), `O11yMicrometerTracing`, and `O11yObservationHandler` |
-| `libo11y-spring-boot-starter` | Spring Boot 4 auto-configuration (`@ConfigurationProperties("libo11y")`, `SmartLifecycle` graceful shutdown, `O11yFailureAnalyzer`, MVC `O11yServletFilter`, `RestClientCustomizer`, `DataSource` wrapping) |
-| `libo11y-test` | Hermetic `O11yRecorder`, JUnit 5 `O11yExtension`, `assertConforms` / `assertCorrelated` / `assertTriangle`, and in-process `OtlpHttpReceiver` |
-| `libo11y-cli` | `libo11y registry check` command-line validator |
+| `libo11y-spring-boot-starter` | Spring Boot 4 auto-configuration (`@ConfigurationProperties("libo11y")` with configuration metadata, `SmartLifecycle` graceful shutdown, `O11yFailureAnalyzer`, MVC `O11yServletFilter`, `O11yRestClientInterceptor` for `RestClient` and `RestTemplate`, `DataSource` instrumentation that keeps the bean type and never connects at startup) |
+| `libo11y-test` | Hermetic `O11yRecorder`, JUnit 5 `O11yExtension`, `assertConforms` / `assertCorrelated` / `assertTriangle`, and the in-process `OtlpHttpReceiver`, which decodes OTLP/HTTP protobuf into the `opentelemetry-proto` types |
+| `libo11y-cli` | `libo11y registry check` command-line validator, with the same output and exit statuses as the Go binary |
 
 ## Installing
 
@@ -94,6 +94,8 @@ spring:
     name: checkout
 libo11y:
   environment: production
+  http:
+    canonical-line: true
 ```
 
 Then inject standard Micrometer, Observation, SLF4J, and `O11yRecord` APIs in your controllers:
@@ -120,7 +122,84 @@ class CheckoutController {
 }
 ```
 
-Every HTTP request receives a route-aware `SERVER` span, `Server-Timing` header, `http.server.request.duration` histogram with trace exemplars, correlated SLF4J logs, and a single `o11y.request.summary` wide event. Micrometer metrics and `@Observed` / `Observation` timers flow through the same single OTel `SdkMeterProvider` with sensitivity filtering and trace-based exemplars.
+`O11yRecord.current()` returns the request's `o11y.request.summary` record
+because the YAML above sets `libo11y.http.canonical-line`. Without it,
+`current()` returns a record that ignores writes, so the call is safe either
+way.
+
+Every HTTP request outside `libo11y.http.ignore-paths` gets one route-aware
+`SERVER` span, which finishes when the response completes. That includes
+asynchronous requests that return a `Callable` or a `DeferredResult`. The request also records
+`http.server.request.duration`, a histogram with the semantic-convention
+seconds buckets and trace exemplars, and its SLF4J logs carry the trace and
+span IDs. Micrometer metrics and `@Observed` / `Observation` timers flow
+through the same single OTel `SdkMeterProvider` with sensitivity filtering and
+trace-based exemplars.
+
+`libo11y.http.canonical-line=true` turns on one `o11y.request.summary` wide
+event per request. `libo11y.http.server-timing=true` adds a
+`Server-Timing: traceparent;desc="..."` entry to HTML responses only.
+
+### What the starter configures
+
+- While libo11y instruments HTTP servers, Spring's own server request
+  observations are off, so each request has one `SERVER` span. While it
+  instruments `RestClient` and `RestTemplate` calls, Spring's client request
+  observations are off. `libo11y.http.enabled=false` hands the server side
+  back to Spring, and `libo11y.http.client-enabled=false` the client side.
+- The starter builds its handle with `O11y.init` and installs no process
+  globals, so several application contexts can run in one JVM, as a cached
+  Spring test suite does. `libo11y.install-global=true` uses `O11y.setup`
+  instead, which installs `GlobalOpenTelemetry` and `O11y.global()` and emits
+  the `o11y.telemetry.configured` startup event. Only one context per JVM can
+  do that.
+- libo11y's own JSON console output is off by default when the Logback
+  appender is installed, because Boot's console appender already prints each
+  line the appender forwards. It is on when the appender is not installed.
+- The starter contributes its observation handlers and predicates to Boot's
+  `ObservationRegistry`. It defines its own registry only when no other bean
+  provides one.
+- `libo11y.http.ignore-paths` patterns use Go `path.Match` syntax. They match
+  the percent-decoded path inside the application, without the context path,
+  so `/healthz` ignores `/app/healthz` in an application deployed at `/app`.
+  A malformed pattern fails startup.
+- An `O11yOptionsCustomizer` bean receives the `O11yOptions.Builder` before the
+  handle is built, for options that have no property.
+- The starter ships Spring Boot configuration metadata, so an IDE completes
+  and documents the `libo11y.*` properties.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `libo11y.enabled` | `true` | turns the auto-configuration on or off |
+| `libo11y.service-name` | `spring.application.name` | `service.name` |
+| `libo11y.service-version` | unset | `service.version` |
+| `libo11y.service-namespace` | unset | `service.namespace` |
+| `libo11y.environment` | unset | `deployment.environment.name`, one of the spec's environment names |
+| `libo11y.extra-environments` | empty | environment names accepted besides the spec's own |
+| `libo11y.strict-identity` | `true` | fails startup when the service name or environment is missing or invalid |
+| `libo11y.pii-mode` | `DROP` | `DROP`, `HASH` or `KEEP` for PII-classified attributes |
+| `libo11y.pii-hash-key` | unset | the `HASH` key as raw UTF-8 text, or `base64:` or `hex:` followed by the encoded key |
+| `libo11y.exemplar-filter` | unset | the exemplar filter. Unset uses `OTEL_METRICS_EXEMPLAR_FILTER` or trace-based |
+| `libo11y.runtime-metrics` | `true` | records the JVM runtime metrics |
+| `libo11y.hermetic` | `false` | reads no `OTEL_*` variable and exports nothing that is not configured in code |
+| `libo11y.install-global` | `false` | installs the process globals and runs the startup canary |
+| `libo11y.install-logback-appender` | `true` | routes SLF4J/Logback through libo11y with an appender on the root logger |
+| `libo11y.console-enabled` | off with the Logback appender, on without it | writes libo11y's own JSON log lines |
+| `libo11y.log-level` | `INFO` | minimum severity of libo11y's structured logger |
+| `libo11y.shutdown-timeout` | `5s` | deadline for flushing all signals at shutdown |
+| `libo11y.app-registries` | empty | application attribute registries, as resource locations or file paths |
+| `libo11y.resource-attributes` | empty | extra resource attributes |
+| `libo11y.baggage-egress-allow` | empty | baggage keys allowed to leave the process. Empty sends all baggage |
+| `libo11y.emit-observation-events` | `false` | emits an observation outside any wide record as a standalone event |
+| `libo11y.http.enabled` | `true` | instruments HTTP server requests |
+| `libo11y.http.client-enabled` | `true` | instruments `RestClient` and `RestTemplate` calls |
+| `libo11y.http.public-endpoint` | `false` | links inbound trace context instead of adopting it as the parent |
+| `libo11y.http.server-timing` | `false` | adds a `Server-Timing` entry to HTML responses |
+| `libo11y.http.canonical-line` | `false` | emits one `o11y.request.summary` per request |
+| `libo11y.http.ignore-paths` | `/actuator/health`, `/actuator/health/*`, `/healthz`, `/readyz` | paths that are not traced, measured or summarised |
+| `libo11y.jdbc.enabled` | `true` | wraps `DataSource` beans with `O11yDataSource` |
+| `libo11y.jdbc.db-system` | detected | `db.system.name`. Unset reads it from the first connection's JDBC URL |
+| `libo11y.jdbc.db-namespace` | unset | `db.namespace` |
 
 ## Quick start (Core Java 21+)
 
@@ -155,19 +234,287 @@ try (Telemetry telemetry = O11y.setup(O11yOptions.builder()
 }
 ```
 
+## Setup and shutdown
+
+- `O11y.setup` builds a `Telemetry` handle, runs the `o11y.telemetry.configured`
+  startup canary, and installs the handle as `GlobalOpenTelemetry` and
+  `O11y.global()`. Only one libo11y global is active at a time. A second
+  `setup` fails with `ALREADY_SETUP`.
+- `setup` also fails with `ALREADY_SETUP` when `GlobalOpenTelemetry` holds an
+  instance libo11y did not install, such as one from the OpenTelemetry Java
+  agent. Any `GlobalOpenTelemetry.get()` call made before the first `setup`
+  installs a no-op global, so call `setup` before anything reads the global.
+- `O11y.init` returns a handle without touching any global and runs no canary.
+  Use it in tests and with dependency injection.
+- A configuration error is an `O11yException`, and `code()` names it:
+  `ALREADY_SETUP`, `NO_SERVICE_NAME`, `NO_ENVIRONMENT`, `INVALID_ENVIRONMENT`,
+  `PII_HASH_KEY`, `INVALID_APP_REGISTRY`, `CANARY_REJECTED`,
+  `UNSUPPORTED_PROTOCOL`, `EXPORTER`, `INVALID_OPTION` or `INVALID_CARRIER`. A
+  failed `setup` or `init` stops everything it built, and the exporters,
+  readers and processors the options injected, so no thread is left running.
+- `Telemetry.shutdown(Duration)` shuts traces, metrics and logs down on their
+  own threads under one deadline and returns a `ShutdownReport` with one error
+  per signal. The report includes every export that failed while the shutdown
+  ran, the final batch among them. The deadline defaults to
+  `O11yOptions.Builder.shutdownTimeout`, 5 seconds. The first call does the
+  work, and later or concurrent calls get the same report.
+- For each failed signal, shutdown emits `o11y.telemetry.dropped` to the
+  console and extra sinks, which are still running.
+- `Telemetry.forceFlush(Duration)` exports everything buffered without
+  stopping the pipelines and returns a `ShutdownReport` in the same form.
+- `close()` shuts down with the shutdown timeout and never throws. A failed
+  shutdown is written to the console sink, or through `java.util.logging` when
+  the console sink is off.
+- `Signals.shutdownOnSignals(telemetry, timeout, beforeShutdown)` registers a
+  JVM shutdown hook. The hook gives `beforeShutdown` at most half the budget
+  and then shuts the telemetry down with what remains.
+
+## Environment variables
+
+libo11y reads the standard `OTEL_*` variables with its own parser. A code
+option wins over the variable it overrides. An injected exporter, reader or
+processor, or the `sampler`, `exemplarFilter` or `propagators` option, means
+the variable it overrides is never read, so an invalid value there cannot fail
+initialisation. `serviceName`, `environment` and `resourceAttributes` win over
+`OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`.
+
+- Kill switch and identity: `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME` and
+  `OTEL_RESOURCE_ATTRIBUTES`.
+- Exporter selection: `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` and
+  `OTEL_LOGS_EXPORTER` take `otlp` (the default), `console` or `none`. A
+  comma-separated list such as `otlp,console` exports to each. An unknown name,
+  or `none` inside a list, fails with `EXPORTER`.
+- OTLP settings: `OTEL_EXPORTER_OTLP_PROTOCOL` (`http/protobuf`, the default,
+  or `grpc`), `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`,
+  `OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_EXPORTER_OTLP_COMPRESSION`. Each has a
+  per-signal form, such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which wins
+  over the general one. Any other protocol, `http/json` included, fails with
+  `UNSUPPORTED_PROTOCOL`.
+- TLS: `OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` and
+  `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, and their per-signal forms, name PEM
+  files. A client key needs its certificate, and an unreadable file fails with
+  `EXPORTER`.
+- Metrics: `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_METRIC_EXPORT_TIMEOUT`,
+  `OTEL_METRICS_EXEMPLAR_FILTER` and
+  `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` (`cumulative`, `delta`
+  or `lowmemory`).
+- Sampling: `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`, with the
+  `always_on`, `always_off`, `traceidratio` and `parentbased_*` samplers. The
+  default is `parentbased_always_on`.
+- Batch processors: `OTEL_BSP_*` and `OTEL_BLRP_*` (`SCHEDULE_DELAY`,
+  `EXPORT_TIMEOUT`, `MAX_QUEUE_SIZE` and `MAX_EXPORT_BATCH_SIZE`).
+- Span and log record limits: `OTEL_ATTRIBUTE_COUNT_LIMIT`,
+  `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`, `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`,
+  `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`, `OTEL_SPAN_EVENT_COUNT_LIMIT`,
+  `OTEL_SPAN_LINK_COUNT_LIMIT`, `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT`,
+  `OTEL_LINK_ATTRIBUTE_COUNT_LIMIT`, `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` and
+  `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT`.
+- Propagators: `OTEL_PROPAGATORS` takes `tracecontext`, `baggage`, `b3`,
+  `b3multi` and `none`. Unset means W3C TraceContext and Baggage.
+
+An invalid exporter, protocol, endpoint, TLS file, sampler, exemplar filter,
+temporality or propagator fails initialisation with a typed `O11yException`.
+An invalid number for a batch, timeout or limit variable keeps the SDK
+default, as the OpenTelemetry specification asks.
+
+Hermetic mode, `O11yOptions.Builder.hermetic()` or `env(O11yEnv.HERMETIC)`,
+reads none of these variables. Only options and library defaults apply, and a
+signal with nothing injected exports nothing. `env(Map)` reads the given map
+instead of the process environment. `-Dotel.*` system properties are not read.
+
+## Sensitivity and redaction
+
+The registry classifies every attribute key. libo11y applies that
+classification to spans, metrics and logs before anything is exported.
+
+- A `secret` attribute is dropped on every signal. Each drop from a span, a
+  log record or the resource adds one to `o11y.schema.violations`, with
+  `o11y.rule` set to `secret_attribute`. Drops from metric measurements are not
+  counted.
+- A PII attribute follows `O11yOptions.Builder.piiMode`. `DROP`, the default,
+  removes it. `HASH` replaces it with a keyed token on spans and logs and
+  removes it from metrics. `KEEP` leaves it on every signal.
+- Log records that another bridge writes to `Telemetry.loggerProvider()` pass
+  through the same policy, including map and array values. Record bodies are
+  not classified.
+- Every meter from `Telemetry.meter(...)`, `Telemetry.meterProvider()` and the
+  global provider applies the policy to data points and exemplars.
+  `O11yOptions.Builder.addView` registers a view, and the policy still applies
+  to the stream the view produces.
+- `Redact.Secret`, `Redact.Masked` and `@Redact.O11yRedact` protect a value
+  when it is captured. A protected value renders as `REDACTED`, as a run of
+  `X` of the same length, or as nothing. A record's generated `toString()`
+  still prints raw component values. Keep such a value in `Secret` or
+  `Masked`, or log the record through the structured logger, which scrubs it.
+
+## Logging
+
+- `StructuredLogger.event(...)` and the request summary are emitted whatever
+  the configured level.
+- Caller attributes named `trace_id` or `span_id` are dropped, so a log line
+  cannot claim a trace it does not belong to. The console line also ignores
+  caller attributes named `time`, `level`, `msg` or `trace_flags`.
+- `O11yLogbackAppender.install(telemetry)` returns an `AutoCloseable` that
+  removes only its own appender. While libo11y's console output is on, the
+  installation detaches the root logger's `ConsoleAppender`s, and the last
+  installation to close restores them. Message arguments are scrubbed before
+  the message is formatted. An ERROR record with a throwable carries
+  `error.type` and `exception.stacktrace`.
+- `O11yRecord.current()` never returns null. Outside a request it returns a
+  record that ignores writes. `O11yRecord.fromContext(context)` returns null
+  when no record is active.
+
+## HTTP client
+
+`O11yHttpClient` wraps a `java.net.http.HttpClient`. It instruments `send` and
+both `sendAsync` overloads, and patches nothing globally. Each call gets a
+`CLIENT` span with `url.full` stripped of credentials, W3C trace and baggage
+headers, and a `http.client.request.duration` measurement with a trace
+exemplar. A constructor argument decides per destination whether headers are
+injected, and another sets `peer.service`. The Spring starter adds
+`O11yRestClientInterceptor`, which does the same for `RestClient` and
+`RestTemplate`.
+
+A method outside the semantic-convention set is recorded as `_OTHER`, with
+the raw value in `http.request.method_original` on the span. `error.type` is
+the status code for a 4xx or 5xx response on the client, and for a 5xx
+response on the server. A failure sets it to the exception class.
+
+## JDBC
+
+`O11yDataSource` records `db.client.operation.duration` for every statement.
+It creates a client span only when the caller already has a span, so pool
+maintenance creates no root spans. `db.query.text` has every literal replaced
+by `?` and every comment removed, and is cut to 4096 bytes. It is recorded
+only for `postgresql`, `mysql`, `mariadb` and `sqlite`. Driver error messages
+are never recorded, because they often quote statement values. `error.type`
+carries the exception class name. A batch built with `addBatch` is recorded as
+one `BATCH` operation with `db.operation.batch.size`. Connection pool metrics
+are not recorded.
+
+The Spring starter instruments each `DataSource` bean without changing its
+type. It reads `db.system.name` from the JDBC URL of the first connection the
+application borrows, unless `libo11y.jdbc.db-system` sets it.
+
+## Micrometer
+
+`O11yMeterRegistry` exports every Micrometer meter type through the one
+OpenTelemetry meter provider.
+
+| Micrometer meter | OpenTelemetry instrument |
+|---|---|
+| `Counter`, `FunctionCounter` | monotonic sum named after the meter |
+| `Gauge`, `TimeGauge` | gauge named after the meter, a time gauge in seconds |
+| `Timer`, `DistributionSummary` | explicit-bucket histogram |
+| `FunctionTimer` | monotonic sums `<name>.count` and `<name>.sum` in seconds |
+| `LongTaskTimer` | up-down sums `<name>.active` and `<name>.duration` in seconds |
+| any other `Meter` | one instrument per measurement, named `<name>.<statistic>` |
+
+Service level objectives, or the percentile histogram buckets between the
+minimum and maximum expected values, become the bucket boundaries. A timer
+with neither uses the semantic-convention seconds buckets from 0.005 to 10.
+Client-side percentiles are not exported. Removing a meter, or closing the
+registry, unregisters its callbacks.
+
+An observation that runs inside a request adds its key values to the request
+summary. It never sets `o11y.outcome`, `o11y.duration` or an error on that
+record. The code that started the record sets those.
+
+## Detached work
+
+`Detached.capture` stores the current trace context and baggage in a carrier
+for work that runs later, such as a queued job. `Detached.startLinked` starts
+a new root span linked to the captured one and restores the baggage.
+`Carrier.marshal()` writes the same text format as the Go implementation, so
+one language can capture a carrier and another can resume from it.
+`Carrier.unmarshal` rejects a malformed carrier with an `O11yException` whose
+code is `INVALID_CARRIER`.
+
+## Registry check
+
+`libo11y-cli` validates application registry files:
+
+```sh
+java -jar libo11y-cli-0.1.0.jar registry check registry.yaml
+```
+
+The dependency jars must sit beside the CLI jar. The command prints one
+`FILE: ok (...)` line for each valid file. It exits 0 when every file is
+valid, 1 when a file breaks a policy rule, and 2 on a usage, read or parse
+error. The highest status wins when several files are given.
+
 ## Testing
+
+`O11yRecorder.start()` builds a hermetic handle with `O11y.init`, records
+spans, metrics, exemplars, log records and console lines in memory, and
+touches no globals. `O11yExtension` gives each JUnit 5 test method a fresh
+recorder and closes it afterwards.
 
 ```java
 @ExtendWith(O11yExtension.class)
 class CheckoutTest {
     @Test
-    void closesThreeSignalTriangle(O11yRecorder rec) {
-        // Run code under test using rec.telemetry(), then assert:
+    void placesAnOrder(O11yRecorder rec) {
+        Telemetry telemetry = rec.telemetry();
+        Span span = telemetry.tracer("checkout").spanBuilder("checkout.place").startSpan();
+        try (Scope ignored = span.makeCurrent()) {
+            telemetry.logger().info("order placed");
+        } finally {
+            span.end();
+        }
         rec.assertConforms();
-        rec.assertTriangle(traceId);
+        rec.assertCorrelated(span.getSpanContext().getTraceId());
     }
 }
 ```
+
+`assertConforms()` flushes the recorder and then fails with one
+`AssertionError` that lists every problem it finds:
+
+- the resource lacks the schema URL or a tier-0 attribute,
+- `o11y.schema.violations` shows a secret-classified attribute the code tried
+  to put on a span, a log record or the resource,
+- a secret-classified attribute is in the clear on a log record, a span, a
+  span event or a span link,
+- a metric data point or exemplar carries an attribute the policy removes from
+  metrics,
+- `strictIdentity(false)` let startup skip an identity rule,
+- a registered event record lacks an attribute its contract requires.
+
+`assertCorrelated(traceId)` checks that a span, an OTLP log record and a
+console entry share the trace ID. `assertTriangle(traceId)` also requires a
+metric exemplar with it.
+
+`OtlpHttpReceiver` checks what reaches the wire. It serves `/v1/traces`,
+`/v1/metrics` and `/v1/logs` on a loopback port and decodes OTLP/HTTP
+protobuf, plain or gzip, into the `opentelemetry-proto` types. `spans()`,
+`logRecords()`, `metrics()` and `metricPoints()` return what arrived.
+`assertNoAttributeKey`, `assertNoAttributeValue` and `assertLogsCorrelated`
+fail on a leaked key, a leaked value or a log record without its span, and
+every assertion fails while a request could not be decoded. There is no
+OTLP/gRPC receiver.
+
+```java
+try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
+    Telemetry telemetry = O11y.init(O11yOptions.builder()
+            .serviceName("checkout")
+            .environment(Spec.DeploymentEnvironment.TEST)
+            .env(Map.of("OTEL_EXPORTER_OTLP_ENDPOINT", receiver.endpoint()))
+            .build());
+    // Run the code under test, then shut down so every batch is sent.
+    telemetry.shutdown();
+    receiver.assertNoAttributeValue("hunter2");
+    receiver.assertLogsCorrelated();
+}
+```
+
+## Not in this release
+
+- No gRPC or Connect RPC instrumentation.
+- No Spring WebFlux instrumentation. The HTTP server instrumentation covers
+  Spring MVC on the servlet stack.
+- No JDBC connection pool metrics.
+- No OTLP/gRPC test receiver.
 
 ## Building locally
 

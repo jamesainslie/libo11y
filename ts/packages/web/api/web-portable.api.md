@@ -8,6 +8,7 @@ import type { Attributes } from '@opentelemetry/api';
 import type { ContextManager } from '@opentelemetry/api';
 import { ExporterRequest } from '@libo11y/core';
 import { ExporterSet } from '@libo11y/core';
+import type { LifecycleOptions } from '@libo11y/core';
 import { LogRecordExporter } from '@opentelemetry/sdk-logs';
 import { PushMetricExporter } from '@opentelemetry/sdk-metrics';
 import type { ReadableLogRecord } from '@opentelemetry/sdk-logs';
@@ -421,6 +422,9 @@ export function setActiveConsent(consent: Consent | undefined): void;
 
 // @public
 export function shouldPropagate(url: URL, allow: readonly OriginMatcher[], pageOrigin?: string): boolean;
+
+// @public
+export function shutdownWithin(coreShutdown: (opts?: LifecycleOptions) => Promise<SignalReport>, delivery: Delivery, opts: LifecycleOptions | undefined): Promise<SignalReport>;
 
 // @public
 export type SignalEndpoints = Readonly<Record<OtlpSignal, string | undefined>>;

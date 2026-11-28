@@ -16,7 +16,6 @@ from opentelemetry.sdk.version import __version__ as _otel_sdk_version
 from libo11y._internal.env import EnvView, parse_resource_attributes
 from libo11y._internal.identity import derive_instance_id, random_instance_id
 from libo11y._internal.policy import SensitivityPolicy, ViolationRecorder
-from libo11y.buildinfo import read_build_info
 from libo11y.errors import InvalidEnvironment, InvalidOption, NoEnvironment, NoServiceName
 from libo11y.options import Options
 from libo11y.spec import (
@@ -209,6 +208,8 @@ def build_resource(
 
     # Build info file (vcs.ref.head.revision, o11y.build.time, o11y.build.modified).
     if opts.build_info is not None:
+        from libo11y.buildinfo import read_build_info
+
         try:
             bi = read_build_info(opts.build_info)
         except (OSError, ValueError) as exc:

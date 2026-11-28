@@ -46,6 +46,8 @@ export function chromeSessionStore(chrome: ChromeSessionStorageLike): SessionSto
     if (s === undefined) return;
     for (const l of listeners) l(s);
   };
+  /** Saves not yet in storage. */
+  const writes = new Set<Promise<void>>();
   let listening = false;
   const listen = (): void => {
     if (listening) return;
@@ -72,10 +74,18 @@ export function chromeSessionStore(chrome: ChromeSessionStorageLike): SessionSto
           state === undefined
             ? area.remove(SESSION_STORAGE_KEY)
             : area.set({ [SESSION_STORAGE_KEY]: { v: 1, ...state, w: token } });
-        write.catch((err: unknown) => failed("write", err));
+        const done: Promise<void> = write
+          .catch((err: unknown) => failed("write", err))
+          .then(() => {
+            writes.delete(done);
+          });
+        writes.add(done);
       } catch (err) {
         failed("write", err);
       }
+    },
+    async flush() {
+      await Promise.all([...writes]);
     },
     onChange(listener) {
       listen();
