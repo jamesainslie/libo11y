@@ -52,6 +52,12 @@
         <project.build.outputTimestamp>2026-11-27T00:00:00Z</project.build.outputTimestamp>
         <maven.compiler.release>21</maven.compiler.release>
         <spring-boot.version>4.2.0</spring-boot.version>
+        <!-- The OpenTelemetry, Micrometer and Micrometer Tracing lines libo11y is built and
+             tested on. Their BOMs are imported ahead of Spring Boot's, so these versions win
+             for the modules that do not use Spring Boot and for every consumer of this POM. -->
+        <opentelemetry.version>1.68.0</opentelemetry.version>
+        <micrometer.version>1.18.0</micrometer.version>
+        <micrometer-tracing.version>1.8.0</micrometer-tracing.version>
         <!-- OTLP protobuf bindings for the libo11y-test receiver. Built on the
              same protobuf-java line Spring Boot manages (4.36.x). -->
         <opentelemetry-proto.version>1.11.1-alpha</opentelemetry-proto.version>
@@ -79,6 +85,27 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>io.opentelemetry</groupId>
+                <artifactId>opentelemetry-bom</artifactId>
+                <version>${opentelemetry.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.micrometer</groupId>
+                <artifactId>micrometer-bom</artifactId>
+                <version>${micrometer.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.micrometer</groupId>
+                <artifactId>micrometer-tracing-bom</artifactId>
+                <version>${micrometer-tracing.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-dependencies</artifactId>
