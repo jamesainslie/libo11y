@@ -30,19 +30,22 @@ module Libo11y
 
     # Signal handlers may not take locks, so they write one byte to a pipe
     # that this method reads.
+    #
+    # @raise [ArgumentError] for a signal name Ruby does not know. The
+    #   handlers already replaced are put back first.
     def wait_for_signal(signals)
+      previous = {}
       read_io, write_io = IO.pipe
-      previous = signals.to_h do |name|
-        handler = Signal.trap(name) do
+      signals.each do |name|
+        previous[name] = Signal.trap(name) do
           write_io.write_nonblock("x")
         rescue IOError, SystemCallError
           nil
         end
-        [name, handler]
       end
       read_io.read(1)
     ensure
-      previous&.each { |name, handler| Signal.trap(name, handler || "DEFAULT") }
+      previous.each { |name, handler| Signal.trap(name, handler || "DEFAULT") }
       read_io&.close
       write_io&.close
     end

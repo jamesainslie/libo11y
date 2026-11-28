@@ -423,7 +423,11 @@ module Libo11y
         end
       end
 
+      # The ratio of a ratio sampler. With no argument it is 1, as in the
+      # OpenTelemetry SDKs.
       def parse_ratio(arg)
+        return 1.0 if arg.empty?
+
         val = Float(arg)
         raise ExporterError, "o11y: invalid trace ratio #{arg.inspect}" if val.nan? || val.negative? || val > 1.0
 

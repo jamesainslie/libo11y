@@ -87,6 +87,22 @@ RSpec.describe Libo11y::Testing::Recorder do
       end
     end
 
+    it "fails for a secret key of an application registry that did not pass the policy" do
+      registry = <<~YAML
+        schema: libo11y.app-registry/v1
+        namespace: acme
+        attributes:
+          acme.api.token: {type: string, sensitivity: secret, cardinality: unbounded}
+      YAML
+      Libo11y::Testing.start_recorder(app_registries: [registry]) do |rec|
+        raw_meter = rec.telemetry.meter_provider.sdk_provider.meter("raw")
+        raw_meter.create_counter("leaky").add(1, attributes: { "acme.api.token" => "placeholder" })
+
+        expect { rec.assert_conforms! }
+          .to raise_error(Libo11y::Testing::AssertionError, /metric "leaky" carries secret-classified attribute "acme.api.token"/)
+      end
+    end
+
     it "fails for a registered event that lacks a required attribute" do
       Libo11y::Testing.start_recorder do |rec|
         rec.telemetry.event(Libo11y::Spec::EVENT_REQUEST_SUMMARY, { "http.request.method" => "GET" })

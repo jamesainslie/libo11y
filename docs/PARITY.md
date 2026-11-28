@@ -232,7 +232,7 @@ are the capabilities of the matrix above, in the same order.
 | Resource: Kubernetes identity | idiom | via Downward API + `OTEL_RESOURCE_ATTRIBUTES`, as in Go |
 | Resource: build info | idiom | the `build_info` option takes a Hash or the path of a JSON file written at build time (`version`, `vcs_revision`, `build_time`, `build_modified`). `build_info_enabled: false` turns it off |
 | Runtime metrics | idiom | a collector with no dependency (`ruby.gc.count`, `ruby.gc.heap_live_slots`, `process.thread.count`, `process.cpu.time`, and on Linux `process.memory.usage` and `process.unix.file_descriptor.count`), on by default. `runtime_metrics: false` turns it off |
-| Histogram bucket control | full | the `histogram_buckets` and `views` options |
+| Histogram bucket control | full | the `histogram_buckets` and `views` options. A view that names one of libo11y's duration histograms replaces the built-in view |
 | Exemplars (metric-to-trace reconciliation) | full | on by default (trace-based) through the SDK. The `exemplar_filter` option + `OTEL_METRICS_EXEMPLAR_FILTER`. `Recorder#exemplars` and `assert_triangle!` for consumer assertions |
 | Sampler configuration | full | `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` + the `sampler` option |
 | TLS for exporters | full | standard `OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` and `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` (and per-signal forms), passed to the OTLP/HTTP exporters |

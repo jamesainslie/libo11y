@@ -201,8 +201,10 @@ module Libo11y
           Array(metric.data_points).each { |dp| surfaces << ["metric #{metric.name.inspect}", dp.attributes] }
         end
 
+        # The handle's policy knows the application registries' keys too.
+        policy = @telemetry.policy
         surfaces.flat_map do |surface, attributes|
-          (attributes || {}).keys.select { |key| Spec::SENSITIVITY_OF[key.to_s] == Spec::Sensitivity::SECRET }
+          (attributes || {}).keys.select { |key| policy.lookup(key.to_s) == Spec::Sensitivity::SECRET }
                             .map { |key| "#{surface} carries secret-classified attribute #{key.to_s.inspect} in the clear" }
         end
       end

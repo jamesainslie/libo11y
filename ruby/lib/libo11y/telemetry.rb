@@ -145,6 +145,18 @@ module Libo11y
       "#<#{self.class.name} #{@effective_config}>"
     end
 
+    # A number of seconds as a Float.
+    #
+    # @raise [ArgumentError] for a value that is not a finite number
+    def self.seconds(value, name)
+      secs = Float(value)
+      raise ArgumentError unless secs.finite?
+
+      secs
+    rescue ArgumentError, TypeError
+      raise ArgumentError, "libo11y: #{name} must be a finite number of seconds, got #{value.inspect}"
+    end
+
     private
 
     SIGNALS = %i[logs metrics traces].freeze
@@ -157,11 +169,13 @@ module Libo11y
       Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
+    # The seconds a shutdown or a flush may take. nil and a timeout that is
+    # not positive give the shutdown_timeout option.
     def resolve_timeout(timeout)
-      secs = timeout.nil? ? @shutdown_timeout : Float(timeout)
-      secs.positive? ? secs : 5.0
-    rescue TypeError
-      raise ArgumentError, "libo11y: timeout must be a number of seconds, got #{timeout.inspect}"
+      return @shutdown_timeout if timeout.nil?
+
+      secs = Telemetry.seconds(timeout, "timeout")
+      secs.positive? ? secs : @shutdown_timeout
     end
 
     def run_shutdown(secs, deadline)
@@ -238,18 +252,27 @@ module Libo11y
         # and builds nothing.
         claim_global! if is_global
         built = []
+        started = false
         begin
-          construct(opts, is_global, built)
-        rescue StandardError
-          # Stop the workers of every provider built so far.
-          built.each do |provider|
-            provider.shutdown(timeout: 1.0)
-          rescue StandardError
-            nil
-          end
-          reset_global! if is_global
-          raise
+          telemetry = construct(opts, is_global, built)
+          started = true
+          telemetry
+        ensure
+          # In an ensure, so an Interrupt or a LoadError cleans up as an
+          # ordinary error does.
+          abandon(built, is_global) unless started
         end
+      end
+
+      # Stops the workers of every provider a failed start built, and frees
+      # the global claim.
+      def abandon(built, is_global)
+        built.each do |provider|
+          provider.shutdown(timeout: 1.0)
+        rescue StandardError
+          nil
+        end
+        reset_global! if is_global
       end
 
       def reset_global!
@@ -267,6 +290,11 @@ module Libo11y
       end
 
       def construct(options, is_global, built)
+        shutdown_timeout = Telemetry.seconds(options.shutdown_timeout, "shutdown_timeout")
+        unless shutdown_timeout.positive?
+          raise ArgumentError, "libo11y: shutdown_timeout must be more than 0 seconds, got #{options.shutdown_timeout.inspect}"
+        end
+
         env_map = Internal::Env.resolve_map(options.env)
         violations = Internal::ViolationRecorder.new
         policy = Internal::SensitivityPolicy.new(
@@ -301,7 +329,7 @@ module Libo11y
           resource: identity.resource,
           policy: policy,
           effective_config: summary_line,
-          shutdown_timeout: options.shutdown_timeout,
+          shutdown_timeout: shutdown_timeout,
           is_global: is_global,
           failures: pipeline.failures,
           on_global_shutdown: method(:reset_global!)

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "logger"
+
 module Libo11y
   # Sentinel passed to `env:` for hermetic mode (no ambient OTEL_* env vars read).
   HERMETIC = Object.new.freeze

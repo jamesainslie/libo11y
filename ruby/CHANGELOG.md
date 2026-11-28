@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An OTLP endpoint that is not an absolute `http` or `https` URL with a host fails `setup` and `init` with `Libo11y::ExporterError`. The message names the variable and never the value. 0.2.0 let `URI::InvalidURIError` or an exporter's own error through.
 - `Testing::Recorder` raises `ArgumentError` for `env`, `span_exporter`, `metric_reader`, `log_exporter` and `console_writer`, which it sets itself. 0.2.0 accepted them, and the recorder then read sinks that held nothing.
 - `Rack::Middleware` matches `ignore_paths` as Go's `path.Match` does: `*` and `?` stop at a slash, `**` has no recursive meaning, and a malformed pattern matches nothing. 0.2.0 used `File.fnmatch`, whose `**` and escapes differ.
+- An injected log processor owns the log export path, as an injected span processor owns the trace export path. With `log_processors` set, no OTLP log exporter is built from the environment, and the summary reports `o11y.config.logs=injected`.
+- A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
+- `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
+- `Testing::Recorder#assert_conforms!` also fails for a secret key of an application registry that reached a sink in the clear. 0.2.0 looked for the specification's secret keys only.
 
 ### Fixed
 
@@ -25,6 +29,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A log attribute holding a list of hashes or lists with a `NaN` or infinite float raised inside the logger on its way to OTLP, and the record was lost. Such a float is written as `"NaN"`, `"+Inf"` or `"-Inf"`, as it already was on the console.
 - The registry YAML reader read a quoted scalar that follows a tag or an anchor, such as `!!str "a\x41"`, as a plain scalar, so an escape `yaml.v3` rejects was accepted.
 - `Rack::Middleware` added `Server-Timing` to any response whose content type began with `text/html`, such as `text/html5`. The media type must be `text/html`.
+- The `CHANGELOG.md` in the 0.2.0 gem repeated the 0.1.0 section inside the 0.2.0 one, which also cut the 0.2.0 release notes short. The file is repaired, and the release check refuses a changelog with a version heading twice.
+- An attribute replacer could remove or rename the `event.name` of an event, the startup summary and the dropped-telemetry events included. The name is written after the replacer has run, as in Go.
+- The logging methods of `Telemetry#logger` and `Telemetry#event` return `true`, as `Logger` does. 0.2.0 returned the list of extra sinks. `unknown` takes attributes as the other level methods do.
+- `OTEL_TRACES_SAMPLER=traceidratio` and `parentbased_traceidratio` with no `OTEL_TRACES_SAMPLER_ARG` sample everything, as the OpenTelemetry SDKs do. 0.2.0 failed the start.
+- `Detached::Carrier` reads baggage as Go does: of the members that share a key the last is kept, a value over 8192 bytes is dropped whole, members past the 64th are dropped, and a member with a malformed property or percent escape is dropped. 0.2.0 kept the first of a repeated key and had no limits.
+- `Libo11y.shutdown_on_signals` puts back the handlers it had replaced when a later signal name is refused.
+- A start that is interrupted by an `Interrupt` or another non-`StandardError` stops the providers it built and frees the global claim. 0.2.0 left `Libo11y.setup` refusing every later call.
+- A resource attribute that is a list of numbers or booleans keeps its type. 0.2.0 turned every list into strings. `build_info` takes a `Pathname`, ignores a file that holds no JSON object, and ignores blank values.
+- `require "libo11y/options"` works by itself.
 
 ### Added
 
@@ -74,24 +87,7 @@ This release fixes most of what the first review of 0.1.0 found. It changes an o
 - The `views` option is applied. It takes Hashes of `MeterProvider#add_view` arguments with a `:name`. In 0.1.0 it did nothing.
 - With `env: Libo11y::HERMETIC` or an explicit `env`, the span and log record limits, the batch processors' worker switch, and the exporters' certificate files and certificate verification no longer come from the process environment.
 - Two registries that declare one namespace are refused also when they are given as compiled registries.
-- The registry parser checks the escapes of a double-quoted scalar that follows an apostrophe in a plain or block scalar. It used to treat the apostrophe as an open quote, so `"a \/ b"` was accepted there and `"it the log record and the exemplar were on different traces. It requires one trace with a span, a log record and an exemplar, and takes a metric name to look at one metric's exemplars.
-- `Recorder#assert_conforms!` passed after the code under test emitted a secret, because the secret had been redacted. It now fails on any counted redaction of a secret, as Go's `AssertConforms` does, looks at metric data points too, and lists every problem it finds.
-
-## [0.1.0] - 2026-11-28
-
-### Added
-
-- Core Ruby SDK (`Libo11y.setup`, `Libo11y.init`, `Options`, typed `Libo11y::Error` hierarchy, idempotent bounded concurrent shutdown, `shutdown_on_signals`).
-- Generated spec constants, tables, and `GoPrint` ranges (`Libo11y::Spec`, spec 1.3.0) and strict `yaml.v3`-compatible application attribute registry validator passing all 46 shared conformance cases, plus `exe/libo11y registry check`.
-- Single `SensitivityPolicy` across resource, spans, metrics (PII always dropped), and structured logs, matching all shared PII hash, instance ID, and endpoint sanitization conformance vectors. An injected span processor sees the redacted span through `attributes`, `events`, `links` and `to_span_data`. Observable instruments classify the attributes given to `add_attributes` and `observe`. A log record is classified once, so one PII value has one token on the console, on OTLP and on spans, and one violation is counted per record. The walk over nested log values drops what its depth bound, its budget of 2048 nodes or a cycle kept it from examining.
-- Capture-time redaction (`Libo11y::Redact::Secret`, `Masked`, `Fields`), where the strictest protection wins through nesting and a subclass keeps its parent's field rules, wide events (`Record`), `force_emit`, detached propagation (`Libo11y::Detached`), child-process propagation (`Libo11y::Proc`), and zero-dependency Ruby/process runtime metrics.
-- Integrations: `Libo11y::Rack::Middleware`, `Libo11y::HttpClient`, and `Libo11y::DB::Client`. The DB client removes literals and comments with the same dialect-aware lexer as `go/o11ysql` (PostgreSQL dollar quoting, escape strings and nested comments, MySQL backslash escapes, double-quoted strings, `#` and versioned comments, SQLite parameters), records `db.query.text` only for `postgresql`, `sqlite`, `mysql` and `mariadb`, capped at 4096 bytes, names the span after the operation and table, and never records a driver's error message.
-- Hermetic test harness (`Libo11y::Testing::Recorder` and `OtlpHttpReceiver`). `OtlpHttpReceiver` serves through WEBrick, which the gem does not depend on. A consumer adds `gem "webrick"` to its test group.
-
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/ruby/v0.2.0...HEAD
-[0.2.0]: https://github.com/jamesainslie/libo11y/compare/ruby/v0.1.0...ruby/v0.2.0
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/ruby/v0.1.0
-s"` was refused.
+- The registry parser checks the escapes of a double-quoted scalar that follows an apostrophe in a plain or block scalar. It used to treat the apostrophe as an open quote, so `"a \/ b"` was accepted there and `"it's"` was refused.
 - `exe/libo11y` prints its usage on standard output and exits 0 for `-h`, `--help` and `help`, as the Go command does.
 - Resident memory is computed with the system's page size, not a fixed 4 KiB.
 - `OtlpHttpReceiver` returns copies of what it has received, taken under its lock.

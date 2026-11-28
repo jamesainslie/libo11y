@@ -185,10 +185,6 @@ module Libo11y
         raise SyntaxError, format("control characters are not allowed: U+%04X", cp)
       end
 
-      # Adjust libyaml's YAML 1.1 double-quoted escapes to match Go's yaml.v3:
-      # - Reject `\/` (yaml.v3 rejects escaped slash; libyaml accepts it)
-      # - Rewrite `\'` inside double-quoted strings to `'` (yaml.v3 accepts it; libyaml rejects it)
-      # - Reject `\uD800`-`\uDFFF` surrogate escapes
       # Checks the escapes of double-quoted scalars as yaml.v3 does, before
       # the text reaches Psych: \/ is not an escape, \' is one, and \u may
       # not name a surrogate. A quote opens a scalar only where a scalar can

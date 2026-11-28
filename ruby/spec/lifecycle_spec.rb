@@ -184,6 +184,19 @@ RSpec.describe "Telemetry lifecycle" do
       Thread.list.count(&:alive?)
     end
 
+    it "cleans up when the start is interrupted by something that is not a StandardError" do
+      before = worker_threads
+      interrupting = ->(_record) { raise Interrupt }
+
+      setup = lambda do |**options|
+        Libo11y.setup(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false, **options)
+      end
+
+      expect { setup.call(extra_log_sinks: [interrupting]) }.to raise_error(Interrupt)
+      expect(worker_threads).to eq(before)
+      setup.call.shutdown
+    end
+
     it "stops the workers it had started" do
       env = otlp_env("http://127.0.0.1:9").merge("OTEL_LOGS_EXPORTER" => "prometheus")
       before = worker_threads

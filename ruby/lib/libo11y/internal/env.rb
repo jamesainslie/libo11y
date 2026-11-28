@@ -40,7 +40,10 @@ module Libo11y
         env_map["OTEL_SDK_DISABLED"].to_s.strip.downcase == "true"
       end
 
-      def parse_resource_attributes(raw)
+      # The pairs of a "k=v,k2=v2" list, as OTEL_RESOURCE_ATTRIBUTES and the
+      # OTLP header variables hold one. Values are percent-decoded, and a
+      # pair with no "=" or no key is skipped.
+      def parse_pairs(raw)
         return {} if raw.nil? || raw.strip.empty?
 
         out = {}
@@ -54,6 +57,10 @@ module Libo11y
           out[key] = decode_percent(v.strip)
         end
         out
+      end
+
+      def parse_resource_attributes(raw)
+        parse_pairs(raw)
       end
 
       # Decodes %XX escapes as the bytes of UTF-8 text. A % that starts no
@@ -63,19 +70,7 @@ module Libo11y
       end
 
       def parse_headers(raw)
-        return {} if raw.nil? || raw.strip.empty?
-
-        out = {}
-        raw.split(",").each do |pair|
-          k, v = pair.split("=", 2)
-          next if k.nil? || v.nil?
-
-          key = k.strip
-          next if key.empty?
-
-          out[key] = decode_percent(v.strip)
-        end
-        out
+        parse_pairs(raw)
       end
 
       def parse_exporter_choice(env_map, var_name, default:)
@@ -164,8 +159,16 @@ module Libo11y
         }
       end
 
+      # The exemplar filter: the option, else OTEL_METRICS_EXEMPLAR_FILTER,
+      # else trace_based.
+      #
+      # @raise [ArgumentError] for an option that is not one of ExemplarFilter::ALL
       def parse_exemplar_filter(opt_filter, env_map)
-        return opt_filter unless opt_filter.nil?
+        unless opt_filter.nil?
+          return opt_filter if ExemplarFilter::ALL.include?(opt_filter)
+
+          raise ArgumentError, "libo11y: exemplar_filter must be one of #{ExemplarFilter::ALL.join(", ")}, got #{opt_filter.inspect}"
+        end
 
         raw = env_map["OTEL_METRICS_EXEMPLAR_FILTER"]
         return ExemplarFilter::TRACE_BASED if raw.nil? || raw.strip.empty?

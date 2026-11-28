@@ -122,26 +122,62 @@ module Libo11y
     end
     private_constant :Query
 
-    # W3C baggage header values.
+    # W3C baggage header values, read as Go's validBaggage reads them.
     module Baggage
-      MEMBER = /\A\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=\s*[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*\s*(;.*)?\z/
-      private_constant :MEMBER
+      MAX_BYTES = 8192
+      MAX_MEMBERS = 64
+      KEY = /\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
+      VALUE = /\A[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*\z/
+      BAD_PERCENT = /%(?![0-9A-Fa-f]{2})/
+      private_constant :KEY, :VALUE, :BAD_PERCENT
 
       module_function
 
       # The members of a baggage value that are valid on their own, in
-      # order, the first of each key.
+      # order. A value over 8192 bytes is dropped whole, as the W3C baggage
+      # propagator drops it. Of the members that share a key the last is
+      # kept, and members past the 64th or past 8192 bytes are dropped.
       def valid_members(header)
-        seen = {}
-        kept = header.split(",").select do |member|
-          next false unless MEMBER.match?(member)
+        return "" if header.bytesize > MAX_BYTES
 
-          key = member.split("=", 2).first.strip
-          next false if seen[key]
+        members = header.split(",").filter_map { |raw| (key = member_key(raw)) && [key, raw] }
+        last = {}
+        members.each_with_index { |(key, _), index| last[key] = index }
 
-          seen[key] = true
+        kept = []
+        bytes = 0
+        members.each_with_index do |(key, raw), index|
+          next unless last[key] == index
+          break if kept.length >= MAX_MEMBERS
+
+          bytes += raw.bytesize + (kept.empty? ? 0 : 1)
+          break if bytes > MAX_BYTES
+
+          kept << raw
         end
         kept.join(",")
+      end
+
+      # The key of one list member, or nil when the member is not W3C baggage.
+      def member_key(raw)
+        pair, *properties = raw.split(";", -1)
+        key, value = pair.to_s.split("=", 2)
+        return nil if value.nil?
+
+        key = key.strip
+        value = value.strip
+        return nil unless KEY.match?(key) && VALUE.match?(value) && !BAD_PERCENT.match?(value)
+        return nil unless properties.all? { |property| valid_property?(property.strip) }
+
+        key
+      end
+
+      # A property is a key, or a key and a value.
+      def valid_property?(property)
+        key, value = property.split("=", 2)
+        return false if key.nil? || !KEY.match?(key.strip)
+
+        value.nil? || VALUE.match?(value.strip)
       end
     end
     private_constant :Baggage

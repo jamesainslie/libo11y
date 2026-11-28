@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "pathname"
 require "socket"
 require "opentelemetry/sdk"
 require_relative "../errors"
@@ -30,17 +31,24 @@ module Libo11y
         nil
       end
 
+      # The build info: a Hash, or the JSON object in the file a String or a
+      # Pathname names. Anything else, and a file that cannot be read or
+      # holds no JSON object, gives no build info.
       def load_build_info(opt)
-        return {} if opt.nil?
         return opt.transform_keys(&:to_s) if opt.is_a?(Hash)
+        return {} unless opt.is_a?(String) || opt.is_a?(Pathname)
+        return {} unless File.file?(opt)
 
-        if opt.is_a?(String) && File.file?(opt)
-          JSON.parse(File.read(opt))
-        else
-          {}
-        end
+        parsed = JSON.parse(File.read(opt))
+        parsed.is_a?(Hash) ? parsed : {}
       rescue StandardError
         {}
+      end
+
+      # A build info value as text, or nil when it is missing or blank.
+      def build_value(build_info, key)
+        text = build_info[key].to_s.strip
+        text.empty? ? nil : text
       end
 
       # Composes, validates and classifies the resource. Precedence, lowest to
@@ -67,7 +75,7 @@ module Libo11y
           text = option.to_s.strip
           attrs[key] = text unless text.empty?
         end
-        attrs["service.version"] ||= build_info["version"] || build_info["service.version"]
+        attrs["service.version"] ||= build_value(build_info, "version") || build_value(build_info, "service.version")
 
         enforce_identity(attrs, options, recorder)
 
@@ -126,8 +134,10 @@ module Libo11y
         attrs["host.name"] = hostname if hostname
         cid = detect_container_id
         attrs["container.id"] = cid if cid
-        attrs["vcs.ref.head.revision"] = build_info["vcs_revision"].to_s if build_info["vcs_revision"]
-        attrs[Spec::ATTR_BUILD_TIME] = build_info["build_time"].to_s if build_info["build_time"]
+        revision = build_value(build_info, "vcs_revision")
+        attrs["vcs.ref.head.revision"] = revision if revision
+        build_time = build_value(build_info, "build_time")
+        attrs[Spec::ATTR_BUILD_TIME] = build_time if build_time
         attrs[Spec::ATTR_BUILD_MODIFIED] = build_info["build_modified"] unless build_info["build_modified"].nil?
         attrs
       end
@@ -170,11 +180,20 @@ module Libo11y
         attrs["deployment.environment.name"] = environment
       end
 
+      # An attribute value OpenTelemetry accepts. A list of strings, of
+      # booleans or of numbers keeps its type, and any other list becomes
+      # strings.
       def normalize_otel_value(v)
         case v
         when String, Integer, Float, TrueClass, FalseClass then v
-        when Array then v.map(&:to_s)
+        when Array then typed_list?(v) ? v : v.map(&:to_s)
         else v.to_s
+        end
+      end
+
+      def typed_list?(list)
+        [[String], [Integer, Float], [TrueClass, FalseClass]].any? do |types|
+          list.all? { |element| types.any? { |type| element.is_a?(type) } }
         end
       end
     end

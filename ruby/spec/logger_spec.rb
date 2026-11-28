@@ -100,3 +100,43 @@ RSpec.describe "The libo11y logger" do
     end
   end
 end
+
+RSpec.describe "The libo11y logger as a Logger" do
+  it "returns true from every logging call, as Logger does" do
+    Libo11y::Testing.start_recorder do |rec|
+      logger = rec.telemetry.logger
+
+      expect(logger.info("plain")).to be(true)
+      expect(logger.info("with attributes", { "k" => 1 })).to be(true)
+      expect(logger.debug("below the level", { "k" => 1 })).to be(true)
+      expect(logger.add(Logger::WARN, "added")).to be(true)
+      expect(rec.telemetry.event("app.started", { "k" => 1 })).to be(true)
+    end
+  end
+
+  it "takes attributes on unknown, which it writes above every level" do
+    Libo11y::Testing.start_recorder(log_level: :fatal) do |rec|
+      rec.telemetry.logger.unknown("odd", { "k" => 1 })
+      rec.telemetry.logger.unknown("plain")
+
+      expect(rec.logs.map(&:body)).to eq(%w[odd plain])
+      expect(rec.logs.first.attributes).to include("k" => 1)
+    end
+  end
+
+  it "keeps an event's name whatever the attribute replacer does with event.name" do
+    replacers = {
+      "drops" => ->(_groups, key, value) { key == "event.name" ? nil : [key, value] },
+      "renames" => ->(_groups, key, value) { key == "event.name" ? ["renamed", value] : [key, value] },
+      "rewrites" => ->(_groups, key, value) { key == "event.name" ? [key, "other"] : [key, value] }
+    }
+    replacers.each do |what, replacer|
+      Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
+        rec.telemetry.event("app.started", { "k" => 1 })
+
+        expect(rec.logs.first.attributes["event.name"]).to eq("app.started"), "a replacer that #{what} event.name"
+        expect(rec.console_records.first["event.name"]).to eq("app.started"), "a replacer that #{what} event.name"
+      end
+    end
+  end
+end

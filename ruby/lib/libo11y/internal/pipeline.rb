@@ -162,20 +162,28 @@ module Libo11y
       # One view per histogram with boundaries: libo11y's own duration
       # histograms, then the histogram_buckets option, which wins for a name
       # both give. Then the views option.
+      # Registers the boundaries of libo11y's duration histograms and the
+      # views option. A view the caller gives for one of those histograms
+      # replaces the built-in one, because the SDK writes one stream per
+      # matching view.
       def add_views(raw)
-        buckets = HistogramBuckets::DEFAULTS.merge((@options.histogram_buckets || {}).to_h.transform_keys(&:to_s))
-        buckets.each do |name, boundaries|
-          aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: Array(boundaries))
-          raw.add_view(name, type: :histogram, aggregation: aggregation)
-        end
-        Array(@options.views).each do |view|
+        views = Array(@options.views).map do |view|
           arguments = view.is_a?(Hash) ? view.transform_keys(&:to_sym) : {}
           unless arguments[:name]
             raise ArgumentError, "libo11y: views takes Hashes of MeterProvider#add_view arguments with a :name, got #{view.inspect}"
           end
 
-          raw.add_view(arguments[:name].to_s, **arguments.except(:name))
+          arguments.merge(name: arguments[:name].to_s)
         end
+        named = views.map { |view| view[:name] }
+        buckets = HistogramBuckets::DEFAULTS.merge((@options.histogram_buckets || {}).to_h.transform_keys(&:to_s))
+        buckets.each do |name, boundaries|
+          next if named.include?(name)
+
+          aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: Array(boundaries))
+          raw.add_view(name, type: :histogram, aggregation: aggregation)
+        end
+        views.each { |view| raw.add_view(view[:name], **view.except(:name)) }
       end
 
       # Feeds the o11y.schema.violations counter, the violations recorded
@@ -194,14 +202,17 @@ module Libo11y
         @logger_provider = track(
           OpenTelemetry::SDK::Logs::LoggerProvider.new(resource: @resource, log_record_limits: Env.log_record_limits(@env))
         )
-        mode = exporter_mode(:logs, @options.log_exporter)
+        # An injected processor owns the export path, as an injected
+        # exporter does, so no exporter is built from the environment beside it.
+        processors = Array(@options.log_processors)
+        mode = exporter_mode(:logs, @options.log_exporter || !processors.empty?)
         return if @disabled
 
         # First, so every later processor sees the classified record.
         @logger_provider.add_log_record_processor(Bridges::PolicyLogRecordProcessor.new(@policy))
         exporting = log_export_processor(mode)
         @logger_provider.add_log_record_processor(exporting) if exporting
-        Array(@options.log_processors).each { |processor| @logger_provider.add_log_record_processor(processor) }
+        processors.each { |processor| @logger_provider.add_log_record_processor(processor) }
       end
 
       def log_export_processor(mode)

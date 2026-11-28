@@ -2,6 +2,7 @@
 
 require "spec_helper"
 require "rbconfig"
+require "uri"
 
 RSpec.describe "Propagation beyond a request" do
   let(:traceparent) { "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01" }
@@ -63,6 +64,24 @@ RSpec.describe "Propagation beyond a request" do
 
       expect(got.baggage).to eq("c=3,a=1,b=2")
       expect(carrier("traceparent=#{traceparent}&baggage=%3D%3D%3D").baggage).to eq("")
+    end
+
+    def with_baggage(value)
+      carrier("traceparent=#{traceparent}&baggage=#{URI.encode_www_form_component(value)}").baggage
+    end
+
+    it "keeps the last of the members that share a key, as W3C baggage does" do
+      expect(with_baggage("k=first,a=1,k=second")).to eq("a=1,k=second")
+    end
+
+    it "drops a baggage value over 8192 bytes whole, and members beyond the 64th" do
+      expect(with_baggage("k=#{"v" * 8200}")).to eq("")
+      many = (1..70).map { |i| "k#{i}=v" }
+      expect(with_baggage(many.join(","))).to eq(many.first(64).join(","))
+    end
+
+    it "drops a member whose value or properties are not W3C baggage" do
+      expect(with_baggage("a=1;ttl=5;secure,b=2;bad prop,c=3;=x,d=%zz,e=5")).to eq("a=1;ttl=5;secure,e=5")
     end
   end
 

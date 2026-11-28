@@ -77,6 +77,27 @@ RSpec.describe "Deadlines and global installation" do
   end
 
   describe "Libo11y.shutdown_on_signals" do
+    it "puts back the handlers it replaced when a later signal name is refused" do
+      mine = proc {}
+      before = Signal.trap("USR2", mine)
+      begin
+        tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+
+        expect { Libo11y.shutdown_on_signals(tel, signals: %w[USR2 BOGUS]) }.to raise_error(ArgumentError)
+        expect(Signal.trap("USR2", mine)).to equal(mine)
+        tel.shutdown
+      ensure
+        Signal.trap("USR2", before || "DEFAULT")
+      end
+    end
+
+    it "refuses a timeout that is not a number before it waits" do
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+
+      expect { Libo11y.shutdown_on_signals(tel, timeout: "soon") }.to raise_error(ArgumentError)
+      tel.shutdown
+    end
+
     it "holds before_shutdown and the telemetry shutdown to one deadline" do
       script = <<~RUBY_SCRIPT
         require "libo11y"

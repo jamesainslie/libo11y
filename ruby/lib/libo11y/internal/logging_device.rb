@@ -91,6 +91,8 @@ module Libo11y
       # so it is aliased again here.
       alias log add
 
+      # Returns true whether or not the record passed the level, as
+      # Logger#add does.
       def log_with_attrs(severity, body, attrs = {}, event_name: nil, force: nil, raise_on_sink_error: false)
         forced = force.nil? ? Libo11y.force_emit? : force
         emit_record(
@@ -101,6 +103,7 @@ module Libo11y
           force: forced,
           raise_on_sink_error: raise_on_sink_error
         )
+        true
       end
 
       def debug(progname = nil, attrs = nil, &)
@@ -129,6 +132,12 @@ module Libo11y
 
       def fatal(progname = nil, attrs = nil, &)
         return log_with_attrs(::Logger::FATAL, progname, attrs) if attrs.is_a?(Hash)
+
+        super(progname, &)
+      end
+
+      def unknown(progname = nil, attrs = nil, &)
+        return log_with_attrs(::Logger::UNKNOWN, progname, attrs) if attrs.is_a?(Hash)
 
         super(progname, &)
       end
@@ -169,12 +178,16 @@ module Libo11y
         span_context = OpenTelemetry::Trace.current_span.context
 
         attributes = attrs.to_h { |key, value| [key.to_s, value] }
-        attributes[Spec::EVENT_NAME_KEY] = event_name if event_name && !event_name.empty?
+        named = event_name && !event_name.empty?
+        attributes.delete(Spec::EVENT_NAME_KEY) if named
         classified = @policy.classify_log_attributes(attributes, replacer: @attr_replacer)
         # trace_id and span_id are reserved: they come from the active span
         # only. Removed after the replacer, which could bring them back.
         classified.delete("trace_id")
         classified.delete("span_id")
+        # An event's name is reserved too. It is written after the replacer
+        # has run, so the replacer can neither remove it nor add another.
+        classified = { Spec::EVENT_NAME_KEY => event_name }.merge(classified.except(Spec::EVENT_NAME_KEY)) if named
 
         {
           timestamp: now,
