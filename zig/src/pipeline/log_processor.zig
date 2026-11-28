@@ -95,6 +95,7 @@ pub const SimpleLogProcessor = struct {
     exporting: bool = false,
     is_shutdown: bool = false,
     shutdown_done: Io.Event = .unset,
+    shutdown_result: ?ExportError = null,
 
     pub const Options = struct {
         /// Bounds each export.
@@ -161,14 +162,23 @@ pub const SimpleLogProcessor = struct {
                 error.Timeout => return error.Timeout,
                 error.Canceled => return error.Canceled,
             };
+            // A later call returns what the first one found.
+            if (s.shutdown_result) |err| return err;
             return;
         }
         s.idle.broadcast(s.io);
-        defer s.shutdown_done.set(s.io);
         const closed = flushAndShutdown(s.exporter, deadline);
         const drained = s.waitForExport(deadline);
-        try closed;
-        try drained;
+        var result: ?ExportError = null;
+        closed catch |err| {
+            result = err;
+        };
+        if (result == null) drained catch |err| {
+            result = err;
+        };
+        s.shutdown_result = result;
+        s.shutdown_done.set(s.io);
+        if (result) |err| return err;
     }
 
     fn waitForExport(s: *SimpleLogProcessor, deadline: Deadline) ExportError!void {

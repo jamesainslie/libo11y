@@ -110,10 +110,10 @@ fn processInstanceId(io: Io) []const u8 {
             std.atomic.spinLoopHint();
         }
     } else {
-        var seed: u64 = 0;
-        io.random(std.mem.asBytes(&seed));
-        var prng: std.Random.DefaultPrng = .init(seed);
-        _ = identity.randomV4(&process_instance_id, prng.random());
+        // Every random bit of the UUID comes from `io`, not from a
+        // generator seeded with 64 of them.
+        const source: std.Random.IoSource = .{ .io = io };
+        _ = identity.randomV4(&process_instance_id, source.interface());
         process_instance_state.store(ready, .release);
     }
     return &process_instance_id;

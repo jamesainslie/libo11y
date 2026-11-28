@@ -47,7 +47,7 @@ fn LoopbackServer(comptime HandlerCtx: type, comptime handler_fn: anytype) type 
             const self = try gpa.create(Self);
             errdefer gpa.destroy(self);
             const addr = try net.IpAddress.parse("127.0.0.1", 0);
-            var listener = try addr.listen(io, .{ .reuse_address = true });
+            var listener = try addr.listen(io, .{});
             errdefer listener.deinit(io);
             self.* = .{
                 .gpa = gpa,

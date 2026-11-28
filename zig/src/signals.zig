@@ -30,8 +30,10 @@ pub const Options = struct {
     timeout: Io.Duration = default_shutdown_timeout,
     /// Optional hook to drain servers/workers before telemetry flushes.
     before_shutdown: ?BeforeShutdown = null,
-    /// Signals to wait on. Defaults to SIGINT and SIGTERM.
-    signals: []const std.posix.SIG = &.{ .INT, .TERM },
+    /// Signals to wait on. Defaults to SIGINT and SIGTERM. Windows has no
+    /// POSIX signals, so the default is empty there, which keeps `Options`
+    /// usable with `shutdownOnEvent`.
+    signals: []const std.posix.SIG = if (builtin.os.tag == .windows) &.{} else &.{ .INT, .TERM },
     /// Optional event set once every POSIX signal handler is installed, so
     /// callers and tests can synchronize without sleeping. Before it is set
     /// a signal still has its previous action.

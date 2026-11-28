@@ -845,7 +845,8 @@ fn finishBuild(
 
     const env_exemplar_filter = if (!options.env.isHermetic()) metric_exemplar.filterFromEnv(options.env) else null;
     if (options.exemplar_filter == null and env_exemplar_filter == null and !options.env.isHermetic()) {
-        const raw = std.mem.trim(u8, options.env.getOr("OTEL_METRICS_EXEMPLAR_FILTER", ""), " \t\r\n");
+        // The same characters `filterFromEnv` trims.
+        const raw = std.mem.trim(u8, options.env.getOr("OTEL_METRICS_EXEMPLAR_FILTER", ""), " \t\r\n\x0b\x0c");
         if (raw.len > 0) self.warnConfig(
             options,
             "o11y: OTEL_METRICS_EXEMPLAR_FILTER={s} is not trace_based, always_on or always_off; trace_based applies",
