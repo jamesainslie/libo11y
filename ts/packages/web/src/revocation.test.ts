@@ -186,17 +186,22 @@ test("an immediate regrant exports no span, log record or metric point from befo
   }
 });
 
-test("console metrics export only measurements made since revocation", async (t) => {
-  const printed = t.mock.method(console, "dir", () => {});
-  const { web } = await start({ env: { OTEL_METRICS_EXPORTER: "console" } });
+test("console metrics export only measurements made since revocation", async () => {
+  const printed: unknown[] = [];
+  const originalDir = console.dir;
+  console.dir = (entry?: unknown) => {
+    printed.push(entry);
+  };
+  let web: WebTelemetry | undefined;
   const values = (): number[] =>
-    printed.mock.calls.flatMap(({ arguments: [entry] }) => {
-      const metric = entry as { descriptor: { name: string }; dataPoints: { value: number }[] };
-      return metric.descriptor.name === "console.counter"
-        ? metric.dataPoints.map((point) => point.value)
+    printed.flatMap((entry) => {
+      const metric = entry as { descriptor?: { name?: string }; dataPoints?: { value: number }[] };
+      return metric?.descriptor?.name === "console.counter"
+        ? (metric.dataPoints ?? []).map((point) => point.value)
         : [];
     });
   try {
+    ({ web } = await start({ env: { OTEL_METRICS_EXPORTER: "console" } }));
     const counter = web.meterProvider.getMeter("m").createCounter("console.counter");
     counter.add(10);
     await web.consent.revoke();
@@ -208,7 +213,8 @@ test("console metrics export only measurements made since revocation", async (t)
     await web.forceFlush();
     assert.deepEqual(values(), [2]);
   } finally {
-    await web.shutdown();
+    console.dir = originalDir;
+    await web?.shutdown();
   }
 });
 
