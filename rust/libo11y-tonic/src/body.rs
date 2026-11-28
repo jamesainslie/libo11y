@@ -4,10 +4,12 @@
 
 use std::fmt;
 use std::future::Future;
+use std::io::IoSlice;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Instant;
 
+use bytes::Buf;
 use http::{Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use opentelemetry::metrics::Histogram;
@@ -15,10 +17,29 @@ use opentelemetry::trace::{Status as SpanStatus, TraceContextExt as _};
 use opentelemetry::{Context, KeyValue};
 use pin_project_lite::pin_project;
 
+use crate::error::status_from_error;
+use crate::grpc_web::{GrpcWebFraming, GrpcWebInspector};
 use crate::semconv::{
-    CODE_CANCELLED, CODE_INTERNAL, CODE_OK, CODE_UNKNOWN, ERROR_TYPE, GrpcStatus,
-    RPC_RESPONSE_STATUS_CODE, is_client_error, is_server_error,
+    CODE_CANCELLED, CODE_INTERNAL, CODE_UNIMPLEMENTED, ERROR_TYPE, GrpcStatus, RPC_METHOD,
+    RPC_METHOD_ORIGINAL, RPC_METHOD_OTHER, RPC_RESPONSE_STATUS_CODE, RPC_SYSTEM_GRPC,
+    is_client_error, is_server_error,
 };
+
+/// Maximum number of vectored `IoSlice` slots allocated when inspecting a
+/// heavily segmented [`Buf`] without consuming it.
+const MAX_VECTORED_CHUNKS: usize = 1024;
+
+/// The server-side view of the called method, decided when the request
+/// arrives.
+pub(crate) struct ServerMethod {
+    /// The method the client named, recorded as `rpc.method_original` on
+    /// the span when `rpc.method` collapses to `_OTHER`.
+    pub(crate) original: Option<String>,
+    /// Whether the request is no gRPC call (no gRPC or gRPC-Web
+    /// `Content-Type`, or no method path), so its method collapses whatever
+    /// the outcome.
+    pub(crate) unrecognized: bool,
+}
 
 /// Which side of the RPC this call represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,22 +65,62 @@ struct RpcStateInner {
     role: CallRole,
     observed_status: Option<GrpcStatus>,
     http_status: Option<StatusCode>,
+    grpc_web: Option<GrpcWebInspector>,
+    server_method: Option<ServerMethod>,
     seen_end_stream: bool,
 }
 
 impl RpcStateInner {
-    fn finish(mut self, status: GrpcStatus, transport_error: Option<String>) {
+    /// The status a gRPC-Web trailer frame in the body carried, which is
+    /// the final word on a gRPC-Web response.
+    fn take_status(&mut self) -> Option<GrpcStatus> {
+        if let Some(status) = self.grpc_web.as_ref().and_then(GrpcWebInspector::status) {
+            return Some(status.clone());
+        }
+        self.observed_status.take()
+    }
+
+    fn finish(mut self, status: GrpcStatus) {
         let code_str = status.canonical_name();
-        let is_err = transport_error.is_some() || self.role.is_error(status.code);
+        let is_err = self.role.is_error(status.code);
 
         let status_kv = KeyValue::new(RPC_RESPONSE_STATUS_CODE, code_str.clone());
         let span = self.cx.span();
+        if let Some(method) = self.server_method.take()
+            && (method.unrecognized || status.code == CODE_UNIMPLEMENTED)
+        {
+            // The path named no method the server routes, or the request
+            // was no gRPC call, so the path is the caller's text: a
+            // scanner's random paths must not each become a span name and a
+            // metric series. Semconv 1.41.0 names such a span after
+            // `rpc.system.name` and keeps the caller's method on the span
+            // alone.
+            span.update_name(RPC_SYSTEM_GRPC);
+            self.metric_attrs.retain(|kv| kv.key.as_str() != RPC_METHOD);
+            self.metric_attrs
+                .push(KeyValue::new(RPC_METHOD, RPC_METHOD_OTHER));
+            if let Some(original) = method.original.filter(|m| !m.is_empty()) {
+                span.set_attribute(KeyValue::new(RPC_METHOD_ORIGINAL, original));
+            }
+        }
+        if self.role == CallRole::Server {
+            // A server span gets `rpc.method` only now, once the status says
+            // whether the method exists: the SDK appends a repeated key
+            // rather than replacing it.
+            if let Some(method) = self
+                .metric_attrs
+                .iter()
+                .find(|kv| kv.key.as_str() == RPC_METHOD)
+            {
+                span.set_attribute(method.clone());
+            }
+        }
         span.set_attribute(status_kv.clone());
         self.metric_attrs.push(status_kv);
 
         if is_err {
-            let err_desc = transport_error
-                .or(status.message)
+            let err_desc = status
+                .message
                 .unwrap_or_else(|| code_str.clone().into_owned());
             span.set_status(SpanStatus::error(err_desc));
             let err_kv = KeyValue::new(ERROR_TYPE, code_str);
@@ -78,10 +139,7 @@ impl RpcStateInner {
     }
 
     fn finish_panic(self) {
-        self.finish(
-            GrpcStatus::with_message(CODE_INTERNAL, "panic"),
-            Some("panic".to_owned()),
-        );
+        self.finish(GrpcStatus::with_message(CODE_INTERNAL, "panic"));
     }
 
     fn finish_on_drop(mut self) {
@@ -89,19 +147,25 @@ impl RpcStateInner {
             self.finish_panic();
             return;
         }
-        if let Some(status) = self.observed_status.take() {
-            self.finish(status, None);
+        if let Some(status) = self.take_status() {
+            self.finish(status);
             return;
         }
         if self.seen_end_stream {
             let status = self
                 .http_status
-                .map_or_else(|| GrpcStatus::new(CODE_OK), GrpcStatus::from_http_status);
-            self.finish(status, None);
+                .map_or_else(missing_status, GrpcStatus::from_http_status);
+            self.finish(status);
             return;
         }
-        self.finish(GrpcStatus::new(CODE_CANCELLED), None);
+        self.finish(GrpcStatus::new(CODE_CANCELLED));
     }
+}
+
+/// The status of a call whose stream ended with no `grpc-status` and no
+/// response head to map: nothing says it succeeded.
+fn missing_status() -> GrpcStatus {
+    GrpcStatus::from_http_status(StatusCode::OK)
 }
 
 /// Per-RPC telemetry state carried from request start through response body
@@ -129,6 +193,8 @@ impl RpcState {
                 role,
                 observed_status: None,
                 http_status: None,
+                grpc_web: None,
+                server_method: None,
                 seen_end_stream: false,
             }),
         }
@@ -138,9 +204,50 @@ impl RpcState {
         self.inner.as_ref().map(|i| &i.cx)
     }
 
-    fn set_http_status(&mut self, status: StatusCode) {
+    /// Records the server's view of the called method (see
+    /// [`ServerMethod`]).
+    pub(crate) fn set_server_method(&mut self, method: ServerMethod) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.server_method = Some(method);
+        }
+    }
+
+    /// Records the response head, and starts reading gRPC-Web trailer
+    /// frames from the body when the response is gRPC-Web.
+    fn set_response_head(&mut self, status: StatusCode, headers: &http::HeaderMap) {
         if let Some(inner) = self.inner.as_mut() {
             inner.http_status = Some(status);
+            inner.grpc_web = GrpcWebFraming::from_headers(headers).map(GrpcWebInspector::new);
+        }
+    }
+
+    /// Feeds a data frame to the gRPC-Web inspector, without consuming it.
+    fn inspect_data<D: Buf>(&mut self, data: &D) {
+        let Some(inspector) = self.inner.as_mut().and_then(|i| i.grpc_web.as_mut()) else {
+            return;
+        };
+        let total = data.remaining();
+        if total == 0 {
+            return;
+        }
+        let first = data.chunk();
+        if first.len() >= total {
+            inspector.feed(first);
+            return;
+        }
+        // A segmented Buf: read every segment through `chunks_vectored`.
+        let mut cap = 16;
+        loop {
+            let mut slices = vec![IoSlice::new(&[]); cap];
+            let n = data.chunks_vectored(&mut slices);
+            let sum: usize = slices[..n].iter().map(|s| s.len()).sum();
+            if sum >= total || n < cap || cap >= MAX_VECTORED_CHUNKS {
+                for slice in &slices[..n] {
+                    inspector.feed(slice);
+                }
+                return;
+            }
+            cap = (cap * 2).min(MAX_VECTORED_CHUNKS);
         }
     }
 
@@ -154,20 +261,17 @@ impl RpcState {
         if let Some(mut inner) = self.inner.take() {
             inner.seen_end_stream = true;
             let status = inner
-                .observed_status
-                .take()
+                .take_status()
                 .or_else(|| inner.http_status.map(GrpcStatus::from_http_status))
-                .unwrap_or_else(|| GrpcStatus::new(CODE_OK));
-            inner.finish(status, None);
+                .unwrap_or_else(missing_status);
+            inner.finish(status);
         }
     }
 
-    fn finish_error(&mut self, msg: String) {
+    /// Finishes the call as failed by `err`, with the status it stands for.
+    fn finish_error<E: fmt::Display + 'static>(&mut self, err: &E) {
         if let Some(inner) = self.inner.take() {
-            inner.finish(
-                GrpcStatus::with_message(CODE_UNKNOWN, msg.clone()),
-                Some(msg),
-            );
+            inner.finish(status_from_error(err));
         }
     }
 
@@ -257,7 +361,7 @@ impl<B> InstrumentedBody<B> {
 impl<B> Body for InstrumentedBody<B>
 where
     B: Body,
-    B::Error: fmt::Display,
+    B::Error: fmt::Display + 'static,
 {
     type Data = B::Data;
     type Error = B::Error;
@@ -286,11 +390,15 @@ where
 
         match &item {
             Some(Ok(frame)) => {
-                if let Some(state) = this.state.as_mut()
-                    && let Some(trailers) = frame.trailers_ref()
-                    && let Some(status) = GrpcStatus::from_headers(trailers)
-                {
-                    state.set_observed_status(status);
+                if let Some(state) = this.state.as_mut() {
+                    if let Some(data) = frame.data_ref() {
+                        state.inspect_data(data);
+                    }
+                    if let Some(trailers) = frame.trailers_ref()
+                        && let Some(status) = GrpcStatus::from_headers(trailers)
+                    {
+                        state.set_observed_status(status);
+                    }
                 }
                 if this.inner.is_end_stream()
                     && let Some(mut state) = this.state.take()
@@ -300,7 +408,7 @@ where
             }
             Some(Err(err)) => {
                 if let Some(mut state) = this.state.take() {
-                    state.finish_error(err.to_string());
+                    state.finish_error(err);
                 }
             }
             None => {
@@ -365,7 +473,7 @@ impl<F, ResBody, E> Future for ResponseFuture<F>
 where
     F: Future<Output = Result<Response<ResBody>, E>>,
     ResBody: Body,
-    E: fmt::Display,
+    E: fmt::Display + 'static,
 {
     type Output = Result<Response<InstrumentedBody<ResBody>>, E>;
 
@@ -404,7 +512,7 @@ where
                     let Some(mut state) = slot.take() else {
                         return Poll::Ready(Ok(response.map(InstrumentedBody::passthrough)));
                     };
-                    state.set_http_status(response.status());
+                    state.set_response_head(response.status(), response.headers());
                     if let Some(header_status) = GrpcStatus::from_headers(response.headers()) {
                         state.set_observed_status(header_status);
                     }
@@ -419,7 +527,7 @@ where
                 }
                 Err(err) => {
                     if let Some(mut state) = slot.take() {
-                        state.finish_error(err.to_string());
+                        state.finish_error(&err);
                     }
                     Poll::Ready(Err(err))
                 }

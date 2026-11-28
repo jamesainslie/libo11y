@@ -36,6 +36,8 @@
 
 mod body;
 mod canonical;
+mod codec;
+mod error;
 mod interceptor;
 mod layer;
 mod semconv;

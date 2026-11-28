@@ -36,6 +36,18 @@ adhere to [Semantic Versioning](https://semver.org/).
   screen and after other screens. The `./expo` entry's `setupRumExpo`
   keeps it all in the app's documents, as `setupExpo` does. The fixture
   Expo app runs it under jest-expo.
+- `@libo11y/spec`: `validateCompiledAppRegistry` and
+  `CompiledAppRegistryResult`. It checks a compiled registry with the
+  rules that still apply to that form, with the rule IDs and messages of
+  `validateAppRegistry`.
+- API reports cover every exported subpath across all 14 packages,
+  including web `./internal` and `./portable`, webext `./internal`,
+  rum `./core` and `./internal`, react-native `./env` and `./internal`,
+  and rum-react-native `./internal`.
+- `@libo11y/web` exports the `OtlpSignal` type used by the web extension
+  messaging protocol. `@libo11y/core/testing` exports the types used by its
+  test platform and exemplar store, and `@libo11y/react-native/expo`
+  exports its referenced option types.
 
 ### Changed
 
@@ -54,12 +66,65 @@ adhere to [Semantic Versioning](https://semver.org/).
 - `make ts-size` bundles a delta row with its base entry's externals and
   export conditions, and its budgets and the Metro bundle budget cover
   `@libo11y/rum-react-native`.
+- `@libo11y/core`, `@libo11y/server`, `@libo11y/test`, `@libo11y/web`,
+  `@libo11y/webext`, `@libo11y/rum`, `@libo11y/react-native` and
+  `@libo11y/rum-react-native` declare `@opentelemetry/api` as a peer
+  dependency with range `>=1.10.0 <1.11.0` so the library and application
+  share an API instance.
+- `@libo11y/server` gets `@opentelemetry/instrumentation` through its
+  runtime metrics dependency.
+- `@libo11y/core`: an injected `logProcessor` is a leg beside the log
+  exporter, as Go's `WithExtraLogHandler` is. It no longer turns off the
+  platform's OTLP log exporter, and it still gets every record with
+  `logExport: false` and in hermetic mode with no `logExporter`.
+  `OTEL_SDK_DISABLED=true` still turns it off. The logs exporter value of
+  the `o11y.config.*` attributes now describes the exporter route alone.
+- `@libo11y/core`: `OTEL_BSP_*`, `OTEL_BLRP_*` and `OTEL_METRIC_EXPORT_*`
+  integer variables now accept only an untrimmed decimal integer with an
+  optional sign, matching Go's `strconv.Atoi`. Values with surrounding
+  whitespace, fractional parts or suffixes such as `" 100 "`, `64.9` or
+  `10ms` now keep the default instead of parsing leading digits.
+- Browser, extension worker, and React Native OTLP endpoint resolution
+  now checks both explicit options before the environment. The
+  per-signal option takes precedence over `endpoint`.
+- Browser, extension worker, and React Native exporters default a
+  missing or blank `OTEL_EXPORTER_OTLP_PROTOCOL` to `http/json`.
+  An OTLP signal that resolves to another protocol fails setup with
+  `UNSUPPORTED_PROTOCOL`.
 - `@libo11y/server`'s `instrumentFetch` now replaces the values of the
   `AWSAccessKeyId`, `Signature`, `sig` and `X-Goog-Signature` query keys
   in `url.full` with `REDACTED`, as `@libo11y/web` already does. These are
   the presigned-URL keys the OpenTelemetry HTTP semantic conventions name.
   Before, only the user name and password were removed, so a presigned
   URL's signature was exported with the span.
+- `@libo11y/core`: the `registry` option now validates a compiled
+  registry too. One whose namespace is reserved or not one snake_case
+  segment, whose `classes` is empty or not an object, that classifies a
+  key outside its namespace or with a bad name, or that names a class
+  other than `public`, `internal`, `pii` or `secret` fails init with
+  `INVALID_APP_REGISTRY`, named `registry N`. Before, a hand-built or
+  deserialized compiled registry was used as is and could reclassify spec
+  keys. Anything `compileAppRegistry` returned still passes.
+- `@libo11y/web` and `@libo11y/webext`: after a consent revocation,
+  cumulative metrics are measured from the revocation. The SDK keeps each
+  series' running total, so in 0.4.0 a grant after a revoke exported the
+  totals and attribute sets recorded before it. The collection the
+  revocation flush drains into the closed gate is now the consent
+  boundary. Each later point carries only what was recorded since, starts
+  no earlier than the boundary, and is left out when nothing changed.
+  Sums and histograms subtract the boundary's values, histograms lose
+  `min` and `max`, and a gauge reading equal to the boundary's is left
+  out. Delta temporality is unchanged. The `@libo11y/web` README has the
+  rule for each instrument.
+- `@libo11y/web` and `@libo11y/webext`: a `grant()` made while a
+  `revoke()` is still clearing the queue and flushing changes the state at
+  once, but recording and sending start only when every revocation in
+  progress has finished. In 0.4.0 such a grant reopened the gate while
+  the flush was still draining, and spans, log records and metrics from
+  before the revoke were exported.
+- `@libo11y/webext`: the manifest version is now the detected
+  `service.version`, below `OTEL_RESOURCE_ATTRIBUTES` in `env` and the
+  `serviceVersion` option. In 0.4.0 it beat `OTEL_RESOURCE_ATTRIBUTES`.
 
 ### Fixed
 
@@ -68,6 +133,77 @@ adhere to [Semantic Versioning](https://semver.org/).
   context, as before `setup`, after shutdown or with
   `OTEL_SDK_DISABLED=true`. It used to send an all-zero traceparent. The
   response now goes out without the entry, as in Go.
+- `@libo11y/core`: exemplar series keep the types of their attribute
+  values. A counter recorded with `{ slot: 3 }` and with `{ slot: "3" }`
+  has two data points, and each now gets its own exemplars. Before, both
+  sets shared one series, so one point got every exemplar and the other
+  none.
+- `@libo11y/core`: a metric stream that a view in the `views` option
+  renames now carries the exemplars of the instrument it derives from.
+  When one instrument feeds several streams, each stream's points get
+  the samples. Before, a renamed stream had no exemplars.
+- `@libo11y/web` and `@libo11y/webext`: a page or worker that starts with
+  consent `denied` clears the IndexedDB queue an earlier page load or wake
+  left, before anything can send it. In 0.4.0 those batches survived and
+  were sent after a later grant. This covers a revoke in another context
+  while the worker was stopped, `consent.initial: "denied"` and a
+  respected privacy signal. A start in `pending` keeps the queue.
+- `@libo11y/web` and `@libo11y/webext`: `shutdown({ timeoutMillis })`
+  keeps its deadline for the delivery too. In 0.4.0 it waited for a drain
+  in progress with no limit, and reported success after it. A send still
+  in flight at the deadline is now aborted, its batch stays queued with its
+  lease released, and the report has `o11y: shutdown <signal>: deadline
+  exceeded` for its signal.
+- `@libo11y/webext`: the worker's `shutdown()` removes the traced
+  listeners added through `onMessage`. In 0.4.0 they stayed registered and
+  still received messages after a second `setupWorker`.
+- `@libo11y/core`: an `Error` logged under a key the sensitivity policy
+  drops or tokenizes, such as a `secret` or `pii` key, is no longer
+  expanded into `exception.type`, `exception.message` and
+  `exception.stacktrace`. It stays under its own key as a string, so the
+  policy drops or hashes it on the console and OTLP legs. An `Error` under
+  a key the policy keeps still expands.
+- `@libo11y/core`: an `attrReplacer` can no longer add a top-level
+  `trace_id` or `span_id` to a record, on either leg. A record captured
+  from the console keeps `o11y.log.source=console` whatever the replacer
+  does with it.
+- `@libo11y/core`: the `o11y.telemetry.dropped` event that `shutdown`
+  writes names the class of the error the signal failed with in
+  `error.type`, as the event for a background export failure does. It
+  said `Error` for every failure. A signal that missed the shutdown
+  deadline says `TimeoutError`.
+- `@libo11y/core`: `OTEL_SDK_DISABLED=true` now hands out a no-op tracer
+  provider and installs it globally in `setupWith`, so spans are
+  non-recording while propagation and inbound trace correlation on console
+  logs keep working. Discarded injected `metricReader`, `spanExporter`,
+  `spanProcessor`, `logExporter` and `logProcessor` instances are now shut
+  down once on the disabled SDK, failed build and `ALREADY_SETUP` paths
+  without stopping anything a live telemetry still owns. A value other
+  than `true`, `false` or empty now warns once through the telemetry's
+  error handler and leaves the SDK enabled.
+- `@libo11y/core`: a failed `setupWith` (rejected startup canary or
+  throwing global install) now abandons the pipeline without flushing
+  buffered records, without waiting on hung exporters and without emitting
+  `o11y.telemetry.dropped`, while still stopping providers and releasing
+  globals and the setup guard.
+- `@libo11y/web`: a telemetry failure no longer fails the application's
+  fetch or XHR request. A propagator, tracer or meter that threw rejected
+  the caller's `fetch` before the request was made, and made an XHR's
+  `send` throw. Now a span that cannot start sends the request
+  uninstrumented, a propagator that throws sends it without the injected
+  context, and a span that cannot end changes nothing the caller sees.
+  Each failure is reported to the telemetry handle's reporter, or to the
+  OpenTelemetry global error handler without one, as `@libo11y/server`
+  does. Headers that fetch rejects still fail the request as an
+  uninstrumented fetch would.
+- The shared OTLP HTTP transport sets the JSON and gzip headers
+  case-insensitively, so matching caller-supplied headers are replaced.
+- Browser and extension worker setup derives `service.instance.id` from
+  pod identity when `crypto.subtle` is unavailable.
+- The release version command keeps workspace versions in `bun.lock` in
+  sync with package manifests.
+- The release packer rejects declarations and source maps left by
+  removed source files.
 
 ## [0.4.0] - 2026-11-27
 

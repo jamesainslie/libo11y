@@ -72,6 +72,22 @@ impl KnownDatabase for sqlx::MySql {
 }
 
 /// Configuration for [`O11yPool`](crate::O11yPool) instrumentation.
+///
+/// Build one with [`DbConfig::new`] or [`DbConfig::for_database`] and the
+/// `with_*` and `without_*` setters. The fields are private so every value
+/// passes through the setters' normalization:
+///
+/// ```compile_fail,E0616
+/// let mut cfg = libo11y_sqlx::DbConfig::new("postgresql");
+/// cfg.db_system = String::new();
+/// ```
+///
+/// Query text is on by default and is turned off with
+/// [`DbConfig::without_query_text`]. There is no boolean setter:
+///
+/// ```compile_fail,E0599
+/// let _ = libo11y_sqlx::DbConfig::new("postgresql").with_query_text(false);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbConfig {
     /// OpenTelemetry `db.system.name` (for example `"postgresql"`, `"sqlite"`,
@@ -80,24 +96,23 @@ pub struct DbConfig {
     /// Also selects the lexical dialect used to sanitize `db.query.text`.
     /// `db.query.text` is only recorded for `postgresql`, `sqlite`, `mysql`,
     /// and `mariadb`.
-    pub db_system: String,
+    db_system: String,
     /// Optional `db.namespace` (database/schema name).
-    pub db_namespace: Option<String>,
+    db_namespace: Option<String>,
     /// Optional `db.client.connection.pool.name` on pool metrics. Defaults to
     /// `db_system` when unset or empty.
-    pub pool_name: Option<String>,
+    pool_name: Option<String>,
     /// Optional `server.address` (host name or IP).
-    pub server_address: Option<String>,
+    server_address: Option<String>,
     /// Optional `server.port`.
-    pub server_port: Option<u16>,
+    server_port: Option<u16>,
     /// Whether to record sanitized `db.query.text` on spans (default `true`).
-    /// Ignored for unknown dialects where literal stripping cannot be proven
-    /// safe.
-    pub include_query_text: bool,
+    /// Ignored for dialects the sanitizer has no lexer for.
+    include_query_text: bool,
     /// Whether to emit client spans when no valid parent span is active in the
     /// current context (default `false`, matching Go `o11ysql` so pool
     /// maintenance and background queries do not create stray root spans).
-    pub record_unparented_spans: bool,
+    record_unparented_spans: bool,
 }
 
 impl Default for DbConfig {
@@ -107,8 +122,15 @@ impl Default for DbConfig {
 }
 
 impl DbConfig {
-    /// Creates a `DbConfig` for `db_system` with `include_query_text = true`
-    /// and `record_unparented_spans = false`.
+    /// Creates a `DbConfig` for the OpenTelemetry `db.system.name`
+    /// `db_system`, for example `"postgresql"`, `"sqlite"`, `"mysql"`,
+    /// `"mariadb"`, or `"other_sql"`. An empty `db_system` becomes
+    /// [`OTHER_SQL`].
+    ///
+    /// `db_system` also selects the lexical dialect that sanitizes
+    /// `db.query.text`, which is recorded only for `postgresql`, `sqlite`,
+    /// `mysql`, and `mariadb`. Query text is on and unparented spans are off
+    /// by default.
     #[must_use]
     pub fn new(db_system: impl Into<String>) -> Self {
         let mut system = db_system.into();
@@ -132,7 +154,7 @@ impl DbConfig {
         Self::new(DB::DB_SYSTEM)
     }
 
-    /// Overrides `db.system.name`.
+    /// Overrides `db.system.name`. An empty value becomes [`OTHER_SQL`].
     #[must_use]
     pub fn with_db_system(mut self, db_system: impl Into<String>) -> Self {
         let system = db_system.into();
@@ -175,14 +197,11 @@ impl DbConfig {
         self
     }
 
-    /// Enables or disables recording sanitized `db.query.text` on spans.
-    #[must_use]
-    pub fn with_query_text(mut self, include: bool) -> Self {
-        self.include_query_text = include;
-        self
-    }
-
-    /// Disables recording `db.query.text` on spans.
+    /// Disables recording sanitized `db.query.text` on spans. It is recorded
+    /// by default, and omitted for any statement the sanitizer cannot lex
+    /// unambiguously. See the [`sanitize`](crate::sqltext::sanitize) docs for
+    /// the constructs that fail closed and the server settings under which
+    /// the sanitizer can still keep part of a literal.
     #[must_use]
     pub fn without_query_text(mut self) -> Self {
         self.include_query_text = false;
@@ -203,6 +222,48 @@ impl DbConfig {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.db_system)
+    }
+
+    /// Returns the configured `db.system.name`.
+    #[must_use]
+    pub fn db_system(&self) -> &str {
+        &self.db_system
+    }
+
+    /// Returns the configured `db.namespace`, if any.
+    #[must_use]
+    pub fn db_namespace(&self) -> Option<&str> {
+        self.db_namespace.as_deref()
+    }
+
+    /// Returns the configured `db.client.connection.pool.name`, if explicitly set.
+    #[must_use]
+    pub fn pool_name(&self) -> Option<&str> {
+        self.pool_name.as_deref()
+    }
+
+    /// Returns the configured `server.address`, if any.
+    #[must_use]
+    pub fn server_address(&self) -> Option<&str> {
+        self.server_address.as_deref()
+    }
+
+    /// Returns the configured `server.port`, if any.
+    #[must_use]
+    pub const fn server_port(&self) -> Option<u16> {
+        self.server_port
+    }
+
+    /// Reports whether sanitized `db.query.text` recording is enabled.
+    #[must_use]
+    pub const fn include_query_text(&self) -> bool {
+        self.include_query_text
+    }
+
+    /// Reports whether client spans are created without an active parent span.
+    #[must_use]
+    pub const fn record_unparented_spans(&self) -> bool {
+        self.record_unparented_spans
     }
 }
 
@@ -312,12 +373,16 @@ impl Instrumenter {
         &self.config
     }
 
+    /// Sanitizes and summarizes `sql`. When [`sanitize`] reports a lexical
+    /// ambiguity that depends on server settings or version, `db.query.text`
+    /// is omitted so no literal or comment can leak, while the operation and
+    /// collection are still derived from the text before the ambiguity.
     pub(crate) fn describe(&self, sql: &str) -> StatementInfo {
         let sanitized = sanitize(sql, self.dialect);
-        let summary = summarize(&sanitized);
+        let summary = summarize(&sanitized.text, self.dialect);
         let mut info = self.named(&summary.operation, &summary.collection);
-        if self.record_query_text && !sanitized.is_empty() {
-            info.query_text = Some(truncate_utf8(&sanitized, MAX_QUERY_TEXT).to_owned());
+        if self.record_query_text && sanitized.safe && !sanitized.text.is_empty() {
+            info.query_text = Some(truncate_utf8(&sanitized.text, MAX_QUERY_TEXT).to_owned());
         }
         info
     }
@@ -344,11 +409,7 @@ impl Instrumenter {
                 ));
                 collection.to_owned()
             }
-            (true, true) => self
-                .config
-                .db_namespace
-                .clone()
-                .unwrap_or_else(|| self.config.db_system.clone()),
+            (true, true) => self.config.db_system.clone(),
         };
 
         StatementInfo {
@@ -364,17 +425,71 @@ impl Instrumenter {
         caller_cx: Context,
     ) -> InFlight {
         InFlight {
-            ins: Arc::clone(self),
-            statement,
-            caller_cx,
-            start_time: SystemTime::now(),
-            start_instant: Instant::now(),
+            call: Some(Call {
+                ins: Arc::clone(self),
+                statement,
+                caller_cx,
+                start_time: SystemTime::now(),
+                start_instant: Instant::now(),
+            }),
         }
     }
 }
 
+/// `error.type` recorded when a database call's future is dropped before it
+/// completes, for example under `tokio::time::timeout` or `tokio::select!`.
+const ERROR_TYPE_CANCELED: &str = "canceled";
+
+/// `error.type` recorded when a database call panics while it is polled.
+/// Matches the panic paths of the other libo11y Rust instrumentation crates.
+const ERROR_TYPE_PANIC: &str = "panic";
+
 /// One database call currently in flight.
+///
+/// [`InFlight::finish`] records the client span and the
+/// `db.client.operation.duration` measurement. If the `InFlight` is dropped
+/// unfinished, because the future that owns it was cancelled or panicked,
+/// `Drop` records them instead with an `error.type` of `canceled` or `panic`.
+/// Either way the call is recorded exactly once.
 pub(crate) struct InFlight {
+    call: Option<Call>,
+}
+
+impl InFlight {
+    pub(crate) fn finish(mut self, error: Option<&ErrorInfo>) {
+        if let Some(call) = self.call.take() {
+            call.record(error);
+        }
+    }
+
+    pub(crate) fn finish_panic(mut self) {
+        if let Some(call) = self.call.take() {
+            call.record(Some(&ErrorInfo {
+                error_type: ERROR_TYPE_PANIC,
+                status_code: None,
+            }));
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(call) = self.call.take() {
+            let error_type = if std::thread::panicking() {
+                ERROR_TYPE_PANIC
+            } else {
+                ERROR_TYPE_CANCELED
+            };
+            call.record(Some(&ErrorInfo {
+                error_type,
+                status_code: None,
+            }));
+        }
+    }
+}
+
+/// The recorded state of one database call.
+struct Call {
     ins: Arc<Instrumenter>,
     statement: StatementInfo,
     caller_cx: Context,
@@ -382,8 +497,8 @@ pub(crate) struct InFlight {
     start_instant: Instant,
 }
 
-impl InFlight {
-    pub(crate) fn finish(self, error: Option<&ErrorInfo>) {
+impl Call {
+    fn record(self, error: Option<&ErrorInfo>) {
         let end_time = SystemTime::now();
         let elapsed_secs = self.start_instant.elapsed().as_secs_f64();
 
@@ -448,6 +563,15 @@ mod tests {
     }
 
     #[test]
+    fn empty_db_system_becomes_other_sql() {
+        assert_eq!(DbConfig::new("").db_system, OTHER_SQL);
+        assert_eq!(
+            DbConfig::new("postgresql").with_db_system("").db_system,
+            OTHER_SQL
+        );
+    }
+
+    #[test]
     fn config_defaults_and_builders() {
         let cfg = DbConfig::default();
         assert_eq!(cfg.db_system, "other_sql");
@@ -469,5 +593,98 @@ mod tests {
         assert_eq!(cfg.server_port, Some(5432));
         assert!(!cfg.include_query_text);
         assert!(cfg.record_unparented_spans);
+    }
+
+    #[test]
+    fn empty_operation_and_collection_fall_back_to_db_system_name() {
+        let rec = libo11y_test::Recorder::start("sqlx-fallback-name");
+        let cfg = DbConfig::new("postgresql").with_db_namespace("orders");
+        let ins = Instrumenter::new(rec.sdk(), cfg);
+        let info = ins.named("", "");
+        assert_eq!(info.span_name, "postgresql");
+    }
+
+    // go/o11ysql/o11ysql_test.go TestAmbiguousQueryTextIsOmitted
+    #[test]
+    fn ambiguous_query_text_is_omitted() {
+        let rec = libo11y_test::Recorder::start("sqlx-ambiguous-query-text");
+        let cases = [
+            (
+                "pg backslash quote in plain string",
+                "postgresql",
+                r"SELECT id FROM users WHERE x = 'it\'s secret' AND y = 'tail'",
+                "SELECT users",
+                None,
+            ),
+            (
+                "pg trailing backslash in plain string",
+                "postgresql",
+                r"SELECT id FROM users WHERE x = 'C:\' AND y = 'secret'",
+                "SELECT users",
+                None,
+            ),
+            (
+                "pg explicit escape string is unambiguous",
+                "postgresql",
+                r"SELECT id FROM users WHERE x = E'it\'s secret'",
+                "SELECT users",
+                Some("SELECT id FROM users WHERE x = ?"),
+            ),
+            (
+                "mysql backslash single quote",
+                "mysql",
+                r"SELECT id FROM users WHERE x = 'C:\', 'secret'",
+                "SELECT users",
+                None,
+            ),
+            (
+                "mysql backslash double quote",
+                "mysql",
+                r#"SELECT id FROM users WHERE x = "a\"secret""#,
+                "SELECT users",
+                None,
+            ),
+            (
+                "mysql versioned comment",
+                "mysql",
+                "SELECT /*!50000 secret_comment */ id FROM users",
+                "SELECT",
+                None,
+            ),
+            (
+                "mariadb versioned comment",
+                "mariadb",
+                "SELECT /*M!100100 'a*/secret' */ id FROM users",
+                "SELECT",
+                None,
+            ),
+            (
+                "sqlite backslash is never an escape",
+                "sqlite",
+                r"SELECT id FROM users WHERE x = 'C:\' AND y = 'secret'",
+                "SELECT users",
+                Some("SELECT id FROM users WHERE x = ? AND y = ?"),
+            ),
+            (
+                "sqlite bracket table name",
+                "sqlite",
+                "SELECT id FROM [users] WHERE id = 1",
+                "SELECT users",
+                Some("SELECT id FROM [users] WHERE id = ?"),
+            ),
+            (
+                "aliased comma table list omits collection",
+                "postgresql",
+                "SELECT a.id FROM users a, orders b WHERE a.id = 1",
+                "SELECT",
+                Some("SELECT a.id FROM users a, orders b WHERE a.id = ?"),
+            ),
+        ];
+        for (name, system, query, want_span, want_text) in cases {
+            let ins = Instrumenter::new(rec.sdk(), DbConfig::new(system));
+            let info = ins.describe(query);
+            assert_eq!(info.span_name, want_span, "{name}");
+            assert_eq!(info.query_text.as_deref(), want_text, "{name}");
+        }
     }
 }

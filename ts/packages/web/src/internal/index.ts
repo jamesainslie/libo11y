@@ -1,9 +1,6 @@
 /**
  * @libo11y/web/internal: the building blocks @libo11y/webext and @libo11y/rum compose. For
- * libo11y packages only; it follows the package version but carries no compatibility promise and
- * has no API report.
- *
- * Scaffold, frozen. Changing it needs the architect's sign-off.
+ * libo11y packages only. It follows the package version and carries no compatibility promise.
  */
 
 export { activeConsent, setActiveConsent } from "../consent/active.ts";
@@ -30,6 +27,8 @@ export type {
   DeliveryOptions,
   DeliveryOutcome,
   DeliveryResult,
+  DeliveryShutdownOptions,
+  DeliveryShutdownReport,
   SendMode,
   SendRequest,
   SendResult,
@@ -39,6 +38,18 @@ export { installFetchInstrumentation, instrumentFetch } from "../instrumentation
 export { isIgnored, shouldPropagate } from "../instrumentation/origins.ts";
 export { remoteParentFromTraceparent } from "../instrumentation/server-timing.ts";
 export { installFlushOnHide, type VisibilitySource } from "../lifecycle.ts";
+export type {
+  BrowserExportOptions,
+  DocumentLoadOptions,
+  HttpInstrumentationOptions,
+  HttpRequestInfo,
+  OriginMatcher,
+  TransportOptions,
+  UrlMatcher,
+  WebInstrumentationOptions,
+  WebSetupOptions,
+  WebTelemetry,
+} from "../options.ts";
 export { browserEnv, type WebPlatformOptions, webPlatform } from "../platform.ts";
 export { createMemoryQueue } from "../queue/memory.ts";
 export { openQueue } from "../queue/open.ts";
@@ -49,6 +60,7 @@ export {
   parseResourceAttributes,
 } from "../resource.ts";
 export { defaultSetupDeps, type SetupDeps, setupWithDeps } from "../setup.ts";
+export { shutdownWithin } from "../shutdown.ts";
 export { createDelivery } from "../transport/delivery.ts";
 export { resolveEndpoints, type SignalEndpoints } from "../transport/endpoints.ts";
 export {

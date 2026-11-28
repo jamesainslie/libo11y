@@ -6,9 +6,9 @@ GO_TEST_P ?= 4
 
 # Every Go module in the repository. Each has its own go.mod and every Go
 # gate runs on each module separately.
-GO_MODULES := go go/o11ygin go/o11yconnect go/o11ysql go/o11yrum ops
+GO_MODULES := go go/o11ygin go/o11yconnect go/o11ysql go/o11yrum go/o11ymcp ops
 
-.PHONY: spec-check spec-generate spec-drift ops-generate ops-check ops-integration-up ops-integration-down ops-integration ops-promtool-test ops-release-check ops-release-check-test test lint vet tidy-check vuln release-check zig-release-check python-release-check rust-release-check rust-release-check-test c-release-check dotnet-release-check o11yrum-release-check print-o11yrum-release-version o11yrum-image schema-published schema-published-test release-notes-test release-tag-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ts-install ts-check ts-size ts-browser-test ts-rn-check rum-e2e rust-check rust-msrv zig-check zig-integrations-check zig-hygiene-test python-check python-hygiene-test c-check c-sanitize ruby-check ruby-release-check ruby-gem-plan-test dotnet-check java-check java-format java-hygiene-test java-release-check java-central-publish-test ci
+.PHONY: spec-check spec-generate spec-drift ops-generate ops-check ops-integration-up ops-integration-down ops-integration ops-promtool-test ops-release-check ops-release-check-test test lint vet tidy-check vuln release-check zig-release-check python-release-check rust-release-check rust-release-check-test c-release-check dotnet-release-check o11yrum-release-check print-o11yrum-release-version o11yrum-image o11ymcp-release-check print-o11ymcp-release-version o11ymcp-image schema-published schema-published-test release-notes-test release-tag-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ts-install ts-check ts-size ts-browser-test ts-rn-check rum-e2e rust-check rust-msrv zig-check zig-integrations-check zig-hygiene-test python-check python-hygiene-test c-check c-sanitize ruby-check ruby-release-check ruby-gem-plan-test dotnet-check java-check java-format java-hygiene-test java-release-check java-central-publish-test ci
 
 # Validate the spec registry against the libo11y policy suite (naming,
 # ownership, sensitivity, cardinality, events, units).
@@ -16,7 +16,7 @@ spec-check:
 	cd go && go run ./internal/specgen -root .. -check
 
 # Directories holding generated artifacts.
-GENERATED := go/spec go/internal/spectables docs/taxonomy spec/schemas ts/packages/spec/src/generated rust/libo11y-spec/src/generated zig/src/spec/generated python/src/libo11y/spec/_generated c/include/o11y/spec.h ruby/lib/libo11y/spec/generated dotnet/src/Libo11y.Spec/Generated java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated go/o11yrum/internal/rumspec
+GENERATED := go/spec go/internal/spectables docs/taxonomy spec/schemas ts/packages/spec/src/generated rust/libo11y-spec/src/generated zig/src/spec/generated python/src/libo11y/spec/_generated c/include/o11y/spec.h ruby/lib/libo11y/spec/generated dotnet/src/Libo11y.Spec/Generated java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated go/o11yrum/internal/rumspec go/o11ymcp/internal/registry/registry.json
 
 # Validate the registry, then regenerate go/spec, go/internal/spectables,
 # docs/taxonomy, spec/schemas, ts/packages/spec/src/generated,
@@ -190,7 +190,7 @@ DOTNET_RELEASE_VERSION ?= v0.1.0
 
 # The version ruby/lib/libo11y/version.rb carries, which
 # ruby-release-check.sh validates. Moves only in a release commit.
-RUBY_RELEASE_VERSION ?= v0.1.0
+RUBY_RELEASE_VERSION ?= v0.2.0
 
 # The version every java/ POM carries, which java-release-check.sh
 # validates. Moves only in a release commit.
@@ -200,12 +200,18 @@ JAVA_RELEASE_VERSION ?= v0.1.0
 # o11yrum-release-check.sh validates and the release workflow requires to
 # match the tag. Moves only in a release commit, together with the
 # script's default and a dated go/o11yrum/CHANGELOG.md section.
-O11YRUM_RELEASE_VERSION ?= v0.2.0
+O11YRUM_RELEASE_VERSION ?= v0.3.0
+
+# The o11ymcp MCP server module's own version line (go/o11ymcp/vX.Y.Z),
+# which o11ymcp-release-check.sh validates and the release workflow
+# requires to match the tag. Moves only in a release commit, together with
+# the script's default and a dated go/o11ymcp/CHANGELOG.md section.
+O11YMCP_RELEASE_VERSION ?= v0.1.0
 
 # The ops pack version (ops/vX.Y.Z), which ops-release-check.sh validates
 # against ops/internal/version/version.go, ops/CHANGELOG.md and the
 # runbook links in the generated rules. Moves only in a release commit.
-OPS_RELEASE_VERSION ?= v0.1.0
+OPS_RELEASE_VERSION ?= v0.1.1
 
 # Validate the Zig package at ZIG_RELEASE_VERSION as an external consumer
 # fetches and runs it against an in-process OTLP receiver.
@@ -284,6 +290,7 @@ ruby-gem-plan-test:
 release-check:
 	scripts/release-check.sh $(RELEASE_VERSION)
 	scripts/o11yrum-release-check.sh $(O11YRUM_RELEASE_VERSION)
+	scripts/o11ymcp-release-check.sh $(O11YMCP_RELEASE_VERSION)
 	scripts/ts-release-check.sh $(TS_RELEASE_VERSION)
 	scripts/zig-release-check.sh $(ZIG_RELEASE_VERSION)
 	scripts/python-release-check.sh $(PYTHON_RELEASE_VERSION)
@@ -324,6 +331,23 @@ print-o11yrum-release-version:
 # workflow builds linux/amd64 and linux/arm64 from the same Dockerfile.
 o11yrum-image:
 	scripts/o11yrum-image-check.sh
+
+# Validate the o11ymcp release at O11YMCP_RELEASE_VERSION against a
+# throwaway local remote: the go/ and go/o11yrum/ versions it requires are
+# real tags, the module builds, vets and tests without replace directives,
+# and the installed libo11y-mcp command reports the version.
+o11ymcp-release-check:
+	scripts/o11ymcp-release-check.sh $(O11YMCP_RELEASE_VERSION)
+
+# Prints O11YMCP_RELEASE_VERSION, for the release workflow.
+print-o11ymcp-release-version:
+	@echo $(O11YMCP_RELEASE_VERSION)
+
+# Build the libo11y-mcp image for the local platform and check it: version,
+# size budget, numeric non-root user, and /healthz and /readyz in read-only
+# HTTP mode from a read-only root filesystem (needs docker with buildx and curl).
+o11ymcp-image:
+	scripts/o11ymcp-image-check.sh
 
 # Release step, not a ci gate (it needs the network): confirm the schema URL
 # serves spec/schemas/<version> byte for byte before tagging spec/vX.Y.Z.
@@ -398,7 +422,7 @@ zig-hygiene-test:
 	scripts/zig-hygiene_test.sh
 
 # Worker count for pytest-xdist, capped at a quarter of the machine's cores.
-PYTHON_WORKERS ?= $(shell nproc 2>/dev/null | awk '{w=int($$1/4); if (w<1) w=1; print w}' || sysctl -n hw.ncpu 2>/dev/null | awk '{w=int($$1/4); if (w<1) w=1; print w}' || echo 2)
+PYTHON_WORKERS ?= $(shell c=$$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null); c=$${c:-8}; w=$$((c / 4)); [ "$$w" -ge 1 ] 2>/dev/null && echo "$$w" || echo 1)
 PYTHON_LD_PATH := $(if $(wildcard /run/current-system/sw/share/nix-ld/lib),LD_LIBRARY_PATH=/run/current-system/sw/share/nix-ld/lib$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH},)
 
 # The Python package (needs uv): sync locked dependencies, format check,
@@ -468,8 +492,16 @@ c-check:
 		'    o11y_test_destroy(rec);' \
 		'    return 0;' \
 		'}' >"$$tmp/test_link.c"; \
+	printf '%s\n' \
+		'#include "o11y/test.h"' \
+		'int main(void) {' \
+		'    o11y_test_recorder_t *rec = NULL;' \
+		'    if (o11y_test_start(NULL, &rec, NULL) != O11Y_OK) return 2;' \
+		'    o11y_test_destroy(rec);' \
+		'    return 0;' \
+		'}' >"$$tmp/recorder_only.c"; \
 	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11ytest.a c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/tl-static1" && "$$tmp/tl-static1"; \
-	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11y.a c/zig-out/lib/libo11ytest.a -lpthread -lm -o "$$tmp/tl-static2" && "$$tmp/tl-static2"; \
+	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/recorder_only.c" c/zig-out/lib/libo11ytest.a c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/tl-recorder-only" && "$$tmp/tl-recorder-only"; \
 	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11ytest.a -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/tl-shared" && "$$tmp/tl-shared"; \
 	plain="$$(sed -nE 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' c/build.zig.zon | head -n 1)"; \
 	base_ver="$${plain%%-*}"; \
@@ -488,7 +520,7 @@ c-check:
 		[ -z "$$bad_test" ] || { echo "c-check: libo11ytest.a exports core o11y_ symbols: $$bad_test"; exit 1; }; \
 		nm -g --defined-only c/zig-out/lib/libo11ytest.a | awk 'NF == 3 && $$2 ~ /[TWDBRS]/ && $$3 == "o11y_test_start" {found=1} END {exit !found}' || { echo "c-check: libo11ytest.a missing o11y_test_start"; exit 1; }; \
 	elif [ "$$(uname -s)" = "Darwin" ]; then \
-		otool -D c/zig-out/lib/libo11y.dylib | tail -n 1 | grep -qx "@rpath/libo11y\.$$abi_ver\.dylib" || { echo "c-check: bad Mach-O install_name (expected @rpath/libo11y.$$abi_ver.dylib)"; exit 1; }; \
+		otool -D c/zig-out/lib/libo11y.dylib | tail -n 1 | grep -qxF "@rpath/libo11y.$$abi_ver.dylib" || { echo "c-check: bad Mach-O install_name (expected @rpath/libo11y.$$abi_ver.dylib)"; exit 1; }; \
 		bad="$$(nm -gU c/zig-out/lib/libo11y.dylib | awk 'NF >= 3 && $$3 !~ /^(_o11y_|__mh_dylib_header$$|___dso_handle$$)/ {print $$3}')"; \
 		[ -z "$$bad" ] || { echo "c-check: non-_o11y_ exported symbols on libo11y.dylib: $$bad"; exit 1; }; \
 		nm -gU c/zig-out/lib/libo11y.dylib | awk 'NF >= 3 && $$3 == "_o11y_version" {found=1} END {exit !found}' || { echo "c-check: libo11y.dylib missing _o11y_version"; exit 1; }; \
@@ -503,13 +535,20 @@ c-sanitize:
 	cd c && zig build -j$(ZIG_BUILD_J) -Doptimize=Debug
 	C_SANITIZE_J=$(C_SANITIZE_J) c/tests/run_sanitized.sh c/zig-out conformance
 
-# Ruby gem (ruby/): install locked/bundle deps, RSpec (including shared
-# conformance, integrations, and OTLP wire suites), RuboCop, and hygiene check.
-ruby-check:
-	cd ruby && (bundle check || bundle install)
+# Ruby gem (ruby/): install the locked bundle (never changing the lockfile), RSpec (including shared
+# conformance, integrations, and OTLP wire suites), RuboCop, and the hygiene
+# check with its test.
+ruby-check: ruby-hygiene-test
+	cd ruby && (bundle check || BUNDLE_FROZEN=true bundle install)
 	cd ruby && bundle exec rspec
 	cd ruby && bundle exec rubocop --format simple
 	scripts/ruby-hygiene.sh ruby/lib
+
+# Test ruby-hygiene.sh against fixture trees. Declared phony here, not on the
+# shared line at the top, which every implementation edits.
+.PHONY: ruby-hygiene-test
+ruby-hygiene-test:
+	scripts/ruby-hygiene_test.sh
 
 # .NET solution (dotnet/): build with TreatWarningsAsErrors, xUnit suites
 # (including shared conformance, integrations, and OTLP wire tests), CLI check,
@@ -545,4 +584,4 @@ java-hygiene-test:
 
 # vuln runs last: it depends on the advisory database and the toolchain's
 # patch level, so local runs exercise every other gate first.
-ci: lint vet test tidy-check spec-check spec-drift ops-check ops-integration ts-check ts-size ts-browser-test ts-rn-check rum-e2e o11yrum-image rust-check rust-msrv zig-check python-check c-check ruby-check dotnet-check java-check schema-published-test release-notes-test release-tag-test ops-promtool-test ops-release-check-test rust-release-check-test java-central-publish-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ruby-gem-plan-test release-check vuln
+ci: lint vet test tidy-check spec-check spec-drift ops-check ops-integration ts-check ts-size ts-browser-test ts-rn-check rum-e2e o11yrum-image o11ymcp-image rust-check rust-msrv zig-check python-check c-check ruby-check dotnet-check java-check schema-published-test release-notes-test release-tag-test ops-promtool-test ops-release-check-test rust-release-check-test java-central-publish-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ruby-gem-plan-test release-check vuln
