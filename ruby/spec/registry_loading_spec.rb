@@ -180,6 +180,43 @@ RSpec.describe "Application registries at setup" do
       expect(kind("#{valid}---\nb: 1\n")).to eq("second-document")
     end
 
+    it "reports a character that may not be in YAML before everything else, wherever it is, as yaml.v3 does" do
+      expect(kind("#{unknown_key}---\nb: \"x\u0001y\"\n")).to eq("syntax")
+      expect(kind("#{valid}---\nb: 1\n---\nc: \"x\u0001y\"\n")).to eq("syntax")
+      expect(kind("schema: \"x\u0001y\"\nsurprise: 1\n")).to eq("syntax")
+    end
+
+    it "stops at the second document, as Go does, whatever follows it" do
+      expect(kind("#{valid}---\nb: 1\n---\nkey: [unclosed\n")).to eq("second-document")
+      expect(kind("#{valid}---\nb: 1\n---\nc: \"a \\/ b\"\n")).to eq("second-document")
+    end
+
+    it "reads a file with many apostrophe escapes in one parse" do
+      attributes = (1..300).map do |i|
+        "  acme.k#{i}: {type: string, sensitivity: internal, cardinality: unbounded, brief: \"it\\'s #{i} \\\\'x\\\\\\'\"}\n"
+      end
+      text = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n#{attributes.join}"
+      parses = 0
+      allow(Psych::Parser).to receive(:new).and_wrap_original do |original, *arguments|
+        parses += 1
+        original.call(*arguments)
+      end
+
+      registry = Libo11y::Spec::AppRegistry.parse(text)
+
+      expect(parses).to eq(1)
+      expect(registry.attributes.fetch("acme.k7").brief).to eq("it's 7 \\'x\\'")
+    end
+
+    it "leaves a backslash and an apostrophe outside a double-quoted scalar as they are" do
+      plain = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n  acme.id:\n    type: string\n    sensitivity: internal\n    " \
+              "cardinality: unbounded\n    brief: don\\'t\n"
+
+      expect(Libo11y::Spec::AppRegistry.parse(plain).attributes.fetch("acme.id").brief).to eq("don\\'t")
+      expect(kind(plain.sub("don\\'t") { "'it\\'s'" })).to eq("syntax")
+      expect(kind(plain.sub("brief: don\\'t\n") { "brief: |\n      it\\'s\n" })).to eq("ok")
+    end
+
     it "reports a syntax error of the first document before everything else" do
       expect(kind("schema: \"a \\/ b\"\nsurprise: 1\n---\nb: 1\n")).to eq("syntax")
     end

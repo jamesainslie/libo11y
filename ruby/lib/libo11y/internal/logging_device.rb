@@ -100,7 +100,9 @@ module Libo11y
       # @param deadline [Float, nil] a point on the monotonic clock after
       #   which no further sink is started, for a record written during a
       #   shutdown
-      def log_with_attrs(severity, body, attrs = {}, event_name: nil, force: nil, raise_on_sink_error: false, deadline: nil)
+      # @param otel [Boolean] false keeps the record out of the OpenTelemetry
+      #   log pipeline, for a record about that pipeline shutting down
+      def log_with_attrs(severity, body, attrs = {}, event_name: nil, force: nil, raise_on_sink_error: false, deadline: nil, otel: true)
         forced = force.nil? ? Libo11y.force_emit? : force
         emit_record(
           severity: severity,
@@ -109,7 +111,8 @@ module Libo11y
           event_name: event_name,
           force: forced,
           raise_on_sink_error: raise_on_sink_error,
-          deadline: deadline
+          deadline: deadline,
+          otel: otel
         )
         true
       end
@@ -144,6 +147,14 @@ module Libo11y
         super(progname, &)
       end
 
+      # Logger#<< writes a message as it is, whatever the level. Here it is
+      # a record like any other, at INFO, without the line break a caller
+      # such as Rack::CommonLogger ends it with. Returns the logger.
+      def <<(message)
+        log_with_attrs(::Logger::INFO, message.to_s.chomp, {}, force: true)
+        self
+      end
+
       def unknown(progname = nil, attrs = nil, &)
         return log_with_attrs(::Logger::UNKNOWN, progname, attrs) if attrs.is_a?(Hash)
 
@@ -162,7 +173,7 @@ module Libo11y
         end
       end
 
-      def emit_record(severity:, body:, attrs:, event_name:, force:, raise_on_sink_error:, deadline: nil)
+      def emit_record(severity:, body:, attrs:, event_name:, force:, raise_on_sink_error:, deadline: nil, otel: true)
         return if Thread.current[REENTRY_FIBER_KEY]
         # One level gates every sink. force_emit and events pass it.
         return unless force || severity >= level
@@ -170,7 +181,7 @@ module Libo11y
         Thread.current[REENTRY_FIBER_KEY] = true
         begin
           record = build_record(severity, body, attrs, event_name)
-          sinks(record, raise_on_sink_error).each do |write|
+          sinks(record, raise_on_sink_error, deadline, otel).each do |write|
             break if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
 
             write.call
@@ -181,10 +192,12 @@ module Libo11y
       end
 
       # One step per sink that is on: the console, OTLP, then the extra sinks.
-      def sinks(record, raise_on_sink_error)
+      def sinks(record, raise_on_sink_error, deadline, otel)
         steps = []
-        steps << -> { write_console(raise_on_sink_error: raise_on_sink_error) { console_line(record) } } if @console_enabled && @console_writer
-        steps << -> { emit_otel(record, raise_on_sink_error: raise_on_sink_error) } if @otel_logger
+        if @console_enabled && @console_writer
+          steps << -> { write_console(raise_on_sink_error: raise_on_sink_error, deadline: deadline) { console_line(record) } }
+        end
+        steps << -> { emit_otel(record, raise_on_sink_error: raise_on_sink_error) } if otel && @otel_logger
         steps + @extra_sinks.map { |sink| -> { emit_extra(sink, record, raise_on_sink_error: raise_on_sink_error) } }
       end
 
@@ -253,9 +266,12 @@ module Libo11y
 
       # Encodes and writes one line. A failure to encode or to write stays
       # in this sink, so the record still reaches the others.
-      def write_console(raise_on_sink_error:)
+      def write_console(raise_on_sink_error:, deadline: nil)
         line = yield
         @mutex.synchronize do
+          # Checked with the lock held: the wait for it may have outlasted the deadline.
+          next if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
           @console_writer.write(line)
         end
       rescue StandardError

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "delegate"
 require "timeout"
 require "opentelemetry/sdk"
 require "opentelemetry-metrics-sdk"
@@ -303,6 +304,7 @@ module Libo11y
         end
 
         def on_emit(log_record, context)
+          take_identity_from(log_record, context)
           return if context&.value(CLASSIFIED_KEY)
 
           attrs = log_record.attributes
@@ -316,14 +318,60 @@ module Libo11y
         def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
           OpenTelemetry::SDK::Logs::Export::SUCCESS
         end
+
+        private
+
+        # A record's trace identity is the active span's and nothing else.
+        # The OpenTelemetry log API lets a caller pass trace and span ids of
+        # its own, which the specification reserves for the context.
+        def take_identity_from(log_record, context)
+          span_context = OpenTelemetry::Trace.current_span(context || OpenTelemetry::Context.current).context
+          valid = span_context.valid?
+          log_record.trace_id = valid ? span_context.trace_id : nil
+          log_record.span_id = valid ? span_context.span_id : nil
+          log_record.trace_flags = valid ? span_context.trace_flags : nil
+        end
+      end
+
+      # A metric reader behind shutdown and force_flush methods that take a
+      # timeout, which the reader's own may not.
+      class TimeoutTolerantReader < SimpleDelegator
+        def shutdown(timeout: nil)
+          forward(:shutdown, timeout)
+        end
+
+        def force_flush(timeout: nil)
+          forward(:force_flush, timeout)
+        end
+
+        private
+
+        def forward(name, timeout)
+          reader = __getobj__
+          return OpenTelemetry::SDK::Metrics::Export::SUCCESS unless reader.respond_to?(name)
+
+          Bridges.takes_timeout?(reader, name) ? reader.public_send(name, timeout: timeout) : reader.public_send(name)
+        end
+      end
+
+      # The log provider of a handle that OTEL_SDK_DISABLED switched off. A
+      # processor added to it later is not registered, so nothing can switch
+      # the export back on.
+      class DisabledLoggerProvider < OpenTelemetry::SDK::Logs::LoggerProvider
+        def add_log_record_processor(_processor)
+          nil
+        end
       end
 
       # Policy-enforcing MeterProvider wrapper: classifies attributes before SDK recording so
       # every derived View stream and every Exemplar receives filtered attributes (PII always dropped).
       class PolicyMeterProvider
-        def initialize(inner, policy)
+        # @param disabled [Boolean] OTEL_SDK_DISABLED switched the SDK off,
+        #   so a reader added later is not registered
+        def initialize(inner, policy, disabled: false)
           @inner = inner
           @policy = policy
+          @disabled = disabled
           @mutex = Mutex.new
           @meters = {}
         end
@@ -336,7 +384,9 @@ module Libo11y
         end
 
         def add_metric_reader(reader)
-          @inner.add_metric_reader(reader)
+          return nil if @disabled
+
+          @inner.add_metric_reader(Bridges.reader_for_provider(reader))
         end
 
         # The SDK adds a view's attribute_keys to every measurement of the
@@ -461,13 +511,39 @@ module Libo11y
 
       module_function
 
-      # A view's options with its attribute_keys classified as metric
-      # attributes are: a secret or PII key is dropped.
+      # A view's options, checked, with its attribute_keys classified as
+      # metric attributes are: a secret or PII key is dropped. The SDK adds
+      # those attributes to every measurement the view matches, after the
+      # meter has classified the measurement's own.
+      #
+      # @raise [ArgumentError] for an aggregation that is not one of the
+      #   SDK's, through which the SDK would record nothing, and for
+      #   attribute_keys that do not convert to a Hash
       def classified_view(options, policy)
-        keys = options[:attribute_keys]
-        return options unless keys.is_a?(Hash)
+        aggregation = options[:aggregation]
+        unless aggregation.class.name.to_s.rpartition("::").first == "OpenTelemetry::SDK::Metrics::Aggregation"
+          raise ArgumentError, "libo11y: a view needs an :aggregation from OpenTelemetry::SDK::Metrics::Aggregation, got #{aggregation.inspect}"
+        end
+        return options if options[:attribute_keys].nil?
+
+        # The SDK takes anything that converts to a Hash.
+        keys = Hash.try_convert(options[:attribute_keys])
+        raise ArgumentError, "libo11y: a view's attribute_keys must be a Hash, got #{options[:attribute_keys].class}" if keys.nil?
 
         options.merge(attribute_keys: policy.classify_metric_attrs(keys))
+      end
+
+      # Whether an object's method takes a timeout keyword. Most shutdown
+      # and force_flush methods do. The SDK's in-memory pull exporter is one
+      # whose do not.
+      def takes_timeout?(object, name)
+        object.method(name).parameters.any? { |kind, parameter| kind == :keyrest || parameter == :timeout }
+      end
+
+      # An injected metric reader as the SDK's meter provider needs it: one
+      # whose shutdown and force_flush take the timeout the provider passes.
+      def reader_for_provider(reader)
+        %i[shutdown force_flush].all? { |name| reader.respond_to?(name) && takes_timeout?(reader, name) } ? reader : TimeoutTolerantReader.new(reader)
       end
 
       # The sampler: the option, else the one OTEL_TRACES_SAMPLER names. A

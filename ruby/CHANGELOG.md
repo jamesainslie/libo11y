@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Logger::UNKNOWN` is written as severity 21 with the text `ANY`. 0.2.0 wrote it as `INFO`, below a warning, although Ruby ranks it above `FATAL`.
 - An entry of the `views` option must name an `:aggregation`, and raises `ArgumentError` without one. The OpenTelemetry Ruby SDK records nothing through a view that names none and writes an empty stream for it.
 - Injected parts that no provider takes are shut down by the handle, once: under `OTEL_SDK_DISABLED=true`, where 0.2.0 never shut them down, and after a start that fails before a provider is built around them.
+- `HttpClient` sends a method given as a String as it is written, since a method token is case-sensitive, and a Symbol in upper case. 0.2.0 upper-cased both.
+- `HttpClient` never sends a `traceparent`, `tracestate` or `baggage` header the caller passed as it came. To a destination `propagate_fn` refuses none is sent, and to any other only what the propagator writes, which for baggage is what the egress filter lets out.
+- A record on the OpenTelemetry log API takes its trace and span ids from the context, as the specification reserves them. 0.2.0 exported ids a caller passed to `on_emit`.
+- `Telemetry#logger` writes what `<<` is given, as a record at INFO. 0.2.0 discarded it, so `Rack::CommonLogger` logged nothing through it.
+- Under `OTEL_SDK_DISABLED=true` a metric reader or a log processor added to the handle's providers after the start is not registered.
+- `add_view` on the handle's meter provider raises `ArgumentError` for a view without one of the SDK's aggregations, as the `views` option does.
 - An injected log processor owns the log export path, as an injected span processor owns the trace export path. With `log_processors` set, no OTLP log exporter is built from the environment, and the summary reports `o11y.config.logs=injected`.
 - A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
@@ -82,6 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A shutdown that starts with little of its deadline left, as after a long `before_shutdown`, gives the signals what is left. It failed all three at once when less than the 50 ms reserve remained.
 - `Libo11y.shutdown_on_signals` raises `ArgumentError` for a `before_shutdown` that cannot be called, and `env:` for a value that is neither a Hash nor `HERMETIC`. Both raised `NoMethodError`. `Testing::Recorder` reads `nil` for `console_enabled` and `runtime_metrics` as its own defaults.
 - `Rack::Middleware` removes the `(.:format)` that Rails appends to a route pattern from `http.route` and the span name.
+- A view's `attribute_keys` given as an object that converts to a Hash were not classified. They are converted first, and anything else raises `ArgumentError`.
+- A shutdown makes the last metric collection itself. The SDK's periodic reader makes it only when its worker is already waiting, so a shutdown soon after the start could report success and export no metrics.
+- A log exporter whose shutdown raises no longer keeps the injected log processors from being shut down. An injected metric reader whose `shutdown` takes no timeout, such as the SDK's in-memory pull exporter, no longer fails the shutdown. A part listed twice under `OTEL_SDK_DISABLED` is shut down once. A part or a processor that answers with the SDK's timeout code is reported with a `Timeout::Error`.
+- An `o11y.telemetry.dropped` event no longer enters the log pipeline that is shutting down, and is not written to a console that was busy until the deadline had passed.
+- The built-in view of a duration histogram selects it by libo11y's meter too, so a histogram of the same name in the caller's own meter keeps the caller's view alone.
+- A Rack response body's `to_path` runs in the request's context, and an error it raises is recorded.
+- The registry YAML reader parses the text once, however many `\'` escapes it holds, and reports a second document before anything a third one holds, as Go does.
 - One injected log processor whose shutdown raises no longer keeps the processors after it from being shut down. Each processor of a shutdown or a flush gets the time that is left, and its error is in the report.
 - An `o11y.telemetry.dropped` event is not handed to a further sink once the shutdown's deadline has passed. 0.2.0 went on to the remaining sinks after `shutdown` had returned.
 - The registry YAML reader takes libyaml's own word for what is a double-quoted scalar, so a quote after a comma or a bracket inside a plain scalar is plain text. A problem in the first document is reported before a later document that does not parse, as the conformance contract says.

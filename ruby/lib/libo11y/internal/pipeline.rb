@@ -148,13 +148,13 @@ module Libo11y
           add_views(raw)
         end
 
-        @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy)
+        @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy, disabled: @disabled)
         count_violations(raw)
         RuntimeMetrics.register(@meter_provider) if runtime_metrics?
       end
 
       def metric_reader(mode)
-        return @options.metric_reader if @options.metric_reader
+        return Bridges.reader_for_provider(@options.metric_reader) if @options.metric_reader
 
         exporter = case mode
                    when "otlp" then observe(Bridges.build_otlp_metric_exporter(@env), :metrics)
@@ -180,21 +180,22 @@ module Libo11y
           next if views.any? { |view| selects?(view, name) }
 
           aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: Array(boundaries))
-          raw.add_view(name, type: :histogram, aggregation: aggregation)
+          # Selected by its meter too, so a histogram of the same name in
+          # the caller's own meter is not given these boundaries.
+          scope = HistogramBuckets::SCOPES[name]
+          raw.add_view(name, type: :histogram, aggregation: aggregation, **(scope ? { meter_name: scope } : {}))
         end
         views.each { |view| raw.add_view(view[:name], **view.except(:name)) }
       end
 
       # One entry of the views option, with its added attributes classified.
       #
-      # @raise [ArgumentError] for an entry without a :name or an
-      #   :aggregation. The SDK records nothing through a view that names
-      #   no aggregation, and writes an empty stream for it.
+      # @raise [ArgumentError] for an entry without a :name, and for one
+      #   Bridges.classified_view refuses
       def checked_view(view)
         arguments = view.is_a?(Hash) ? view.transform_keys(&:to_sym) : {}
-        unless arguments[:name] && arguments[:aggregation]
-          raise ArgumentError,
-                "libo11y: views takes Hashes of MeterProvider#add_view arguments with a :name and an :aggregation, got #{view.inspect}"
+        unless arguments[:name]
+          raise ArgumentError, "libo11y: views takes Hashes of MeterProvider#add_view arguments with a :name, got #{view.inspect}"
         end
 
         Bridges.classified_view(arguments.merge(name: arguments[:name].to_s), @policy)
@@ -229,9 +230,8 @@ module Libo11y
       end
 
       def build_logs
-        @logger_provider = track(
-          OpenTelemetry::SDK::Logs::LoggerProvider.new(resource: @resource, log_record_limits: Env.log_record_limits(@env))
-        )
+        provider = @disabled ? Bridges::DisabledLoggerProvider : OpenTelemetry::SDK::Logs::LoggerProvider
+        @logger_provider = track(provider.new(resource: @resource, log_record_limits: Env.log_record_limits(@env)))
         # An injected processor owns the export path, as an injected
         # exporter does, so no exporter is built from the environment beside it.
         processors = Array(@options.log_processors)
@@ -240,9 +240,11 @@ module Libo11y
 
         # First, so every later processor sees the classified record.
         @logger_provider.add_log_record_processor(Bridges::PolicyLogRecordProcessor.new(@policy))
-        exporting = log_export_processor(mode)
-        @logger_provider.add_log_record_processor(exporting) if exporting
-        @logger_provider.add_log_record_processor(Bridges::IsolatedLogProcessors.new(processors, @failures.fetch(:logs))) unless processors.empty?
+        # The exporting processor and the injected ones behind one that
+        # isolates them: the SDK's provider stops at the first whose
+        # shutdown raises.
+        group = [log_export_processor(mode), *processors].compact
+        @logger_provider.add_log_record_processor(Bridges::IsolatedLogProcessors.new(group, @failures.fetch(:logs))) unless group.empty?
         @injected.hand_over(:logs)
       end
 

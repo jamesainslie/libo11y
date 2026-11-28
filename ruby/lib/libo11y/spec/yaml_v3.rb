@@ -62,8 +62,11 @@ module Libo11y
         # its document and libyaml's location of it.
         attr_reader :docs, :double_quoted
 
-        def initialize
-          super
+        # @param stand [Stand, nil] what stands in for the backslash of \' in
+        #   the text being parsed
+        def initialize(stand = nil)
+          super()
+          @stand = stand
           @docs = []
           @double_quoted = []
           @location = nil
@@ -101,14 +104,17 @@ module Libo11y
         end
 
         def scalar(value, anchor, tag, plain, quoted, style) # rubocop:disable Metrics/ParameterLists -- Psych::Handler's signature
-          @double_quoted << [@docs.length, *@location] if style == Psych::Nodes::Scalar::DOUBLE_QUOTED && @location
+          double_quoted = style == Psych::Nodes::Scalar::DOUBLE_QUOTED
+          @double_quoted << [@docs.length, *@location] if double_quoted && @location
           quoted_or_block = quoted || !plain || (style != Psych::Nodes::Scalar::PLAIN)
-          node = ScalarNode.new(tag: tag, value: value, quoted_or_block: quoted_or_block, anchor: anchor)
+          anchor = restore(anchor)
+          node = ScalarNode.new(tag: restore(tag), value: restore(value, decoded: double_quoted), quoted_or_block: quoted_or_block, anchor: anchor)
           @anchors[anchor] = node if anchor
           attach(node)
         end
 
         def alias(anchor)
+          anchor = restore(anchor)
           target = @anchors[anchor]
           raise SyntaxError, "unknown anchor '#{anchor}' referenced" unless target
 
@@ -120,7 +126,8 @@ module Libo11y
         def start_sequence(anchor, tag, _implicit, _style)
           raise SyntaxError, "the document nests too deeply" if @stack.length >= MAX_DEPTH
 
-          node = SequenceNode.new(tag: tag, items: [], anchor: anchor)
+          anchor = restore(anchor)
+          node = SequenceNode.new(tag: restore(tag), items: [], anchor: anchor)
           @anchors[anchor] = node if anchor
           attach(node)
           @stack << [:seq, node]
@@ -133,7 +140,8 @@ module Libo11y
         def start_mapping(anchor, tag, _implicit, _style)
           raise SyntaxError, "the document nests too deeply" if @stack.length >= MAX_DEPTH
 
-          node = MappingNode.new(tag: tag, pairs: [], anchor: anchor)
+          anchor = restore(anchor)
+          node = MappingNode.new(tag: restore(tag), pairs: [], anchor: anchor)
           @anchors[anchor] = node if anchor
           attach(node)
           @stack << [:map, node, nil]
@@ -144,6 +152,16 @@ module Libo11y
         end
 
         private
+
+        # Undoes the stand-in for \' in a string Psych gives. decoded says
+        # that the string is the value of a double-quoted scalar, in which
+        # libyaml has decoded the escape to its character.
+        def restore(text, decoded: false)
+          return text if @stand.nil? || text.nil?
+
+          text = text.delete(@stand.character) if decoded
+          text.gsub(@stand.escape) { "\\" }
+        end
 
         def attach(node)
           if @stack.empty?
@@ -166,17 +184,15 @@ module Libo11y
 
       def decode_input(raw)
         bytes = raw.b
-        text = if bytes.start_with?("\xFF\xFE".b)
-                 decode_utf(bytes.byteslice(2, bytes.bytesize - 2), Encoding::UTF_16LE)
-               elsif bytes.start_with?("\xFE\xFF".b)
-                 decode_utf(bytes.byteslice(2, bytes.bytesize - 2), Encoding::UTF_16BE)
-               elsif bytes.start_with?("\xEF\xBB\xBF".b)
-                 decode_utf(bytes.byteslice(3, bytes.bytesize - 3), Encoding::UTF_8)
-               else
-                 decode_utf(bytes, Encoding::UTF_8)
-               end
-        check_characters(text)
-        text
+        if bytes.start_with?("\xFF\xFE".b)
+          decode_utf(bytes.byteslice(2, bytes.bytesize - 2), Encoding::UTF_16LE)
+        elsif bytes.start_with?("\xFE\xFF".b)
+          decode_utf(bytes.byteslice(2, bytes.bytesize - 2), Encoding::UTF_16BE)
+        elsif bytes.start_with?("\xEF\xBB\xBF".b)
+          decode_utf(bytes.byteslice(3, bytes.bytesize - 3), Encoding::UTF_8)
+        else
+          decode_utf(bytes, Encoding::UTF_8)
+        end
       end
 
       def decode_utf(bytes, enc)
@@ -188,66 +204,88 @@ module Libo11y
         raise SyntaxError, "invalid #{enc.name} input"
       end
 
-      def check_characters(text)
-        return unless (m = INVALID_CHAR_RE.match(text))
-
-        cp = m[0].ord
-        raise SyntaxError, format("control characters are not allowed: U+%04X", cp)
-      end
-
       # The line breaks libyaml counts in the positions it reports.
-      LINE_BREAK = /\r\n|[\r\n\u0085  ]/
-      # What may follow a backslash in a double-quoted scalar for libyaml.
-      LIBYAML_ESCAPES = "0abt\tnvfre \"/\\N_LPxuU\r\n\u0085  ".chars.freeze
-      private_constant :LINE_BREAK, :LIBYAML_ESCAPES
+      LINE_BREAK = /\r\n|[\r\n\u0085\u2028\u2029]/
+      private_constant :LINE_BREAK
 
-      # Parses every document of text. Returns the documents and, when a
-      # document after the first does not parse, the SyntaxError for it. An
-      # error in the first document is raised: it wins over everything else.
+      # What stands in for the backslash of every \' in the text while Psych
+      # parses it: a \u escape of a private-use character that the text does
+      # not hold, as an escape and as the character it names.
+      Stand = Struct.new(:escape, :character)
+      private_constant :Stand
+
+      # Parses the documents of text. Returns the documents and, when the
+      # second document does not parse, the SyntaxError for it. An error in
+      # the first document is raised: it wins over everything else. Nothing
+      # after the second document matters, as in Go, which decodes the first
+      # document and then looks at the next one only. The one exception is a
+      # character that may not be in a YAML stream: yaml.v3 reads the whole
+      # input before it parses, and refuses such a character wherever it is.
       #
       # Psych reads YAML as libyaml does, and yaml.v3 differs in two escapes
       # of a double-quoted scalar: it knows \' and does not know \/. Which
       # text is a double-quoted scalar is libyaml's own answer, taken from
-      # its scalar events and from the position of its error, so a quote in
-      # a plain or block scalar is never mistaken for one.
+      # its scalar events, so a quote in a plain or block scalar is never
+      # mistaken for one.
       def parse_documents(text)
-        check_characters(text)
-        source, handler, failure = parse_events(text)
+        bad = INVALID_CHAR_RE.match(text)
+        raise SyntaxError, format("control characters are not allowed: U+%04X", bad[0].ord) if bad
+
+        source, stand = stand_in_for_apostrophe_escapes(text)
+        handler = Handler.new(stand)
+        failure = run_parser(source, handler)
         starts = line_starts(source)
-        problems = handler.double_quoted.filter_map do |document, *location|
-          message = escape_problem(source, starts, location)
-          [document, message] if message
-        end
-        first = problems.find { |document, _| document.zero? }
-        raise SyntaxError, first.last if first
+
+        first = escape_problem_in(source, starts, handler, 0)
+        raise first if first
         raise failure if failure && handler.docs.empty?
 
-        later = problems.first
-        [handler.docs, later ? SyntaxError.new(later.last) : failure]
+        second = escape_problem_in(source, starts, handler, 1)
+        second ||= failure if handler.docs.length == 1
+        [handler.docs, second]
       end
 
-      # Runs Psych over text. Returns the text as parsed, the handler, and
-      # the error that stopped the parse, if one did. libyaml refuses \',
-      # which yaml.v3 reads as an apostrophe, so each one it stops at is
-      # replaced by the apostrophe and the parse runs again.
-      def parse_events(text)
-        source = text
-        loop do
-          handler = Handler.new
-          begin
-            Psych::Parser.new(handler).parse(source)
-            return [source, handler, nil]
-          rescue SyntaxError => e
-            return [source, handler, e]
-          rescue Psych::SyntaxError => e
-            rewritten = without_apostrophe_escape(source, e)
-            return [source, handler, SyntaxError.new(e.message)] if rewritten.nil?
+      # The first escape yaml.v3 refuses in a double-quoted scalar of
+      # document number index, as a SyntaxError, or nil.
+      def escape_problem_in(source, starts, handler, index)
+        handler.double_quoted.each do |document, *location|
+          next unless document == index
 
-            source = rewritten
-          rescue Psych::Exception => e
-            return [source, handler, SyntaxError.new(e.message)]
-          end
+          message = escape_problem(source, starts, location)
+          return SyntaxError.new(message) if message
         end
+        nil
+      end
+
+      # Runs Psych over source. Returns the error that stopped the parse, or nil.
+      def run_parser(source, handler)
+        Psych::Parser.new(handler).parse(source)
+        nil
+      rescue SyntaxError => e
+        e
+      rescue Psych::Exception => e
+        SyntaxError.new(e.message)
+      end
+
+      # libyaml refuses \', which yaml.v3 reads as an apostrophe. So the
+      # backslash of each \' in text becomes a \u escape that libyaml takes,
+      # and the apostrophe stays where it is: a single-quoted scalar still
+      # ends at it, and a plain or block scalar still holds it. The handler
+      # undoes this in every string it is given. In a double-quoted scalar
+      # the escape decodes to a character that is then removed, which leaves
+      # the apostrophe. Anywhere else the escape is plain text and is turned
+      # back into the backslash. The text is parsed once, however many
+      # escapes it has.
+      def stand_in_for_apostrophe_escapes(text)
+        return [text, nil] unless text.include?("\\'")
+
+        code = (0xE000..0xF8FF).find do |candidate|
+          !text.include?(candidate.chr(Encoding::UTF_8)) && !text.match?(/#{format("%04X", candidate)}/i)
+        end
+        raise SyntaxError, "the text uses every private-use character" if code.nil?
+
+        stand = Stand.new(format("\\u%04X", code), code.chr(Encoding::UTF_8))
+        [text.gsub("\\'") { "#{stand.escape}'" }, stand]
       end
 
       # The index of the first character of each line.
@@ -255,33 +293,6 @@ module Libo11y
         starts = [0]
         source.scan(LINE_BREAK) { starts << Regexp.last_match.end(0) }
         starts
-      end
-
-      # When libyaml stopped at an escape it does not know, and that escape
-      # is \', returns source with it written as an apostrophe. The error
-      # names the first character of the scalar, one past its opening quote.
-      def without_apostrophe_escape(source, error)
-        return nil unless error.problem == "found unknown escape character"
-
-        start = line_starts(source)[error.line - 1]
-        return nil if start.nil?
-
-        i = start + error.column
-        return nil unless i.positive? && source[i - 1] == "\""
-
-        while i < source.length
-          case source[i]
-          when "\"" then return nil
-          when "\\"
-            following = source[i + 1]
-            return source[0, i] + source[(i + 1)..] if following == "'"
-            return nil unless LIBYAML_ESCAPES.include?(following)
-
-            i += 1
-          end
-          i += 1
-        end
-        nil
       end
 
       # The message for an escape yaml.v3 refuses in the double-quoted

@@ -30,10 +30,11 @@ module Libo11y
     #
     # @param method [Symbol, String] the request method, such as :get. A
     #   method outside the standard set is sent as given and recorded as
-    #   _OTHER.
+    #   _OTHER. A Symbol is sent in upper case, and a String as written.
     def request(method, url, headers: {}, body: nil, open_timeout: 5, read_timeout: 15)
       uri = url.is_a?(URI) ? url : URI.parse(url.to_s)
-      verb = method.to_s.upcase
+      # A method token is case-sensitive, so a String goes out as written.
+      verb = method.is_a?(Symbol) ? method.to_s.upcase : method.to_s
       normalized, original = Internal::HttpCommon.normalize_method(verb)
 
       attrs = { "http.request.method" => normalized, "server.address" => uri.host.to_s, "server.port" => uri.port }
@@ -74,15 +75,19 @@ module Libo11y
     end
 
     # The caller's headers with the trace context of the active span. A
-    # propagation header the caller passed, in any case, is replaced.
+    # header the propagator owns that the caller passed, in any case, never
+    # goes out as it came: to a destination propagate_fn refuses none is
+    # sent, and to any other only what the propagator writes, which for
+    # baggage is what the egress filter lets out.
     def outbound_headers(headers, uri)
-      out = headers.to_h { |key, value| [key.to_s, value.to_s] }
+      propagator = @telemetry ? @telemetry.propagator : OpenTelemetry.propagation
+      owned = propagator.fields
+      out = headers.to_h { |key, value| [key.to_s, value.to_s] }.reject { |key, _| owned.any? { |name| name.casecmp?(key) } }
       return out unless @propagate_fn.nil? || @propagate_fn.call(uri)
 
-      propagator = @telemetry ? @telemetry.propagator : OpenTelemetry.propagation
       injected = {}
       propagator.inject(injected)
-      out.reject { |key, _| injected.keys.any? { |name| name.casecmp?(key) } }.merge(injected)
+      out.merge(injected)
     end
 
     def send_request(uri, verb, headers, body, open_timeout:, read_timeout:)

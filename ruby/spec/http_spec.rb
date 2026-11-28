@@ -135,6 +135,62 @@ RSpec.describe "HTTP instrumentation" do
       thread.join(2)
     end
 
+    # Answers one request and returns its request line and headers.
+    def one_request
+      listener = TCPServer.new("127.0.0.1", 0)
+      seen = { headers: {} }
+      server = Thread.new do
+        client = listener.accept
+        seen[:line] = client.gets.to_s.strip
+        while (line = client.gets.to_s.strip) != ""
+          name, value = line.split(": ", 2)
+          seen[:headers][name.downcase] = value
+        end
+        client.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        client.close
+      end
+      yield "http://127.0.0.1:#{listener.addr[1]}/x"
+      server.join(2)
+      seen
+    ensure
+      listener&.close
+    end
+
+    it "sends a method given as a String as it is written, and a Symbol in upper case" do
+      Libo11y::Testing.start_recorder do |rec|
+        client = described_class.new(telemetry: rec.telemetry)
+
+        expect(one_request { |url| client.request("CuStOm", url) }[:line]).to start_with("CuStOm /x")
+        expect(one_request { |url| client.request(:get, url) }[:line]).to start_with("GET /x")
+        expect(rec.spans.first.attributes).to include("http.request.method" => "_OTHER", "http.request.method_original" => "CuStOm")
+        expect(rec.spans.last.attributes).to include("http.request.method" => "GET")
+      end
+    end
+
+    it "sends no trace context of the caller's own to a destination that propagate_fn refuses" do
+      Libo11y::Testing.start_recorder do |rec|
+        client = described_class.new(telemetry: rec.telemetry, propagate_fn: ->(_uri) { false })
+        headers = { "Traceparent" => "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", "BAGGAGE" => "tenant=acme",
+                    "tracestate" => "vendor=x", "X-Request-Id" => "r-1" }
+
+        seen = one_request { |url| client.request(:get, url, headers: headers) }
+
+        expect(seen[:headers].keys & %w[traceparent tracestate baggage]).to be_empty
+        expect(seen[:headers]["x-request-id"]).to eq("r-1")
+      end
+    end
+
+    it "removes a baggage header of the caller's own when the egress filter lets no member out" do
+      Libo11y::Testing.start_recorder(baggage_egress_allow: ->(_key) { false }) do |rec|
+        client = described_class.new(telemetry: rec.telemetry)
+
+        seen = one_request { |url| client.request(:get, url, headers: { "Baggage" => "tenant=acme" }) }
+
+        expect(seen[:headers]).not_to have_key("baggage")
+        expect(seen[:headers]).to have_key("traceparent")
+      end
+    end
+
     it "sends a method Net::HTTP has no class for and records it as _OTHER" do
       # WEBrick answers 405 to a method it does not know, so this server reads the request line itself.
       listener = TCPServer.new("127.0.0.1", 0)
@@ -390,6 +446,42 @@ RSpec.describe "A Rack response body" do
 
       expect(rec.spans.first.name).to eq("GET /reports/:id")
       expect(rec.spans.first.attributes).to include("http.route" => "/reports/:id")
+    end
+  end
+
+  it "that names a file is asked for its path in the request's context, and an error from that is recorded" do
+    seen = {}
+    file_body = Class.new do
+      def initialize(seen, error = nil)
+        @seen = seen
+        @error = error
+      end
+
+      def each = yield("x")
+
+      def to_path
+        raise @error if @error
+
+        @seen[:span] = OpenTelemetry::Trace.current_span.context.valid?
+        "/tmp/report.txt"
+      end
+    end
+    Libo11y::Testing.start_recorder do |rec|
+      _status, _headers, body = middleware(rec, file_body.new(seen)).call(env)
+      expect(body.respond_to?(:to_path)).to be(true)
+      expect(body.to_path).to eq("/tmp/report.txt")
+      expect(rec.spans).to be_empty
+      body.close
+
+      expect(seen[:span]).to be(true)
+      expect(rec.spans.length).to eq(1)
+    end
+    Libo11y::Testing.start_recorder do |rec|
+      _status, _headers, body = middleware(rec, file_body.new(seen, IOError.new("gone"))).call(env)
+      expect { body.to_path }.to raise_error(IOError)
+      body.close
+
+      expect(rec.spans.first.attributes).to include("error.type" => "IOError")
     end
   end
 

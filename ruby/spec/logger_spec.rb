@@ -52,7 +52,6 @@ RSpec.describe "The libo11y logger" do
       logger.info { "from a block" }
       logger.add(Logger::WARN, "from add")
       logger.add(Logger::INFO, nil, "from the third argument")
-      logger << "raw"
 
       expect(bodies(rec)[:console]).to eq(["from a block", "from add", "from the third argument"])
     end
@@ -124,6 +123,32 @@ RSpec.describe "The libo11y logger as a Logger" do
       # Ruby ranks UNKNOWN above FATAL and prints it as ANY.
       expect(rec.logs.map { |record| [record.severity_number, record.severity_text] }.uniq).to eq([[21, "ANY"]])
       expect(rec.console_records.map { |record| record["level"] }.uniq).to eq(["ANY"])
+    end
+  end
+
+  it "writes what << is given, whatever the level, as Logger does" do
+    Libo11y::Testing.start_recorder(log_level: :error) do |rec|
+      logger = rec.telemetry.logger
+
+      expect(logger << "GET /orders 200\n").to equal(logger)
+      expect(rec.logs.map(&:body)).to eq(["GET /orders 200"])
+      expect(rec.console_records.map { |record| record["msg"] }).to eq(["GET /orders 200"])
+    end
+  end
+
+  it "takes the trace identity of a record on the OpenTelemetry log API from the context, not from the caller" do
+    Libo11y::Testing.start_recorder do |rec|
+      otel_logger = rec.telemetry.logger_provider.logger(name: "direct")
+      context = nil
+      rec.telemetry.tracer("t").in_span("work") do |span|
+        context = span.context
+        otel_logger.on_emit(body: "inside", trace_id: "\x01" * 16, span_id: "\x02" * 8)
+      end
+      otel_logger.on_emit(body: "outside", trace_id: "\x01" * 16, span_id: "\x02" * 8)
+
+      inside, outside = %w[inside outside].map { |body| rec.logs.find { |record| record.body == body } }
+      expect([inside.trace_id, inside.span_id]).to eq([context.trace_id, context.span_id])
+      expect([outside.trace_id, outside.span_id]).to all(satisfy { |id| id.nil? || id.empty? || id.bytes.all?(&:zero?) })
     end
   end
 

@@ -35,14 +35,6 @@ module Libo11y
 
         @span_exporter = OpenTelemetry::SDK::Trace::Export::InMemorySpanExporter.new
         @metric_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
-        @metric_reader.define_singleton_method(:shutdown) do |timeout: nil|
-          _ = timeout
-          0
-        end
-        @metric_reader.define_singleton_method(:force_flush) do |timeout: nil|
-          _ = timeout
-          0
-        end
         @log_exporter = OpenTelemetry::SDK::Logs::Export::InMemoryLogRecordExporter.new
         @console_io = StringIO.new
         # nil for an option means its default, here as in Options.

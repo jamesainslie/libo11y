@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require "timeout"
+require_relative "bridges"
+
 module Libo11y
   module Internal
     # The exporters, processors and reader the options inject. libo11y owns
@@ -25,11 +28,14 @@ module Libo11y
       end
 
       # Shuts down the parts of signal that no provider owns, each once.
-      # Every part gets its shutdown, and the first error is raised after.
+      # Every part gets its shutdown, and the first error is raised after. A
+      # part that answers with the SDK's timeout or failure code is an error.
       def stop_unused(signal, timeout:)
         first = nil
         unclaimed(signal).each do |part|
-          shut_down(part, timeout)
+          status = Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: timeout) : part.shutdown
+          raise Timeout::Error, "the injected #{part.class} timed out" if status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+          raise ExporterError, "the injected #{part.class} answered #{status}" if status.is_a?(Integer) && !status.zero?
         rescue StandardError => e
           first ||= e
         end
@@ -49,18 +55,16 @@ module Libo11y
 
       private
 
-      # Most parts take the timeout. The SDK's in-memory pull exporter is
-      # one that takes no argument.
-      def shut_down(part, timeout)
-        takes_timeout = part.method(:shutdown).parameters.any? { |kind, name| kind == :keyrest || name == :timeout }
-        takes_timeout ? part.shutdown(timeout: timeout) : part.shutdown
-      end
-
       def unclaimed(signal)
         @mutex.synchronize do
           next [] if @handed[signal]
 
-          @parts.fetch(signal).reject { |part| @stopped[part] }.each { |part| @stopped[part] = true }
+          # One at a time, so a part listed twice is claimed once.
+          @parts.fetch(signal).select do |part|
+            next false if @stopped[part]
+
+            @stopped[part] = true
+          end
         end
       end
     end

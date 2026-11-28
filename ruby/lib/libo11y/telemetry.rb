@@ -201,11 +201,15 @@ module Libo11y
       remaining = [deadline - monotonic, 0.0].max
       reserve = [DROPPED_EVENT_RESERVE, remaining / 4.0].min
       budget = [remaining - reserve, 0.001].max
+      left = -> { [deadline - reserve - monotonic, 0.001].max }
       errors = each_signal("shutdown", secs, deadline - reserve) do |provider, signal|
-        status = provider.shutdown(timeout: budget)
+        # The SDK's periodic reader makes its last collection only if its
+        # worker is already waiting, so the last collection is made here.
+        flushed = signal == :metrics ? provider.force_flush(timeout: budget) : nil
+        status = provider.shutdown(timeout: left.call)
         # What the options injected and no provider took, as under OTEL_SDK_DISABLED.
-        @injected.stop_unused(signal, timeout: budget)
-        status
+        @injected.stop_unused(signal, timeout: left.call)
+        [flushed, status].grep(Integer).max
       end
       report_dropped(errors, deadline)
       @on_global_shutdown&.call if @is_global
@@ -248,9 +252,12 @@ module Libo11y
       threads = SIGNALS.to_h do |signal|
         thread = Thread.new do
           status, failed = @failures.fetch(signal).during { yield providers.fetch(signal), signal }
-          cause = failed.first&.message
+          original = failed.first
+          # The SDK's code for a part that ran out of time.
+          original ||= Timeout::Error.new("the provider answered with a timeout") if status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+          cause = original&.message
           cause ||= "the provider answered #{status}" if status.is_a?(Integer) && !status.zero?
-          lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{cause}", failed.first) } if cause
+          lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{cause}", original) } if cause
         rescue StandardError => e
           lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{e.message}", e) }
         end
@@ -283,7 +290,7 @@ module Libo11y
     def emit_dropped(signal, error, deadline)
       attributes = { Spec::ATTR_SIGNAL => signal.to_s, "error.type" => (error.cause || error).class.name }
       @logger.log_with_attrs(::Logger::INFO, Spec::EVENT_TELEMETRY_DROPPED, attributes,
-                             event_name: Spec::EVENT_TELEMETRY_DROPPED, force: true, deadline: deadline)
+                             event_name: Spec::EVENT_TELEMETRY_DROPPED, force: true, deadline: deadline, otel: false)
     rescue StandardError
       nil
     end

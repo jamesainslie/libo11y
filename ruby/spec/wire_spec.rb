@@ -109,6 +109,39 @@ RSpec.describe "What reaches the wire and the SDK" do
       end
     end
 
+    it "classifies view attributes given as anything that converts to a Hash, and refuses the rest" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      hash_like = Class.new do
+        def initialize(hash) = @hash = hash
+        def to_hash = @hash
+      end.new(secret_and_plain)
+
+      Libo11y::Testing.start_recorder(views: [{ name: "payload.size", aggregation: aggregation, attribute_keys: hash_like }]) do |rec|
+        rec.telemetry.meter("m").create_histogram("payload.size").record(1)
+        expect(rec.metrics.find { |m| m.name == "payload.size" }.data_points.first.attributes).to eq("tier" => "gold")
+      end
+      Libo11y::Testing.start_recorder do |rec|
+        provider = rec.telemetry.meter_provider
+        expect { provider.add_view("x", aggregation: aggregation, attribute_keys: %w[tier]) }.to raise_error(ArgumentError, /attribute_keys/)
+        expect { provider.add_view("x") }.to raise_error(ArgumentError, /aggregation/)
+        expect { provider.add_view("x", aggregation: :histogram) }.to raise_error(ArgumentError, /aggregation/)
+      end
+      expect { Libo11y::Testing::Recorder.new(views: [{ name: "x", aggregation: "explicit" }]) }.to raise_error(ArgumentError, /aggregation/)
+    end
+
+    it "leaves a histogram of the same name in another meter to the caller's view alone" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      view = { name: "http.server.request.duration", meter_name: "orders", aggregation: aggregation }
+      Libo11y::Testing.start_recorder(views: [view]) do |rec|
+        rec.telemetry.meter("orders").create_histogram("http.server.request.duration", unit: "s").record(0.3)
+        rack_call(rec)
+
+        streams = rec.metrics.select { |m| m.name == "http.server.request.duration" }
+        expect(streams.map { |m| [m.instrumentation_scope.name, m.data_points.first.explicit_bounds] })
+          .to contain_exactly(["orders", [1, 2]], ["libo11y.rack", Libo11y::Rack::HTTP_DURATION_BUCKETS])
+      end
+    end
+
     it "keeps the built-in boundaries when a view of that name selects another meter, unit or kind" do
       aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
       elsewhere = [{ meter_name: "another.meter" }, { unit: "ms" }, { type: :counter }, { meter_version: "0.0.0" }]

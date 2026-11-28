@@ -107,6 +107,12 @@ module Libo11y
           produce { @body.call(stream) }
         end
 
+        # A body that names a file. The server may send the file itself, and
+        # still closes the body.
+        def to_path
+          produce { @body.to_path }
+        end
+
         # As Rack::BodyProxy: a caller that takes the Array has the whole body.
         def to_ary
           produce { @body.to_ary }
@@ -136,7 +142,7 @@ module Libo11y
         private :produce
 
         def respond_to?(name, include_all = false) # rubocop:disable Style/OptionalBooleanParameter -- Object#respond_to?'s own signature
-          return @body.respond_to?(name, include_all) if %i[each call to_ary].include?(name.to_sym)
+          return @body.respond_to?(name, include_all) if %i[each call to_ary to_path].include?(name.to_sym)
 
           super
         end

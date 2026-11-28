@@ -148,6 +148,85 @@ RSpec.describe "Telemetry lifecycle" do
       expect(report.logs_error.cause).to be_a(IOError)
     end
 
+    it "all get their shutdown when the log exporter's shutdown raises" do
+      exporter = part.new(IOError.new("exporter gone"))
+      processor = part.new
+      tel = init(env: Libo11y::HERMETIC, log_exporter: exporter, log_processors: [processor])
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([exporter.shutdowns, processor.shutdowns]).to eq([1, 1])
+      expect(report.logs_error.message).to include("exporter gone")
+    end
+
+    it "include the SDK's in-memory metric reader, whose shutdown takes no timeout" do
+      reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      tel = init(env: Libo11y::HERMETIC, metric_reader: reader)
+      tel.meter("m").create_counter("jobs").add(1)
+
+      expect(tel.force_flush(timeout: 2)).to be(true)
+      expect(tel.shutdown(timeout: 2)).to be_ok
+    end
+
+    it "get a last flush before the shutdown, so a reader that has not collected yet still exports" do
+      calls = []
+      reader = OpenTelemetry::SDK::Metrics::Export::MetricReader.new
+      reader.define_singleton_method(:force_flush) { |timeout: nil| (calls << [:force_flush, timeout.is_a?(Numeric)]) && 0 }
+      reader.define_singleton_method(:shutdown) { |timeout: nil| (calls << [:shutdown, timeout.is_a?(Numeric)]) && 0 }
+      tel = init(env: Libo11y::HERMETIC, metric_reader: reader)
+
+      expect(tel.shutdown(timeout: 2)).to be_ok
+      expect(calls).to eq([[:force_flush, true], [:shutdown, true]])
+    end
+
+    it "report a timeout an injected processor answers with as a Timeout::Error" do
+      timing_out = part.new
+      timing_out.define_singleton_method(:shutdown) { |**| OpenTelemetry::SDK::Trace::Export::TIMEOUT }
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_processors: [timing_out])
+
+      error = tel.shutdown(timeout: 2).errors.fetch(:traces)
+      dropped = console.string.lines.map { |line| JSON.parse(line) }.select { |rec| rec["event.name"] == "o11y.telemetry.dropped" }
+
+      expect(error.cause).to be_a(Timeout::Error)
+      expect(dropped.map { |rec| rec["error.type"] }).to eq(["Timeout::Error"])
+    end
+
+    it "are shut down once under OTEL_SDK_DISABLED when one is listed twice, and a timeout it answers with is reported" do
+      twice = part.new
+      timing_out = part.new
+      timing_out.define_singleton_method(:shutdown) do |**|
+        @shutdowns += 1
+        OpenTelemetry::SDK::Trace::Export::TIMEOUT
+      end
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" }, span_processors: [twice, twice], log_processors: [timing_out])
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([twice.shutdowns, timing_out.shutdowns]).to eq([1, 1])
+      expect(report.errors.keys).to eq([:logs])
+      expect(report.logs_error.cause).to be_a(Timeout::Error)
+    end
+
+    it "cannot switch a disabled SDK back on through the handle's providers" do
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" })
+      reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      processor = part.new
+      emitted = []
+      processor.define_singleton_method(:on_emit) { |record, _context| emitted << record.body }
+
+      tel.meter_provider.add_metric_reader(reader)
+      tel.logger_provider.add_log_record_processor(processor)
+      tel.meter("m").create_counter("jobs").add(1)
+      tel.logger.info("x")
+      reader.pull
+
+      expect(reader.metric_snapshots).to be_empty
+      expect(emitted).to be_empty
+      tel.shutdown
+    end
+
     it "are shut down once when OTEL_SDK_DISABLED leaves them unused" do
       reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
       reader_shutdowns = 0
@@ -176,6 +255,68 @@ RSpec.describe "Telemetry lifecycle" do
   end
 
   describe "the dropped-telemetry event" do
+    it "goes to the console and the extra sinks, and not back into the log pipeline that is shutting down" do
+      emitted = []
+      processor = Class.new do
+        def initialize(emitted) = @emitted = emitted
+        def on_emit(record, _context) = @emitted << record.body
+        def force_flush(**) = 0
+        def shutdown(**) = raise(IOError, "stuck")
+      end.new(emitted)
+      extra = []
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         log_processors: [processor], extra_log_sinks: [->(record) { extra << record[:event_name] }])
+
+      tel.shutdown(timeout: 2)
+
+      expect(emitted).not_to include("o11y.telemetry.dropped")
+      expect(extra).to include("o11y.telemetry.dropped")
+      expect(console.string).to include("o11y.telemetry.dropped")
+    end
+
+    it "is not written to a console that was busy until the deadline had passed" do
+      gate = Queue.new
+      entered = Queue.new
+      console = Class.new do
+        attr_reader :lines
+
+        def initialize(gate, entered)
+          @gate = gate
+          @entered = entered
+          @lines = []
+        end
+
+        def write(line)
+          if line.include?("hold")
+            @entered << true
+            @gate.pop
+          end
+          @lines << line
+        end
+      end.new(gate, entered)
+      slow = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+
+        def shutdown(**)
+          (sleep 1
+           0)
+        end
+      end.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_exporter: slow)
+      holder = Thread.new { tel.logger.info("hold") }
+      entered.pop
+
+      tel.shutdown(timeout: 0.2)
+      gate << true
+      holder.join(2)
+      sleep 0.1
+
+      expect(console.lines.join).not_to include("o11y.telemetry.dropped")
+    end
+
     it "is not handed to another sink once the shutdown's deadline has passed" do
       release = Queue.new
       late = []
