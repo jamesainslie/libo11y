@@ -1647,3 +1647,672 @@ async fn grpc_web_responses_report_their_trailer_frame_status() {
     );
     rec.assert_conforms();
 }
+
+#[tokio::test]
+async fn grpc_web_text_padding_is_validated_before_ok() {
+    const TEXT: &str = "application/grpc-web-text+proto";
+    let rec = Recorder::start("tonic-grpc-web-text-padding");
+    let mut body = base64(&web_frame(0x00, b"\x0a\x02hi"));
+    // A 19-byte trailer frame, so its base64 text ends in `==`.
+    let trailer = base64(&web_frame(0x80, b"grpc-status: 0"));
+    assert!(trailer.ends_with(b"=="));
+    body.extend(&trailer);
+    let (head, last) = body.split_at(body.len() - 1);
+    let missing = SpanStatus::error("missing grpc-status trailer");
+
+    // `==` split across two chunks reads OK once the second `=` arrives.
+    let span = grpc_web_span(
+        &rec,
+        true,
+        "/web.S/SplitPad",
+        TEXT,
+        vec![head.to_vec(), last.to_vec()],
+    )
+    .await;
+    assert_eq!(
+        span_attr(&span, "rpc.response.status_code").as_deref(),
+        Some("OK")
+    );
+    assert_eq!(span.status, SpanStatus::Unset);
+
+    for (path, chunks) in [
+        // Truncated right after the first `=`.
+        ("/web.S/OnePad", vec![head.to_vec()]),
+        // An invalid byte after the first `=`.
+        ("/web.S/BadPad", vec![head.to_vec(), b"Q".to_vec()]),
+        // An incomplete base64 quantum after the trailer frame.
+        ("/web.S/Trailing", vec![body.clone(), b"QQ".to_vec()]),
+        // Another valid base64-encoded message frame after the OK trailer.
+        (
+            "/web.S/ExtraFrame",
+            vec![body.clone(), base64(&web_frame(0x00, b"\x0a\x02hi"))],
+        ),
+    ] {
+        let span = grpc_web_span(&rec, false, path, TEXT, chunks).await;
+        assert_eq!(
+            span_attr(&span, "rpc.response.status_code").as_deref(),
+            Some("UNKNOWN"),
+            "{path}"
+        );
+        assert_eq!(span.status, missing, "{path}");
+    }
+
+    // Header `grpc-status: 0` applies only to a trailers-only (empty-body)
+    // gRPC-Web response, never to a non-empty malformed body.
+    for (path, chunks, want_code, want_status) in [
+        (
+            "/web.S/HeaderAndBadBody",
+            vec![b"%%%not-base64".to_vec()],
+            "UNKNOWN",
+            missing,
+        ),
+        ("/web.S/TrailersOnly", vec![], "OK", SpanStatus::Unset),
+    ] {
+        let respond = move |_req: Request<()>| {
+            let chunks = chunks.clone();
+            async move {
+                let frames: Vec<Result<Frame<Bytes>, Infallible>> = chunks
+                    .into_iter()
+                    .map(|c| Ok(Frame::data(Bytes::from(c))))
+                    .collect();
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", TEXT)
+                        .header("grpc-status", "0")
+                        .body(http_body_util::StreamBody::new(tokio_stream::iter(frames)))
+                        .expect("resp"),
+                )
+            }
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("http://rpc.local{path}"))
+            .header("content-type", TEXT)
+            .body(())
+            .expect("req");
+        let resp = ServiceBuilder::new()
+            .layer(ClientLayer::new(rec.sdk()))
+            .service_fn(respond)
+            .oneshot(req)
+            .await
+            .expect("ok");
+        let _ = resp.into_body().collect().await.expect("collect");
+        let span = find_span(
+            &rec.spans(),
+            &SpanKind::Client,
+            path.trim_start_matches('/'),
+        )
+        .expect("span");
+        assert_eq!(
+            span_attr(&span, "rpc.response.status_code").as_deref(),
+            Some(want_code),
+            "{path}"
+        );
+        assert_eq!(span.status, want_status, "{path}");
+    }
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn grpc_web_drop_before_eof_fails_closed() {
+    const TEXT: &str = "application/grpc-web-text+proto";
+    let rec = Recorder::start("tonic-grpc-web-drop-before-eof");
+    let mut body = base64(&web_frame(0x00, b"\x0a\x02hi"));
+    body.extend(base64(&web_frame(0x80, b"grpc-status: 0")));
+
+    // Dropping a non-empty gRPC-Web body without polling it must not fall back
+    // to a `grpc-status: 0` response header.
+    let path = "/web.S/UnpolledDropWithHeader";
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(|_req: Request<()>| async {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header("content-type", TEXT)
+                    .header("grpc-status", "0")
+                    .body(http_body_util::Full::new(Bytes::from_static(
+                        b"%%%not-base64",
+                    )))
+                    .expect("resp"),
+            )
+        })
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://rpc.local{path}"))
+                .header("content-type", TEXT)
+                .body(())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    drop(resp);
+    let span = find_span(
+        &rec.spans(),
+        &SpanKind::Client,
+        path.trim_start_matches('/'),
+    )
+    .expect("span");
+    assert_eq!(
+        span_attr(&span, "rpc.response.status_code").as_deref(),
+        Some("CANCELLED")
+    );
+
+    // Dropping a grpc-web-text body after reading an OK trailer plus a
+    // trailing partial base64 quantum (before EOF) fails closed to CANCELLED.
+    let path = "/web.S/PartialQuantumDrop";
+    let mut with_partial = body;
+    with_partial.extend_from_slice(b"QQ");
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(move |_req: Request<()>| {
+            let first = with_partial.clone();
+            async move {
+                let frames: Vec<Result<Frame<Bytes>, Infallible>> = vec![
+                    Ok(Frame::data(Bytes::from(first))),
+                    Ok(Frame::data(Bytes::from_static(b"=="))),
+                ];
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", TEXT)
+                        .body(http_body_util::StreamBody::new(tokio_stream::iter(frames)))
+                        .expect("resp"),
+                )
+            }
+        })
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://rpc.local{path}"))
+                .header("content-type", TEXT)
+                .body(())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let mut body_stream = resp.into_body();
+    let _ = body_stream.frame().await;
+    drop(body_stream);
+    let span = find_span(
+        &rec.spans(),
+        &SpanKind::Client,
+        path.trim_start_matches('/'),
+    )
+    .expect("span");
+    assert_eq!(
+        span_attr(&span, "rpc.response.status_code").as_deref(),
+        Some("CANCELLED")
+    );
+    rec.assert_conforms();
+}
+
+/// A two-segment `Buf` that intentionally keeps `bytes::Buf`'s default
+/// `chunks_vectored` implementation (which exposes only `chunk()`).
+struct DefaultVectoredBuf {
+    first: Bytes,
+    second: Bytes,
+}
+
+impl bytes::Buf for DefaultVectoredBuf {
+    fn remaining(&self) -> usize {
+        self.first.len() + self.second.len()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        if self.first.is_empty() {
+            &self.second
+        } else {
+            &self.first
+        }
+    }
+
+    fn advance(&mut self, mut cnt: usize) {
+        let take = cnt.min(self.first.len());
+        self.first.advance(take);
+        cnt -= take;
+        self.second.advance(cnt);
+    }
+}
+
+struct SingleBufBody(Option<DefaultVectoredBuf>);
+
+impl http_body::Body for SingleBufBody {
+    type Data = DefaultVectoredBuf;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(self.0.take().map(|buf| Ok(Frame::data(buf))))
+    }
+}
+
+#[tokio::test]
+async fn grpc_web_segmented_buf_with_default_chunks_vectored_fails_closed() {
+    const BINARY: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("tonic-grpc-web-default-vectored");
+    let ok_trailer = Bytes::from(web_frame(0x80, b"grpc-status: 0\r\n"));
+
+    let path = "/web.S/DefaultVectored";
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(move |_req: Request<()>| {
+            let first = ok_trailer.clone();
+            async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", BINARY)
+                        .header("grpc-status", "0")
+                        .body(SingleBufBody(Some(DefaultVectoredBuf {
+                            first,
+                            second: Bytes::from_static(b"!"),
+                        })))
+                        .expect("resp"),
+                )
+            }
+        })
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://rpc.local{path}"))
+                .header("content-type", BINARY)
+                .body(())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let _ = resp.into_body().collect().await.expect("collect");
+
+    let span = find_span(
+        &rec.spans(),
+        &SpanKind::Client,
+        path.trim_start_matches('/'),
+    )
+    .expect("span");
+    assert_eq!(
+        span_attr(&span, "rpc.response.status_code").as_deref(),
+        Some("UNKNOWN")
+    );
+    assert_eq!(
+        span.status,
+        SpanStatus::error("missing grpc-status trailer")
+    );
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn malformed_http_trailer_overrides_head_status() {
+    const GRPC: &str = "application/grpc";
+    const GRPC_WEB: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("tonic-malformed-trailer");
+
+    for (path, ct, drop_early) in [
+        ("/t.S/GrpcBadTrailerEof", GRPC, false),
+        ("/t.S/GrpcBadTrailerDrop", GRPC, true),
+        ("/t.S/WebBadTrailerEof", GRPC_WEB, false),
+        ("/t.S/WebBadTrailerDrop", GRPC_WEB, true),
+    ] {
+        let resp = ServiceBuilder::new()
+            .layer(ClientLayer::new(rec.sdk()))
+            .service_fn(move |_req: Request<()>| async move {
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static("banana"));
+                let frames: Vec<Result<Frame<Bytes>, Infallible>> =
+                    vec![Ok(Frame::trailers(trailers))];
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", ct)
+                        .header("grpc-status", "0")
+                        .body(http_body_util::StreamBody::new(tokio_stream::iter(frames)))
+                        .expect("resp"),
+                )
+            })
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://rpc.local{path}"))
+                    .header("content-type", ct)
+                    .body(())
+                    .expect("req"),
+            )
+            .await
+            .expect("ok");
+        if drop_early {
+            let mut body = resp.into_body();
+            let _ = body.frame().await;
+            drop(body);
+        } else {
+            let _ = resp.into_body().collect().await.expect("collect");
+        }
+    }
+
+    let spans = rec.spans();
+    for name in [
+        "t.S/GrpcBadTrailerEof",
+        "t.S/GrpcBadTrailerDrop",
+        "t.S/WebBadTrailerEof",
+        "t.S/WebBadTrailerDrop",
+    ] {
+        let span = find_span(&spans, &SpanKind::Client, name).expect(name);
+        assert_eq!(
+            span_attr(&span, "rpc.response.status_code").as_deref(),
+            Some("UNKNOWN"),
+            "{name}"
+        );
+        assert_eq!(
+            span.status,
+            SpanStatus::error("invalid grpc-status"),
+            "{name}"
+        );
+    }
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn plain_grpc_ignores_head_status_after_body_data() {
+    const GRPC: &str = "application/grpc";
+    let rec = Recorder::start("tonic-plain-grpc-head-after-data");
+    let data = Bytes::from(web_frame(0x00, b"\x0a\x02hi"));
+
+    for (path, with_empty_trailers, drop_after_data) in [
+        ("/t.S/HeadDataNoTrailers", false, false),
+        ("/t.S/HeadDataEmptyTrailers", true, false),
+        ("/t.S/HeadDataDrop", false, true),
+    ] {
+        let data = data.clone();
+        let resp = ServiceBuilder::new()
+            .layer(ClientLayer::new(rec.sdk()))
+            .service_fn(move |_req: Request<()>| {
+                let data = data.clone();
+                async move {
+                    let mut frames: Vec<Result<Frame<Bytes>, Infallible>> =
+                        vec![Ok(Frame::data(data))];
+                    if with_empty_trailers {
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("x-custom", HeaderValue::from_static("1"));
+                        frames.push(Ok(Frame::trailers(trailers)));
+                    }
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", GRPC)
+                            .header("grpc-status", "0")
+                            .body(http_body_util::StreamBody::new(tokio_stream::iter(frames)))
+                            .expect("resp"),
+                    )
+                }
+            })
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://rpc.local{path}"))
+                    .header("content-type", GRPC)
+                    .body(())
+                    .expect("req"),
+            )
+            .await
+            .expect("ok");
+        if drop_after_data {
+            let mut body = resp.into_body();
+            let _ = body.frame().await;
+            drop(body);
+        } else {
+            let _ = resp.into_body().collect().await.expect("collect");
+        }
+    }
+
+    let spans = rec.spans();
+    for name in ["t.S/HeadDataNoTrailers", "t.S/HeadDataEmptyTrailers"] {
+        let span = find_span(&spans, &SpanKind::Client, name).expect(name);
+        assert_eq!(
+            span_attr(&span, "rpc.response.status_code").as_deref(),
+            Some("UNKNOWN"),
+            "{name}"
+        );
+    }
+    let dropped = find_span(&spans, &SpanKind::Client, "t.S/HeadDataDrop").expect("drop");
+    assert_eq!(
+        span_attr(&dropped, "rpc.response.status_code").as_deref(),
+        Some("CANCELLED")
+    );
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn grpc_web_http_trailers_settle_at_eof_and_on_drop() {
+    const BINARY: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("tonic-grpc-web-http-trailers");
+    let msg = Bytes::from(web_frame(0x00, b"\x0a\x02hi"));
+
+    for (path, trailer_status, drop_early) in [
+        ("/t.S/WebTrailerOkEof", Some("0"), false),
+        ("/t.S/WebTrailerOkDrop", Some("0"), true),
+        ("/t.S/WebTrailerErr", Some("7"), false),
+        ("/t.S/WebTrailerEmptyDrop", None, true),
+    ] {
+        let msg = msg.clone();
+        let resp = ServiceBuilder::new()
+            .layer(ClientLayer::new(rec.sdk()))
+            .service_fn(move |_req: Request<()>| {
+                let msg = msg.clone();
+                async move {
+                    let mut trailers = HeaderMap::new();
+                    if let Some(code) = trailer_status {
+                        trailers.insert("grpc-status", HeaderValue::from_static(code));
+                    } else {
+                        trailers.insert("x-custom", HeaderValue::from_static("1"));
+                    }
+                    let frames: Vec<Result<Frame<Bytes>, Infallible>> =
+                        vec![Ok(Frame::data(msg)), Ok(Frame::trailers(trailers))];
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", BINARY)
+                            .body(http_body_util::StreamBody::new(tokio_stream::iter(frames)))
+                            .expect("resp"),
+                    )
+                }
+            })
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://rpc.local{path}"))
+                    .header("content-type", BINARY)
+                    .body(())
+                    .expect("req"),
+            )
+            .await
+            .expect("ok");
+        if drop_early {
+            let mut body = resp.into_body();
+            let _ = body.frame().await;
+            let _ = body.frame().await;
+            drop(body);
+        } else {
+            let _ = resp.into_body().collect().await.expect("collect");
+        }
+    }
+
+    let spans = rec.spans();
+    for (name, want) in [
+        ("t.S/WebTrailerOkEof", "OK"),
+        ("t.S/WebTrailerOkDrop", "OK"),
+        ("t.S/WebTrailerErr", "PERMISSION_DENIED"),
+        ("t.S/WebTrailerEmptyDrop", "UNKNOWN"),
+    ] {
+        let span = find_span(&spans, &SpanKind::Client, name).expect(name);
+        assert_eq!(
+            span_attr(&span, "rpc.response.status_code").as_deref(),
+            Some(want),
+            "{name}"
+        );
+    }
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn malformed_head_and_in_body_grpc_status_record_unknown() {
+    const GRPC: &str = "application/grpc";
+    const BINARY: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("tonic-malformed-head-and-body-status");
+
+    // Empty HTTP 503 with response-head `grpc-status: banana` must record
+    // UNKNOWN ("invalid grpc-status"), not UNAVAILABLE from HTTP 503.
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(|_req: Request<()>| async {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", GRPC)
+                    .header("grpc-status", "banana")
+                    .body(http_body_util::Empty::<Bytes>::new())
+                    .expect("resp"),
+            )
+        })
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("http://rpc.local/t.S/Http503BadHead")
+                .header("content-type", GRPC)
+                .body(())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let _ = resp.into_body().collect().await.expect("collect");
+
+    // A gRPC-Web in-body `0x80` trailer frame with malformed `grpc-status`,
+    // read and dropped before EOF, must record UNKNOWN ("invalid grpc-status"),
+    // not CANCELLED.
+    let bad_trailer = Bytes::from(web_frame(
+        0x80,
+        b"grpc-status: banana\r\ngrpc-status: 0\r\n",
+    ));
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(move |_req: Request<()>| {
+            let bad_trailer = bad_trailer.clone();
+            async move {
+                let frames: Vec<Result<Frame<Bytes>, Infallible>> =
+                    vec![Ok(Frame::data(bad_trailer)), Ok(Frame::data(Bytes::new()))];
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", BINARY)
+                        .body(http_body_util::StreamBody::new(tokio_stream::iter(frames)))
+                        .expect("resp"),
+                )
+            }
+        })
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("http://rpc.local/t.S/BadBodyTrailerDrop")
+                .header("content-type", BINARY)
+                .body(())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let mut body = resp.into_body();
+    let _ = body.frame().await;
+    drop(body);
+
+    let spans = rec.spans();
+    for name in ["t.S/Http503BadHead", "t.S/BadBodyTrailerDrop"] {
+        let span = find_span(&spans, &SpanKind::Client, name).expect(name);
+        assert_eq!(
+            span_attr(&span, "rpc.response.status_code").as_deref(),
+            Some("UNKNOWN"),
+            "{name}"
+        );
+        assert_eq!(
+            span.status,
+            SpanStatus::error("invalid grpc-status"),
+            "{name}"
+        );
+    }
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn non_utf8_in_body_grpc_status_overrides_http_and_drop() {
+    const BINARY: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("tonic-non-utf8-in-body-status");
+    let bad_trailer = Bytes::from(web_frame(
+        0x80,
+        b"grpc-status: \xff\r\ngrpc-message: bad%20val\r\ngrpc-status: 0\r\n",
+    ));
+
+    // HTTP 503 with a non-UTF-8 `grpc-status` in the `0x80` trailer must record
+    // UNKNOWN ("bad val"), not UNAVAILABLE from HTTP 503 and not OK from the
+    // trailing `grpc-status: 0`.
+    let trailer_eof = bad_trailer.clone();
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(move |_req: Request<()>| {
+            let trailer = trailer_eof.clone();
+            async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                        .header("content-type", BINARY)
+                        .body(http_body_util::Full::new(trailer))
+                        .expect("resp"),
+                )
+            }
+        })
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("http://rpc.local/t.S/NonUtf8Http503")
+                .header("content-type", BINARY)
+                .body(())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let _ = resp.into_body().collect().await.expect("collect");
+
+    // Dropping the body right after reading that `0x80` frame (before EOF) must
+    // record UNKNOWN ("bad val"), not CANCELLED.
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(move |_req: Request<()>| {
+            let trailer = bad_trailer.clone();
+            async move {
+                let frames: Vec<Result<Frame<Bytes>, Infallible>> =
+                    vec![Ok(Frame::data(trailer)), Ok(Frame::data(Bytes::new()))];
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", BINARY)
+                        .body(http_body_util::StreamBody::new(tokio_stream::iter(frames)))
+                        .expect("resp"),
+                )
+            }
+        })
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("http://rpc.local/t.S/NonUtf8Drop")
+                .header("content-type", BINARY)
+                .body(())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let mut body = resp.into_body();
+    let _ = body.frame().await;
+    drop(body);
+
+    let spans = rec.spans();
+    for name in ["t.S/NonUtf8Http503", "t.S/NonUtf8Drop"] {
+        let span = find_span(&spans, &SpanKind::Client, name).expect(name);
+        assert_eq!(
+            span_attr(&span, "rpc.response.status_code").as_deref(),
+            Some("UNKNOWN"),
+            "{name}"
+        );
+        assert_eq!(span.status, SpanStatus::error("bad val"), "{name}");
+    }
+    rec.assert_conforms();
+}

@@ -1975,3 +1975,848 @@ async fn server_layer_reads_grpc_web_text_trailers() {
     assert_code(&span, "INTERNAL", Some("boom"));
     assert_eq!(span_attr(&span, "rpc.system.name").as_deref(), Some("grpc"));
 }
+
+/// A 19-byte gRPC-Web trailer frame `grpc-status: 0`, base64-encoded, so
+/// its text ends in `==`.
+fn double_padded_ok_trailer() -> Vec<u8> {
+    let text = base64(&encode_connect_frame(0x80, b"grpc-status: 0"));
+    assert!(text.ends_with(b"=="));
+    text
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_web_text_padding_is_validated_before_ok() {
+    const TEXT: &str = "application/grpc-web-text+proto";
+    let rec = Recorder::start("connect-grpc-web-text-padding");
+    let headers = [("content-type", TEXT)];
+    let msg = base64(&encode_connect_frame(0x00, b"\x0a\x02hi"));
+    let trailer = double_padded_ok_trailer();
+    let mut body = msg.clone();
+    body.extend(&trailer);
+    let (head, last) = body.split_at(body.len() - 1);
+
+    // `==` split across two chunks reads OK once the second `=` arrives.
+    let span = client_span_for(
+        &rec,
+        "/w.S/SplitPad",
+        TEXT,
+        &headers,
+        vec![head.to_vec(), last.to_vec()],
+    )
+    .await;
+    assert_code(&span, "OK", None);
+
+    // Truncated right after the first `=`.
+    let span = client_span_for(&rec, "/w.S/OnePad", TEXT, &headers, vec![head.to_vec()]).await;
+    assert_code(&span, "UNKNOWN", Some("missing grpc-status trailer"));
+
+    // An invalid byte after the first `=`.
+    let span = client_span_for(
+        &rec,
+        "/w.S/BadPad",
+        TEXT,
+        &headers,
+        vec![head.to_vec(), b"Q".to_vec()],
+    )
+    .await;
+    assert_code(&span, "UNKNOWN", Some("missing grpc-status trailer"));
+
+    // An incomplete base64 quantum after the trailer frame.
+    let span = client_span_for(
+        &rec,
+        "/w.S/Trailing",
+        TEXT,
+        &headers,
+        vec![body.clone(), b"QQ".to_vec()],
+    )
+    .await;
+    assert_code(&span, "UNKNOWN", Some("missing grpc-status trailer"));
+
+    // Another valid base64-encoded message frame after the OK trailer fails closed.
+    let span = client_span_for(
+        &rec,
+        "/w.S/ExtraFrame",
+        TEXT,
+        &headers,
+        vec![body.clone(), msg.clone()],
+    )
+    .await;
+    assert_code(&span, "UNKNOWN", Some("missing grpc-status trailer"));
+
+    // A non-empty malformed body with header `grpc-status: 0` must not fall back to OK.
+    let ok_headers = [("content-type", TEXT), ("grpc-status", "0")];
+    let span = client_span_for(
+        &rec,
+        "/w.S/HeaderAndBadBody",
+        TEXT,
+        &ok_headers,
+        vec![b"%%%not-base64".to_vec()],
+    )
+    .await;
+    assert_code(&span, "UNKNOWN", Some("missing grpc-status trailer"));
+
+    // A trailers-only (empty-body) gRPC-Web response still honors header `grpc-status: 0`.
+    let span = client_span_for(&rec, "/w.S/TrailersOnly", TEXT, &ok_headers, vec![]).await;
+    assert_code(&span, "OK", None);
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_web_drop_before_eof_fails_closed() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    const TEXT: &str = "application/grpc-web-text+proto";
+    let rec = Recorder::start("connect-grpc-web-drop-before-eof");
+    let mut body = base64(&encode_connect_frame(0x00, b"\x0a\x02hi"));
+    body.extend(double_padded_ok_trailer());
+
+    // Dropping a non-empty gRPC-Web body without polling it must not fall back
+    // to a `grpc-status: 0` response header.
+    let path = "/w.S/UnpolledDropWithHeader";
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(
+            |_req: http::Request<http_body_util::Empty<bytes::Bytes>>| async {
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .header("content-type", TEXT)
+                        .header("grpc-status", "0")
+                        .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                            b"%%%not-base64",
+                        )))
+                        .expect("resp"),
+                )
+            },
+        )
+        .oneshot(
+            http::Request::builder()
+                .method("POST")
+                .uri(format!("http://rpc.local{path}"))
+                .header("content-type", TEXT)
+                .body(http_body_util::Empty::new())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    drop(resp);
+    let span = find_span(
+        &rec.spans(),
+        &SpanKind::Client,
+        path.trim_start_matches('/'),
+    )
+    .expect("span");
+    assert_code(&span, "CANCELED", None);
+
+    // Dropping a grpc-web-text body after reading an OK trailer plus a
+    // trailing partial base64 quantum (before EOF) fails closed to CANCELED.
+    let path = "/w.S/PartialQuantumDrop";
+    let mut with_partial = body;
+    with_partial.extend_from_slice(b"QQ");
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(
+            move |_req: http::Request<http_body_util::Empty<bytes::Bytes>>| {
+                let first = with_partial.clone();
+                async move {
+                    let frames: Vec<
+                        Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>,
+                    > = vec![
+                        Ok(http_body::Frame::data(bytes::Bytes::from(first))),
+                        Ok(http_body::Frame::data(bytes::Bytes::from_static(b"=="))),
+                    ];
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .header("content-type", TEXT)
+                            .body(http_body_util::StreamBody::new(futures_util::stream::iter(
+                                frames,
+                            )))
+                            .expect("resp"),
+                    )
+                }
+            },
+        )
+        .oneshot(
+            http::Request::builder()
+                .method("POST")
+                .uri(format!("http://rpc.local{path}"))
+                .header("content-type", TEXT)
+                .body(http_body_util::Empty::new())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let mut body_stream = resp.into_body();
+    let _ = body_stream.frame().await;
+    drop(body_stream);
+    let span = find_span(
+        &rec.spans(),
+        &SpanKind::Client,
+        path.trim_start_matches('/'),
+    )
+    .expect("span");
+    assert_code(&span, "CANCELED", None);
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_streams_ignore_a_stray_grpc_status() {
+    const CT: &str = "application/connect+json";
+    let rec = Recorder::start("connect-stray-grpc-status");
+    let msg = encode_connect_frame(0x00, br#"{"value":"hi"}"#);
+    let span = client_span_for(
+        &rec,
+        "/c.S/Stray",
+        CT,
+        &[("content-type", CT), ("grpc-status", "0")],
+        vec![msg],
+    )
+    .await;
+    assert_code(&span, "INTERNAL", Some("missing end-of-stream frame"));
+    rec.assert_conforms();
+}
+
+/// A unary JSON body over the 32-byte request limit of
+/// [`route_table_service`].
+const OVERSIZED_JSON: &str = r#""a request body well over the thirty-two byte limit""#;
+
+/// A `ConnectRpcService` capping request bodies at 32 bytes, routing only
+/// `test.v1.EchoService/Echo`, whose handler answers `UNIMPLEMENTED`.
+fn route_table_router() -> Router {
+    Router::new().route(
+        "test.v1.EchoService",
+        "Echo",
+        handler_fn(|_ctx: RequestContext, _req: StringValue| async move {
+            Err::<Response<StringValue>, _>(ConnectError::new(ErrorCode::Unimplemented, "not yet"))
+        }),
+    )
+}
+
+fn route_table_service(router: Router) -> ConnectRpcService {
+    ConnectRpcService::new(router)
+        .with_limits(connectrpc::Limits::default().with_max_request_body_size(32))
+}
+
+/// Posts a unary JSON `body` to `path` and returns the HTTP status. A body
+/// over the limit reads `RESOURCE_EXHAUSTED`, which Connect sends as 429.
+async fn post_unary_json(
+    svc: &libo11y_connect::ServerService<ConnectRpcService>,
+    path: &str,
+    body: &'static str,
+) -> http::StatusCode {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    let resp = svc
+        .clone()
+        .oneshot(
+            http::Request::builder()
+                .method(http::Method::POST)
+                .uri(path)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                    body.as_bytes(),
+                )))
+                .expect("req"),
+        )
+        .await
+        .expect("response");
+    let status = resp.status();
+    let _ = resp.into_body().collect().await;
+    status
+}
+
+/// Asserts that `svc`, which knows its registered routes, collapses an
+/// oversized POST to an unregistered path to `_OTHER`, while a registered
+/// method keeps its `rpc.method` when it is oversized or answers
+/// `UNIMPLEMENTED`.
+async fn assert_registered_routes_decide_the_method(
+    rec: &Recorder,
+    svc: libo11y_connect::ServerService<ConnectRpcService>,
+) {
+    const PROBE: &str = "evil.Scanner/Probe99999";
+    let status = post_unary_json(&svc, &format!("/{PROBE}"), OVERSIZED_JSON).await;
+    assert_eq!(status, http::StatusCode::TOO_MANY_REQUESTS);
+    let status = post_unary_json(&svc, ECHO_PROC, OVERSIZED_JSON).await;
+    assert_eq!(status, http::StatusCode::TOO_MANY_REQUESTS);
+    let status = post_unary_json(&svc, ECHO_PROC, r#""hi""#).await;
+    assert!(!status.is_success(), "{status}");
+
+    let spans = rec.spans();
+    let probe = find_span(&spans, &SpanKind::Server, "connectrpc").expect("probe span");
+    assert_eq!(span_attr(&probe, "rpc.method").as_deref(), Some("_OTHER"));
+    assert_eq!(
+        span_attr(&probe, "rpc.method_original").as_deref(),
+        Some(PROBE)
+    );
+    assert_eq!(
+        span_attr(&probe, "rpc.response.status_code").as_deref(),
+        Some("RESOURCE_EXHAUSTED")
+    );
+    let mut echo_codes: Vec<_> = spans
+        .iter()
+        .filter(|s| s.span_kind == SpanKind::Server && s.name.as_ref() == ECHO_METHOD)
+        .map(|s| {
+            assert_eq!(span_attr(s, "rpc.method").as_deref(), Some(ECHO_METHOD));
+            assert_eq!(span_attr(s, "rpc.method_original"), None);
+            span_attr(s, "rpc.response.status_code").expect("code")
+        })
+        .collect();
+    echo_codes.sort();
+    assert_eq!(echo_codes, ["RESOURCE_EXHAUSTED", "UNIMPLEMENTED"]);
+
+    let mut points = metric_points(rec, "rpc.server.call.duration");
+    points.sort();
+    assert_eq!(
+        points,
+        [
+            (
+                Some("_OTHER".to_owned()),
+                Some("RESOURCE_EXHAUSTED".to_owned())
+            ),
+            (
+                Some(ECHO_METHOD.to_owned()),
+                Some("RESOURCE_EXHAUSTED".to_owned())
+            ),
+            (
+                Some(ECHO_METHOD.to_owned()),
+                Some("UNIMPLEMENTED".to_owned())
+            ),
+        ]
+    );
+    assert_no_metric_method_original(rec);
+    let mut canonical: Vec<String> = summaries(rec)
+        .iter()
+        .map(|l| l.attr_str("rpc.method").expect("rpc.method"))
+        .collect();
+    canonical.sort();
+    assert_eq!(canonical, ["_OTHER", ECHO_METHOD, ECHO_METHOD]);
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_layer_with_router_collapses_pre_routing_rejections() {
+    let rec = Recorder::start("connect-with-router");
+    let router = route_table_router();
+    let layer = ServerLayer::new(rec.sdk())
+        .with_canonical_line()
+        .with_router(&router);
+    let svc = ServiceBuilder::new()
+        .layer(layer)
+        .service(route_table_service(router));
+    assert_registered_routes_decide_the_method(&rec, svc).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_layer_wrap_service_collapses_pre_routing_rejections() {
+    let rec = Recorder::start("connect-wrap-service");
+    let svc = ServerLayer::new(rec.sdk())
+        .with_canonical_line()
+        .wrap_service(route_table_service(route_table_router()));
+    assert_registered_routes_decide_the_method(&rec, svc).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_layer_with_registered_methods_normalizes_paths() {
+    let rec = Recorder::start("connect-registered-methods");
+    let svc = ServiceBuilder::new()
+        .layer(
+            ServerLayer::new(rec.sdk())
+                .with_canonical_line()
+                .with_registered_methods([ECHO_PROC]),
+        )
+        .service(route_table_service(route_table_router()));
+    assert_registered_routes_decide_the_method(&rec, svc).await;
+}
+
+/// A two-segment `Buf` that intentionally keeps `bytes::Buf`'s default
+/// `chunks_vectored` implementation (which exposes only `chunk()`).
+struct DefaultVectoredBuf {
+    first: bytes::Bytes,
+    second: bytes::Bytes,
+}
+
+impl bytes::Buf for DefaultVectoredBuf {
+    fn remaining(&self) -> usize {
+        self.first.len() + self.second.len()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        if self.first.is_empty() {
+            &self.second
+        } else {
+            &self.first
+        }
+    }
+
+    fn advance(&mut self, mut cnt: usize) {
+        let take = cnt.min(self.first.len());
+        self.first.advance(take);
+        cnt -= take;
+        self.second.advance(cnt);
+    }
+}
+
+struct SingleBufBody(Option<DefaultVectoredBuf>);
+
+impl http_body::Body for SingleBufBody {
+    type Data = DefaultVectoredBuf;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.0.take().map(|buf| Ok(http_body::Frame::data(buf))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_web_segmented_buf_with_default_chunks_vectored_fails_closed() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    const BINARY: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("connect-grpc-web-default-vectored");
+    let ok_trailer = bytes::Bytes::from(encode_connect_frame(0x80, b"grpc-status: 0\r\n"));
+
+    let path = "/w.S/DefaultVectored";
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(
+            move |_req: http::Request<http_body_util::Empty<bytes::Bytes>>| {
+                let first = ok_trailer.clone();
+                async move {
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .header("content-type", BINARY)
+                            .header("grpc-status", "0")
+                            .body(SingleBufBody(Some(DefaultVectoredBuf {
+                                first,
+                                second: bytes::Bytes::from_static(b"!"),
+                            })))
+                            .expect("resp"),
+                    )
+                }
+            },
+        )
+        .oneshot(
+            http::Request::builder()
+                .method("POST")
+                .uri(format!("http://rpc.local{path}"))
+                .header("content-type", BINARY)
+                .body(http_body_util::Empty::new())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let _ = resp.into_body().collect().await.expect("collect");
+
+    let span = find_span(
+        &rec.spans(),
+        &SpanKind::Client,
+        path.trim_start_matches('/'),
+    )
+    .expect("span");
+    assert_code(&span, "UNKNOWN", Some("missing grpc-status trailer"));
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_web_http_trailers_after_body_data_match_connectrpc() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    const BINARY: &str = "application/grpc-web+proto";
+    const TEXT: &str = "application/grpc-web-text+proto";
+    let rec = Recorder::start("connect-grpc-web-http-trailers");
+    let msg = encode_connect_frame(0x00, b"\x0a\x02hi");
+
+    // Helper: send a gRPC-Web response with one data frame and one HTTP
+    // trailers frame carrying `grpc-status`, either collecting to EOF or
+    // dropping immediately after reading the trailers frame (matching
+    // `connectrpc` 0.9.1's `StreamEnd` behavior).
+    let run_case = |path: &'static str,
+                    content_type: &'static str,
+                    data: Vec<u8>,
+                    trailer_status: &'static str,
+                    drop_after_trailers: bool| {
+        let sdk = rec.sdk().clone();
+        async move {
+            let resp = ServiceBuilder::new()
+                .layer(ClientLayer::new(&sdk))
+                .service_fn(
+                    move |_req: http::Request<http_body_util::Empty<bytes::Bytes>>| {
+                        let data = data.clone();
+                        async move {
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert(
+                                "grpc-status",
+                                http::HeaderValue::from_static(trailer_status),
+                            );
+                            let frames: Vec<
+                                Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>,
+                            > = vec![
+                                Ok(http_body::Frame::data(bytes::Bytes::from(data))),
+                                Ok(http_body::Frame::trailers(trailers)),
+                            ];
+                            Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .header("content-type", content_type)
+                                    .body(http_body_util::StreamBody::new(
+                                        futures_util::stream::iter(frames),
+                                    ))
+                                    .expect("resp"),
+                            )
+                        }
+                    },
+                )
+                .oneshot(
+                    http::Request::builder()
+                        .method("POST")
+                        .uri(format!("http://rpc.local{path}"))
+                        .header("content-type", content_type)
+                        .body(http_body_util::Empty::new())
+                        .expect("req"),
+                )
+                .await
+                .expect("ok");
+            if drop_after_trailers {
+                let mut body = resp.into_body();
+                let _ = body.frame().await;
+                let _ = body.frame().await;
+                drop(body);
+            } else {
+                let _ = resp.into_body().collect().await.expect("collect");
+            }
+        }
+    };
+
+    // Valid binary message frame followed by HTTP trailers `grpc-status: 0`
+    // records OK both when polled to EOF and when dropped right after trailers.
+    run_case("/w.S/HttpTrailerOk", BINARY, msg.clone(), "0", false).await;
+    run_case("/w.S/HttpTrailerOkDrop", BINARY, msg.clone(), "0", true).await;
+    run_case("/w.S/HttpTrailerErr", BINARY, msg, "7", false).await;
+    // A corrupt/invalidated body followed by HTTP trailers `grpc-status: 0`
+    // still fails closed to UNKNOWN.
+    run_case(
+        "/w.S/HttpTrailerCorruptBody",
+        TEXT,
+        b"%%%not-base64".to_vec(),
+        "0",
+        false,
+    )
+    .await;
+
+    let spans = rec.spans();
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "w.S/HttpTrailerOk").expect("ok span"),
+        "OK",
+        None,
+    );
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "w.S/HttpTrailerOkDrop").expect("ok drop span"),
+        "OK",
+        None,
+    );
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "w.S/HttpTrailerErr").expect("err span"),
+        "PERMISSION_DENIED",
+        None,
+    );
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "w.S/HttpTrailerCorruptBody").expect("corrupt span"),
+        "UNKNOWN",
+        Some("missing grpc-status trailer"),
+    );
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_web_malformed_http_trailer_overrides_head_status() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    const BINARY: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("connect-grpc-web-malformed-trailers");
+
+    // Empty body with response-head `grpc-status: 0` and malformed HTTP
+    // trailer `grpc-status: banana` must record UNKNOWN (never fall back to
+    // header OK), both at EOF and on immediate drop after trailers.
+    for (path, drop_early) in [
+        ("/w.S/HeadOkBadTrailerEof", false),
+        ("/w.S/HeadOkBadTrailerDrop", true),
+    ] {
+        let resp = ServiceBuilder::new()
+            .layer(ClientLayer::new(rec.sdk()))
+            .service_fn(
+                |_req: http::Request<http_body_util::Empty<bytes::Bytes>>| async {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("banana"));
+                    let frames: Vec<
+                        Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>,
+                    > = vec![Ok(http_body::Frame::trailers(trailers))];
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .header("content-type", BINARY)
+                            .header("grpc-status", "0")
+                            .body(http_body_util::StreamBody::new(futures_util::stream::iter(
+                                frames,
+                            )))
+                            .expect("resp"),
+                    )
+                },
+            )
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri(format!("http://rpc.local{path}"))
+                    .header("content-type", BINARY)
+                    .body(http_body_util::Empty::new())
+                    .expect("req"),
+            )
+            .await
+            .expect("ok");
+        if drop_early {
+            let mut body = resp.into_body();
+            let _ = body.frame().await;
+            drop(body);
+        } else {
+            let _ = resp.into_body().collect().await.expect("collect");
+        }
+    }
+
+    let spans = rec.spans();
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "w.S/HeadOkBadTrailerEof").expect("eof span"),
+        "UNKNOWN",
+        Some("invalid grpc-status"),
+    );
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "w.S/HeadOkBadTrailerDrop").expect("drop span"),
+        "UNKNOWN",
+        Some("invalid grpc-status"),
+    );
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_web_drop_after_empty_http_trailers_records_unknown() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    const BINARY: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("connect-grpc-web-empty-trailers-drop");
+    let msg = encode_connect_frame(0x00, b"\x0a\x02hi");
+
+    // Valid body data followed by HTTP trailers lacking `grpc-status`, dropped
+    // immediately after reading the trailers frame (matching `connectrpc`),
+    // must record UNKNOWN rather than CANCELED.
+    let path = "/w.S/DataEmptyTrailerDrop";
+    let resp = ServiceBuilder::new()
+        .layer(ClientLayer::new(rec.sdk()))
+        .service_fn(
+            move |_req: http::Request<http_body_util::Empty<bytes::Bytes>>| {
+                let data = msg.clone();
+                async move {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("x-custom", http::HeaderValue::from_static("1"));
+                    let frames: Vec<
+                        Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>,
+                    > = vec![
+                        Ok(http_body::Frame::data(bytes::Bytes::from(data))),
+                        Ok(http_body::Frame::trailers(trailers)),
+                    ];
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .header("content-type", BINARY)
+                            .body(http_body_util::StreamBody::new(futures_util::stream::iter(
+                                frames,
+                            )))
+                            .expect("resp"),
+                    )
+                }
+            },
+        )
+        .oneshot(
+            http::Request::builder()
+                .method("POST")
+                .uri(format!("http://rpc.local{path}"))
+                .header("content-type", BINARY)
+                .body(http_body_util::Empty::new())
+                .expect("req"),
+        )
+        .await
+        .expect("ok");
+    let mut body = resp.into_body();
+    let _ = body.frame().await;
+    let _ = body.frame().await;
+    drop(body);
+
+    let spans = rec.spans();
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "w.S/DataEmptyTrailerDrop")
+            .expect("empty trailer drop span"),
+        "UNKNOWN",
+        Some("missing grpc-status trailer"),
+    );
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_grpc_ignores_head_status_after_body_data() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    const GRPC: &str = "application/grpc";
+    let rec = Recorder::start("connect-plain-grpc-head-after-data");
+    let data = encode_connect_frame(0x00, b"\x0a\x02hi");
+
+    for (path, with_empty_trailers, drop_after_data) in [
+        ("/g.S/HeadDataNoTrailers", false, false),
+        ("/g.S/HeadDataEmptyTrailers", true, false),
+        ("/g.S/HeadDataDrop", false, true),
+    ] {
+        let data = data.clone();
+        let resp = ServiceBuilder::new()
+            .layer(ClientLayer::new(rec.sdk()))
+            .service_fn(
+                move |_req: http::Request<http_body_util::Empty<bytes::Bytes>>| {
+                    let data = data.clone();
+                    async move {
+                        let mut frames: Vec<
+                            Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>,
+                        > = vec![Ok(http_body::Frame::data(bytes::Bytes::from(data)))];
+                        if with_empty_trailers {
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("x-custom", http::HeaderValue::from_static("1"));
+                            frames.push(Ok(http_body::Frame::trailers(trailers)));
+                        }
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .header("content-type", GRPC)
+                                .header("grpc-status", "0")
+                                .body(http_body_util::StreamBody::new(futures_util::stream::iter(
+                                    frames,
+                                )))
+                                .expect("resp"),
+                        )
+                    }
+                },
+            )
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri(format!("http://rpc.local{path}"))
+                    .header("content-type", GRPC)
+                    .body(http_body_util::Empty::new())
+                    .expect("req"),
+            )
+            .await
+            .expect("ok");
+        if drop_after_data {
+            let mut body = resp.into_body();
+            let _ = body.frame().await;
+            drop(body);
+        } else {
+            let _ = resp.into_body().collect().await.expect("collect");
+        }
+    }
+
+    let spans = rec.spans();
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "g.S/HeadDataNoTrailers").expect("no trailers"),
+        "INTERNAL",
+        Some("stream ended without grpc-status"),
+    );
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "g.S/HeadDataEmptyTrailers").expect("empty trailers"),
+        "UNKNOWN",
+        Some("protocol error: grpc-status missing from trailers"),
+    );
+    assert_code(
+        &find_span(&spans, &SpanKind::Client, "g.S/HeadDataDrop").expect("drop"),
+        "CANCELED",
+        None,
+    );
+    rec.assert_conforms();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_utf8_in_body_grpc_status_overrides_http_and_drop() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    const BINARY: &str = "application/grpc-web+proto";
+    let rec = Recorder::start("connect-non-utf8-in-body-status");
+    let bad_trailer = bytes::Bytes::from(encode_connect_frame(
+        0x80,
+        b"grpc-status: \xff\r\ngrpc-message: bad%20val\r\ngrpc-status: 0\r\n",
+    ));
+
+    for (path, status, drop_after_frame) in [
+        (
+            "/w.S/NonUtf8Http503",
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            false,
+        ),
+        ("/w.S/NonUtf8Drop", http::StatusCode::OK, true),
+    ] {
+        let trailer = bad_trailer.clone();
+        let resp = ServiceBuilder::new()
+            .layer(ClientLayer::new(rec.sdk()))
+            .service_fn(
+                move |_req: http::Request<http_body_util::Empty<bytes::Bytes>>| {
+                    let trailer = trailer.clone();
+                    async move {
+                        let frames: Vec<
+                            Result<http_body::Frame<bytes::Bytes>, std::convert::Infallible>,
+                        > = if drop_after_frame {
+                            vec![
+                                Ok(http_body::Frame::data(trailer)),
+                                Ok(http_body::Frame::data(bytes::Bytes::new())),
+                            ]
+                        } else {
+                            vec![Ok(http_body::Frame::data(trailer))]
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(status)
+                                .header("content-type", BINARY)
+                                .body(http_body_util::StreamBody::new(futures_util::stream::iter(
+                                    frames,
+                                )))
+                                .expect("resp"),
+                        )
+                    }
+                },
+            )
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri(format!("http://rpc.local{path}"))
+                    .header("content-type", BINARY)
+                    .body(http_body_util::Empty::new())
+                    .expect("req"),
+            )
+            .await
+            .expect("ok");
+        if drop_after_frame {
+            let mut body = resp.into_body();
+            let _ = body.frame().await;
+            drop(body);
+        } else {
+            let _ = resp.into_body().collect().await.expect("collect");
+        }
+    }
+
+    let spans = rec.spans();
+    for name in ["w.S/NonUtf8Http503", "w.S/NonUtf8Drop"] {
+        assert_code(
+            &find_span(&spans, &SpanKind::Client, name).expect(name),
+            "UNKNOWN",
+            Some("bad val"),
+        );
+    }
+    rec.assert_conforms();
+}

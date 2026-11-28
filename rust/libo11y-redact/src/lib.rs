@@ -101,21 +101,37 @@
 //! The panic still reaches the panic hook, which prints its message, and
 //! under `panic = "abort"` the process aborts.
 //!
-//! In a generic type, every rendered field whose type mentions a type
-//! parameter is bound by `Redact` as a whole: `Wrap<T>: Redact`,
-//! `T::Output: Redact`, `Vec<T>: Redact`. Such a field therefore always
-//! renders through its own `Redact` and never falls back to a text form,
-//! and the derived impls apply exactly when every such field type has one.
-//! `Secret<T>` and `PhantomData<T>` satisfy the bound for any `T`. A
-//! redacted or omitted field is never rendered and adds no bound. A field
-//! whose type directly names the deriving type itself (bare or module-qualified
-//! via `self::Node<T>`, `crate::...::Node<T>`, `super::...::Node<T>`, or
-//! `Self`) adds no self-bound, so direct recursive generic types derive
-//! without overflowing the trait solver while still bounding sibling type
-//! parameters. Detection is syntactic: avoid giving a field a distinct
-//! `crate::other::Node<T>` type with the same name as the deriving type, and
-//! implement `Redact` manually for type-alias or mutually recursive generic
-//! types.
+//! In a generic type, every rendered field whose type mentions a type or
+//! const parameter is bound by `Redact` as a whole: `Wrap<T>: Redact`,
+//! `Payload<N>: Redact`, `T::Output: Redact`, `Vec<T>: Redact`. Such a field
+//! calls its `Redact` directly rather than probing for a rendering, so it
+//! never falls back to a `Display` or `Debug` text: a generic field type
+//! without `Redact` is a compile error. The derived impls apply exactly when
+//! every such field type has one. `Secret<T>` and `PhantomData<T>` satisfy
+//! the bound for any `T`. A redacted or omitted field is never rendered and
+//! adds no bound.
+//!
+//! A field whose type names the deriving type itself adds no bound for
+//! the self-reference, so a recursive generic type derives without
+//! overflowing the trait solver while its sibling type parameters, such as
+//! `T` in `Option<(T, Box<List<T>>)>`, are still bound. The derive finds
+//! the self-reference on its own where no other type can hide behind the
+//! name: `Self`, the bare `Node<T>`, and `self::Node<T>`. A path through
+//! `crate::` or `super::` may name a different type of the same name, so
+//! `crate::other::Node<T>` is bound like any other field type and renders
+//! through that type's `Redact`. Mark a field `#[o11y(recursive)]` when its
+//! type reaches the deriving type through such a path or through a type
+//! alias, such as `crate::list::Node<T>` or `Link<T>` for
+//! `type Link<T> = Option<Box<Node<T>>>`. The field then skips any path
+//! ending in the deriving type's name and bounds the parts of other
+//! generic paths, so `K` in `BTreeMap<K, Child<K, V>>` is bound while the
+//! alias `Child<K, V>` is not. `recursive` combines with a protection, as
+//! in `#[o11y(mask, recursive)]`, and never weakens one. Because a generic
+//! field always calls `Redact` directly, `recursive` on a field whose type
+//! is in fact another type of the same name cannot make it fall back to
+//! `Display`: the field fails to compile instead (see the compile-time
+//! guarantees below). Implement `Redact` by hand for mutually recursive
+//! generic types.
 //!
 //! Each derived value, collection and pointer counts one level of
 //! nesting, and past 32 levels the rest renders `REDACTED` instead of
@@ -243,6 +259,68 @@ pub mod __private {
 /// ```compile_fail,E0369
 /// let a = libo11y_redact::Secret::new("x");
 /// let _ = a == libo11y_redact::Secret::new("x");
+/// ```
+///
+/// A generic field renders only through `Redact`. Marking a field of a
+/// different type that shares the deriving type's name `recursive` drops
+/// its bound, and the field fails to compile rather than render the
+/// leaking `Display`:
+///
+/// ```compile_fail,E0277
+/// mod other {
+///     pub struct Node<T>(pub T);
+///
+///     impl<T: libo11y_redact::Redact> libo11y_redact::Redact for Node<T> {
+///         fn redact(&self, _: libo11y_redact::Protection) -> libo11y_redact::Protected {
+///             libo11y_redact::Protected::Redacted
+///         }
+///     }
+///
+///     impl<T: std::fmt::Display> std::fmt::Display for Node<T> {
+///         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///             write!(f, "LEAK{}", self.0)
+///         }
+///     }
+/// }
+///
+/// #[derive(libo11y_redact::Redact)]
+/// struct Node<T: std::fmt::Display> {
+///     #[o11y(recursive)]
+///     foreign: crate::other::Node<T>,
+/// }
+///
+/// fn main() {}
+/// ```
+///
+/// Without `recursive` the same field is bound by `Redact` and renders
+/// through the other type's `Redact`:
+///
+/// ```
+/// mod other {
+///     pub struct Node<T>(pub T);
+///
+///     impl<T: libo11y_redact::Redact> libo11y_redact::Redact for Node<T> {
+///         fn redact(&self, _: libo11y_redact::Protection) -> libo11y_redact::Protected {
+///             libo11y_redact::Protected::Redacted
+///         }
+///     }
+///
+///     impl<T: std::fmt::Display> std::fmt::Display for Node<T> {
+///         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///             write!(f, "LEAK{}", self.0)
+///         }
+///     }
+/// }
+///
+/// #[derive(libo11y_redact::Redact)]
+/// struct Node<T: std::fmt::Display> {
+///     foreign: crate::other::Node<T>,
+/// }
+///
+/// fn main() {
+///     let node = Node { foreign: other::Node(7_u32) };
+///     assert_eq!(node.to_string(), "{foreign:REDACTED}");
+/// }
 /// ```
 ///
 /// A malformed `crate` path is an error rather than a guess:

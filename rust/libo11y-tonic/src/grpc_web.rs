@@ -73,13 +73,17 @@ enum FrameState {
 /// Incremental scanner for the `0x80` trailer frame of a gRPC-Web body.
 ///
 /// Body bytes may be split at any point across calls. A compressed or
-/// oversized trailer frame, or a `grpc-web-text` body that is not base64,
-/// leaves [`Self::status`] empty, so the call reads as missing its status
-/// rather than as a success.
+/// oversized trailer frame, extra decoded bytes after the trailer frame, or a
+/// `grpc-web-text` body that is not base64 leaves [`Self::status`] empty, so
+/// the call reads as missing its status rather than as a success. Bytes after
+/// a trailer frame are still checked, and any extra decoded frame bytes, any
+/// byte outside the base64 alphabet, or a truncated quantum at
+/// [`Self::on_eof`] clears a status already read.
 pub(crate) struct GrpcWebInspector {
     text: Option<Base64Decoder>,
     state: FrameState,
     status: Option<GrpcStatus>,
+    saw_body_bytes: bool,
 }
 
 impl GrpcWebInspector {
@@ -91,12 +95,18 @@ impl GrpcWebInspector {
                 filled: 0,
             },
             status: None,
+            saw_body_bytes: false,
         }
     }
 
     /// Feeds the next slice of response body bytes.
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
-        if matches!(self.state, FrameState::Done) {
+        if !bytes.is_empty() {
+            self.saw_body_bytes = true;
+        }
+        // Once a trailer frame is read, keep validating later bytes so that
+        // extra frames or malformed base64 after it fail closed.
+        if matches!(self.state, FrameState::Done) && self.status.is_none() {
             return;
         }
         let Some(base64) = self.text.as_mut() else {
@@ -107,8 +117,31 @@ impl GrpcWebInspector {
         if base64.decode(bytes, &mut decoded) {
             self.feed_frames(&decoded);
         } else {
-            self.state = FrameState::Done;
+            self.invalidate();
         }
+    }
+
+    /// Records that the body ended. A `grpc-web-text` body that ends
+    /// mid-quantum, or with a `==` quantum missing its second `=`, is
+    /// truncated, so no status it seemed to carry counts.
+    pub(crate) fn on_eof(&mut self) {
+        if let Some(base64) = self.text.as_mut()
+            && !base64.finish()
+        {
+            self.invalidate();
+        }
+    }
+
+    /// Whether the response body carried at least one byte.
+    pub(crate) const fn saw_body(&self) -> bool {
+        self.saw_body_bytes
+    }
+
+    /// Whether the inspector sits cleanly at a frame boundary with no
+    /// invalidation or terminal trailer frame, so HTTP/2 trailers carrying
+    /// `grpc-status` can settle the call.
+    pub(crate) const fn can_accept_http_trailers(&self) -> bool {
+        matches!(self.state, FrameState::Header { filled: 0, .. })
     }
 
     /// Returns the status parsed from the trailer frame, once one was read.
@@ -116,10 +149,22 @@ impl GrpcWebInspector {
         self.status.as_ref()
     }
 
+    /// Discards any status read: nothing in the body can be trusted.
+    pub(crate) fn invalidate(&mut self) {
+        self.saw_body_bytes = true;
+        self.status = None;
+        self.state = FrameState::Done;
+    }
+
     fn feed_frames(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             match &mut self.state {
-                FrameState::Done => return,
+                FrameState::Done => {
+                    // A trailer frame must end the stream; any decoded bytes
+                    // after it invalidate the status.
+                    self.invalidate();
+                    return;
+                }
                 FrameState::Header { buf, filled } => {
                     let take = bytes.len().min(ENVELOPE_HEADER_LEN - *filled);
                     buf[*filled..*filled + take].copy_from_slice(&bytes[..take]);
@@ -180,23 +225,47 @@ impl GrpcWebInspector {
     }
 }
 
-/// Parses the HTTP/1-style header block of a trailer frame.
+/// Decodes an HTTP header value when every byte is visible ASCII or HTAB,
+/// matching `http::HeaderValue::to_str` and the gRPC ASCII `grpc-message` spec.
+fn visible_ascii(raw: &[u8]) -> Option<&str> {
+    raw.iter()
+        .all(|&b| b == b'\t' || (0x20..0x7f).contains(&b))
+        .then(|| std::str::from_utf8(raw).ok())
+        .flatten()
+}
+
+/// Parses the HTTP/1-style header block of a trailer frame from raw bytes.
+///
+/// Scanning lines on bytes rather than decoding the whole block as UTF-8
+/// ensures a present non-UTF-8 `grpc-status` still yields `Some(UNKNOWN)`
+/// (preserving any readable ASCII `grpc-message` and overriding later
+/// `grpc-status` lines, HTTP fallbacks, or pre-EOF drop cancellation), and
+/// that non-UTF-8 bytes in unrelated headers or `grpc-message` do not hide a
+/// valid status.
 fn parse_trailer_block(payload: &[u8]) -> Option<GrpcStatus> {
-    let text = std::str::from_utf8(payload).ok()?;
-    let mut status = None;
-    let mut message = None;
-    for line in text.split('\n') {
-        let Some((key, value)) = line.trim_end_matches('\r').split_once(':') else {
+    let mut status: Option<&[u8]> = None;
+    let mut message: Option<&[u8]> = None;
+    for line in payload.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
-        let key = key.trim();
-        if key.eq_ignore_ascii_case("grpc-status") {
-            status = Some(value.trim());
-        } else if key.eq_ignore_ascii_case("grpc-message") {
-            message = Some(value.trim());
+        let key = line[..colon].trim_ascii();
+        let value = line[colon + 1..].trim_ascii();
+        if key.eq_ignore_ascii_case(b"grpc-status") {
+            if status.is_none() {
+                status = Some(value);
+            }
+        } else if key.eq_ignore_ascii_case(b"grpc-message") && message.is_none() {
+            message = Some(value);
         }
     }
-    GrpcStatus::from_raw(status?, message)
+    let status = status?;
+    let message = message.and_then(visible_ascii);
+    Some(GrpcStatus::from_raw(
+        visible_ascii(status).unwrap_or(""),
+        message,
+    ))
 }
 
 /// Incremental standard-alphabet base64 decoder for
@@ -204,19 +273,25 @@ fn parse_trailer_block(payload: &[u8]) -> Option<GrpcStatus> {
 ///
 /// Input may be split at any byte across calls. ASCII whitespace is
 /// ignored, and `=` padding may appear mid-stream, because a server may
-/// encode each frame separately. Any other byte outside the alphabet marks
-/// the decoder failed, after which it decodes nothing.
+/// encode each frame separately. A padded quantum emits its
+/// bytes only once its padding is complete, so the byte a `==` quantum
+/// carries is held back until the second `=` arrives, and a padded quantum
+/// whose unused bits are not zero is rejected. Any byte outside the
+/// alphabet, or padding in the wrong place, marks the decoder failed, after
+/// which it decodes nothing.
 #[derive(Debug, Default)]
 struct Base64Decoder {
     quantum: u32,
     filled: u8,
-    expect_pad: u8,
+    /// The byte of a two-sextet quantum whose first `=` has arrived,
+    /// emitted only when the second `=` completes it.
+    pending: Option<u8>,
     failed: bool,
 }
 
 impl Base64Decoder {
-    /// Decodes `input`, appending to `out`. Returns `false` once the input
-    /// has held a byte that is not base64.
+    /// Decodes `input`, appending the decoded bytes to `out`. Returns
+    /// `false` once the input has held a byte that is not base64.
     fn decode(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
         if self.failed {
             return false;
@@ -232,7 +307,7 @@ impl Base64Decoder {
                 }
                 continue;
             }
-            if self.expect_pad > 0 {
+            if self.pending.is_some() {
                 self.failed = true;
                 return false;
             }
@@ -252,25 +327,46 @@ impl Base64Decoder {
         true
     }
 
-    /// Handles one `=`, flushing a partial quantum.
+    /// Reports whether the input ended on a quantum boundary: not failed,
+    /// with no partial quantum and no `==` quantum missing its second `=`.
+    /// A body that ends any other way is truncated or malformed, so the
+    /// decoder is marked failed.
+    fn finish(&mut self) -> bool {
+        let complete = !self.failed && self.filled == 0 && self.pending.is_none();
+        if !complete {
+            self.failed = true;
+        }
+        complete
+    }
+
+    /// Handles one `=`. Returns `false` when the padding cannot end a
+    /// quantum, exceeds the required pad count, or follows unused bits that
+    /// are not zero.
     fn pad(&mut self, out: &mut Vec<u8>) -> bool {
         match self.filled {
-            0 => {
-                if self.expect_pad > 0 {
-                    self.expect_pad -= 1;
+            // The second `=` of a `==` quantum completes it.
+            0 => match self.pending.take() {
+                Some(a) => {
+                    out.push(a);
                     return true;
                 }
-                return false;
-            }
+                None => return false,
+            },
+            // Two sextets carry one byte and four unused bits.
             2 => {
+                if self.quantum & 0x0f != 0 {
+                    return false;
+                }
                 let [_, a, _, _] = (self.quantum << 12).to_be_bytes();
-                out.push(a);
-                self.expect_pad = 1;
+                self.pending = Some(a);
             }
+            // Three sextets carry two bytes and two unused bits.
             3 => {
+                if self.quantum & 0x03 != 0 {
+                    return false;
+                }
                 let [_, a, b, _] = (self.quantum << 6).to_be_bytes();
                 out.extend_from_slice(&[a, b]);
-                self.expect_pad = 0;
             }
             _ => return false,
         }
@@ -333,6 +429,7 @@ mod tests {
         for part in wire.chunks(chunk) {
             inspector.feed(part);
         }
+        inspector.on_eof();
         inspector.status().cloned()
     }
 
@@ -354,14 +451,24 @@ mod tests {
 
     #[test]
     fn reads_text_trailer_frames_with_padding_between_frames() {
-        let mut wire = base64(&frame(0x00, b"\x0a\x02hi"));
-        wire.extend(base64(&frame(TRAILER_FLAG, b"Grpc-Status: 0\r\n")));
-        for chunk in [1, 2, 5, 64] {
-            assert_eq!(
-                scan(GrpcWebFraming::Text, &wire, chunk),
-                Some(GrpcStatus::new(CODE_OK)),
-                "chunk {chunk}"
+        // 5-byte header + 5-byte payload = 10 bytes (mod 3 == 1 -> "=="),
+        // 5-byte header + 6-byte payload = 11 bytes (mod 3 == 2 -> "=").
+        for (payload, want_pad) in [(&b"12345"[..], &b"=="[..]), (&b"123456"[..], &b"="[..])] {
+            let first = base64(&frame(0x00, payload));
+            assert!(
+                first.ends_with(want_pad),
+                "expected {want_pad:?} padding in {first:?}"
             );
+            let mut wire = first;
+            wire.extend(base64(&frame(TRAILER_FLAG, b"Grpc-Status: 0\r\n")));
+            for chunk in [1, 2, 5, 64] {
+                assert_eq!(
+                    scan(GrpcWebFraming::Text, &wire, chunk),
+                    Some(GrpcStatus::new(CODE_OK)),
+                    "payload len {}, chunk {chunk}",
+                    payload.len()
+                );
+            }
         }
     }
 
@@ -375,6 +482,135 @@ mod tests {
         assert_eq!(scan(GrpcWebFraming::Binary, &frame(0x00, b"msg"), 2), None);
         let no_status = frame(TRAILER_FLAG, b"x-other: 1\r\n");
         assert_eq!(scan(GrpcWebFraming::Binary, &no_status, 64), None);
+        // First `grpc-status` and `grpc-message` win (matching
+        // `HeaderMap::get`), so a malformed or error status followed by `0`
+        // never reads OK, and a later message does not overwrite the first.
+        let bad_first = frame(TRAILER_FLAG, b"grpc-status: banana\r\ngrpc-status: 0\r\n");
+        assert_eq!(
+            scan(GrpcWebFraming::Binary, &bad_first, 64),
+            Some(GrpcStatus::with_message(
+                CODE_UNKNOWN,
+                "invalid grpc-status"
+            ))
+        );
+        let err_first = frame(
+            TRAILER_FLAG,
+            b"grpc-status: 5\r\ngrpc-message: first%20err\r\ngrpc-status: 0\r\ngrpc-message: second%20err\r\n",
+        );
+        assert_eq!(
+            scan(GrpcWebFraming::Binary, &err_first, 64),
+            Some(GrpcStatus::with_message(CODE_NOT_FOUND, "first err"))
+        );
+        let non_utf8_status = frame(
+            TRAILER_FLAG,
+            b"grpc-status: \xff\r\ngrpc-message: bad%20val\r\ngrpc-status: 0\r\n",
+        );
+        assert_eq!(
+            scan(GrpcWebFraming::Binary, &non_utf8_status, 64),
+            Some(GrpcStatus::with_message(CODE_UNKNOWN, "bad val"))
+        );
+        let non_utf8_no_msg = frame(TRAILER_FLAG, b"grpc-status: \xff\r\n");
+        assert_eq!(
+            scan(GrpcWebFraming::Binary, &non_utf8_no_msg, 64),
+            Some(GrpcStatus::with_message(
+                CODE_UNKNOWN,
+                "invalid grpc-status"
+            ))
+        );
+        let non_utf8_msg_ok = frame(
+            TRAILER_FLAG,
+            b"x-junk: \xff\r\ngrpc-status: 0\r\ngrpc-message: caf\xe9\r\n",
+        );
+        assert_eq!(
+            scan(GrpcWebFraming::Binary, &non_utf8_msg_ok, 64),
+            Some(GrpcStatus::new(CODE_OK))
+        );
+        // Raw non-ASCII UTF-8 `grpc-message` is discarded (matching
+        // `HeaderValue::to_str`); percent-encoded UTF-8 is preserved.
+        let raw_utf8_msg = frame(
+            TRAILER_FLAG,
+            b"grpc-status: 13\r\ngrpc-message: caf\xc3\xa9\r\n",
+        );
+        assert_eq!(
+            scan(GrpcWebFraming::Binary, &raw_utf8_msg, 64),
+            Some(GrpcStatus::new(CODE_INTERNAL))
+        );
+        let pct_utf8_msg = frame(
+            TRAILER_FLAG,
+            b"grpc-status: 13\r\ngrpc-message: caf%C3%A9\r\n",
+        );
+        assert_eq!(
+            scan(GrpcWebFraming::Binary, &pct_utf8_msg, 64),
+            Some(GrpcStatus::with_message(CODE_INTERNAL, "café"))
+        );
+    }
+
+    /// Scans a `grpc-web-text` body fed as `chunks`, then ends it.
+    fn scan_text(chunks: &[&[u8]]) -> Option<GrpcStatus> {
+        let mut inspector = GrpcWebInspector::new(GrpcWebFraming::Text);
+        for chunk in chunks {
+            inspector.feed(chunk);
+        }
+        inspector.on_eof();
+        inspector.status().cloned()
+    }
+
+    #[test]
+    fn text_status_waits_for_complete_padding_and_fails_closed() {
+        // A 19-byte frame, so its base64 text ends in `==`.
+        let text = base64(&frame(TRAILER_FLAG, b"grpc-status: 0"));
+        assert!(text.ends_with(b"=="));
+        let (head, last) = text.split_at(text.len() - 1);
+        let ok = Some(GrpcStatus::new(CODE_OK));
+
+        // Split `==`: the frame completes only with the second `=`.
+        let mut inspector = GrpcWebInspector::new(GrpcWebFraming::Text);
+        inspector.feed(head);
+        assert_eq!(inspector.status(), None);
+        inspector.feed(last);
+        assert_eq!(inspector.status(), ok.as_ref());
+        inspector.on_eof();
+        assert_eq!(inspector.status(), ok.as_ref());
+
+        assert_eq!(scan_text(&[&text]), ok);
+        assert_eq!(scan_text(&[&text, b"\r\n"]), ok);
+        // Truncated right after the first `=`.
+        assert_eq!(scan_text(&[head]), None);
+        // An invalid byte after the first `=`.
+        assert_eq!(scan_text(&[head, b"Q"]), None);
+        assert_eq!(scan_text(&[head, b"!"]), None);
+        // An incomplete quantum, a byte outside the alphabet, or another
+        // decoded frame after a complete trailer frame all fail closed.
+        assert_eq!(scan_text(&[&text, b"QQ"]), None);
+        assert_eq!(scan_text(&[&text, b"!"]), None);
+        let extra = frame(0x00, b"after");
+        assert_eq!(scan_text(&[&text, &base64(&extra)]), None);
+        let mut bin_trailing = frame(TRAILER_FLAG, b"grpc-status: 0");
+        bin_trailing.extend_from_slice(&extra);
+        assert_eq!(scan(GrpcWebFraming::Binary, &bin_trailing, 7), None);
+    }
+
+    #[test]
+    fn base64_padding_is_strict() {
+        let decode = |chunks: &[&[u8]]| {
+            let mut dec = Base64Decoder::default();
+            let mut out = Vec::new();
+            let ok = chunks.iter().all(|c| dec.decode(c, &mut out));
+            (ok && dec.finish()).then_some(out)
+        };
+        assert_eq!(decode(&[b"QQ", b"=", b"="]), Some(b"A".to_vec()));
+        assert_eq!(decode(&[b"QUI="]), Some(b"AB".to_vec()));
+        assert_eq!(decode(&[b"QQ="]), None);
+        assert_eq!(decode(&[b"QQ=", b"Q"]), None);
+        assert_eq!(decode(&[b"QQ==", b"="]), None);
+        assert_eq!(decode(&[b"QR=="]), None, "non-zero unused bits");
+        assert_eq!(decode(&[b"QUJ="]), None, "non-zero unused bits");
+        assert_eq!(decode(&[b"QUJDQQ"]), None, "partial quantum");
+
+        let mut dec = Base64Decoder::default();
+        let mut out = Vec::new();
+        assert!(dec.decode(b"QQ=", &mut out));
+        assert!(out.is_empty(), "the byte waits for the second pad");
     }
 
     #[test]

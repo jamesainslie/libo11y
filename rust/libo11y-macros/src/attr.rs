@@ -2,10 +2,11 @@
 //!
 //! The vocabulary is closed: `mask`, `redact`, `omit`, and the synonyms
 //! `confidential` (mask) and `secret` (redact), plus `crate = "path"` on
-//! the container. Anything else is unknown and fails closed to redact, as
-//! Go's struct tags do, and is reported as a compile-time warning, so a
-//! typo such as `sercet` is both safe and visible. Several attributes, or
-//! several values in one, combine to the strictest.
+//! the container and `recursive` on a field. Anything else is unknown and
+//! fails closed to redact, as Go's struct tags do, and is reported as a
+//! compile-time warning, so a typo such as `sercet` is both safe and
+//! visible. Several attributes, or several values in one, combine to the
+//! strictest.
 
 use proc_macro2::{Span, TokenTree};
 use syn::spanned::Spanned;
@@ -59,6 +60,10 @@ pub(crate) struct Declared {
     pub(crate) level: Level,
     /// The `crate = "path"` override, on a container only.
     pub(crate) krate: Option<Path>,
+    /// Whether a field declares `recursive`: its type names the deriving
+    /// type through a path the derive cannot tell is its own, such as
+    /// `crate::list::Node<T>` or a type alias. It never changes the level.
+    pub(crate) recursive: bool,
     /// Values outside the vocabulary.
     pub(crate) unknown: Vec<Unknown>,
 }
@@ -74,11 +79,15 @@ impl Declared {
     }
 }
 
-/// Where an attribute sits, which decides whether `crate = "path"` is
-/// accepted.
+/// Where an attribute sits, which decides whether `crate = "path"` or
+/// `recursive` is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Site {
+    /// The struct or enum, which accepts `crate = "path"`.
     Container,
+    /// An enum variant.
+    Variant,
+    /// A field, which accepts `recursive`.
     Member,
 }
 
@@ -111,6 +120,10 @@ pub(crate) fn parse(attrs: &[Attribute], site: Site) -> syn::Result<Declared> {
                 return skip_to_comma(meta.input);
             }
             let ends = meta.input.is_empty() || meta.input.peek(Token![,]);
+            if site == Site::Member && ends && meta.path.is_ident("recursive") {
+                declared.recursive = true;
+                return Ok(());
+            }
             let level = meta
                 .path
                 .get_ident()
@@ -230,6 +243,44 @@ mod tests {
         let on_field = declared(&attrs);
         assert_eq!(on_field.level, Level::Redact);
         assert!(on_field.krate.is_none());
+    }
+
+    #[test]
+    fn recursive_is_a_field_option_that_keeps_the_level() {
+        let attrs: [Attribute; 1] = [parse_quote!(#[o11y(recursive)])];
+        let got = declared(&attrs);
+        assert!(got.recursive);
+        assert_eq!(got.level, Level::Passthrough);
+        assert!(got.unknown.is_empty());
+
+        let attrs: [Attribute; 1] = [parse_quote!(#[o11y(mask, recursive)])];
+        let got = declared(&attrs);
+        assert!(got.recursive);
+        assert_eq!(got.level, Level::Mask);
+        assert!(got.unknown.is_empty());
+
+        let attrs: [Attribute; 2] = [
+            parse_quote!(#[o11y(recursive)]),
+            parse_quote!(#[o11y(confidential)]),
+        ];
+        let got = declared(&attrs);
+        assert!(got.recursive);
+        assert_eq!(got.level, Level::Mask);
+    }
+
+    #[test]
+    fn recursive_elsewhere_fails_closed() {
+        let attrs: [Attribute; 1] = [parse_quote!(#[o11y(recursive)])];
+        for site in [Site::Container, Site::Variant] {
+            let got = parse(&attrs, site).unwrap();
+            assert!(!got.recursive, "{site:?}");
+            assert_eq!(got.level, Level::Redact, "{site:?}");
+            assert_eq!(got.unknown.len(), 1, "{site:?}");
+        }
+        let attrs: [Attribute; 1] = [parse_quote!(#[o11y(recursive = true)])];
+        let got = declared(&attrs);
+        assert!(!got.recursive);
+        assert_eq!(got.level, Level::Redact);
     }
 
     #[test]

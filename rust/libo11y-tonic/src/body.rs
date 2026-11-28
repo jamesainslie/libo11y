@@ -63,21 +63,46 @@ struct RpcStateInner {
     metric_attrs: Vec<KeyValue>,
     start: Instant,
     role: CallRole,
-    observed_status: Option<GrpcStatus>,
+    observed_header_status: Option<GrpcStatus>,
+    observed_trailer_status: Option<GrpcStatus>,
+    saw_trailers: bool,
+    saw_body_data: bool,
     http_status: Option<StatusCode>,
-    grpc_web: Option<GrpcWebInspector>,
+    grpc_web: Option<Box<GrpcWebInspector>>,
     server_method: Option<ServerMethod>,
-    seen_end_stream: bool,
 }
 
 impl RpcStateInner {
-    /// The status a gRPC-Web trailer frame in the body carried, which is
-    /// the final word on a gRPC-Web response.
+    /// Resolves the terminal gRPC status for EOF or post-trailer drop.
+    ///
+    /// On gRPC-Web, an in-body `0x80` trailer frame is the final word,
+    /// followed by HTTP trailers at a clean frame boundary. On both native
+    /// gRPC and gRPC-Web, response-head `grpc-status` applies only to
+    /// trailers-only (empty-body) responses.
     fn take_status(&mut self) -> Option<GrpcStatus> {
-        if let Some(status) = self.grpc_web.as_ref().and_then(GrpcWebInspector::status) {
-            return Some(status.clone());
+        if let Some(inspector) = self.grpc_web.as_deref() {
+            if let Some(status) = inspector.status() {
+                return Some(status.clone());
+            }
+            if inspector.can_accept_http_trailers()
+                && let Some(status) = self.observed_trailer_status.take()
+            {
+                return Some(status);
+            }
+            if !inspector.saw_body()
+                && let Some(status) = self.observed_header_status.take()
+            {
+                return Some(status);
+            }
+            return None;
         }
-        self.observed_status.take()
+        if let Some(status) = self.observed_trailer_status.take() {
+            return Some(status);
+        }
+        if !self.saw_body_data {
+            return self.observed_header_status.take();
+        }
+        None
     }
 
     fn finish(mut self, status: GrpcStatus) {
@@ -147,14 +172,35 @@ impl RpcStateInner {
             self.finish_panic();
             return;
         }
-        if let Some(status) = self.take_status() {
+        if let Some(inspector) = self.grpc_web.as_mut() {
+            // Validate any partial trailing base64 quantum before checking
+            // whether a complete terminal trailer was already read.
+            inspector.on_eof();
+        }
+        if self.saw_trailers {
+            let status = self
+                .take_status()
+                .or_else(|| self.http_status.map(GrpcStatus::from_http_status))
+                .unwrap_or_else(missing_status);
             self.finish(status);
             return;
         }
-        if self.seen_end_stream {
-            let status = self
-                .http_status
-                .map_or_else(missing_status, GrpcStatus::from_http_status);
+        if let Some(inspector) = self.grpc_web.as_deref() {
+            if let Some(status) = inspector.status() {
+                let status = status.clone();
+                self.finish(status);
+                return;
+            }
+            // Header `grpc-status` on gRPC-Web applies only once the body
+            // reaches end-of-stream empty (handled in
+            // `finish_from_stream_end`); dropping an unfinished or unpolled
+            // gRPC-Web body without HTTP trailers records cancellation instead.
+            self.finish(GrpcStatus::new(CODE_CANCELLED));
+            return;
+        }
+        if !self.saw_body_data
+            && let Some(status) = self.observed_header_status.take()
+        {
             self.finish(status);
             return;
         }
@@ -191,11 +237,13 @@ impl RpcState {
                 metric_attrs,
                 start,
                 role,
-                observed_status: None,
+                observed_header_status: None,
+                observed_trailer_status: None,
+                saw_trailers: false,
+                saw_body_data: false,
                 http_status: None,
                 grpc_web: None,
                 server_method: None,
-                seen_end_stream: false,
             }),
         }
     }
@@ -217,19 +265,24 @@ impl RpcState {
     fn set_response_head(&mut self, status: StatusCode, headers: &http::HeaderMap) {
         if let Some(inner) = self.inner.as_mut() {
             inner.http_status = Some(status);
-            inner.grpc_web = GrpcWebFraming::from_headers(headers).map(GrpcWebInspector::new);
+            inner.grpc_web =
+                GrpcWebFraming::from_headers(headers).map(|f| Box::new(GrpcWebInspector::new(f)));
         }
     }
 
-    /// Feeds a data frame to the gRPC-Web inspector, without consuming it.
+    /// Records body data arrival and feeds gRPC-Web frames without consuming them.
     fn inspect_data<D: Buf>(&mut self, data: &D) {
-        let Some(inspector) = self.inner.as_mut().and_then(|i| i.grpc_web.as_mut()) else {
+        let Some(inner) = self.inner.as_mut() else {
             return;
         };
         let total = data.remaining();
         if total == 0 {
             return;
         }
+        inner.saw_body_data = true;
+        let Some(inspector) = inner.grpc_web.as_mut() else {
+            return;
+        };
         let first = data.chunk();
         if first.len() >= total {
             inspector.feed(first);
@@ -241,25 +294,46 @@ impl RpcState {
             let mut slices = vec![IoSlice::new(&[]); cap];
             let n = data.chunks_vectored(&mut slices);
             let sum: usize = slices[..n].iter().map(|s| s.len()).sum();
-            if sum >= total || n < cap || cap >= MAX_VECTORED_CHUNKS {
+            if sum >= total {
                 for slice in &slices[..n] {
                     inspector.feed(slice);
                 }
+                return;
+            }
+            if n < cap || cap >= MAX_VECTORED_CHUNKS {
+                // The Buf did not expose all remaining bytes non-destructively
+                // (for example, a segmented Buf using the default
+                // `chunks_vectored` implementation or exceeding
+                // `MAX_VECTORED_CHUNKS`). Fail closed instead of trusting a
+                // prefix whose uninspected trailing bytes could invalidate the
+                // trailer.
+                inspector.invalidate();
                 return;
             }
             cap = (cap * 2).min(MAX_VECTORED_CHUNKS);
         }
     }
 
-    fn set_observed_status(&mut self, status: GrpcStatus) {
+    fn set_header_status(&mut self, status: GrpcStatus) {
         if let Some(inner) = self.inner.as_mut() {
-            inner.observed_status = Some(status);
+            inner.observed_header_status = Some(status);
+        }
+    }
+
+    fn inspect_trailers(&mut self, trailers: &http::HeaderMap) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.saw_trailers = true;
+            if let Some(status) = GrpcStatus::from_headers(trailers) {
+                inner.observed_trailer_status = Some(status);
+            }
         }
     }
 
     fn finish_from_stream_end(&mut self) {
         if let Some(mut inner) = self.inner.take() {
-            inner.seen_end_stream = true;
+            if let Some(inspector) = inner.grpc_web.as_mut() {
+                inspector.on_eof();
+            }
             let status = inner
                 .take_status()
                 .or_else(|| inner.http_status.map(GrpcStatus::from_http_status))
@@ -394,10 +468,8 @@ where
                     if let Some(data) = frame.data_ref() {
                         state.inspect_data(data);
                     }
-                    if let Some(trailers) = frame.trailers_ref()
-                        && let Some(status) = GrpcStatus::from_headers(trailers)
-                    {
-                        state.set_observed_status(status);
+                    if let Some(trailers) = frame.trailers_ref() {
+                        state.inspect_trailers(trailers);
                     }
                 }
                 if this.inner.is_end_stream()
@@ -514,7 +586,7 @@ where
                     };
                     state.set_response_head(response.status(), response.headers());
                     if let Some(header_status) = GrpcStatus::from_headers(response.headers()) {
-                        state.set_observed_status(header_status);
+                        state.set_header_status(header_status);
                     }
                     if response.body().is_end_stream() {
                         state.finish_from_stream_end();

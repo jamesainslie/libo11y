@@ -21,6 +21,13 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   `o11yhttp.WithServerTiming`, and `ServerLayer::with_tls()` so TLS-terminated
   HTTP/1.1 servers report `url.scheme="https"` and default `server.port=443` on
   origin-form requests.
+- `libo11y-connect`: `ServerLayer::with_router(&connectrpc::Router)`,
+  `ServerLayer::with_registered_methods(...)`, and
+  `ServerLayer::wrap_service(...)` so unregistered procedure paths, including
+  those rejected before routing, record `rpc.method="_OTHER"`.
+- `libo11y-macros` and `libo11y-redact`: field-level `#[o11y(recursive)]`
+  attribute option for explicit module-qualified (`crate::`, `super::`) and
+  type-alias recursive generic fields.
 - `libo11y-sqlx`: read-only getters on `DbConfig` (`db_system`, `db_namespace`,
   `pool_name`, `server_address`, `server_port`, `include_query_text`,
   `record_unparented_spans`).
@@ -43,6 +50,10 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   spans (filtering `DEBUG`/`TRACE` spans at callsite registration) and honors
   `opentelemetry::Context::is_current_telemetry_suppressed()` on both spans and
   logs.
+- `libo11y-macros` and `libo11y-redact`: **Breaking**: in `#[derive(Redact)]`,
+  rendered fields whose type mentions a container type or const parameter now
+  require `Redact` (implement `Redact`, or mark the field `redact` or `omit`)
+  instead of falling back to `Display` or `Debug`.
 - `libo11y-http`: **Breaking**: `ServerService::Response` wraps the inner
   response body in `ServerBody<B>` so server spans, `http.server.request.duration`,
   and canonical `o11y.request.summary` lines finish when the response body ends
@@ -94,10 +105,14 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   `google.rpc.RetryInfo` (gating `RESOURCE_EXHAUSTED` retries on `RetryInfo`),
   honor integer and HTTP-date `Retry-After` and signed 32-bit gRFC A6
   `grpc-retry-pushback-ms` as a floor over jittered exponential backoff without
-  shortening explicit server delays, propagate OTLP/HTTP 2xx response body read,
-  oversize, and decode errors as non-retryable failures, and deliver OTLP
-  HTTP/gRPC metrics partial-success diagnostics directly to `ErrorHandler` even
-  without a global `tracing` subscriber.
+  shortening explicit server delays (vetoing retries when
+  `grpc-retry-pushback-ms` is repeated), decode OTLP/HTTP JSON
+  `ExportMetricsServiceResponse` following proto3 JSON mapping (exact `int64`
+  strings/numbers/exponents, nulls, camelCase/`snake_case`, duplicate-key
+  rejection, and sanitized error messages), propagate OTLP/HTTP 2xx response
+  body read, oversize, and decode errors as non-retryable failures, and deliver
+  OTLP HTTP/gRPC metrics partial-success diagnostics directly to `ErrorHandler`
+  even without a global `tracing` subscriber.
 - `libo11y`: include instrumentation scope attributes in exemplar `ScopeKey`
   so meters with distinct scope attributes do not collide, preserve exemplars
   on original streams retained by other views while skipping renamed target
@@ -115,10 +130,13 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   preserve the carrier link at index 0 in `start_linked_with` even when
   `configure` sets custom links.
 - `libo11y-macros` and `libo11y-redact`: hide enum variant names when an enum
-  or its container/field/caller floor is `mask` or `confidential`, and support
-  bare and module-qualified recursive generic types (such as `Node<T>`,
-  `self::Node<T>`, and `crate::...::Node<T>`) in `#[derive(Redact)]` without
-  hitting overflow errors.
+  or its container/field/caller floor is `mask` or `confidential`, dispatch
+  type- and const-generic fields directly through `Redact::redact` (preventing
+  silent fallback to `Display` or `Debug`), automatically recognize unambiguous
+  local recursive generic types (`Self`, bare `Name`, `self::Name`) without
+  dropping `Redact` bounds on foreign same-named types such as
+  `crate::other::Node<T>`, and support `#[o11y(recursive)]` for `crate::`,
+  `super::`, and type-alias recursion.
 - `libo11y-http` and `libo11y-reqwest`: percent-decode query keys before
   redaction, redact `X-Amz-Security-Token`, `X-Amz-Credential`, and
   `X-Amz-Signature`, strip URL fragments from `url.full`, percent-decode
@@ -129,13 +147,33 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   futures with `error.type="canceled"` (and canonical status `499` on the
   server).
 - `libo11y-tonic` and `libo11y-connect`: classify HTTP 200 gRPC responses
-  missing `grpc-status` as `UNKNOWN`, decode compressed and base64
-  `grpc-web-text` terminal frames and fail closed on truncated streams, clamp
-  undefined `grpc-status` integers to `UNKNOWN`, support gRPC-Web in
-  `libo11y-tonic`, collapse unrecognized and `UNIMPLEMENTED` `ServerLayer`
-  calls to `rpc.method="_OTHER"` with span name `{rpc.system.name}` and
-  span-only `rpc.method_original`, map Connect HTTP 409/499/501 fallbacks to
-  `Unknown`, and normalize canonical `http.request.method` values.
+  missing `grpc-status` as `UNKNOWN` in `libo11y-tonic` and when trailers lack
+  `grpc-status` in `libo11y-connect` (or `INTERNAL` in `libo11y-connect` when
+  a gRPC stream ends without trailers), decode strictly padded `grpc-web-text`
+  Base64 terminal frames (buffering `==` quanta until the second `=` and
+  validating EOF quantum boundaries) plus compressed terminal frames in
+  `libo11y-connect`, fail closed on truncated streams, trailing bytes after
+  terminal frames, and non-empty gRPC-Web bodies without valid trailers, ignore
+  stray `grpc-status` headers/trailers on Connect protocol streams, clamp
+  undefined `grpc-status` integers to `UNKNOWN`, classify present-but-malformed
+  `grpc-status` headers/trailers as `UNKNOWN` (overriding any earlier
+  response-head status or HTTP status fallback), take the first `grpc-status`
+  and `grpc-message` lines in in-body gRPC-Web trailers, support gRPC-Web in
+  `libo11y-tonic`, honor final HTTP-trailer `grpc-status` after clean body data
+  on gRPC-Web streams (both at EOF and on immediate drop once HTTP trailers
+  arrive) while restricting response-head `grpc-status` to empty trailers-only
+  responses for both plain gRPC and gRPC-Web, collapse unrecognized and
+  `UNIMPLEMENTED` `ServerLayer` calls in
+  `libo11y-tonic` and unrecognized, unregistered (including pre-routing
+  rejections when configured with `with_router`, `with_registered_methods`, or
+  `wrap_service`), and (when no route table is configured) `UNIMPLEMENTED`
+  `ServerLayer` calls in `libo11y-connect` to `rpc.method="_OTHER"` with span
+  name `{rpc.system.name}` and span-only `rpc.method_original`, fail closed
+  when a segmented `Buf` does not expose all bytes through `chunks_vectored`,
+  record cancellation when an unpolled gRPC-Web response whose body does not
+  report `is_end_stream()` at response head is dropped rather than trusting
+  header `grpc-status`, map Connect HTTP 409/499/501 fallbacks to `Unknown`,
+  and normalize canonical `http.request.method` values.
 - `libo11y-sqlx`: port Go #173 fail-closed SQL sanitization (omitting
   `db.query.text` on ambiguous backslash quotes and MySQL/MariaDB versioned
   comments), alias-before-comma multi-table detection, and SQLite `[bracket]`

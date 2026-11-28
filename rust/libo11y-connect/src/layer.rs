@@ -1,13 +1,14 @@
 //! Tower [`Layer`] / [`Service`] and [`connectrpc::client::ClientTransport`]
 //! wrappers for Connect RPC servers and clients.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Instant;
 
-use connectrpc::Protocol;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport};
+use connectrpc::{ConnectRpcService, Dispatcher, Protocol, Router};
 use http::{Method, Request, Response};
 use http_body::Body;
 use libo11y::{Propagator, Sdk, start_record};
@@ -34,15 +35,40 @@ use crate::semconv::{
 /// `"/test.v1.EchoService/Echo"`) should be instrumented.
 pub type MethodFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Predicate reporting whether a procedure (such as
+/// `"test.v1.EchoService/Echo"`, without its leading `/`) is a registered
+/// route.
+type RegisteredMethods = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Tower [`Layer`] that instruments inbound Connect, gRPC, and gRPC-Web RPCs
 /// served by a `connectrpc::ConnectRpcService` (or any HTTP Tower service).
 ///
 /// The layer runs before routing, so a request it cannot recognize as an
-/// RPC, a request with no procedure path, and a call that ends
-/// `UNIMPLEMENTED` all record `rpc.method` `_OTHER` on the span, the
-/// duration metric, and the canonical line. Such a span is named after
-/// `rpc.system.name` and carries the caller's method as
+/// RPC, a request with no procedure path, and (when no route table is
+/// configured) a call that ends `UNIMPLEMENTED` all record `rpc.method`
+/// `_OTHER` on the span, the duration metric, and the canonical line. Such a
+/// span is named after `rpc.system.name` and carries the caller's method as
 /// `rpc.method_original` on the span only.
+///
+/// Without a route table, a path the service rejects before routing (for
+/// example `RESOURCE_EXHAUSTED` on an oversized body) keeps the caller's
+/// text. Give the layer the registered routes with
+/// [`ServerLayer::with_router`], [`ServerLayer::with_registered_methods`], or
+/// [`ServerLayer::wrap_service`], and every path outside them collapses to
+/// `_OTHER` whatever the call returns, while a registered method keeps its
+/// `rpc.method` even when its handler returns `UNIMPLEMENTED`.
+///
+/// ```no_run
+/// # fn example(sdk: &libo11y::Sdk, router: connectrpc::Router) {
+/// use connectrpc::ConnectRpcService;
+/// use libo11y_connect::ServerLayer;
+///
+/// let service = ServerLayer::new(sdk)
+///     .with_canonical_line()
+///     .wrap_service(ConnectRpcService::new(router));
+/// # let _ = service;
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct ServerLayer {
     config: Arc<ServerConfig>,
@@ -55,6 +81,7 @@ struct ServerConfig {
     public_endpoint: bool,
     canonical_line: bool,
     filters: Vec<MethodFilter>,
+    registered_methods: Option<RegisteredMethods>,
 }
 
 impl Clone for ServerConfig {
@@ -66,6 +93,7 @@ impl Clone for ServerConfig {
             public_endpoint: self.public_endpoint,
             canonical_line: self.canonical_line,
             filters: self.filters.clone(),
+            registered_methods: self.registered_methods.clone(),
         }
     }
 }
@@ -76,6 +104,10 @@ impl fmt::Debug for ServerLayer {
             .field("public_endpoint", &self.config.public_endpoint)
             .field("canonical_line", &self.config.canonical_line)
             .field("filters", &self.config.filters.len())
+            .field(
+                "registered_methods",
+                &self.config.registered_methods.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -99,6 +131,7 @@ impl ServerLayer {
                 public_endpoint: false,
                 canonical_line: false,
                 filters: Vec::new(),
+                registered_methods: None,
             }),
         }
     }
@@ -137,6 +170,59 @@ impl ServerLayer {
     {
         self.config_mut().filters.push(Arc::new(predicate));
         self
+    }
+
+    /// Takes the registered routes from `router`, so a path it does not
+    /// route reads `rpc.method` `_OTHER` whatever the call returns, even
+    /// when the service rejects it before routing, such as an oversized
+    /// body on an unregistered path. The routes are copied: a route added
+    /// to the router afterwards is unknown to the layer.
+    #[must_use]
+    pub fn with_router(self, router: &Router) -> Self {
+        self.with_registered_methods(router.methods())
+    }
+
+    /// Takes the registered routes from `methods`, procedure paths written
+    /// as `"/pkg.Svc/Method"` or `"pkg.Svc/Method"`, so a path outside them
+    /// reads `rpc.method` `_OTHER` whatever the call returns, as
+    /// [`ServerLayer::with_router`] describes.
+    #[must_use]
+    pub fn with_registered_methods<I, S>(mut self, methods: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let methods: HashSet<String> = methods
+            .into_iter()
+            .map(|m| m.into().trim_start_matches('/').to_owned())
+            .collect();
+        self.config_mut().registered_methods = Some(Arc::new(move |m| methods.contains(m)));
+        self
+    }
+
+    /// Wraps `service` with this layer, consulting its dispatcher for the
+    /// registered routes, so a path it does not route reads `rpc.method`
+    /// `_OTHER` whatever the call returns, as [`ServerLayer::with_router`]
+    /// describes. It works for a [`Router`] and for a generated
+    /// monomorphic dispatcher alike, and the service's dispatcher replaces
+    /// any routes given to the layer before.
+    #[must_use]
+    pub fn wrap_service<D>(
+        &self,
+        service: ConnectRpcService<D>,
+    ) -> ServerService<ConnectRpcService<D>>
+    where
+        D: Dispatcher,
+    {
+        let check = service.clone();
+        let mut config = (*self.config).clone();
+        config.registered_methods = Some(Arc::new(move |m: &str| {
+            check.dispatcher().lookup(m).is_some()
+        }));
+        ServerService {
+            inner: service,
+            config: Arc::new(config),
+        }
     }
 
     fn config_mut(&mut self) -> &mut ServerConfig {
@@ -207,14 +293,18 @@ where
         let (server_addr, server_port) = parse_server_address(Some(req.uri()), req.headers());
 
         // A request that is no recognizable RPC, such as a form POST to a
-        // random path or a plain Axum route, names its span after the RPC
+        // random path or a plain Axum route, or that names no registered
+        // route when the layer knows them, names its span after the RPC
         // system and reads `rpc.method` `_OTHER` from the start, so its path
         // never becomes a span name or a metric series.
-        let unrecognized = protocol.is_none() || rpc_method.is_none();
+        let registered = self.config.registered_methods.as_deref();
+        let unrecognized = protocol.is_none()
+            || !rpc_method.is_some_and(|m| registered.is_none_or(|is_registered| is_registered(m)));
         let span_name = if unrecognized { system } else { parsed_name };
         let server_method = ServerMethod {
             original: Some(rpc_method.unwrap_or(parsed_name).to_owned()),
             unrecognized,
+            has_registered_routes: registered.is_some(),
         };
 
         let mut base_attrs = Vec::with_capacity(4);
