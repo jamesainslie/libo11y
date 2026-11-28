@@ -190,7 +190,7 @@ DOTNET_RELEASE_VERSION ?= v0.1.0
 
 # The version ruby/lib/libo11y/version.rb carries, which
 # ruby-release-check.sh validates. Moves only in a release commit.
-RUBY_RELEASE_VERSION ?= v0.1.0
+RUBY_RELEASE_VERSION ?= v0.2.0
 
 # The version every java/ POM carries, which java-release-check.sh
 # validates. Moves only in a release commit.
@@ -205,7 +205,7 @@ O11YRUM_RELEASE_VERSION ?= v0.2.0
 # The ops pack version (ops/vX.Y.Z), which ops-release-check.sh validates
 # against ops/internal/version/version.go, ops/CHANGELOG.md and the
 # runbook links in the generated rules. Moves only in a release commit.
-OPS_RELEASE_VERSION ?= v0.1.0
+OPS_RELEASE_VERSION ?= v0.1.1
 
 # Validate the Zig package at ZIG_RELEASE_VERSION as an external consumer
 # fetches and runs it against an in-process OTLP receiver.
@@ -398,7 +398,7 @@ zig-hygiene-test:
 	scripts/zig-hygiene_test.sh
 
 # Worker count for pytest-xdist, capped at a quarter of the machine's cores.
-PYTHON_WORKERS ?= $(shell nproc 2>/dev/null | awk '{w=int($$1/4); if (w<1) w=1; print w}' || sysctl -n hw.ncpu 2>/dev/null | awk '{w=int($$1/4); if (w<1) w=1; print w}' || echo 2)
+PYTHON_WORKERS ?= $(shell c=$$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null); c=$${c:-8}; w=$$((c / 4)); [ "$$w" -ge 1 ] 2>/dev/null && echo "$$w" || echo 1)
 PYTHON_LD_PATH := $(if $(wildcard /run/current-system/sw/share/nix-ld/lib),LD_LIBRARY_PATH=/run/current-system/sw/share/nix-ld/lib$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH},)
 
 # The Python package (needs uv): sync locked dependencies, format check,
@@ -468,8 +468,16 @@ c-check:
 		'    o11y_test_destroy(rec);' \
 		'    return 0;' \
 		'}' >"$$tmp/test_link.c"; \
+	printf '%s\n' \
+		'#include "o11y/test.h"' \
+		'int main(void) {' \
+		'    o11y_test_recorder_t *rec = NULL;' \
+		'    if (o11y_test_start(NULL, &rec, NULL) != O11Y_OK) return 2;' \
+		'    o11y_test_destroy(rec);' \
+		'    return 0;' \
+		'}' >"$$tmp/recorder_only.c"; \
 	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11ytest.a c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/tl-static1" && "$$tmp/tl-static1"; \
-	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11y.a c/zig-out/lib/libo11ytest.a -lpthread -lm -o "$$tmp/tl-static2" && "$$tmp/tl-static2"; \
+	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/recorder_only.c" c/zig-out/lib/libo11ytest.a c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/tl-recorder-only" && "$$tmp/tl-recorder-only"; \
 	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/test_link.c" c/zig-out/lib/libo11ytest.a -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/tl-shared" && "$$tmp/tl-shared"; \
 	plain="$$(sed -nE 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' c/build.zig.zon | head -n 1)"; \
 	base_ver="$${plain%%-*}"; \
@@ -488,7 +496,7 @@ c-check:
 		[ -z "$$bad_test" ] || { echo "c-check: libo11ytest.a exports core o11y_ symbols: $$bad_test"; exit 1; }; \
 		nm -g --defined-only c/zig-out/lib/libo11ytest.a | awk 'NF == 3 && $$2 ~ /[TWDBRS]/ && $$3 == "o11y_test_start" {found=1} END {exit !found}' || { echo "c-check: libo11ytest.a missing o11y_test_start"; exit 1; }; \
 	elif [ "$$(uname -s)" = "Darwin" ]; then \
-		otool -D c/zig-out/lib/libo11y.dylib | tail -n 1 | grep -qx "@rpath/libo11y\.$$abi_ver\.dylib" || { echo "c-check: bad Mach-O install_name (expected @rpath/libo11y.$$abi_ver.dylib)"; exit 1; }; \
+		otool -D c/zig-out/lib/libo11y.dylib | tail -n 1 | grep -qxF "@rpath/libo11y.$$abi_ver.dylib" || { echo "c-check: bad Mach-O install_name (expected @rpath/libo11y.$$abi_ver.dylib)"; exit 1; }; \
 		bad="$$(nm -gU c/zig-out/lib/libo11y.dylib | awk 'NF >= 3 && $$3 !~ /^(_o11y_|__mh_dylib_header$$|___dso_handle$$)/ {print $$3}')"; \
 		[ -z "$$bad" ] || { echo "c-check: non-_o11y_ exported symbols on libo11y.dylib: $$bad"; exit 1; }; \
 		nm -gU c/zig-out/lib/libo11y.dylib | awk 'NF >= 3 && $$3 == "_o11y_version" {found=1} END {exit !found}' || { echo "c-check: libo11y.dylib missing _o11y_version"; exit 1; }; \
@@ -503,13 +511,20 @@ c-sanitize:
 	cd c && zig build -j$(ZIG_BUILD_J) -Doptimize=Debug
 	C_SANITIZE_J=$(C_SANITIZE_J) c/tests/run_sanitized.sh c/zig-out conformance
 
-# Ruby gem (ruby/): install locked/bundle deps, RSpec (including shared
-# conformance, integrations, and OTLP wire suites), RuboCop, and hygiene check.
-ruby-check:
-	cd ruby && (bundle check || bundle install)
+# Ruby gem (ruby/): install the locked bundle (never changing the lockfile), RSpec (including shared
+# conformance, integrations, and OTLP wire suites), RuboCop, and the hygiene
+# check with its test.
+ruby-check: ruby-hygiene-test
+	cd ruby && (bundle check || BUNDLE_FROZEN=true bundle install)
 	cd ruby && bundle exec rspec
 	cd ruby && bundle exec rubocop --format simple
 	scripts/ruby-hygiene.sh ruby/lib
+
+# Test ruby-hygiene.sh against fixture trees. Declared phony here, not on the
+# shared line at the top, which every implementation edits.
+.PHONY: ruby-hygiene-test
+ruby-hygiene-test:
+	scripts/ruby-hygiene_test.sh
 
 # .NET solution (dotnet/): build with TreatWarningsAsErrors, xUnit suites
 # (including shared conformance, integrations, and OTLP wire tests), CLI check,
