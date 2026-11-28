@@ -368,8 +368,39 @@ or Spring Boot shape a deliberately different form or leave a gap.
 ## Known defects in the current releases
 
 These are places where a release breaks a rule of the design contract.
-Each one is a defect to fix, not a decision. `ts/v0.2.1` fixed the last
-TypeScript ones, which [`ts/CHANGELOG.md`](../ts/CHANGELOG.md) describes.
+Each one is a defect to fix, not a decision.
+
+`ts/v0.4.0` has these known defects in its released packages (`core`,
+`server`, `web`, `webext`, `spec` and `test`). The TypeScript council
+reviews found them on 2026-11-28, and the next TypeScript release
+(`ts/v0.5.0`) fixes them; [`ts/CHANGELOG.md`](../ts/CHANGELOG.md)
+describes each fix under `Unreleased`.
+
+- Consent revocation did not invalidate the active grant epoch on spans,
+  in-flight fetch/XHR duration metrics, injected span/log exporters,
+  cumulative metrics or in-flight delivery retries; a denied start did not
+  clear an existing offline queue, and `delivery.clear()` waited on
+  in-flight network sends before clearing durable storage.
+- `OTEL_SDK_DISABLED=true` did not install a no-op tracer provider, did
+  not shut down discarded injected exporters/processors, and still allowed
+  platform retry-queue drains and webext worker batch acceptance.
+- `shutdown({ timeoutMillis })` did not bound web/webext delivery drains
+  or lease rescheduling by the caller's deadline, and a failed `setupWith`
+  could flush buffered records or wait on hung exporters.
+- Log sensitivity could expand an `Error` under a classified key into
+  `exception.*`, `attrReplacer` could add top-level `trace_id`/`span_id`,
+  an injected `logProcessor` disabled the platform OTLP log exporter,
+  `WideRecord.max(NaN)` overwrote finite maxima, and `assertCorrelated`
+  did not check `span_id`.
+- `instrumentServe` sent an all-zero `Server-Timing` traceparent on
+  invalid span contexts, server `instrumentFetch` did not redact
+  presigned-URL signature query keys, browser fetch/XHR instrumentation
+  could fail requests on telemetry errors, and `@libo11y/webext` did not
+  remove traced `onMessage` listeners on shutdown.
+- Compiled app registries were not validated at setup, exemplar series did
+  not preserve attribute value types or renamed metric views, integer
+  `OTEL_*` variables accepted trailing junk, and OTLP endpoint/protocol
+  precedence and strict `http/json` validation diverged from the contract.
 
 `dotnet/v0.1.0` has these known defects. The first council review found
 them on 2026-11-28, and the next .NET release fixes them.
