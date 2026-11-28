@@ -40,6 +40,36 @@ RSpec.describe "Option validation" do
     init(exemplar_filter: Libo11y::ExemplarFilter::ALWAYS_OFF).shutdown
   end
 
+  it "refuses a pii_mode or a pii_hash_key of the wrong kind as a bad argument" do
+    expect { init(pii_mode: :loud) }.to raise_error(ArgumentError, /pii_mode/)
+    expect { init(pii_mode: :hash, pii_hash_key: 12_345) }.to raise_error(ArgumentError, /pii_hash_key/)
+    expect { init(pii_mode: :hash, pii_hash_key: "short") }.to raise_error(Libo11y::PIIHashKey)
+    init(pii_mode: "hash", pii_hash_key: "k" * 32).shutdown
+  end
+
+  describe "exporter settings from the environment" do
+    it "caps the batch size at the queue size, as the OpenTelemetry SDKs do" do
+      %w[BSP BLRP].each do |prefix|
+        tel = init(env: { "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://127.0.0.1:9", "OTEL_METRICS_EXPORTER" => "none",
+                          "OTEL_#{prefix}_MAX_QUEUE_SIZE" => "100" })
+        tel.shutdown(timeout: 0.5)
+      end
+    end
+
+    it "reports a certificate file it cannot read as an exporter error" do
+      env = { "OTEL_EXPORTER_OTLP_ENDPOINT" => "https://127.0.0.1:9", "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE" => "/nonexistent.pem",
+              "OTEL_EXPORTER_OTLP_CLIENT_KEY" => "/nonexistent.key" }
+
+      expect { init(env: env) }.to raise_error(Libo11y::ExporterError, /exporter/)
+    end
+
+    it "ignores an export timeout that is not finite" do
+      timeout = ->(raw) { Libo11y::Internal::Env.signal_timeout({ "OTEL_EXPORTER_OTLP_TIMEOUT" => raw }, "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT") }
+
+      expect(%w[1e500 NaN -5 2500].map(&timeout)).to eq([10.0, 10.0, 10.0, 2.5])
+    end
+  end
+
   describe "the trace sampler from the environment" do
     def sampled(env)
       exporter = OpenTelemetry::SDK::Trace::Export::InMemorySpanExporter.new

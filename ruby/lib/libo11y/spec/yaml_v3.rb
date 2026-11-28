@@ -280,7 +280,8 @@ module Libo11y
       # Whether the line's value is a block scalar header, such as "key: |" or "- >-".
       def block_header?(line)
         code = line.sub(/(\A|\s)#.*\z/m, "").rstrip
-        code.match?(/(\A\s*|[:-]\s+)[|>][-+0-9]*\z/)
+        # Tags and anchors may stand between the indicator and the header.
+        code.match?(/(\A\s*|[:-]\s+)(?:[!&]\S*\s+)*[|>][-+0-9]*\z/)
       end
 
       def parse_documents(text)

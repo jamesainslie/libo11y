@@ -116,7 +116,10 @@ module Libo11y
           next if pair.empty?
 
           key, value = pair.split("=", 2)
-          fields[unescape(key)] ||= unescape(value.to_s)
+          # Every value is unescaped, so a bad escape in a repeated field is
+          # refused, as Go's url.ParseQuery refuses it.
+          unescaped = unescape(value.to_s)
+          fields[unescape(key)] ||= unescaped
         end
       end
     end
@@ -129,7 +132,10 @@ module Libo11y
       KEY = /\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
       VALUE = /\A[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*\z/
       BAD_PERCENT = /%(?![0-9A-Fa-f]{2})/
-      private_constant :KEY, :VALUE, :BAD_PERCENT
+      # W3C optional whitespace is a space or a tab. String#strip would also
+      # take a newline or a NUL, and so let one into a member.
+      OWS = /\A[ \t]+|[ \t]+\z/
+      private_constant :KEY, :VALUE, :BAD_PERCENT, :OWS
 
       module_function
 
@@ -164,10 +170,10 @@ module Libo11y
         key, value = pair.to_s.split("=", 2)
         return nil if value.nil?
 
-        key = key.strip
-        value = value.strip
+        key = key.gsub(OWS, "")
+        value = value.gsub(OWS, "")
         return nil unless KEY.match?(key) && VALUE.match?(value) && !BAD_PERCENT.match?(value)
-        return nil unless properties.all? { |property| valid_property?(property.strip) }
+        return nil unless properties.all? { |property| valid_property?(property.gsub(OWS, "")) }
 
         key
       end
@@ -175,9 +181,9 @@ module Libo11y
       # A property is a key, or a key and a value.
       def valid_property?(property)
         key, value = property.split("=", 2)
-        return false if key.nil? || !KEY.match?(key.strip)
+        return false if key.nil? || !KEY.match?(key.gsub(OWS, ""))
 
-        value.nil? || VALUE.match?(value.strip)
+        value.nil? || VALUE.match?(value.gsub(OWS, ""))
       end
     end
     private_constant :Baggage

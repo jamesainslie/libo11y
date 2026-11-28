@@ -109,6 +109,14 @@ RSpec.describe "Application registries at setup" do
       end
     end
 
+    it "are not looked for in a block scalar whose header follows a tag or an anchor" do
+      ["!!str |", "&note >-", "!!str &note |+"].each do |header|
+        reg = parse(registry("    brief: #{header}\n      \"a\\/b\" it's\n"))
+
+        expect(brief(reg, "acme.id")).to start_with("\"a\\/b\" it's"), header
+      end
+    end
+
     it "are checked in a flow mapping and after a comment that holds a quote" do
       flow = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n  # the caller's id\n  " \
              "acme.id: {type: string, sensitivity: internal, cardinality: unbounded, brief: \"a \\/ b\"}\n"

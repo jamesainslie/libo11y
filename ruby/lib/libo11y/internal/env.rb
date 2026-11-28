@@ -144,7 +144,7 @@ module Libo11y
         return default if raw.nil?
 
         ms = Float(raw)
-        ms.positive? ? ms / 1000.0 : default
+        ms.finite? && ms.positive? ? ms / 1000.0 : default
       rescue ArgumentError
         default
       end

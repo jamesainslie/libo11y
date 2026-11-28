@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE` turns certificate verification off only when it is `true`. In 0.2.0 any value turned it off, `false` included, as in the upstream trace and metric exporters.
 - A shutdown writes the `o11y.telemetry.dropped` events inside its deadline. The providers get the time less a reserve of at most 50 ms. 0.2.0 could run 50 ms past the deadline.
 - `Rack::Middleware` with `public_endpoint: true` keeps the caller's baggage beside the new trace and the link, as the Go and Python middleware do. 0.2.0 dropped the whole inbound context.
+- An invalid `pii_mode` and a `pii_hash_key` that is not a String raise `ArgumentError`, as other bad options do. 0.2.0 raised `Libo11y::Error` for the first and `NoMethodError` for the second.
+- A client certificate or key file that cannot be read or parsed fails `setup` and `init` with `Libo11y::ExporterError` that names the signal. 0.2.0 let `Errno::ENOENT` or an OpenSSL error through.
+- `Libo11y.shutdown_on_signals` raises `ArgumentError` for an empty list of signals, which it used to wait on for ever, and reads `timeout:` as `Telemetry#shutdown` does.
+- `Testing::Recorder#assert_correlated!` and `#assert_triangle!` no longer ask for a console record from a recorder built with `console_enabled: false`.
 - An injected log processor owns the log export path, as an injected span processor owns the trace export path. With `log_processors` set, no OTLP log exporter is built from the environment, and the summary reports `o11y.config.logs=injected`.
 - A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
@@ -50,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An event with more attributes than the limit kept its `event.name` on the console and lost it on OTLP. It is the last attribute the SDK would drop now.
 - `Telemetry#logger` writes the `progname` when a call gives no message, as `Logger` does.
 - `build_info` writes `o11y.build.modified` as a boolean, and not at all for a blank or other value.
+- `pp` printed the fields of a Struct that includes `Redact::Fields` in the clear, because `pp` prints a Struct member by member and does not call `inspect`. `Redact::Fields`, `Redact::Secret` and `Redact::Masked` define `pretty_print`.
+- A log attribute holding a list of several kinds, or a list with a `nil`, was refused by the OpenTelemetry SDK, which then stopped checking the record's remaining attributes. Such a list is written as strings.
+- An attribute group that flattens to `event.name`, such as `"event" => { "name" => ... }`, replaced an event's name on OTLP.
+- A block scalar whose header follows a tag or an anchor, as in `brief: !!str |`, was read as quoted text, so its content could be refused for an escape.
+- `Detached::Carrier` trims only a space or a tab around a baggage member, so a member with a newline is dropped, and refuses a bad escape in a repeated field.
+- `OTEL_BSP_MAX_QUEUE_SIZE` or `OTEL_BLRP_MAX_QUEUE_SIZE` below the batch size failed the start with a bare `ArgumentError`. The batch size is capped at the queue size. An export timeout that is not finite is ignored.
+- One injected span processor that raises no longer keeps the others from seeing the span. An `Interrupt` while the globals are installed puts back the ones already replaced.
 
 ### Added
 

@@ -45,6 +45,7 @@ module Libo11y
         end
         @log_exporter = OpenTelemetry::SDK::Logs::Export::InMemoryLogRecordExporter.new
         @console_io = StringIO.new
+        @console_enabled = extra_opts.fetch(:console_enabled, true)
 
         @telemetry = Libo11y.init(
           service_name: service_name,
@@ -120,7 +121,8 @@ module Libo11y
         true
       end
 
-      # Assert at least one log record shares trace_id and span_id with a finished span.
+      # Asserts that an OTLP log record shares its trace_id and span_id with a
+      # finished span, and a console record too when the console is on.
       def assert_correlated!
         span_pairs = spans.map { |s| [s.hex_trace_id, s.hex_span_id] }
         raise AssertionError, "no finished spans recorded" if span_pairs.empty?
@@ -128,7 +130,8 @@ module Libo11y
         matched_log = logs.any? { |lr| span_pairs.include?([hex(lr.trace_id), hex(lr.span_id)]) }
         raise AssertionError, "no OTLP log record correlated with any recorded span" unless matched_log
 
-        matched_console = console_records.any? do |rec|
+        # A recorder whose console is off has no console records to match.
+        matched_console = !@console_enabled || console_records.any? do |rec|
           span_pairs.include?([rec["trace_id"], rec["span_id"]])
         end
         raise AssertionError, "no console log record correlated with any recorded span" unless matched_console

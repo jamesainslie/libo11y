@@ -75,11 +75,15 @@ module Libo11y
           end
       end
 
+      # The batch size is capped at the queue size, as the OpenTelemetry
+      # SDKs of other languages cap it. The Ruby processors raise for a
+      # batch larger than the queue.
       def batch_settings(prefix, schedule_delay:)
+        queue = Env.parse_int(@env, "OTEL_#{prefix}_MAX_QUEUE_SIZE", 2048)
         {
           schedule_delay: Env.parse_int(@env, "OTEL_#{prefix}_SCHEDULE_DELAY", schedule_delay),
-          max_queue_size: Env.parse_int(@env, "OTEL_#{prefix}_MAX_QUEUE_SIZE", 2048),
-          max_export_batch_size: Env.parse_int(@env, "OTEL_#{prefix}_MAX_EXPORT_BATCH_SIZE", 512),
+          max_queue_size: queue,
+          max_export_batch_size: [Env.parse_int(@env, "OTEL_#{prefix}_MAX_EXPORT_BATCH_SIZE", 512), queue].min,
           exporter_timeout: Env.parse_int(@env, "OTEL_#{prefix}_EXPORT_TIMEOUT", 30_000),
           start_thread_on_boot: Env.start_thread_on_boot?(@env, "OTEL_RUBY_#{prefix}_START_THREAD_ON_BOOT")
         }

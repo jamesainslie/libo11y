@@ -105,6 +105,18 @@ module Libo11y
       shutdown_by(monotonic + secs, secs)
     end
 
+    # The seconds a shutdown or a flush may take. nil and a timeout that is
+    # not positive give the shutdown_timeout option.
+    #
+    # @api private
+    # @raise [ArgumentError] for a timeout that is not a finite number
+    def resolve_timeout(timeout)
+      return @shutdown_timeout if timeout.nil?
+
+      secs = Telemetry.seconds(timeout, "timeout")
+      secs.positive? ? secs : @shutdown_timeout
+    end
+
     # Shuts down by a point on the monotonic clock that the caller has
     # already set, as Libo11y.shutdown_on_signals does after before_shutdown
     # has used part of the time. secs is the whole allowance, for messages.
@@ -176,15 +188,6 @@ module Libo11y
 
     def monotonic
       Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    end
-
-    # The seconds a shutdown or a flush may take. nil and a timeout that is
-    # not positive give the shutdown_timeout option.
-    def resolve_timeout(timeout)
-      return @shutdown_timeout if timeout.nil?
-
-      secs = Telemetry.seconds(timeout, "timeout")
-      secs.positive? ? secs : @shutdown_timeout
     end
 
     # The providers get the time up to the deadline less a reserve, so the
@@ -399,14 +402,16 @@ module Libo11y
         }
         @global_mutex.synchronize do
           previous = {}
+          installed = false
           begin
             GLOBALS.each do |name|
               previous[name] = OpenTelemetry.public_send(name)
               OpenTelemetry.public_send(:"#{name}=", ours.fetch(name))
             end
-          rescue StandardError
-            previous.each { |name, value| restore_global(name, value) }
-            raise
+            installed = true
+          ensure
+            # In an ensure, so an Interrupt puts them back as an error does.
+            previous.each { |name, value| restore_global(name, value) } unless installed
           end
           @global_state = :active
         end

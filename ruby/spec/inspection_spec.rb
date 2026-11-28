@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "pp"
 
 # Ruby prints an object's instance variables when it is inspected, which is
 # what an error message, a debugger or a stray log line does.
@@ -61,5 +62,25 @@ RSpec.describe "What inspecting libo11y's objects shows" do
     violations = reader.metric_snapshots.find { |m| m.name == Libo11y::Spec::METRIC_SCHEMA_VIOLATIONS }
     expect(violations.data_points.map { |dp| [dp.attributes["o11y.signal"], dp.value] }).to eq([["traces", 1]])
     tel.shutdown
+  end
+end
+
+RSpec.describe "Pretty printing a redacted value" do
+  it "never prints what inspect hides" do
+    account = Struct.new(:id, :ssn, :token) do
+      include Libo11y::Redact::Fields
+
+      redact_field :ssn, :mask
+      redact_field :token, :secret
+    end
+    printed = [
+      account.new(1, "placeholder-ssn", "placeholder-token"),
+      Libo11y::Redact::Secret.new("placeholder-token"),
+      Libo11y::Redact::Masked.new("placeholder-ssn"),
+      { "nested" => [account.new(2, "placeholder-ssn", "placeholder-token")] }
+    ].map { |value| PP.pp(value, +"") }.join
+
+    expect(printed).not_to include("placeholder")
+    expect(printed).to include("id=1")
   end
 end

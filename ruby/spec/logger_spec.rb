@@ -147,6 +147,24 @@ RSpec.describe "The libo11y logger as a Logger" do
     end
   end
 
+  it "writes a list OpenTelemetry would refuse as strings, and keeps the attributes beside it" do
+    Libo11y::Testing.start_recorder do |rec|
+      rec.telemetry.logger.info("lists", { "mixed" => [1, "a"], "gap" => [1, nil, 2.5], "flags" => [true, false], "after" => "kept" })
+
+      expect(rec.logs.first.attributes).to eq("mixed" => %w[1 a], "gap" => ["1", "", "2.5"], "flags" => [true, false], "after" => "kept")
+    end
+  end
+
+  it "keeps an event's name on OTLP when an attribute group flattens to event.name" do
+    Libo11y::Testing.start_recorder do |rec|
+      rec.telemetry.event("app.started", { "event" => { "name" => "spoofed", "kind" => "boot" } })
+
+      record = rec.logs.first
+      expect(record.event_name).to eq("app.started")
+      expect(record.attributes).to eq("event.kind" => "boot", "event.name" => "app.started")
+    end
+  end
+
   it "keeps an event's name whatever the attribute replacer does with event.name" do
     replacers = {
       "drops" => ->(_groups, key, value) { key == "event.name" ? nil : [key, value] },

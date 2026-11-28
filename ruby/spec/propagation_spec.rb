@@ -80,6 +80,16 @@ RSpec.describe "Propagation beyond a request" do
       expect(with_baggage(many.join(","))).to eq(many.first(64).join(","))
     end
 
+    it "trims only a space or a tab around a baggage member, so a control character makes it invalid" do
+      expect(with_baggage("a=1\n,b=2")).to eq("b=2")
+      expect(with_baggage(" a = 1 ,\tb=2\t")).to eq(" a = 1 ,\tb=2\t")
+    end
+
+    it "refuses a bad escape in a repeated field, although the first value is the one used" do
+      expect { carrier("traceparent=#{traceparent}&traceparent=%zz") }.to raise_error(Libo11y::InvalidCarrier, /invalid URL escape/)
+      expect(carrier("traceparent=#{traceparent}&baggage=a%3D1&baggage=b%3D2").baggage).to eq("a=1")
+    end
+
     it "drops a member whose value or properties are not W3C baggage" do
       expect(with_baggage("a=1;ttl=5;secure,b=2;bad prop,c=3;=x,d=%zz,e=5")).to eq("a=1;ttl=5;secure,e=5")
     end

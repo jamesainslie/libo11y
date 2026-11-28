@@ -104,9 +104,16 @@ RSpec.describe "Deadlines and global installation" do
     it "refuses a timeout that is not a finite number before it waits" do
       tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
 
-      ["soon", Float::INFINITY, Float::NAN].each do |timeout|
+      ["soon", false, Float::INFINITY, Float::NAN].each do |timeout|
         expect { Libo11y.shutdown_on_signals(tel, timeout: timeout) }.to raise_error(ArgumentError, /timeout/), timeout.inspect
       end
+      tel.shutdown
+    end
+
+    it "refuses an empty list of signals, which it would wait on for ever" do
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+
+      expect { Libo11y.shutdown_on_signals(tel, signals: []) }.to raise_error(ArgumentError, /signals/)
       tel.shutdown
     end
 

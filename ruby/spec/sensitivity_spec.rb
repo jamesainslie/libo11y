@@ -319,3 +319,48 @@ RSpec.describe "Sensitivity classification on every signal" do
     end
   end
 end
+
+RSpec.describe "Injected span processors" do
+  let(:failing) do
+    Class.new do
+      def on_start(*) = raise("start failed")
+      def on_finish(*) = raise("finish failed")
+      def force_flush(**) = raise("flush failed")
+      def shutdown(**) = raise("shutdown failed")
+    end.new
+  end
+  let(:recording) do
+    Class.new do
+      attr_reader :started, :finished
+
+      def initialize
+        @started = []
+        @finished = []
+      end
+
+      def on_start(span, _context) = @started << span.name
+      def on_finish(span) = @finished << span.name
+      def force_flush(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+      def shutdown(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+    end.new
+  end
+
+  it "are isolated from one another, as the SDK isolates its processors" do
+    errors = []
+    previous = OpenTelemetry.error_handler
+    OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+    begin
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                         span_processors: [failing, recording])
+      tel.tracer("t").in_span("work") { nil }
+
+      expect(recording.started).to eq(["work"])
+      expect(recording.finished).to eq(["work"])
+      expect(tel.force_flush(timeout: 1)).to be(false)
+      expect(tel.shutdown(timeout: 1).errors.keys).to eq([:traces])
+      expect(errors).to include("start failed", "finish failed")
+    ensure
+      OpenTelemetry.error_handler = previous
+    end
+  end
+end

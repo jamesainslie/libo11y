@@ -59,6 +59,11 @@ module Libo11y
         REDACTED.inspect
       end
 
+      # pp prints a Struct member by member unless the class says otherwise.
+      def pretty_print(printer)
+        printer.text(inspect)
+      end
+
       def to_json(*)
         REDACTED.to_json(*)
       end
@@ -89,6 +94,11 @@ module Libo11y
 
       def inspect
         to_s.inspect
+      end
+
+      # pp prints a Struct member by member unless the class says otherwise.
+      def pretty_print(printer)
+        printer.text(inspect)
       end
 
       def to_json(*)
@@ -154,6 +164,11 @@ module Libo11y
 
       def inspect
         "#<#{self.class.name || "struct"} #{redacted_hash.map { |k, v| "#{k}=#{v.inspect}" }.join(" ")}>"
+      end
+
+      # pp prints a Struct member by member unless the class says otherwise.
+      def pretty_print(printer)
+        printer.text(inspect)
       end
 
       def to_json(*)

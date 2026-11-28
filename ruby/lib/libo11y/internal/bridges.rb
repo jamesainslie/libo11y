@@ -171,20 +171,37 @@ module Libo11y
         end
 
         def on_start(span, parent_context)
-          @processors.each { |processor| processor.on_start(span, parent_context) }
+          each_processor("on_start") { |processor| processor.on_start(span, parent_context) }
         end
 
         def on_finish(span)
           finished = FinishedSpan.new(PolicySpanExporter.redact_span_data(span.to_span_data, @policy), span.context)
-          @processors.each { |processor| processor.on_finish(finished) }
+          each_processor("on_finish") { |processor| processor.on_finish(finished) }
         end
 
         def force_flush(timeout: nil)
-          @processors.map { |processor| processor.force_flush(timeout: timeout) }.grep(Integer).max || OpenTelemetry::SDK::Trace::Export::SUCCESS
+          worst(each_processor("force_flush") { |processor| processor.force_flush(timeout: timeout) })
         end
 
         def shutdown(timeout: nil)
-          @processors.map { |processor| processor.shutdown(timeout: timeout) }.grep(Integer).max || OpenTelemetry::SDK::Trace::Export::SUCCESS
+          worst(each_processor("shutdown") { |processor| processor.shutdown(timeout: timeout) })
+        end
+
+        private
+
+        # Calls the block for every processor. One that raises does not keep
+        # the others from running, as in the SDK's tracer provider.
+        def each_processor(action)
+          @processors.map do |processor|
+            yield processor
+          rescue StandardError => e
+            OpenTelemetry.handle_error(exception: e, message: "libo11y: span processor #{processor.class} raised in #{action}")
+            OpenTelemetry::SDK::Trace::Export::FAILURE
+          end
+        end
+
+        def worst(results)
+          results.grep(Integer).max || OpenTelemetry::SDK::Trace::Export::SUCCESS
         end
       end
 
@@ -475,7 +492,19 @@ module Libo11y
         exporter
       end
 
+      # Builds an OTLP exporter. A certificate or key file that cannot be
+      # read or parsed is reported as an exporter error that names the signal.
+      def otlp_exporter(signal)
+        yield
+      rescue SystemCallError, IOError, OpenSSL::OpenSSLError => e
+        raise ExporterError, "o11y: #{signal} exporter: #{e.message}"
+      end
+
       def build_otlp_trace_exporter(env_map)
+        otlp_exporter(:traces) { new_otlp_trace_exporter(env_map) }
+      end
+
+      def new_otlp_trace_exporter(env_map)
         Env.parse_protocol(env_map, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
         tls = Env.signal_tls(env_map, "OTEL_EXPORTER_OTLP_TRACES")
         exporter = OpenTelemetry::Exporter::OTLP::Exporter.new(
@@ -490,6 +519,10 @@ module Libo11y
       end
 
       def build_otlp_metric_exporter(env_map)
+        otlp_exporter(:metrics) { new_otlp_metric_exporter(env_map) }
+      end
+
+      def new_otlp_metric_exporter(env_map)
         Env.parse_protocol(env_map, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
         tls = Env.signal_tls(env_map, "OTEL_EXPORTER_OTLP_METRICS")
         exporter = OpenTelemetry::Exporter::OTLP::Metrics::MetricsExporter.new(
@@ -504,6 +537,10 @@ module Libo11y
       end
 
       def build_otlp_log_exporter(env_map)
+        otlp_exporter(:logs) { new_otlp_log_exporter(env_map) }
+      end
+
+      def new_otlp_log_exporter(env_map)
         Env.parse_protocol(env_map, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL")
         tls = Env.signal_tls(env_map, "OTEL_EXPORTER_OTLP_LOGS")
         exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(

@@ -45,6 +45,17 @@ RSpec.describe Libo11y::Testing::Recorder do
     end
   end
 
+  describe "#assert_correlated!" do
+    it "does not ask for a console record from a recorder whose console is off" do
+      Libo11y::Testing.start_recorder(console_enabled: false) do |rec|
+        traced(rec, "checkout") { rec.telemetry.logger.info("placed") }
+
+        expect(rec.assert_correlated!).to be(true)
+        expect(rec.assert_triangle!).to be(true) if rec.exemplars.any?
+      end
+    end
+  end
+
   describe "#assert_conforms!" do
     it "passes for telemetry with no secret" do
       Libo11y::Testing.start_recorder do |rec|

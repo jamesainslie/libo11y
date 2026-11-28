@@ -14,14 +14,17 @@ module Libo11y
     # still shuts down, and the error is raised afterwards.
     #
     # @param timeout [Numeric, nil] seconds for both steps together. nil
-    #   uses the handle's shutdown_timeout.
-    # @raise [ArgumentError] for a timeout that is not a finite number above
-    #   0, before it waits
+    #   and a timeout that is not positive use the handle's shutdown_timeout.
+    # @raise [ArgumentError] before it waits, for a timeout that is not a
+    #   finite number and for an empty list of signals
     def shutdown_on_signals(telemetry, timeout: nil, signals: %w[INT TERM], before_shutdown: nil)
-      secs = timeout.nil? ? telemetry.shutdown_timeout : Telemetry.seconds(timeout, "timeout")
-      raise ArgumentError, "libo11y: timeout must be more than 0 seconds, got #{timeout.inspect}" unless secs.positive?
+      # The rule of Telemetry#shutdown: nil and a timeout that is not
+      # positive give the handle's shutdown_timeout.
+      secs = telemetry.resolve_timeout(timeout)
+      names = distinct(Array(signals))
+      raise ArgumentError, "libo11y: signals must name at least one signal" if names.empty?
 
-      wait_for_signal(distinct(signals))
+      wait_for_signal(names)
 
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + secs
       error = run_before_shutdown(before_shutdown, secs)

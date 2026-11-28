@@ -247,9 +247,14 @@ module Libo11y
 
       def emit_otel(record, raise_on_sink_error:)
         attributes = flatten_for_otel(record[:attributes])
-        # Over the attribute count limit the SDK drops the oldest entries, so
-        # the event's name goes last.
-        attributes[Spec::EVENT_NAME_KEY] = attributes.delete(Spec::EVENT_NAME_KEY) if attributes.key?(Spec::EVENT_NAME_KEY)
+        name = record[:event_name]
+        if name && !name.empty?
+          # Written after flattening, so a group that flattens to event.name
+          # cannot replace it, and last, because over the attribute count
+          # limit the SDK drops the oldest entries.
+          attributes.delete(Spec::EVENT_NAME_KEY)
+          attributes[Spec::EVENT_NAME_KEY] = name
+        end
         @otel_logger.on_emit(
           **record.slice(:timestamp, :observed_timestamp, :severity_number, :severity_text, :body, :event_name),
           attributes: attributes,
@@ -259,13 +264,26 @@ module Libo11y
         raise if raise_on_sink_error
       end
 
+      # A list as an OpenTelemetry attribute value: strings, numbers or
+      # booleans, all of one kind. A member that is a Hash or a list becomes
+      # JSON, and a list of several kinds, or with a nil, becomes strings.
+      # The SDK refuses any other list and then stops checking the record's
+      # remaining attributes.
+      def otel_list(list)
+        members = list.map { |el| el.is_a?(Hash) || el.is_a?(Array) ? JSON.generate(json_safe(el)) : el }
+        one_kind = [[String], [Integer, Float], [TrueClass, FalseClass]].any? do |kinds|
+          members.all? { |member| kinds.any? { |kind| member.is_a?(kind) } }
+        end
+        one_kind ? members : members.map(&:to_s)
+      end
+
       def flatten_for_otel(hash, prefix = nil, out = {})
         hash.each do |k, v|
           full = prefix ? "#{prefix}.#{k}" : k.to_s
           if v.is_a?(Hash)
             flatten_for_otel(v, full, out)
           elsif v.is_a?(Array)
-            out[full] = v.map { |el| el.is_a?(Hash) || el.is_a?(Array) ? JSON.generate(json_safe(el)) : el }
+            out[full] = otel_list(v)
           elsif v.is_a?(String) || v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(TrueClass) || v.is_a?(FalseClass)
             out[full] = v
           elsif !v.nil?

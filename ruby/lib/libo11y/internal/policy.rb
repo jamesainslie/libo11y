@@ -91,7 +91,12 @@ module Libo11y
 
       def initialize(pii_mode: PIIMode::DROP, pii_hash_key: nil, app_classes: nil, recorder: nil)
         mode = pii_mode.is_a?(Symbol) ? pii_mode : pii_mode.to_s.to_sym
-        raise Error, "o11y: invalid pii_mode #{pii_mode.inspect}" unless PIIMode::ALL.include?(mode)
+        raise ArgumentError, "libo11y: pii_mode must be one of #{PIIMode::ALL.join(", ")}, got #{pii_mode.inspect}" unless PIIMode::ALL.include?(mode)
+        # The class and not the value, which is a secret.
+        unless pii_hash_key.nil? || pii_hash_key.is_a?(String)
+          raise ArgumentError,
+                "libo11y: pii_hash_key must be a String, got #{pii_hash_key.class}"
+        end
 
         key_bytes = pii_hash_key.nil? ? "".b : pii_hash_key.b
         raise PIIHashKey if mode == PIIMode::HASH && key_bytes.bytesize < PII::MIN_PII_HASH_KEY_LEN
