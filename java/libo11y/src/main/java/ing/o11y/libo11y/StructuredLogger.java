@@ -40,7 +40,8 @@ public final class StructuredLogger {
     private static final Set<String> RESERVED_KEYS = Set.of("trace_id", "span_id");
 
     /** Top-level console keys the console line writes itself; a caller attribute never shadows them. */
-    private static final Set<String> CONSOLE_FIELDS = Set.of("time", "level", "msg", "trace_id", "span_id", "trace_flags");
+    private static final Set<String> CONSOLE_FIELDS =
+            Set.of("time", "level", "msg", "trace_id", "span_id", "trace_flags");
 
     private static final java.util.logging.Logger INTERNAL =
             java.util.logging.Logger.getLogger(StructuredLogger.class.getName());
@@ -89,8 +90,17 @@ public final class StructuredLogger {
             @Nullable List<Consumer<LogEntry>> extraSinks,
             @Nullable Map<String, Object> boundAttrs,
             UnaryOperator<Context> classifiedMark) {
-        this(otelLogger, policy, minLevel, consoleEnabled, consoleOutput, attrReplacer, extraSinks, boundAttrs,
-                new AtomicBoolean(), classifiedMark);
+        this(
+                otelLogger,
+                policy,
+                minLevel,
+                consoleEnabled,
+                consoleOutput,
+                attrReplacer,
+                extraSinks,
+                boundAttrs,
+                new AtomicBoolean(),
+                classifiedMark);
     }
 
     private StructuredLogger(
@@ -129,8 +139,16 @@ public final class StructuredLogger {
             merged.putAll(attrs);
         }
         return new StructuredLogger(
-                otelLogger, policy, minLevel, consoleEnabled, consoleOutput, attrReplacer, extraSinks, merged,
-                sinkFailureReported, classifiedMark);
+                otelLogger,
+                policy,
+                minLevel,
+                consoleEnabled,
+                consoleOutput,
+                attrReplacer,
+                extraSinks,
+                merged,
+                sinkFailureReported,
+                classifiedMark);
     }
 
     /**
@@ -144,8 +162,16 @@ public final class StructuredLogger {
         Map<String, Object> merged = new LinkedHashMap<>(boundAttrs);
         merged.put(key, value);
         return new StructuredLogger(
-                otelLogger, policy, minLevel, consoleEnabled, consoleOutput, attrReplacer, extraSinks, merged,
-                sinkFailureReported, classifiedMark);
+                otelLogger,
+                policy,
+                minLevel,
+                consoleEnabled,
+                consoleOutput,
+                attrReplacer,
+                extraSinks,
+                merged,
+                sinkFailureReported,
+                classifiedMark);
     }
 
     /**
@@ -367,8 +393,10 @@ public final class StructuredLogger {
                     consoleOutput.flush();
                 } catch (IOException ex) {
                     if (failOnSinkError) {
-                        throw new O11yException(O11yException.ErrorCode.CANARY_REJECTED,
-                                "console sink rejected startup canary: " + ex.getMessage(), ex);
+                        throw new O11yException(
+                                O11yException.ErrorCode.CANARY_REJECTED,
+                                "console sink rejected startup canary: " + ex.getMessage(),
+                                ex);
                     }
                     reportSinkFailure("console", ex);
                 }
@@ -389,7 +417,8 @@ public final class StructuredLogger {
 
         // 3. OTLP log leg
         if (otelLogger != null && toOtlp) {
-            LogRecordBuilder builder = otelLogger.logRecordBuilder()
+            LogRecordBuilder builder = otelLogger
+                    .logRecordBuilder()
                     .setTimestamp(now)
                     .setSeverity(severity)
                     .setSeverityText(severity.name())
@@ -442,13 +471,21 @@ public final class StructuredLogger {
     /** Puts a homogeneous list of integers, floats or booleans as a typed array, and any other list as strings. */
     private static void putList(AttributesBuilder ab, String key, List<?> list) {
         if (!list.isEmpty() && list.stream().allMatch(StructuredLogger::isIntegral)) {
-            ab.put(AttributeKey.longArrayKey(key), list.stream().map(o -> ((Number) o).longValue()).toList());
+            ab.put(
+                    AttributeKey.longArrayKey(key),
+                    list.stream().map(o -> ((Number) o).longValue()).toList());
         } else if (!list.isEmpty() && list.stream().allMatch(o -> o instanceof Double || o instanceof Float)) {
-            ab.put(AttributeKey.doubleArrayKey(key), list.stream().map(o -> ((Number) o).doubleValue()).toList());
+            ab.put(
+                    AttributeKey.doubleArrayKey(key),
+                    list.stream().map(o -> ((Number) o).doubleValue()).toList());
         } else if (!list.isEmpty() && list.stream().allMatch(o -> o instanceof Boolean)) {
-            ab.put(AttributeKey.booleanArrayKey(key), list.stream().map(o -> (Boolean) o).toList());
+            ab.put(
+                    AttributeKey.booleanArrayKey(key),
+                    list.stream().map(o -> (Boolean) o).toList());
         } else {
-            ab.put(AttributeKey.stringArrayKey(key), list.stream().map(String::valueOf).toList());
+            ab.put(
+                    AttributeKey.stringArrayKey(key),
+                    list.stream().map(String::valueOf).toList());
         }
     }
 

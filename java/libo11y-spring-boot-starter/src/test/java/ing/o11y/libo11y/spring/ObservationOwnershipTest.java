@@ -168,9 +168,12 @@ class ObservationOwnershipTest {
     @SuppressWarnings("ReferenceEquality")
     @Test
     void bootConfiguresTheRegistryLibo11yContributesTo() {
-        assertTrue(CUSTOMIZED.stream().anyMatch(r -> r == observationRegistry),
+        assertTrue(
+                CUSTOMIZED.stream().anyMatch(r -> r == observationRegistry),
                 "Boot's ObservationRegistryCustomizers must apply");
-        assertTrue(Observation.createNotStarted("disabled.lookup", observationRegistry).isNoop(),
+        assertTrue(
+                Observation.createNotStarted("disabled.lookup", observationRegistry)
+                        .isNoop(),
                 "management.observations.enable.* must apply");
     }
 
@@ -178,13 +181,23 @@ class ObservationOwnershipTest {
     void eachObservationHandlerRunsOnce() {
         Observation.createNotStarted("orders.lookup", observationRegistry)
                 .lowCardinalityKeyValue("store", "primary")
-                .observe(() -> { });
+                .observe(() -> {});
 
-        assertEquals(1, recorder.spans().stream().filter(s -> "orders.lookup".equals(s.getName())).count(),
+        assertEquals(
+                1,
+                recorder.spans().stream()
+                        .filter(s -> "orders.lookup".equals(s.getName()))
+                        .count(),
                 "spans: " + recorder.spans());
-        assertEquals(1, recorder.entries().stream().filter(e -> "orders.lookup".equals(e.eventName())).count(),
+        assertEquals(
+                1,
+                recorder.entries().stream()
+                        .filter(e -> "orders.lookup".equals(e.eventName()))
+                        .count(),
                 "the libo11y observation handler must be registered once: " + recorder.entries());
-        assertEquals(1, meterRegistry.get("orders.lookup").timer().count(),
+        assertEquals(
+                1,
+                meterRegistry.get("orders.lookup").timer().count(),
                 "the meter observation handler must be registered once");
     }
 
@@ -192,20 +205,24 @@ class ObservationOwnershipTest {
     void oneServerSpanPerRequest() throws Exception {
         mockMvc.perform(get("/ping")).andExpect(status().isOk());
         assertEquals(1, count(recorder.spans(), SpanKind.SERVER), "spans: " + recorder.spans());
-        assertNull(meterRegistry.find("http.server.requests").timer(),
+        assertNull(
+                meterRegistry.find("http.server.requests").timer(),
                 "libo11y owns HTTP server telemetry, so Spring's server observation must be off");
     }
 
     @Test
     void oneClientSpanPerCall() {
-        String body = restClientBuilder.build().get()
+        String body = restClientBuilder
+                .build()
+                .get()
                 .uri("http://127.0.0.1:" + downstream.getAddress().getPort() + "/downstream")
                 .retrieve()
                 .body(String.class);
         assertEquals("ok", body);
         assertEquals(1, count(recorder.spans(), SpanKind.CLIENT), "spans: " + recorder.spans());
         assertEquals(1, traceparents.size(), "traceparent headers: " + traceparents);
-        assertNull(meterRegistry.find("http.client.requests").timer(),
+        assertNull(
+                meterRegistry.find("http.client.requests").timer(),
                 "libo11y owns HTTP client telemetry, so Spring's client observation must be off");
     }
 
@@ -227,17 +244,26 @@ class ObservationOwnershipTest {
             int port = Integer.parseInt(context.getEnvironment().getProperty("local.server.port", "0"));
             assertTrue(port > 0);
             RestClient client = context.getBean(RestClient.Builder.class).build();
-            assertEquals("pong", client.get().uri("http://127.0.0.1:" + port + "/ping").retrieve().body(String.class));
+            assertEquals(
+                    "pong",
+                    client.get()
+                            .uri("http://127.0.0.1:" + port + "/ping")
+                            .retrieve()
+                            .body(String.class));
 
             // The server observation stops after the response is flushed, so wait for its span.
             long deadline = System.nanoTime() + 10_000_000_000L;
-            while (count(exporters.spans.getFinishedSpanItems(), SpanKind.SERVER) == 0 && System.nanoTime() < deadline) {
+            while (count(exporters.spans.getFinishedSpanItems(), SpanKind.SERVER) == 0
+                    && System.nanoTime() < deadline) {
                 Thread.sleep(10);
             }
             List<SpanData> spans = List.copyOf(exporters.spans.getFinishedSpanItems());
             assertEquals(1, count(spans, SpanKind.SERVER), "spans: " + spans);
             assertEquals(1, count(spans, SpanKind.CLIENT), "spans: " + spans);
-            assertTrue(spans.stream().noneMatch(s -> s.getInstrumentationScopeInfo().getName().startsWith("libo11y.spring")),
+            assertTrue(
+                    spans.stream()
+                            .noneMatch(s ->
+                                    s.getInstrumentationScopeInfo().getName().startsWith("libo11y.spring")),
                     "libo11y's own HTTP instrumentation must be off: " + spans);
             MeterRegistry meters = context.getBean(MeterRegistry.class);
             assertNotNull(meters.find("http.server.requests").timer());

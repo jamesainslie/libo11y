@@ -21,9 +21,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.LoggerFactory;
 import org.slf4j.event.KeyValuePair;
-import org.jspecify.annotations.Nullable;
 import org.slf4j.helpers.MessageFormatter;
 
 /**
@@ -47,12 +47,14 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
     private static final String NAME_PREFIX = "LIBO11Y-";
     /** The logger namespace of the OpenTelemetry SDK, its exporters and its instrumentation. */
     private static final String OTEL_NAMESPACE = "io.opentelemetry";
+
     private static final AtomicLong SEQUENCE = new AtomicLong();
     private static final ThreadLocal<Boolean> APPENDING = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final Set<O11yLogbackAppender> INSTALLED = ConcurrentHashMap.newKeySet();
 
     /** Console appenders detached while any installation owns the console; shared by all of them. */
     private static final Object CONSOLE_LOCK = new Object();
+
     private static List<Appender<ILoggingEvent>> detachedConsoles = List.of(); // guarded by CONSOLE_LOCK
     private static int consoleOwners; // guarded by CONSOLE_LOCK
 
@@ -193,13 +195,7 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
             telemetry.logger().emitLocal(Context.current(), severity, formatMessage(event), attrs);
             return;
         }
-        telemetry.logger().emit(
-                Context.current(),
-                severity,
-                formatMessage(event),
-                null,
-                attrs,
-                false);
+        telemetry.logger().emit(Context.current(), severity, formatMessage(event), null, attrs, false);
     }
 
     /** Reports whether {@code loggerName} is {@code io.opentelemetry} or a logger below it. */

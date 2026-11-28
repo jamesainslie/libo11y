@@ -69,8 +69,7 @@ class MainTest {
     @Test
     void validFilePrintsTheOkLine() throws IOException {
         String path = valid();
-        assertEquals(new Result(0, path + ": ok (1 attribute in namespace lor)\n", ""),
-                run("registry", "check", path));
+        assertEquals(new Result(0, path + ": ok (1 attribute in namespace lor)\n", ""), run("registry", "check", path));
     }
 
     @Test
@@ -82,15 +81,19 @@ class MainTest {
                   lor.user.id: {type: string, sensitivity: internal, cardinality: unbounded}
                   lor.user.tier: {type: string, sensitivity: public, cardinality: bounded}
                 """);
-        assertEquals(new Result(0, path + ": ok (2 attributes in namespace lor)\n", ""),
-                run("registry", "check", path));
+        assertEquals(
+                new Result(0, path + ": ok (2 attributes in namespace lor)\n", ""), run("registry", "check", path));
     }
 
     @Test
     void violationsGoToStdoutAndExitOne() throws IOException {
         String path = invalid();
-        assertEquals(new Result(1, path + ": libo11y_app_namespace_reserved: namespace \"http\" belongs to "
-                + "libo11y, OpenTelemetry, or semconv\n", ""),
+        assertEquals(
+                new Result(
+                        1,
+                        path + ": libo11y_app_namespace_reserved: namespace \"http\" belongs to "
+                                + "libo11y, OpenTelemetry, or semconv\n",
+                        ""),
                 run("registry", "check", path));
     }
 
@@ -107,8 +110,7 @@ class MainTest {
     @Test
     void emptyFileReadsLikeGo() throws IOException {
         String path = write("empty.yaml", "# nothing here\n");
-        assertEquals(new Result(2, "", path + ": application registry is empty\n"),
-                run("registry", "check", path));
+        assertEquals(new Result(2, "", path + ": application registry is empty\n"), run("registry", "check", path));
     }
 
     @Test
@@ -121,23 +123,26 @@ class MainTest {
                 ---
                 x: 1
                 """);
-        assertEquals(new Result(2, "", path + ": parsing application registry: an application registry "
-                + "holds one YAML document, found a second\n"),
+        assertEquals(
+                new Result(
+                        2,
+                        "",
+                        path + ": parsing application registry: an application registry "
+                                + "holds one YAML document, found a second\n"),
                 run("registry", "check", path));
     }
 
     @Test
     void missingFileReadsLikeGo() {
         String path = tmp.resolve("nope.yaml").toString();
-        assertEquals(new Result(2, "", "open " + path + ": no such file or directory\n"),
-                run("registry", "check", path));
+        assertEquals(
+                new Result(2, "", "open " + path + ": no such file or directory\n"), run("registry", "check", path));
     }
 
     @Test
     void directoryReadsLikeGo() {
         String path = tmp.toString();
-        assertEquals(new Result(2, "", "read " + path + ": is a directory\n"),
-                run("registry", "check", path));
+        assertEquals(new Result(2, "", "read " + path + ": is a directory\n"), run("registry", "check", path));
     }
 
     @Test
@@ -185,7 +190,8 @@ class MainTest {
 
     static Stream<String> conformanceCases() {
         try (Stream<Path> files = Files.list(conformanceDir())) {
-            return files.map(p -> p.getFileName().toString())
+            return files
+                    .map(p -> p.getFileName().toString())
                     .filter(n -> n.endsWith(".yaml"))
                     .map(n -> n.substring(0, n.length() - ".yaml".length()))
                     .sorted()
@@ -213,7 +219,9 @@ class MainTest {
         if (want.startsWith("ok ")) {
             String[] parts = want.split(" ", -1);
             String noun = "1".equals(parts[1]) ? "attribute" : "attributes";
-            assertEquals(new Result(0, path + ": ok (" + parts[1] + " " + noun + " in namespace " + parts[2] + ")\n", ""), r);
+            assertEquals(
+                    new Result(0, path + ": ok (" + parts[1] + " " + noun + " in namespace " + parts[2] + ")\n", ""),
+                    r);
         } else if (want.startsWith("parse: ")) {
             assertEquals(2, r.code());
             assertEquals("", r.out());

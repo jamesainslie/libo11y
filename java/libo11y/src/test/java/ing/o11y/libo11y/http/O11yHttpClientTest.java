@@ -76,7 +76,8 @@ class O11yHttpClientTest {
     }
 
     private SpanData onlyClientSpan() {
-        List<SpanData> spans = t.spans().stream().filter(s -> s.getKind() == SpanKind.CLIENT).toList();
+        List<SpanData> spans =
+                t.spans().stream().filter(s -> s.getKind() == SpanKind.CLIENT).toList();
         assertEquals(1, spans.size(), "client spans: " + spans);
         return spans.get(0);
     }
@@ -99,7 +100,9 @@ class O11yHttpClientTest {
     @Test
     void unknownMethodIsOtherWithOriginalOnTheSpanOnly() throws Exception {
         client.send(
-                HttpRequest.newBuilder(uri("/ok")).method("PURGE", HttpRequest.BodyPublishers.noBody()).build(),
+                HttpRequest.newBuilder(uri("/ok"))
+                        .method("PURGE", HttpRequest.BodyPublishers.noBody())
+                        .build(),
                 HttpResponse.BodyHandlers.ofString());
         SpanData span = onlyClientSpan();
         assertEquals("HTTP", span.getName());
@@ -140,8 +143,10 @@ class O11yHttpClientTest {
     @Test
     void exceptionWinsWithItsClassName() {
         server.stop(0);
-        assertThrows(IOException.class, () -> client.send(
-                HttpRequest.newBuilder(uri("/ok")).GET().build(), HttpResponse.BodyHandlers.ofString()));
+        assertThrows(
+                IOException.class,
+                () -> client.send(
+                        HttpRequest.newBuilder(uri("/ok")).GET().build(), HttpResponse.BodyHandlers.ofString()));
         SpanData span = onlyClientSpan();
         assertEquals(StatusCode.ERROR, span.getStatus().getStatusCode());
         String errorType = span.getAttributes().get(ERROR_TYPE);
@@ -171,7 +176,8 @@ class O11yHttpClientTest {
         assertEquals(1, point.getCount());
         assertEquals("503", point.getAttributes().get(ERROR_TYPE));
         assertFalse(point.getExemplars().isEmpty(), "duration should carry the span as exemplar");
-        assertEquals(span.getSpanId(), point.getExemplars().get(0).getSpanContext().getSpanId());
+        assertEquals(
+                span.getSpanId(), point.getExemplars().get(0).getSpanContext().getSpanId());
     }
 
     @Test
@@ -179,7 +185,7 @@ class O11yHttpClientTest {
         HttpResponse<String> response = client.sendAsync(
                         HttpRequest.newBuilder(uri("/ok")).GET().build(),
                         HttpResponse.BodyHandlers.ofString(),
-                        (initiating, push, acceptor) -> { })
+                        (initiating, push, acceptor) -> {})
                 .get(10, TimeUnit.SECONDS);
         assertEquals(200, response.statusCode());
         assertEquals(200L, onlyClientSpan().getAttributes().get(STATUS));
@@ -195,6 +201,8 @@ class O11yHttpClientTest {
         SpanData span = onlyClientSpan();
         assertEquals(StatusCode.ERROR, span.getStatus().getStatusCode());
         assertEquals(ex.getCause().getClass().getName(), span.getAttributes().get(ERROR_TYPE));
-        assertEquals(ex.getCause().getClass().getName(), onlyDurationPoint().getAttributes().get(ERROR_TYPE));
+        assertEquals(
+                ex.getCause().getClass().getName(),
+                onlyDurationPoint().getAttributes().get(ERROR_TYPE));
     }
 }

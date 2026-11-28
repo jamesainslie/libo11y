@@ -42,12 +42,15 @@ class O11yRestClientInterceptorTest {
     }
 
     private void call(String method, HttpStatus status) throws IOException {
-        MockClientHttpRequest request = new MockClientHttpRequest(HttpMethod.valueOf(method), URI.create("http://svc.local/items"));
+        MockClientHttpRequest request =
+                new MockClientHttpRequest(HttpMethod.valueOf(method), URI.create("http://svc.local/items"));
         interceptor.intercept(request, new byte[0], (req, body) -> new MockClientHttpResponse(new byte[0], status));
     }
 
     private SpanData onlyClientSpan() {
-        List<SpanData> spans = recorder.spans().stream().filter(s -> s.getKind() == SpanKind.CLIENT).toList();
+        List<SpanData> spans = recorder.spans().stream()
+                .filter(s -> s.getKind() == SpanKind.CLIENT)
+                .toList();
         assertEquals(1, spans.size(), "client spans: " + spans);
         return spans.get(0);
     }
@@ -94,11 +97,15 @@ class O11yRestClientInterceptorTest {
     @Test
     void exceptionWinsWithItsClassName() {
         MockClientHttpRequest request = new MockClientHttpRequest(HttpMethod.GET, URI.create("http://svc.local/items"));
-        assertThrows(IOException.class, () -> interceptor.intercept(request, new byte[0], (req, body) -> {
-            throw new IOException("refused");
-        }));
-        assertEquals(IOException.class.getName(), onlyClientSpan().getAttributes().get(ERROR_TYPE));
-        assertEquals(IOException.class.getName(), onlyDurationPoint().getAttributes().get(ERROR_TYPE));
+        assertThrows(
+                IOException.class,
+                () -> interceptor.intercept(request, new byte[0], (req, body) -> {
+                    throw new IOException("refused");
+                }));
+        assertEquals(
+                IOException.class.getName(), onlyClientSpan().getAttributes().get(ERROR_TYPE));
+        assertEquals(
+                IOException.class.getName(), onlyDurationPoint().getAttributes().get(ERROR_TYPE));
     }
 
     @Test

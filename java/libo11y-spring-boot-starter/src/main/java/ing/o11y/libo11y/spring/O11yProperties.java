@@ -89,6 +89,7 @@ public class O11yProperties {
 
     /** Whether an observation outside any wide record is emitted as a standalone event. */
     private boolean emitObservationEvents = false;
+
     private final Http http = new Http();
     private final Jdbc jdbc = new Jdbc();
 
@@ -543,8 +544,8 @@ public class O11yProperties {
          * patterns matched against the decoded path within the application (without the context
          * path). Malformed patterns fail startup.
          */
-        private List<String> ignorePaths = new ArrayList<>(List.of(
-                "/actuator/health", "/actuator/health/*", "/healthz", "/readyz"));
+        private List<String> ignorePaths =
+                new ArrayList<>(List.of("/actuator/health", "/actuator/health/*", "/healthz", "/readyz"));
 
         /** Creates the properties at their defaults. */
         public Http() {}

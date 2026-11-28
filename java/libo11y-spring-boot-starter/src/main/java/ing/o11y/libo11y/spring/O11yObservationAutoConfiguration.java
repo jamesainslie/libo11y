@@ -35,8 +35,7 @@ public class O11yObservationAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     public ObservationRegistry libo11yObservationRegistry(
-            ObjectProvider<ObservationPredicate> predicates,
-            ObjectProvider<ObservationHandler<?>> handlers) {
+            ObjectProvider<ObservationPredicate> predicates, ObjectProvider<ObservationHandler<?>> handlers) {
         ObservationRegistry registry = ObservationRegistry.create();
         predicates.orderedStream().forEach(registry.observationConfig()::observationPredicate);
         handlers.orderedStream().forEach(registry.observationConfig()::observationHandler);

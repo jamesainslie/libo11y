@@ -66,9 +66,31 @@ public final class SqlSanitizer {
      * arbitrary text never becomes an attribute value.
      */
     private static final Set<String> OPERATIONS = Set.of(
-            "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "UPSERT", "CREATE", "ALTER", "DROP",
-            "TRUNCATE", "CALL", "EXEC", "EXECUTE", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE",
-            "PRAGMA", "VACUUM", "ANALYZE", "EXPLAIN", "SHOW", "SET");
+            "SELECT",
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "MERGE",
+            "REPLACE",
+            "UPSERT",
+            "CREATE",
+            "ALTER",
+            "DROP",
+            "TRUNCATE",
+            "CALL",
+            "EXEC",
+            "EXECUTE",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT",
+            "RELEASE",
+            "PRAGMA",
+            "VACUUM",
+            "ANALYZE",
+            "EXPLAIN",
+            "SHOW",
+            "SET");
 
     /**
      * The words that put UPDATE inside a clause rather than at the head of an UPDATE statement: FOR
@@ -619,9 +641,8 @@ public final class SqlSanitizer {
             if (!hex && (c == 'e' || c == 'E') && next(s, i) == '\'') {
                 return i;
             }
-            boolean exponentSign = (c == '+' || c == '-')
-                    && (s.charAt(i - 1) == 'e' || s.charAt(i - 1) == 'E')
-                    && isDigit(next(s, i));
+            boolean exponentSign =
+                    (c == '+' || c == '-') && (s.charAt(i - 1) == 'e' || s.charAt(i - 1) == 'E') && isDigit(next(s, i));
             if (!isIdentPart(c) && c != '.' && !exponentSign) {
                 return i;
             }

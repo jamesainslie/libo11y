@@ -18,11 +18,11 @@ public final class HttpSemconv {
      * Bucket boundaries, in seconds, that the semantic conventions advise for
      * {@code http.server.request.duration} and {@code http.client.request.duration}.
      */
-    public static final List<Double> DURATION_BUCKETS = List.of(
-            0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0);
+    public static final List<Double> DURATION_BUCKETS =
+            List.of(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0);
 
-    private static final Set<String> KNOWN_METHODS = Set.of(
-            "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE");
+    private static final Set<String> KNOWN_METHODS =
+            Set.of("CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE");
 
     private HttpSemconv() {}
 

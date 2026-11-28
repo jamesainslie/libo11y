@@ -16,10 +16,10 @@ import io.opentelemetry.context.Scope;
 import java.io.IOException;
 import java.net.URI;
 import java.util.function.Predicate;
+import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpRequest;
 import org.springframework.http.client.ClientHttpRequestExecution;
 import org.springframework.http.client.ClientHttpRequestInterceptor;
-import org.jspecify.annotations.Nullable;
 import org.springframework.http.client.ClientHttpResponse;
 
 /**
@@ -70,7 +70,8 @@ public final class O11yRestClientInterceptor implements ClientHttpRequestInterce
             Telemetry telemetry, @Nullable Predicate<URI> propagatePredicate, @Nullable String peerService) {
         this.telemetry = telemetry;
         this.tracer = telemetry.tracer("libo11y.spring.restclient");
-        this.duration = telemetry.meter("libo11y.spring.restclient")
+        this.duration = telemetry
+                .meter("libo11y.spring.restclient")
                 .histogramBuilder("http.client.request.duration")
                 .setDescription("Duration of HTTP client requests.")
                 .setUnit("s")
@@ -81,10 +82,8 @@ public final class O11yRestClientInterceptor implements ClientHttpRequestInterce
     }
 
     @Override
-    public ClientHttpResponse intercept(
-            HttpRequest request,
-            byte[] body,
-            ClientHttpRequestExecution execution) throws IOException {
+    public ClientHttpResponse intercept(HttpRequest request, byte[] body, ClientHttpRequestExecution execution)
+            throws IOException {
         URI uri = request.getURI();
         HttpSemconv.Method method = HttpSemconv.method(request.getMethod().name());
         String sanitizedUrl = EndpointSanitizer.sanitize(uri.toString());
@@ -119,10 +118,10 @@ public final class O11yRestClientInterceptor implements ClientHttpRequestInterce
 
         try (Scope ignored = span.makeCurrent()) {
             if (propagatePredicate.test(uri)) {
-                telemetry.propagators().getTextMapPropagator().inject(
-                        Context.current(),
-                        request.getHeaders(),
-                        (headers, key, value) -> {
+                telemetry
+                        .propagators()
+                        .getTextMapPropagator()
+                        .inject(Context.current(), request.getHeaders(), (headers, key, value) -> {
                             if (headers != null && key != null && value != null) {
                                 headers.set(key, value);
                             }

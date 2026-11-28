@@ -99,8 +99,7 @@ class PathMatcherTest {
     @Test
     void validateAllNamesTheFirstMalformedPattern() {
         IllegalArgumentException ex = assertThrows(
-                IllegalArgumentException.class,
-                () -> PathMatcher.validateAll(List.of("/healthz", "/debug/[", "/x")));
+                IllegalArgumentException.class, () -> PathMatcher.validateAll(List.of("/healthz", "/debug/[", "/x")));
         assertTrue(ex.getMessage().contains("/debug/["), ex.getMessage());
         PathMatcher.validateAll(List.of("/healthz", "/debug/*"));
     }

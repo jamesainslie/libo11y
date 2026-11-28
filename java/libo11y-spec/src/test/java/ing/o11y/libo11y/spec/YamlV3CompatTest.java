@@ -31,49 +31,61 @@ class YamlV3CompatTest {
 
     static Stream<Arguments> accepted() {
         return Stream.of(
-                Arguments.of("plain scalar holding a quote and a slash escape",
+                Arguments.of(
+                        "plain scalar holding a quote and a slash escape",
                         "    brief: see \"a\\/b\" here",
                         "lor.user.id brief=see \"a\\/b\" here values=[]"),
-                Arguments.of("plain scalar holding an apostrophe, then a quote",
+                Arguments.of(
+                        "plain scalar holding an apostrophe, then a quote",
                         "    brief: don't \"a\\/b\"",
                         "lor.user.id brief=don't \"a\\/b\" values=[]"),
-                Arguments.of("literal block scalar holding a quote",
+                Arguments.of(
+                        "literal block scalar holding a quote",
                         "    brief: |\n      say \"a\\/b\"",
                         "lor.user.id brief=say \"a\\/b\"\n values=[]"),
-                Arguments.of("folded block scalar with the slash on a later line",
+                Arguments.of(
+                        "folded block scalar with the slash on a later line",
                         "    brief: >\n      say \"x\n      a\\/b\"",
                         "lor.user.id brief=say \"x a\\/b\"\n values=[]"),
-                Arguments.of("plain scalar continuation line starting with a quote",
+                Arguments.of(
+                        "plain scalar continuation line starting with a quote",
                         "    brief: foo\n      \"a\\/b\" bar",
                         "lor.user.id brief=foo \"a\\/b\" bar values=[]"),
-                Arguments.of("plain scalar holding a backslash apostrophe",
+                Arguments.of(
+                        "plain scalar holding a backslash apostrophe",
                         "    brief: it\\'s",
                         "lor.user.id brief=it\\'s values=[]"),
-                Arguments.of("comment holding a quote and a slash escape",
+                Arguments.of(
+                        "comment holding a quote and a slash escape",
                         "    brief: x # \"a\\/b\"",
                         "lor.user.id brief=x values=[]"),
-                Arguments.of("single-quoted scalar holding a quote",
+                Arguments.of(
+                        "single-quoted scalar holding a quote",
                         "    brief: 'say \"a\\/b\"'",
                         "lor.user.id brief=say \"a\\/b\" values=[]"),
-                Arguments.of("double-quoted escaped backslash before an apostrophe",
+                Arguments.of(
+                        "double-quoted escaped backslash before an apostrophe",
                         "    brief: \"a\\\\'\"",
                         "lor.user.id brief=a\\' values=[]"),
-                Arguments.of("double-quoted apostrophe escapes across lines",
+                Arguments.of(
+                        "double-quoted apostrophe escapes across lines",
                         "    brief: \"it\\'s\n      and it\\'s\"",
                         "lor.user.id brief=it's and it's values=[]"),
-                Arguments.of("literal block with a quote, then a real apostrophe escape",
+                Arguments.of(
+                        "literal block with a quote, then a real apostrophe escape",
                         "    brief: |\n      it\\'s \"x\n" + ROLE_PREFIX + "[\"it\\'s\"]}",
                         "lor.user.id brief=it\\'s \"x\n values=[]\nlor.user.role brief= values=[it's]"),
-                Arguments.of("single-quoted scalar ending in a backslash, then an apostrophe escape",
+                Arguments.of(
+                        "single-quoted scalar ending in a backslash, then an apostrophe escape",
                         ROLE_PREFIX + "['a\\', \"it\\'s\"]}",
                         "lor.user.id brief= values=[]\nlor.user.role brief= values=[a\\, it's]"),
-                Arguments.of("astral characters before plain and double-quoted apostrophe escapes",
+                Arguments.of(
+                        "astral characters before plain and double-quoted apostrophe escapes",
                         "    brief: \uD83D\uDE00\uD83D\uDE00 it\\'s\n" + ROLE_PREFIX + "[\"\uD83D\uDE00 it\\'s\"]}",
                         "lor.user.id brief=\uD83D\uDE00\uD83D\uDE00 it\\'s values=[]\n"
                                 + "lor.user.role brief= values=[\uD83D\uDE00 it's]"),
-                Arguments.of("astral escape",
-                        "    brief: \"\\U0001F600\"",
-                        "lor.user.id brief=\uD83D\uDE00 values=[]"));
+                Arguments.of(
+                        "astral escape", "    brief: \"\\U0001F600\"", "lor.user.id brief=\uD83D\uDE00 values=[]"));
     }
 
     static Stream<Arguments> rejected() {
@@ -97,8 +109,10 @@ class YamlV3CompatTest {
 
     private static String describe(AppRegistryValidator.AppRegistry reg) {
         List<String> lines = new ArrayList<>();
-        for (Map.Entry<String, AppRegistryValidator.AppRegistryAttribute> e : reg.attributes().entrySet()) {
-            lines.add(e.getKey() + " brief=" + e.getValue().brief() + " values=" + e.getValue().values());
+        for (Map.Entry<String, AppRegistryValidator.AppRegistryAttribute> e :
+                reg.attributes().entrySet()) {
+            lines.add(e.getKey() + " brief=" + e.getValue().brief() + " values="
+                    + e.getValue().values());
         }
         lines.sort(null);
         return String.join("\n", lines);
@@ -128,8 +142,7 @@ class YamlV3CompatTest {
             return;
         }
         AppRegistryValidator.AppRegistryParseException ex = assertThrows(
-                AppRegistryValidator.AppRegistryParseException.class,
-                () -> AppRegistryValidator.parse(text));
+                AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(text));
         assertEquals("syntax", ex.kind());
     }
 }

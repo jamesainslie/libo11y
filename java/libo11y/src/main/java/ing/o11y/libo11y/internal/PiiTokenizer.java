@@ -156,7 +156,11 @@ public final class PiiTokenizer {
                 continue;
             }
             if (best == null
-                    || candidate.subtract(exact).abs().compareTo(best.subtract(exact).abs()) < 0) {
+                    || candidate
+                                    .subtract(exact)
+                                    .abs()
+                                    .compareTo(best.subtract(exact).abs())
+                            < 0) {
                 best = candidate;
             }
         }
@@ -247,7 +251,10 @@ public final class PiiTokenizer {
         if (value instanceof Boolean b) {
             return b ? "true" : "false";
         }
-        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long
+        if (value instanceof Byte
+                || value instanceof Short
+                || value instanceof Integer
+                || value instanceof Long
                 || value instanceof BigInteger) {
             return value.toString();
         }

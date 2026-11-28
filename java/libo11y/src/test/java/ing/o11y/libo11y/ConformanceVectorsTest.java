@@ -38,8 +38,7 @@ class ConformanceVectorsTest {
     @Test
     void instanceIdMatchesAllSharedVectors() throws IOException {
         JsonNode root = MAPPER.readTree(Files.readString(
-                conformanceDir().resolve("vectors").resolve("instance-id.json"),
-                StandardCharsets.UTF_8));
+                conformanceDir().resolve("vectors").resolve("instance-id.json"), StandardCharsets.UTF_8));
         assertTrue(root.isArray() && root.size() > 0);
         for (JsonNode v : root) {
             String podUid = v.get("k8s_pod_uid").asString("");
@@ -53,8 +52,7 @@ class ConformanceVectorsTest {
     @Test
     void endpointSanitizeMatchesAllSharedVectors() throws IOException {
         JsonNode root = MAPPER.readTree(Files.readString(
-                conformanceDir().resolve("vectors").resolve("endpoint-sanitize.json"),
-                StandardCharsets.UTF_8));
+                conformanceDir().resolve("vectors").resolve("endpoint-sanitize.json"), StandardCharsets.UTF_8));
         assertTrue(root.isArray() && root.size() > 0);
         for (JsonNode v : root) {
             String input = v.get("in").asString();
@@ -105,9 +103,8 @@ class ConformanceVectorsTest {
 
     @Test
     void piiHashMatchesAllSharedVectors() throws IOException {
-        JsonNode root = MAPPER.readTree(Files.readString(
-                conformanceDir().resolve("vectors").resolve("pii-hash.json"),
-                StandardCharsets.UTF_8));
+        JsonNode root = MAPPER.readTree(
+                Files.readString(conformanceDir().resolve("vectors").resolve("pii-hash.json"), StandardCharsets.UTF_8));
         byte[] key = HexFormat.of().parseHex(root.get("key_hex").asString());
         JsonNode cases = root.get("cases");
         assertTrue(cases.size() >= 31);

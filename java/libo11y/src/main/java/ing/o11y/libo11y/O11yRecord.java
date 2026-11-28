@@ -145,9 +145,11 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
         if (this == NOOP || key == null || key.isEmpty()) {
             return this;
         }
-        attrs.compute(key, (k, v) -> v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte
-                ? ((Number) v).longValue() + delta
-                : delta);
+        attrs.compute(
+                key,
+                (k, v) -> v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte
+                        ? ((Number) v).longValue() + delta
+                        : delta);
         return this;
     }
 
@@ -163,9 +165,11 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
         if (this == NOOP || key == null || key.isEmpty()) {
             return this;
         }
-        attrs.compute(key, (k, v) -> (v instanceof Double || v instanceof Float) && ((Number) v).doubleValue() >= value
-                ? ((Number) v).doubleValue()
-                : value);
+        attrs.compute(
+                key,
+                (k, v) -> (v instanceof Double || v instanceof Float) && ((Number) v).doubleValue() >= value
+                        ? ((Number) v).doubleValue()
+                        : value);
         return this;
     }
 

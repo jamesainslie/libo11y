@@ -81,8 +81,9 @@ import org.jspecify.annotations.Nullable;
  */
 public final class O11yMeterRegistry extends MeterRegistry implements AutoCloseable {
     /** Seconds buckets the semantic conventions advise for {@code http.server.request.duration}. */
-    private static final List<Double> DEFAULT_SECONDS_BUCKETS = List.of(
-            0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0);
+    private static final List<Double> DEFAULT_SECONDS_BUCKETS =
+            List.of(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0);
+
     private static final TimeUnit BASE_TIME_UNIT = TimeUnit.SECONDS;
     private static final String BASE_TIME_UNIT_SYMBOL = "s";
 
@@ -153,7 +154,8 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     }
 
     @Override
-    protected Timer newTimer(Meter.Id id, DistributionStatisticConfig distributionStatisticConfig, PauseDetector pauseDetector) {
+    protected Timer newTimer(
+            Meter.Id id, DistributionStatisticConfig distributionStatisticConfig, PauseDetector pauseDetector) {
         if (isClosed()) {
             return new NoopTimer(id);
         }
@@ -169,7 +171,8 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     }
 
     @Override
-    protected DistributionSummary newDistributionSummary(Meter.Id id, DistributionStatisticConfig distributionStatisticConfig, double scale) {
+    protected DistributionSummary newDistributionSummary(
+            Meter.Id id, DistributionStatisticConfig distributionStatisticConfig, double scale) {
         if (isClosed()) {
             return new NoopDistributionSummary(id);
         }
@@ -215,12 +218,14 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
             return new NoopGauge(id);
         }
         O11yGauge<T> gauge = new O11yGauge<>(id, obj, valueFunction);
-        gauge.callbacks.add(gaugeCallback(id.getName(), id.getDescription(), id.getBaseUnit(), toAttributes(id), gauge::value));
+        gauge.callbacks.add(
+                gaugeCallback(id.getName(), id.getDescription(), id.getBaseUnit(), toAttributes(id), gauge::value));
         return gauge;
     }
 
     @Override
-    protected <T> TimeGauge newTimeGauge(Meter.Id id, T obj, TimeUnit valueFunctionUnit, ToDoubleFunction<T> valueFunction) {
+    protected <T> TimeGauge newTimeGauge(
+            Meter.Id id, T obj, TimeUnit valueFunctionUnit, ToDoubleFunction<T> valueFunction) {
         if (isClosed()) {
             return new NoopTimeGauge(id);
         }
@@ -256,8 +261,13 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         Attributes attrs = toAttributes(id);
         timer.callbacks.add(longSumCallback(
                 id.getName() + ".count", id.getDescription(), "{invocation}", attrs, true, timer::count));
-        timer.callbacks.add(doubleSumCallback(id.getName() + ".sum", id.getDescription(), BASE_TIME_UNIT_SYMBOL,
-                attrs, true, () -> timer.totalTime(BASE_TIME_UNIT)));
+        timer.callbacks.add(doubleSumCallback(
+                id.getName() + ".sum",
+                id.getDescription(),
+                BASE_TIME_UNIT_SYMBOL,
+                attrs,
+                true,
+                () -> timer.totalTime(BASE_TIME_UNIT)));
         return timer;
     }
 
@@ -270,8 +280,13 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         Attributes attrs = toAttributes(id);
         timer.callbacks.add(longSumCallback(
                 id.getName() + ".active", id.getDescription(), "{tasks}", attrs, false, timer::activeTasks));
-        timer.callbacks.add(doubleSumCallback(id.getName() + ".duration", id.getDescription(), BASE_TIME_UNIT_SYMBOL,
-                attrs, false, () -> timer.duration(BASE_TIME_UNIT)));
+        timer.callbacks.add(doubleSumCallback(
+                id.getName() + ".duration",
+                id.getDescription(),
+                BASE_TIME_UNIT_SYMBOL,
+                attrs,
+                false,
+                () -> timer.duration(BASE_TIME_UNIT)));
         return timer;
     }
 
@@ -302,11 +317,11 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         String name = id.getName() + "." + suffix;
         return switch (statistic) {
             case TOTAL, TOTAL_TIME, COUNT ->
-                    doubleSumCallback(name, id.getDescription(), id.getBaseUnit(), attrs, true, m::getValue);
+                doubleSumCallback(name, id.getDescription(), id.getBaseUnit(), attrs, true, m::getValue);
             case ACTIVE_TASKS ->
-                    doubleSumCallback(name, id.getDescription(), id.getBaseUnit(), attrs, false, m::getValue);
+                doubleSumCallback(name, id.getDescription(), id.getBaseUnit(), attrs, false, m::getValue);
             case DURATION, MAX, VALUE, UNKNOWN ->
-                    gaugeCallback(name, id.getDescription(), id.getBaseUnit(), attrs, m::getValue);
+                gaugeCallback(name, id.getDescription(), id.getBaseUnit(), attrs, m::getValue);
         };
     }
 
@@ -482,7 +497,11 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     private static final class O11yFunctionTimer<T> extends CumulativeFunctionTimer<T> {
         final Callbacks callbacks = new Callbacks();
 
-        O11yFunctionTimer(Meter.Id id, T obj, ToLongFunction<T> countFunction, ToDoubleFunction<T> totalTimeFunction,
+        O11yFunctionTimer(
+                Meter.Id id,
+                T obj,
+                ToLongFunction<T> countFunction,
+                ToDoubleFunction<T> totalTimeFunction,
                 TimeUnit totalTimeFunctionUnit) {
             super(id, obj, countFunction, totalTimeFunction, totalTimeFunctionUnit, BASE_TIME_UNIT);
         }
@@ -552,7 +571,11 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         private final DoubleAdder totalSeconds = new DoubleAdder();
         private final TimeWindowMax max;
 
-        O11yTimer(Meter.Id id, Clock clock, DistributionStatisticConfig config, DoubleHistogram histogram,
+        O11yTimer(
+                Meter.Id id,
+                Clock clock,
+                DistributionStatisticConfig config,
+                DoubleHistogram histogram,
                 Attributes attrs) {
             super(id);
             this.clock = clock;
@@ -638,8 +661,13 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         private final DoubleAdder total = new DoubleAdder();
         private final TimeWindowMax max;
 
-        O11yDistributionSummary(Meter.Id id, Clock clock, DistributionStatisticConfig config,
-                DoubleHistogram histogram, Attributes attrs, double scale) {
+        O11yDistributionSummary(
+                Meter.Id id,
+                Clock clock,
+                DistributionStatisticConfig config,
+                DoubleHistogram histogram,
+                Attributes attrs,
+                double scale) {
             super(id);
             this.histogram = histogram;
             this.attrs = attrs;

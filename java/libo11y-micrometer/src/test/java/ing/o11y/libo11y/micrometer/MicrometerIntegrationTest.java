@@ -51,10 +51,8 @@ class MicrometerIntegrationTest {
                     cardinality: bounded
                 """;
 
-        try (O11yRecorder rec = O11yRecorder.start(b -> b
-                .piiMode(PiiMode.HASH)
-                .piiHashKey(HASH_KEY)
-                .addAppRegistryYaml(appRegYaml, "shop.yaml"))) {
+        try (O11yRecorder rec = O11yRecorder.start(
+                b -> b.piiMode(PiiMode.HASH).piiHashKey(HASH_KEY).addAppRegistryYaml(appRegYaml, "shop.yaml"))) {
             Telemetry t = rec.telemetry();
             try (O11yMeterRegistry registry = new O11yMeterRegistry(t)) {
                 Span span = t.tracer("shop").spanBuilder("checkout.place").startSpan();
@@ -135,12 +133,15 @@ class MicrometerIntegrationTest {
                 // the nested observation must not set its outcome or duration, so the conformance
                 // gate reports exactly that contract and nothing else.
                 AssertionError partialSummary = assertThrows(AssertionError.class, rec::assertConforms);
-                assertEquals(List.of(
+                assertEquals(
+                        List.of(
                                 "event o11y.request.summary: missing required attribute http.request.method",
                                 "event o11y.request.summary: missing required attribute http.response.status_code",
                                 "event o11y.request.summary: missing required attribute o11y.outcome",
                                 "event o11y.request.summary: missing required attribute o11y.duration"),
-                        partialSummary.getMessage().lines()
+                        partialSummary
+                                .getMessage()
+                                .lines()
                                 .filter(l -> l.startsWith("  - "))
                                 .map(l -> l.substring(4))
                                 .toList());

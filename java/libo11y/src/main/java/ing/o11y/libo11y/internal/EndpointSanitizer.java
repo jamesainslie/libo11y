@@ -479,9 +479,8 @@ public final class EndpointSanitizer {
 
     private static void parseAuthority(ParsedUrl url, byte[] authority) {
         int at = lastIndexOf(authority, (byte) '@');
-        url.host = parseHost(
-                url.scheme,
-                at != -1 ? Arrays.copyOfRange(authority, at + 1, authority.length) : authority);
+        url.host =
+                parseHost(url.scheme, at != -1 ? Arrays.copyOfRange(authority, at + 1, authority.length) : authority);
         if (at == -1) {
             return;
         }

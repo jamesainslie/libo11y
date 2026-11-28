@@ -81,8 +81,8 @@ public final class ExportFailures {
             if (count == 1) {
                 return failures.get(0);
             }
-            ExportFailedException all = new ExportFailedException(String.format(
-                    Locale.ROOT, "%d %s exports failed", count, signal));
+            ExportFailedException all =
+                    new ExportFailedException(String.format(Locale.ROOT, "%d %s exports failed", count, signal));
             failures.forEach(all::addSuppressed);
             return all;
         }

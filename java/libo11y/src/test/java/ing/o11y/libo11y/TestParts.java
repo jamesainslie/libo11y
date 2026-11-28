@@ -231,9 +231,10 @@ final class TestParts {
         Set<Long> ids = new HashSet<>();
         for (Thread t : Thread.getAllStackTraces().keySet()) {
             String n = t.getName();
-            if (t.isAlive() && (n.startsWith("BatchSpanProcessor")
-                    || n.startsWith("BatchLogRecordProcessor")
-                    || n.startsWith("PeriodicMetricReader"))) {
+            if (t.isAlive()
+                    && (n.startsWith("BatchSpanProcessor")
+                            || n.startsWith("BatchLogRecordProcessor")
+                            || n.startsWith("PeriodicMetricReader"))) {
                 ids.add(t.threadId());
             }
         }

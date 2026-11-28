@@ -77,7 +77,9 @@ public final class O11yObservationHandler implements ObservationHandler<Observat
             record.setAll(attrs);
             return;
         }
-        if (!emitStandaloneEvent || context.getName() == null || context.getName().isEmpty()) {
+        if (!emitStandaloneEvent
+                || context.getName() == null
+                || context.getName().isEmpty()) {
             return;
         }
         Throwable error = context.getError();

@@ -81,7 +81,8 @@ public final class O11yHttpClient {
         this.delegate = delegate == null ? HttpClient.newHttpClient() : delegate;
         this.telemetry = telemetry;
         this.tracer = telemetry.tracer("libo11y.http.client");
-        this.duration = telemetry.meter("libo11y.http.client")
+        this.duration = telemetry
+                .meter("libo11y.http.client")
                 .histogramBuilder("http.client.request.duration")
                 .setDescription("Duration of HTTP client requests.")
                 .setUnit("s")
@@ -125,8 +126,7 @@ public final class O11yHttpClient {
      * @param handler the response body handler
      * @return the future response
      */
-    public <T> CompletableFuture<HttpResponse<T>> sendAsync(
-            HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+    public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
         return sendAsync(request, handler, null);
     }
 

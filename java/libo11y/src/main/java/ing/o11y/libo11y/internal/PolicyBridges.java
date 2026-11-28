@@ -1,5 +1,6 @@
 package ing.o11y.libo11y.internal;
 
+import com.sun.management.GarbageCollectionNotificationInfo;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -45,7 +46,6 @@ import io.opentelemetry.sdk.trace.data.EventData;
 import io.opentelemetry.sdk.trace.data.LinkData;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
-import com.sun.management.GarbageCollectionNotificationInfo;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
@@ -77,7 +77,8 @@ public final class PolicyBridges {
         List<EventData> redactedEvents = new ArrayList<>(rawEvents.size());
         for (EventData ev : rawEvents) {
             Attributes evAttrs = policy.classifyAttributes(ev.getAttributes(), Spec.Signal.TRACES, true);
-            redactedEvents.add(EventData.create(ev.getEpochNanos(), ev.getName(), evAttrs, ev.getTotalAttributeCount()));
+            redactedEvents.add(
+                    EventData.create(ev.getEpochNanos(), ev.getName(), evAttrs, ev.getTotalAttributeCount()));
         }
 
         List<LinkData> rawLinks = raw.getLinks();
@@ -474,7 +475,8 @@ public final class PolicyBridges {
                         }
 
                         @Override
-                        public ObservableDoubleCounter buildWithCallback(Consumer<ObservableDoubleMeasurement> callback) {
+                        public ObservableDoubleCounter buildWithCallback(
+                                Consumer<ObservableDoubleMeasurement> callback) {
                             return db.buildWithCallback(wrapDoubleCallback(callback));
                         }
 
@@ -572,7 +574,8 @@ public final class PolicyBridges {
                         }
 
                         @Override
-                        public ObservableDoubleUpDownCounter buildWithCallback(Consumer<ObservableDoubleMeasurement> callback) {
+                        public ObservableDoubleUpDownCounter buildWithCallback(
+                                Consumer<ObservableDoubleMeasurement> callback) {
                             return db.buildWithCallback(wrapDoubleCallback(callback));
                         }
 
@@ -844,7 +847,8 @@ public final class PolicyBridges {
                     continue;
                 }
                 NotificationListener listener = (notification, handback) -> {
-                    if (!GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION.equals(notification.getType())
+                    if (!GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION.equals(
+                                    notification.getType())
                             || !(notification.getUserData() instanceof CompositeData data)) {
                         return;
                     }
@@ -898,7 +902,9 @@ public final class PolicyBridges {
                             MemoryUsage usage = pool.getUsage();
                             if (usage != null && usage.getCommitted() >= 0) {
                                 String type = pool.getType() == MemoryType.HEAP ? "heap" : "non_heap";
-                                m.record(usage.getCommitted(), Attributes.of(MEMORY_TYPE, type, POOL_NAME, pool.getName()));
+                                m.record(
+                                        usage.getCommitted(),
+                                        Attributes.of(MEMORY_TYPE, type, POOL_NAME, pool.getName()));
                             }
                         }
                     })::close);

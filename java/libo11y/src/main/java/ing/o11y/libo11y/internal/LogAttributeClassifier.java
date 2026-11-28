@@ -77,7 +77,8 @@ final class LogAttributeClassifier {
     /** Puts the classified form of one top-level attribute and reports whether it differs from the raw one. */
     // Identity on purpose: walk returns the value it was given when nothing changed.
     @SuppressWarnings("ReferenceEquality")
-    private static boolean putClassified(AttributesBuilder out, AttributeKey<?> key, Object value, SensitivityPolicy policy) {
+    private static boolean putClassified(
+            AttributesBuilder out, AttributeKey<?> key, Object value, SensitivityPolicy policy) {
         String name = key.getKey();
         if (isClassified(policy, name)) {
             SensitivityPolicy.Decision d = policy.classifyScalar(name, plain(value, 0), Spec.Signal.LOGS, true);

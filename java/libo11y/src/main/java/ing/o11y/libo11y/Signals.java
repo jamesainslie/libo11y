@@ -36,49 +36,52 @@ public final class Signals {
      */
     public static Thread shutdownOnSignals(
             Telemetry telemetry, @Nullable Duration timeout, @Nullable Runnable beforeShutdown) {
-        Duration budget = (timeout == null || timeout.isNegative() || timeout.isZero())
-                ? DEFAULT_BUDGET
-                : timeout;
+        Duration budget = (timeout == null || timeout.isNegative() || timeout.isZero()) ? DEFAULT_BUDGET : timeout;
         AtomicBoolean ran = new AtomicBoolean(false);
-        Thread hook = new Thread(() -> {
-            if (!ran.compareAndSet(false, true)) {
-                return;
-            }
-            long deadlineNanos = System.nanoTime() + budget.toNanos();
-            AtomicReference<Throwable> callbackFailure = new AtomicReference<>();
-            boolean callbackDone = true;
-            if (beforeShutdown != null) {
-                Thread before = Thread.ofPlatform().daemon().name("libo11y-before-shutdown").start(() -> {
-                    try {
-                        beforeShutdown.run();
-                    } catch (Throwable t) {
-                        callbackFailure.set(t);
+        Thread hook = new Thread(
+                () -> {
+                    if (!ran.compareAndSet(false, true)) {
+                        return;
                     }
-                });
-                try {
-                    TimeUnit.NANOSECONDS.timedJoin(before, budget.toNanos() / 2);
-                    callbackDone = !before.isAlive();
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                    callbackDone = false;
-                }
-            }
-            long remaining = Math.max(1L, deadlineNanos - System.nanoTime());
-            ShutdownReport report = telemetry.shutdown(Duration.ofNanos(remaining));
-            if (!report.isOk()) {
-                telemetry.reportFailure(report);
-            }
-            Throwable failure = callbackFailure.get();
-            if (failure != null) {
-                telemetry.reportProblem("shutdown callback failed: " + failure);
-                if (failure instanceof Error error) {
-                    throw error;
-                }
-            } else if (!callbackDone) {
-                telemetry.reportProblem("shutdown callback did not finish within half the "
-                        + budget.toMillis() + " ms budget; telemetry was shut down without waiting for it");
-            }
-        }, "libo11y-shutdown-hook");
+                    long deadlineNanos = System.nanoTime() + budget.toNanos();
+                    AtomicReference<Throwable> callbackFailure = new AtomicReference<>();
+                    boolean callbackDone = true;
+                    if (beforeShutdown != null) {
+                        Thread before = Thread.ofPlatform()
+                                .daemon()
+                                .name("libo11y-before-shutdown")
+                                .start(() -> {
+                                    try {
+                                        beforeShutdown.run();
+                                    } catch (Throwable t) {
+                                        callbackFailure.set(t);
+                                    }
+                                });
+                        try {
+                            TimeUnit.NANOSECONDS.timedJoin(before, budget.toNanos() / 2);
+                            callbackDone = !before.isAlive();
+                        } catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            callbackDone = false;
+                        }
+                    }
+                    long remaining = Math.max(1L, deadlineNanos - System.nanoTime());
+                    ShutdownReport report = telemetry.shutdown(Duration.ofNanos(remaining));
+                    if (!report.isOk()) {
+                        telemetry.reportFailure(report);
+                    }
+                    Throwable failure = callbackFailure.get();
+                    if (failure != null) {
+                        telemetry.reportProblem("shutdown callback failed: " + failure);
+                        if (failure instanceof Error error) {
+                            throw error;
+                        }
+                    } else if (!callbackDone) {
+                        telemetry.reportProblem("shutdown callback did not finish within half the " + budget.toMillis()
+                                + " ms budget; telemetry was shut down without waiting for it");
+                    }
+                },
+                "libo11y-shutdown-hook");
         Runtime.getRuntime().addShutdownHook(hook);
         return hook;
     }

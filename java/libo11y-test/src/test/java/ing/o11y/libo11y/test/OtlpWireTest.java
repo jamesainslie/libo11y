@@ -74,7 +74,8 @@ class OtlpWireTest {
     }
 
     private static Attributes sensitive() {
-        return Attributes.of(AttributeKey.stringKey(SECRET_KEY), SECRET_VALUE, AttributeKey.stringKey(PII_KEY), PII_VALUE);
+        return Attributes.of(
+                AttributeKey.stringKey(SECRET_KEY), SECRET_VALUE, AttributeKey.stringKey(PII_KEY), PII_VALUE);
     }
 
     @ParameterizedTest(name = "pii mode {0}")
@@ -83,7 +84,9 @@ class OtlpWireTest {
         try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
             Telemetry t = wireTelemetry(receiver, b -> b.piiMode(mode).piiHashKey(HASH_KEY));
             // A logging bridge that is not libo11y's own: it writes straight to the logs API.
-            t.loggerProvider().get("thirdparty.bridge").logRecordBuilder()
+            t.loggerProvider()
+                    .get("thirdparty.bridge")
+                    .logRecordBuilder()
                     .setBody("bridge login")
                     .setAllAttributes(sensitive())
                     .setAttribute(AttributeKey.stringKey("order.id"), "o-1")
@@ -102,7 +105,9 @@ class OtlpWireTest {
                     case KEEP -> assertEquals(Optional.of(PII_VALUE), pii, body);
                 }
             }
-            assertEquals(Optional.of("o-1"), attr(logWithBody(receiver, "bridge login").getAttributesList(), "order.id"));
+            assertEquals(
+                    Optional.of("o-1"),
+                    attr(logWithBody(receiver, "bridge login").getAttributesList(), "order.id"));
             if (mode != PiiMode.KEEP) {
                 receiver.assertNoAttributeValue(PII_VALUE);
             }
@@ -115,13 +120,17 @@ class OtlpWireTest {
     @Test
     void spanAttributesEventsAndLinksAreClassifiedOnTheWire() throws Exception {
         try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
-            Telemetry t = wireTelemetry(receiver, b -> { });
-            io.opentelemetry.api.trace.Span upstream = t.tracer("wire").spanBuilder("upstream").startSpan();
+            Telemetry t = wireTelemetry(receiver, b -> {});
+            io.opentelemetry.api.trace.Span upstream =
+                    t.tracer("wire").spanBuilder("upstream").startSpan();
             upstream.end();
-            io.opentelemetry.api.trace.Span op = t.tracer("wire").spanBuilder("wire.op")
+            io.opentelemetry.api.trace.Span op = t.tracer("wire")
+                    .spanBuilder("wire.op")
                     .setAllAttributes(sensitive())
                     .setAttribute("order.id", "o-1")
-                    .addLink(upstream.getSpanContext(), sensitive().toBuilder().put("link.kind", "follows").build())
+                    .addLink(
+                            upstream.getSpanContext(),
+                            sensitive().toBuilder().put("link.kind", "follows").build())
                     .startSpan();
             op.addEvent("retry", sensitive().toBuilder().put("attempt", "2").build());
             op.end();
@@ -134,7 +143,9 @@ class OtlpWireTest {
             assertEquals("retry", wire.getEvents(0).getName());
             assertEquals(Optional.of("2"), attr(wire.getEvents(0).getAttributesList(), "attempt"));
             assertEquals(1, wire.getLinksCount());
-            assertEquals(upstream.getSpanContext().getTraceId(), OtlpHttpReceiver.hex(wire.getLinks(0).getTraceId()));
+            assertEquals(
+                    upstream.getSpanContext().getTraceId(),
+                    OtlpHttpReceiver.hex(wire.getLinks(0).getTraceId()));
             assertEquals(Optional.of("follows"), attr(wire.getLinks(0).getAttributesList(), "link.kind"));
 
             receiver.assertNoAttributeKey(SECRET_KEY);
@@ -149,12 +160,18 @@ class OtlpWireTest {
         try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
             // Keep only region on the point, so the other measurement attributes become the
             // exemplar's filtered attributes and cross the wire there.
-            Telemetry t = wireTelemetry(receiver, b -> b.addView(
-                    InstrumentSelector.builder().setName("wire.latency").build(),
-                    View.builder().setAttributeFilter(Set.of("region")).build()));
-            io.opentelemetry.api.trace.Span op = t.tracer("wire").spanBuilder("wire.op").startSpan();
+            Telemetry t = wireTelemetry(
+                    receiver,
+                    b -> b.addView(
+                            InstrumentSelector.builder().setName("wire.latency").build(),
+                            View.builder().setAttributeFilter(Set.of("region")).build()));
+            io.opentelemetry.api.trace.Span op =
+                    t.tracer("wire").spanBuilder("wire.op").startSpan();
             try (Scope ignored = op.makeCurrent()) {
-                Attributes measured = sensitive().toBuilder().put("region", "eu").put("order.id", "o-1").build();
+                Attributes measured = sensitive().toBuilder()
+                        .put("region", "eu")
+                        .put("order.id", "o-1")
+                        .build();
                 t.meter("wire").histogramBuilder("wire.latency").build().record(0.25, measured, Context.current());
                 t.meter("wire").counterBuilder("wire.count").build().add(1L, measured, Context.current());
             } finally {
@@ -187,12 +204,17 @@ class OtlpWireTest {
     @Test
     void logRecordsCarryTheTraceAndSpanIdsOfTheirSpanOnTheWire() throws Exception {
         try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
-            Telemetry t = wireTelemetry(receiver, b -> { });
+            Telemetry t = wireTelemetry(receiver, b -> {});
             t.logger().info("outside");
-            io.opentelemetry.api.trace.Span op = t.tracer("wire").spanBuilder("wire.op").startSpan();
+            io.opentelemetry.api.trace.Span op =
+                    t.tracer("wire").spanBuilder("wire.op").startSpan();
             try (Scope ignored = op.makeCurrent()) {
                 t.logger().info("inside");
-                t.loggerProvider().get("thirdparty.bridge").logRecordBuilder().setBody("bridge inside").emit();
+                t.loggerProvider()
+                        .get("thirdparty.bridge")
+                        .logRecordBuilder()
+                        .setBody("bridge inside")
+                        .emit();
             } finally {
                 op.end();
             }

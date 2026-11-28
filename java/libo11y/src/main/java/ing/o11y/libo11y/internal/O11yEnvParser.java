@@ -342,15 +342,18 @@ public final class O11yEnvParser {
         }
 
         private AggregationTemporalitySelector temporality() {
-            String raw = get("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE").trim().toLowerCase(Locale.ROOT);
+            String raw = get("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE")
+                    .trim()
+                    .toLowerCase(Locale.ROOT);
             return switch (raw) {
                 case "", "cumulative" -> AggregationTemporalitySelector.alwaysCumulative();
                 case "delta" -> AggregationTemporalitySelector.deltaPreferred();
                 case "lowmemory" -> AggregationTemporalitySelector.lowMemory();
-                default -> throw new O11yException(
-                        O11yException.ErrorCode.INVALID_OPTION,
-                        "invalid OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: " + raw
-                                + " (supported: cumulative, delta, lowmemory)");
+                default ->
+                    throw new O11yException(
+                            O11yException.ErrorCode.INVALID_OPTION,
+                            "invalid OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: " + raw
+                                    + " (supported: cumulative, delta, lowmemory)");
             };
         }
 
@@ -369,9 +372,10 @@ public final class O11yEnvParser {
                 case "parentbased_always_off" -> Sampler.parentBased(Sampler.alwaysOff());
                 case "traceidratio" -> Sampler.traceIdRatioBased(parseRatio(arg));
                 case "parentbased_traceidratio" -> Sampler.parentBased(Sampler.traceIdRatioBased(parseRatio(arg)));
-                default -> throw new O11yException(
-                        O11yException.ErrorCode.INVALID_OPTION,
-                        "unsupported OTEL_TRACES_SAMPLER: " + samplerName());
+                default ->
+                    throw new O11yException(
+                            O11yException.ErrorCode.INVALID_OPTION,
+                            "unsupported OTEL_TRACES_SAMPLER: " + samplerName());
             };
         }
 
@@ -396,9 +400,9 @@ public final class O11yEnvParser {
                 case "trace_based" -> ExemplarFilterMode.TRACE_BASED;
                 case "always_on" -> ExemplarFilterMode.ALWAYS_ON;
                 case "always_off" -> ExemplarFilterMode.ALWAYS_OFF;
-                default -> throw new O11yException(
-                        O11yException.ErrorCode.INVALID_OPTION,
-                        "invalid OTEL_METRICS_EXEMPLAR_FILTER: " + raw);
+                default ->
+                    throw new O11yException(
+                            O11yException.ErrorCode.INVALID_OPTION, "invalid OTEL_METRICS_EXEMPLAR_FILTER: " + raw);
             };
         }
 
@@ -437,14 +441,19 @@ public final class O11yEnvParser {
          */
         public SpanLimits spanLimits() {
             SpanLimitsBuilder b = SpanLimits.builder();
-            setLimit(limit("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"), b::setMaxNumberOfAttributes);
-            setLimit(limit("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"),
+            setLimit(
+                    limit("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
+                    b::setMaxNumberOfAttributes);
+            setLimit(
+                    limit("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"),
                     b::setMaxAttributeValueLength);
             setLimit(limit("OTEL_SPAN_EVENT_COUNT_LIMIT", null), b::setMaxNumberOfEvents);
             setLimit(limit("OTEL_SPAN_LINK_COUNT_LIMIT", null), b::setMaxNumberOfLinks);
-            setLimit(limit("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
+            setLimit(
+                    limit("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
                     b::setMaxNumberOfAttributesPerEvent);
-            setLimit(limit("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
+            setLimit(
+                    limit("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
                     b::setMaxNumberOfAttributesPerLink);
             return b.build();
         }
@@ -456,9 +465,11 @@ public final class O11yEnvParser {
          */
         public LogLimits logLimits() {
             LogLimitsBuilder b = LogLimits.builder();
-            setLimit(limit("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
+            setLimit(
+                    limit("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
                     b::setMaxNumberOfAttributes);
-            setLimit(limit("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"),
+            setLimit(
+                    limit("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"),
                     b::setMaxAttributeValueLength);
             return b.build();
         }
@@ -573,9 +584,7 @@ public final class O11yEnvParser {
             return r;
         } catch (NumberFormatException ex) {
             throw new O11yException(
-                    O11yException.ErrorCode.INVALID_OPTION,
-                    "invalid OTEL_TRACES_SAMPLER_ARG: " + arg,
-                    ex);
+                    O11yException.ErrorCode.INVALID_OPTION, "invalid OTEL_TRACES_SAMPLER_ARG: " + arg, ex);
         }
     }
 

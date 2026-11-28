@@ -38,11 +38,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.jspecify.annotations.Nullable;
 import org.springframework.web.context.request.NativeWebRequest;
 import org.springframework.web.context.request.RequestAttributes;
 import org.springframework.web.context.request.async.CallableProcessingInterceptor;
 import org.springframework.web.filter.OncePerRequestFilter;
-import org.jspecify.annotations.Nullable;
 import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.util.WebUtils;
 
@@ -115,7 +115,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
         this.ignorePaths = List.copyOf(config.getIgnorePaths());
         this.telemetry = telemetry;
         this.tracer = telemetry.tracer("libo11y.spring.http.server");
-        this.duration = telemetry.meter("libo11y.spring.http.server")
+        this.duration = telemetry
+                .meter("libo11y.spring.http.server")
                 .histogramBuilder("http.server.request.duration")
                 .setDescription("Duration of HTTP server requests.")
                 .setUnit("s")
@@ -137,10 +138,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
     }
 
     @Override
-    protected void doFilterInternal(
-            HttpServletRequest request,
-            HttpServletResponse response,
-            FilterChain filterChain) throws ServletException, IOException {
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+            throws ServletException, IOException {
         if (request.getDispatcherType() != DispatcherType.REQUEST) {
             Exchange exchange = request.getAttribute(EXCHANGE_ATTRIBUTE) instanceof Exchange e ? e : null;
             if (exchange == null || exchange.finished.get()) {
@@ -160,8 +159,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
     }
 
     private Exchange start(HttpServletRequest request, HttpServletResponse response) {
-        Context extracted = telemetry.propagators().getTextMapPropagator()
-                .extract(Context.root(), request, SERVLET_GETTER);
+        Context extracted =
+                telemetry.propagators().getTextMapPropagator().extract(Context.root(), request, SERVLET_GETTER);
         SpanContext inboundSpan = Span.fromContext(extracted).getSpanContext();
         Baggage inboundBaggage = Baggage.fromContext(extracted);
 
@@ -386,7 +385,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
 
         @Override
         public <T> void preProcess(NativeWebRequest request, Callable<T> task) {
-            if (request.getAttribute(EXCHANGE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST) instanceof Exchange exchange) {
+            if (request.getAttribute(EXCHANGE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST)
+                    instanceof Exchange exchange) {
                 // postProcess closes the scope on the same executor thread.
                 @SuppressWarnings("MustBeClosedChecker")
                 Scope scope = exchange.context().makeCurrent();
@@ -420,8 +420,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
             if (!sc.isValid()) {
                 return null;
             }
-            return new ServerTiming("traceparent;desc=\"00-" + sc.getTraceId() + "-" + sc.getSpanId()
-                    + "-" + sc.getTraceFlags().asHex() + "\"");
+            return new ServerTiming("traceparent;desc=\"00-" + sc.getTraceId() + "-" + sc.getSpanId() + "-"
+                    + sc.getTraceFlags().asHex() + "\"");
         }
 
         void decide(HttpServletResponse target) {

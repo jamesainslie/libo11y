@@ -73,11 +73,12 @@ class PublicApiSurfaceTest {
     void theCheckSeesALeak() {
         Set<String> leaks = new TreeSet<>();
         checkType(Leaky.class, leaks);
-        assertEquals(Set.of(
-                "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky field FIELD",
-                "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method returns()",
-                "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method generic(java.util.List)",
-                "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method bounded()"),
+        assertEquals(
+                Set.of(
+                        "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky field FIELD",
+                        "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method returns()",
+                        "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method generic(java.util.List)",
+                        "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method bounded()"),
                 leaks);
     }
 
@@ -246,7 +247,8 @@ class PublicApiSurfaceTest {
     private static List<String> classNames(Class<?> anchor) {
         Path root;
         try {
-            root = Path.of(anchor.getProtectionDomain().getCodeSource().getLocation().toURI());
+            root = Path.of(
+                    anchor.getProtectionDomain().getCodeSource().getLocation().toURI());
         } catch (URISyntaxException ex) {
             throw new IllegalStateException(ex);
         }
@@ -254,12 +256,15 @@ class PublicApiSurfaceTest {
         try {
             if (Files.isDirectory(root)) {
                 try (Stream<Path> files = Files.walk(root)) {
-                    files.map(root::relativize).map(Path::toString)
+                    files.map(root::relativize)
+                            .map(Path::toString)
                             .filter(f -> f.endsWith(".class") && !f.endsWith("package-info.class"))
-                            .forEach(f -> names.add(toClassName(f.replace(root.getFileSystem().getSeparator(), "/"))));
+                            .forEach(f -> names.add(
+                                    toClassName(f.replace(root.getFileSystem().getSeparator(), "/"))));
                 }
             } else {
-                try (InputStream in = Files.newInputStream(root); JarInputStream jar = new JarInputStream(in)) {
+                try (InputStream in = Files.newInputStream(root);
+                        JarInputStream jar = new JarInputStream(in)) {
                     for (JarEntry e = jar.getNextJarEntry(); e != null; e = jar.getNextJarEntry()) {
                         String f = e.getName();
                         if (f.endsWith(".class") && !f.endsWith("package-info.class") && !f.startsWith("META-INF/")) {

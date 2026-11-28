@@ -58,8 +58,12 @@ class MeterTypeExportTest {
 
     @Test
     void counterExportsAMonotonicDoubleSum() {
-        Counter.builder("jobs.done").baseUnit("{job}").description("Jobs done.").tag("region", "eu")
-                .register(registry).increment(3);
+        Counter.builder("jobs.done")
+                .baseUnit("{job}")
+                .description("Jobs done.")
+                .tag("region", "eu")
+                .register(registry)
+                .increment(3);
 
         CollectedMetrics m = CollectedMetrics.collect(rec);
         MetricData md = m.only("jobs.done");
@@ -88,7 +92,11 @@ class MeterTypeExportTest {
 
     @Test
     void distributionSummaryExportsAHistogramInItsBaseUnit() {
-        DistributionSummary.builder("jobs.payload").baseUnit("By").tag("region", "eu").register(registry).record(512);
+        DistributionSummary.builder("jobs.payload")
+                .baseUnit("By")
+                .tag("region", "eu")
+                .register(registry)
+                .record(512);
 
         CollectedMetrics m = CollectedMetrics.collect(rec);
         MetricData md = m.only("jobs.payload");
@@ -102,7 +110,9 @@ class MeterTypeExportTest {
     @Test
     void gaugeExportsADoubleGauge() {
         AtomicLong depth = new AtomicLong(7);
-        Gauge.builder("jobs.queue.depth", depth, AtomicLong::doubleValue).baseUnit("{job}").tag("region", "eu")
+        Gauge.builder("jobs.queue.depth", depth, AtomicLong::doubleValue)
+                .baseUnit("{job}")
+                .tag("region", "eu")
                 .register(registry);
 
         CollectedMetrics m = CollectedMetrics.collect(rec);
@@ -138,7 +148,9 @@ class MeterTypeExportTest {
     @Test
     void functionCounterExportsAMonotonicDoubleSum() {
         AtomicLong total = new AtomicLong(11);
-        FunctionCounter.builder("jobs.retried", total, AtomicLong::doubleValue).tag("region", "eu").register(registry);
+        FunctionCounter.builder("jobs.retried", total, AtomicLong::doubleValue)
+                .tag("region", "eu")
+                .register(registry);
 
         CollectedMetrics m = CollectedMetrics.collect(rec);
         MetricData md = m.only("jobs.retried");
@@ -178,7 +190,8 @@ class MeterTypeExportTest {
 
     @Test
     void longTaskTimerExportsActiveTasksAndDuration() {
-        LongTaskTimer ltt = LongTaskTimer.builder("jobs.import").tag("region", "eu").register(registry);
+        LongTaskTimer ltt =
+                LongTaskTimer.builder("jobs.import").tag("region", "eu").register(registry);
         LongTaskTimer.Sample sample = ltt.start();
         clock.add(Duration.ofSeconds(2));
 
@@ -204,15 +217,18 @@ class MeterTypeExportTest {
 
     @Test
     void genericMeterExportsOneInstrumentPerMeasurement() {
-        Meter.builder("pool", Meter.Type.OTHER, List.of(
-                        new Measurement(() -> 5.0, Statistic.TOTAL),
-                        new Measurement(() -> 1.5, Statistic.TOTAL_TIME),
-                        new Measurement(() -> 9.0, Statistic.COUNT),
-                        new Measurement(() -> 2.0, Statistic.ACTIVE_TASKS),
-                        new Measurement(() -> 4.0, Statistic.VALUE),
-                        new Measurement(() -> 8.0, Statistic.MAX),
-                        new Measurement(() -> 3.0, Statistic.DURATION),
-                        new Measurement(() -> 6.0, Statistic.UNKNOWN)))
+        Meter.builder(
+                        "pool",
+                        Meter.Type.OTHER,
+                        List.of(
+                                new Measurement(() -> 5.0, Statistic.TOTAL),
+                                new Measurement(() -> 1.5, Statistic.TOTAL_TIME),
+                                new Measurement(() -> 9.0, Statistic.COUNT),
+                                new Measurement(() -> 2.0, Statistic.ACTIVE_TASKS),
+                                new Measurement(() -> 4.0, Statistic.VALUE),
+                                new Measurement(() -> 8.0, Statistic.MAX),
+                                new Measurement(() -> 3.0, Statistic.DURATION),
+                                new Measurement(() -> 6.0, Statistic.UNKNOWN)))
                 .baseUnit("{conn}")
                 .tag("region", "eu")
                 .register(registry);

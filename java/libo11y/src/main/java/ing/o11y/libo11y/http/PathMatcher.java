@@ -197,7 +197,7 @@ public final class PathMatcher {
                         return i;
                     }
                 }
-                default -> { }
+                default -> {}
             }
         }
         return pattern.length;
@@ -208,8 +208,7 @@ public final class PathMatcher {
      * {@code name} after the match, or -1 if it does not match. The whole chunk is parsed even
      * after a mismatch, so a malformed chunk is always reported.
      */
-    private static int matchChunk(int[] pattern, int c, int end, int[] name, int s)
-            throws BadPatternException {
+    private static int matchChunk(int[] pattern, int c, int end, int[] name, int s) throws BadPatternException {
         boolean failed = false;
         while (c < end) {
             failed = failed || s >= name.length;

@@ -74,10 +74,7 @@ public final class OtlpHttpReceiver implements AutoCloseable {
     // Tests read the fields one at a time and never compare two captured requests.
     @SuppressWarnings("ArrayRecordComponent")
     public record CapturedRequest(
-            String path,
-            @Nullable String contentType,
-            Map<String, List<String>> headers,
-            byte[] body) {}
+            String path, @Nullable String contentType, Map<String, List<String>> headers, byte[] body) {}
 
     /**
      * A request the receiver could not decode.
@@ -258,17 +255,27 @@ public final class OtlpHttpReceiver implements AutoCloseable {
         for (Metric m : metrics()) {
             String name = m.getName();
             switch (m.getDataCase()) {
-                case GAUGE -> m.getGauge().getDataPointsList().forEach(p ->
-                        out.add(new MetricPoint(name, p.getAttributesList(), p.getExemplarsList())));
-                case SUM -> m.getSum().getDataPointsList().forEach(p ->
-                        out.add(new MetricPoint(name, p.getAttributesList(), p.getExemplarsList())));
-                case HISTOGRAM -> m.getHistogram().getDataPointsList().forEach(p ->
-                        out.add(new MetricPoint(name, p.getAttributesList(), p.getExemplarsList())));
-                case EXPONENTIAL_HISTOGRAM -> m.getExponentialHistogram().getDataPointsList().forEach(p ->
-                        out.add(new MetricPoint(name, p.getAttributesList(), p.getExemplarsList())));
-                case SUMMARY -> m.getSummary().getDataPointsList().forEach(p ->
-                        out.add(new MetricPoint(name, p.getAttributesList(), List.of())));
-                case DATA_NOT_SET -> { }
+                case GAUGE ->
+                    m.getGauge()
+                            .getDataPointsList()
+                            .forEach(p -> out.add(new MetricPoint(name, p.getAttributesList(), p.getExemplarsList())));
+                case SUM ->
+                    m.getSum()
+                            .getDataPointsList()
+                            .forEach(p -> out.add(new MetricPoint(name, p.getAttributesList(), p.getExemplarsList())));
+                case HISTOGRAM ->
+                    m.getHistogram()
+                            .getDataPointsList()
+                            .forEach(p -> out.add(new MetricPoint(name, p.getAttributesList(), p.getExemplarsList())));
+                case EXPONENTIAL_HISTOGRAM ->
+                    m.getExponentialHistogram()
+                            .getDataPointsList()
+                            .forEach(p -> out.add(new MetricPoint(name, p.getAttributesList(), p.getExemplarsList())));
+                case SUMMARY ->
+                    m.getSummary()
+                            .getDataPointsList()
+                            .forEach(p -> out.add(new MetricPoint(name, p.getAttributesList(), List.of())));
+                case DATA_NOT_SET -> {}
             }
         }
         return out;
@@ -281,7 +288,9 @@ public final class OtlpHttpReceiver implements AutoCloseable {
      * @return its points in arrival order
      */
     public List<MetricPoint> metricPoints(String metricName) {
-        return metricPoints().stream().filter(p -> metricName.equals(p.metricName())).toList();
+        return metricPoints().stream()
+                .filter(p -> metricName.equals(p.metricName()))
+                .toList();
     }
 
     /**
@@ -408,10 +417,11 @@ public final class OtlpHttpReceiver implements AutoCloseable {
                     for (Span s : ss.getSpansList()) {
                         String span = "span " + s.getName();
                         s.getAttributesList().forEach(kv -> visit.accept(span, kv));
-                        s.getEventsList().forEach(e ->
-                                e.getAttributesList().forEach(kv -> visit.accept(span + " event " + e.getName(), kv)));
-                        s.getLinksList().forEach(l ->
-                                l.getAttributesList().forEach(kv -> visit.accept(span + " link", kv)));
+                        s.getEventsList()
+                                .forEach(e -> e.getAttributesList()
+                                        .forEach(kv -> visit.accept(span + " event " + e.getName(), kv)));
+                        s.getLinksList()
+                                .forEach(l -> l.getAttributesList().forEach(kv -> visit.accept(span + " link", kv)));
                     }
                 }
             }
@@ -424,7 +434,9 @@ public final class OtlpHttpReceiver implements AutoCloseable {
                     for (LogRecord lr : sl.getLogRecordsList()) {
                         lr.getAttributesList().forEach(kv -> visit.accept("log record", kv));
                         if (lr.getBody().hasKvlistValue()) {
-                            lr.getBody().getKvlistValue().getValuesList()
+                            lr.getBody()
+                                    .getKvlistValue()
+                                    .getValuesList()
                                     .forEach(kv -> visit.accept("log record body", kv));
                         }
                     }
@@ -441,8 +453,9 @@ public final class OtlpHttpReceiver implements AutoCloseable {
         }
         for (MetricPoint p : metricPoints()) {
             p.attributes().forEach(kv -> visit.accept("metric " + p.metricName() + " point", kv));
-            p.exemplars().forEach(ex -> ex.getFilteredAttributesList()
-                    .forEach(kv -> visit.accept("metric " + p.metricName() + " exemplar", kv)));
+            p.exemplars()
+                    .forEach(ex -> ex.getFilteredAttributesList()
+                            .forEach(kv -> visit.accept("metric " + p.metricName() + " exemplar", kv)));
         }
     }
 
@@ -469,8 +482,11 @@ public final class OtlpHttpReceiver implements AutoCloseable {
             case INT_VALUE -> Long.toString(v.getIntValue());
             case DOUBLE_VALUE -> Double.toString(v.getDoubleValue());
             case BYTES_VALUE -> HEX.formatHex(v.getBytesValue().toByteArray());
-            case ARRAY_VALUE -> v.getArrayValue().getValuesList().stream()
-                    .map(OtlpHttpReceiver::valueString).toList().toString();
+            case ARRAY_VALUE ->
+                v.getArrayValue().getValuesList().stream()
+                        .map(OtlpHttpReceiver::valueString)
+                        .toList()
+                        .toString();
             case KVLIST_VALUE -> {
                 Map<String, String> m = new LinkedHashMap<>();
                 v.getKvlistValue().getValuesList().forEach(kv -> m.put(kv.getKey(), valueString(kv.getValue())));
@@ -503,8 +519,11 @@ public final class OtlpHttpReceiver implements AutoCloseable {
                     ? PROTOBUF
                     : contentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
             if (!PROTOBUF.equals(mediaType)) {
-                reject(exchange, path, 415, "content type " + contentType + " is not supported; only "
-                        + PROTOBUF + " is decoded");
+                reject(
+                        exchange,
+                        path,
+                        415,
+                        "content type " + contentType + " is not supported; only " + PROTOBUF + " is decoded");
                 return;
             }
             byte[] response;
@@ -512,15 +531,18 @@ public final class OtlpHttpReceiver implements AutoCloseable {
                 switch (path) {
                     case TRACES_PATH -> {
                         traceRequests.add(ExportTraceServiceRequest.parseFrom(body));
-                        response = ExportTraceServiceResponse.getDefaultInstance().toByteArray();
+                        response =
+                                ExportTraceServiceResponse.getDefaultInstance().toByteArray();
                     }
                     case METRICS_PATH -> {
                         metricRequests.add(ExportMetricsServiceRequest.parseFrom(body));
-                        response = ExportMetricsServiceResponse.getDefaultInstance().toByteArray();
+                        response = ExportMetricsServiceResponse.getDefaultInstance()
+                                .toByteArray();
                     }
                     case LOGS_PATH -> {
                         logRequests.add(ExportLogsServiceRequest.parseFrom(body));
-                        response = ExportLogsServiceResponse.getDefaultInstance().toByteArray();
+                        response =
+                                ExportLogsServiceResponse.getDefaultInstance().toByteArray();
                     }
                     default -> {
                         reject(exchange, path, 404, "not an OTLP/HTTP signal path");

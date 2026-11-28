@@ -82,8 +82,11 @@ class TypedRecordTest {
 
     @Test
     void theCompilerRejectsAValueOfTheWrongType(@TempDir Path out) throws Exception {
-        assertTrue(compiles(out, "r.set(Spec.Attributes.DURATION, 0.5).setOutcome(Spec.Outcome.SUCCESS)"
-                + ".add(Spec.Attributes.RUM_SUMMARY_REQUESTS, 1L).max(Spec.Attributes.DURATION, 0.5);"),
+        assertTrue(
+                compiles(
+                        out,
+                        "r.set(Spec.Attributes.DURATION, 0.5).setOutcome(Spec.Outcome.SUCCESS)"
+                                + ".add(Spec.Attributes.RUM_SUMMARY_REQUESTS, 1L).max(Spec.Attributes.DURATION, 0.5);"),
                 "the well-typed control must compile, or the probe proves nothing");
         for (String call : List.of(
                 "r.set(Spec.Attributes.DURATION, \"slow\");",
@@ -108,20 +111,25 @@ class TypedRecordTest {
                 + "        " + statement + "\n"
                 + "    }\n"
                 + "}\n";
-        JavaFileObject file = new SimpleJavaFileObject(
-                URI.create("string:///Probe.java"), JavaFileObject.Kind.SOURCE) {
+        JavaFileObject file = new SimpleJavaFileObject(URI.create("string:///Probe.java"), JavaFileObject.Kind.SOURCE) {
             @Override
             public CharSequence getCharContent(boolean ignoreEncodingErrors) {
                 return source;
             }
         };
-        String classpath = String.join(File.pathSeparator,
-                location(O11yRecord.class), location(Spec.class), location(Context.class), location(Severity.class));
+        String classpath = String.join(
+                File.pathSeparator,
+                location(O11yRecord.class),
+                location(Spec.class),
+                location(Context.class),
+                location(Severity.class));
         List<String> options = List.of("-proc:none", "-d", out.toString(), "-classpath", classpath);
-        return javac.getTask(new StringWriter(), null, null, options, null, List.of(file)).call();
+        return javac.getTask(new StringWriter(), null, null, options, null, List.of(file))
+                .call();
     }
 
     private static String location(Class<?> type) throws URISyntaxException {
-        return Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        return Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI())
+                .toString();
     }
 }

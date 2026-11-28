@@ -50,7 +50,8 @@ class HistogramMaxTest {
 
     @Test
     void summaryMaxIsTheHistogramMax() {
-        DistributionSummary summary = DistributionSummary.builder("jobs.payload").baseUnit("By").register(registry);
+        DistributionSummary summary =
+                DistributionSummary.builder("jobs.payload").baseUnit("By").register(registry);
         summary.record(512);
         summary.record(4096);
 

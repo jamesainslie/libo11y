@@ -63,8 +63,9 @@ class SignalsTest {
     }
 
     private static O11yRecorder recorderWithBatchedSpans(KeepingExporter batched) {
-        return O11yRecorder.start(b -> b.addSpanProcessor(
-                BatchSpanProcessor.builder(batched).setScheduleDelay(Duration.ofHours(1)).build()));
+        return O11yRecorder.start(b -> b.addSpanProcessor(BatchSpanProcessor.builder(batched)
+                .setScheduleDelay(Duration.ofHours(1))
+                .build()));
     }
 
     @Test
@@ -85,8 +86,14 @@ class SignalsTest {
     void runsBeforeShutdownThenFlushesWhatItEmitted() {
         KeepingExporter batched = new KeepingExporter();
         try (O11yRecorder rec = recorderWithBatchedSpans(batched)) {
-            Thread hook = register(rec, Duration.ofSeconds(2), () ->
-                    rec.telemetry().tracer("drain").spanBuilder("drain.inflight").startSpan().end());
+            Thread hook = register(
+                    rec,
+                    Duration.ofSeconds(2),
+                    () -> rec.telemetry()
+                            .tracer("drain")
+                            .spanBuilder("drain.inflight")
+                            .startSpan()
+                            .end());
             hook.run();
             assertEquals(1, batched.exported.size());
             assertEquals("drain.inflight", batched.exported.get(0).getName());

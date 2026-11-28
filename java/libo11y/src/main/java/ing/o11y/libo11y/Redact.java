@@ -258,7 +258,8 @@ public final class Redact {
     private static final class Walk {
         private final Set<Object> active = Collections.newSetFromMap(new IdentityHashMap<>());
 
-        @Nullable Object protect(@Nullable Object value, Level floor, int depth) {
+        @Nullable
+        Object protect(@Nullable Object value, Level floor, int depth) {
             if (floor.compareTo(Level.REDACT) >= 0 || depth > MAX_DEPTH) {
                 return REDACTED;
             }
@@ -548,8 +549,11 @@ public final class Redact {
 
     private static boolean isPlatformClass(Class<?> c) {
         String name = c.getName();
-        return name.startsWith("java.") || name.startsWith("javax.") || name.startsWith("jdk.")
-                || name.startsWith("sun.") || name.startsWith("com.sun.");
+        return name.startsWith("java.")
+                || name.startsWith("javax.")
+                || name.startsWith("jdk.")
+                || name.startsWith("sun.")
+                || name.startsWith("com.sun.");
     }
 
     private static final ClassValue<Boolean> MAY_CARRY = new ClassValue<>() {
@@ -621,8 +625,7 @@ public final class Redact {
         }
         if (c.isRecord()) {
             for (RecordComponent comp : c.getRecordComponents()) {
-                if (comp.isAnnotationPresent(O11yRedact.class)
-                        || scanType(comp.getGenericType(), seen, depth + 1)) {
+                if (comp.isAnnotationPresent(O11yRedact.class) || scanType(comp.getGenericType(), seen, depth + 1)) {
                     return true;
                 }
             }

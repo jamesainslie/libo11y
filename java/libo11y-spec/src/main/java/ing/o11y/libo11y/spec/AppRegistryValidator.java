@@ -43,11 +43,7 @@ public final class AppRegistryValidator {
      * @param brief a one-line description
      */
     public record AppRegistryAttribute(
-            String type,
-            String sensitivity,
-            String cardinality,
-            List<String> values,
-            String brief) {}
+            String type, String sensitivity, String cardinality, List<String> values, String brief) {}
 
     /**
      * A parsed application registry, not yet validated.
@@ -56,10 +52,7 @@ public final class AppRegistryValidator {
      * @param namespace the single namespace every attribute must sit under
      * @param attributes the declared attributes by full key, in file order
      */
-    public record AppRegistry(
-            String schema,
-            String namespace,
-            Map<String, AppRegistryAttribute> attributes) {}
+    public record AppRegistry(String schema, String namespace, Map<String, AppRegistryAttribute> attributes) {}
 
     /**
      * One rule an application registry breaks.
@@ -70,18 +63,14 @@ public final class AppRegistryValidator {
      * @param detail what is wrong, for a person to read
      */
     public record AppRegistryViolation(
-            String ruleId,
-            @Nullable String attribute,
-            String detail) implements Serializable {
+            String ruleId, @Nullable String attribute, String detail) implements Serializable {
         /**
          * Returns the violation as the CLI prints it: {@code RULE: attribute KEY: DETAIL}, or
          * {@code RULE: DETAIL} for a registry-wide rule.
          */
         @Override
         public String toString() {
-            return attribute == null
-                    ? ruleId + ": " + detail
-                    : ruleId + ": attribute " + attribute + ": " + detail;
+            return attribute == null ? ruleId + ": " + detail : ruleId + ": attribute " + attribute + ": " + detail;
         }
     }
 
@@ -92,10 +81,7 @@ public final class AppRegistryValidator {
      * @param classes the sensitivity class of every declared attribute, by full key
      * @param source where the registry came from, such as its file path, for error messages
      */
-    public record CompiledAppRegistry(
-            String namespace,
-            Map<String, SpecTables.Sensitivity> classes,
-            String source) {}
+    public record CompiledAppRegistry(String namespace, Map<String, SpecTables.Sensitivity> classes, String source) {}
 
     /**
      * Thrown when an application registry is not a well-formed registry document: empty, more than
@@ -142,8 +128,8 @@ public final class AppRegistryValidator {
             return switch (kind) {
                 case "empty" -> "application registry is empty";
                 case "second-document" -> "parsing application registry: " + MESSAGES.get(kind);
-                default -> "parsing application registry: " + kind + ": "
-                        + (detail != null ? detail : MESSAGES.get(kind));
+                default ->
+                    "parsing application registry: " + kind + ": " + (detail != null ? detail : MESSAGES.get(kind));
             };
         }
 
@@ -173,7 +159,11 @@ public final class AppRegistryValidator {
          */
         public AppRegistryValidationException(List<AppRegistryViolation> violations) {
             super("invalid application registry: "
-                    + String.join("; ", violations.stream().map(AppRegistryViolation::toString).toList()));
+                    + String.join(
+                            "; ",
+                            violations.stream()
+                                    .map(AppRegistryViolation::toString)
+                                    .toList()));
             this.violations = List.copyOf(violations);
         }
 
@@ -189,20 +179,42 @@ public final class AppRegistryValidator {
 
     private static final Set<String> REGISTRY_FIELDS = Set.of("schema", "namespace", "attributes");
     private static final Set<String> ATTRIBUTE_FIELDS = Set.of("type", "sensitivity", "cardinality", "values", "brief");
-    private static final Set<String> ATTRIBUTE_TYPES = Set.of(
-            "string", "boolean", "int", "double", "string[]", "boolean[]", "int[]", "double[]");
+    private static final Set<String> ATTRIBUTE_TYPES =
+            Set.of("string", "boolean", "int", "double", "string[]", "boolean[]", "int[]", "double[]");
     private static final Set<String> SENSITIVITIES = Set.of("public", "internal", "pii", "secret");
     private static final Set<String> CARDINALITIES = Set.of("enum", "bounded", "unbounded");
 
     private static final Pattern NAMESPACE_RE = Pattern.compile("^[a-z][a-z0-9]*(_[a-z0-9]+)*$");
-    private static final Pattern NAME_RE = Pattern.compile("^[a-z][a-z0-9]*(_[a-z0-9]+)*(\\.[a-z][a-z0-9]*(_[a-z0-9]+)*)+$");
+    private static final Pattern NAME_RE =
+            Pattern.compile("^[a-z][a-z0-9]*(_[a-z0-9]+)*(\\.[a-z][a-z0-9]*(_[a-z0-9]+)*)+$");
 
     private static boolean isGoWhitespace(char c) {
         return switch (c) {
-            case '\t', '\n', '\u000B', '\f', '\r', ' ', '\u0085', '\u00A0', '\u1680',
-                    '\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006',
-                    '\u2007', '\u2008', '\u2009', '\u200A', '\u2028', '\u2029', '\u202F',
-                    '\u205F', '\u3000' -> true;
+            case '\t',
+                    '\n',
+                    '\u000B',
+                    '\f',
+                    '\r',
+                    ' ',
+                    '\u0085',
+                    '\u00A0',
+                    '\u1680',
+                    '\u2000',
+                    '\u2001',
+                    '\u2002',
+                    '\u2003',
+                    '\u2004',
+                    '\u2005',
+                    '\u2006',
+                    '\u2007',
+                    '\u2008',
+                    '\u2009',
+                    '\u200A',
+                    '\u2028',
+                    '\u2029',
+                    '\u202F',
+                    '\u205F',
+                    '\u3000' -> true;
             default -> false;
         };
     }
@@ -251,7 +263,8 @@ public final class AppRegistryValidator {
             }
         }
 
-        @Nullable String problem() {
+        @Nullable
+        String problem() {
             if (duplicate) {
                 return "duplicate-key";
             }
@@ -357,9 +370,7 @@ public final class AppRegistryValidator {
         }
 
         private void decodeMapping(
-                YamlV3Parser.Node raw,
-                BiConsumer<String, YamlV3Parser.Node> onKey,
-                @Nullable Set<String> merged) {
+                YamlV3Parser.Node raw, BiConsumer<String, YamlV3Parser.Node> onKey, @Nullable Set<String> merged) {
             decodeNode(raw, node -> {
                 if (nullOrWrongScalar(node)) {
                     return null;
@@ -423,7 +434,8 @@ public final class AppRegistryValidator {
             if (source instanceof YamlV3Parser.SequenceNode seq) {
                 for (YamlV3Parser.Node item : seq.items()) {
                     if (!isMap(item)) {
-                        throw new YamlV3Parser.SyntaxException("map merge requires map or sequence of maps as the value");
+                        throw new YamlV3Parser.SyntaxException(
+                                "map merge requires map or sequence of maps as the value");
                     }
                     decodeMapping(item, onKey, keys);
                 }
@@ -436,21 +448,22 @@ public final class AppRegistryValidator {
         }
 
         private void decodeStruct(
-                YamlV3Parser.Node raw,
-                Set<String> fields,
-                BiConsumer<String, YamlV3Parser.Node> onField) {
+                YamlV3Parser.Node raw, Set<String> fields, BiConsumer<String, YamlV3Parser.Node> onField) {
             Set<String> done = new HashSet<>();
-            decodeMapping(raw, (name, val) -> {
-                if (!fields.contains(name)) {
-                    unknown = true;
-                    return;
-                }
-                if (!done.add(name)) {
-                    wrongType = true;
-                    return;
-                }
-                onField.accept(name, val);
-            }, null);
+            decodeMapping(
+                    raw,
+                    (name, val) -> {
+                        if (!fields.contains(name)) {
+                            unknown = true;
+                            return;
+                        }
+                        if (!done.add(name)) {
+                            wrongType = true;
+                            return;
+                        }
+                        onField.accept(name, val);
+                    },
+                    null);
         }
 
         private AppRegistryAttribute decodeAttribute(YamlV3Parser.Node raw) {
@@ -488,8 +501,7 @@ public final class AppRegistryValidator {
 
         AppRegistry decodeRegistry(YamlV3Parser.Node raw) {
             String[] top = new String[] {"", ""}; // schema, namespace
-            AtomicReference<Map<String, AppRegistryAttribute>> attrsRef =
-                    new AtomicReference<>(new LinkedHashMap<>());
+            AtomicReference<Map<String, AppRegistryAttribute>> attrsRef = new AtomicReference<>(new LinkedHashMap<>());
 
             decodeStruct(raw, REGISTRY_FIELDS, (fieldName, val) -> {
                 if ("attributes".equals(fieldName)) {
@@ -572,7 +584,8 @@ public final class AppRegistryValidator {
             violations.add(new AppRegistryViolation(
                     "libo11y_app_schema_unknown",
                     null,
-                    "schema " + GoQuote.quote(reg.schema()) + ", want " + GoQuote.quote(SpecTables.APP_REGISTRY_SCHEMA)));
+                    "schema " + GoQuote.quote(reg.schema()) + ", want "
+                            + GoQuote.quote(SpecTables.APP_REGISTRY_SCHEMA)));
         }
         if (!NAMESPACE_RE.matcher(reg.namespace()).matches()) {
             violations.add(new AppRegistryViolation(
@@ -590,9 +603,7 @@ public final class AppRegistryValidator {
         names.sort(AppRegistryValidator::compareUtf8);
         if (names.isEmpty()) {
             violations.add(new AppRegistryViolation(
-                    "libo11y_app_attributes_empty",
-                    null,
-                    "the registry declares no attributes"));
+                    "libo11y_app_attributes_empty", null, "the registry declares no attributes"));
         }
 
         for (String name : names) {
@@ -600,57 +611,37 @@ public final class AppRegistryValidator {
             AppRegistryAttribute a = Objects.requireNonNull(reg.attributes().get(name));
             if (!name.startsWith(reg.namespace() + ".")) {
                 violations.add(new AppRegistryViolation(
-                        "libo11y_app_attr_outside_namespace",
-                        name,
-                        "not under the " + reg.namespace() + " namespace"));
+                        "libo11y_app_attr_outside_namespace", name, "not under the " + reg.namespace() + " namespace"));
             }
             if (!NAME_RE.matcher(name).matches()) {
                 violations.add(new AppRegistryViolation(
-                        "libo11y_attr_naming",
-                        name,
-                        "not a dotted snake_case name with at least two segments"));
+                        "libo11y_attr_naming", name, "not a dotted snake_case name with at least two segments"));
             }
             if (!ATTRIBUTE_TYPES.contains(a.type())) {
-                violations.add(new AppRegistryViolation(
-                        "libo11y_app_type_unknown",
-                        name,
-                        "type " + GoQuote.quote(a.type())));
+                violations.add(
+                        new AppRegistryViolation("libo11y_app_type_unknown", name, "type " + GoQuote.quote(a.type())));
             }
 
             if (a.sensitivity().isEmpty()) {
-                violations.add(new AppRegistryViolation(
-                        "libo11y_sensitivity_missing",
-                        name,
-                        "no sensitivity class"));
+                violations.add(new AppRegistryViolation("libo11y_sensitivity_missing", name, "no sensitivity class"));
             } else if (!SENSITIVITIES.contains(a.sensitivity())) {
                 violations.add(new AppRegistryViolation(
-                        "libo11y_sensitivity_unknown",
-                        name,
-                        "sensitivity " + GoQuote.quote(a.sensitivity())));
+                        "libo11y_sensitivity_unknown", name, "sensitivity " + GoQuote.quote(a.sensitivity())));
             }
 
             if (a.cardinality().isEmpty()) {
-                violations.add(new AppRegistryViolation(
-                        "libo11y_cardinality_missing",
-                        name,
-                        "no cardinality budget"));
+                violations.add(new AppRegistryViolation("libo11y_cardinality_missing", name, "no cardinality budget"));
             } else if (!CARDINALITIES.contains(a.cardinality())) {
                 violations.add(new AppRegistryViolation(
-                        "libo11y_cardinality_unknown",
-                        name,
-                        "cardinality " + GoQuote.quote(a.cardinality())));
+                        "libo11y_cardinality_unknown", name, "cardinality " + GoQuote.quote(a.cardinality())));
             }
 
             if ("enum".equals(a.cardinality()) && a.values().isEmpty()) {
                 violations.add(new AppRegistryViolation(
-                        "libo11y_app_enum_values_missing",
-                        name,
-                        "an enum declares its values"));
+                        "libo11y_app_enum_values_missing", name, "an enum declares its values"));
             } else if (!"enum".equals(a.cardinality()) && !a.values().isEmpty()) {
                 violations.add(new AppRegistryViolation(
-                        "libo11y_app_values_without_enum",
-                        name,
-                        "values need cardinality enum"));
+                        "libo11y_app_values_without_enum", name, "values need cardinality enum"));
             }
 
             Set<String> seen = new HashSet<>();
@@ -658,15 +649,11 @@ public final class AppRegistryValidator {
                 String trimmed = goTrimSpace(v);
                 if (!v.equals(trimmed)) {
                     violations.add(new AppRegistryViolation(
-                            "libo11y_enum_value_whitespace",
-                            name,
-                            "value " + GoQuote.quote(v)));
+                            "libo11y_enum_value_whitespace", name, "value " + GoQuote.quote(v)));
                 }
                 if (!seen.add(trimmed)) {
                     violations.add(new AppRegistryViolation(
-                            "libo11y_enum_duplicate_value",
-                            name,
-                            "value " + GoQuote.quote(v)));
+                            "libo11y_enum_duplicate_value", name, "value " + GoQuote.quote(v)));
                 }
             }
         }
@@ -693,7 +680,9 @@ public final class AppRegistryValidator {
                 case "internal" -> SpecTables.Sensitivity.INTERNAL;
                 case "pii" -> SpecTables.Sensitivity.PII;
                 case "secret" -> SpecTables.Sensitivity.SECRET;
-                default -> throw new IllegalStateException("unknown sensitivity " + entry.getValue().sensitivity());
+                default ->
+                    throw new IllegalStateException(
+                            "unknown sensitivity " + entry.getValue().sensitivity());
             };
             classes.put(entry.getKey(), sens);
         }

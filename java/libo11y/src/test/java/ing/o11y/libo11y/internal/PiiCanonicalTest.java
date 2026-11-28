@@ -70,7 +70,9 @@ class PiiCanonicalTest {
         Map<String, Object> out = policy.classifyLogMap(Map.of("host", hosts), false);
         assertEquals(List.of(Map.of("name", "a")), out.get("host"));
         int[] ints = {1, 2};
-        assertEquals(List.of(1, 2), policy.classifyLogMap(Map.of("app.ints", ints), false).get("app.ints"));
+        assertEquals(
+                List.of(1, 2),
+                policy.classifyLogMap(Map.of("app.ints", ints), false).get("app.ints"));
         byte[] raw = {1, 2};
         assertSame(raw, policy.classifyLogMap(Map.of("app.raw", raw), false).get("app.raw"));
     }

@@ -19,7 +19,6 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
-import java.nio.charset.StandardCharsets;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -80,8 +79,7 @@ public final class O11yDataSource implements DataSource {
     private static final char REPLACEMENT = (char) 0xFFFD;
 
     private static final Set<String> EXEC_METHODS = Set.of(
-            "execute", "executeQuery", "executeUpdate", "executeBatch",
-            "executeLargeUpdate", "executeLargeBatch");
+            "execute", "executeQuery", "executeUpdate", "executeBatch", "executeLargeUpdate", "executeLargeBatch");
 
     private final DataSource delegate;
     private final @Nullable String dbNamespace;
@@ -108,7 +106,8 @@ public final class O11yDataSource implements DataSource {
     }
 
     /** What the telemetry records about one operation. {@code text} is {@code null} when omitted. */
-    private record Description(String operation, String collection, @Nullable String text, long batchSize) {}
+    private record Description(
+            String operation, String collection, @Nullable String text, long batchSize) {}
 
     /**
      * Wraps {@code delegate}, recording each statement as a {@code dbSystem} operation.
@@ -131,7 +130,8 @@ public final class O11yDataSource implements DataSource {
         this.system = system;
         this.dbNamespace = dbNamespace == null || dbNamespace.isEmpty() ? null : dbNamespace;
         this.tracer = telemetry.tracer("libo11y.jdbc");
-        this.durationHistogram = telemetry.meter("libo11y.jdbc")
+        this.durationHistogram = telemetry
+                .meter("libo11y.jdbc")
                 .histogramBuilder("db.client.operation.duration")
                 .setDescription("Duration of database client operations.")
                 .setUnit("s")
@@ -209,9 +209,7 @@ public final class O11yDataSource implements DataSource {
             sys = detect(conn);
         }
         return (Connection) Proxy.newProxyInstance(
-                Connection.class.getClassLoader(),
-                new Class<?>[] {Connection.class},
-                new ConnectionHandler(conn, sys));
+                Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, new ConnectionHandler(conn, sys));
     }
 
     /** Reads the system from the connection's URL and keeps it for every later connection. */
@@ -234,9 +232,7 @@ public final class O11yDataSource implements DataSource {
 
     private Statement wrapStatement(Statement stmt, @Nullable String fixedSql, DbSystem sys, Class<?> iface) {
         return (Statement) Proxy.newProxyInstance(
-                iface.getClassLoader(),
-                new Class<?>[] {iface},
-                new StatementHandler(stmt, fixedSql, sys));
+                iface.getClassLoader(), new Class<?>[] {iface}, new StatementHandler(stmt, fixedSql, sys));
     }
 
     private final class ConnectionHandler implements InvocationHandler {
@@ -397,7 +393,9 @@ public final class O11yDataSource implements DataSource {
                 d = new Description(operation, collection, firstText, 0);
             } else {
                 String op = sameOperation && !operation.isEmpty() ? "BATCH " + operation : "BATCH";
-                String text = sameText ? firstText : sys.queryText() ? truncate(joined.toString(), MAX_QUERY_TEXT_BYTES) : null;
+                String text = sameText
+                        ? firstText
+                        : sys.queryText() ? truncate(joined.toString(), MAX_QUERY_TEXT_BYTES) : null;
                 d = new Description(op, sameCollection ? collection : "", text, size);
             }
             clear();
@@ -475,7 +473,8 @@ public final class O11yDataSource implements DataSource {
             }
 
             // The duration is recorded in the span's context, after the scope has closed.
-            Context context = span == null ? Context.current() : Context.current().with(span);
+            Context context =
+                    span == null ? Context.current() : Context.current().with(span);
             long startNanos = System.nanoTime();
             try (Scope ignored = context.makeCurrent()) {
                 return method.invoke(target, args);

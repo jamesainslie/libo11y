@@ -30,6 +30,7 @@ public final class ResourceComposer {
     private static final String UNKNOWN_VERSION = "0.0.0-unknown";
     /** A container ID as the OpenTelemetry Java cgroup v1 detector accepts it: 64 lowercase hex digits. */
     private static final Pattern CONTAINER_ID_RE = Pattern.compile("[0-9a-f]{64}");
+
     private static final Path CGROUP_PATH = Path.of("/proc/self/cgroup");
     private static final Path MOUNTINFO_PATH = Path.of("/proc/self/mountinfo");
     /*
@@ -65,10 +66,7 @@ public final class ResourceComposer {
             Map<String, Long> classificationViolations,
             boolean serviceVersionFallback) {}
 
-    public static ComposedResource compose(
-            O11yOptions options,
-            O11yEnvParser.ParsedEnv env,
-            SensitivityPolicy policy) {
+    public static ComposedResource compose(O11yOptions options, O11yEnvParser.ParsedEnv env, SensitivityPolicy policy) {
         Map<String, String> attrs = new LinkedHashMap<>();
 
         // 1. Telemetry SDK identity (the OpenTelemetry SDK's own, as in Go) and runtime defaults
@@ -136,7 +134,9 @@ public final class ResourceComposer {
         // 5. Tier-0 required identity validation
         List<String> missing = new java.util.ArrayList<>();
         String serviceName = attrs.getOrDefault("service.name", "").trim();
-        if (serviceName.isEmpty() || "unknown_service".equals(serviceName) || serviceName.startsWith("unknown_service:")) {
+        if (serviceName.isEmpty()
+                || "unknown_service".equals(serviceName)
+                || serviceName.startsWith("unknown_service:")) {
             if (options.strictIdentity()) {
                 throw new O11yException(
                         O11yException.ErrorCode.NO_SERVICE_NAME,
@@ -153,8 +153,7 @@ public final class ResourceComposer {
         if (deployEnv.isEmpty()) {
             if (options.strictIdentity()) {
                 throw new O11yException(
-                        O11yException.ErrorCode.NO_ENVIRONMENT,
-                        "deployment.environment.name is required");
+                        O11yException.ErrorCode.NO_ENVIRONMENT, "deployment.environment.name is required");
             }
             missing.add(RULE_IDENTITY_ENVIRONMENT);
         } else if (!allowedEnvs.contains(deployEnv)) {
@@ -167,7 +166,8 @@ public final class ResourceComposer {
         }
 
         // service.version fallback, flagged in the effective configuration
-        boolean versionFallback = attrs.getOrDefault("service.version", "").trim().isEmpty();
+        boolean versionFallback =
+                attrs.getOrDefault("service.version", "").trim().isEmpty();
         if (versionFallback) {
             attrs.put("service.version", UNKNOWN_VERSION);
         }

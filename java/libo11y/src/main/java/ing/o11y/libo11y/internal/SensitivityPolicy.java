@@ -30,10 +30,8 @@ public final class SensitivityPolicy implements SensitivityClassifier {
     public static final int MAX_DEPTH = 16;
     public static final int MAX_NODES = 2048;
 
-    private static final AttributeKey<String> RULE_KEY =
-            AttributeKey.stringKey(Spec.Attributes.RULE.getKey());
-    private static final AttributeKey<String> SIGNAL_KEY =
-            AttributeKey.stringKey(Spec.Attributes.SIGNAL.getKey());
+    private static final AttributeKey<String> RULE_KEY = AttributeKey.stringKey(Spec.Attributes.RULE.getKey());
+    private static final AttributeKey<String> SIGNAL_KEY = AttributeKey.stringKey(Spec.Attributes.SIGNAL.getKey());
 
     /** Rule counted when a secret-classified attribute is dropped. */
     public static final String RULE_SECRET_ATTRIBUTE = "secret_attribute";
@@ -45,6 +43,7 @@ public final class SensitivityPolicy implements SensitivityClassifier {
     private final byte @Nullable [] piiHashKey;
     /** Shared with every {@link #silent()} copy; a silent copy never reads it. */
     private final AtomicReference<LongCounter> violationCounter;
+
     private final boolean counting;
 
     /**
@@ -175,7 +174,8 @@ public final class SensitivityPolicy implements SensitivityClassifier {
         } else if (sens == SpecTables.Sensitivity.PII) {
             d = switch (piiMode) {
                 case DROP -> Decision.DROP;
-                case HASH -> Decision.keep(PiiTokenizer.token(Objects.requireNonNull(piiHashKey, "HASH mode has a key"), value));
+                case HASH ->
+                    Decision.keep(PiiTokenizer.token(Objects.requireNonNull(piiHashKey, "HASH mode has a key"), value));
                 case KEEP -> Decision.keep(value);
             };
             if (piiMode == PiiMode.KEEP) {
@@ -282,11 +282,7 @@ public final class SensitivityPolicy implements SensitivityClassifier {
     // Identity on purpose: the classifier returns the value it was given when it keeps it.
     @SuppressWarnings("ReferenceEquality")
     private @Nullable Object classifyLogValue(
-            String dottedKey,
-            Object value,
-            int depth,
-            LogWalk walk,
-            boolean countViolation) {
+            String dottedKey, Object value, int depth, LogWalk walk, boolean countViolation) {
         if (depth > MAX_DEPTH || !walk.spend()) {
             return DROPPED_SENTINEL;
         }
@@ -333,12 +329,7 @@ public final class SensitivityPolicy implements SensitivityClassifier {
 
     /** Walks the elements of a collection or array (identity), judging each on the parent key. */
     private Object classifyLogSequence(
-            String dottedKey,
-            Object identity,
-            Iterable<?> elements,
-            int depth,
-            LogWalk walk,
-            boolean countViolation) {
+            String dottedKey, Object identity, Iterable<?> elements, int depth, LogWalk walk, boolean countViolation) {
         if (!walk.active.add(identity)) {
             return DROPPED_SENTINEL;
         }

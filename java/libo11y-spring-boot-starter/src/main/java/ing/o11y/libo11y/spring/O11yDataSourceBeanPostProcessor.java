@@ -40,8 +40,7 @@ public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor 
      *     {@code libo11y.jdbc.db-namespace}
      */
     public O11yDataSourceBeanPostProcessor(
-            ObjectProvider<Telemetry> telemetryProvider,
-            ObjectProvider<O11yProperties> propertiesProvider) {
+            ObjectProvider<Telemetry> telemetryProvider, ObjectProvider<O11yProperties> propertiesProvider) {
         this.telemetryProvider = telemetryProvider;
         this.propertiesProvider = propertiesProvider;
     }

@@ -71,7 +71,8 @@ class O11yDataSourceTest {
 
         private Connection connection() {
             DatabaseMetaData md = (DatabaseMetaData) Proxy.newProxyInstance(
-                    DatabaseMetaData.class.getClassLoader(), new Class<?>[] {DatabaseMetaData.class},
+                    DatabaseMetaData.class.getClassLoader(),
+                    new Class<?>[] {DatabaseMetaData.class},
                     (p, m, a) -> m.getName().equals("getURL") ? url : null);
             return (Connection) Proxy.newProxyInstance(
                     Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (p, m, a) -> {
@@ -124,7 +125,8 @@ class O11yDataSourceTest {
     }
 
     private SpanData dbSpan() {
-        List<SpanData> spans = rec.spans().stream().filter(s -> !s.getName().equals("parent")).toList();
+        List<SpanData> spans =
+                rec.spans().stream().filter(s -> !s.getName().equals("parent")).toList();
         assertEquals(1, spans.size(), "db spans: " + spans);
         return spans.get(0);
     }
@@ -152,7 +154,8 @@ class O11yDataSourceTest {
         assertFalse(span.toString().contains("123-45-6789"), span.toString());
         assertNull(span.getAttributes().get(AttributeKey.stringKey("db.response.status_code")));
 
-        HistogramPointData point = durationMetric().getHistogramData().getPoints().iterator().next();
+        HistogramPointData point =
+                durationMetric().getHistogramData().getPoints().iterator().next();
         assertEquals("java.sql.SQLException", point.getAttributes().get(ERROR_TYPE));
     }
 
@@ -187,7 +190,8 @@ class O11yDataSourceTest {
 
         runInParent(ds, "SELECT 1");
 
-        HistogramPointData point = durationMetric().getHistogramData().getPoints().iterator().next();
+        HistogramPointData point =
+                durationMetric().getHistogramData().getPoints().iterator().next();
         assertEquals(List.of(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0), point.getBoundaries());
     }
 
@@ -201,9 +205,11 @@ class O11yDataSourceTest {
         assertEquals("SELECT orders", span.getName());
         assertEquals("SELECT", span.getAttributes().get(OPERATION));
         assertEquals("orders", span.getAttributes().get(COLLECTION));
-        assertEquals("  SELECT id FROM orders WHERE total = ?", span.getAttributes().get(QUERY_TEXT));
+        assertEquals(
+                "  SELECT id FROM orders WHERE total = ?", span.getAttributes().get(QUERY_TEXT));
 
-        HistogramPointData point = durationMetric().getHistogramData().getPoints().iterator().next();
+        HistogramPointData point =
+                durationMetric().getHistogramData().getPoints().iterator().next();
         assertEquals("orders", point.getAttributes().get(COLLECTION));
         assertEquals("SELECT", point.getAttributes().get(OPERATION));
     }
@@ -235,11 +241,19 @@ class O11yDataSourceTest {
     void spansOnlyUnderAParentButTheMetricAlways() throws SQLException {
         FakeDb db = new FakeDb();
         O11yDataSource ds = new O11yDataSource(db.dataSource(), rec.telemetry(), "postgresql", null);
-        try (Connection c = ds.getConnection(); Statement st = c.createStatement()) {
+        try (Connection c = ds.getConnection();
+                Statement st = c.createStatement()) {
             st.execute("SELECT 1");
         }
         assertTrue(rec.spans().isEmpty(), "spans: " + rec.spans());
-        assertEquals(1L, durationMetric().getHistogramData().getPoints().iterator().next().getCount());
+        assertEquals(
+                1L,
+                durationMetric()
+                        .getHistogramData()
+                        .getPoints()
+                        .iterator()
+                        .next()
+                        .getCount());
 
         rec.reset();
         Span parent = rec.telemetry().tracer("test").spanBuilder("parent").startSpan();
@@ -298,7 +312,9 @@ class O11yDataSourceTest {
         assertEquals("BATCH", span.getAttributes().get(OPERATION));
         assertNull(span.getAttributes().get(COLLECTION));
         assertEquals(2L, span.getAttributes().get(BATCH_SIZE));
-        assertEquals("INSERT INTO t (a) VALUES (?); UPDATE u SET b = ?", span.getAttributes().get(QUERY_TEXT));
+        assertEquals(
+                "INSERT INTO t (a) VALUES (?); UPDATE u SET b = ?",
+                span.getAttributes().get(QUERY_TEXT));
     }
 
     @Test
