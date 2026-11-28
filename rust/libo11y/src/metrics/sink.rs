@@ -481,6 +481,30 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Validates an OTLP/HTTP endpoint URL at SDK init so malformed URLs fail
+/// immediately without leaking embedded credentials or query strings.
+#[cfg(feature = "otlp-http")]
+pub(crate) fn validate_http_endpoint(
+    signal: &str,
+    endpoint: &str,
+) -> Result<reqwest::Url, BoxError> {
+    let safe_endpoint = crate::sanitize::sanitize_endpoint(endpoint);
+    let parsed = reqwest::Url::parse(endpoint).map_err(|err| {
+        format!(
+            "invalid OTLP/HTTP {signal} endpoint {}: {err}",
+            libo11y_spec::go_quote(&safe_endpoint)
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err(format!(
+            "invalid OTLP/HTTP {signal} endpoint {}: scheme must be http or https with a host",
+            libo11y_spec::go_quote(&safe_endpoint)
+        )
+        .into());
+    }
+    Ok(parsed)
+}
+
 /// OTLP/HTTP metric sink supporting `http/protobuf` and `http/json`, gzip
 /// compression, custom headers, TLS/mTLS, timeouts, and exponential-backoff
 /// retries on 429/502/503/504.
@@ -493,6 +517,7 @@ pub(crate) struct OtlpHttpMetricSink {
     headers: reqwest::header::HeaderMap,
     timeout: Duration,
     temporality: Temporality,
+    error_handler: crate::diagnostics::ErrorHandler,
     shutdown: AtomicBool,
 }
 
@@ -514,23 +539,17 @@ impl OtlpHttpMetricSink {
     const BASE_BACKOFF: Duration = Duration::from_millis(100);
 
     /// Builds an OTLP/HTTP metric sink from `export` and `env`.
-    pub(crate) fn new(export: &SignalExport, env: &EnvLookup) -> Result<Self, BoxError> {
+    pub(crate) fn new(
+        export: &SignalExport,
+        env: &EnvLookup,
+        error_handler: crate::diagnostics::ErrorHandler,
+    ) -> Result<Self, BoxError> {
+        validate_http_endpoint("metrics", &export.endpoint)?;
         let tls = export.tls.load()?;
         let client = if let Some(material) = tls {
             material.blocking_client(export.timeout)?
         } else {
-            let timeout = export.timeout;
-            // reqwest::blocking cannot be built directly on a Tokio runtime
-            // thread, so always construct it on a helper thread.
-            std::thread::Builder::new()
-                .name("libo11y-metrics-http".to_owned())
-                .spawn(move || {
-                    reqwest::blocking::Client::builder()
-                        .timeout(timeout)
-                        .build()
-                })?
-                .join()
-                .map_err(|_| "the thread building the HTTP client panicked")??
+            crate::export::tls::blocking_client(None, None, export.timeout)?
         };
 
         let mut headers = reqwest::header::HeaderMap::new();
@@ -558,6 +577,7 @@ impl OtlpHttpMetricSink {
             headers,
             timeout: export.timeout,
             temporality: temporality_preference(env),
+            error_handler,
             shutdown: AtomicBool::new(false),
         })
     }
@@ -608,6 +628,7 @@ impl OtlpHttpMetricSink {
             let response = match req.send() {
                 Ok(resp) => resp,
                 Err(err) => {
+                    let err = err.without_url();
                     return Err(OTelSdkError::InternalFailure(format!(
                         "OTLP/HTTP metric export failed: {err}"
                     )));
@@ -615,6 +636,7 @@ impl OtlpHttpMetricSink {
             };
             let status = response.status();
             if status.is_success() {
+                handle_http_partial_success(response, self.protocol, &self.error_handler);
                 return Ok(());
             }
             let retryable = matches!(status.as_u16(), 429 | 502 | 503 | 504);
@@ -672,12 +694,10 @@ pub(crate) struct OtlpGrpcMetricSink {
     channel: tonic::transport::Channel,
     runtime: tokio::runtime::Handle,
     compression: Compression,
-    metadata: Vec<(
-        tonic::metadata::MetadataKey<tonic::metadata::Ascii>,
-        tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
-    )>,
+    metadata: Vec<(http::HeaderName, http::HeaderValue)>,
     timeout: Duration,
     temporality: Temporality,
+    error_handler: crate::diagnostics::ErrorHandler,
     shutdown: AtomicBool,
 }
 
@@ -717,7 +737,11 @@ pub(crate) fn normalize_grpc_endpoint(raw: &str, insecure: bool) -> String {
 #[cfg(feature = "otlp-grpc")]
 impl OtlpGrpcMetricSink {
     /// Builds an OTLP/gRPC metric sink lazily on the current Tokio runtime.
-    pub(crate) fn new(export: &SignalExport, env: &EnvLookup) -> Result<Self, BoxError> {
+    pub(crate) fn new(
+        export: &SignalExport,
+        env: &EnvLookup,
+        error_handler: crate::diagnostics::ErrorHandler,
+    ) -> Result<Self, BoxError> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| -> BoxError {
             "OTLP over grpc needs a Tokio runtime: build the SDK inside one and keep it running while the SDK exports".into()
         })?;
@@ -741,13 +765,7 @@ impl OtlpGrpcMetricSink {
 
         let mut metadata = Vec::new();
         for (name, value) in resolve_headers(env) {
-            let lower = name.to_ascii_lowercase();
-            if let (Ok(k), Ok(v)) = (
-                tonic::metadata::MetadataKey::<tonic::metadata::Ascii>::from_bytes(
-                    lower.as_bytes(),
-                ),
-                tonic::metadata::MetadataValue::try_from(value.as_str()),
-            ) {
+            if let Some((k, v)) = crate::export::otlp::parse_grpc_header(&name, &value) {
                 metadata.push((k, v));
             }
         }
@@ -759,6 +777,7 @@ impl OtlpGrpcMetricSink {
             metadata,
             timeout: export.timeout,
             temporality: temporality_preference(env),
+            error_handler,
             shutdown: AtomicBool::new(false),
         })
     }
@@ -783,13 +802,28 @@ impl MetricSink for OtlpGrpcMetricSink {
             }
             let mut req = tonic::Request::new(request);
             req.set_timeout(timeout);
-            for (k, v) in metadata {
-                req.metadata_mut().insert(k, v);
+            if !metadata.is_empty() {
+                let mut headers =
+                    std::mem::replace(req.metadata_mut(), tonic::metadata::MetadataMap::new())
+                        .into_headers();
+                for (k, v) in metadata {
+                    headers.insert(k, v);
+                }
+                *req.metadata_mut() = tonic::metadata::MetadataMap::from_headers(headers);
             }
             client.export(req).await
         });
         match handle.await {
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(response)) => {
+                if let Some(partial) = response.into_inner().partial_success {
+                    report_partial_success(
+                        &self.error_handler,
+                        "TonicMetricsClient.PartialSuccess",
+                        &partial,
+                    );
+                }
+                Ok(())
+            }
             Ok(Err(status)) => Err(OTelSdkError::InternalFailure(format!(
                 "OTLP/gRPC metric export failed: {status}"
             ))),
@@ -806,6 +840,81 @@ impl MetricSink for OtlpGrpcMetricSink {
 
     fn temporality(&self) -> Temporality {
         self.temporality
+    }
+}
+
+/// Maximum response body bytes read while inspecting OTLP/HTTP partial success,
+/// matching `opentelemetry-http`'s 4 MiB cap.
+#[cfg(feature = "otlp-http")]
+const MAX_PARTIAL_SUCCESS_BODY_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Decodes an OTLP/HTTP `ExportMetricsServiceResponse` body and reports any
+/// non-empty `partial_success` directly to `error_handler` without failing or
+/// retrying the export.
+#[cfg(feature = "otlp-http")]
+fn handle_http_partial_success(
+    response: reqwest::blocking::Response,
+    protocol: crate::export::Protocol,
+    error_handler: &crate::diagnostics::ErrorHandler,
+) {
+    use io::Read as _;
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceResponse;
+    use prost::Message as _;
+
+    let mut body = Vec::new();
+    if response
+        .take(MAX_PARTIAL_SUCCESS_BODY_BYTES)
+        .read_to_end(&mut body)
+        .is_err()
+        || body.is_empty()
+    {
+        return;
+    }
+    let decoded: Result<ExportMetricsServiceResponse, String> =
+        if protocol == crate::export::Protocol::HttpJson {
+            serde_json::from_slice(&body).map_err(|err| err.to_string())
+        } else {
+            ExportMetricsServiceResponse::decode(body.as_slice()).map_err(|err| err.to_string())
+        };
+    match decoded {
+        Ok(resp) => {
+            if let Some(partial) = resp.partial_success {
+                report_partial_success(error_handler, "HttpMetricsClient.PartialSuccess", &partial);
+            }
+        }
+        Err(err) => {
+            tracing::debug!(
+                name: "HttpMetricsClient.ResponseParseError",
+                target: "opentelemetry-otlp",
+                error = %err,
+            );
+        }
+    }
+}
+
+/// Reports a non-empty collector partial-success response directly to the SDK's
+/// error handler so it is delivered from background periodic-reader threads
+/// even when no global `tracing` subscriber is installed.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn report_partial_success(
+    error_handler: &crate::diagnostics::ErrorHandler,
+    event_name: &'static str,
+    partial: &opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsPartialSuccess,
+) {
+    if partial.rejected_data_points > 0 || !partial.error_message.is_empty() {
+        use std::fmt::Write as _;
+
+        let mut message = format!(
+            "MetricsClient.PartialSuccess: client={event_name} rejected_data_points={}",
+            partial.rejected_data_points
+        );
+        if !partial.error_message.is_empty() {
+            let _ = write!(message, " error_message={}", partial.error_message);
+        }
+        error_handler(&crate::diagnostics::TelemetryError::with_target(
+            "opentelemetry-otlp",
+            message,
+        ));
     }
 }
 
@@ -962,5 +1071,296 @@ mod tests {
             normalize_grpc_endpoint("collector.example:4317/path://ignored", false),
             "https://collector.example:4317/path://ignored"
         );
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn http_metric_sink_rejects_malformed_endpoints_at_init() {
+        let noop: crate::diagnostics::ErrorHandler = Arc::new(|_| {});
+        for bad in [
+            "not-a-url",
+            "://missing-scheme",
+            "ftp://user:secret@collector:4318/v1/metrics?api_key=tok",
+            "http://",
+        ] {
+            let export = SignalExport {
+                route: crate::export::Route::Otlp,
+                protocol: crate::export::Protocol::HttpProtobuf,
+                endpoint: bad.to_owned(),
+                timeout: Duration::from_secs(5),
+                tls: crate::export::tls::TlsFiles::default(),
+            };
+            let err = OtlpHttpMetricSink::new(&export, &EnvLookup::empty(), Arc::clone(&noop))
+                .expect_err("malformed endpoint must fail init");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("invalid OTLP/HTTP metrics endpoint"),
+                "for {bad}: {msg}"
+            );
+            assert!(!msg.contains("secret"), "credential leaked: {msg}");
+            assert!(!msg.contains("tok"), "query token leaked: {msg}");
+        }
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn http_metric_sink_transport_errors_strip_url_credentials() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let noop: crate::diagnostics::ErrorHandler = Arc::new(|_| {});
+        let export = SignalExport {
+            route: crate::export::Route::Otlp,
+            protocol: crate::export::Protocol::HttpProtobuf,
+            endpoint: format!(
+                "http://user:secret@127.0.0.1:{}/v1/metrics?api_key=tok123",
+                addr.port()
+            ),
+            timeout: Duration::from_secs(2),
+            tls: crate::export::tls::TlsFiles::default(),
+        };
+        let sink = OtlpHttpMetricSink::new(&export, &EnvLookup::empty(), noop).expect("sink");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let err = rt
+            .block_on(sink.export(ExportMetricsServiceRequest::default()))
+            .expect_err("closed port must fail export");
+        let msg = err.to_string();
+        assert!(!msg.contains("secret"), "userinfo leaked: {msg}");
+        assert!(!msg.contains("tok123"), "query credential leaked: {msg}");
+        assert!(!msg.contains("api_key"), "query key leaked: {msg}");
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn http_metric_sink_reports_partial_success_directly_to_error_handler() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        use opentelemetry_proto::tonic::collector::metrics::v1::{
+            ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
+        };
+        use prost::Message as _;
+
+        let response_proto = ExportMetricsServiceResponse {
+            partial_success: Some(ExportMetricsPartialSuccess {
+                rejected_data_points: 3,
+                error_message: "bad label".to_owned(),
+            }),
+        };
+
+        for (protocol, content_type, body) in [
+            (
+                crate::export::Protocol::HttpProtobuf,
+                "application/x-protobuf",
+                response_proto.encode_to_vec(),
+            ),
+            (
+                crate::export::Protocol::HttpJson,
+                "application/json",
+                serde_json::to_vec(&response_proto).expect("json"),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).expect("head");
+                stream.write_all(&body).expect("body");
+            });
+
+            let reported = Arc::new(Mutex::new(Vec::<(Option<String>, String)>::new()));
+            let capture = Arc::clone(&reported);
+            let handler: crate::diagnostics::ErrorHandler = Arc::new(move |err| {
+                capture
+                    .lock()
+                    .expect("lock")
+                    .push((err.target().map(str::to_owned), err.message().to_owned()));
+            });
+
+            let export = SignalExport {
+                route: crate::export::Route::Otlp,
+                protocol,
+                endpoint: format!("http://{addr}/v1/metrics"),
+                timeout: Duration::from_secs(5),
+                tls: crate::export::tls::TlsFiles::default(),
+            };
+            let sink =
+                OtlpHttpMetricSink::new(&export, &EnvLookup::empty(), handler).expect("sink");
+
+            // No tracing subscriber is installed: delivery must still reach
+            // the error handler directly.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("rt");
+            rt.block_on(sink.export(ExportMetricsServiceRequest::default()))
+                .expect("partial success does not fail export");
+            server.join().expect("server");
+
+            let messages = reported.lock().expect("lock");
+            assert_eq!(
+                messages.len(),
+                1,
+                "expected 1 diagnostic for {protocol:?}: {messages:?}"
+            );
+            assert_eq!(messages[0].0.as_deref(), Some("opentelemetry-otlp"));
+            assert!(
+                messages[0].1.contains("rejected_data_points=3"),
+                "{messages:?}"
+            );
+            assert!(messages[0].1.contains("bad label"), "{messages:?}");
+        }
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn sdk_build_delivers_metric_partial_success_without_tracing_subscriber() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        use opentelemetry_proto::tonic::collector::metrics::v1::{
+            ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
+        };
+        use prost::Message as _;
+
+        let body = ExportMetricsServiceResponse {
+            partial_success: Some(ExportMetricsPartialSuccess {
+                rejected_data_points: 1,
+                error_message: "periodic reader partial".to_owned(),
+            }),
+        }
+        .encode_to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).expect("head");
+            stream.write_all(&body).expect("body");
+        });
+
+        let reported = Arc::new(Mutex::new(Vec::<String>::new()));
+        let capture = Arc::clone(&reported);
+        let env = EnvLookup::from_pairs([
+            ("OTEL_TRACES_EXPORTER", "none"),
+            ("OTEL_LOGS_EXPORTER", "none"),
+            ("OTEL_METRICS_EXPORTER", "otlp"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            (
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                &format!("http://{addr}/v1/metrics"),
+            ),
+        ]);
+        let sdk = crate::Sdk::builder()
+            .service_name("partial-no-subscriber")
+            .environment(crate::Environment::Test)
+            .without_console_log()
+            .without_runtime_metrics()
+            .env_lookup(env)
+            .with_error_handler(move |err| {
+                capture.lock().expect("lock").push(err.message().to_owned());
+            })
+            .build()
+            .expect("SDK");
+        sdk.meter("svc").u64_counter("hits").build().add(1, &[]);
+        sdk.force_flush().expect("flush");
+        server.join().expect("server");
+        let _ = sdk.shutdown();
+
+        let messages = reported.lock().expect("lock");
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("rejected_data_points=1")
+                    && m.contains("periodic reader partial")),
+            "partial success did not reach error handler on build(): {messages:?}"
+        );
+    }
+
+    #[cfg(feature = "otlp-grpc")]
+    #[tokio::test]
+    async fn grpc_metric_sink_reports_partial_success_directly_to_error_handler() {
+        use opentelemetry_proto::tonic::collector::metrics::v1::{
+            ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
+            metrics_service_server::{MetricsService, MetricsServiceServer},
+        };
+
+        struct PartialService;
+
+        #[tonic::async_trait]
+        impl MetricsService for PartialService {
+            async fn export(
+                &self,
+                _request: tonic::Request<ExportMetricsServiceRequest>,
+            ) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+                Ok(tonic::Response::new(ExportMetricsServiceResponse {
+                    partial_success: Some(ExportMetricsPartialSuccess {
+                        rejected_data_points: 2,
+                        error_message: "grpc partial".to_owned(),
+                    }),
+                }))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MetricsServiceServer::new(PartialService))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let reported = Arc::new(Mutex::new(Vec::<(Option<String>, String)>::new()));
+        let capture = Arc::clone(&reported);
+        let handler: crate::diagnostics::ErrorHandler = Arc::new(move |err| {
+            capture
+                .lock()
+                .expect("lock")
+                .push((err.target().map(str::to_owned), err.message().to_owned()));
+        });
+
+        let export = SignalExport {
+            route: crate::export::Route::Otlp,
+            protocol: crate::export::Protocol::Grpc,
+            endpoint: format!("http://{addr}"),
+            timeout: Duration::from_secs(5),
+            tls: crate::export::tls::TlsFiles::default(),
+        };
+        let sink =
+            OtlpGrpcMetricSink::new(&export, &EnvLookup::empty(), handler).expect("grpc sink");
+
+        sink.export(ExportMetricsServiceRequest::default())
+            .await
+            .expect("partial success does not fail export");
+        server.abort();
+
+        let messages = reported.lock().expect("lock");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].0.as_deref(), Some("opentelemetry-otlp"));
+        assert!(
+            messages[0].1.contains("rejected_data_points=2"),
+            "{messages:?}"
+        );
+        assert!(messages[0].1.contains("grpc partial"), "{messages:?}");
     }
 }
