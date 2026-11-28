@@ -379,6 +379,10 @@ pub(crate) fn run_steps(op: Op, steps: Vec<Step>, timeout: Duration) -> Vec<Sign
                     deadline.saturating_duration_since(Instant::now())
                 });
                 let outcome = if let Ok(result) = catch_unwind(AssertUnwindSafe(|| run(left))) {
+                    let provider_timeout = match &result {
+                        Err(opentelemetry_sdk::error::OTelSdkError::Timeout(after)) => Some(*after),
+                        _ => None,
+                    };
                     let errors = match window {
                         Some(window) => window.finish(result),
                         None => match result {
@@ -388,6 +392,10 @@ pub(crate) fn run_steps(op: Op, steps: Vec<Step>, timeout: Duration) -> Vec<Sign
                     };
                     if errors.is_empty() {
                         None
+                    } else if let Some(after) = provider_timeout
+                        && errors.len() == 1
+                    {
+                        Some(FailureKind::TimedOut(after))
                     } else {
                         Some(FailureKind::Errors(errors))
                     }
@@ -943,5 +951,23 @@ mod tests {
         assert!(!cell.claim_finished());
         cell.run(Duration::ZERO, || unreachable!("already finished"))
             .expect("clean");
+    }
+
+    #[test]
+    fn a_provider_timeout_result_reports_as_timeout() {
+        let busy = Arc::new(Busy::default());
+        let failures = run_steps(
+            Op::Shutdown,
+            vec![Step {
+                signal: Signal::Logs,
+                busy,
+                failures: None,
+                run: Box::new(|_| Err(OTelSdkError::Timeout(Duration::from_millis(40)))),
+            }],
+            Duration::from_secs(5),
+        );
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].is_timeout());
+        assert_eq!(failures[0].error_type(), "timeout");
     }
 }

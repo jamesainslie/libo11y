@@ -44,7 +44,8 @@ export interface ReactNativePlatformOptions {
 /**
  * A React Native Platform, named "react-native": env from browserEnv over MOBILE_ENV_DEFAULTS,
  * detectReactNativeResource, the options' context manager (default upstream's
- * StackContextManager), the exporter set over the delivery, console lines through the console
+ * StackContextManager), the exporter set over the delivery with the gate as its metric consent
+ * boundary, console lines through the console
  * methods captured when the platform is built (so captureConsole cannot recurse), core's own SHA-1
  * (Hermes has no Web Crypto), UUIDs from uuidCrypto, the global console for captureConsole, and
  * the gate. No runtime metrics.
@@ -60,7 +61,7 @@ export function reactNativePlatform(o: ReactNativePlatformOptions): Platform {
     env: () => vars,
     detectResource: (hermetic) => detectReactNativeResource({ env: o.env, hermetic, vars }),
     contextManager: o.exportOptions.contextManager ?? createContextManager,
-    buildExporters: (req) => o.createExporterSet(req, o.delivery, o.endpoints),
+    buildExporters: (req) => o.createExporterSet(req, o.delivery, o.endpoints, { gate: o.gate }),
     writeConsoleLine: (line) => log(line),
     writeDiagnosticLine: (line) => warn(line),
     sha1: async (data) => sha1(data),

@@ -12,7 +12,6 @@ use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
-use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
 use tracing::Subscriber;
 use tracing_subscriber::Layer;
@@ -140,14 +139,6 @@ impl Sdk {
     #[must_use]
     pub fn meter_provider(&self) -> &Libo11yMeterProvider {
         &self.0.meter_provider
-    }
-
-    /// The underlying OpenTelemetry SDK meter provider. Prefer
-    /// [`Sdk::meter_provider`] or [`Sdk::meter`] so measurements are
-    /// classified and record exemplars.
-    #[must_use]
-    pub fn sdk_meter_provider(&self) -> &SdkMeterProvider {
-        self.0.meter_provider.sdk()
     }
 
     /// A classifying, exemplar-aware meter on the SDK's meter provider.

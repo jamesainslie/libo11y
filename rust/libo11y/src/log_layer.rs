@@ -236,8 +236,8 @@ pub trait LogSink: Send + Sync {
 /// Events emitted via [`Sdk::event`](crate::Sdk::event) carry `None`, matching
 /// Go's PC 0.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SourceLocation {
-    pub(crate) file: Option<&'static str>,
+pub(crate) struct SourceLocation<'a> {
+    pub(crate) file: Option<&'a str>,
     pub(crate) line: Option<u32>,
 }
 
@@ -329,8 +329,8 @@ impl LogPipeline {
         timestamp: SystemTime,
         level: Level,
         message: &str,
-        target: &'static str,
-        source: Option<SourceLocation>,
+        target: &str,
+        source: Option<SourceLocation<'_>>,
         attrs: Vec<(Key, AnyValue)>,
         reserved_event_name: Option<&str>,
         force_override: bool,
@@ -385,13 +385,13 @@ impl LogPipeline {
             otlp_record.set_severity_number(severity_number(level));
             otlp_record.set_severity_text(level_str(level));
             otlp_record.set_body(AnyValue::from(message.to_owned()));
-            otlp_record.set_target(target);
+            otlp_record.set_target(target.to_owned());
             if let (Some(tid), Some(sid)) = (trace_id, span_id) {
                 otlp_record.set_trace_context(tid, sid, trace_flags);
             }
             if let Some(src) = source {
                 if let Some(file) = src.file {
-                    otlp_record.add_attribute("code.file.path", file);
+                    otlp_record.add_attribute("code.file.path", file.to_owned());
                 }
                 if let Some(line) = src.line {
                     otlp_record.add_attribute("code.line.number", i64::from(line));
@@ -512,11 +512,21 @@ pub(crate) fn value_to_any(value: Value) -> AnyValue {
 struct FieldExtractor {
     message: Option<String>,
     attrs: Vec<(Key, AnyValue)>,
+    skip_log_crate_meta: bool,
 }
 
 impl FieldExtractor {
     fn push(&mut self, field: &Field, value: AnyValue) {
-        if field.name() == "message" {
+        let name = field.name();
+        if self.skip_log_crate_meta
+            && matches!(
+                name,
+                "log.target" | "log.module_path" | "log.file" | "log.line"
+            )
+        {
+            return;
+        }
+        if name == "message" {
             self.message = Some(match value {
                 AnyValue::String(s) => s.as_str().to_owned(),
                 AnyValue::Int(i) => i.to_string(),
@@ -525,7 +535,7 @@ impl FieldExtractor {
                 other => format!("{other:?}"),
             });
         } else {
-            self.attrs.push((Key::from_static_str(field.name()), value));
+            self.attrs.push((Key::from_static_str(name), value));
         }
     }
 }
@@ -615,19 +625,34 @@ where
             return;
         }
         let pipeline = (self.pipeline)();
-        let metadata = event.metadata();
+        #[cfg(feature = "log")]
+        let normalized = tracing_log::NormalizeEvent::normalized_metadata(event);
+        #[cfg(feature = "log")]
+        let (metadata, is_log_crate) = match normalized.as_ref() {
+            Some(norm) => (norm, true),
+            None => (event.metadata(), false),
+        };
+        #[cfg(not(feature = "log"))]
+        let (metadata, is_log_crate) = (event.metadata(), false);
+
         let level = *metadata.level();
         if !current_forced && !pipeline.level.accepts(level) {
             return;
         }
-        let cx = event_context::<S>(event, self.dispatch.get());
-        let mut extractor = FieldExtractor::default();
-        event.record(&mut extractor);
-        // SQLx 0.9 logs slow statements at WARN by default under target
-        // `sqlx::query` with raw SQL in `db.statement` and `summary`. Drop
-        // those fields so raw query literals cannot leak through libo11y's
-        // default log pipeline; safe timing and row-count fields remain.
+        // SQLx 0.9 logs raw SQL in the message body of `sqlx::explain` at
+        // TRACE level and in `db.statement`/`summary` of `sqlx::query` at
+        // WARN/DEBUG. Drop `sqlx::explain` completely and strip the SQL fields
+        // from `sqlx::query` (keeping safe timing and row-count fields).
         let target = metadata.target();
+        if target == "sqlx::explain" || target.starts_with("sqlx::explain::") {
+            return;
+        }
+        let cx = event_context::<S>(event, self.dispatch.get());
+        let mut extractor = FieldExtractor {
+            skip_log_crate_meta: is_log_crate,
+            ..FieldExtractor::default()
+        };
+        event.record(&mut extractor);
         if target == "sqlx::query" || target.starts_with("sqlx::query::") {
             extractor
                 .attrs
@@ -646,7 +671,7 @@ where
             SystemTime::now(),
             level,
             extractor.message.as_deref().unwrap_or(""),
-            metadata.target(),
+            target,
             source,
             extractor.attrs,
             None,

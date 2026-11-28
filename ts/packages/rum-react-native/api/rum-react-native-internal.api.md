@@ -44,7 +44,17 @@ export interface AppStartOptions {
 export function createAppStart(o: AppStartOptions): AppStart;
 
 // @public
-export function preloadedStorage(storage: KeyValueStorage, keys: readonly string[]): Promise<ConfigCacheStorage>;
+export interface DeviceSessionStore extends SessionStore {
+    flush(): Promise<void>;
+}
+
+// @public
+export interface PreloadedStorage extends ConfigCacheStorage {
+    flush(): Promise<void>;
+}
+
+// @public
+export function preloadedStorage(storage: KeyValueStorage, keys: readonly string[]): Promise<PreloadedStorage>;
 
 // @public
 export function reactNativeBinding(deps: ReactNativeDeps, o: ReactNativeBindingOptions): ReactNativeRumBind;
@@ -117,7 +127,7 @@ export interface StartupTimingLike {
 }
 
 // @public
-export function storageSessionStore(storage: KeyValueStorage): SessionStore;
+export function storageSessionStore(storage: KeyValueStorage): DeviceSessionStore;
 
 // (No @packageDocumentation comment for this package)
 

@@ -70,6 +70,32 @@ adhere to [Semantic Versioning](https://semver.org/).
   earlier SDK or another library had installed kept receiving records.
 - The README named spec 1.1.0 as the schema URL every resource carries.
   It is spec 1.3.0, as `spec.SchemaURL` says.
+- `o11yhttp`: `WithCanonicalLine` now copies `Request.MultipartForm` back
+  to the original request when the handler returns or panics, so
+  `net/http` can remove temporary upload files created on the cloned
+  request.
+- `o11yhttp`: matched HTTP server spans now carry `http.route` with the
+  ServeMux path template, matching the duration metric and request
+  summary.
+- `o11yhttp`: the default span name formatter names unrouted server spans
+  by the normalized request method (`GET`, or `HTTP` for unknown methods)
+  instead of the `operation` string, matching `docs/SPEC.md` section 3. A
+  custom `WithSpanNameFormatter` still receives `operation`.
+- `o11yhttp` and `o11ygin`: `WithFilter` and `WithIgnorePaths` now run
+  once per request at the outer edge before instrumentation modifies the
+  request context, rather than re-evaluating inside the span or after
+  wrapping `c.Request`.
+- `o11yhttp`: documented that `WithCanonicalLine` is a no-op without
+  `WithSDK`.
+- `(*Record).Max` now ignores `math.NaN()` instead of letting `NaN`
+  overwrite a recorded maximum or create a `NaN` entry.
+- `o11ytest`: `(*Recorder).AssertCorrelated` now checks `span_id`
+  alongside `trace_id` on correlated log records.
+- `redact`: `Struct` JSON marshaling now renders a `slog.KindDuration`
+  value returned by a `slog.LogValuer` as its `String` form (such as
+  `"1s"`), matching direct `time.Duration` fields and the text surface.
+- Updated `PIIAllow` godoc and stale `go/README.md` entries for
+  `WithLogExporter`, `WithErrorHandler`, and `o11y.rum.element.text`.
 
 ## [0.4.0] - 2026-11-27
 
