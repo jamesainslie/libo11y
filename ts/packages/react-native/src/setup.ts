@@ -137,6 +137,7 @@ export async function setupReactNativeWith(
   install: boolean,
 ): Promise<ReactNativeTelemetry> {
   const hermetic = options.hermetic === true;
+  const sdkDisabled = !hermetic && (options.env?.OTEL_SDK_DISABLED ?? "").trim().toLowerCase() === "true";
   requireAbsoluteEndpoints(options, hermetic);
   const t = options.transport ?? {};
   // Only the initial state: respectDoNotTrack and respectGlobalPrivacyControl stay off, because a
@@ -173,6 +174,7 @@ export async function setupReactNativeWith(
       transport,
       queue,
       gate: controller,
+      disabled: sdkDisabled,
       persistFirst: true,
       mode: () => "normal",
       isOnline: () => true,

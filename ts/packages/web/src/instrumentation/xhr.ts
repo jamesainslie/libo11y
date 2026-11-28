@@ -21,6 +21,7 @@ import {
   sentMethod,
   serverAttributes,
   spanName,
+  trackRequestConsent,
   urlAttributes,
   XHR_SETTER,
 } from "./http-common.ts";
@@ -56,7 +57,7 @@ function startXhrSpan(
   instruments: HttpInstruments,
   telemetry: Telemetry | undefined,
 ): { readonly span: Span; readonly finish: (outcome: Outcome) => void } {
-  const { tracer, histogram } = instruments;
+  const { tracer, histogram, consent } = instruments;
   const start = performance.now();
   const raw = opened.method;
   const { method } = normalizeMethod(raw);
@@ -74,6 +75,7 @@ function startXhrSpan(
   const onLoadEnd = (): void => finish({ kind: "loadend" });
   for (const type of FAILURE_EVENTS) xhr.addEventListener(type, onFailure);
   xhr.addEventListener("loadend", onLoadEnd);
+  const grant = trackRequestConsent(consent);
   let ended = false;
   const finish = (outcome: Outcome): void => {
     if (ended) return;
@@ -83,7 +85,12 @@ function startXhrSpan(
     // A throw from a span processor or an instrument never replaces the response or the XHR's own
     // error, and never escapes a loadend listener.
     try {
-      end(outcome);
+      try {
+        end(outcome);
+      } finally {
+        grant.unsubscribe();
+        span.end();
+      }
     } catch (err) {
       reportError(telemetry, "installXhrInstrumentation: ending the request's telemetry failed", err);
     }
@@ -109,6 +116,7 @@ function startXhrSpan(
       span.setAttribute("error.type", errorType);
       span.setStatus({ code: SpanStatusCode.ERROR });
     }
+    if (!grant.recording()) return;
     histogram.record(
       (performance.now() - start) / 1000,
       {
@@ -119,7 +127,6 @@ function startXhrSpan(
       },
       trace.setSpan(ROOT_CONTEXT, span),
     );
-    span.end();
   };
   return { span, finish };
 }

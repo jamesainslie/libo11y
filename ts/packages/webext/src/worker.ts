@@ -133,6 +133,7 @@ function withManifestVersion(platform: Platform, version: string): Platform {
 
 /** What the export listener needs once the telemetry is up. */
 interface Accepting {
+  readonly sdkDisabled: boolean;
   readonly gate: ConsentController;
   readonly queue: PersistentQueue;
   readonly delivery: Delivery;
@@ -162,6 +163,7 @@ async function accept(message: unknown, target: Accepting | undefined): Promise<
   if (target === undefined) return refused("the worker's telemetry is not set up");
   if (!isExportMessage(message)) return refused("malformed export message");
   await target.refreshConsent();
+  if (target.sdkDisabled) return ACCEPTED;
   if (!target.gate.recording()) return refused(CONSENT_CLOSED);
   const entry = await target.queue.put({ signal: message.signal, body: message.body });
   if (entry === undefined) return refused("the queue refused the batch");
@@ -194,7 +196,7 @@ async function answer(
   } catch (err) {
     diag.debug("o11y: webext worker could not answer an export", err);
   }
-  if (reply.ok) void target?.delivery.drain();
+  if (reply.ok && target !== undefined && !target.sdkDisabled) void target.delivery.drain();
 }
 
 /** How many early traced messages the worker holds at most; more are left to other contexts. */
@@ -231,6 +233,8 @@ export async function setupWorkerWith(
   options: WorkerSetupOptions,
   deps: WorkerDeps,
 ): Promise<WorkerTelemetry> {
+  const hermetic = options.hermetic === true;
+  const sdkDisabled = !hermetic && (options.env?.OTEL_SDK_DISABLED ?? "").trim().toLowerCase() === "true";
   const chrome = deps.chrome;
   if (chrome === undefined) {
     throw new Error("o11y: setupWorker needs the extension API (chrome.runtime) of a service worker");
@@ -334,7 +338,7 @@ export async function setupWorkerWith(
         diag.warn("o11y: clearing the queue of a denied wake failed", err);
       }
     }
-    const endpoints = deps.resolveEndpoints(options, options.hermetic === true);
+    const endpoints = deps.resolveEndpoints(options, hermetic);
     const t = options.transport ?? {};
     const transport = deps.createHttpTransport({
       endpoints,
@@ -347,6 +351,7 @@ export async function setupWorkerWith(
       transport,
       queue,
       gate: controller,
+      disabled: sdkDisabled,
       persistFirst: true,
       mode: () => "normal",
       ...(t.initialBackoffMillis === undefined ? {} : { initialBackoffMillis: t.initialBackoffMillis }),
@@ -444,7 +449,13 @@ export async function setupWorkerWith(
     throw err;
   }
 
-  settle({ gate: controller, queue, delivery, refreshConsent: sync?.refresh ?? (async () => {}) });
+  settle({
+    sdkDisabled,
+    gate: controller,
+    queue,
+    delivery,
+    refreshConsent: sync?.refresh ?? (async () => {}),
+  });
   setTimeout(releaseHeld, 0);
   void delivery.drain();
   return handle;
