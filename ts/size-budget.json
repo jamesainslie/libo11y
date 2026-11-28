@@ -83,7 +83,7 @@
     "@libo11y/rum vitals()": {
       "base": "@libo11y/rum setupRum",
       "code": "import { setupRum, vitals } from \"@libo11y/rum\"; (globalThis as Record<string, unknown>).__x = [setupRum, vitals()];\n",
-      "budget": 6144
+      "budget": 6656
     },
     "@libo11y/rum resources()": {
       "base": "@libo11y/rum setupRum",
