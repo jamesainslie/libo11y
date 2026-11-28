@@ -8,9 +8,13 @@
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoAnyValue;
@@ -481,8 +485,10 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Validates an OTLP/HTTP endpoint URL at SDK init so malformed URLs fail
-/// immediately without leaking embedded credentials or query strings.
+/// Validates an OTLP/HTTP endpoint URL at SDK init with both the WHATWG URL
+/// parser (`reqwest::Url`) and the stricter `http::Uri` parser upstream uses,
+/// so malformed URLs (including unescaped spaces or invalid userinfo characters)
+/// fail immediately without leaking embedded credentials or query strings.
 #[cfg(feature = "otlp-http")]
 pub(crate) fn validate_http_endpoint(
     signal: &str,
@@ -502,12 +508,181 @@ pub(crate) fn validate_http_endpoint(
         )
         .into());
     }
+    if endpoint.parse::<http::Uri>().is_err() {
+        return Err(format!(
+            "invalid OTLP/HTTP {signal} endpoint {}: invalid URI syntax",
+            libo11y_spec::go_quote(&safe_endpoint)
+        )
+        .into());
+    }
     Ok(parsed)
 }
 
+/// Validates a normalized OTLP/gRPC endpoint string using `tonic`'s own
+/// [`tonic::transport::Endpoint::from_shared`] parser so malformed URIs fail
+/// immediately without exposing embedded credentials or query strings.
+#[cfg(feature = "otlp-grpc")]
+pub(crate) fn validate_grpc_endpoint(
+    signal: &str,
+    endpoint_str: &str,
+) -> Result<tonic::transport::Endpoint, BoxError> {
+    let safe_endpoint = crate::sanitize::sanitize_endpoint(endpoint_str);
+    tonic::transport::Endpoint::from_shared(endpoint_str.to_owned()).map_err(|_| {
+        format!(
+            "invalid OTLP/gRPC {signal} endpoint {}: invalid URI syntax",
+            libo11y_spec::go_quote(&safe_endpoint)
+        )
+        .into()
+    })
+}
+
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+const METRIC_MAX_RETRIES: u32 = 3;
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+const METRIC_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+const METRIC_MAX_BACKOFF: Duration = Duration::from_secs(5);
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+const METRIC_MAX_THROTTLE: Duration = Duration::from_secs(30);
+
+/// Computes a jittered exponential backoff delay for retry `attempt` (0-based),
+/// honoring an optional server-supplied throttle delay (`Retry-After` or
+/// `grpc-retry-pushback-ms`). Returns `None` if waiting would exhaust
+/// `remaining` before another attempt could start.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn next_retry_delay(
+    attempt: u32,
+    server_delay: Option<Duration>,
+    remaining: Duration,
+) -> Option<Duration> {
+    if remaining.is_zero() {
+        return None;
+    }
+    let delay = if let Some(hint) = server_delay {
+        hint.min(METRIC_MAX_THROTTLE)
+    } else {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let base = METRIC_INITIAL_BACKOFF
+            .saturating_mul(1u32 << attempt.min(10))
+            .min(METRIC_MAX_BACKOFF);
+        let half = base / 2;
+        let jitter = jitter_up_to(half, COUNTER.fetch_add(1, Ordering::Relaxed));
+        half.saturating_add(jitter)
+    };
+    (delay < remaining).then_some(delay)
+}
+
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn jitter_up_to(max: Duration, salt: u64) -> Duration {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher as _;
+
+    let max_ms = u64::try_from(max.as_millis()).unwrap_or(u64::MAX);
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u32(nanos);
+    hasher.write_u64(salt);
+    let picked = hasher.finish() % (max_ms.saturating_add(1));
+    Duration::from_millis(picked)
+}
+
+/// Computes the remaining time before `deadline` (`None` means `Instant`
+/// overflowed on an enormous configured timeout, so fall back to `fallback`).
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn remaining_before(deadline: Option<Instant>, fallback: Duration) -> Duration {
+    deadline.map_or(fallback, |d| d.saturating_duration_since(Instant::now()))
+}
+
+/// Sleeps up to `delay` in bounded slices, returning `false` early if
+/// `shutdown` becomes set.
+#[cfg(feature = "otlp-http")]
+fn sleep_blocking_or_shutdown(delay: Duration, shutdown: &AtomicBool) -> bool {
+    const SLICE: Duration = Duration::from_millis(25);
+    let Some(until) = Instant::now().checked_add(delay) else {
+        return !shutdown.load(Ordering::Acquire);
+    };
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(SLICE));
+    }
+}
+
+/// Reports whether an HTTP transport error is transient and eligible for retry.
+#[cfg(feature = "otlp-http")]
+fn is_retryable_http_error(err: &reqwest::Error) -> bool {
+    if err.is_builder() || err.is_redirect() || err.is_decode() {
+        return false;
+    }
+    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+}
+
+/// Reports whether a gRPC status code is retryable per the OTLP exporter
+/// specification.
+#[cfg(feature = "otlp-grpc")]
+const fn is_retryable_grpc_code(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::Cancelled
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::Aborted
+            | tonic::Code::OutOfRange
+            | tonic::Code::Unavailable
+            | tonic::Code::DataLoss
+    )
+}
+
+/// Server-supplied gRPC retry pushback directive.
+#[cfg(feature = "otlp-grpc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrpcRetryHint {
+    /// Server explicitly forbade retries (negative or unparseable
+    /// `grpc-retry-pushback-ms` per gRFC A6).
+    NoRetry,
+    /// Wait at least this duration before retrying.
+    Delay(Duration),
+    /// No server hint present; use exponential backoff with jitter.
+    Default,
+}
+
+/// Extracts an optional server retry directive from gRPC error metadata
+/// (`grpc-retry-pushback-ms` per gRFC A6, else `retry-after` in seconds).
+#[cfg(feature = "otlp-grpc")]
+fn grpc_retry_hint(metadata: &tonic::metadata::MetadataMap) -> GrpcRetryHint {
+    if let Some(raw) = metadata
+        .get("grpc-retry-pushback-ms")
+        .and_then(|v| v.to_str().ok())
+    {
+        return match raw.trim().parse::<i64>() {
+            Ok(ms) if ms >= 0 => {
+                GrpcRetryHint::Delay(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+            }
+            _ => GrpcRetryHint::NoRetry,
+        };
+    }
+    metadata
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(GrpcRetryHint::Default, |secs| {
+            GrpcRetryHint::Delay(Duration::from_secs(secs))
+        })
+}
+
 /// OTLP/HTTP metric sink supporting `http/protobuf` and `http/json`, gzip
-/// compression, custom headers, TLS/mTLS, timeouts, and exponential-backoff
-/// retries on 429/502/503/504.
+/// compression, custom headers, TLS/mTLS, timeouts, and jittered
+/// exponential-backoff retries bounded by one export deadline.
 #[cfg(feature = "otlp-http")]
 pub(crate) struct OtlpHttpMetricSink {
     client: reqwest::blocking::Client,
@@ -525,7 +700,10 @@ pub(crate) struct OtlpHttpMetricSink {
 impl fmt::Debug for OtlpHttpMetricSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OtlpHttpMetricSink")
-            .field("endpoint", &self.endpoint)
+            .field(
+                "endpoint",
+                &crate::sanitize::sanitize_endpoint(&self.endpoint),
+            )
             .field("protocol", &self.protocol)
             .field("compression", &self.compression)
             .field("temporality", &self.temporality)
@@ -535,9 +713,6 @@ impl fmt::Debug for OtlpHttpMetricSink {
 
 #[cfg(feature = "otlp-http")]
 impl OtlpHttpMetricSink {
-    const MAX_RETRIES: u32 = 3;
-    const BASE_BACKOFF: Duration = Duration::from_millis(100);
-
     /// Builds an OTLP/HTTP metric sink from `export` and `env`.
     pub(crate) fn new(
         export: &SignalExport,
@@ -612,13 +787,19 @@ impl OtlpHttpMetricSink {
     }
 
     fn send_with_retry(&self, body: &[u8], content_type: &'static str) -> OTelSdkResult {
-        for attempt in 0..=Self::MAX_RETRIES {
+        let deadline = Instant::now().checked_add(self.timeout);
+        for attempt in 0..=METRIC_MAX_RETRIES {
             if self.shutdown.load(Ordering::Acquire) {
                 return Err(OTelSdkError::AlreadyShutdown);
+            }
+            let remaining = remaining_before(deadline, self.timeout);
+            if remaining.is_zero() {
+                return Err(OTelSdkError::Timeout(self.timeout));
             }
             let mut req = self
                 .client
                 .post(&self.endpoint)
+                .timeout(remaining)
                 .headers(self.headers.clone())
                 .header(reqwest::header::CONTENT_TYPE, content_type)
                 .body(body.to_vec());
@@ -628,9 +809,19 @@ impl OtlpHttpMetricSink {
             let response = match req.send() {
                 Ok(resp) => resp,
                 Err(err) => {
-                    let err = err.without_url();
+                    let retryable = is_retryable_http_error(&err);
+                    let safe_err = err.without_url();
+                    if retryable && attempt < METRIC_MAX_RETRIES {
+                        let left = remaining_before(deadline, self.timeout);
+                        if let Some(delay) = next_retry_delay(attempt, None, left) {
+                            if !sleep_blocking_or_shutdown(delay, &self.shutdown) {
+                                return Err(OTelSdkError::AlreadyShutdown);
+                            }
+                            continue;
+                        }
+                    }
                     return Err(OTelSdkError::InternalFailure(format!(
-                        "OTLP/HTTP metric export failed: {err}"
+                        "OTLP/HTTP metric export failed: {safe_err}"
                     )));
                 }
             };
@@ -640,17 +831,20 @@ impl OtlpHttpMetricSink {
                 return Ok(());
             }
             let retryable = matches!(status.as_u16(), 429 | 502 | 503 | 504);
-            if retryable && attempt < Self::MAX_RETRIES {
+            if retryable && attempt < METRIC_MAX_RETRIES {
                 let retry_after = response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .map(Duration::from_secs);
-                let exp = Self::BASE_BACKOFF.saturating_mul(1u32 << attempt);
-                let delay = retry_after.unwrap_or(exp).min(self.timeout);
-                std::thread::sleep(delay);
-                continue;
+                let left = remaining_before(deadline, self.timeout);
+                if let Some(delay) = next_retry_delay(attempt, retry_after, left) {
+                    if !sleep_blocking_or_shutdown(delay, &self.shutdown) {
+                        return Err(OTelSdkError::AlreadyShutdown);
+                    }
+                    continue;
+                }
             }
             return Err(OTelSdkError::InternalFailure(format!(
                 "OTLP/HTTP metric export rejected with HTTP {}",
@@ -698,7 +892,8 @@ pub(crate) struct OtlpGrpcMetricSink {
     timeout: Duration,
     temporality: Temporality,
     error_handler: crate::diagnostics::ErrorHandler,
-    shutdown: AtomicBool,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(feature = "otlp-grpc")]
@@ -750,7 +945,7 @@ impl OtlpGrpcMetricSink {
 
         let endpoint_str = normalize_grpc_endpoint(&export.endpoint, insecure);
         let mut endpoint =
-            tonic::transport::Endpoint::from_shared(endpoint_str.clone())?.timeout(export.timeout);
+            validate_grpc_endpoint("metrics", &endpoint_str)?.timeout(export.timeout);
         if !endpoint_str.starts_with("unix:")
             && (tls.is_some()
                 || endpoint
@@ -778,7 +973,8 @@ impl OtlpGrpcMetricSink {
             timeout: export.timeout,
             temporality: temporality_preference(env),
             error_handler,
-            shutdown: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         })
     }
 }
@@ -793,40 +989,82 @@ impl MetricSink for OtlpGrpcMetricSink {
         let compression = self.compression;
         let metadata = self.metadata.clone();
         let timeout = self.timeout;
+        let shutdown = Arc::clone(&self.shutdown);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
+        let error_handler = Arc::clone(&self.error_handler);
         let handle = self.runtime.spawn(async move {
             use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
 
+            let deadline = Instant::now().checked_add(timeout);
             let mut client = MetricsServiceClient::new(channel);
             if compression == Compression::Gzip {
                 client = client.send_compressed(tonic::codec::CompressionEncoding::Gzip);
             }
-            let mut req = tonic::Request::new(request);
-            req.set_timeout(timeout);
-            if !metadata.is_empty() {
-                let mut headers =
-                    std::mem::replace(req.metadata_mut(), tonic::metadata::MetadataMap::new())
-                        .into_headers();
-                for (k, v) in metadata {
-                    headers.insert(k, v);
+            for attempt in 0..=METRIC_MAX_RETRIES {
+                if shutdown.load(Ordering::Acquire) {
+                    return Err(OTelSdkError::AlreadyShutdown);
                 }
-                *req.metadata_mut() = tonic::metadata::MetadataMap::from_headers(headers);
+                let remaining = remaining_before(deadline, timeout);
+                if remaining.is_zero() {
+                    return Err(OTelSdkError::Timeout(timeout));
+                }
+                let mut req = tonic::Request::new(request.clone());
+                req.set_timeout(remaining);
+                if !metadata.is_empty() {
+                    let mut headers =
+                        std::mem::replace(req.metadata_mut(), tonic::metadata::MetadataMap::new())
+                            .into_headers();
+                    for (k, v) in &metadata {
+                        headers.insert(k.clone(), v.clone());
+                    }
+                    *req.metadata_mut() = tonic::metadata::MetadataMap::from_headers(headers);
+                }
+                match client.export(req).await {
+                    Ok(response) => {
+                        if let Some(partial) = response.into_inner().partial_success {
+                            report_partial_success(
+                                &error_handler,
+                                "TonicMetricsClient.PartialSuccess",
+                                &partial,
+                            );
+                        }
+                        return Ok(());
+                    }
+                    Err(status) => {
+                        if is_retryable_grpc_code(status.code()) && attempt < METRIC_MAX_RETRIES {
+                            let server_delay = match grpc_retry_hint(status.metadata()) {
+                                GrpcRetryHint::NoRetry => None,
+                                GrpcRetryHint::Delay(d) => Some(Some(d)),
+                                GrpcRetryHint::Default => Some(None),
+                            };
+                            if let Some(hint) = server_delay {
+                                let left = remaining_before(deadline, timeout);
+                                if let Some(delay) = next_retry_delay(attempt, hint, left) {
+                                    let mut notified = std::pin::pin!(shutdown_notify.notified());
+                                    notified.as_mut().enable();
+                                    if shutdown.load(Ordering::Acquire) {
+                                        return Err(OTelSdkError::AlreadyShutdown);
+                                    }
+                                    let _ = tokio::time::timeout(delay, notified).await;
+                                    if shutdown.load(Ordering::Acquire) {
+                                        return Err(OTelSdkError::AlreadyShutdown);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        return Err(OTelSdkError::InternalFailure(format!(
+                            "OTLP/gRPC metric export failed: {status}"
+                        )));
+                    }
+                }
             }
-            client.export(req).await
+            Err(OTelSdkError::InternalFailure(
+                "OTLP/gRPC metric export exhausted retries".to_owned(),
+            ))
         });
         match handle.await {
-            Ok(Ok(response)) => {
-                if let Some(partial) = response.into_inner().partial_success {
-                    report_partial_success(
-                        &self.error_handler,
-                        "TonicMetricsClient.PartialSuccess",
-                        &partial,
-                    );
-                }
-                Ok(())
-            }
-            Ok(Err(status)) => Err(OTelSdkError::InternalFailure(format!(
-                "OTLP/gRPC metric export failed: {status}"
-            ))),
+            Ok(result) => result,
             Err(join_err) => Err(OTelSdkError::InternalFailure(format!(
                 "OTLP/gRPC metric export task failed: {join_err}"
             ))),
@@ -835,6 +1073,7 @@ impl MetricSink for OtlpGrpcMetricSink {
 
     fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
         self.shutdown.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
         Ok(())
     }
 
@@ -1362,5 +1601,249 @@ mod tests {
             "{messages:?}"
         );
         assert!(messages[0].1.contains("grpc partial"), "{messages:?}");
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn http_metric_sink_debug_sanitizes_endpoint() {
+        let export = SignalExport {
+            route: crate::export::Route::Otlp,
+            protocol: crate::export::Protocol::HttpProtobuf,
+            endpoint: "http://svc:topsecret@127.0.0.1:4318/v1/metrics?api_key=tok999".to_owned(),
+            timeout: Duration::from_secs(5),
+            tls: crate::export::tls::TlsFiles::default(),
+        };
+        let sink = OtlpHttpMetricSink::new(
+            &export,
+            &EnvLookup::empty(),
+            crate::diagnostics::default_handler(),
+        )
+        .expect("http sink");
+        let rendered = format!("{sink:?}");
+        assert!(!rendered.contains("topsecret"), "{rendered}");
+        assert!(!rendered.contains("tok999"), "{rendered}");
+        assert!(rendered.contains("127.0.0.1:4318"), "{rendered}");
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn http_metric_sink_retries_transient_errors_and_respects_single_deadline() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = Arc::clone(&calls);
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                server_calls.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                match attempt {
+                    // 1. Abrupt close -> transient transport error (retried).
+                    0 => drop(stream),
+                    // 2. HTTP 503 -> retryable status (retried).
+                    1 => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    // 3. HTTP 200 -> success.
+                    _ => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        let export = SignalExport {
+            route: crate::export::Route::Otlp,
+            protocol: crate::export::Protocol::HttpProtobuf,
+            endpoint: format!("http://{addr}/v1/metrics"),
+            timeout: Duration::from_secs(5),
+            tls: crate::export::tls::TlsFiles::default(),
+        };
+        let sink = OtlpHttpMetricSink::new(
+            &export,
+            &EnvLookup::empty(),
+            crate::diagnostics::default_handler(),
+        )
+        .expect("http sink");
+        let res = std::pin::pin!(sink.export(ExportMetricsServiceRequest::default()));
+        // Blocking ready future: poll once.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let std::task::Poll::Ready(out) = res.poll(&mut cx) else {
+            panic!("http sink export is ready");
+        };
+        out.expect("retried export should succeed on third attempt");
+        server.join().expect("server");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Verify Retry-After exceeding remaining deadline fails immediately
+        // instead of sleeping past the single export timeout.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let slow_addr = slow_listener.local_addr().expect("addr");
+        let slow_server = std::thread::spawn(move || {
+            let (mut stream, _) = slow_listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let short_export = SignalExport {
+            route: crate::export::Route::Otlp,
+            protocol: crate::export::Protocol::HttpProtobuf,
+            endpoint: format!("http://{slow_addr}/v1/metrics"),
+            timeout: Duration::from_millis(250),
+            tls: crate::export::tls::TlsFiles::default(),
+        };
+        let short_sink = OtlpHttpMetricSink::new(
+            &short_export,
+            &EnvLookup::empty(),
+            crate::diagnostics::default_handler(),
+        )
+        .expect("short sink");
+        let started = Instant::now();
+        let res = std::pin::pin!(short_sink.export(ExportMetricsServiceRequest::default()));
+        let std::task::Poll::Ready(out) = res.poll(&mut cx) else {
+            panic!("ready");
+        };
+        assert!(out.is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "retry slept past deadline: {:?}",
+            started.elapsed()
+        );
+        slow_server.join().expect("slow server");
+    }
+
+    #[cfg(feature = "otlp-grpc")]
+    #[tokio::test]
+    async fn grpc_metric_sink_retries_unavailable_and_skips_non_retryable() {
+        use std::sync::atomic::AtomicUsize;
+
+        use opentelemetry_proto::tonic::collector::metrics::v1::{
+            ExportMetricsServiceResponse,
+            metrics_service_server::{MetricsService, MetricsServiceServer},
+        };
+
+        struct FlakyService {
+            calls: Arc<AtomicUsize>,
+            fail_with: tonic::Code,
+            fail_times: usize,
+        }
+
+        #[tonic::async_trait]
+        impl MetricsService for FlakyService {
+            async fn export(
+                &self,
+                _request: tonic::Request<ExportMetricsServiceRequest>,
+            ) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n < self.fail_times {
+                    Err(tonic::Status::new(self.fail_with, "transient"))
+                } else {
+                    Ok(tonic::Response::new(ExportMetricsServiceResponse::default()))
+                }
+            }
+        }
+
+        // 1. UNAVAILABLE is retried and succeeds on attempt 3.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let svc = FlakyService {
+            calls: Arc::clone(&calls),
+            fail_with: tonic::Code::Unavailable,
+            fail_times: 2,
+        };
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MetricsServiceServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let export = SignalExport {
+            route: crate::export::Route::Otlp,
+            protocol: crate::export::Protocol::Grpc,
+            endpoint: format!("http://{addr}"),
+            timeout: Duration::from_secs(5),
+            tls: crate::export::tls::TlsFiles::default(),
+        };
+        let sink = OtlpGrpcMetricSink::new(
+            &export,
+            &EnvLookup::empty(),
+            crate::diagnostics::default_handler(),
+        )
+        .expect("grpc sink");
+        sink.export(ExportMetricsServiceRequest::default())
+            .await
+            .expect("UNAVAILABLE should succeed after retries");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        server.abort();
+
+        // 2. INVALID_ARGUMENT is non-retryable and stops after 1 attempt.
+        let bad_calls = Arc::new(AtomicUsize::new(0));
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr2 = listener2.local_addr().expect("addr");
+        let incoming2 = tonic::transport::server::TcpIncoming::from(listener2);
+        let svc2 = FlakyService {
+            calls: Arc::clone(&bad_calls),
+            fail_with: tonic::Code::InvalidArgument,
+            fail_times: 5,
+        };
+        let server2 = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(MetricsServiceServer::new(svc2))
+                .serve_with_incoming(incoming2)
+                .await;
+        });
+        let export2 = SignalExport {
+            route: crate::export::Route::Otlp,
+            protocol: crate::export::Protocol::Grpc,
+            endpoint: format!("http://{addr2}"),
+            timeout: Duration::from_secs(5),
+            tls: crate::export::tls::TlsFiles::default(),
+        };
+        let sink2 = OtlpGrpcMetricSink::new(
+            &export2,
+            &EnvLookup::empty(),
+            crate::diagnostics::default_handler(),
+        )
+        .expect("grpc sink");
+        sink2
+            .export(ExportMetricsServiceRequest::default())
+            .await
+            .expect_err("INVALID_ARGUMENT must fail immediately");
+        assert_eq!(bad_calls.load(Ordering::SeqCst), 1);
+        server2.abort();
+    }
+
+    #[cfg(feature = "otlp-grpc")]
+    #[test]
+    fn grpc_retry_hint_respects_negative_pushback_and_delay() {
+        let mut no_retry_meta = tonic::metadata::MetadataMap::new();
+        no_retry_meta.insert("grpc-retry-pushback-ms", "-1".parse().expect("meta"));
+        assert_eq!(grpc_retry_hint(&no_retry_meta), GrpcRetryHint::NoRetry);
+
+        let mut delay_meta = tonic::metadata::MetadataMap::new();
+        delay_meta.insert("grpc-retry-pushback-ms", "250".parse().expect("meta"));
+        assert_eq!(
+            grpc_retry_hint(&delay_meta),
+            GrpcRetryHint::Delay(Duration::from_millis(250))
+        );
     }
 }

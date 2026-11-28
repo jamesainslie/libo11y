@@ -80,6 +80,15 @@ expect_failure "fails except BaseException" 1 "src/mod.py:4: except BaseExceptio
 expect_failure "fails tuple except with BaseException" 1 "src/mod.py:4: except BaseException outside a test" \
 	"$(tree tuple-exc 'src/mod.py=def f() -> None:\n    try:\n        pass\n    except (ValueError, BaseException):\n        pass')"
 
+expect_failure "fails private _logs import outside logs_bridge.py" 1 "private logs import opentelemetry.sdk._logs outside logs_bridge.py" \
+	"$(tree priv-logs 'src/mod.py=from opentelemetry.sdk._logs import LoggerProvider')"
+
+expect_failure "fails from opentelemetry import _logs outside logs_bridge.py" 1 "private logs import opentelemetry._logs outside logs_bridge.py" \
+	"$(tree priv-logs-api 'src/mod.py=from opentelemetry import _logs')"
+
+expect_pass "allows private _logs imports inside _internal/logs_bridge.py" \
+	"$(tree priv-logs-bridge 'src/libo11y/_internal/logs_bridge.py=from opentelemetry import _logs\nfrom opentelemetry.sdk._logs import LoggerProvider')"
+
 expect_pass "passes forbidden constructs in comments and strings" "$(tree strings \
 	'src/mod.py=# print("comment")\nMSG = "breakpoint() except BaseException:"\ndef f() -> str:\n    return MSG')"
 

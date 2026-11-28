@@ -14,13 +14,16 @@ type LookupFn = dyn Fn(&str) -> Option<String> + Send + Sync;
 /// [`EnvLookup::empty`], and a test can supply its own variables with
 /// [`EnvLookup::from_pairs`] instead of changing the process environment.
 ///
-/// One exception: upstream's OTLP trace and log exporters still fall back to
-/// `OTEL_EXPORTER_OTLP_[SIGNAL_]COMPRESSION` in the process environment when
-/// the lookup leaves compression unset (the setting carries no credentials).
-/// libo11y resolves the exporter, protocol, endpoint, timeout, certificate
-/// files, insecure flag, and headers through the lookup and makes the
-/// lookup's headers authoritative over any ambient header variables. Hermetic
-/// mode builds no OTLP exporter, so it reads none of them.
+/// One exception: upstream's OTLP trace and log exporters (`opentelemetry-otlp`
+/// 0.33) expose only `Gzip` and `Zstd` in their compression enum with no
+/// explicit `None` override, so they fall back to
+/// `OTEL_EXPORTER_OTLP_[SIGNAL_]COMPRESSION` in the process environment both
+/// when the lookup leaves compression unset and when it sets `none` (the
+/// setting carries no credentials). libo11y resolves the exporter, protocol,
+/// endpoint, timeout, certificate files, insecure flag, and headers through
+/// the lookup and makes the lookup's headers authoritative over any ambient
+/// header variables. Hermetic mode builds no OTLP exporter, so it reads none
+/// of them.
 #[derive(Clone)]
 pub struct EnvLookup(Arc<LookupFn>);
 

@@ -83,13 +83,20 @@ export function createSegmenter(o: SegmenterOptions): Segmenter {
     first = false;
     if (!s.incremental && !isFirst) return;
     const events = s.events;
+    const firstEvent = events[0];
+    let start = firstEvent?.timestamp ?? 0;
+    let end = start;
+    for (const e of events) {
+      if (e.timestamp < start) start = e.timestamp;
+      if (e.timestamp > end) end = e.timestamp;
+    }
     o.onClose({
       first: isFirst,
       envelope: {
         format: 1,
         recording: o.recording,
-        start: events[0]?.timestamp ?? 0,
-        end: events[events.length - 1]?.timestamp ?? 0,
+        start,
+        end,
         views: s.views,
         requests: s.requests,
         events,

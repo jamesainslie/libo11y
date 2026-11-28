@@ -103,3 +103,45 @@ test("a lock granted after proceed turns false neither reads nor writes the coun
   await assert.rejects(got, /no longer allowed/);
   assert.equal(storage.getItem(SEQUENCE_KEY), null);
 });
+
+test("mid-session storage failure and recovery never reuses a segment index", async () => {
+  const backing = createFakeStorage();
+  let failWrites = false;
+  const storage = {
+    getItem: (k: string): string | null => backing.getItem(k),
+    setItem: (k: string, v: string): void => {
+      if (failWrites) throw new Error("quota exceeded");
+      backing.setItem(k, v);
+    },
+    removeItem: (k: string): void => backing.removeItem(k),
+  };
+  const locks = serialLocks();
+
+  const got: number[] = [];
+  for (let i = 0; i < 3; i++) got.push(await allocateSegment("s1", storage, locks));
+  failWrites = true;
+  for (let i = 0; i < 2; i++) got.push(await allocateSegment("s1", storage, locks));
+  failWrites = false;
+  for (let i = 0; i < 2; i++) got.push(await allocateSegment("s1", storage, locks));
+
+  assert.deepEqual(got, [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(JSON.parse(backing.getItem(SEQUENCE_KEY) ?? ""), { session: "s1", next: 7 });
+
+  // Also check when storage already holds a counter from another tab and the first write fails.
+  const shared = createFakeStorage();
+  shared.setItem(SEQUENCE_KEY, JSON.stringify({ session: "s2", next: 3 }));
+  let failSharedWrites = true;
+  const sharedStorage = {
+    getItem: (k: string): string | null => shared.getItem(k),
+    setItem: (k: string, v: string): void => {
+      if (failSharedWrites) throw new Error("quota exceeded");
+      shared.setItem(k, v);
+    },
+  };
+  const sharedGot: number[] = [];
+  sharedGot.push(await allocateSegment("s2", sharedStorage, locks));
+  sharedGot.push(await allocateSegment("s2", sharedStorage, locks));
+  failSharedWrites = false;
+  sharedGot.push(await allocateSegment("s2", sharedStorage, locks));
+  assert.deepEqual(sharedGot, [3, 4, 5]);
+});

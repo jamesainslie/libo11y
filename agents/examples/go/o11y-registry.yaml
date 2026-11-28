@@ -1,0 +1,21 @@
+# snippet:begin app-registry-yaml
+schema: libo11y.app-registry/v1
+namespace: checkout
+attributes:
+  checkout.order.id:
+    type: string
+    sensitivity: internal
+    cardinality: unbounded
+    brief: Opaque order identifier.
+  checkout.payment.method:
+    type: string
+    sensitivity: public
+    cardinality: enum
+    values: [card, bank_transfer, wallet]
+    brief: Payment method chosen by the customer.
+  checkout.customer.email:
+    type: string
+    sensitivity: pii
+    cardinality: unbounded
+    brief: Customer email address, dropped or hashed by policy.
+# snippet:end app-registry-yaml

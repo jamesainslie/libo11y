@@ -1,5 +1,5 @@
 /**
- * The segment envelope: what one upload carries (design decisions P5 and P7). A segment is
+ * The segment envelope: what one upload carries. A segment is
  * self-contained, starting with a Meta event and a full snapshot, so a player can start at any
  * segment and a lost upload loses only its own time. The gateway (POST /_o11y/v1/replay) accepts
  * these fields and no others.
@@ -26,9 +26,9 @@ export interface SegmentEnvelope {
   readonly format: 1;
   /** One per tab and session: the segments of one recording continue one DOM. */
   readonly recording: string;
-  /** Epoch milliseconds of the first event. */
+  /** Earliest event timestamp, in epoch milliseconds. */
   readonly start: number;
-  /** Epoch milliseconds of the last event. */
+  /** Latest event timestamp, in epoch milliseconds. */
   readonly end: number;
   readonly views: readonly SegmentView[];
   readonly requests: readonly SegmentRequest[];

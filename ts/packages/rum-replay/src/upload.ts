@@ -22,6 +22,7 @@ export const KEEPALIVE_MAX_BYTES = 61440;
 export const MAX_ATTEMPTS = 3;
 const DEFAULT_RETRY_MILLIS = 5000;
 const MAX_RETRY_MILLIS = 60_000;
+const DEFAULT_TIMEOUT_MILLIS = 10_000;
 
 /** value as JSON, gzip-compressed with CompressionStream. */
 export async function gzipJson(value: unknown): Promise<Uint8Array> {
@@ -51,6 +52,8 @@ export interface UploaderOptions {
   readonly timers: { setTimeout(fn: () => void, ms: number): unknown; clearTimeout(h: unknown): void };
   readonly maxQueue: number;
   readonly maxQueueBytes: number;
+  /** Per-attempt request timeout in milliseconds. Default 10000. */
+  readonly timeoutMillis?: number;
 }
 
 interface Item {
@@ -76,7 +79,10 @@ function retryAfter(header: string | null, now: number): number {
 export function createUploader(o: UploaderOptions): Uploader {
   let pending: Item[] = [];
   let active: Item | undefined;
+  let activeAbort: AbortController | undefined;
+  let activeTimer: unknown;
   let retryTimer: unknown;
+  const timeoutMillis = o.timeoutMillis ?? DEFAULT_TIMEOUT_MILLIS;
   /** Bumped by clear, so work that started before it does nothing after. */
   let generation = 0;
   /** Compression keeps queue order: each segment is queued after the one before it. */
@@ -86,7 +92,7 @@ export function createUploader(o: UploaderOptions): Uploader {
   /** Drops the oldest segments not in flight past either bound, never the newest. */
   const bound = (): void => {
     const total = (): number => pending.length + (active === undefined ? 0 : 1);
-    const bytes = (): number => pending.reduce((n, i) => n + i.body.byteLength, 0);
+    const bytes = (): number => pending.reduce((n, i) => n + i.body.byteLength, active?.body.byteLength ?? 0);
     while (pending.length > 1 && (total() > o.maxQueue || bytes() > o.maxQueueBytes)) pending.shift();
   };
 
@@ -107,6 +113,10 @@ export function createUploader(o: UploaderOptions): Uploader {
     });
     if (o.clientToken !== undefined) params.set("client_token", o.clientToken);
     const url = `${o.url}${o.url.includes("?") ? "&" : "?"}${params.toString()}`;
+    const controller = new AbortController();
+    activeAbort = controller;
+    const timeoutTimer = o.timers.setTimeout(() => controller.abort(), timeoutMillis);
+    activeTimer = timeoutTimer;
     let wait: number | undefined;
     try {
       const res = await o.fetch(url, {
@@ -117,11 +127,16 @@ export function createUploader(o: UploaderOptions): Uploader {
         cache: "no-store",
         referrerPolicy: "no-referrer",
         keepalive: item.body.byteLength <= KEEPALIVE_MAX_BYTES,
+        signal: controller.signal,
       });
       if (res.status === 429 || res.status === 503)
         wait = retryAfter(res.headers.get("Retry-After"), o.now());
     } catch {
       wait = DEFAULT_RETRY_MILLIS;
+    } finally {
+      o.timers.clearTimeout(timeoutTimer);
+      if (activeTimer === timeoutTimer) activeTimer = undefined;
+      if (activeAbort === controller) activeAbort = undefined;
     }
     if (gen !== generation) return;
     if (wait === undefined || item.attempts >= MAX_ATTEMPTS) {
@@ -175,6 +190,10 @@ export function createUploader(o: UploaderOptions): Uploader {
       pending = [];
       active = undefined;
       last = undefined;
+      if (activeTimer !== undefined) o.timers.clearTimeout(activeTimer);
+      activeTimer = undefined;
+      activeAbort?.abort();
+      activeAbort = undefined;
       if (retryTimer !== undefined) o.timers.clearTimeout(retryTimer);
       retryTimer = undefined;
     },

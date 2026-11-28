@@ -10,8 +10,6 @@ from types import TracebackType
 from typing import Any, Final, cast
 
 from opentelemetry import trace
-from opentelemetry.sdk._logs import LogRecordProcessor, ReadableLogRecord, ReadWriteLogRecord
-from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.metrics import Exemplar, TraceBasedExemplarFilter
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricsData
 from opentelemetry.sdk.trace import ReadableSpan
@@ -24,6 +22,12 @@ from libo11y._internal.logging_handler import (
     _STANDARD_LOG_ATTRS,  # pyright: ignore[reportPrivateUsage]
     SPAN_ID_KEY,
     TRACE_ID_KEY,
+)
+from libo11y._internal.logs_bridge import (
+    InMemoryLogRecordExporter,
+    LogRecordProcessor,
+    ReadableLogRecord,
+    ReadWriteLogRecord,
 )
 from libo11y._internal.policy import RULE_SECRET
 from libo11y.options import HERMETIC

@@ -1,4 +1,4 @@
-/** URL query policy (design, Privacy): a query parameter is kept only when the app allows it. */
+/** URL query policy: a query parameter is kept only when the app allows it. */
 export function stripQuery(href: string, allow: ReadonlySet<string>): string {
   let url: URL;
   try {
