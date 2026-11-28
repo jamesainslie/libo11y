@@ -204,7 +204,13 @@
                     <artifactId>maven-javadoc-plugin</artifactId>
                     <version>${maven-javadoc-plugin.version}</version>
                     <configuration>
-                        <doclint>all,-missing</doclint>
+                        <!-- Every public and protected member of the public API needs a doc
+                             comment: a missing one fails the release build. The internal
+                             packages are implementation detail, so they are left out of the
+                             published Javadoc and of the check. -->
+                        <doclint>all</doclint>
+                        <failOnWarnings>true</failOnWarnings>
+                        <excludePackageNames>ing.o11y.libo11y.internal</excludePackageNames>
                         <quiet>true</quiet>
                     </configuration>
                 </plugin>

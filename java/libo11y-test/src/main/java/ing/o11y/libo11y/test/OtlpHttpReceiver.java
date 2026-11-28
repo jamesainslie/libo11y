@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
 import java.util.zip.GZIPInputStream;
+import org.jspecify.annotations.Nullable;
 
 /**
  * In-process OTLP/HTTP receiver on loopback for wire-level export verification.
@@ -72,7 +73,7 @@ public final class OtlpHttpReceiver implements AutoCloseable {
      */
     public record CapturedRequest(
             String path,
-            String contentType,
+            @Nullable String contentType,
             Map<String, List<String>> headers,
             byte[] body) {}
 

@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Detached work propagation for jobs, queued messages and async workers.
@@ -120,13 +121,13 @@ public final class Detached {
          * kept in their original order, so damaged tracing data never makes stored work
          * unreadable. Baggage text over 8192 bytes is dropped whole.
          *
-         * @param text the serialized carrier
+         * @param text the serialized carrier; {@code null} or empty gives the empty carrier
          * @return the carrier
          * @throws O11yException with {@link O11yException.ErrorCode#INVALID_CARRIER} when the text
          *     is longer than {@link #MAX_CARRIER_BYTES}, is not a query string, or holds no valid
          *     W3C traceparent
          */
-        public static Carrier unmarshal(String text) {
+        public static Carrier unmarshal(@Nullable String text) {
             if (text == null || text.isEmpty()) {
                 return EMPTY;
             }
@@ -150,7 +151,7 @@ public final class Detached {
         }
 
         @Override
-        public boolean equals(Object o) {
+        public boolean equals(@Nullable Object o) {
             return o instanceof Carrier c
                     && traceparent.equals(c.traceparent)
                     && tracestate.equals(c.tracestate)
@@ -207,7 +208,7 @@ public final class Detached {
      * @param context the context to capture, or null for the current context
      * @return the carrier, empty when the context holds no valid span context
      */
-    public static Carrier capture(Telemetry telemetry, Context context) {
+    public static Carrier capture(Telemetry telemetry, @Nullable Context context) {
         Context ctx = context == null ? Context.current() : context;
         SpanContext sc = Span.fromContext(ctx).getSpanContext();
         if (!sc.isValid()) {
@@ -227,7 +228,7 @@ public final class Detached {
      * @return the started span and the scope that made it current
      * @see #startLinked(Telemetry, Context, String, Carrier)
      */
-    public static LinkedSpan startLinked(Telemetry telemetry, String spanName, Carrier carrier) {
+    public static LinkedSpan startLinked(Telemetry telemetry, String spanName, @Nullable Carrier carrier) {
         return startLinked(telemetry, Context.current(), spanName, carrier);
     }
 
@@ -245,7 +246,8 @@ public final class Detached {
      * @param carrier the captured operation, or null
      * @return the started span and the scope that made it current
      */
-    public static LinkedSpan startLinked(Telemetry telemetry, Context context, String spanName, Carrier carrier) {
+    public static LinkedSpan startLinked(
+            Telemetry telemetry, @Nullable Context context, String spanName, @Nullable Carrier carrier) {
         return startLinked(context, telemetry.tracer("libo11y"), spanName, carrier);
     }
 
@@ -259,11 +261,13 @@ public final class Detached {
      * @param carrier the captured operation, or null
      * @return the started span and the scope that made it current
      */
-    public static LinkedSpan startLinked(Telemetry telemetry, Tracer tracer, String spanName, Carrier carrier) {
+    public static LinkedSpan startLinked(
+            Telemetry telemetry, Tracer tracer, String spanName, @Nullable Carrier carrier) {
         return startLinked(Context.current(), tracer, spanName, carrier);
     }
 
-    private static LinkedSpan startLinked(Context context, Tracer tracer, String spanName, Carrier carrier) {
+    private static LinkedSpan startLinked(
+            @Nullable Context context, Tracer tracer, String spanName, @Nullable Carrier carrier) {
         Carrier c = carrier == null ? Carrier.EMPTY : carrier;
         Context base = restoreBaggage(context == null ? Context.current() : context, c.baggage);
         SpanBuilder builder = tracer.spanBuilder(spanName).setNoParent();

@@ -4,8 +4,12 @@ import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import org.jspecify.annotations.Nullable;
 
-/** Signal-driven graceful shutdown helper running beforeShutdown prior to bounded telemetry flush. */
+/**
+ * Graceful shutdown on JVM exit: a shutdown hook, which SIGTERM and SIGINT also run, that runs a
+ * callback and then shuts telemetry down within one time budget.
+ */
 public final class Signals {
     private static final Duration DEFAULT_BUDGET = Duration.ofSeconds(5);
 
@@ -24,8 +28,14 @@ public final class Signals {
      * sink, or through java.util.logging when it is off, as {@link Telemetry#close()} does; an
      * {@link Error} the callback throws, such as {@link OutOfMemoryError}, is rethrown from the
      * hook after the shutdown.
+     *
+     * @param telemetry the handle to shut down
+     * @param timeout the whole hook's budget, or {@code null} for 5 seconds
+     * @param beforeShutdown work to run first, such as draining a server, or {@code null}
+     * @return the registered hook, for {@link Runtime#removeShutdownHook(Thread)}
      */
-    public static Thread shutdownOnSignals(Telemetry telemetry, Duration timeout, Runnable beforeShutdown) {
+    public static Thread shutdownOnSignals(
+            Telemetry telemetry, @Nullable Duration timeout, @Nullable Runnable beforeShutdown) {
         Duration budget = (timeout == null || timeout.isNegative() || timeout.isZero())
                 ? DEFAULT_BUDGET
                 : timeout;

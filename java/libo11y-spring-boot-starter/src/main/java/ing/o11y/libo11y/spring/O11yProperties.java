@@ -10,6 +10,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /** Spring Boot configuration properties under {@code libo11y.*}. */
@@ -19,16 +20,16 @@ public class O11yProperties {
     private boolean enabled = true;
 
     /** The {@code service.name} resource attribute. Defaults to {@code spring.application.name}. */
-    private String serviceName;
+    private @Nullable String serviceName;
 
     /** The {@code service.version} resource attribute. */
-    private String serviceVersion;
+    private @Nullable String serviceVersion;
 
     /** The {@code service.namespace} resource attribute. */
-    private String serviceNamespace;
+    private @Nullable String serviceNamespace;
 
     /** The deployment environment ({@code deployment.environment.name}), one of the spec's environment names. */
-    private String environment;
+    private @Nullable String environment;
 
     /** Additional environment names accepted besides the spec's own. */
     private Set<String> extraEnvironments = new LinkedHashSet<>();
@@ -43,10 +44,10 @@ public class O11yProperties {
      * Key for hashing personal data in {@code hash} mode: raw UTF-8 text, or {@code base64:} or
      * {@code hex:} followed by the encoded key.
      */
-    private String piiHashKey;
+    private @Nullable String piiHashKey;
 
     /** Exemplar filter for metrics. Unset uses {@code OTEL_METRICS_EXEMPLAR_FILTER} or the trace-based default. */
-    private ExemplarFilterMode exemplarFilter;
+    private @Nullable ExemplarFilterMode exemplarFilter;
 
     /** Whether JVM runtime metrics are recorded. */
     private boolean runtimeMetrics = true;
@@ -69,7 +70,7 @@ public class O11yProperties {
      * Logback appender is installed, since Boot's console appender already prints each line, and
      * to on otherwise.
      */
-    private Boolean consoleEnabled;
+    private @Nullable Boolean consoleEnabled;
 
     /** Minimum severity of records emitted through libo11y's structured logger. */
     private Severity logLevel = Severity.INFO;
@@ -91,181 +92,420 @@ public class O11yProperties {
     private final Http http = new Http();
     private final Jdbc jdbc = new Jdbc();
 
+    /** Creates the properties at their defaults; Spring Boot binds {@code libo11y.*} onto them. */
+    public O11yProperties() {}
+
+    /**
+     * Returns {@code libo11y.enabled}: whether the libo11y auto-configuration is active.
+     *
+     * @return the value
+     */
     public boolean isEnabled() {
         return enabled;
     }
 
+    /**
+     * Sets {@code libo11y.enabled}: whether the libo11y auto-configuration is active.
+     *
+     * @param enabled the value
+     */
     public void setEnabled(boolean enabled) {
         this.enabled = enabled;
     }
 
-    public String getServiceName() {
+    /**
+     * Returns {@code libo11y.service-name}: the {@code service.name} resource attribute.
+     *
+     * @return the value, or {@code null} when unset
+     */
+    public @Nullable String getServiceName() {
         return serviceName;
     }
 
-    public void setServiceName(String serviceName) {
+    /**
+     * Sets {@code libo11y.service-name}: the {@code service.name} resource attribute.
+     *
+     * @param serviceName the service name, or {@code null} for {@code spring.application.name}
+     */
+    public void setServiceName(@Nullable String serviceName) {
         this.serviceName = serviceName;
     }
 
-    public String getServiceVersion() {
+    /**
+     * Returns {@code libo11y.service-version}: the {@code service.version} resource attribute.
+     *
+     * @return the value, or {@code null} when unset
+     */
+    public @Nullable String getServiceVersion() {
         return serviceVersion;
     }
 
-    public void setServiceVersion(String serviceVersion) {
+    /**
+     * Sets {@code libo11y.service-version}: the {@code service.version} resource attribute.
+     *
+     * @param serviceVersion the version, or {@code null} to resolve it
+     */
+    public void setServiceVersion(@Nullable String serviceVersion) {
         this.serviceVersion = serviceVersion;
     }
 
-    public String getServiceNamespace() {
+    /**
+     * Returns {@code libo11y.service-namespace}: the {@code service.namespace} resource attribute.
+     *
+     * @return the value, or {@code null} when unset
+     */
+    public @Nullable String getServiceNamespace() {
         return serviceNamespace;
     }
 
-    public void setServiceNamespace(String serviceNamespace) {
+    /**
+     * Sets {@code libo11y.service-namespace}: the {@code service.namespace} resource attribute.
+     *
+     * @param serviceNamespace the namespace, or {@code null} for none
+     */
+    public void setServiceNamespace(@Nullable String serviceNamespace) {
         this.serviceNamespace = serviceNamespace;
     }
 
-    public String getEnvironment() {
+    /**
+     * Returns {@code libo11y.environment}: the {@code deployment.environment.name} resource
+     * attribute.
+     *
+     * @return the value, or {@code null} when unset
+     */
+    public @Nullable String getEnvironment() {
         return environment;
     }
 
-    public void setEnvironment(String environment) {
+    /**
+     * Sets {@code libo11y.environment}: the {@code deployment.environment.name} resource attribute.
+     *
+     * @param environment the environment, or {@code null} to take it from the environment variables
+     */
+    public void setEnvironment(@Nullable String environment) {
         this.environment = environment;
     }
 
+    /**
+     * Returns {@code libo11y.extra-environments}: the environment names accepted besides the
+     * specification's own.
+     *
+     * @return the value
+     */
     public Set<String> getExtraEnvironments() {
         return extraEnvironments;
     }
 
-    public void setExtraEnvironments(Set<String> extraEnvironments) {
+    /**
+     * Sets {@code libo11y.extra-environments}: the environment names accepted besides the
+     * specification's own.
+     *
+     * @param extraEnvironments the names, or {@code null} for none
+     */
+    public void setExtraEnvironments(@Nullable Set<String> extraEnvironments) {
         this.extraEnvironments = extraEnvironments == null ? new LinkedHashSet<>() : extraEnvironments;
     }
 
+    /**
+     * Returns {@code libo11y.strict-identity}: whether startup fails when the service name or
+     * environment is missing or invalid.
+     *
+     * @return the value
+     */
     public boolean isStrictIdentity() {
         return strictIdentity;
     }
 
+    /**
+     * Sets {@code libo11y.strict-identity}: whether startup fails when the service name or
+     * environment is missing or invalid.
+     *
+     * @param strictIdentity the value
+     */
     public void setStrictIdentity(boolean strictIdentity) {
         this.strictIdentity = strictIdentity;
     }
 
+    /**
+     * Returns {@code libo11y.pii-mode}: how attributes classified as personal data are handled.
+     *
+     * @return the value
+     */
     public PiiMode getPiiMode() {
         return piiMode;
     }
 
-    public void setPiiMode(PiiMode piiMode) {
+    /**
+     * Sets {@code libo11y.pii-mode}: how attributes classified as personal data are handled.
+     *
+     * @param piiMode the mode, or {@code null} for {@code drop}
+     */
+    public void setPiiMode(@Nullable PiiMode piiMode) {
         this.piiMode = piiMode == null ? PiiMode.DROP : piiMode;
     }
 
-    public String getPiiHashKey() {
+    /**
+     * Returns {@code libo11y.pii-hash-key}: the key for hashing personal data in {@code hash} mode.
+     *
+     * @return the value, or {@code null} when unset
+     */
+    public @Nullable String getPiiHashKey() {
         return piiHashKey;
     }
 
-    public void setPiiHashKey(String piiHashKey) {
+    /**
+     * Sets {@code libo11y.pii-hash-key}: the key for hashing personal data in {@code hash} mode.
+     *
+     * @param piiHashKey the key text, or {@code null} for none
+     */
+    public void setPiiHashKey(@Nullable String piiHashKey) {
         this.piiHashKey = piiHashKey;
     }
 
-    public ExemplarFilterMode getExemplarFilter() {
+    /**
+     * Returns {@code libo11y.exemplar-filter}: the exemplar filter for metrics.
+     *
+     * @return the value, or {@code null} when unset
+     */
+    public @Nullable ExemplarFilterMode getExemplarFilter() {
         return exemplarFilter;
     }
 
-    public void setExemplarFilter(ExemplarFilterMode exemplarFilter) {
+    /**
+     * Sets {@code libo11y.exemplar-filter}: the exemplar filter for metrics.
+     *
+     * @param exemplarFilter the filter, or {@code null} to take it from the environment
+     */
+    public void setExemplarFilter(@Nullable ExemplarFilterMode exemplarFilter) {
         this.exemplarFilter = exemplarFilter;
     }
 
+    /**
+     * Returns {@code libo11y.runtime-metrics}: whether JVM runtime metrics are recorded.
+     *
+     * @return the value
+     */
     public boolean isRuntimeMetrics() {
         return runtimeMetrics;
     }
 
+    /**
+     * Sets {@code libo11y.runtime-metrics}: whether JVM runtime metrics are recorded.
+     *
+     * @param runtimeMetrics the value
+     */
     public void setRuntimeMetrics(boolean runtimeMetrics) {
         this.runtimeMetrics = runtimeMetrics;
     }
 
+    /**
+     * Returns {@code libo11y.hermetic}: whether the process environment is ignored.
+     *
+     * @return the value
+     */
     public boolean isHermetic() {
         return hermetic;
     }
 
+    /**
+     * Sets {@code libo11y.hermetic}: whether the process environment is ignored.
+     *
+     * @param hermetic the value
+     */
     public void setHermetic(boolean hermetic) {
         this.hermetic = hermetic;
     }
 
+    /**
+     * Returns {@code libo11y.install-global}: whether the telemetry is installed as the
+     * process-wide global.
+     *
+     * @return the value
+     */
     public boolean isInstallGlobal() {
         return installGlobal;
     }
 
+    /**
+     * Sets {@code libo11y.install-global}: whether the telemetry is installed as the process-wide
+     * global.
+     *
+     * @param installGlobal the value
+     */
     public void setInstallGlobal(boolean installGlobal) {
         this.installGlobal = installGlobal;
     }
 
+    /**
+     * Returns {@code libo11y.install-logback-appender}: whether SLF4J and Logback logging is routed
+     * through libo11y.
+     *
+     * @return the value
+     */
     public boolean isInstallLogbackAppender() {
         return installLogbackAppender;
     }
 
+    /**
+     * Sets {@code libo11y.install-logback-appender}: whether SLF4J and Logback logging is routed
+     * through libo11y.
+     *
+     * @param installLogbackAppender the value
+     */
     public void setInstallLogbackAppender(boolean installLogbackAppender) {
         this.installLogbackAppender = installLogbackAppender;
     }
 
-    /** Returns the configured console setting, or {@code null} when it is left to the default. */
-    public Boolean getConsoleEnabled() {
+    /**
+     * Returns {@code libo11y.console-enabled}: whether libo11y writes its own JSON log lines.
+     *
+     * @return the value, or {@code null} when unset
+     */
+    public @Nullable Boolean getConsoleEnabled() {
         return consoleEnabled;
     }
 
-    public void setConsoleEnabled(Boolean consoleEnabled) {
+    /**
+     * Sets {@code libo11y.console-enabled}: whether libo11y writes its own JSON log lines.
+     *
+     * @param consoleEnabled the setting, or {@code null} for the default
+     */
+    public void setConsoleEnabled(@Nullable Boolean consoleEnabled) {
         this.consoleEnabled = consoleEnabled;
     }
 
+    /**
+     * Returns {@code libo11y.log-level}: the minimum severity of records emitted through libo11y's
+     * structured logger.
+     *
+     * @return the value
+     */
     public Severity getLogLevel() {
         return logLevel;
     }
 
-    public void setLogLevel(Severity logLevel) {
+    /**
+     * Sets {@code libo11y.log-level}: the minimum severity of records emitted through libo11y's
+     * structured logger.
+     *
+     * @param logLevel the level, or {@code null} for {@code INFO}
+     */
+    public void setLogLevel(@Nullable Severity logLevel) {
         this.logLevel = logLevel == null ? Severity.INFO : logLevel;
     }
 
+    /**
+     * Returns {@code libo11y.shutdown-timeout}: the deadline for flushing all signals at shutdown.
+     *
+     * @return the value
+     */
     public Duration getShutdownTimeout() {
         return shutdownTimeout;
     }
 
-    public void setShutdownTimeout(Duration shutdownTimeout) {
+    /**
+     * Sets {@code libo11y.shutdown-timeout}: the deadline for flushing all signals at shutdown.
+     *
+     * @param shutdownTimeout the timeout; {@code null} keeps the current one
+     */
+    public void setShutdownTimeout(@Nullable Duration shutdownTimeout) {
         if (shutdownTimeout != null) {
             this.shutdownTimeout = shutdownTimeout;
         }
     }
 
+    /**
+     * Returns {@code libo11y.app-registries}: the application attribute registries, as resource
+     * locations or file paths.
+     *
+     * @return the value
+     */
     public List<String> getAppRegistries() {
         return appRegistries;
     }
 
-    public void setAppRegistries(List<String> appRegistries) {
+    /**
+     * Sets {@code libo11y.app-registries}: the application attribute registries, as resource
+     * locations or file paths.
+     *
+     * @param appRegistries the locations, or {@code null} for none
+     */
+    public void setAppRegistries(@Nullable List<String> appRegistries) {
         this.appRegistries = appRegistries == null ? new ArrayList<>() : appRegistries;
     }
 
+    /**
+     * Returns {@code libo11y.resource-attributes}: the extra resource attributes.
+     *
+     * @return the value
+     */
     public Map<String, String> getResourceAttributes() {
         return resourceAttributes;
     }
 
-    public void setResourceAttributes(Map<String, String> resourceAttributes) {
+    /**
+     * Sets {@code libo11y.resource-attributes}: the extra resource attributes.
+     *
+     * @param resourceAttributes the attributes, or {@code null} for none
+     */
+    public void setResourceAttributes(@Nullable Map<String, String> resourceAttributes) {
         this.resourceAttributes = resourceAttributes == null ? new LinkedHashMap<>() : resourceAttributes;
     }
 
+    /**
+     * Returns {@code libo11y.baggage-egress-allow}: the baggage keys allowed to leave the process;
+     * empty sends all baggage.
+     *
+     * @return the value
+     */
     public List<String> getBaggageEgressAllow() {
         return baggageEgressAllow;
     }
 
-    public void setBaggageEgressAllow(List<String> baggageEgressAllow) {
+    /**
+     * Sets {@code libo11y.baggage-egress-allow}: the baggage keys allowed to leave the process;
+     * empty sends all baggage.
+     *
+     * @param baggageEgressAllow the keys, or {@code null} for none
+     */
+    public void setBaggageEgressAllow(@Nullable List<String> baggageEgressAllow) {
         this.baggageEgressAllow = baggageEgressAllow == null ? new ArrayList<>() : baggageEgressAllow;
     }
 
+    /**
+     * Returns {@code libo11y.emit-observation-events}: whether an observation outside any wide
+     * record is emitted as a standalone event.
+     *
+     * @return the value
+     */
     public boolean isEmitObservationEvents() {
         return emitObservationEvents;
     }
 
+    /**
+     * Sets {@code libo11y.emit-observation-events}: whether an observation outside any wide record
+     * is emitted as a standalone event.
+     *
+     * @param emitObservationEvents the value
+     */
     public void setEmitObservationEvents(boolean emitObservationEvents) {
         this.emitObservationEvents = emitObservationEvents;
     }
 
+    /**
+     * Returns the HTTP instrumentation properties, under {@code libo11y.http}.
+     *
+     * @return the nested properties
+     */
     public Http getHttp() {
         return http;
     }
 
+    /**
+     * Returns the JDBC instrumentation properties, under {@code libo11y.jdbc}.
+     *
+     * @return the nested properties
+     */
     public Jdbc getJdbc() {
         return jdbc;
     }
@@ -306,51 +546,124 @@ public class O11yProperties {
         private List<String> ignorePaths = new ArrayList<>(List.of(
                 "/actuator/health", "/actuator/health/*", "/healthz", "/readyz"));
 
+        /** Creates the properties at their defaults. */
+        public Http() {}
+
+        /**
+         * Returns {@code libo11y.http.enabled}: whether libo11y instruments HTTP server requests.
+         *
+         * @return the value
+         */
         public boolean isEnabled() {
             return enabled;
         }
 
+        /**
+         * Sets {@code libo11y.http.enabled}: whether libo11y instruments HTTP server requests.
+         *
+         * @param enabled the value
+         */
         public void setEnabled(boolean enabled) {
             this.enabled = enabled;
         }
 
+        /**
+         * Returns {@code libo11y.http.client-enabled}: whether libo11y instruments outgoing
+         * {@code RestClient} and {@code RestTemplate} calls.
+         *
+         * @return the value
+         */
         public boolean isClientEnabled() {
             return clientEnabled;
         }
 
+        /**
+         * Sets {@code libo11y.http.client-enabled}: whether libo11y instruments outgoing
+         * {@code RestClient} and {@code RestTemplate} calls.
+         *
+         * @param clientEnabled the value
+         */
         public void setClientEnabled(boolean clientEnabled) {
             this.clientEnabled = clientEnabled;
         }
 
+        /**
+         * Returns {@code libo11y.http.public-endpoint}: whether inbound trace context is linked
+         * rather than adopted as the parent.
+         *
+         * @return the value
+         */
         public boolean isPublicEndpoint() {
             return publicEndpoint;
         }
 
+        /**
+         * Sets {@code libo11y.http.public-endpoint}: whether inbound trace context is linked rather
+         * than adopted as the parent.
+         *
+         * @param publicEndpoint the value
+         */
         public void setPublicEndpoint(boolean publicEndpoint) {
             this.publicEndpoint = publicEndpoint;
         }
 
+        /**
+         * Returns {@code libo11y.http.server-timing}: whether HTML responses get a
+         * {@code Server-Timing} entry naming the server span.
+         *
+         * @return the value
+         */
         public boolean isServerTiming() {
             return serverTiming;
         }
 
+        /**
+         * Sets {@code libo11y.http.server-timing}: whether HTML responses get a
+         * {@code Server-Timing} entry naming the server span.
+         *
+         * @param serverTiming the value
+         */
         public void setServerTiming(boolean serverTiming) {
             this.serverTiming = serverTiming;
         }
 
+        /**
+         * Returns {@code libo11y.http.canonical-line}: whether each request emits one
+         * {@code o11y.request.summary} wide event.
+         *
+         * @return the value
+         */
         public boolean isCanonicalLine() {
             return canonicalLine;
         }
 
+        /**
+         * Sets {@code libo11y.http.canonical-line}: whether each request emits one
+         * {@code o11y.request.summary} wide event.
+         *
+         * @param canonicalLine the value
+         */
         public void setCanonicalLine(boolean canonicalLine) {
             this.canonicalLine = canonicalLine;
         }
 
+        /**
+         * Returns {@code libo11y.http.ignore-paths}: the request paths that are not traced,
+         * measured or summarised.
+         *
+         * @return the value
+         */
         public List<String> getIgnorePaths() {
             return ignorePaths;
         }
 
-        public void setIgnorePaths(List<String> ignorePaths) {
+        /**
+         * Sets {@code libo11y.http.ignore-paths}: the request paths that are not traced, measured
+         * or summarised.
+         *
+         * @param ignorePaths the patterns, or {@code null} for none
+         */
+        public void setIgnorePaths(@Nullable List<String> ignorePaths) {
             this.ignorePaths = ignorePaths == null ? new ArrayList<>() : ignorePaths;
         }
     }
@@ -361,32 +674,67 @@ public class O11yProperties {
         private boolean enabled = true;
 
         /** The {@code db.system.name} attribute. Unset detects it from the connection. */
-        private String dbSystem;
+        private @Nullable String dbSystem;
 
         /** The {@code db.namespace} attribute, for example the database name. */
-        private String dbNamespace;
+        private @Nullable String dbNamespace;
 
+        /** Creates the properties at their defaults. */
+        public Jdbc() {}
+
+        /**
+         * Returns {@code libo11y.jdbc.enabled}: whether DataSource beans are wrapped with libo11y's
+         * JDBC instrumentation.
+         *
+         * @return the value
+         */
         public boolean isEnabled() {
             return enabled;
         }
 
+        /**
+         * Sets {@code libo11y.jdbc.enabled}: whether DataSource beans are wrapped with libo11y's
+         * JDBC instrumentation.
+         *
+         * @param enabled the value
+         */
         public void setEnabled(boolean enabled) {
             this.enabled = enabled;
         }
 
-        public String getDbSystem() {
+        /**
+         * Returns {@code libo11y.jdbc.db-system}: the {@code db.system.name} attribute.
+         *
+         * @return the value, or {@code null} when unset
+         */
+        public @Nullable String getDbSystem() {
             return dbSystem;
         }
 
-        public void setDbSystem(String dbSystem) {
+        /**
+         * Sets {@code libo11y.jdbc.db-system}: the {@code db.system.name} attribute.
+         *
+         * @param dbSystem the system, or {@code null} to detect it from the connection
+         */
+        public void setDbSystem(@Nullable String dbSystem) {
             this.dbSystem = dbSystem;
         }
 
-        public String getDbNamespace() {
+        /**
+         * Returns {@code libo11y.jdbc.db-namespace}: the {@code db.namespace} attribute.
+         *
+         * @return the value, or {@code null} when unset
+         */
+        public @Nullable String getDbNamespace() {
             return dbNamespace;
         }
 
-        public void setDbNamespace(String dbNamespace) {
+        /**
+         * Sets {@code libo11y.jdbc.db-namespace}: the {@code db.namespace} attribute.
+         *
+         * @param dbNamespace the namespace, or {@code null} to leave it off
+         */
+        public void setDbNamespace(@Nullable String dbNamespace) {
             this.dbNamespace = dbNamespace;
         }
     }

@@ -13,8 +13,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Wide-event accumulator bound to the active OpenTelemetry {@link Context}.
- * Collects attributes across a request or unit of work and emits one canonical event on close.
+ * A wide-event accumulator bound to the OpenTelemetry {@link Context}: it collects attributes
+ * across a request or unit of work and emits one canonical event, {@code o11y.request.summary} by
+ * default, when it closes. Every method is thread-safe, and every setter ignores a null or empty
+ * key and a null value.
  */
 public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
     private static final ContextKey<O11yRecord> RECORD_KEY = ContextKey.named("o11y.record");
@@ -22,19 +24,29 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
     /** The record {@link #current()} returns outside any record scope: every operation does nothing. */
     private static final O11yRecord NOOP = new O11yRecord(null, null);
 
-    private final Telemetry telemetry;
+    private final @Nullable Telemetry telemetry;
     private final String eventName;
     private final Map<String, Object> attrs = Collections.synchronizedMap(new LinkedHashMap<>());
     private final AtomicBoolean emitted = new AtomicBoolean(false);
     private volatile Severity severity = Severity.INFO;
-    private volatile Scope scope;
+    private volatile @Nullable Scope scope;
 
-    private O11yRecord(Telemetry telemetry, String eventName) {
+    private O11yRecord(@Nullable Telemetry telemetry, @Nullable String eventName) {
         this.telemetry = telemetry;
         this.eventName = eventName == null || eventName.isEmpty() ? Spec.Events.REQUEST_SUMMARY : eventName;
     }
 
-    public static O11yRecord start(Telemetry telemetry, String eventName) {
+    /**
+     * Creates a record and makes it current on the calling thread until {@link #close()}, which
+     * emits the event and restores the previous context. Close it on the same thread, as a
+     * try-with-resources block does.
+     *
+     * @param telemetry the handle that emits the event, or {@code null} for a record that collects
+     *     attributes but emits nothing
+     * @param eventName the event name, or {@code null} or empty for {@code o11y.request.summary}
+     * @return the record
+     */
+    public static O11yRecord start(@Nullable Telemetry telemetry, @Nullable String eventName) {
         O11yRecord rec = new O11yRecord(telemetry, eventName);
         rec.scope = Context.current().with(RECORD_KEY, rec).makeCurrent();
         return rec;
@@ -45,8 +57,13 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
      * {@link Context#with(ImplicitContextKeyed)} and make that context current wherever the work
      * runs, which may be several threads in turn, as in an asynchronous request. {@link #close()}
      * then emits the event without changing any thread's current context.
+     *
+     * @param telemetry the handle that emits the event, or {@code null} for a record that collects
+     *     attributes but emits nothing
+     * @param eventName the event name, or {@code null} or empty for {@code o11y.request.summary}
+     * @return the record
      */
-    public static O11yRecord create(Telemetry telemetry, String eventName) {
+    public static O11yRecord create(@Nullable Telemetry telemetry, @Nullable String eventName) {
         return new O11yRecord(telemetry, eventName);
     }
 
@@ -54,6 +71,9 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
      * Returns {@code context} with this record as its current record. The no-op record that
      * {@link #current()} returns outside a record scope is never stored, so {@link
      * #fromContext(Context)} keeps reporting that no record is active.
+     *
+     * @param context the context to extend
+     * @return the extended context
      */
     @Override
     public Context storeInContext(Context context) {
@@ -63,18 +83,33 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
     /**
      * Returns the record bound to the current context, or a no-op record when none is active, so a
      * call site never needs a null check. Use {@link #fromContext(Context)} to tell the two apart.
+     *
+     * @return the current record, never {@code null}
      */
     public static O11yRecord current() {
         O11yRecord rec = Context.current().get(RECORD_KEY);
         return rec == null ? NOOP : rec;
     }
 
-    /** Returns the record bound to {@code context}, or {@code null} when none is. */
-    public static O11yRecord fromContext(Context context) {
+    /**
+     * Returns the record bound to {@code context}.
+     *
+     * @param context the context to read, or {@code null}
+     * @return the record, or {@code null} when none is bound or {@code context} is {@code null}
+     */
+    public static @Nullable O11yRecord fromContext(@Nullable Context context) {
         return context == null ? null : context.get(RECORD_KEY);
     }
 
-    public O11yRecord set(String key, Object value) {
+    /**
+     * Sets an attribute, replacing any earlier value at the key. The value goes through the
+     * sensitivity policy when the event is emitted, not here.
+     *
+     * @param key the attribute key
+     * @param value the value: a string, number, boolean, list or nested map
+     * @return this record
+     */
+    public O11yRecord set(@Nullable String key, @Nullable Object value) {
         if (this != NOOP && key != null && !key.isEmpty() && value != null) {
             attrs.put(key, value);
         }
@@ -91,15 +126,19 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
      * @param value the value
      * @return this record
      */
-    public <T> O11yRecord set(Spec.Key<T> key, T value) {
+    public <T> O11yRecord set(Spec.@Nullable Key<T> key, @Nullable T value) {
         return key == null ? this : set(key.getKey(), key.wireValue(value));
     }
 
     /**
      * Adds {@code delta} to the integer counter at {@code key}, creating it at {@code delta} when
      * absent. A key holding a value of another kind is replaced by {@code delta}.
+     *
+     * @param key the attribute key
+     * @param delta the amount to add
+     * @return this record
      */
-    public O11yRecord add(String key, long delta) {
+    public O11yRecord add(@Nullable String key, long delta) {
         if (this == NOOP || key == null || key.isEmpty()) {
             return this;
         }
@@ -112,8 +151,12 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
     /**
      * Records the larger of the existing and the new value at {@code key}, for example the slowest
      * downstream call in a request. A key holding a value of another kind is replaced by {@code value}.
+     *
+     * @param key the attribute key
+     * @param value the candidate maximum
+     * @return this record
      */
-    public O11yRecord max(String key, double value) {
+    public O11yRecord max(@Nullable String key, double value) {
         if (this == NOOP || key == null || key.isEmpty()) {
             return this;
         }
@@ -149,7 +192,13 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
         return key == null ? this : max(key.getKey(), value);
     }
 
-    public O11yRecord setAll(Map<String, Object> values) {
+    /**
+     * Sets every entry of {@code values}, as {@link #set(String, Object)} does one at a time.
+     *
+     * @param values the attributes to set, or {@code null}
+     * @return this record
+     */
+    public O11yRecord setAll(@Nullable Map<String, Object> values) {
         if (values != null) {
             values.forEach(this::set);
         }
@@ -162,18 +211,31 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
      * @param outcome the outcome of the work this record describes
      * @return this record
      */
-    public O11yRecord setOutcome(Spec.Outcome outcome) {
+    public O11yRecord setOutcome(Spec.@Nullable Outcome outcome) {
         return set(Spec.Attributes.OUTCOME, outcome);
     }
 
-    public O11yRecord setSeverity(Severity severity) {
+    /**
+     * Sets the severity the event is emitted at, {@code INFO} by default.
+     *
+     * @param severity the severity; {@code null} is ignored
+     * @return this record
+     */
+    public O11yRecord setSeverity(@Nullable Severity severity) {
         if (this != NOOP && severity != null) {
             this.severity = severity;
         }
         return this;
     }
 
-    public O11yRecord recordError(Throwable error) {
+    /**
+     * Records a failure: {@code error.type} as the error's class name, {@code exception.message}
+     * when it has a message, {@code o11y.outcome} as {@code failure}, and severity {@code ERROR}.
+     *
+     * @param error the failure; {@code null} is ignored
+     * @return this record
+     */
+    public O11yRecord recordError(@Nullable Throwable error) {
         if (this != NOOP && error != null) {
             set("error.type", error.getClass().getName());
             if (error.getMessage() != null) {
@@ -185,6 +247,11 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
         return this;
     }
 
+    /**
+     * Returns the attributes collected so far, before the sensitivity policy applies.
+     *
+     * @return an unmodifiable copy
+     */
     public Map<String, Object> snapshot() {
         synchronized (attrs) {
             return Map.copyOf(attrs);
@@ -205,6 +272,10 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
         }
     }
 
+    /**
+     * Emits the event, as {@link #emit()} does, and closes the scope {@link #start} opened. Only
+     * the first call emits.
+     */
     @Override
     public void close() {
         try {

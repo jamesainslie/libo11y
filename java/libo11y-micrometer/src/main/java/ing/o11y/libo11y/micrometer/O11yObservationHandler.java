@@ -27,10 +27,23 @@ public final class O11yObservationHandler implements ObservationHandler<Observat
     private final Telemetry telemetry;
     private final boolean emitStandaloneEvent;
 
+    /**
+     * Creates a handler that only adds key values to an active record and emits no standalone
+     * event.
+     *
+     * @param telemetry the handle to emit through
+     */
     public O11yObservationHandler(Telemetry telemetry) {
         this(telemetry, false);
     }
 
+    /**
+     * Creates a handler.
+     *
+     * @param telemetry the handle to emit through
+     * @param emitStandaloneEvent {@code true} to emit an event named after an observation that stops
+     *     outside any {@link O11yRecord}
+     */
     public O11yObservationHandler(Telemetry telemetry, boolean emitStandaloneEvent) {
         this.telemetry = telemetry;
         this.emitStandaloneEvent = emitStandaloneEvent;

@@ -23,12 +23,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.LoggerFactory;
 import org.slf4j.event.KeyValuePair;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.helpers.MessageFormatter;
 
 /**
  * Logback appender routing standard SLF4J calls (including SLF4J 2.x fluent {@code addKeyValue}
  * and MDC attributes) through {@link Telemetry#logger()} with automatic trace correlation
- * and {@code SensitivityPolicy} enforcement.
+ * and the handle's sensitivity policy.
  *
  * <p>{@link #install(Telemetry)} attaches a new appender to the root logger and returns it; closing
  * it detaches exactly that appender. While libo11y's console leg is enabled, an installation also
@@ -56,9 +57,15 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
     private static int consoleOwners; // guarded by CONSOLE_LOCK
 
     private final Telemetry telemetry;
-    private Logger root; // guarded by CONSOLE_LOCK
+    private @Nullable Logger root; // guarded by CONSOLE_LOCK
     private boolean ownsConsole; // guarded by CONSOLE_LOCK
 
+    /**
+     * Creates an appender that writes through {@code telemetry}'s structured logger. It is not
+     * attached to any logger; {@link #install(Telemetry)} creates, starts and attaches one.
+     *
+     * @param telemetry the handle to log through
+     */
     public O11yLogbackAppender(Telemetry telemetry) {
         this.telemetry = telemetry;
         setName(NAME_PREFIX + SEQUENCE.incrementAndGet());
@@ -68,8 +75,11 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
      * Installs a new appender on the Logback root logger and returns it, or returns {@code null}
      * when Logback is not the SLF4J backend. Close the returned appender to uninstall it; that
      * leaves every other installation in place.
+     *
+     * @param telemetry the handle to log through
+     * @return the installed appender, or {@code null} when Logback is not the SLF4J backend
      */
-    public static O11yLogbackAppender install(Telemetry telemetry) {
+    public static @Nullable O11yLogbackAppender install(Telemetry telemetry) {
         if (!(LoggerFactory.getILoggerFactory() instanceof LoggerContext lc)) {
             return null;
         }

@@ -19,6 +19,7 @@ import java.util.function.Predicate;
 import org.springframework.http.HttpRequest;
 import org.springframework.http.client.ClientHttpRequestExecution;
 import org.springframework.http.client.ClientHttpRequestInterceptor;
+import org.jspecify.annotations.Nullable;
 import org.springframework.http.client.ClientHttpResponse;
 
 /**
@@ -46,9 +47,13 @@ public final class O11yRestClientInterceptor implements ClientHttpRequestInterce
     private final Tracer tracer;
     private final DoubleHistogram duration;
     private final Predicate<URI> propagatePredicate;
-    private final String peerService;
+    private final @Nullable String peerService;
 
-    /** Instruments requests through {@code telemetry}, propagating to every destination. */
+    /**
+     * Instruments requests through {@code telemetry}, propagating to every destination.
+     *
+     * @param telemetry the handle whose tracer, meter and propagators to use
+     */
     public O11yRestClientInterceptor(Telemetry telemetry) {
         this(telemetry, uri -> true, null);
     }
@@ -56,11 +61,13 @@ public final class O11yRestClientInterceptor implements ClientHttpRequestInterce
     /**
      * Instruments requests through {@code telemetry}.
      *
+     * @param telemetry the handle whose tracer, meter and propagators to use
      * @param propagatePredicate decides per destination whether trace and baggage headers are
      *     injected; {@code null} propagates everywhere
      * @param peerService the {@code peer.service} span attribute, or {@code null} for none
      */
-    public O11yRestClientInterceptor(Telemetry telemetry, Predicate<URI> propagatePredicate, String peerService) {
+    public O11yRestClientInterceptor(
+            Telemetry telemetry, @Nullable Predicate<URI> propagatePredicate, @Nullable String peerService) {
         this.telemetry = telemetry;
         this.tracer = telemetry.tracer("libo11y.spring.restclient");
         this.duration = telemetry.meter("libo11y.spring.restclient")

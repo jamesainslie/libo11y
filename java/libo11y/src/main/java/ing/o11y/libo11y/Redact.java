@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Capture-time protection for sensitive values in logs.
@@ -85,7 +86,11 @@ public final class Redact {
     @Retention(RetentionPolicy.RUNTIME)
     @Target({ElementType.FIELD, ElementType.RECORD_COMPONENT})
     public @interface O11yRedact {
-        /** The protection to apply. */
+        /**
+         * The protection to apply.
+         *
+         * @return the protection; {@link Mode#REDACT} by default
+         */
         Mode value() default Mode.REDACT;
     }
 
@@ -97,7 +102,7 @@ public final class Redact {
      *
      * @param <T> the wrapped type
      */
-    public static final class Secret<T> {
+    public static final class Secret<T extends @Nullable Object> {
         private final T value;
 
         /**
@@ -116,7 +121,7 @@ public final class Redact {
          * @param <T> the wrapped type
          * @return the wrapper
          */
-        public static <T> Secret<T> of(T value) {
+        public static <T extends @Nullable Object> Secret<T> of(T value) {
             return new Secret<>(value);
         }
 
@@ -143,7 +148,7 @@ public final class Redact {
      *
      * @param <T> the wrapped type
      */
-    public static final class Masked<T> {
+    public static final class Masked<T extends @Nullable Object> {
         private final T value;
 
         /**
@@ -162,7 +167,7 @@ public final class Redact {
          * @param <T> the wrapped type
          * @return the wrapper
          */
-        public static <T> Masked<T> of(T value) {
+        public static <T extends @Nullable Object> Masked<T> of(T value) {
             return new Masked<>(value);
         }
 
@@ -189,7 +194,7 @@ public final class Redact {
      * @param s the text to mask
      * @return the masked text
      */
-    public static String mask(String s) {
+    public static String mask(@Nullable String s) {
         if (s == null) {
             return "";
         }
@@ -220,10 +225,10 @@ public final class Redact {
      * field it cannot read (such as one in a package the module does not open), and a method that
      * throws while it is walked all render {@value #REDACTED}.
      *
-     * @param value the value to protect
-     * @return the protected form
+     * @param value the value to protect, or {@code null}
+     * @return the protected form, or {@code null} for a {@code null} value
      */
-    public static Object scrub(Object value) {
+    public static @Nullable Object scrub(@Nullable Object value) {
         return new Walk().protect(value, Level.PASSTHROUGH, 0);
     }
 

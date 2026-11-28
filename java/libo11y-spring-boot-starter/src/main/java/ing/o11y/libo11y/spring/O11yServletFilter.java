@@ -42,6 +42,7 @@ import org.springframework.web.context.request.NativeWebRequest;
 import org.springframework.web.context.request.RequestAttributes;
 import org.springframework.web.context.request.async.CallableProcessingInterceptor;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.jspecify.annotations.Nullable;
 import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.util.WebUtils;
 
@@ -82,12 +83,12 @@ public final class O11yServletFilter extends OncePerRequestFilter {
     private static final TextMapGetter<HttpServletRequest> SERVLET_GETTER = new TextMapGetter<>() {
         @Override
         @SuppressWarnings("deprecation")
-        public Iterable<String> keys(HttpServletRequest carrier) {
+        public Iterable<String> keys(@Nullable HttpServletRequest carrier) {
             return carrier == null ? List.of() : Collections.list(carrier.getHeaderNames());
         }
 
         @Override
-        public String get(HttpServletRequest carrier, String key) {
+        public @Nullable String get(@Nullable HttpServletRequest carrier, String key) {
             return carrier == null || key == null ? null : carrier.getHeader(key);
         }
     };
@@ -101,6 +102,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
     /**
      * Builds the filter from {@code config}.
      *
+     * @param telemetry the handle whose tracer, meter, propagators and logger to use
+     * @param config the {@code libo11y.http.*} properties
      * @throws IllegalArgumentException if an {@code ignorePaths} pattern is malformed
      */
     public O11yServletFilter(Telemetry telemetry, O11yProperties.Http config) {
@@ -408,7 +411,7 @@ public final class O11yServletFilter extends OncePerRequestFilter {
             this.entry = entry;
         }
 
-        static ServerTiming forSpan(SpanContext sc) {
+        static @Nullable ServerTiming forSpan(SpanContext sc) {
             if (!sc.isValid()) {
                 return null;
             }

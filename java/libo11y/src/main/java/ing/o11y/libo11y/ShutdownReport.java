@@ -2,23 +2,39 @@ package ing.o11y.libo11y;
 
 import java.util.ArrayList;
 import java.util.List;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Per-signal result returned by {@link Telemetry#shutdown(java.time.Duration)} and
  * {@link Telemetry#forceFlush(java.time.Duration)}: each error is {@code null} when the signal
  * finished cleanly, and otherwise names what failed, timed out, or which exports were rejected.
+ *
+ * @param traceError what went wrong on traces, or {@code null}
+ * @param metricError what went wrong on metrics, or {@code null}
+ * @param logError what went wrong on logs, or {@code null}
  */
 public record ShutdownReport(
-        Throwable traceError,
-        Throwable metricError,
-        Throwable logError) {
+        @Nullable Throwable traceError,
+        @Nullable Throwable metricError,
+        @Nullable Throwable logError) {
 
+    /** The report of a call in which every signal finished cleanly. */
     public static final ShutdownReport OK = new ShutdownReport(null, null, null);
 
+    /**
+     * Reports whether every signal finished cleanly.
+     *
+     * @return {@code true} when all three errors are {@code null}
+     */
     public boolean isOk() {
         return traceError == null && metricError == null && logError == null;
     }
 
+    /**
+     * Returns the errors that are set, in trace, metric, log order.
+     *
+     * @return the errors, unmodifiable; empty when {@link #isOk()}
+     */
     public List<Throwable> errors() {
         List<Throwable> list = new ArrayList<>(3);
         if (traceError != null) {
@@ -33,7 +49,14 @@ public record ShutdownReport(
         return List.copyOf(list);
     }
 
-    public O11yException toException() {
+    /**
+     * Returns one exception that describes every failed signal, with each error suppressed onto
+     * it, for a caller that wants to throw.
+     *
+     * @return an {@link O11yException.ErrorCode#EXPORTER} exception, or {@code null} when {@link
+     *     #isOk()}
+     */
+    public @Nullable O11yException toException() {
         if (isOk()) {
             return null;
         }

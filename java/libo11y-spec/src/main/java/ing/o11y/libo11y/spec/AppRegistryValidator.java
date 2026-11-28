@@ -18,11 +18,28 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 
-/** Strict YAML application attribute registry parser and validator matching libo11y conformance. */
+/**
+ * Parses, validates and compiles application attribute registries ({@code
+ * libo11y.app-registry/v1} YAML files) exactly as the Go reference does: strict YAML 1.2 with no
+ * unknown or repeated keys, then the specification's naming, sensitivity and cardinality rules.
+ * Every method is a pure function and safe to call from any thread.
+ */
 public final class AppRegistryValidator {
     private AppRegistryValidator() {}
 
+    /**
+     * One attribute an application registry declares, as written in the file. A field the file
+     * leaves out is the empty string or the empty list.
+     *
+     * @param type the value type, such as {@code string} or {@code int[]}
+     * @param sensitivity the sensitivity class: {@code public}, {@code internal}, {@code pii} or
+     *     {@code secret}
+     * @param cardinality the cardinality budget: {@code enum}, {@code bounded} or {@code unbounded}
+     * @param values the closed value set of an {@code enum} attribute, otherwise empty
+     * @param brief a one-line description
+     */
     public record AppRegistryAttribute(
             String type,
             String sensitivity,
@@ -30,15 +47,34 @@ public final class AppRegistryValidator {
             List<String> values,
             String brief) {}
 
+    /**
+     * A parsed application registry, not yet validated.
+     *
+     * @param schema the schema identifier the file declares
+     * @param namespace the single namespace every attribute must sit under
+     * @param attributes the declared attributes by full key, in file order
+     */
     public record AppRegistry(
             String schema,
             String namespace,
             Map<String, AppRegistryAttribute> attributes) {}
 
+    /**
+     * One rule an application registry breaks.
+     *
+     * @param ruleId the conformance rule ID, such as {@code libo11y_app_attr_outside_namespace}
+     * @param attribute the attribute key at fault, or {@code null} when the rule is about the whole
+     *     registry
+     * @param detail what is wrong, for a person to read
+     */
     public record AppRegistryViolation(
             String ruleId,
-            String attribute,
+            @Nullable String attribute,
             String detail) {
+        /**
+         * Returns the violation as the CLI prints it: {@code RULE: attribute KEY: DETAIL}, or
+         * {@code RULE: DETAIL} for a registry-wide rule.
+         */
         @Override
         public String toString() {
             return attribute == null
@@ -47,11 +83,22 @@ public final class AppRegistryValidator {
         }
     }
 
+    /**
+     * A valid application registry reduced to what the sensitivity policy needs.
+     *
+     * @param namespace the registry's namespace
+     * @param classes the sensitivity class of every declared attribute, by full key
+     * @param source where the registry came from, such as its file path, for error messages
+     */
     public record CompiledAppRegistry(
             String namespace,
             Map<String, SpecTables.Sensitivity> classes,
             String source) {}
 
+    /**
+     * Thrown when an application registry is not a well-formed registry document: empty, more than
+     * one YAML document, invalid YAML, or a key or value the schema does not allow.
+     */
     public static final class AppRegistryParseException extends RuntimeException {
         private static final Map<String, String> MESSAGES = Map.of(
                 "empty", "the file holds no YAML document",
@@ -61,20 +108,33 @@ public final class AppRegistryValidator {
                 "type", "a value of the wrong YAML type",
                 "syntax", "the file is not valid YAML");
 
+        /** The kind of problem, as {@link #kind()} reports it. */
         private final String kind;
 
+        /**
+         * Creates the exception for a kind of problem, with the kind's standard message.
+         *
+         * @param kind the kind of problem, as {@link #kind()} reports it
+         */
         public AppRegistryParseException(String kind) {
             this(kind, null, null);
         }
 
-        public AppRegistryParseException(String kind, String detail, Throwable cause) {
+        /**
+         * Creates the exception for a kind of problem with a specific detail.
+         *
+         * @param kind the kind of problem, as {@link #kind()} reports it
+         * @param detail what is wrong, or {@code null} for the kind's standard message
+         * @param cause the underlying failure, or {@code null}
+         */
+        public AppRegistryParseException(String kind, @Nullable String detail, @Nullable Throwable cause) {
             super(message(kind, detail), cause);
             this.kind = kind;
         }
 
         // An empty file and a second document read as the Go reference's errors do. The other kinds name
         // the kind and a detail.
-        private static String message(String kind, String detail) {
+        private static String message(String kind, @Nullable String detail) {
             return switch (kind) {
                 case "empty" -> "application registry is empty";
                 case "second-document" -> "parsing application registry: " + MESSAGES.get(kind);
@@ -83,20 +143,38 @@ public final class AppRegistryValidator {
             };
         }
 
+        /**
+         * Returns the kind of problem: {@code empty}, {@code second-document}, {@code
+         * duplicate-key}, {@code unknown-key}, {@code type} or {@code syntax}.
+         *
+         * @return the kind
+         */
         public String kind() {
             return kind;
         }
     }
 
+    /** Thrown by {@link #compile} when a parsed registry breaks one or more rules. */
     public static final class AppRegistryValidationException extends RuntimeException {
+        /** The rules the registry breaks. */
         private final List<AppRegistryViolation> violations;
 
+        /**
+         * Creates the exception, with every violation in its message.
+         *
+         * @param violations the rules the registry breaks; copied
+         */
         public AppRegistryValidationException(List<AppRegistryViolation> violations) {
             super("invalid application registry: "
                     + String.join("; ", violations.stream().map(AppRegistryViolation::toString).toList()));
             this.violations = List.copyOf(violations);
         }
 
+        /**
+         * Returns the rules the registry breaks, in the order {@link #validate} found them.
+         *
+         * @return the violations, unmodifiable and never empty
+         */
         public List<AppRegistryViolation> violations() {
             return violations;
         }
@@ -166,7 +244,7 @@ public final class AppRegistryValidator {
             }
         }
 
-        String problem() {
+        @Nullable String problem() {
             if (duplicate) {
                 return "duplicate-key";
             }
@@ -235,7 +313,7 @@ public final class AppRegistryValidator {
             return false;
         }
 
-        private String decodeString(YamlV3Parser.Node raw) {
+        private @Nullable String decodeString(YamlV3Parser.Node raw) {
             return decodeNode(raw, node -> {
                 if (node instanceof YamlV3Parser.ScalarNode s) {
                     YamlV3Parser.ScalarValue v = resolve(s);
@@ -248,7 +326,7 @@ public final class AppRegistryValidator {
             });
         }
 
-        private List<String> decodeStrings(YamlV3Parser.Node raw) {
+        private @Nullable List<String> decodeStrings(YamlV3Parser.Node raw) {
             return decodeNode(raw, node -> {
                 if (nullOrWrongScalar(node)) {
                     return null;
@@ -424,6 +502,14 @@ public final class AppRegistryValidator {
         }
     }
 
+    /**
+     * Parses registry YAML text without validating it.
+     *
+     * @param text the YAML document
+     * @return the parsed registry
+     * @throws AppRegistryParseException when the text is not exactly one well-formed registry
+     *     document
+     */
     public static AppRegistry parse(String text) {
         try {
             List<YamlV3Parser.Document> docs = YamlV3Parser.parseDocuments(text);
@@ -447,6 +533,15 @@ public final class AppRegistryValidator {
         }
     }
 
+    /**
+     * Parses registry YAML bytes without validating them. The bytes are decoded as YAML does: UTF-8,
+     * or UTF-16 or UTF-32 when a byte order mark or the first bytes say so.
+     *
+     * @param raw the file's bytes
+     * @return the parsed registry
+     * @throws AppRegistryParseException when the bytes are not exactly one well-formed registry
+     *     document
+     */
     public static AppRegistry parseBytes(byte[] raw) {
         try {
             String text = YamlV3Parser.decodeInput(raw);
@@ -456,6 +551,13 @@ public final class AppRegistryValidator {
         }
     }
 
+    /**
+     * Checks a parsed registry against the specification's rules: the schema, the namespace, and
+     * each attribute's name, type, sensitivity, cardinality and enum values.
+     *
+     * @param reg the parsed registry
+     * @return every rule it breaks, unmodifiable; empty when it is valid
+     */
     public static List<AppRegistryViolation> validate(AppRegistry reg) {
         List<AppRegistryViolation> violations = new ArrayList<>();
         if (!SpecTables.APP_REGISTRY_SCHEMA.equals(reg.schema())) {
@@ -562,6 +664,14 @@ public final class AppRegistryValidator {
         return Collections.unmodifiableList(violations);
     }
 
+    /**
+     * Validates a parsed registry and reduces it to its sensitivity classes.
+     *
+     * @param reg the parsed registry
+     * @param source where it came from, such as its file path, for error messages
+     * @return the compiled registry
+     * @throws AppRegistryValidationException when {@link #validate} finds any violation
+     */
     public static CompiledAppRegistry compile(AppRegistry reg, String source) {
         List<AppRegistryViolation> violations = validate(reg);
         if (!violations.isEmpty()) {
@@ -581,6 +691,15 @@ public final class AppRegistryValidator {
         return new CompiledAppRegistry(reg.namespace(), Collections.unmodifiableMap(classes), source);
     }
 
+    /**
+     * Reads, parses, validates and compiles a registry file, with the path as its source.
+     *
+     * @param path the registry file
+     * @return the compiled registry
+     * @throws IOException when the file cannot be read
+     * @throws AppRegistryParseException when it is not a well-formed registry document
+     * @throws AppRegistryValidationException when it breaks a rule
+     */
     public static CompiledAppRegistry loadFile(Path path) throws IOException {
         byte[] raw = Files.readAllBytes(path);
         return compile(parseBytes(raw), path.toString());

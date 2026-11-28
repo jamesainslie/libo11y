@@ -6,6 +6,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Prepares SQL text for telemetry. {@link #sanitize(String, String)} removes every literal and
@@ -89,7 +90,7 @@ public final class SqlSanitizer {
      * @param dbSystem the {@code db.system.name} value, case-insensitive; may be {@code null}
      * @return whether a lexer known to find every literal exists for the system
      */
-    public static boolean isSupported(String dbSystem) {
+    public static boolean isSupported(@Nullable String dbSystem) {
         return dialectFor(dbSystem) != null;
     }
 
@@ -101,7 +102,7 @@ public final class SqlSanitizer {
      * @param sql the raw statement text; may be {@code null}
      * @return the {@code db.operation.name} value, or the empty string
      */
-    public static String extractOperation(String sql) {
+    public static String extractOperation(@Nullable String sql) {
         if (sql == null) {
             return "";
         }
@@ -115,12 +116,12 @@ public final class SqlSanitizer {
      * {@code @p1}, and SQLite's {@code ?1}) are kept. An unterminated literal, comment, or quoted
      * identifier is removed up to the end of the text. The result is never longer than {@code sql}.
      *
-     * @param dbSystem the {@code db.system.name} value, case-insensitive
-     * @param sql the raw statement text
+     * @param dbSystem the {@code db.system.name} value, case-insensitive; may be {@code null}
+     * @param sql the raw statement text; may be {@code null}
      * @return the sanitized text, or {@code null} when {@code sql} is {@code null} or the system is not
      *     {@linkplain #isSupported(String) supported}
      */
-    public static String sanitize(String dbSystem, String sql) {
+    public static @Nullable String sanitize(@Nullable String dbSystem, @Nullable String sql) {
         Dialect dialect = dialectFor(dbSystem);
         if (dialect == null || sql == null) {
             return null;
@@ -132,7 +133,7 @@ public final class SqlSanitizer {
      * Returns the lexer for a {@code db.system.name} value, or {@code null} when no lexer is known to
      * find every literal the database reads.
      */
-    static Dialect dialectFor(String dbSystem) {
+    static @Nullable Dialect dialectFor(@Nullable String dbSystem) {
         if (dbSystem == null) {
             return null;
         }

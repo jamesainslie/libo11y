@@ -39,6 +39,7 @@ import java.util.HexFormat;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sql.DataSource;
+import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -90,6 +91,23 @@ public class O11yAutoConfiguration {
     private static final String BOOT_TRACING_AUTO_CONFIGURATION =
             "org.springframework.boot.micrometer.tracing.autoconfigure.MicrometerTracingAutoConfiguration";
 
+    /** Creates the auto-configuration; Spring Boot does this when it applies it. */
+    public O11yAutoConfiguration() {}
+
+    /**
+     * Builds the context's {@link Telemetry} from the {@code libo11y.*} properties, then lets every
+     * {@link O11yOptionsCustomizer} bean change the options in order. The service name falls back
+     * to {@code spring.application.name}. The handle is installed as the process global only when
+     * {@code libo11y.install-global=true}.
+     *
+     * @param props the bound {@code libo11y.*} properties
+     * @param springEnv the Spring environment, read for {@code spring.application.name}
+     * @param resourceLoader loads each {@code libo11y.app-registries} location
+     * @param customizers the option customizers, applied in their order
+     * @return the handle
+     * @throws IOException when an application registry resource cannot be read
+     * @throws ing.o11y.libo11y.O11yException when the options are invalid, which fails startup
+     */
     @Bean
     @ConditionalOnMissingBean
     public Telemetry libo11yTelemetry(
@@ -160,48 +178,99 @@ public class O11yAutoConfiguration {
         return props.isInstallGlobal() ? O11y.setup(opts) : O11y.init(opts);
     }
 
+    /**
+     * Exposes the handle's {@link OpenTelemetry} view as a bean, for instrumentation that injects
+     * one.
+     *
+     * @param telemetry the context's handle
+     * @return the view
+     */
     @Bean
     @ConditionalOnMissingBean
     public OpenTelemetry libo11yOpenTelemetry(Telemetry telemetry) {
         return telemetry.openTelemetry();
     }
 
+    /**
+     * Exposes the handle's structured logger as a bean.
+     *
+     * @param telemetry the context's handle
+     * @return the logger
+     */
     @Bean
     @ConditionalOnMissingBean
     public StructuredLogger libo11yStructuredLogger(Telemetry telemetry) {
         return telemetry.logger();
     }
 
+    /**
+     * Strips the tags the handle's policy disallows from every Micrometer meter, in Boot's meter
+     * registries too.
+     *
+     * @param telemetry the context's handle
+     * @return the filter
+     */
     @Bean
     @ConditionalOnMissingBean(SensitivityMeterFilter.class)
     public SensitivityMeterFilter libo11ySensitivityMeterFilter(Telemetry telemetry) {
         return new SensitivityMeterFilter(telemetry.policy());
     }
 
+    /**
+     * Exports Micrometer meters through the handle, unless the application defines its own
+     * {@link MeterRegistry}.
+     *
+     * @param telemetry the context's handle
+     * @return the registry
+     */
     @Bean
     @ConditionalOnMissingBean(MeterRegistry.class)
     public O11yMeterRegistry libo11yMeterRegistry(Telemetry telemetry) {
         return new O11yMeterRegistry(telemetry);
     }
 
+    /**
+     * Bridges Micrometer Tracing to the handle.
+     *
+     * @param telemetry the context's handle
+     * @return the bridge
+     */
     @Bean
     @ConditionalOnMissingBean
     public O11yMicrometerTracing libo11yMicrometerTracing(Telemetry telemetry) {
         return O11yMicrometerTracing.create(telemetry);
     }
 
+    /**
+     * Exposes the bridge's Micrometer tracer as a bean.
+     *
+     * @param tracing the Micrometer Tracing bridge
+     * @return the tracer
+     */
     @Bean
     @ConditionalOnMissingBean
     public Tracer libo11yMicrometerTracer(O11yMicrometerTracing tracing) {
         return tracing.tracer();
     }
 
+    /**
+     * Exposes the bridge's current trace context as a bean.
+     *
+     * @param tracing the Micrometer Tracing bridge
+     * @return the current trace context
+     */
     @Bean
     @ConditionalOnMissingBean
     public CurrentTraceContext libo11yCurrentTraceContext(O11yMicrometerTracing tracing) {
         return tracing.currentTraceContext();
     }
 
+    /**
+     * Exposes the bridge's Micrometer propagator as a bean.
+     *
+     * @param tracing the Micrometer Tracing bridge
+     * @return the propagator
+     */
     @Bean
     @ConditionalOnMissingBean
     public Propagator libo11yMicrometerPropagator(O11yMicrometerTracing tracing) {
@@ -212,6 +281,10 @@ public class O11yAutoConfiguration {
      * Turns observations into spans through libo11y's tracer, in Micrometer's canonical
      * sender, receiver, default order. Boot's own tracing auto-configuration, when present,
      * registers the same handlers from the {@link Tracer} and {@link Propagator} beans instead.
+     *
+     * @param tracer the Micrometer tracer
+     * @param propagator the Micrometer propagator
+     * @return the composite tracing handler
      */
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE)
@@ -227,6 +300,9 @@ public class O11yAutoConfiguration {
     /**
      * Records observation timers with trace exemplars. Ordered ahead of Boot's default meter
      * handler, which Boot groups with it so only the first one runs.
+     *
+     * @param meterRegistry the registry the timers are recorded in
+     * @return the meter handler
      */
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE + 1)
@@ -235,6 +311,14 @@ public class O11yAutoConfiguration {
         return new ExemplarPreservingMeterObservationHandler(meterRegistry);
     }
 
+    /**
+     * Feeds observations into the active wide record, or into standalone events when {@code
+     * libo11y.emit-observation-events=true}.
+     *
+     * @param telemetry the context's handle
+     * @param props the bound {@code libo11y.*} properties
+     * @return the handler
+     */
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE + 2)
     @ConditionalOnMissingBean
@@ -245,6 +329,10 @@ public class O11yAutoConfiguration {
     /**
      * Graceful shutdown lifecycle running at low phase so Tomcat/Jetty drains HTTP traffic first,
      * then libo11y flushes all three signals concurrently within the configured deadline.
+     *
+     * @param telemetry the context's handle
+     * @param props the bound {@code libo11y.*} properties, read for the shutdown timeout
+     * @return the lifecycle
      */
     @Bean
     public SmartLifecycle libo11yShutdownLifecycle(Telemetry telemetry, O11yProperties props) {
@@ -293,8 +381,8 @@ public class O11yAutoConfiguration {
 
     /** One context's {@link O11yLogbackAppender} on the Logback root logger. */
     static final class LogbackAppenderRegistration implements SmartLifecycle, DisposableBean {
-        private final ch.qos.logback.classic.Logger root;
-        private final O11yLogbackAppender appender;
+        private final ch.qos.logback.classic.@Nullable Logger root;
+        private final @Nullable O11yLogbackAppender appender;
         private final AtomicBoolean attached = new AtomicBoolean(false);
 
         LogbackAppenderRegistration(Telemetry telemetry) {

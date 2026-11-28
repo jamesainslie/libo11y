@@ -10,7 +10,8 @@ import java.util.Objects;
 
 /**
  * Micrometer {@link MeterFilter} enforcing libo11y's metric sensitivity contract by stripping
- * every tag classified as {@code secret} or {@code pii} (even when {@code PiiMode.HASH} is active).
+ * every tag {@link SensitivityClassifier#isMetricDisallowed} rejects: every {@code secret} tag, and
+ * every {@code pii} tag unless the PII mode is {@code KEEP} (hash mode strips them too).
  */
 public final class SensitivityMeterFilter implements MeterFilter {
     private final SensitivityClassifier policy;
@@ -26,6 +27,12 @@ public final class SensitivityMeterFilter implements MeterFilter {
         this.policy = Objects.requireNonNull(policy, "policy");
     }
 
+    /**
+     * Returns {@code id} without its disallowed tags, or {@code id} itself when it has none.
+     *
+     * @param id the meter ID
+     * @return the filtered meter ID
+     */
     @Override
     public Meter.Id map(Meter.Id id) {
         List<Tag> original = id.getTags();
