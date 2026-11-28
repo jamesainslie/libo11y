@@ -89,6 +89,41 @@
     <build>
         <plugins>
             <plugin>
+                <!-- Every libo11y module this one uses comes from this reactor, never from a
+                     repository: a build with -pl and no -am, or with -rf, would otherwise test
+                     against a published jar. -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>reactor-siblings</id>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireProperty>
+                                    <property>ing.o11y:libo11y:jar</property>
+                                    <regex>.*[/\\]libo11y[/\\]target[/\\].*</regex>
+                                    <regexMessage>ing.o11y:libo11y was not built in this reactor. Build with -am (mvn -pl libo11y-spring-boot-starter -am test) so the tests run against the working tree, not a published jar.</regexMessage>
+                                </requireProperty>
+                                <requireProperty>
+                                    <property>ing.o11y:libo11y-micrometer:jar</property>
+                                    <regex>.*[/\\]libo11y-micrometer[/\\]target[/\\].*</regex>
+                                    <regexMessage>ing.o11y:libo11y-micrometer was not built in this reactor. Build with -am (mvn -pl libo11y-spring-boot-starter -am test) so the tests run against the working tree, not a published jar.</regexMessage>
+                                </requireProperty>
+                                <requireProperty>
+                                    <property>ing.o11y:libo11y-test:jar</property>
+                                    <regex>.*[/\\]libo11y-test[/\\]target[/\\].*</regex>
+                                    <regexMessage>ing.o11y:libo11y-test was not built in this reactor. Build with -am (mvn -pl libo11y-spring-boot-starter -am test) so the tests run against the working tree, not a published jar.</regexMessage>
+                                </requireProperty>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
                 <configuration>
