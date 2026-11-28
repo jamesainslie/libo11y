@@ -521,7 +521,30 @@ pub const Connection = struct {
     }
 };
 
-fn connect(io: Io, endpoint: *const Endpoint) net.HostName.ConnectError!net.Stream {
+/// Connects to `endpoint`, and tries once more on a new socket when the
+/// first connect was interrupted. Shared with the HTTP/2 connection.
+pub fn connect(io: Io, endpoint: *const Endpoint) net.HostName.ConnectError!net.Stream {
+    return connectOnce(io, endpoint) catch |err| {
+        if (!interruptedConnect(err)) return err;
+        return connectOnce(io, endpoint);
+    };
+}
+
+/// Reports whether `err` is what an interrupted connect looks like. When a
+/// signal interrupts `connect`, std 0.17.1 calls it again on the same
+/// socket. Linux resumes the connect. BSD and macOS answer EALREADY or
+/// EISCONN, which std reports as `ConnectionPending` and, in a release
+/// build, `Unexpected`. `std.Io.Threaded` cancels a blocked task with such
+/// a signal, and one that arrives late can land on another task's connect.
+/// Nothing is wrong with the peer, so a new socket is worth one try.
+fn interruptedConnect(err: net.HostName.ConnectError) bool {
+    return switch (err) {
+        error.ConnectionPending, error.Unexpected => true,
+        else => false,
+    };
+}
+
+fn connectOnce(io: Io, endpoint: *const Endpoint) net.HostName.ConnectError!net.Stream {
     if (net.IpAddress.parse(endpoint.host, endpoint.port)) |address| {
         return address.connect(io, .{ .mode = .stream });
     } else |_| {}
@@ -748,4 +771,12 @@ test "validHeaderName and validHeaderValue" {
     try testing.expect(!validHeaderName("a:b"));
     try testing.expect(validHeaderValue("ok value"));
     try testing.expect(!validHeaderValue("a\r\nb"));
+}
+
+test "an interrupted connect is tried once more, and a refused one is not" {
+    try testing.expect(interruptedConnect(error.ConnectionPending));
+    try testing.expect(interruptedConnect(error.Unexpected));
+    try testing.expect(!interruptedConnect(error.ConnectionRefused));
+    try testing.expect(!interruptedConnect(error.Timeout));
+    try testing.expect(!interruptedConnect(error.Canceled));
 }

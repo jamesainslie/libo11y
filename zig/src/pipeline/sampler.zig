@@ -237,7 +237,9 @@ const ParsedRatio = struct { sampler: TraceIdRatio, problem: ?EnvProblem = null 
 fn parseRatio(arg: []const u8) ParsedRatio {
     if (arg.len == 0) return .{ .sampler = .init(1) };
     const v = std.fmt.parseFloat(f64, arg) catch return .{ .sampler = .init(1), .problem = .invalid_argument };
-    if (std.math.isNan(v)) return .{ .sampler = .init(v) };
+    // NaN parses as a float and compares false with both bounds. It is not
+    // a ratio, so it is invalid like any other text that is not a number.
+    if (std.math.isNan(v)) return .{ .sampler = .init(1), .problem = .invalid_argument };
     if (v < 0) return .{ .sampler = .init(1), .problem = .negative_ratio };
     if (v > 1) return .{ .sampler = .init(1), .problem = .ratio_above_one };
     return .{ .sampler = .init(v) };
@@ -410,4 +412,14 @@ test "fromEnv maps OTEL_TRACES_SAMPLER as Go does" {
     const unknown = fromEnv("jaeger_remote", null);
     try testing.expectEqual(null, unknown.sampler);
     try testing.expectEqual(EnvProblem.unsupported_sampler, unknown.problem.?);
+}
+
+test "a NaN ratio argument is invalid, not a ratio of zero" {
+    for ([_][]const u8{ "traceidratio", "parentbased_traceidratio" }) |name| {
+        const got = fromEnv(name, "NaN");
+        try std.testing.expectEqual(@as(?EnvProblem, .invalid_argument), got.problem);
+        // The documented fallback for an invalid argument: a ratio of 1.
+        const one = fromEnv(name, "1");
+        try std.testing.expectEqual(one.sampler, got.sampler);
+    }
 }
