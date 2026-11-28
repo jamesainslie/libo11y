@@ -300,6 +300,7 @@ pub(crate) fn batch_config(env: &EnvLookup) -> BatchConfig {
     let read = |key: &str, default: u64| {
         env.trimmed(key)
             .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0)
             .unwrap_or(default)
     };
     BatchConfigBuilder::default()
@@ -662,5 +663,18 @@ mod tests {
             defaults.contains("max_export_batch_size: 512"),
             "{defaults}"
         );
+    }
+
+    #[test]
+    fn zero_batch_values_fall_back_to_defaults() {
+        let env = EnvLookup::from_pairs([
+            ("OTEL_BSP_MAX_QUEUE_SIZE", "0"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "0"),
+            ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "0"),
+        ]);
+        let batch = format!("{:?}", batch_config(&env));
+        assert!(batch.contains("max_queue_size: 2048"), "{batch}");
+        assert!(batch.contains("scheduled_delay: 5s"), "{batch}");
+        assert!(batch.contains("max_export_batch_size: 512"), "{batch}");
     }
 }
