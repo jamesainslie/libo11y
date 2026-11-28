@@ -31,6 +31,26 @@ module Libo11y
       self
     end
 
+    # Keeps the larger of the value under key and value, as a Float: the
+    # slowest downstream call of a request, for example. NaN is ignored. A
+    # key that holds something other than a number is replaced.
+    #
+    # @raise [ArgumentError] for a value that is not a number
+    def max(key, value)
+      raise ArgumentError, "libo11y: max takes a number, got #{value.inspect}" unless value.is_a?(Numeric)
+
+      candidate = value.to_f
+      return self if candidate.nan?
+
+      k = key.to_s
+      @mutex.synchronize do
+        current = @attrs[k]
+        @attrs[k] = candidate unless current.is_a?(Numeric) && current >= candidate
+        @attrs[k] = @attrs[k].to_f
+      end
+      self
+    end
+
     def attributes
       @mutex.synchronize { @attrs.dup }
     end

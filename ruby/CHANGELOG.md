@@ -111,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Record#max` keeps the larger of the value under a key and a new one, as `Record.Max` does in Go and `max` in Python. NaN is ignored.
 - Every option is documented: in YARD on `Libo11y::Options` and in an "Options" table in the README, with its type, its default and the error it raises.
 - The release check asserts the specification's schema URL on the resource of each signal and a metric exemplar that names the span, on the installed gem over OTLP.
 

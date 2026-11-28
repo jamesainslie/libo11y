@@ -93,4 +93,21 @@ RSpec.describe "The public API's edges" do
     # Rack is the name the ecosystem gives a gem's Rack integration.
     expect(hidden - [:Rack]).to be_empty
   end
+  describe Libo11y::Record do
+    it "keeps the larger value under max, as Go's Record.Max does" do
+      record = described_class.new
+      record.max("db.slowest", 0.2).max("db.slowest", 0.9).max("db.slowest", 0.4)
+      record.max("kept", 12).max("kept", Float::NAN)
+      record.max("unset", Float::NAN)
+      record.max("nan_first", Float::NAN).max("nan_first", 5)
+      record.set("replaced", "text").max("replaced", 3)
+      record.max("whole", 7).max("whole", 2)
+
+      expect(record.attributes).to eq("db.slowest" => 0.9, "kept" => 12.0, "nan_first" => 5.0, "replaced" => 3.0, "whole" => 7.0)
+    end
+
+    it "refuses a max that is not a number" do
+      expect { described_class.new.max("k", "9") }.to raise_error(ArgumentError, /max/)
+    end
+  end
 end
