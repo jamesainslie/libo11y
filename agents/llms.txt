@@ -69,6 +69,7 @@
 - [libo11y Rust](https://github.com/jamesainslie/libo11y/blob/main/rust/README.md): Opinionated, elegant observability for Rust services built on OpenTelemetry
 - [libo11y for TypeScript](https://github.com/jamesainslie/libo11y/blob/main/ts/README.md): The TypeScript implementation of libo11y, as a Bun workspace of fourteen
 - [@libo11y/core](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/core/README.md): The platform-neutral libo11y core for TypeScript. It resolves the
+- [`@libo11y/mcp`](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/mcp/README.md): npm binary wrapper for `libo11y-mcp`, the Model Context Protocol (MCP) server for libo11y and libo11y RUM. It installs the prebuilt native Go binary for your...
 - [@libo11y/react-native](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/react-native/README.md): The libo11y platform for React Native apps on Hermes. It sets up the
 - [@libo11y/rum-connect](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/rum-connect/README.md): Connect adapter for
 - [@libo11y/rum-react-native](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/rum-react-native/README.md): Real user monitoring for React Native apps on Hermes, over

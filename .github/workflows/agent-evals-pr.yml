@@ -1,0 +1,78 @@
+# Runs the libo11y agent evaluation suite on pull requests that touch agent
+# skills, the MCP server, or eval definitions. Each scenario runs once and
+# posts a non-blocking report so model variance never blocks a PR merge.
+# Pull requests from forks never run this workflow because the API key lives
+# in the scoped `agent-evals` GitHub environment.
+name: agent-evals-pr
+
+on:
+  pull_request:
+    paths:
+      - "agents/**"
+      - "go/o11ymcp/**"
+      - "ts/packages/mcp/**"
+      - "scripts/o11ymcp-eval.sh"
+      - ".github/workflows/agent-evals-pr.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-evals-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  eval-report:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: agent-evals
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache-dependency-path: go/o11ymcp/go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.x"
+      - name: Install Claude Code CLI
+        run: npm install --global @anthropic-ai/claude-code
+      - name: Run agent evals (single run, non-blocking)
+        id: evals
+        continue-on-error: true
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [[ -z "${OPENROUTER_API_KEY:-}" && -z "${ANTHROPIC_API_KEY:-}" ]]; then
+            echo "::warning::neither OPENROUTER_API_KEY nor ANTHROPIC_API_KEY is configured in the agent-evals environment"
+            exit 0
+          fi
+          scripts/o11ymcp-eval.sh run \
+            --runs 1 \
+            --release "pr-${{ github.event.pull_request.number }}" \
+            --out-dir "$RUNNER_TEMP/eval-out"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: agent-evals-pr-${{ github.event.pull_request.number }}
+          path: ${{ runner.temp }}/eval-out
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Post report on pull request
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/eval-out/summary.md" ]]; then
+            gh pr comment "$PR_NUMBER" --body-file "$RUNNER_TEMP/eval-out/summary.md"
+          fi
