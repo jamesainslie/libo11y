@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 import ing.o11y.libo11y.O11y;
 import ing.o11y.libo11y.jdbc.O11yDataSource;
@@ -25,10 +26,14 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class O11yDataSourceTest {
     private static final AttributeKey<String> SYSTEM = AttributeKey.stringKey("db.system.name");
@@ -267,6 +272,129 @@ class O11yDataSourceTest {
         SpanData span = dbSpan();
         assertEquals(parent.getSpanContext().getSpanId(), span.getParentSpanId());
         assertTrue(rec.exemplars().stream().anyMatch(e -> e.spanId().equals(span.getSpanId())));
+    }
+
+    /**
+     * Go {@code TestAmbiguousQueryTextIsOmitted}: a statement whose literal or comment boundaries
+     * depend on server settings or version the client cannot see gets no {@code db.query.text}, but
+     * keeps the span name and attributes summarized from the text before the ambiguity.
+     */
+    static Stream<Arguments> ambiguousQueryText() {
+        return Stream.of(
+                arguments(
+                        "pg backslash quote in plain string",
+                        "postgresql",
+                        "SELECT id FROM users WHERE x = 'it\\'s secret' AND y = 'tail'",
+                        "SELECT users",
+                        null),
+                arguments(
+                        "pg trailing backslash in plain string",
+                        "postgresql",
+                        "SELECT id FROM users WHERE x = 'C:\\' AND y = 'secret'",
+                        "SELECT users",
+                        null),
+                arguments(
+                        "pg explicit escape string is unambiguous",
+                        "postgresql",
+                        "SELECT id FROM users WHERE x = E'it\\'s secret'",
+                        "SELECT users",
+                        "SELECT id FROM users WHERE x = ?"),
+                arguments(
+                        "mysql backslash single quote",
+                        "mysql",
+                        "SELECT id FROM users WHERE x = 'C:\\', 'secret'",
+                        "SELECT users",
+                        null),
+                arguments(
+                        "mysql backslash double quote",
+                        "mysql",
+                        "SELECT id FROM users WHERE x = \"a\\\"secret\"",
+                        "SELECT users",
+                        null),
+                arguments(
+                        "mysql versioned comment",
+                        "mysql",
+                        "SELECT /*!50000 secret_comment */ id FROM users",
+                        "SELECT",
+                        null),
+                arguments(
+                        "mariadb versioned comment",
+                        "mariadb",
+                        "SELECT /*M!100100 'a*/secret' */ id FROM users",
+                        "SELECT",
+                        null),
+                arguments(
+                        "sqlite backslash is never an escape",
+                        "sqlite",
+                        "SELECT id FROM users WHERE x = 'C:\\' AND y = 'secret'",
+                        "SELECT users",
+                        "SELECT id FROM users WHERE x = ? AND y = ?"),
+                arguments(
+                        "sqlite bracket table name",
+                        "sqlite",
+                        "SELECT id FROM [users] WHERE id = 1",
+                        "SELECT users",
+                        "SELECT id FROM [users] WHERE id = ?"),
+                arguments(
+                        "aliased comma table list omits collection",
+                        "postgresql",
+                        "SELECT a.id FROM users a, orders b WHERE a.id = 1",
+                        "SELECT",
+                        "SELECT a.id FROM users a, orders b WHERE a.id = ?"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource
+    void ambiguousQueryText(String name, String system, String sql, String wantSpan, String wantText)
+            throws SQLException {
+        FakeDb db = new FakeDb();
+        O11yDataSource ds = new O11yDataSource(db.dataSource(), rec.telemetry(), system, null);
+
+        SpanData span = runInParent(ds, sql);
+
+        assertEquals(wantSpan, span.getName(), name);
+        assertEquals(wantText, span.getAttributes().get(QUERY_TEXT), name);
+        assertFalse(span.toString().contains("secret"), span.toString());
+    }
+
+    @Test
+    void batchWithAnAmbiguousStatementGetsNoQueryText() throws SQLException {
+        FakeDb db = new FakeDb();
+        O11yDataSource ds = new O11yDataSource(db.dataSource(), rec.telemetry(), "mysql", null);
+        Span parent = rec.telemetry().tracer("test").spanBuilder("parent").startSpan();
+        try (Scope ignored = parent.makeCurrent();
+                Connection c = ds.getConnection();
+                Statement st = c.createStatement()) {
+            st.addBatch("INSERT INTO t (a) VALUES ('alice')");
+            st.addBatch("INSERT INTO t (a) VALUES ('it\\'s secret')");
+            st.addBatch("INSERT INTO t (a) VALUES ('bob')");
+            st.executeBatch();
+        } finally {
+            parent.end();
+        }
+        SpanData span = dbSpan();
+        assertEquals("BATCH INSERT t", span.getName());
+        assertEquals(3L, span.getAttributes().get(BATCH_SIZE));
+        assertNull(span.getAttributes().get(QUERY_TEXT));
+        assertFalse(span.toString().contains("secret"), span.toString());
+    }
+
+    @Test
+    void singleAmbiguousBatchStatementGetsNoQueryText() throws SQLException {
+        FakeDb db = new FakeDb();
+        O11yDataSource ds = new O11yDataSource(db.dataSource(), rec.telemetry(), "mysql", null);
+        Span parent = rec.telemetry().tracer("test").spanBuilder("parent").startSpan();
+        try (Scope ignored = parent.makeCurrent();
+                Connection c = ds.getConnection();
+                Statement st = c.createStatement()) {
+            st.addBatch("INSERT /*!50000 IGNORE */ INTO t (a) VALUES ('secret')");
+            st.executeBatch();
+        } finally {
+            parent.end();
+        }
+        SpanData span = dbSpan();
+        assertEquals("INSERT", span.getName());
+        assertNull(span.getAttributes().get(QUERY_TEXT));
     }
 
     @Test

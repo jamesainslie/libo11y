@@ -2,6 +2,7 @@ package ing.o11y.libo11y.jdbc;
 
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.jdbc.SqlSanitizer.Dialect;
+import ing.o11y.libo11y.jdbc.SqlSanitizer.Sanitized;
 import ing.o11y.libo11y.jdbc.SqlSanitizer.Summary;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -46,7 +47,10 @@ import org.jspecify.annotations.Nullable;
  * db.operation.name}, {@code db.collection.name} when the statement names exactly one table, and
  * {@code db.query.text} with every literal replaced by {@code ?}, every comment removed, and cut to
  * at most 4096 UTF-8 bytes on a character boundary. {@code db.query.text} is recorded only for
- * {@code postgresql}, {@code sqlite}, {@code mysql}, and {@code mariadb}; see {@link SqlSanitizer}.
+ * {@code postgresql}, {@code sqlite}, {@code mysql}, and {@code mariadb}, and is omitted when the
+ * statement contains a construct whose literal or comment boundaries depend on server settings or
+ * version, such as a backslash before a quote in a plain string or a MySQL versioned comment; see
+ * {@link SqlSanitizer}.
  *
  * <p>An error sets the span status to Error and adds {@code error.type} (the exception's class name)
  * to the span and the metric. The exception message is never recorded, because driver messages often
@@ -55,7 +59,8 @@ import org.jspecify.annotations.Nullable;
  * <p>A {@link Statement} batch built with {@code addBatch} is summarized as one operation: {@code
  * db.operation.batch.size} counts the statements, {@code db.operation.name} is {@code BATCH} followed
  * by the shared operation, if any, and {@code db.query.text} holds the shared sanitized text, or the
- * sanitized texts joined by {@code "; "}, within the same 4096-byte bound.
+ * sanitized texts joined by {@code "; "}, within the same 4096-byte bound. When the text of any
+ * statement in the batch is omitted, the batch has no {@code db.query.text}.
  */
 public final class O11yDataSource implements DataSource {
     private static final AttributeKey<String> DB_SYSTEM = AttributeKey.stringKey("db.system.name");
@@ -275,9 +280,11 @@ public final class O11yDataSource implements DataSource {
         if (sql == null) {
             return new Description("", "", null, 0);
         }
-        String sanitized = wellFormed(SqlSanitizer.sanitizeText(sql, sys.lexer()));
-        Summary summary = SqlSanitizer.summarize(sanitized);
-        String text = sys.queryText() ? truncate(sanitized, MAX_QUERY_TEXT_BYTES) : null;
+        Sanitized raw = SqlSanitizer.sanitizeText(sql, sys.lexer());
+        String sanitized = wellFormed(raw.text());
+        Summary summary = SqlSanitizer.summarize(sanitized, sys.lexer());
+        // Text the lexer reports ambiguous under server settings or version it cannot see is omitted.
+        String text = sys.queryText() && raw.safe() ? truncate(sanitized, MAX_QUERY_TEXT_BYTES) : null;
         return new Description(summary.operation(), summary.collection(), text, 0);
     }
 
@@ -349,6 +356,9 @@ public final class O11yDataSource implements DataSource {
         private boolean sameCollection;
         private @Nullable String firstText;
         private boolean sameText;
+        /** Whether a statement's text was omitted, which omits the text of the whole batch. */
+        private boolean textOmitted;
+
         private final StringBuilder joined = new StringBuilder();
 
         Batch(DbSystem sys) {
@@ -370,7 +380,8 @@ public final class O11yDataSource implements DataSource {
                 sameText &= Objects.equals(firstText, d.text());
             }
             size++;
-            if (d.text() != null && joined.length() <= MAX_QUERY_TEXT_BYTES) {
+            textOmitted |= d.text() == null;
+            if (!textOmitted && d.text() != null && joined.length() <= MAX_QUERY_TEXT_BYTES) {
                 // Each char takes at least one UTF-8 byte, so this many chars always covers the bound.
                 if (size > 1) {
                     joined.append("; ");
@@ -381,6 +392,7 @@ public final class O11yDataSource implements DataSource {
 
         synchronized void clear() {
             size = 0;
+            textOmitted = false;
             joined.setLength(0);
         }
 
@@ -393,9 +405,8 @@ public final class O11yDataSource implements DataSource {
                 d = new Description(operation, collection, firstText, 0);
             } else {
                 String op = sameOperation && !operation.isEmpty() ? "BATCH " + operation : "BATCH";
-                String text = sameText
-                        ? firstText
-                        : sys.queryText() ? truncate(joined.toString(), MAX_QUERY_TEXT_BYTES) : null;
+                String text =
+                        textOmitted ? null : sameText ? firstText : truncate(joined.toString(), MAX_QUERY_TEXT_BYTES);
                 d = new Description(op, sameCollection ? collection : "", text, size);
             }
             clear();
