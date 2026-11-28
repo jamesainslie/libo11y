@@ -265,12 +265,13 @@ on Linux and macOS.
   Spring Boot suites, the CLI test, and an OTLP/HTTP wire test against an
   in-process receiver.
 - **Hygiene gate.** `scripts/java-hygiene.sh` rejects `System.out` and
-  `System.err` printing and `printStackTrace` outside tests, the CLI and
-  generated code.
+  `System.err` printing and `printStackTrace` outside tests and generated
+  code. `scripts/java-hygiene_test.sh` tests the gate against fixture trees.
 - **Packaging.** The `release` Maven profile attaches the sources and
-  javadoc jars. Javadoc runs with `doclint` on, apart from the
-  missing-comment check, so a malformed doc comment fails the release
-  build. `project.build.outputTimestamp` fixes the timestamp of every jar
+  javadoc jars. Javadoc runs with every `doclint` check on and fails on a
+  warning, so a malformed or missing doc comment on public API fails the
+  release build. The `internal` package is left out of the Javadoc.
+  `project.build.outputTimestamp` fixes the timestamp of every jar
   entry. `libo11y-bom` has no parent POM, so importing it brings in only the
   libo11y versions.
 - **Prose and commits.** Never use the em dash character anywhere in Java
