@@ -48,7 +48,10 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
      */
     public static O11yRecord start(@Nullable Telemetry telemetry, @Nullable String eventName) {
         O11yRecord rec = new O11yRecord(telemetry, eventName);
-        rec.scope = Context.current().with(RECORD_KEY, rec).makeCurrent();
+        // The record owns the scope: its close() closes it.
+        @SuppressWarnings("MustBeClosedChecker")
+        Scope opened = Context.current().with(RECORD_KEY, rec).makeCurrent();
+        rec.scope = opened;
         return rec;
     }
 

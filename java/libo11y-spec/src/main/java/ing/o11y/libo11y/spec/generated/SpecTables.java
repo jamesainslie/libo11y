@@ -63,7 +63,7 @@ public final class SpecTables {
      * A resource attribute the specification defines.
      *
      * @param key the attribute key
-     * @param tier the resource tier that defines it, such as {@code tier0}
+     * @param tier the resource tier that defines it, such as {@code "tier0"}
      * @param requirement how strongly the specification asks for it
      * @param source where its value comes from, or the empty string
      * @param role what it identifies, or the empty string

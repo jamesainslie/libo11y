@@ -618,12 +618,11 @@ public final class SqlSanitizer {
             char c = s.charAt(i);
             if (!hex && (c == 'e' || c == 'E') && next(s, i) == '\'') {
                 return i;
-            } else if (isIdentPart(c) || c == '.') {
-                continue;
-            } else if ((c == '+' || c == '-') && (s.charAt(i - 1) == 'e' || s.charAt(i - 1) == 'E')
-                    && isDigit(next(s, i))) {
-                continue;
-            } else {
+            }
+            boolean exponentSign = (c == '+' || c == '-')
+                    && (s.charAt(i - 1) == 'e' || s.charAt(i - 1) == 'E')
+                    && isDigit(next(s, i));
+            if (!isIdentPart(c) && c != '.' && !exponentSign) {
                 return i;
             }
         }

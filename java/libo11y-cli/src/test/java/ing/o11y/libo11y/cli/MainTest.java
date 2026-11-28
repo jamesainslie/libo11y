@@ -45,13 +45,21 @@ class MainTest {
     }
 
     private String valid() throws IOException {
-        return write("valid.yaml", "schema: libo11y.app-registry/v1\nnamespace: lor\nattributes:\n"
-                + "  lor.user.id: {type: string, sensitivity: internal, cardinality: unbounded}\n");
+        return write("valid.yaml", """
+                schema: libo11y.app-registry/v1
+                namespace: lor
+                attributes:
+                  lor.user.id: {type: string, sensitivity: internal, cardinality: unbounded}
+                """);
     }
 
     private String invalid() throws IOException {
-        return write("invalid.yaml", "schema: libo11y.app-registry/v1\nnamespace: http\nattributes:\n"
-                + "  http.thing: {type: string, sensitivity: public, cardinality: bounded}\n");
+        return write("invalid.yaml", """
+                schema: libo11y.app-registry/v1
+                namespace: http
+                attributes:
+                  http.thing: {type: string, sensitivity: public, cardinality: bounded}
+                """);
     }
 
     private String broken() throws IOException {
@@ -67,9 +75,13 @@ class MainTest {
 
     @Test
     void okLineCountsInThePlural() throws IOException {
-        String path = write("two.yaml", "schema: libo11y.app-registry/v1\nnamespace: lor\nattributes:\n"
-                + "  lor.user.id: {type: string, sensitivity: internal, cardinality: unbounded}\n"
-                + "  lor.user.tier: {type: string, sensitivity: public, cardinality: bounded}\n");
+        String path = write("two.yaml", """
+                schema: libo11y.app-registry/v1
+                namespace: lor
+                attributes:
+                  lor.user.id: {type: string, sensitivity: internal, cardinality: unbounded}
+                  lor.user.tier: {type: string, sensitivity: public, cardinality: bounded}
+                """);
         assertEquals(new Result(0, path + ": ok (2 attributes in namespace lor)\n", ""),
                 run("registry", "check", path));
     }
@@ -101,8 +113,14 @@ class MainTest {
 
     @Test
     void secondDocumentReadsLikeGo() throws IOException {
-        String path = write("two-docs.yaml", "schema: libo11y.app-registry/v1\nnamespace: lor\nattributes:\n"
-                + "  lor.user.id: {type: string, sensitivity: internal, cardinality: unbounded}\n---\nx: 1\n");
+        String path = write("two-docs.yaml", """
+                schema: libo11y.app-registry/v1
+                namespace: lor
+                attributes:
+                  lor.user.id: {type: string, sensitivity: internal, cardinality: unbounded}
+                ---
+                x: 1
+                """);
         assertEquals(new Result(2, "", path + ": parsing application registry: an application registry "
                 + "holds one YAML document, found a second\n"),
                 run("registry", "check", path));
@@ -193,7 +211,7 @@ class MainTest {
                 .replace("\r\n", "\n");
         Result r = run("registry", "check", path);
         if (want.startsWith("ok ")) {
-            String[] parts = want.split(" ");
+            String[] parts = want.split(" ", -1);
             String noun = "1".equals(parts[1]) ? "attribute" : "attributes";
             assertEquals(new Result(0, path + ": ok (" + parts[1] + " " + noun + " in namespace " + parts[2] + ")\n", ""), r);
         } else if (want.startsWith("parse: ")) {

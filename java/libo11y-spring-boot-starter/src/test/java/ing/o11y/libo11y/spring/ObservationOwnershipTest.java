@@ -135,6 +135,8 @@ class ObservationOwnershipTest {
     private com.sun.net.httpserver.HttpServer downstream;
     private final List<String> traceparents = new CopyOnWriteArrayList<>();
 
+    // An IPv4 literal needs no lookup, and the request URLs name the same address.
+    @SuppressWarnings("AddressSelection")
     @BeforeEach
     void start() throws Exception {
         recorder.reset();
@@ -162,6 +164,8 @@ class ObservationOwnershipTest {
         return spans.stream().filter(s -> s.getKind() == kind).count();
     }
 
+    // Identity on purpose: the customizer must have seen this very registry.
+    @SuppressWarnings("ReferenceEquality")
     @Test
     void bootConfiguresTheRegistryLibo11yContributesTo() {
         assertTrue(CUSTOMIZED.stream().anyMatch(r -> r == observationRegistry),

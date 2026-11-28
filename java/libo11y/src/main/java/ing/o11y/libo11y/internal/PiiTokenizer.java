@@ -51,6 +51,8 @@ public final class PiiTokenizer {
         }
     }
 
+    // Never compared or hashed: entries are only sorted by utf8Key.
+    @SuppressWarnings("ArrayRecordComponent")
     private record Entry(byte[] utf8Key, String key, Object val) {}
 
     private record ObjPair(String key, Object value) {}
@@ -199,7 +201,8 @@ public final class PiiTokenizer {
         return sb.toString();
     }
 
-    @SuppressWarnings("unchecked")
+    // Identity on purpose: EMPTY_OBJECT marks an empty JSON object, which an empty array equals.
+    @SuppressWarnings({"unchecked", "ReferenceEquality"})
     private static String renderJsonNode(Object node) {
         if (node instanceof String s) {
             return encodeJsonString(s);

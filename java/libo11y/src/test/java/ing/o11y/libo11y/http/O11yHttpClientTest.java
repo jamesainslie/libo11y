@@ -45,6 +45,8 @@ class O11yHttpClientTest {
     private TestTelemetry t;
     private O11yHttpClient client;
 
+    // An IPv4 literal needs no lookup, and uri() names the same address.
+    @SuppressWarnings("AddressSelection")
     @BeforeEach
     void start() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

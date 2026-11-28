@@ -90,6 +90,8 @@ public final class O11yEnvParser {
      * @param clientKey the PKCS#8 client private key for mutual TLS, or {@code null}
      * @param clientCertificate the client certificate chain for mutual TLS, or {@code null}
      */
+    // Never compared or hashed: it only carries the PEM bytes to the exporter builders.
+    @SuppressWarnings("ArrayRecordComponent")
     public record TlsConfig(byte[] trustedCertificates, byte[] clientKey, byte[] clientCertificate) {}
 
     /**
@@ -508,7 +510,7 @@ public final class O11yEnvParser {
             return Map.of();
         }
         Map<String, String> out = new LinkedHashMap<>();
-        for (String part : raw.split(",")) {
+        for (String part : raw.split(",", -1)) {
             String trimmed = part.trim();
             int eq = trimmed.indexOf('=');
             if (eq <= 0) {

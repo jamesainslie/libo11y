@@ -30,7 +30,7 @@ class ResourceIdentityTest {
                 .build());
         try {
             Resource res = t.resource();
-            assertEquals(Boolean.TRUE, res.getAttribute(AttributeKey.booleanKey(Spec.Attributes.BUILD_MODIFIED.getKey())));
+            assertEquals(true, res.getAttribute(AttributeKey.booleanKey(Spec.Attributes.BUILD_MODIFIED.getKey())));
             assertEquals("2026-01-02T03:04:05Z", attr(res, Spec.Attributes.BUILD_TIME.getKey()));
         } finally {
             t.shutdown();

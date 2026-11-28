@@ -71,6 +71,8 @@ public final class OtlpHttpReceiver implements AutoCloseable {
      * @param headers every request header
      * @param body the decompressed request body
      */
+    // Tests read the fields one at a time and never compare two captured requests.
+    @SuppressWarnings("ArrayRecordComponent")
     public record CapturedRequest(
             String path,
             @Nullable String contentType,
@@ -112,6 +114,8 @@ public final class OtlpHttpReceiver implements AutoCloseable {
      * @throws IOException if the server cannot bind
      */
     public static OtlpHttpReceiver start() throws IOException {
+        // An IPv4 literal needs no lookup, and endpoint() names the same address.
+        @SuppressWarnings("AddressSelection")
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         OtlpHttpReceiver receiver = new OtlpHttpReceiver(server);
         server.createContext("/", receiver::handle);

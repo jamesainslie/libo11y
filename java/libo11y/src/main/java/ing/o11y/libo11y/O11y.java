@@ -341,6 +341,8 @@ public final class O11y {
             return part;
         }
 
+        // Identity on purpose: the part handed over is that very object.
+        @SuppressWarnings("ReferenceEquality")
         void handOver(Object part) {
             parts.removeIf(p -> p.part() == part);
         }
@@ -353,7 +355,8 @@ public final class O11y {
         void abandon(Throwable primary) {
             for (Part p : parts) {
                 try {
-                    p.stop().get();
+                    // Abandon stops without waiting, so the result is not read.
+                    CompletableResultCode unused = p.stop().get();
                 } catch (RuntimeException ex) {
                     primary.addSuppressed(ex);
                 }

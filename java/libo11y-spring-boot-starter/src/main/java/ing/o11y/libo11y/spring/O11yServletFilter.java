@@ -282,6 +282,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
             }
         }
 
+        // Identity on purpose: the listener is added once per AsyncContext object.
+        @SuppressWarnings("ReferenceEquality")
         private void listen(AsyncContext asyncContext) {
             if (listening != asyncContext) {
                 listening = asyncContext;
@@ -385,7 +387,10 @@ public final class O11yServletFilter extends OncePerRequestFilter {
         @Override
         public <T> void preProcess(NativeWebRequest request, Callable<T> task) {
             if (request.getAttribute(EXCHANGE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST) instanceof Exchange exchange) {
-                request.setAttribute(SCOPE_ATTRIBUTE, exchange.context().makeCurrent(), RequestAttributes.SCOPE_REQUEST);
+                // postProcess closes the scope on the same executor thread.
+                @SuppressWarnings("MustBeClosedChecker")
+                Scope scope = exchange.context().makeCurrent();
+                request.setAttribute(SCOPE_ATTRIBUTE, scope, RequestAttributes.SCOPE_REQUEST);
             }
         }
 

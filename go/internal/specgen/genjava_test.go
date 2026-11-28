@@ -61,8 +61,13 @@ func TestGenJavaSpecAndTables(t *testing.T) {
 	}
 
 	goprintSrc := genJavaGoPrint()
-	if !strings.Contains(goprintSrc, "public static final int[] RANGES = new int[] {") {
-		t.Errorf("GoPrintRanges.java missing RANGES")
+	for _, want := range []string{
+		"private static final int[] RANGES = new int[] {",
+		"public static boolean isPrint(int codePoint) {",
+	} {
+		if !strings.Contains(goprintSrc, want) {
+			t.Errorf("GoPrintRanges.java missing %q", want)
+		}
 	}
 }
 

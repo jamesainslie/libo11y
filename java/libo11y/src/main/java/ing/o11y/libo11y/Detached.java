@@ -276,7 +276,10 @@ public final class Detached {
             builder.addLink(linked);
         }
         Span span = builder.startSpan();
-        return new LinkedSpan(span, base.with(span).makeCurrent());
+        // The returned LinkedSpan owns the scope and closes it in its close().
+        @SuppressWarnings("MustBeClosedChecker")
+        Scope scope = base.with(span).makeCurrent();
+        return new LinkedSpan(span, scope);
     }
 
     private static O11yException invalid(String detail) {
@@ -714,7 +717,7 @@ public final class Detached {
 
     /** RFC 7230 token characters, Go's safeKeyCharset. */
     private static boolean isKeyChar(int c) {
-        if (c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
             return true;
         }
         return c < 0x80 && "!#$%&'*+-.^_`|~".indexOf(c) >= 0;

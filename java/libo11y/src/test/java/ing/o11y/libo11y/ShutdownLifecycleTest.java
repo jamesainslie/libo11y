@@ -160,6 +160,8 @@ class ShutdownLifecycleTest {
         assertTrue(out.contains(Spec.Events.TELEMETRY_DROPPED), out);
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void theShutdownHookBoundsBeforeShutdownByTheBudget() throws Exception {
         TestParts.StoppableReader reader = new TestParts.StoppableReader();
@@ -182,6 +184,8 @@ class ShutdownLifecycleTest {
         }
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void aFailingBeforeShutdownIsReportedAndTelemetryStillShutsDown() {
         ByteArrayOutputStream console = new ByteArrayOutputStream();
@@ -200,6 +204,8 @@ class ShutdownLifecycleTest {
         }
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void anErrorFromBeforeShutdownPropagatesAfterTheShutdown() {
         ByteArrayOutputStream console = new ByteArrayOutputStream();

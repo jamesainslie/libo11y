@@ -232,7 +232,7 @@ public final class ResourceComposer {
      * container. Returns null when no line holds one.
      */
     public static String containerIdFromCgroup(String cgroup) {
-        for (String line : cgroup.split("\\r?\\n")) {
+        for (String line : cgroup.split("\\r?\\n", -1)) {
             String id = containerIdFromCgroupLine(line);
             if (id != null) {
                 return id;
@@ -291,7 +291,7 @@ public final class ResourceComposer {
      * options is never taken for the container. Returns null when no line matches.
      */
     static String containerIdFromMountinfo(String mountinfo) {
-        String[] lines = mountinfo.split("\\r?\\n");
+        String[] lines = mountinfo.split("\\r?\\n", -1);
         for (Pattern p : List.of(MOUNTINFO_CRIO_RE, MOUNTINFO_CONTAINERD_RE)) {
             for (String line : lines) {
                 Matcher m = p.matcher(line);

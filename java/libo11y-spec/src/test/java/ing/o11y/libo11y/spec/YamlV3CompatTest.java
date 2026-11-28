@@ -16,16 +16,15 @@ import org.junit.jupiter.params.provider.MethodSource;
  * reference (go/internal/appregistry, yaml.v3 v3.0.1) returns for the same bytes.
  */
 class YamlV3CompatTest {
-    private static final String HEADER = String.join(
-            "\n",
-            "schema: libo11y.app-registry/v1",
-            "namespace: lor",
-            "attributes:",
-            "  lor.user.id:",
-            "    type: string",
-            "    sensitivity: internal",
-            "    cardinality: unbounded",
-            "");
+    private static final String HEADER = """
+            schema: libo11y.app-registry/v1
+            namespace: lor
+            attributes:
+              lor.user.id:
+                type: string
+                sensitivity: internal
+                cardinality: unbounded
+            """;
 
     private static final String ROLE_PREFIX =
             "  lor.user.role: {type: string, sensitivity: public, cardinality: enum, values: ";

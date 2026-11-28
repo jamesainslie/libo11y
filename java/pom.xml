@@ -64,6 +64,9 @@
         <!-- The JSpecify nullness annotations every module's public API carries:
              the version Spring Boot 4.2.0 manages. -->
         <jspecify.version>1.0.1</jspecify.version>
+        <!-- Static analysis run inside javac on main and test code. Error Prone needs
+             the jdk.compiler exports in .mvn/jvm.config. -->
+        <errorprone.version>2.52.0</errorprone.version>
         <maven-compiler-plugin.version>3.14.0</maven-compiler-plugin.version>
         <maven-surefire-plugin.version>3.5.3</maven-surefire-plugin.version>
         <maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
@@ -169,7 +172,20 @@
                         <compilerArgs>
                             <arg>-Xlint:all,-processing,-serial,-try</arg>
                             <arg>-Werror</arg>
+                            <arg>-XDcompilePolicy=simple</arg>
+                            <!-- Error Prone needs this on JDK 21 to read type-use annotations
+                                 from class files. -->
+                            <arg>-XDaddTypeAnnotationsToSymbol=true</arg>
+                            <arg>--should-stop=ifError=FLOW</arg>
+                            <arg>-Xplugin:ErrorProne</arg>
                         </compilerArgs>
+                        <annotationProcessorPaths>
+                            <path>
+                                <groupId>com.google.errorprone</groupId>
+                                <artifactId>error_prone_core</artifactId>
+                                <version>${errorprone.version}</version>
+                            </path>
+                        </annotationProcessorPaths>
                     </configuration>
                 </plugin>
                 <plugin>

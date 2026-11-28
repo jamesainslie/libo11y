@@ -113,6 +113,7 @@ class PublicApiSurfaceTest {
          * @param <T> the bound type
          * @return nothing
          */
+        @SuppressWarnings("TypeParameterUnusedInFormals") // the bound is what the check must find
         public <T extends ing.o11y.libo11y.internal.InstanceId> T bounded() {
             return null;
         }

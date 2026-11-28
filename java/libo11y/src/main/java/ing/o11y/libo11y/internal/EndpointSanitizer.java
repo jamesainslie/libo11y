@@ -229,6 +229,8 @@ public final class EndpointSanitizer {
         return true;
     }
 
+    // Never compared or hashed: it only returns two arrays from one method.
+    @SuppressWarnings("ArrayRecordComponent")
     private record SplitBytes(byte[] first, byte[] remainder) {}
 
     private static SplitBytes getScheme(byte[] raw) {

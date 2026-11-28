@@ -14,6 +14,7 @@ import java.io.OutputStream;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -75,6 +76,9 @@ public final class O11yOptions {
      * @param yaml the file's bytes, copied on the way in and out
      * @param source where the bytes came from, for error messages
      */
+    // The array component is copied in and out, and equals, hashCode and toString below compare
+    // and print its contents, so the record behaves as a value.
+    @SuppressWarnings("ArrayRecordComponent")
     public record AppRegistryBytes(byte[] yaml, String source) implements AppRegistrySource {
         /** Copies the bytes, so a later change to the caller's array has no effect. */
         public AppRegistryBytes {
@@ -89,6 +93,29 @@ public final class O11yOptions {
         @Override
         public byte[] yaml() {
             return yaml.clone();
+        }
+
+        /**
+         * Two sources are equal when they hold the same bytes from the same source.
+         *
+         * @param o the object to compare with
+         * @return {@code true} when {@code o} is an equal source
+         */
+        @Override
+        public boolean equals(@Nullable Object o) {
+            return o instanceof AppRegistryBytes other
+                    && Arrays.equals(yaml, other.yaml)
+                    && source.equals(other.source);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Arrays.hashCode(yaml) + source.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            return "AppRegistryBytes[yaml=" + yaml.length + " bytes, source=" + source + "]";
         }
     }
 

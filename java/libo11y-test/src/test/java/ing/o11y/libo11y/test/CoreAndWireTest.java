@@ -475,6 +475,8 @@ class CoreAndWireTest {
         Telemetry t = rec.telemetry();
         // O11yHttpClient injects W3C headers and strips credentials from url.full
         AtomicReference<String> receivedTraceparent = new AtomicReference<>();
+        // An IPv4 literal needs no lookup, and the target URL names the same address.
+        @SuppressWarnings("AddressSelection")
         HttpServer echo = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         echo.createContext("/ping", ex -> {
             receivedTraceparent.set(ex.getRequestHeaders().getFirst("traceparent"));

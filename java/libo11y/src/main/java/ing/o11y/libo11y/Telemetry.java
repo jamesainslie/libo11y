@@ -508,6 +508,8 @@ public final class Telemetry implements AutoCloseable {
     }
 
     /** Returns {@code first}, with {@code next} suppressed onto it, or whichever is not {@code null}. */
+    // Identity on purpose: Throwable.addSuppressed rejects the throwable itself.
+    @SuppressWarnings("ReferenceEquality")
     private static @Nullable Throwable combine(@Nullable Throwable first, @Nullable Throwable next) {
         if (first == null) {
             return next;
@@ -579,7 +581,8 @@ public final class Telemetry implements AutoCloseable {
         unownedParts.values().forEach(stops::addAll);
         for (Supplier<CompletableResultCode> stop : stops) {
             try {
-                stop.get();
+                // Abandon stops without waiting, so the result is not read.
+                CompletableResultCode unused = stop.get();
             } catch (RuntimeException ex) {
                 primary.addSuppressed(ex);
             }

@@ -924,7 +924,9 @@ public final class PolicyBridges {
          * Closes every registration, even after one fails, then throws the first failure with the
          * others suppressed onto it, so the shutdown report carries it on the metrics signal.
          */
+        // Identity on purpose: Throwable.addSuppressed rejects the throwable itself.
         @Override
+        @SuppressWarnings("ReferenceEquality")
         public void close() {
             RuntimeException failure = null;
             for (Registration reg : registrations) {

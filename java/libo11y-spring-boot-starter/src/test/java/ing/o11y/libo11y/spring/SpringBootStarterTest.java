@@ -221,6 +221,8 @@ class SpringBootStarterTest {
     @Test
     void restClientInterceptorInjectsTraceparentAndStripsCredentials() throws Exception {
         java.util.concurrent.atomic.AtomicReference<String> seenHeader = new java.util.concurrent.atomic.AtomicReference<>();
+        // An IPv4 literal needs no lookup, and the request URL names the same address.
+        @SuppressWarnings("AddressSelection")
         com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
                 new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/downstream", ex -> {

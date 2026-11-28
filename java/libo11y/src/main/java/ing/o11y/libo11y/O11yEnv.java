@@ -25,6 +25,8 @@ public final class O11yEnv {
      * @param env the environment map from the options, or {@code null}
      * @return {@code true} only for the sentinel instance
      */
+    // Identity on purpose: only the sentinel itself is hermetic, not an equal empty map.
+    @SuppressWarnings("ReferenceEquality")
     public static boolean isHermetic(@Nullable Map<String, String> env) {
         return env == HERMETIC;
     }

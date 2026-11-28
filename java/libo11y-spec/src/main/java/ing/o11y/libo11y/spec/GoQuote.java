@@ -19,18 +19,7 @@ public final class GoQuote {
      * @return {@code true} when Go prints it unescaped
      */
     public static boolean isPrintable(int codepoint) {
-        int[] ranges = GoPrintRanges.RANGES;
-        int lo = 0;
-        int hi = ranges.length;
-        while (lo < hi) {
-            int mid = (lo + hi) >>> 1;
-            if (ranges[mid] < codepoint) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        return lo < ranges.length && ((lo & 1) == 1 || ranges[lo] == codepoint);
+        return GoPrintRanges.isPrint(codepoint);
     }
 
     /**

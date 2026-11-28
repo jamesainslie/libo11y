@@ -74,13 +74,13 @@ class TypedSpecApiTest {
                 assertTrue(wire.add(value), () -> type.getSimpleName() + " repeats " + value);
                 assertEquals(value, constant.toString(), "toString emits the wire value");
                 assertEquals(Optional.of(constant), invokeStatic(type, "fromValue", value));
-                assertEquals(Boolean.TRUE, invokeStatic(type, "isValid", value));
+                assertEquals(true, invokeStatic(type, "isValid", value));
             }
             assertEquals(wire, type.getField("WIRE_VALUES").get(null), type.getSimpleName());
             for (String unknown : new String[] {null, "", "not-a-registered-value", "SUCCESS"}) {
                 assertEquals(Optional.empty(), invokeStatic(type, "fromValue", unknown),
                         () -> type.getSimpleName() + ".fromValue(" + unknown + ")");
-                assertEquals(Boolean.FALSE, invokeStatic(type, "isValid", unknown),
+                assertEquals(false, invokeStatic(type, "isValid", unknown),
                         () -> type.getSimpleName() + ".isValid(" + unknown + ")");
             }
         }

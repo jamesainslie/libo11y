@@ -75,19 +75,17 @@ class O11yDataSourceTest {
                     (p, m, a) -> m.getName().equals("getURL") ? url : null);
             return (Connection) Proxy.newProxyInstance(
                     Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (p, m, a) -> {
-                        switch (m.getName()) {
-                            case "getMetaData":
+                        return switch (m.getName()) {
+                            case "getMetaData" -> {
                                 if (metadataFails) {
                                     throw new SQLException("connection is broken");
                                 }
-                                return md;
-                            case "createStatement":
-                                return statement(Statement.class);
-                            case "prepareStatement":
-                                return statement(PreparedStatement.class);
-                            default:
-                                return null;
-                        }
+                                yield md;
+                            }
+                            case "createStatement" -> statement(Statement.class);
+                            case "prepareStatement" -> statement(PreparedStatement.class);
+                            default -> null;
+                        };
                     });
         }
 

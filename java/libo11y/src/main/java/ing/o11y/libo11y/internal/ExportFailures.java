@@ -104,9 +104,9 @@ public final class ExportFailures {
         return result;
     }
 
-    private <T> T rethrowAfterRecording(RuntimeException ex) {
+    private RuntimeException recorded(RuntimeException ex) {
         record(ex);
-        throw ex;
+        return ex;
     }
 
     /** Wraps {@code delegate} so its failed exports are recorded. */
@@ -117,7 +117,7 @@ public final class ExportFailures {
                 try {
                     return watch(delegate.export(spans));
                 } catch (RuntimeException ex) {
-                    return rethrowAfterRecording(ex);
+                    throw recorded(ex);
                 }
             }
 
@@ -146,7 +146,7 @@ public final class ExportFailures {
                 try {
                     return watch(delegate.export(logs));
                 } catch (RuntimeException ex) {
-                    return rethrowAfterRecording(ex);
+                    throw recorded(ex);
                 }
             }
 
@@ -175,7 +175,7 @@ public final class ExportFailures {
                 try {
                     return watch(delegate.export(metrics));
                 } catch (RuntimeException ex) {
-                    return rethrowAfterRecording(ex);
+                    throw recorded(ex);
                 }
             }
 

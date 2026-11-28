@@ -165,7 +165,8 @@ public final class O11yHttpClient {
                 call.end(response.statusCode(), null);
             }
         });
-        result.whenComplete((response, failure) -> {
+        // Only the side effect matters: cancelling the returned future cancels the send.
+        CompletableFuture<HttpResponse<T>> unused = result.whenComplete((response, failure) -> {
             if (result.isCancelled()) {
                 sent.cancel(true);
             }

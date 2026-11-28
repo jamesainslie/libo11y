@@ -461,7 +461,6 @@ public final class O11yDataSource implements DataSource {
             }
 
             Span span = null;
-            Scope scope = null;
             if (Span.current().getSpanContext().isValid()) {
                 SpanBuilder sb = tracer.spanBuilder(spanName(d))
                         .setSpanKind(SpanKind.CLIENT)
@@ -473,11 +472,12 @@ public final class O11yDataSource implements DataSource {
                     sb.setAttribute(DB_BATCH_SIZE, d.batchSize());
                 }
                 span = sb.startSpan();
-                scope = span.makeCurrent();
             }
 
+            // The duration is recorded in the span's context, after the scope has closed.
+            Context context = span == null ? Context.current() : Context.current().with(span);
             long startNanos = System.nanoTime();
-            try {
+            try (Scope ignored = context.makeCurrent()) {
                 return method.invoke(target, args);
             } catch (InvocationTargetException ex) {
                 Throwable cause = ex.getTargetException();
@@ -490,10 +490,7 @@ public final class O11yDataSource implements DataSource {
                 throw cause;
             } finally {
                 double seconds = (System.nanoTime() - startNanos) / 1_000_000_000.0;
-                durationHistogram.record(seconds, metricAttrs.build(), Context.current());
-                if (scope != null) {
-                    scope.close();
-                }
+                durationHistogram.record(seconds, metricAttrs.build(), context);
                 if (span != null) {
                     span.end();
                 }

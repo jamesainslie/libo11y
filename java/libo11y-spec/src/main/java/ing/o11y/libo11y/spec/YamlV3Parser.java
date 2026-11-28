@@ -361,9 +361,8 @@ final class YamlV3Parser {
                     }
                 } else if (line.startsWith("%TAG") || line.trim().isEmpty() || line.trim().startsWith("#")) {
                     // still in directive header
-                } else if (line.equals("---") || line.startsWith("--- ") || line.startsWith("---\t")) {
-                    inDirectiveZone = false;
                 } else {
+                    // A document start marker, or any other line, ends the directive header.
                     inDirectiveZone = false;
                 }
             } else if (line.equals("...") || line.startsWith("... ") || line.startsWith("...\t")) {

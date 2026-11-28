@@ -556,10 +556,10 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
                 return;
             }
             long nanos = unit.toNanos(amount);
-            double seconds = TimeUtils.nanosToUnit(nanos, BASE_TIME_UNIT);
+            double seconds = TimeUtils.nanosToUnit((double) nanos, BASE_TIME_UNIT);
             count.increment();
             totalSeconds.add(seconds);
-            max.record(nanos, TimeUnit.NANOSECONDS);
+            max.record((double) nanos, TimeUnit.NANOSECONDS);
             histogram.record(seconds, attrs, Context.current());
         }
 

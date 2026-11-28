@@ -79,6 +79,8 @@ class SignalsTest {
         }
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void runsBeforeShutdownThenFlushesWhatItEmitted() {
         KeepingExporter batched = new KeepingExporter();
@@ -93,6 +95,8 @@ class SignalsTest {
         }
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void flushesEvenWhenBeforeShutdownThrows() {
         KeepingExporter batched = new KeepingExporter();
@@ -106,6 +110,8 @@ class SignalsTest {
         }
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void runsAtMostOnce() {
         AtomicInteger calls = new AtomicInteger();
@@ -117,6 +123,8 @@ class SignalsTest {
         }
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void nonPositiveTimeoutFallsBackToTheDefaultBudget() {
         KeepingExporter batched = new KeepingExporter();
@@ -127,6 +135,8 @@ class SignalsTest {
         }
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void nullTimeoutFallsBackToTheDefaultBudget() {
         KeepingExporter batched = new KeepingExporter();

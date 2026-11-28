@@ -422,24 +422,19 @@ public final class StructuredLogger {
             if (v == null) {
                 continue;
             }
-            if (v instanceof Map<?, ?> nested) {
-                Map<String, Object> typed = new LinkedHashMap<>();
-                nested.forEach((nk, nv) -> typed.put(String.valueOf(nk), nv));
-                flattenForOtel(key, typed, ab);
-            } else if (v instanceof Boolean b) {
-                ab.put(AttributeKey.booleanKey(key), b);
-            } else if (v instanceof Long l) {
-                ab.put(AttributeKey.longKey(key), l);
-            } else if (v instanceof Integer i) {
-                ab.put(AttributeKey.longKey(key), i.longValue());
-            } else if (v instanceof Double d) {
-                ab.put(AttributeKey.doubleKey(key), d);
-            } else if (v instanceof Float f) {
-                ab.put(AttributeKey.doubleKey(key), f.doubleValue());
-            } else if (v instanceof List<?> list) {
-                putList(ab, key, list);
-            } else {
-                ab.put(AttributeKey.stringKey(key), String.valueOf(v));
+            switch (v) {
+                case Map<?, ?> nested -> {
+                    Map<String, Object> typed = new LinkedHashMap<>();
+                    nested.forEach((nk, nv) -> typed.put(String.valueOf(nk), nv));
+                    flattenForOtel(key, typed, ab);
+                }
+                case Boolean b -> ab.put(AttributeKey.booleanKey(key), b);
+                case Long l -> ab.put(AttributeKey.longKey(key), l);
+                case Integer i -> ab.put(AttributeKey.longKey(key), i.longValue());
+                case Double d -> ab.put(AttributeKey.doubleKey(key), d);
+                case Float f -> ab.put(AttributeKey.doubleKey(key), f.doubleValue());
+                case List<?> list -> putList(ab, key, list);
+                default -> ab.put(AttributeKey.stringKey(key), String.valueOf(v));
             }
         }
     }

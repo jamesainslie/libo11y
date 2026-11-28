@@ -428,6 +428,8 @@ public final class Redact {
      * clean when {@link #mayCarryProtection} says its class is. Running out of budget or depth, a
      * field that cannot be read, and a method that throws all fail closed.
      */
+    // Identity on purpose: a throwable that is its own cause would recurse.
+    @SuppressWarnings("ReferenceEquality")
     private static boolean errorIsClean(Object value, int[] budget, int depth) {
         if (--budget[0] < 0 || depth > MAX_DEPTH) {
             return false;

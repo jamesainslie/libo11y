@@ -287,39 +287,33 @@ class SqlSanitizerTest {
     }
 
     private static String literal(Random r, Dialect d) {
-        switch (d) {
-            case MYSQL -> {
-                return switch (r.nextInt(7)) {
-                    case 0 -> quoted(r, "'", true);
-                    case 1 -> quoted(r, "\"", true);
-                    case 2 -> "-- " + lineBody(r) + "\n";
-                    case 3 -> "#" + lineBody(r) + "\n";
-                    case 4 -> "--" + quoted(r, "'", true);
-                    case 5 -> "/*!50000 " + quoted(r, "'", true) + " */";
-                    default -> blockComment(r);
-                };
-            }
-            case SQLITE -> {
-                return switch (r.nextInt(5)) {
-                    case 0 -> quoted(r, "'", false);
-                    case 1 -> quoted(r, "\"", false);
-                    case 2 -> "--" + lineBody(r) + "\n";
-                    case 3 -> "X" + quoted(r, "'", false);
-                    default -> blockComment(r);
-                };
-            }
-            default -> {
-                return switch (r.nextInt(7)) {
-                    case 0 -> quoted(r, "'", false);
-                    case 1 -> "E" + quoted(r, "'", true);
-                    case 2 -> dollarQuoted(r);
-                    case 3 -> "--" + lineBody(r) + "\n";
-                    case 4 -> blockComment(r);
-                    case 5 -> "/* a /* " + MARKER + " */ " + MARKER + " */";
-                    default -> "U&" + quoted(r, "'", false);
-                };
-            }
-        }
+        return switch (d) {
+            case MYSQL -> switch (r.nextInt(7)) {
+                case 0 -> quoted(r, "'", true);
+                case 1 -> quoted(r, "\"", true);
+                case 2 -> "-- " + lineBody(r) + "\n";
+                case 3 -> "#" + lineBody(r) + "\n";
+                case 4 -> "--" + quoted(r, "'", true);
+                case 5 -> "/*!50000 " + quoted(r, "'", true) + " */";
+                default -> blockComment(r);
+            };
+            case SQLITE -> switch (r.nextInt(5)) {
+                case 0 -> quoted(r, "'", false);
+                case 1 -> quoted(r, "\"", false);
+                case 2 -> "--" + lineBody(r) + "\n";
+                case 3 -> "X" + quoted(r, "'", false);
+                default -> blockComment(r);
+            };
+            default -> switch (r.nextInt(7)) {
+                case 0 -> quoted(r, "'", false);
+                case 1 -> "E" + quoted(r, "'", true);
+                case 2 -> dollarQuoted(r);
+                case 3 -> "--" + lineBody(r) + "\n";
+                case 4 -> blockComment(r);
+                case 5 -> "/* a /* " + MARKER + " */ " + MARKER + " */";
+                default -> "U&" + quoted(r, "'", false);
+            };
+        };
     }
 
     private static List<String> skeleton(Dialect d) {

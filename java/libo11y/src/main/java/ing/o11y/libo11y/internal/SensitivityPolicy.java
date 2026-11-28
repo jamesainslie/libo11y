@@ -276,6 +276,8 @@ public final class SensitivityPolicy implements SensitivityClassifier {
         }
     }
 
+    // Identity on purpose: the classifier returns the value it was given when it keeps it.
+    @SuppressWarnings("ReferenceEquality")
     private Object classifyLogValue(
             String dottedKey,
             Object value,
