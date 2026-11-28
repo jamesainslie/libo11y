@@ -85,6 +85,7 @@
         <maven-site-plugin.version>3.22.0</maven-site-plugin.version>
         <maven-dependency-plugin.version>3.11.0</maven-dependency-plugin.version>
         <maven-enforcer-plugin.version>3.7.0</maven-enforcer-plugin.version>
+        <spotless-maven-plugin.version>3.11.0</spotless-maven-plugin.version>
     </properties>
 
     <modules>
@@ -301,6 +302,33 @@
                     <artifactId>maven-enforcer-plugin</artifactId>
                     <version>${maven-enforcer-plugin.version}</version>
                 </plugin>
+                <plugin>
+                    <groupId>com.diffplug.spotless</groupId>
+                    <artifactId>spotless-maven-plugin</artifactId>
+                    <version>${spotless-maven-plugin.version}</version>
+                    <configuration>
+                        <java>
+                            <includes>
+                                <include>src/main/java/**/*.java</include>
+                                <include>src/test/java/**/*.java</include>
+                            </includes>
+                            <excludes>
+                                <exclude>src/main/java/ing/o11y/libo11y/spec/generated/**</exclude>
+                            </excludes>
+                            <!-- Four-space indents and 120 columns, the style the code was
+                                 written in. The generated spec package is left as specgen
+                                 writes it. -->
+                            <palantirJavaFormat>
+                                <version>2.103.0</version>
+                                <style>PALANTIR</style>
+                            </palantirJavaFormat>
+                            <importOrder>
+                                <order>\#,</order>
+                            </importOrder>
+                            <removeUnusedImports/>
+                        </java>
+                    </configuration>
+                </plugin>
             </plugins>
         </pluginManagement>
         <plugins>
@@ -351,6 +379,21 @@
                         <phase>compile</phase>
                         <goals>
                             <goal>properties</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <!-- Fails the build on unformatted code before it compiles; make java-format
+                     (mvn spotless:apply) rewrites it. -->
+                <groupId>com.diffplug.spotless</groupId>
+                <artifactId>spotless-maven-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>check-formatting</id>
+                        <phase>process-sources</phase>
+                        <goals>
+                            <goal>check</goal>
                         </goals>
                     </execution>
                 </executions>
