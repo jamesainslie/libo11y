@@ -1,5 +1,5 @@
 /**
- * Action names and element selectors (design, Privacy). A name is the data-o11y label on the
+ * Action names and element selectors. A name is the data-o11y label on the
  * element or its closest ancestor, else the aria-label of an interactive element, never visible
  * text, and nothing inside [data-o11y-mask]. A selector identifies the element by structure: an ID
  * that is not ID-like, a data-o11y label, or a short path of tags, stable classes and positions.

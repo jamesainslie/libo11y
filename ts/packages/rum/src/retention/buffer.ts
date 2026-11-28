@@ -1,5 +1,5 @@
 /**
- * The retention buffer (design, "What a client sends", item 4): detail of a session not yet kept,
+ * The retention buffer: detail of a session not yet kept,
  * in its own IndexedDB queue so a reload keeps it and every tab of the session shares it. Flushing
  * claims a few entries at a time with a lease and removes each one once it is handed over, so two
  * tabs that both see the session become kept send each batch once. Where IndexedDB is unavailable,

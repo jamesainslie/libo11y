@@ -38,8 +38,8 @@ export interface RemoteConfigClient {
   current(): RemoteConfigDocument | undefined;
   /**
    * The newest document, or the one before it, whose version is version: the document a session
-   * started under. Undefined for undefined (a session that started without one); the newest for a
-   * version the client no longer has.
+   * started under. Undefined for undefined (a session that started without one) and for a version
+   * the client no longer has, never a document of another version.
    */
   find(version: string | undefined): RemoteConfigDocument | undefined;
   /** Fetches now. Resolves true when the newest document changed. Never rejects. */
@@ -189,7 +189,7 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
       if (here !== undefined) return here;
       // Another tab may have cached the document a session it started runs under.
       state = undefined;
-      return known(load()) ?? load().doc;
+      return known(load());
     },
     refresh,
     start(onChange) {

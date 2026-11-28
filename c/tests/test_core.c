@@ -170,6 +170,30 @@ static void test_setup_typed_errors_and_diagnostics(void) {
     ASSERT_EQ_ERR(O11Y_ERR_INVALID_ARGUMENT, o11y_init(&opts, &sdk, &diag));
     ASSERT_NULL(sdk);
 
+    /* Resource attributes with NULL non-empty inner arrays or unknown kinds fail cleanly. */
+    o11y_attr_t bad_int_arr[] = { o11y_kv_int_array("bad.ints", NULL, 1) };
+    opts = o11y_options_default();
+    opts.env_mode = O11Y_ENV_HERMETIC;
+    opts.service_name = "checkout";
+    opts.environment = O11Y_ENVIRONMENT_TEST;
+    opts.resource_attributes = bad_int_arr;
+    opts.resource_attributes_len = 1;
+    ASSERT_EQ_ERR(O11Y_ERR_INVALID_ARGUMENT, o11y_init(&opts, &sdk, &diag));
+    ASSERT_NULL(sdk);
+
+    o11y_test_recorder_t *bad_rec = NULL;
+    o11y_attr_t bad_str_arr[] = { o11y_kv_str_array("bad.strs", NULL, 1) };
+    o11y_test_options_t bad_res_topts = o11y_test_options_default();
+    bad_res_topts.resource_attributes = bad_str_arr;
+    bad_res_topts.resource_attributes_len = 1;
+    ASSERT_EQ_ERR(O11Y_ERR_INVALID_ARGUMENT, o11y_test_start(&bad_res_topts, &bad_rec, &diag));
+    ASSERT_NULL(bad_rec);
+
+    o11y_attr_t bad_kind_attr[] = { { .key = "bad.kind", .kind = (o11y_attr_kind_t)99 } };
+    bad_res_topts.resource_attributes = bad_kind_attr;
+    ASSERT_EQ_ERR(O11Y_ERR_INVALID_ARGUMENT, o11y_test_start(&bad_res_topts, &bad_rec, &diag));
+    ASSERT_NULL(bad_rec);
+
     /* Zero and mismatched struct_size rejected cleanly across setup/init/test_start. */
     o11y_options_t bad_zero_opts = {0};
     ASSERT_EQ_ERR(O11Y_ERR_INVALID_ARGUMENT, o11y_init(&bad_zero_opts, &sdk, &diag));
@@ -463,6 +487,22 @@ static void test_shutdown_on_signals(void) {
         if (!installed) nanosleep(&ts, NULL);
     }
     ASSERT_TRUE(installed);
+
+#ifdef SIGUSR2
+    /* Second concurrent signal waiter on another SDK returns O11Y_ERR_ALREADY_SETUP immediately. */
+    o11y_sdk_t *sdk2 = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_init(&opts, &sdk2, NULL));
+    int sig2[] = { SIGUSR2 };
+    o11y_signal_options_t sopts2 = { .timeout_ms = 500, .signals = sig2, .signals_len = 1 };
+    o11y_shutdown_report_t rep2 = { .logs = O11Y_ERR_IO };
+    ASSERT_EQ_ERR(O11Y_ERR_ALREADY_SETUP, o11y_shutdown_on_signals(sdk2, &sopts2, &rep2));
+    ASSERT_TRUE(o11y_shutdown_report_ok(rep2));
+    struct sigaction sig2_act = {0};
+    ASSERT_EQ_INT(0, sigaction(SIGUSR2, NULL, &sig2_act));
+    ASSERT_TRUE(sig2_act.sa_handler == SIG_DFL);
+    o11y_destroy(sdk2);
+#endif
+
     ASSERT_EQ_INT(0, raise(SIGUSR1));
 
     ASSERT_EQ_INT(0, pthread_join(th, NULL));

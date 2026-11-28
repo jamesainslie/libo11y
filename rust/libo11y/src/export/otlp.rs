@@ -275,6 +275,29 @@ fn signal_insecure(env: &EnvLookup, upper: &str) -> bool {
     raw.is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
+/// Replaces any occurrence of raw endpoint strings in an upstream OTLP exporter
+/// build error with the sanitized endpoint so embedded credentials or query
+/// strings cannot reach startup logs.
+fn sanitize_build_error(
+    err: &opentelemetry_otlp::ExporterBuildError,
+    raw_endpoint: &str,
+    normalized_endpoint: &str,
+) -> BoxError {
+    let mut msg = err.to_string();
+    let safe_raw = crate::sanitize::sanitize_endpoint(raw_endpoint);
+    if !raw_endpoint.is_empty() && raw_endpoint != safe_raw && msg.contains(raw_endpoint) {
+        msg = msg.replace(raw_endpoint, &safe_raw);
+    }
+    let safe_norm = crate::sanitize::sanitize_endpoint(normalized_endpoint);
+    if !normalized_endpoint.is_empty()
+        && normalized_endpoint != safe_norm
+        && msg.contains(normalized_endpoint)
+    {
+        msg = msg.replace(normalized_endpoint, &safe_norm);
+    }
+    msg.into()
+}
+
 /// Builds `$builder` (`SpanExporter::builder()` or `LogExporter::builder()`)
 /// over the transport `$export` names.
 macro_rules! build_otlp {
@@ -319,17 +342,19 @@ macro_rules! build_otlp {
                     };
                     builder = builder.with_http_client(LookupHeaders::new(client, corrections));
                 }
-                Ok(builder.build()?)
+                builder
+                    .build()
+                    .map_err(|err| sanitize_build_error(&err, &export.endpoint, &export.endpoint))
             }
             #[cfg(feature = "otlp-grpc")]
             Protocol::Grpc => {
                 use opentelemetry_otlp::{WithExportConfig as _, WithTonicConfig as _};
-                let _ = signal;
                 require_tokio()?;
                 let endpoint_str = crate::metrics::sink::normalize_grpc_endpoint(
                     &export.endpoint,
                     signal_insecure(env, upper),
                 );
+                let _ = crate::metrics::sink::validate_grpc_endpoint(signal, &endpoint_str)?;
                 let mut builder = $builder
                     .with_tonic()
                     .with_protocol(opentelemetry_otlp::Protocol::Grpc)
@@ -353,7 +378,9 @@ macro_rules! build_otlp {
                 if !endpoint_str.starts_with("unix:") && (tls.is_some() || is_https) {
                     builder = builder.with_tls_config(TlsMaterial::tonic_config(tls.as_ref()));
                 }
-                Ok(builder.build()?)
+                builder
+                    .build()
+                    .map_err(|err| sanitize_build_error(&err, &export.endpoint, &endpoint_str))
             }
             // Selection refuses a protocol this build does not carry, so
             // this arm exists only for builds with one transport.
@@ -675,5 +702,55 @@ mod tests {
         ]);
         span_exporter(&export, &EnvLookup::empty()).expect("a gRPC span exporter with TLS");
         log_exporter(&export, &EnvLookup::empty()).expect("a gRPC log exporter with TLS");
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn http_exporters_sanitize_credentials_when_http_uri_rejects_whatwg_valid_endpoint() {
+        for bad in [
+            "http://svc:p^ss@collector:4318/v1/traces?api_key=tok123",
+            "http://svc:s3cret@collector:4318/v1/traces with space?api_key=tok123",
+        ] {
+            let export = SignalExport {
+                route: crate::export::Route::Otlp,
+                protocol: Protocol::HttpProtobuf,
+                endpoint: bad.to_owned(),
+                timeout: std::time::Duration::from_secs(5),
+                tls: crate::export::tls::TlsFiles::default(),
+            };
+            let span_err = span_exporter(&export, &EnvLookup::empty())
+                .expect_err("invalid http::Uri must fail span init")
+                .to_string();
+            let log_err = log_exporter(&export, &EnvLookup::empty())
+                .expect_err("invalid http::Uri must fail log init")
+                .to_string();
+            for err in [span_err, log_err] {
+                assert!(!err.contains("p^ss"), "userinfo leaked: {err}");
+                assert!(!err.contains("s3cret"), "userinfo leaked: {err}");
+                assert!(!err.contains("tok123"), "query leaked: {err}");
+            }
+        }
+    }
+
+    #[cfg(feature = "otlp-grpc")]
+    #[tokio::test]
+    async fn grpc_exporters_sanitize_credentials_on_invalid_endpoint() {
+        let export = SignalExport {
+            route: crate::export::Route::Otlp,
+            protocol: Protocol::Grpc,
+            endpoint: "http://svc:p^ss@collector:4317/bad path?api_key=tok123".to_owned(),
+            timeout: std::time::Duration::from_secs(5),
+            tls: crate::export::tls::TlsFiles::default(),
+        };
+        let span_err = span_exporter(&export, &EnvLookup::empty())
+            .expect_err("invalid gRPC URI must fail span init")
+            .to_string();
+        let log_err = log_exporter(&export, &EnvLookup::empty())
+            .expect_err("invalid gRPC URI must fail log init")
+            .to_string();
+        for err in [span_err, log_err] {
+            assert!(!err.contains("p^ss"), "userinfo leaked: {err}");
+            assert!(!err.contains("tok123"), "query leaked: {err}");
+        }
     }
 }

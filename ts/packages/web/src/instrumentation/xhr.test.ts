@@ -7,8 +7,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Telemetry } from "@libo11y/core";
 import { createRecorder, type Recorder } from "@libo11y/test";
-import { context, SpanKind, SpanStatusCode, type TextMapPropagator, trace } from "@opentelemetry/api";
+import {
+  context,
+  propagation,
+  SpanKind,
+  SpanStatusCode,
+  type TextMapPropagator,
+  trace,
+} from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace";
+import { createConsentController } from "../consent/controller.ts";
 import type { Consent, ConsentState } from "../contracts/consent.ts";
 import type { HttpInstrumentationOptions, HttpRequestInfo } from "../options.ts";
 import { capturingErrors } from "../test-support/errors.ts";
@@ -278,6 +286,43 @@ test("while consent is closed or for an ignored URL there is no span and no head
     );
     assert.equal(clientSpans(rec).length, 1);
     assert.equal(clientSpans(rec)[0]?.attributes["url.full"], "https://app.example.com/c");
+  });
+});
+
+test("XHR waits for revoke hooks before propagating context after regrant", async () => {
+  await withXhr(async ({ rec, install }) => {
+    const controller = createConsentController({ initial: "granted" });
+    let finishRevoke: () => void = () => {};
+    controller.onRevoke(() => new Promise<void>((resolve) => (finishRevoke = resolve)));
+    install({ telemetry: withConsent(rec.telemetry, controller.consent) });
+    const send = (): FakeXhr => {
+      const xhr = new FakeXhr();
+      xhr.open("GET", "/api/items", false);
+      inParent(rec, () => {
+        const baggage = propagation.createBaggage({ cart: { value: "test" } });
+        context.with(propagation.setBaggage(context.active(), baggage), () => xhr.send());
+      });
+      return xhr;
+    };
+
+    const revoking = controller.consent.revoke();
+    let during: FakeXhr;
+    try {
+      assert.equal(controller.consent.grant(), "granted");
+      assert.equal(controller.recording(), false);
+      during = send();
+    } finally {
+      finishRevoke();
+      await revoking;
+    }
+    const after = send();
+    assert.deepEqual(
+      [during, after].map((xhr) => [xhr.header("traceparent") !== undefined, xhr.header("baggage")]),
+      [
+        [false, undefined],
+        [true, "cart=test"],
+      ],
+    );
   });
 });
 

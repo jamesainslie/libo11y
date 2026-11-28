@@ -248,6 +248,39 @@ static void test_out_params_zeroed_nested_bounds_and_violations_signal(void) {
     ASSERT_EQ_ERR(O11Y_ERR_INVALID_ARGUMENT, o11y_pii_hash_value(&bad_kind, full_key, sizeof(full_key), &canon, token));
     ASSERT_NULL(canon);
 
+    /* NULL key with non-zero len violates slice contract (O11Y_ERR_INVALID_ARGUMENT); (NULL, 0) fails key check. */
+    canon = (char *)(uintptr_t)0x1;
+    memset(token, 'Z', sizeof(token));
+    ASSERT_EQ_ERR(O11Y_ERR_INVALID_ARGUMENT, o11y_pii_hash_value(&sv, NULL, 32, &canon, token));
+    ASSERT_NULL(canon);
+    ASSERT_EQ_INT('\0', token[0]);
+
+    canon = (char *)(uintptr_t)0x1;
+    memset(token, 'Z', sizeof(token));
+    ASSERT_EQ_ERR(O11Y_ERR_PII_HASH_KEY, o11y_pii_hash_value(&sv, NULL, 0, &canon, token));
+    ASSERT_NULL(canon);
+    ASSERT_EQ_INT('\0', token[0]);
+
+    /* Acyclic shared-prefix slice [7, [7]] matches separate backing storage. */
+    o11y_log_value_t prefix_outer[2];
+    prefix_outer[0] = o11y_log_val_int(7);
+    prefix_outer[1] = o11y_log_val_array(prefix_outer, 1);
+    o11y_log_value_t prefix_root = o11y_log_val_array(prefix_outer, 2);
+
+    o11y_log_value_t sep_inner[1] = { o11y_log_val_int(7) };
+    o11y_log_value_t sep_outer[2] = { o11y_log_val_int(7), o11y_log_val_array(sep_inner, 1) };
+    o11y_log_value_t sep_root = o11y_log_val_array(sep_outer, 2);
+
+    char *cpref = NULL, *csep = NULL;
+    char tpref[45] = {0}, tsep[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&prefix_root, full_key, sizeof(full_key), &cpref, tpref));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&sep_root, full_key, sizeof(full_key), &csep, tsep));
+    ASSERT_EQ_STR("[\"7\",[\"7\"]]", cpref);
+    ASSERT_EQ_STR(csep, cpref);
+    ASSERT_EQ_STR(tsep, tpref);
+    o11y_string_free(cpref);
+    o11y_string_free(csep);
+
     /* Nested map classification + file-backed app registry + test_violations strict signal */
     char reg_dir[] = "/tmp/libo11y-c-test-reg-XXXXXX";
     ASSERT_NOT_NULL(mkdtemp(reg_dir));

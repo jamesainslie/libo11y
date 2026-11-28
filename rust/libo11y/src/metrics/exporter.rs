@@ -25,50 +25,47 @@ use crate::metrics::exemplar::{
 };
 use crate::metrics::sink::MetricSink;
 
-/// Tracks `(scope, name)` keys involved in a user view rename (`stream.name !=
-/// inst.name`), so exemplars sampled under an original instrument name are
-/// never attached to an unrelated stream that took the same name via a view.
+/// Tracks `(scope, name)` targets created by a user view rename (`stream.name !=
+/// inst.name`), so renamed streams (and any stream whose name collides with a
+/// rename target) never receive misattributed exemplars while original streams
+/// retained by other views (such as histogram bucket rules) keep their own
+/// exemplars.
 #[derive(Debug, Default)]
 pub(crate) struct RenamedStreams {
-    ambiguous: Mutex<HashSet<MetricKey>>,
+    targets: Mutex<HashSet<MetricKey>>,
 }
 
 impl RenamedStreams {
     /// Records that a view renamed `original` to `renamed` within `scope`.
     ///
-    /// Stream names are stored lowercased to match OpenTelemetry SDK's
-    /// case-insensitive stream merging within a scope.
+    /// Only `renamed` is marked (lowercased to match OpenTelemetry SDK's
+    /// case-insensitive stream merging within a scope), so a valid stream that
+    /// retains `original` (for example via a histogram bucket rule) keeps its
+    /// exemplars unless another view renames into `original`.
     pub(crate) fn record_rename(
         &self,
         scope: &InstrumentationScope,
         original: &str,
         renamed: &str,
     ) {
-        if original == renamed {
+        if original.eq_ignore_ascii_case(renamed) {
             return;
         }
         let scope_key = ScopeKey::from_scope(scope);
-        let mut set = self
-            .ambiguous
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        set.insert(MetricKey {
-            scope: scope_key.clone(),
-            name: original.to_ascii_lowercase(),
-        });
+        let mut set = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
         set.insert(MetricKey {
             scope: scope_key,
             name: renamed.to_ascii_lowercase(),
         });
     }
 
-    /// Returns whether `key` is the source or target of a view rename.
+    /// Returns whether `key` is the target of a view rename.
     pub(crate) fn is_ambiguous(&self, key: &MetricKey) -> bool {
         let normalized = MetricKey {
             scope: key.scope.clone(),
             name: key.name.to_ascii_lowercase(),
         };
-        self.ambiguous
+        self.targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&normalized)
@@ -77,8 +74,9 @@ impl RenamedStreams {
 
 /// Extracts the custom stream name from an OpenTelemetry SDK [`Stream`] when a
 /// view explicitly renamed it. `opentelemetry_sdk::metrics::Stream` keeps its
-/// `name` field `pub(crate)`, so this inspects its `Debug` representation
-/// (`Stream { name: Some("..."), ... }`).
+/// `name` field `pub(crate)`, so this decodes its `Debug` representation
+/// (`Stream { name: Some("..."), ... }`), including all Rust `escape_debug`
+/// sequences (`\0`, `\'`, `\"`, `\\`, `\n`, `\r`, `\t`, `\u{...}`).
 pub(crate) fn stream_custom_name(stream: &Stream) -> Option<String> {
     let rendered = format!("{stream:?}");
     let rest = rendered.strip_prefix("Stream { name: Some(\"")?;
@@ -89,10 +87,27 @@ pub(crate) fn stream_custom_name(stream: &Stream) -> Option<String> {
             '"' => return (!name.is_empty()).then_some(name),
             '\\' => match chars.next()? {
                 '"' => name.push('"'),
+                '\'' => name.push('\''),
                 '\\' => name.push('\\'),
                 'n' => name.push('\n'),
                 'r' => name.push('\r'),
                 't' => name.push('\t'),
+                '0' => name.push('\0'),
+                'u' => {
+                    if chars.next()? != '{' {
+                        return None;
+                    }
+                    let mut hex = String::new();
+                    loop {
+                        let c = chars.next()?;
+                        if c == '}' {
+                            break;
+                        }
+                        hex.push(c);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    name.push(char::from_u32(code)?);
+                }
                 other => name.push(other),
             },
             other => name.push(other),
@@ -707,6 +722,92 @@ mod tests {
         assert_eq!(
             stream_custom_name(&renamed).as_deref(),
             Some("renamed.metric")
+        );
+
+        let escaped = Stream::builder()
+            .with_name("a\0b'c\"d\\e\u{00e9}")
+            .build()
+            .expect("stream");
+        assert_eq!(
+            stream_custom_name(&escaped).as_deref(),
+            Some("a\0b'c\"d\\e\u{00e9}")
+        );
+    }
+
+    #[test]
+    fn renamed_streams_preserves_original_stream_exemplars_when_retained() {
+        let scope = opentelemetry::InstrumentationScope::builder("svc").build();
+        let renamed = RenamedStreams::default();
+        renamed.record_rename(&scope, "metric.a", "metric.b");
+
+        let key_a = MetricKey {
+            scope: ScopeKey::from_scope(&scope),
+            name: "metric.a".to_owned(),
+        };
+        let key_b = MetricKey {
+            scope: ScopeKey::from_scope(&scope),
+            name: "metric.b".to_owned(),
+        };
+        assert!(!renamed.is_ambiguous(&key_a));
+        assert!(renamed.is_ambiguous(&key_b));
+        assert!(renamed.is_ambiguous(&MetricKey {
+            scope: ScopeKey::from_scope(&scope),
+            name: "METRIC.B".to_owned(),
+        }));
+
+        let mut request = ExportMetricsServiceRequest {
+            resource_metrics: vec![ProtoResourceMetrics {
+                resource: None,
+                scope_metrics: vec![ProtoScopeMetrics {
+                    scope: Some(InstrumentationScope {
+                        name: "svc".to_owned(),
+                        ..Default::default()
+                    }),
+                    metrics: vec![
+                        Metric {
+                            name: "metric.a".to_owned(),
+                            data: Some(Data::Sum(Sum {
+                                data_points: vec![NumberDataPoint::default()],
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        },
+                        Metric {
+                            name: "metric.b".to_owned(),
+                            data: Some(Data::Sum(Sum {
+                                data_points: vec![NumberDataPoint::default()],
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        },
+                    ],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        let mut drained = HashMap::from([
+            (key_a, vec![sample(ExemplarValue::Int(42), vec![])]),
+            (key_b, vec![sample(ExemplarValue::Int(99), vec![])]),
+        ]);
+
+        attach_exemplars(&mut request, &mut drained, &renamed);
+
+        let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+        let Some(Data::Sum(sum_a)) = &metrics[0].data else {
+            panic!("expected sum for metric.a");
+        };
+        let Some(Data::Sum(sum_b)) = &metrics[1].data else {
+            panic!("expected sum for metric.b");
+        };
+        assert_eq!(sum_a.data_points[0].exemplars.len(), 1);
+        assert_eq!(
+            sum_a.data_points[0].exemplars[0].value,
+            Some(exemplar::Value::AsInt(42))
+        );
+        assert!(
+            sum_b.data_points[0].exemplars.is_empty(),
+            "renamed stream metric.b must not receive exemplars"
         );
     }
 }
