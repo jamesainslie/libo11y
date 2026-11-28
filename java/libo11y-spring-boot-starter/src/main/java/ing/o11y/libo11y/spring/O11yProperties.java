@@ -66,7 +66,7 @@ public class O11yProperties {
     private boolean installLogbackAppender = true;
 
     /**
-     * Whether libo11y writes its own JSON log lines to standard output. Defaults to off when the
+     * Whether libo11y writes its own JSON log lines to standard error. Defaults to off when the
      * Logback appender is installed, since Boot's console appender already prints each line, and
      * to on otherwise.
      */
