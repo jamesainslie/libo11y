@@ -1119,8 +1119,19 @@ fn loadAppRegistries(
 
         var result = if (raw) |bytes|
             try appregistry.check(gpa, bytes, .{})
-        else
-            try checkParsed(gpa, src.registry.value);
+        else blk: {
+            if (duplicateAttribute(src.registry.value)) |name| {
+                if (diagnostic) |d| {
+                    var w: Io.Writer = .fixed(&d.buf);
+                    w.print("o11y: invalid application registry: {s}: attribute ", .{path}) catch {};
+                    goquote.writeQuoted(&w, name) catch {};
+                    w.writeAll(" is declared twice") catch {};
+                    d.len = w.buffered().len;
+                }
+                return error.InvalidAppRegistry;
+            }
+            break :blk try checkParsed(gpa, src.registry.value);
+        };
         defer result.deinit();
 
         switch (result.outcome) {
@@ -1173,6 +1184,18 @@ fn loadAppRegistries(
         }
     }
     return classes;
+}
+
+/// The first attribute name a parsed registry declares more than once. The
+/// YAML parser refuses a repeated key, so only a registry built in code can
+/// hold one, and the later declaration would otherwise replace the earlier.
+fn duplicateAttribute(registry: appregistry.Registry) ?[]const u8 {
+    for (registry.attributes, 0..) |a, i| {
+        for (registry.attributes[0..i]) |earlier| {
+            if (std.mem.eql(u8, a.name, earlier.name)) return a.name;
+        }
+    }
+    return null;
 }
 
 /// Validates a registry the caller already parsed, as `appregistry.check`
@@ -1854,6 +1877,25 @@ test "app_registries accepts a registry the caller already parsed, and validates
     t.logger().info(.background, "hello", .{ .@"lor.client.email" = "a@example.com", .@"lor.project.id" = "p-1" });
     try testing.expect(std.mem.indexOf(u8, console.buf.items, "a@example.com") == null);
     try testing.expect(std.mem.indexOf(u8, console.buf.items, "\"lor.project.id\":\"p-1\"") != null);
+
+    // A YAML file cannot declare a name twice. A parsed value can, and the
+    // later declaration must not quietly win over a stricter earlier one.
+    var twice = registry;
+    twice.attributes = &.{
+        .{ .name = "lor.token", .type = "string", .sensitivity = "secret", .cardinality = "unbounded", .values = &.{}, .brief = "" },
+        .{ .name = "lor.token", .type = "string", .sensitivity = "public", .cardinality = "unbounded", .values = &.{}, .brief = "" },
+    };
+    var twice_diag: resource_mod.Diagnostic = .{};
+    try testing.expectError(error.InvalidAppRegistry, init(testing.allocator, testing.io, .{
+        .service_name = "svc",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .app_registries = &.{.{ .registry = .{ .path = "built-in", .value = twice } }},
+        .diagnostic = &twice_diag,
+    }));
+    try testing.expect(std.mem.indexOf(u8, twice_diag.message(), "lor.token") != null);
+    try testing.expect(std.mem.indexOf(u8, twice_diag.message(), "twice") != null);
 
     // A parsed value goes through the same rules as a file.
     var reserved = registry;

@@ -83,6 +83,8 @@ pub fn Batcher(comptime T: type) type {
         failures: u64 = 0,
         last_failure: ExportError = error.ExportFailed,
 
+        /// Set by `shutdown` before it cancels the worker.
+        giving_up: std.atomic.Value(bool) = .init(false),
         worker: Io.Future(void) = undefined,
         worker_done: Io.Event = .unset,
         shutdown_done: Io.Event = .unset,
@@ -216,6 +218,7 @@ pub fn Batcher(comptime T: type) type {
                     error.Timeout => error.Timeout,
                     error.Canceled => error.Canceled,
                 };
+                self.giving_up.store(true, .release);
                 self.worker.cancel(self.io);
             }
             // A canceled task can leave items behind.
@@ -266,12 +269,16 @@ pub fn Batcher(comptime T: type) type {
                     const export_deadline = deadline_mod.after(io, self.config.export_timeout);
                     const outcome = self.sink.exportFn(self.sink.ptr, self.batch[0..n], export_deadline);
                     for (self.batch[0..n]) |item| self.sink.releaseFn(self.sink.ptr, item);
-                    if (outcome) |_| {} else |err| switch (err) {
-                        error.Canceled => return,
-                        else => {
-                            self.on_error.handle(self.component, err, "exporting a batch failed");
-                            failure = err;
-                        },
+                    if (outcome) |_| {} else |err| {
+                        // Shutdown cancels this task when it gives up
+                        // waiting, and the export in progress then ends
+                        // with Canceled. That is the one case to stop on.
+                        if (err == error.Canceled and self.giving_up.load(.acquire)) return;
+                        // Any other error, including a Canceled the
+                        // exporter reports on its own, loses this batch
+                        // only. The task goes on with the next one.
+                        self.on_error.handle(self.component, err, "exporting a batch failed");
+                        failure = if (err == error.Canceled) error.ExportFailed else err;
                     }
                 }
                 next_export = deadline_mod.after(io, self.config.schedule_delay);
