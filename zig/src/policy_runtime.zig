@@ -464,26 +464,54 @@ fn attrToPiiValue(arena: Allocator, v: attribute.Value) Allocator.Error!pii.Valu
     };
 }
 
+/// Converts a log value for the canonical walk in bounded work. A value
+/// can contain itself, and a wide one can hold far more nodes than the
+/// canonical walk will ever render, so the conversion visits nodes in the
+/// canonical walk's own order (depth first, map members by key) and stops
+/// after a budget. Twice the walk's budget leaves a margin: every node the
+/// walk can reach is converted, and what lies past either bound renders as
+/// `truncated` there anyway.
+const PiiConversion = struct {
+    arena: Allocator,
+    budget: usize = 2 * pii.walk_budget,
+
+    fn convert(c: *PiiConversion, v: log_record.Value, depth: usize) Allocator.Error!pii.Value {
+        if (depth > pii.max_depth + 1) return .{ .string = pii.truncated };
+        if (c.budget == 0) return .{ .string = pii.truncated };
+        c.budget -= 1;
+        return switch (v) {
+            .empty => .{ .string = "" },
+            .string => |s| .{ .string = s },
+            .bool => |b| .{ .bool = b },
+            .int => |i| .{ .int = i },
+            .double => |d| .{ .float = d },
+            .bytes => |b| .{ .bytes = b },
+            .array => |items| blk: {
+                const out = try c.arena.alloc(pii.Value, items.len);
+                for (out, items) |*dst, item| dst.* = try c.convert(item, depth + 1);
+                break :blk .{ .array = out };
+            },
+            .map => |pairs| blk: {
+                const out = try c.arena.alloc(pii.Member, pairs.len);
+                const order = try c.arena.alloc(usize, pairs.len);
+                for (order, 0..) |*o, i| o.* = i;
+                std.mem.sort(usize, order, pairs, keyBefore);
+                for (order) |i| {
+                    out[i] = .{ .key = pairs[i].key, .value = try c.convert(pairs[i].value, depth + 1) };
+                }
+                break :blk .{ .map = out };
+            },
+        };
+    }
+
+    fn keyBefore(pairs: []const log_record.KeyValue, a: usize, b: usize) bool {
+        return std.mem.lessThan(u8, pairs[a].key, pairs[b].key);
+    }
+};
+
 fn logToPiiValue(arena: Allocator, v: log_record.Value, depth: usize) Allocator.Error!pii.Value {
-    if (depth > pii.max_depth + 1) return .{ .string = pii.truncated };
-    return switch (v) {
-        .empty => .{ .string = "" },
-        .string => |s| .{ .string = s },
-        .bool => |b| .{ .bool = b },
-        .int => |i| .{ .int = i },
-        .double => |d| .{ .float = d },
-        .bytes => |b| .{ .bytes = b },
-        .array => |items| blk: {
-            const out = try arena.alloc(pii.Value, items.len);
-            for (out, items) |*dst, item| dst.* = try logToPiiValue(arena, item, depth + 1);
-            break :blk .{ .array = out };
-        },
-        .map => |pairs| blk: {
-            const out = try arena.alloc(pii.Member, pairs.len);
-            for (out, pairs) |*dst, p| dst.* = .{ .key = p.key, .value = try logToPiiValue(arena, p.value, depth + 1) };
-            break :blk .{ .map = out };
-        },
-    };
+    var conversion: PiiConversion = .{ .arena = arena };
+    return conversion.convert(v, depth);
 }
 
 const testing = std.testing;

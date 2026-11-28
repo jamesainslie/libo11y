@@ -951,8 +951,10 @@ test "o11yhttp client: a typed authorization header does not follow a redirect t
 
     const Landing = struct {
         saw_authorization: bool = false,
+        saw_first_host: bool = false,
         fn run(self: *@This(), sreq: *o11yhttp.ServerRequest) !void {
             self.saw_authorization = sreq.header("authorization") != null;
+            self.saw_first_host = std.mem.eql(u8, sreq.header("host") orelse "", "first.example");
             try sreq.respond("landed", .{ .status = .ok });
         }
     };
@@ -991,12 +993,17 @@ test "o11yhttp client: a typed authorization header does not follow a redirect t
     defer testing.allocator.free(start_url);
     const res = try client.fetch(.background, .{
         .location = .{ .url = start_url },
-        .headers = .{ .authorization = .{ .override = "Bearer first-origin-only" } },
+        .headers = .{
+            .authorization = .{ .override = "Bearer first-origin-only" },
+            .host = .{ .override = "first.example" },
+        },
     });
     try other.waitHandled(1);
     try testing.expectEqual(std.http.Status.ok, res.status);
     try testing.expect(origin_state.saw_authorization);
     try testing.expect(!landing.saw_authorization);
+    // A Host the caller chose for the first origin does not name the next one.
+    try testing.expect(!landing.saw_first_host);
 }
 
 test "o11yhttp client: a body that does not decode is an error, and a 304 with a content length has no body" {

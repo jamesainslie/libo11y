@@ -589,6 +589,10 @@ pub const ClientRequest = struct {
                 if (self.left_origin and next_headers.authorization == .override) {
                     next_headers.authorization = .default;
                 }
+                // A Host the caller set names the first origin, not this one.
+                if (self.left_origin and next_headers.host == .override) {
+                    next_headers.host = .default;
+                }
                 const same_origin = !self.left_origin;
                 const span_ctx = self.parent_ctx.withSpan(&self.span);
                 const header_set = self.client.buildHopHeaders(

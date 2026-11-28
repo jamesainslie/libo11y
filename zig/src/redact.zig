@@ -318,6 +318,19 @@ fn allocXs(arena: Allocator, count: usize) Allocator.Error![]const u8 {
     return out;
 }
 
+/// Room for the decimal text of any enum's integer value.
+const enum_text_len = 48;
+
+/// The text of an enum value: `asStr()` when the type has it, else the
+/// value's name. A non-exhaustive enum can hold a value with no name, and
+/// `@tagName` on one is a safety panic, so that value renders as its
+/// number.
+fn enumText(comptime T: type, value: T, buf: *[enum_text_len]u8) []const u8 {
+    if (@hasDecl(T, "asStr")) return value.asStr();
+    if (std.enums.tagName(T, value)) |name| return name;
+    return std.fmt.bufPrint(buf, "{d}", .{@backingInt(value)}) catch "";
+}
+
 fn formatScalar(comptime T: type, value: T, w: *Io.Writer) Io.Writer.Error!void {
     if (comptime isStringType(T)) {
         try w.writeAll(asStringSlice(T, value));
@@ -328,11 +341,8 @@ fn formatScalar(comptime T: type, value: T, w: *Io.Writer) Io.Writer.Error!void 
         .int, .comptime_int => try w.print("{d}", .{value}),
         .float, .comptime_float => try w.print("{d}", .{value}),
         .@"enum" => {
-            if (@hasDecl(T, "asStr")) {
-                try w.writeAll(value.asStr());
-            } else {
-                try w.writeAll(@tagName(value));
-            }
+            var buf: [enum_text_len]u8 = undefined;
+            try w.writeAll(enumText(T, value, &buf));
         },
         .enum_literal => try w.writeAll(@tagName(value)),
         .error_set => try w.writeAll(@errorName(value)),
@@ -552,7 +562,8 @@ fn stringifyProtected(comptime T: type, value: T, comptime floor: Protection, co
             }
         },
         .@"enum" => {
-            const text = if (@hasDecl(T, "asStr")) value.asStr() else @tagName(value);
+            var buf: [enum_text_len]u8 = undefined;
+            const text = enumText(T, value, &buf);
             if (comptime floor == .mask) {
                 try Masked([]const u8).init(text).jsonStringify(jw);
             } else {
@@ -682,7 +693,8 @@ fn toLogValueProtected(comptime T: type, value: T, comptime floor: Protection, c
             return .{ .double = value };
         },
         .@"enum" => {
-            const text = if (@hasDecl(T, "asStr")) value.asStr() else @tagName(value);
+            var buf: [enum_text_len]u8 = undefined;
+            const text = enumText(T, value, &buf);
             if (comptime floor == .mask) return .{ .string = try allocXs(arena, utf8RuneCount(text)) };
             return .{ .string = try arena.dupe(u8, text) };
         },
@@ -1059,4 +1071,28 @@ test "Struct fails closed on a type it cannot look inside" {
     const lv = try toLogValue(arena.allocator(), wrapped);
     try testing.expectEqualStrings("REDACTED", log_record.find(lv.map, "raw").?.string);
     try testing.expectEqualStrings("REDACTED", log_record.find(lv.map, "fallible").?.string);
+}
+
+test "an enum value with no name renders as its number, not a crash" {
+    const Code = enum(u8) { ok = 0, _ };
+    const Reply = struct {
+        code: Code,
+        hidden: Code,
+
+        pub const o11y_tags = .{ .hidden = .mask };
+    };
+    const unnamed: Code = @fromBackingInt(@intCast(99));
+    const wrapped = wrapStruct(Reply{ .code = unnamed, .hidden = unnamed });
+    try testing.expectFmt("{code:99 hidden:XX}", "{f}", .{wrapped});
+
+    var json_out: Io.Writer.Allocating = .init(testing.allocator);
+    defer json_out.deinit();
+    try std.json.Stringify.value(wrapped, .{}, &json_out.writer);
+    try testing.expectEqualStrings("{\"code\":\"99\",\"hidden\":\"XX\"}", json_out.written());
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const lv = try toLogValue(arena.allocator(), wrapped);
+    try testing.expectEqualStrings("99", log_record.find(lv.map, "code").?.string);
+    try testing.expectEqualStrings("XX", log_record.find(lv.map, "hidden").?.string);
 }

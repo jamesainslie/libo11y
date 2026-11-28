@@ -309,6 +309,10 @@ pub const BatchSpanProcessor = struct {
     batcher: *Batcher(*const SpanData),
     exporter: proc_mod.SpanExporter,
     gpa: Allocator,
+    io: Io,
+    is_shutdown: std.atomic.Value(bool) = .init(false),
+    shutdown_done: Io.Event = .unset,
+    shutdown_result: ?ExportError = null,
 
     pub const Options = struct {
         config: Config = .{},
@@ -319,7 +323,7 @@ pub const BatchSpanProcessor = struct {
     pub fn create(gpa: Allocator, io: Io, exporter: proc_mod.SpanExporter, options: Options) CreateError!*BatchSpanProcessor {
         const self = try gpa.create(BatchSpanProcessor);
         errdefer gpa.destroy(self);
-        self.* = .{ .batcher = undefined, .exporter = exporter, .gpa = gpa };
+        self.* = .{ .batcher = undefined, .exporter = exporter, .gpa = gpa, .io = io };
         self.batcher = try .create(gpa, io, options.config, .{
             .ptr = self,
             .exportFn = exportBatch,
@@ -358,12 +362,31 @@ pub const BatchSpanProcessor = struct {
         return self.batcher.forceFlush(deadline);
     }
 
+    /// Exports everything queued, then shuts the exporter down, all under
+    /// `deadline`. Concurrent and later callers wait for the first shutdown
+    /// to finish and return its result, so the exporter is shut down once.
     fn shutdown(ptr: *anyopaque, deadline: Deadline) ExportError!void {
         const self: *BatchSpanProcessor = @ptrCast(@alignCast(ptr));
+        if (self.is_shutdown.swap(true, .acq_rel)) {
+            self.shutdown_done.waitTimeout(self.io, deadline_mod.timeout(deadline)) catch |err| switch (err) {
+                error.Timeout => return error.Timeout,
+                error.Canceled => return error.Canceled,
+            };
+            if (self.shutdown_result) |err| return err;
+            return;
+        }
         const drained = self.batcher.shutdown(deadline);
         const closed = self.exporter.shutdown(deadline);
-        try drained;
-        try closed;
+        var result: ?ExportError = null;
+        drained catch |err| {
+            result = err;
+        };
+        if (result == null) closed catch |err| {
+            result = err;
+        };
+        self.shutdown_result = result;
+        self.shutdown_done.set(self.io);
+        if (result) |err| return err;
     }
 
     fn exportBatch(ptr: *anyopaque, spans: []const *const SpanData, deadline: Deadline) ExportError!void {

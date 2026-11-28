@@ -1448,3 +1448,22 @@ test "the text console quotes a key that would read as two fields, and the json 
         try testing.expectEqualStrings("bad \u{fffd} msg", parsed.value.object.get("msg").?.string);
     }
 }
+
+test "a value that contains itself under a hashed key is tokenized in bounded work" {
+    var policy = try policy_runtime.Policy.init(testing.allocator, .hash, "0123456789abcdef0123456789abcdef", .empty, null);
+    defer policy.deinit();
+
+    var cap: TestBufferWriter = .{ .gpa = testing.allocator };
+    defer cap.deinit();
+    var pl = try LogPipeline.init(testing.allocator, testing.io, .info, true, .json, cap.writer(), null, null, &.{}, &policy);
+    defer pl.deinit();
+
+    // A list of four that each are the list itself. Walked to the depth
+    // bound without a budget, it is 4^17 nodes.
+    var items: [4]log_record.Value = undefined;
+    const itself: log_record.Value = .{ .array = &items };
+    for (&items) |*item| item.* = itself;
+
+    pl.emit(.info, .background, "req", &.{.{ .key = "host.ip", .value = itself }});
+    try testing.expect(std.mem.indexOf(u8, cap.buf.items, "\"host.ip\":\"hmac-sha256:") != null);
+}
