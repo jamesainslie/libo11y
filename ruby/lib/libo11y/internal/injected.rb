@@ -48,14 +48,13 @@ module Libo11y
         raise ExporterError, errors.map(&:message).join("; ") unless errors.empty?
       end
 
-      # Shuts down every part no provider owns, for a start that failed.
-      # Nothing was registered with them, so there is nothing to wait for
-      # and no error to report.
-      def discard
-        @parts.each_key do |signal|
-          stop_unused(signal, timeout: 0)
-        rescue StandardError
-          nil
+      # One callable for each part no provider owns, which shuts that part
+      # down, for a start that failed. Nothing was registered with them, so
+      # there is nothing to wait for. The caller runs each apart from the
+      # others, so a part that blocks holds up none of them.
+      def discards
+        @parts.keys.flat_map { |signal| unclaimed(signal) }.map do |part|
+          -> { Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: 0) : part.shutdown }
         end
       end
 

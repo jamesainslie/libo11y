@@ -166,6 +166,10 @@ module Libo11y
       end
       private_constant :Body
 
+      # The status of a request whose connection the application took over.
+      HIJACKED_STATUS = 101
+      private_constant :HIJACKED_STATUS
+
       def serve(env, path)
         method, original = Internal::HttpCommon.normalize_method(env["REQUEST_METHOD"].to_s)
         scheme = env["rack.url_scheme"].to_s
@@ -198,6 +202,10 @@ module Libo11y
             request.error = e
             raise
           ensure
+            # After a full hijack the server sends no status of its own,
+            # whatever the application returns or raises. The request is
+            # recorded as 101 Switching Protocols, as in Go.
+            request.status = HIJACKED_STATUS if taken.call
             # Read here: the route a router set is cleared when call returns.
             exchange.route = Thread.current[ROUTE_FIBER_KEY] || route || resolve_route(env)
             # The application raised or was unwound, so no body follows.
@@ -241,8 +249,8 @@ module Libo11y
 
         called = false
         env["rack.hijack"] = lambda do |*arguments|
-          called = true
-          hijack.call(*arguments)
+          # A hijack that raises leaves the connection with the server.
+          hijack.call(*arguments).tap { called = true }
         end
         -> { called }
       end

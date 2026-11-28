@@ -42,7 +42,10 @@ module Libo11y
         end
       end
 
-      # Whether the SDKs would raise for this variable when they load.
+      # Whether the SDKs would raise for this variable when they load. The
+      # value is read as the SDKs read it, with Integer and no base, so a
+      # value they take, such as "0x40", stays in the environment for them.
+      # A handle reads its own limits in base 10, as Go does.
       def refused?(name, value)
         least = if COUNT_LIMIT.match?(name)
                   1

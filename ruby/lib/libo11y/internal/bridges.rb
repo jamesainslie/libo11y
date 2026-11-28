@@ -360,17 +360,25 @@ module Libo11y
         private
 
         SEVERITY_TEXT = %w[TRACE DEBUG INFO WARN ERROR FATAL].freeze
-        private_constant :SEVERITY_TEXT
+        INFO_NUMBER = 9
+        private_constant :SEVERITY_TEXT, :INFO_NUMBER
 
         # Every exported record carries a timestamp and a severity number
         # and text. The OpenTelemetry log API lets a caller leave them out.
         # A record without them is an INFO record of the moment it was
-        # observed, and a number without a text gets the text of its range.
+        # observed. The number and the text agree: a number without a text
+        # gets the text of its range, and a text without a number gets the
+        # number of the level it names, or INFO's when it names none. A
+        # number of 0 is the data model's "unspecified", so it is no number.
         def fill_required_fields(log_record)
           log_record.timestamp ||= log_record.observed_timestamp || Time.now
-          log_record.severity_number ||= 9
           number = log_record.severity_number
-          log_record.severity_text ||= SEVERITY_TEXT[(number.clamp(1, 24) - 1) / 4] if number.is_a?(Integer)
+          unless number.is_a?(Integer) && number.positive?
+            level = SEVERITY_TEXT.index(log_record.severity_text.to_s.upcase)
+            number = level ? (level * 4) + 1 : INFO_NUMBER
+            log_record.severity_number = number
+          end
+          log_record.severity_text ||= SEVERITY_TEXT[(number.clamp(1, 24) - 1) / 4]
         end
 
         # A record's trace identity is the active span's and nothing else.

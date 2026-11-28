@@ -512,6 +512,35 @@ RSpec.describe "A Rack response body" do
     end
   end
 
+  it "has the status 101 after the application has taken the connection over, as in Go, whatever it returns or raises" do
+    Libo11y::Testing.start_recorder do |rec|
+      hijacked = env.merge("rack.hijack" => -> { :io })
+      returning = ->(rack_env) { rack_env["rack.hijack"].call && [-1, {}, []] }
+      raising = ->(rack_env) { rack_env["rack.hijack"].call && raise(IOError, "socket gone") }
+
+      Libo11y::Rack::Middleware.new(returning, telemetry: rec.telemetry, canonical_line: true).call(hijacked.dup)
+      expect { Libo11y::Rack::Middleware.new(raising, telemetry: rec.telemetry).call(hijacked.dup) }.to raise_error(IOError)
+
+      expect(rec.spans.map { |span| span.attributes.values_at("http.response.status_code", "error.type") }).to eq([[101, nil], [101, "IOError"]])
+      expect(duration_points(rec).map { |dp| dp.attributes["http.response.status_code"] }).to eq([101, 101])
+      summary = rec.logs.find { |record| record.event_name == Libo11y::Spec::EVENT_REQUEST_SUMMARY }
+      expect(summary.attributes["http.response.status_code"]).to eq(101)
+    end
+  end
+
+  it "keeps the response's status when the hijack itself fails, since the server still answers" do
+    Libo11y::Testing.start_recorder do |rec|
+      app = lambda do |rack_env|
+        rack_env["rack.hijack"].call
+      rescue IOError
+        [503, {}, []]
+      end
+      Libo11y::Rack::Middleware.new(app, telemetry: rec.telemetry).call(env.merge("rack.hijack" => -> { raise IOError, "no socket" }))
+
+      expect(rec.spans.first.attributes["http.response.status_code"]).to eq(503)
+    end
+  end
+
   it "that is wrapped does not pass for a String" do
     Libo11y::Testing.start_recorder do |rec|
       stringish = Class.new do

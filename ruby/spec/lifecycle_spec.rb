@@ -190,6 +190,21 @@ RSpec.describe "Telemetry lifecycle" do
       expect(calls).to eq([[:force_flush, true], [:shutdown, true]])
     end
 
+    it "are each shut down when the start fails before a provider took them, whatever another one of them does" do
+      stuck = part.new
+      stuck.define_singleton_method(:shutdown) { |**| sleep 5 }
+      logs = part.new
+      reader = part.new
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      expect do
+        Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                     pii_mode: :hash, pii_hash_key: "short", span_processors: [stuck], metric_reader: reader, log_processors: [logs])
+      end.to raise_error(Libo11y::PIIHashKey)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.5
+      expect([reader.shutdowns, logs.shutdowns]).to eq([1, 1])
+    end
+
     it "are each shut down after a failed start, whatever another one of them does" do
       stuck = part.new
       stuck.define_singleton_method(:shutdown) { |**| sleep 5 }

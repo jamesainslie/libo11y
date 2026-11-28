@@ -94,6 +94,16 @@ RSpec.describe "Option validation" do
     expect(otel_log).not_to include("OTEL_SPAN_LINK_COUNT_LIMIT")
   end
 
+  it "reads a limit in base 10, as Go does, and does not say the SDK refuses a value the SDK would take" do
+    env = { "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "0x40", "OTEL_LOGS_EXPORTER" => "none", "OTEL_TRACES_EXPORTER" => "none",
+            "OTEL_METRICS_EXPORTER" => "none" }
+    init(env: env).shutdown
+
+    expect(otel_log).to include('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT is "0x40", which is not a whole number of 32 or more', "so no limit applies")
+    expect(otel_log).not_to include("does not accept")
+    expect(Libo11y::Internal::SdkLoad.refused?("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "0x40")).to be(false)
+  end
+
   it "loads libo11y/options by itself" do
     output, status = Open3.capture2e(RbConfig.ruby, "-Ilib", "-e", 'require "libo11y/options"; print Libo11y::Options.new.log_level')
 

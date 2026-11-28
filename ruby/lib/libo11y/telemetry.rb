@@ -372,7 +372,7 @@ module Libo11y
       # frees the global claim.
       def abandon(built, injected, is_global)
         stops = built.map { |provider| -> { provider.shutdown(timeout: 1.0) } }
-        stops << -> { injected.discard }
+        stops.concat(injected.discards)
         threads = stops.map do |stop|
           Thread.new do
             stop.call

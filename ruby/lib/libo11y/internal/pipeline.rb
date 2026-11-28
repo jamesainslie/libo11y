@@ -54,20 +54,22 @@ module Libo11y
         self
       end
 
-      # Says which limit variables of the env hold a value the OpenTelemetry
-      # Ruby SDK refuses, and what applies in their place. Go and Python
-      # apply a value length limit under 32. The Ruby SDK accepts none, so
-      # Ruby applies no limit there.
+      # Says which limit variables of the env hold a value libo11y cannot
+      # hand to the OpenTelemetry Ruby SDK, and what applies in their place.
+      # A limit is read in base 10, as Go reads it. Go and Python apply a
+      # value length limit under 32. The Ruby SDK accepts none, so Ruby
+      # applies no limit there.
       def warn_of_refused_limits
         return if @disabled
 
         Env.refused_limits(@env).each do |name, value, kind|
           effect = if kind == :length
-                     "a value length limit (the least is #{Env::MIN_VALUE_LENGTH}), so no limit applies"
+                     "a whole number of #{Env::MIN_VALUE_LENGTH} or more, the least value length limit " \
+                       "the OpenTelemetry Ruby SDK takes, so no limit applies"
                    else
-                     "a count limit, so the default of 128 applies"
+                     "a whole number of 1 or more, so the default of 128 applies"
                    end
-          OpenTelemetry.logger.warn("libo11y: #{name} is #{value.inspect}, which the OpenTelemetry Ruby SDK does not accept as #{effect}")
+          OpenTelemetry.logger.warn("libo11y: #{name} is #{value.inspect}, which is not #{effect}")
         end
       end
 
