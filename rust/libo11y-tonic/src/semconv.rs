@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use http::header::{HOST, HeaderName, HeaderValue};
+use http::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode, Uri};
 use opentelemetry::propagation::{Extractor, Injector};
 
@@ -16,9 +16,13 @@ pub(crate) const RPC_SYSTEM_NAME: &str = "rpc.system.name";
 pub(crate) const RPC_SYSTEM_GRPC: &str = "grpc";
 /// Semconv `rpc.method` attribute key.
 pub(crate) const RPC_METHOD: &str = "rpc.method";
-/// Semconv `rpc.method` value, and span name, for a method the server does
-/// not implement, so unrouted paths cannot create unbounded series.
+/// Semconv `rpc.method` value for a method the server does not implement,
+/// so unrouted paths cannot create unbounded series.
 pub(crate) const RPC_METHOD_OTHER: &str = "_OTHER";
+/// Semconv `rpc.method_original` attribute key: the method the client named
+/// when `rpc.method` reads `_OTHER`. Recorded on spans only, never on
+/// metrics, so it cannot mint series.
+pub(crate) const RPC_METHOD_ORIGINAL: &str = "rpc.method_original";
 /// Semconv `rpc.response.status_code` attribute key.
 pub(crate) const RPC_RESPONSE_STATUS_CODE: &str = "rpc.response.status_code";
 /// Semconv `server.address` attribute key.
@@ -49,6 +53,8 @@ const GRPC_MESSAGE_HEADER: &str = "grpc-message";
 
 /// Numeric gRPC status codes (per the gRPC specification).
 pub(crate) const CODE_OK: i32 = 0;
+/// The largest status code the gRPC specification defines.
+const CODE_MAX: i32 = 16;
 pub(crate) const CODE_CANCELLED: i32 = 1;
 pub(crate) const CODE_UNKNOWN: i32 = 2;
 pub(crate) const CODE_DEADLINE_EXCEEDED: i32 = 4;
@@ -92,15 +98,33 @@ impl GrpcStatus {
     }
 
     /// Extracts a `GrpcStatus` from HTTP headers or trailers if `grpc-status`
-    /// is present and parses as an integer.
+    /// is present and parses as an integer (see [`Self::from_raw`]).
     pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
-        let raw = headers.get(GRPC_STATUS_HEADER)?.to_str().ok()?.trim();
-        let code = raw.parse::<i32>().ok()?;
+        let raw = headers.get(GRPC_STATUS_HEADER)?.to_str().ok()?;
         let message = headers
             .get(GRPC_MESSAGE_HEADER)
-            .and_then(|val| val.to_str().ok())
-            .map(percent_decode);
-        Some(Self { code, message })
+            .and_then(|val| val.to_str().ok());
+        Self::from_raw(raw, message)
+    }
+
+    /// Builds a status from a raw `grpc-status` value and an optional
+    /// percent-encoded `grpc-message`. Returns `None` when the status is not
+    /// an integer.
+    ///
+    /// A code outside the `0..=16` the gRPC specification defines reads
+    /// `UNKNOWN`, as `tonic::Code::from_i32` maps it, so a peer cannot mint
+    /// a `CODE(n)` metric label per integer it sends.
+    pub(crate) fn from_raw(raw_status: &str, raw_message: Option<&str>) -> Option<Self> {
+        let code = raw_status.trim().parse::<i32>().ok()?;
+        let code = if (CODE_OK..=CODE_MAX).contains(&code) {
+            code
+        } else {
+            CODE_UNKNOWN
+        };
+        Some(Self {
+            code,
+            message: raw_message.map(percent_decode),
+        })
     }
 
     /// Maps an HTTP status code to a gRPC status code per the gRPC over HTTP/2
@@ -171,6 +195,25 @@ pub(crate) const fn is_server_error(code: i32) -> bool {
 /// Reports whether a gRPC status code represents a client-side failure.
 pub(crate) const fn is_client_error(code: i32) -> bool {
     code != CODE_OK
+}
+
+/// Reports whether `headers` declare a gRPC request: a `Content-Type` of
+/// `application/grpc`, `application/grpc+...`, or any gRPC-Web form,
+/// compared case-insensitively.
+pub(crate) fn is_grpc_content_type(headers: &HeaderMap) -> bool {
+    const GRPC: &str = "application/grpc";
+    let Some(value) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let media = value.split(';').next().unwrap_or(value).trim();
+    let Some(head) = media.get(..GRPC.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(GRPC) {
+        return false;
+    }
+    let rest = &media[GRPC.len()..];
+    rest.is_empty() || rest.starts_with('+') || rest.starts_with('-')
 }
 
 /// Parses a gRPC request URI path (`/package.Service/Method`) into
@@ -430,5 +473,46 @@ mod tests {
             GrpcStatus::from_http_status(StatusCode::SERVICE_UNAVAILABLE).code,
             CODE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn out_of_range_grpc_status_reads_unknown() {
+        for (raw, want) in [
+            ("0", CODE_OK),
+            ("16", CODE_UNAUTHENTICATED),
+            ("17", CODE_UNKNOWN),
+            ("-1", CODE_UNKNOWN),
+            ("99", CODE_UNKNOWN),
+            ("2147483647", CODE_UNKNOWN),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("grpc-status", HeaderValue::from_static(raw));
+            let status = GrpcStatus::from_headers(&headers).expect("status");
+            assert_eq!(status.code, want, "{raw}");
+            assert!(!status.canonical_name().starts_with("CODE("), "{raw}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("grpc-status", HeaderValue::from_static("abc"));
+        assert_eq!(GrpcStatus::from_headers(&headers), None);
+    }
+
+    #[test]
+    fn grpc_content_types_are_recognized() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_grpc_content_type(&headers));
+        for (value, want) in [
+            ("application/grpc", true),
+            ("application/grpc+proto", true),
+            ("Application/GRPC; charset=utf-8", true),
+            ("application/grpc-web", true),
+            ("application/grpc-web-text+proto", true),
+            ("application/grpcx", false),
+            ("application/json", false),
+            ("application/x-www-form-urlencoded", false),
+            ("text/html", false),
+        ] {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(value));
+            assert_eq!(is_grpc_content_type(&headers), want, "{value}");
+        }
     }
 }

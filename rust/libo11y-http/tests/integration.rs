@@ -1602,16 +1602,135 @@ async fn service_errors_record_a_short_error_type() {
         .iter()
         .map(|s| span_attr(s, "error.type").unwrap())
         .collect();
+    // A type defined inside the test function keeps its crate, not the
+    // function path, mirroring Go's `pkg.Type`.
     assert_eq!(
         kinds,
-        ["DownstreamErr", "_OTHER", "_OTHER", "DownstreamErr"]
+        [
+            "integration::DownstreamErr",
+            "_OTHER",
+            "_OTHER",
+            "integration::DownstreamErr"
+        ]
     );
     for point in histogram_points(&rec, "http.server.request.duration")
         .iter()
         .chain(&histogram_points(&rec, "http.client.request.duration"))
     {
         let kind = &point.attrs["error.type"];
-        assert!(!kind.contains("::") && !kind.contains("dyn"), "{kind}");
+        assert!(
+            kind == "_OTHER" || kind == "integration::DownstreamErr",
+            "{kind}"
+        );
+    }
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn server_with_tls_reports_https_and_port_443_for_origin_form_requests() {
+    let rec = Recorder::start("http-server-tls");
+    let mut svc =
+        ServerLayer::new(rec.sdk())
+            .with_tls()
+            .layer(service_fn(|_req: Request<()>| async {
+                Ok::<_, Infallible>(Response::new(EmptyBody::new()))
+            }));
+    svc.ready()
+        .await
+        .unwrap()
+        .call(
+            Request::builder()
+                .uri("/users")
+                .header(HOST, "api.example.com")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // An explicit scheme on the target still wins.
+    svc.ready()
+        .await
+        .unwrap()
+        .call(
+            Request::builder()
+                .uri("http://plain.example.com/users")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let spans = rec.spans();
+    assert_eq!(spans.len(), 2);
+    assert_eq!(span_attr(&spans[0], "url.scheme").as_deref(), Some("https"));
+    assert_eq!(
+        span_attr(&spans[0], "server.address").as_deref(),
+        Some("api.example.com")
+    );
+    assert_eq!(span_attr(&spans[0], "server.port").as_deref(), Some("443"));
+    assert_eq!(span_attr(&spans[1], "url.scheme").as_deref(), Some("http"));
+    assert_eq!(span_attr(&spans[1], "server.port").as_deref(), Some("80"));
+
+    let points = histogram_points(&rec, "http.server.request.duration");
+    let mut metric_schemes: Vec<_> = points
+        .iter()
+        .map(|p| p.attrs["url.scheme"].clone())
+        .collect();
+    metric_schemes.sort();
+    assert_eq!(metric_schemes, ["http", "https"]);
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn server_without_tls_reports_http_and_port_80_for_origin_form_requests() {
+    let rec = Recorder::start("http-server-no-tls");
+    let mut svc = ServerLayer::new(rec.sdk()).layer(service_fn(|_req: Request<()>| async {
+        Ok::<_, Infallible>(Response::new(EmptyBody::new()))
+    }));
+    svc.ready()
+        .await
+        .unwrap()
+        .call(
+            Request::builder()
+                .uri("/users")
+                .header(HOST, "api.example.com")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let spans = rec.spans();
+    assert_eq!(span_attr(&spans[0], "url.scheme").as_deref(), Some("http"));
+    assert_eq!(span_attr(&spans[0], "server.port").as_deref(), Some("80"));
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn client_infers_port_443_for_wss_and_clamps_the_metric_scheme() {
+    let rec = Recorder::start("http-client-wss");
+    let mut svc = ClientLayer::new(rec.sdk()).layer(service_fn(|_req: Request<()>| async {
+        Ok::<_, Infallible>(Response::new(EmptyBody::new()))
+    }));
+    for uri in ["wss://example.com/ws", "ws://example.com/ws"] {
+        svc.ready()
+            .await
+            .unwrap()
+            .call(Request::builder().uri(uri).body(()).unwrap())
+            .await
+            .unwrap();
+    }
+    let spans = rec.spans();
+    assert_eq!(spans.len(), 2);
+    assert_eq!(
+        span_attr(&spans[0], "server.address").as_deref(),
+        Some("example.com")
+    );
+    assert_eq!(span_attr(&spans[0], "server.port").as_deref(), Some("443"));
+    assert_eq!(span_attr(&spans[1], "server.port").as_deref(), Some("80"));
+    for point in histogram_points(&rec, "http.client.request.duration") {
+        if let Some(scheme) = point.attrs.get("url.scheme") {
+            assert!(scheme == "http" || scheme == "https", "{scheme}");
+        }
     }
     rec.assert_conforms();
 }

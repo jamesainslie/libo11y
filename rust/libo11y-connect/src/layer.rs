@@ -18,12 +18,16 @@ use opentelemetry::{Context, KeyValue};
 use tower_layer::Layer;
 use tower_service::Service;
 
-use crate::body::{CallRole, CanonicalState, InstrumentedBody, ResponseFuture, RpcState};
+use crate::body::{
+    CallRole, CanonicalState, InstrumentedBody, ResponseFuture, RpcState, ServerMethod,
+};
+use crate::codec::Framing;
 use crate::interceptor::context_with_only_baggage;
 use crate::semconv::{
     CLIENT_CALL_DURATION, DURATION_BUCKETS, HEALTH_PROCEDURE_PREFIX, HeaderExtractor,
-    HeaderInjector, RPC_METHOD, RPC_SYSTEM_NAME, SCOPE_NAME, SERVER_ADDRESS, SERVER_CALL_DURATION,
-    SERVER_PORT, normalize_http_method, parse_procedure, parse_server_address, rpc_system,
+    HeaderInjector, RPC_METHOD, RPC_METHOD_OTHER, RPC_SYSTEM_NAME, SCOPE_NAME, SERVER_ADDRESS,
+    SERVER_CALL_DURATION, SERVER_PORT, body_framing, normalize_http_method, parse_procedure,
+    parse_server_address, rpc_system,
 };
 
 /// Predicate deciding whether a Connect procedure path (such as
@@ -32,6 +36,13 @@ pub type MethodFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Tower [`Layer`] that instruments inbound Connect, gRPC, and gRPC-Web RPCs
 /// served by a `connectrpc::ConnectRpcService` (or any HTTP Tower service).
+///
+/// The layer runs before routing, so a request it cannot recognize as an
+/// RPC, a request with no procedure path, and a call that ends
+/// `UNIMPLEMENTED` all record `rpc.method` `_OTHER` on the span, the
+/// duration metric, and the canonical line. Such a span is named after
+/// `rpc.system.name` and carries the caller's method as
+/// `rpc.method_original` on the span only.
 #[derive(Clone)]
 pub struct ServerLayer {
     config: Arc<ServerConfig>,
@@ -192,12 +203,25 @@ where
 
         let (protocol, is_unary) = detect_request_protocol(&req);
         let system = rpc_system(protocol);
-        let (span_name, rpc_method) = parse_procedure(&procedure);
+        let (parsed_name, rpc_method) = parse_procedure(&procedure);
         let (server_addr, server_port) = parse_server_address(Some(req.uri()), req.headers());
+
+        // A request that is no recognizable RPC, such as a form POST to a
+        // random path or a plain Axum route, names its span after the RPC
+        // system and reads `rpc.method` `_OTHER` from the start, so its path
+        // never becomes a span name or a metric series.
+        let unrecognized = protocol.is_none() || rpc_method.is_none();
+        let span_name = if unrecognized { system } else { parsed_name };
+        let server_method = ServerMethod {
+            original: Some(rpc_method.unwrap_or(parsed_name).to_owned()),
+            unrecognized,
+        };
 
         let mut base_attrs = Vec::with_capacity(4);
         base_attrs.push(KeyValue::new(RPC_SYSTEM_NAME, system));
-        if let Some(method) = rpc_method {
+        if unrecognized {
+            base_attrs.push(KeyValue::new(RPC_METHOD, RPC_METHOD_OTHER));
+        } else if let Some(method) = rpc_method {
             base_attrs.push(KeyValue::new(RPC_METHOD, method.to_owned()));
         }
 
@@ -251,7 +275,7 @@ where
             None
         };
 
-        let state = RpcState::new(
+        let mut state = RpcState::new(
             cx.clone(),
             self.config.duration.clone(),
             base_attrs,
@@ -261,6 +285,8 @@ where
             is_unary,
             canonical,
         );
+        state.set_server_method(server_method);
+        state.set_request_framing(body_framing(req.headers()).unwrap_or(Framing::Binary));
 
         let fut = {
             let _guard = cx.attach();
@@ -428,7 +454,7 @@ impl ClientConfig {
         self.propagator
             .inject_context(&cx, &mut HeaderInjector(req.headers_mut()));
 
-        let state = RpcState::new(
+        let mut state = RpcState::new(
             cx.clone(),
             self.duration.clone(),
             attrs,
@@ -438,6 +464,7 @@ impl ClientConfig {
             is_unary,
             None,
         );
+        state.set_request_framing(body_framing(req.headers()).unwrap_or(Framing::Binary));
         Some((cx, state))
     }
 }
@@ -556,12 +583,107 @@ where
 
 /// Detects `(Option<Protocol>, is_unary)` from a Connect / gRPC / gRPC-Web HTTP
 /// request.
+///
+/// A request reads as an RPC when its `Content-Type` names Connect, gRPC, or
+/// gRPC-Web, or when it is a Connect unary GET, whose query carries
+/// `encoding` or `connect`. Anything else, such as a form POST or a plain
+/// web route, reads `(None, true)`.
 fn detect_request_protocol<B>(req: &Request<B>) -> (Option<Protocol>, bool) {
     if let Some(detected) = Protocol::detect(req.headers()) {
         return (Some(detected.protocol), !detected.is_streaming);
     }
-    if req.method() == Method::GET {
+    if req.method() == Method::GET && is_connect_get_query(req.uri().query()) {
         return (Some(Protocol::Connect), true);
     }
-    (Some(Protocol::Connect), true)
+    (None, true)
+}
+
+/// Reports whether `query` carries the `encoding` or `connect` parameter of
+/// a Connect unary GET request.
+fn is_connect_get_query(query: Option<&str>) -> bool {
+    query.is_some_and(|q| {
+        q.split('&').any(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            key == "encoding" || key == "connect"
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: Method, uri: &str, content_type: Option<&str>) -> Request<()> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(ct) = content_type {
+            builder = builder.header(http::header::CONTENT_TYPE, ct);
+        }
+        builder.body(()).expect("request")
+    }
+
+    #[test]
+    fn only_rpc_requests_detect_a_protocol() {
+        let cases = [
+            (
+                Method::POST,
+                "/a.B/C",
+                Some("application/json"),
+                Some(Protocol::Connect),
+                true,
+            ),
+            (
+                Method::POST,
+                "/a.B/C",
+                Some("application/connect+proto"),
+                Some(Protocol::Connect),
+                false,
+            ),
+            (
+                Method::POST,
+                "/a.B/C",
+                Some("application/grpc"),
+                Some(Protocol::Grpc),
+                false,
+            ),
+            (
+                Method::POST,
+                "/a.B/C",
+                Some("application/grpc-web-text"),
+                Some(Protocol::GrpcWeb),
+                false,
+            ),
+            (
+                Method::GET,
+                "/a.B/C?encoding=json&message=e30",
+                None,
+                Some(Protocol::Connect),
+                true,
+            ),
+            (
+                Method::GET,
+                "/a.B/C?connect=v1&encoding=proto",
+                None,
+                Some(Protocol::Connect),
+                true,
+            ),
+            (Method::GET, "/a.B/C?xencoding=json", None, None, true),
+            (Method::GET, "/healthz", None, None, true),
+            (
+                Method::POST,
+                "/x7f3",
+                Some("application/x-www-form-urlencoded"),
+                None,
+                true,
+            ),
+            (Method::POST, "/x7f3", None, None, true),
+        ];
+        for (method, uri, ct, want, unary) in cases {
+            let req = request(method.clone(), uri, ct);
+            assert_eq!(
+                detect_request_protocol(&req),
+                (want, unary),
+                "{method} {uri} {ct:?}"
+            );
+        }
+    }
 }
