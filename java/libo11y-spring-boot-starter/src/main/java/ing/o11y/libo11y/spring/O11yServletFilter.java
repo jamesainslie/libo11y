@@ -220,12 +220,12 @@ public final class O11yServletFilter extends OncePerRequestFilter {
         private final HttpSemconv.Method method;
         private final Span span;
         private final Context context;
-        private final O11yRecord record;
-        private final ServerTiming timing;
+        private final @Nullable O11yRecord record;
+        private final @Nullable ServerTiming timing;
         private final long startNanos;
         private final AtomicBoolean finished = new AtomicBoolean(false);
-        private volatile Throwable asyncFailure;
-        private volatile AsyncContext listening;
+        private volatile @Nullable Throwable asyncFailure;
+        private volatile @Nullable AsyncContext listening;
 
         Exchange(
                 HttpServletRequest request,
@@ -233,8 +233,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
                 HttpSemconv.Method method,
                 Span span,
                 Context context,
-                O11yRecord record,
-                ServerTiming timing,
+                @Nullable O11yRecord record,
+                @Nullable ServerTiming timing,
                 long startNanos) {
             this.request = request;
             this.response = response;
@@ -317,7 +317,7 @@ public final class O11yServletFilter extends OncePerRequestFilter {
             }
         }
 
-        private void finish(Throwable failure) {
+        private void finish(@Nullable Throwable failure) {
             if (!finished.compareAndSet(false, true)) {
                 return;
             }
@@ -395,7 +395,7 @@ public final class O11yServletFilter extends OncePerRequestFilter {
         }
 
         @Override
-        public <T> void postProcess(NativeWebRequest request, Callable<T> task, Object concurrentResult) {
+        public <T> void postProcess(NativeWebRequest request, Callable<T> task, @Nullable Object concurrentResult) {
             if (request.getAttribute(SCOPE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST) instanceof Scope scope) {
                 request.removeAttribute(SCOPE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST);
                 scope.close();

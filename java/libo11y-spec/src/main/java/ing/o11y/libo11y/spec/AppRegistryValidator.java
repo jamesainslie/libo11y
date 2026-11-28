@@ -13,6 +13,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -257,7 +258,7 @@ public final class AppRegistryValidator {
             return null;
         }
 
-        private <T> T decodeNode(YamlV3Parser.Node raw, Function<YamlV3Parser.Node, T> fn) {
+        private <T extends @Nullable Object> T decodeNode(YamlV3Parser.Node raw, Function<YamlV3Parser.Node, T> fn) {
             count();
             if (!(raw instanceof YamlV3Parser.AliasNode alias)) {
                 return fn.apply(raw);
@@ -265,7 +266,8 @@ public final class AppRegistryValidator {
             if (!expanding.add(alias)) {
                 throw new YamlV3Parser.SyntaxException("anchor '" + alias.targetAnchor + "' value contains itself");
             }
-            YamlV3Parser.Node target = aliases.get(alias);
+            // The parser rejects an alias to an unknown anchor, so every alias has its target.
+            YamlV3Parser.Node target = Objects.requireNonNull(aliases.get(alias), "alias target");
             aliasDepth++;
             try {
                 return decodeNode(target, fn);
@@ -351,7 +353,7 @@ public final class AppRegistryValidator {
         private void decodeMapping(
                 YamlV3Parser.Node raw,
                 BiConsumer<String, YamlV3Parser.Node> onKey,
-                Set<String> merged) {
+                @Nullable Set<String> merged) {
             decodeNode(raw, node -> {
                 if (nullOrWrongScalar(node)) {
                     return null;
@@ -396,7 +398,7 @@ public final class AppRegistryValidator {
                 YamlV3Parser.MappingNode parent,
                 YamlV3Parser.Node source,
                 BiConsumer<String, YamlV3Parser.Node> onKey,
-                Set<String> merged) {
+                @Nullable Set<String> merged) {
             Set<String> keys = merged != null ? merged : new HashSet<>();
             if (merged == null) {
                 for (YamlV3Parser.Pair p : parent.pairs()) {
@@ -588,7 +590,8 @@ public final class AppRegistryValidator {
         }
 
         for (String name : names) {
-            AppRegistryAttribute a = reg.attributes().get(name);
+            // names are the map's own keys.
+            AppRegistryAttribute a = Objects.requireNonNull(reg.attributes().get(name));
             if (!name.startsWith(reg.namespace() + ".")) {
                 violations.add(new AppRegistryViolation(
                         "libo11y_app_attr_outside_namespace",

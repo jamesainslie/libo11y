@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 
 /** Composes the single schema-stamped OpenTelemetry Resource with tier-0 validation and sensitivity filtering. */
 public final class ResourceComposer {
@@ -231,7 +232,7 @@ public final class ResourceComposer {
      * ID, so a host path such as {@code /user.slice/user-1000.slice/session-3.scope} names no
      * container. Returns null when no line holds one.
      */
-    public static String containerIdFromCgroup(String cgroup) {
+    public static @Nullable String containerIdFromCgroup(String cgroup) {
         for (String line : cgroup.split("\\r?\\n", -1)) {
             String id = containerIdFromCgroupLine(line);
             if (id != null) {
@@ -241,7 +242,7 @@ public final class ResourceComposer {
         return null;
     }
 
-    private static String containerIdFromCgroupLine(String line) {
+    private static @Nullable String containerIdFromCgroupLine(String line) {
         int slash = line.lastIndexOf('/');
         if (slash < 0) {
             return null;
@@ -263,7 +264,7 @@ public final class ResourceComposer {
         return CONTAINER_ID_RE.matcher(candidate).matches() ? candidate : null;
     }
 
-    private static String detectContainerId() {
+    private static @Nullable String detectContainerId() {
         return detectContainerId(CGROUP_PATH, MOUNTINFO_PATH);
     }
 
@@ -272,7 +273,7 @@ public final class ResourceComposer {
      * cgroup v1 file first, and, when it names none (a cgroup v2 host, where it reads
      * {@code 0::/}), from the mount table. The two file locations are parameters for tests.
      */
-    static String detectContainerId(Path cgroup, Path mountinfo) {
+    static @Nullable String detectContainerId(Path cgroup, Path mountinfo) {
         String fromCgroup = readIfPresent(cgroup);
         String id = fromCgroup == null ? null : containerIdFromCgroup(fromCgroup);
         if (id != null) {
@@ -290,7 +291,7 @@ public final class ResourceComposer {
      * mount root field is read for the last form, so an overlay layer directory in the mount
      * options is never taken for the container. Returns null when no line matches.
      */
-    static String containerIdFromMountinfo(String mountinfo) {
+    static @Nullable String containerIdFromMountinfo(String mountinfo) {
         String[] lines = mountinfo.split("\\r?\\n", -1);
         for (Pattern p : List.of(MOUNTINFO_CRIO_RE, MOUNTINFO_CONTAINERD_RE)) {
             for (String line : lines) {
@@ -311,7 +312,7 @@ public final class ResourceComposer {
     }
 
     /** Returns the file's content, or null when it is absent or unreadable. */
-    private static String readIfPresent(Path file) {
+    private static @Nullable String readIfPresent(Path file) {
         if (!Files.isReadable(file)) {
             return null;
         }

@@ -219,7 +219,7 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
         if (args == null || args.length == 0) {
             return event.getFormattedMessage();
         }
-        Object[] scrubbed = new Object[args.length];
+        @Nullable Object[] scrubbed = new @Nullable Object[args.length];
         for (int i = 0; i < args.length; i++) {
             scrubbed[i] = Redact.scrub(args[i]);
         }

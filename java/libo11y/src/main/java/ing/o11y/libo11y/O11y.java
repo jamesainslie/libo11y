@@ -72,6 +72,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -383,6 +384,11 @@ public final class O11y {
      * @param otlp the OTLP settings when {@code exporters} lists {@code otlp}
      */
     private record Plan(String reported, List<String> exporters, O11yEnvParser.@Nullable SignalConfig otlp) {
+        /** The OTLP settings, which resolve always sets when the plan lists the otlp exporter. */
+        O11yEnvParser.SignalConfig requireOtlp() {
+            return Objects.requireNonNull(otlp, "a plan listing the otlp exporter has its settings");
+        }
+
         static final Plan NONE = new Plan(O11yEnvParser.NONE, List.of(), null);
         static final Plan INJECTED = new Plan("injected", List.of(), null);
 
@@ -810,11 +816,11 @@ public final class O11y {
         }
     }
 
-    private static SpanExporter buildSpanExporter(Plan plan, Owned owned) {
+    private static @Nullable SpanExporter buildSpanExporter(Plan plan, Owned owned) {
         List<SpanExporter> built = new ArrayList<>();
         for (String name : plan.exporters()) {
             SpanExporter e = exporter(Spec.Signal.TRACES, () -> O11yEnvParser.OTLP.equals(name)
-                    ? otlpSpanExporter(plan.otlp())
+                    ? otlpSpanExporter(plan.requireOtlp())
                     : LoggingSpanExporter.create());
             built.add(owned.own(Spec.Signal.TRACES, e, e::shutdown));
         }
@@ -831,18 +837,18 @@ public final class O11y {
         List<MetricExporter> built = new ArrayList<>();
         for (String name : plan.exporters()) {
             MetricExporter e = exporter(Spec.Signal.METRICS, () -> O11yEnvParser.OTLP.equals(name)
-                    ? otlpMetricExporter(plan.otlp())
+                    ? otlpMetricExporter(plan.requireOtlp())
                     : LoggingMetricExporter.create());
             built.add(owned.own(Spec.Signal.METRICS, e, e::shutdown));
         }
         return built;
     }
 
-    private static LogRecordExporter buildLogExporter(Plan plan, Owned owned) {
+    private static @Nullable LogRecordExporter buildLogExporter(Plan plan, Owned owned) {
         List<LogRecordExporter> built = new ArrayList<>();
         for (String name : plan.exporters()) {
             LogRecordExporter e = exporter(Spec.Signal.LOGS, () -> O11yEnvParser.OTLP.equals(name)
-                    ? otlpLogExporter(plan.otlp())
+                    ? otlpLogExporter(plan.requireOtlp())
                     : SystemOutLogRecordExporter.create());
             built.add(owned.own(Spec.Signal.LOGS, e, e::shutdown));
         }

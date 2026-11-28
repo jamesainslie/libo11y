@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Applies the sensitivity policy to the attributes of an OpenTelemetry log record, the way Go's
@@ -45,7 +46,7 @@ final class LogAttributeClassifier {
      * the caller can pass the record through untouched. Each drop is counted once on the policy's
      * violation counter.
      */
-    static Attributes classify(Attributes raw, SensitivityPolicy policy) {
+    static @Nullable Attributes classify(@Nullable Attributes raw, SensitivityPolicy policy) {
         if (raw == null || raw.isEmpty() || !mayNeedClassification(raw, policy)) {
             return null;
         }
@@ -117,7 +118,7 @@ final class LogAttributeClassifier {
      */
     // Identity on purpose: walk returns the value it was given when nothing changed.
     @SuppressWarnings({"unchecked", "ReferenceEquality"})
-    private static Value<?> walk(String prefix, Value<?> v, int depth, Walk walk, SensitivityPolicy policy) {
+    private static @Nullable Value<?> walk(String prefix, Value<?> v, int depth, Walk walk, SensitivityPolicy policy) {
         if (!isComposite(v)) {
             return v;
         }
@@ -188,7 +189,7 @@ final class LogAttributeClassifier {
      * marker.
      */
     @SuppressWarnings("unchecked")
-    private static Object plain(Object value, int depth) {
+    private static @Nullable Object plain(Object value, int depth) {
         if (!(value instanceof Value<?> v)) {
             return value;
         }

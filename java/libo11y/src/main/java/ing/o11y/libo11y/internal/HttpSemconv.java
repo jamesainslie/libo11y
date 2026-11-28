@@ -3,6 +3,7 @@ package ing.o11y.libo11y.internal;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 
 /**
  * HTTP semantic-convention rules shared by libo11y's HTTP server and client instrumentation,
@@ -32,7 +33,7 @@ public final class HttpSemconv {
      * @param original the {@code http.request.method_original} value, or {@code null} when the
      *     raw method already is {@code value} (or is empty, as in Go)
      */
-    public record Method(String value, String original) {
+    public record Method(String value, @Nullable String original) {
         /** The method part of a span name: the method, or {@code HTTP} for an unknown one. */
         public String spanName() {
             return METHOD_OTHER.equals(value) ? "HTTP" : value;
@@ -62,7 +63,7 @@ public final class HttpSemconv {
      * The {@code error.type} for a server response status: the status code for 5xx (and for an
      * invalid code), otherwise {@code null}. Server spans are ERROR under the same rule.
      */
-    public static String serverErrorType(int status) {
+    public static @Nullable String serverErrorType(int status) {
         return status >= 500 || status < 100 ? Integer.toString(status) : null;
     }
 
@@ -70,7 +71,7 @@ public final class HttpSemconv {
      * The {@code error.type} for a client response status: the status code for 4xx and 5xx (and
      * for an invalid code), otherwise {@code null}. Client spans are ERROR under the same rule.
      */
-    public static String clientErrorType(int status) {
+    public static @Nullable String clientErrorType(int status) {
         return status >= 400 || status < 100 ? Integer.toString(status) : null;
     }
 }

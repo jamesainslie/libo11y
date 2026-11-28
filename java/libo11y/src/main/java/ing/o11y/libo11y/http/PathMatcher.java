@@ -42,7 +42,7 @@ public final class PathMatcher {
      * @param path the request path, or {@code null}
      * @return {@code true} when a well-formed pattern matches the whole path
      */
-    public static boolean matchesAny(@Nullable Collection<@Nullable String> patterns, @Nullable String path) {
+    public static boolean matchesAny(@Nullable Collection<? extends @Nullable String> patterns, @Nullable String path) {
         if (patterns == null || patterns.isEmpty() || path == null) {
             return false;
         }
@@ -102,7 +102,7 @@ public final class PathMatcher {
      * @param patterns the patterns, or {@code null}
      * @throws IllegalArgumentException naming the first malformed pattern
      */
-    public static void validateAll(@Nullable Collection<@Nullable String> patterns) {
+    public static void validateAll(@Nullable Collection<? extends @Nullable String> patterns) {
         if (patterns != null) {
             patterns.forEach(PathMatcher::validate);
         }

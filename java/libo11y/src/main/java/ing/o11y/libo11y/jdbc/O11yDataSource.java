@@ -108,7 +108,7 @@ public final class O11yDataSource implements DataSource {
     }
 
     /** What the telemetry records about one operation. {@code text} is {@code null} when omitted. */
-    private record Description(String operation, String collection, String text, long batchSize) {}
+    private record Description(String operation, String collection, @Nullable String text, long batchSize) {}
 
     /**
      * Wraps {@code delegate}, recording each statement as a {@code dbSystem} operation.
@@ -232,7 +232,7 @@ public final class O11yDataSource implements DataSource {
         return detected;
     }
 
-    private Statement wrapStatement(Statement stmt, String fixedSql, DbSystem sys, Class<?> iface) {
+    private Statement wrapStatement(Statement stmt, @Nullable String fixedSql, DbSystem sys, Class<?> iface) {
         return (Statement) Proxy.newProxyInstance(
                 iface.getClassLoader(),
                 new Class<?>[] {iface},
@@ -270,12 +270,12 @@ public final class O11yDataSource implements DataSource {
         }
     }
 
-    private static String firstString(Object[] args) {
+    private static @Nullable String firstString(Object @Nullable [] args) {
         return args != null && args.length > 0 && args[0] instanceof String s ? s : null;
     }
 
     /** Sanitizes and summarizes one statement under the system's lexer. */
-    private static Description describe(String sql, DbSystem sys) {
+    private static Description describe(@Nullable String sql, DbSystem sys) {
         if (sql == null) {
             return new Description("", "", null, 0);
         }
@@ -347,11 +347,11 @@ public final class O11yDataSource implements DataSource {
     private static final class Batch {
         private final DbSystem sys;
         private long size;
-        private String operation;
+        private String operation = "";
         private boolean sameOperation;
-        private String collection;
+        private String collection = "";
         private boolean sameCollection;
-        private String firstText;
+        private @Nullable String firstText;
         private boolean sameText;
         private final StringBuilder joined = new StringBuilder();
 
@@ -359,7 +359,7 @@ public final class O11yDataSource implements DataSource {
             this.sys = sys;
         }
 
-        synchronized void add(String sql) {
+        synchronized void add(@Nullable String sql) {
             Description d = describe(sql, sys);
             if (size == 0) {
                 operation = d.operation();
@@ -389,7 +389,7 @@ public final class O11yDataSource implements DataSource {
         }
 
         /** Describes the batch and resets it, as JDBC resets a batch once it has been executed. */
-        synchronized Description drain(String fixedSql) {
+        synchronized Description drain(@Nullable String fixedSql) {
             Description d;
             if (size == 0) {
                 d = describe(fixedSql, sys);
@@ -407,11 +407,11 @@ public final class O11yDataSource implements DataSource {
 
     private final class StatementHandler implements InvocationHandler {
         private final Statement target;
-        private final String fixedSql;
+        private final @Nullable String fixedSql;
         private final DbSystem sys;
         private final Batch batch;
 
-        StatementHandler(Statement target, String fixedSql, DbSystem sys) {
+        StatementHandler(Statement target, @Nullable String fixedSql, DbSystem sys) {
             this.target = target;
             this.fixedSql = fixedSql;
             this.sys = sys;

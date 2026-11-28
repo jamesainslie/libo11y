@@ -67,6 +67,7 @@
         <!-- Static analysis run inside javac on main and test code. Error Prone needs
              the jdk.compiler exports in .mvn/jvm.config. -->
         <errorprone.version>2.52.0</errorprone.version>
+        <nullaway.version>0.14.3</nullaway.version>
         <maven-compiler-plugin.version>3.14.0</maven-compiler-plugin.version>
         <maven-surefire-plugin.version>3.5.3</maven-surefire-plugin.version>
         <maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
@@ -169,6 +170,9 @@
                     <configuration>
                         <release>${maven.compiler.release}</release>
                         <parameters>true</parameters>
+                        <!-- Test code: Error Prone without NullAway. Tests share their packages
+                             with main code, so they read as @NullMarked, and they pass null on
+                             purpose. -->
                         <compilerArgs>
                             <arg>-Xlint:all,-processing,-serial,-try</arg>
                             <arg>-Werror</arg>
@@ -177,7 +181,7 @@
                                  from class files. -->
                             <arg>-XDaddTypeAnnotationsToSymbol=true</arg>
                             <arg>--should-stop=ifError=FLOW</arg>
-                            <arg>-Xplugin:ErrorProne</arg>
+                            <arg>-Xplugin:ErrorProne -Xep:NullAway:OFF</arg>
                         </compilerArgs>
                         <annotationProcessorPaths>
                             <path>
@@ -185,8 +189,30 @@
                                 <artifactId>error_prone_core</artifactId>
                                 <version>${errorprone.version}</version>
                             </path>
+                            <path>
+                                <groupId>com.uber.nullaway</groupId>
+                                <artifactId>nullaway</artifactId>
+                                <version>${nullaway.version}</version>
+                            </path>
                         </annotationProcessorPaths>
                     </configuration>
+                    <executions>
+                        <execution>
+                            <!-- Main code: the same arguments, and NullAway checks the JSpecify
+                                 annotations of every @NullMarked package as errors. -->
+                            <id>default-compile</id>
+                            <configuration>
+                                <compilerArgs>
+                                    <arg>-Xlint:all,-processing,-serial,-try</arg>
+                                    <arg>-Werror</arg>
+                                    <arg>-XDcompilePolicy=simple</arg>
+                                    <arg>-XDaddTypeAnnotationsToSymbol=true</arg>
+                                    <arg>--should-stop=ifError=FLOW</arg>
+                                    <arg>-Xplugin:ErrorProne -Xep:NullAway:ERROR -XepOpt:NullAway:OnlyNullMarked=true -XepOpt:NullAway:JSpecifyMode=true</arg>
+                                </compilerArgs>
+                            </configuration>
+                        </execution>
+                    </executions>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>

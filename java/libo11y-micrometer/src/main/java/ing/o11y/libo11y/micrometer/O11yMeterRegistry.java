@@ -52,6 +52,7 @@ import java.util.function.DoubleSupplier;
 import java.util.function.Supplier;
 import java.util.function.ToDoubleFunction;
 import java.util.function.ToLongFunction;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Idiomatic Micrometer {@link MeterRegistry} routed directly into {@link Telemetry}'s single
@@ -310,7 +311,7 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     }
 
     private Runnable gaugeCallback(
-            String name, String description, String unit, Attributes attrs, DoubleSupplier value) {
+            String name, @Nullable String description, @Nullable String unit, Attributes attrs, DoubleSupplier value) {
         var builder = otelMeter.gaugeBuilder(name);
         if (description != null) {
             builder.setDescription(description);
@@ -328,7 +329,12 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     }
 
     private Runnable doubleSumCallback(
-            String name, String description, String unit, Attributes attrs, boolean monotonic, DoubleSupplier value) {
+            String name,
+            @Nullable String description,
+            @Nullable String unit,
+            Attributes attrs,
+            boolean monotonic,
+            DoubleSupplier value) {
         if (monotonic) {
             var builder = otelMeter.counterBuilder(name).ofDoubles();
             if (description != null) {
@@ -362,7 +368,12 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     }
 
     private Runnable longSumCallback(
-            String name, String description, String unit, Attributes attrs, boolean monotonic, DoubleSupplier value) {
+            String name,
+            @Nullable String description,
+            @Nullable String unit,
+            Attributes attrs,
+            boolean monotonic,
+            DoubleSupplier value) {
         if (monotonic) {
             var builder = otelMeter.counterBuilder(name);
             if (description != null) {
@@ -564,7 +575,7 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         }
 
         @Override
-        public <T> T record(Supplier<T> f) {
+        public <T extends @Nullable Object> T record(Supplier<T> f) {
             long start = clock.monotonicTime();
             try {
                 return f.get();
@@ -574,7 +585,7 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         }
 
         @Override
-        public <T> T recordCallable(Callable<T> f) throws Exception {
+        public <T extends @Nullable Object> T recordCallable(Callable<T> f) throws Exception {
             long start = clock.monotonicTime();
             try {
                 return f.call();

@@ -62,6 +62,7 @@ import javax.management.ListenerNotFoundException;
 import javax.management.NotificationEmitter;
 import javax.management.NotificationListener;
 import javax.management.openmbean.CompositeData;
+import org.jspecify.annotations.Nullable;
 
 /** Sensitivity-enforcing bridges for traces, logs, metrics, plus zero-dependency JVM runtime metrics. */
 public final class PolicyBridges {
@@ -231,7 +232,7 @@ public final class PolicyBridges {
         }
 
         @Override
-        public <T> T getAttribute(AttributeKey<T> key) {
+        public <T> @Nullable T getAttribute(AttributeKey<T> key) {
             return clean.getAttributes().get(key);
         }
 

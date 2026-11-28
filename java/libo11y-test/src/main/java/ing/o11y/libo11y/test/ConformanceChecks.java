@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Consumer;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The checks behind {@link O11yRecorder#assertConforms()}, in the order the Go reference
@@ -246,7 +247,7 @@ final class ConformanceChecks {
         }
     }
 
-    private static String quote(String s) {
+    private static String quote(@Nullable String s) {
         return "\"" + s + "\"";
     }
 }

@@ -400,9 +400,11 @@ public class O11yAutoConfiguration {
         }
 
         private void detach() {
-            if (attached.compareAndSet(true, false)) {
-                root.detachAppender(appender);
-                appender.stop();
+            ch.qos.logback.classic.Logger r = root;
+            O11yLogbackAppender a = appender;
+            if (r != null && a != null && attached.compareAndSet(true, false)) {
+                r.detachAppender(a);
+                a.stop();
             }
         }
 

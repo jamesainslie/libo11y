@@ -17,6 +17,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Records the export failures of one signal so a shutdown or flush can report them. The batch
@@ -70,7 +71,7 @@ public final class ExportFailures {
          * did, the failure itself when one export failed, and otherwise an
          * {@link ExportFailedException} that counts them and carries the first few as suppressed.
          */
-        public synchronized Throwable close() {
+        public synchronized @Nullable Throwable close() {
             open.remove(this);
             if (count == 0) {
                 return null;

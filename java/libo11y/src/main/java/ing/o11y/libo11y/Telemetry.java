@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -84,7 +85,7 @@ public final class Telemetry implements AutoCloseable {
     private final Map<Spec.Signal, List<Supplier<CompletableResultCode>>> unownedParts;
     private final @Nullable Consumer<Telemetry> onShutdownComplete;
 
-    private final AtomicReference<CompletableFuture<ShutdownReport>> shutdownFuture = new AtomicReference<>();
+    private final AtomicReference<@Nullable CompletableFuture<ShutdownReport>> shutdownFuture = new AtomicReference<>();
 
     Telemetry(Parts parts) {
         this.sdkTracerProvider = parts.sdkTracerProvider();
@@ -541,7 +542,10 @@ public final class Telemetry implements AutoCloseable {
 
     /** Writes a failed shutdown where an operator will see it. */
     void reportFailure(ShutdownReport report) {
-        reportProblem(report.toException().getMessage());
+        O11yException failure = report.toException();
+        if (failure != null) {
+            reportProblem(Objects.requireNonNullElse(failure.getMessage(), "telemetry shutdown failed"));
+        }
     }
 
     /**

@@ -502,7 +502,7 @@ public final class Detached {
      * Go's url.QueryUnescape (plus as space) or url.PathUnescape (plus kept). Returns null on a
      * malformed escape. Invalid UTF-8 decodes to U+FFFD.
      */
-    private static String unescape(String s, boolean plusIsSpace) {
+    private static @Nullable String unescape(String s, boolean plusIsSpace) {
         if (s.indexOf('%') < 0 && (!plusIsSpace || s.indexOf('+') < 0)) {
             return s;
         }
@@ -601,7 +601,7 @@ public final class Detached {
         return new Parsed(members, failed);
     }
 
-    private static Member parseMember(String member) {
+    private static @Nullable Member parseMember(String member) {
         String keyValue = member;
         String metadata = "";
         int semi = member.indexOf(';');
