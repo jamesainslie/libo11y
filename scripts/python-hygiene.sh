@@ -81,6 +81,40 @@ def is_base_exception(expr: ast.expr) -> bool:
     return False
 
 
+def is_logs_bridge(path: str) -> bool:
+    norm = path.replace("\\", "/")
+    return norm.endswith("/_internal/logs_bridge.py") or norm == "_internal/logs_bridge.py"
+
+
+def forbidden_private_logs_import(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            name = alias.name
+            if (
+                name == "opentelemetry._logs"
+                or name.startswith("opentelemetry._logs.")
+                or name == "opentelemetry.sdk._logs"
+                or name.startswith("opentelemetry.sdk._logs.")
+                or name.endswith("._log_exporter")
+            ):
+                return name
+    elif isinstance(node, ast.ImportFrom):
+        mod = node.module or ""
+        if (
+            mod == "opentelemetry._logs"
+            or mod.startswith("opentelemetry._logs.")
+            or mod == "opentelemetry.sdk._logs"
+            or mod.startswith("opentelemetry.sdk._logs.")
+            or mod.endswith("._log_exporter")
+        ):
+            return mod
+        if mod == "opentelemetry":
+            for alias in node.names:
+                if alias.name == "_logs":
+                    return "opentelemetry._logs"
+    return None
+
+
 def forbidden_call_name(func: ast.expr) -> str | None:
     if isinstance(func, ast.Name) and func.id in {"print", "breakpoint"}:
         return func.id
@@ -116,6 +150,14 @@ for path in files:
                 violations.append(f"{path}:{lineno}: bare except outside a test: {text}")
             elif is_base_exception(node.type):
                 violations.append(f"{path}:{lineno}: except BaseException outside a test: {text}")
+        elif not is_logs_bridge(path):
+            priv = forbidden_private_logs_import(node)
+            if priv is not None:
+                lineno = getattr(node, "lineno", 0)
+                text = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
+                violations.append(
+                    f"{path}:{lineno}: private logs import {priv} outside logs_bridge.py: {text}"
+                )
 
 if violations:
     for v in violations:

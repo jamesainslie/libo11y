@@ -32,8 +32,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "a18dabd0e6f373c01d95231a5f1b027eba8e8a43c957fe2060eeee7cb75a7c52",
-      "bytes": 108434
+      "sha256": "3dafbb2a833998358dc1315f03044b2ce5b7c007d630b9dab4de0a6d23b5c7d9",
+      "bytes": 113222
     },
     {
       "path": "docs/RUM.md",
@@ -102,8 +102,8 @@
       "path": "python/README.md",
       "title": "libo11y (Python)",
       "category": "readme",
-      "sha256": "fb0d931af464e61e3af4f1e0fc79d71c221f47ff037e231d68d5fc89d10b29ae",
-      "bytes": 7761
+      "sha256": "696348272727b22840ca4e2454b1a01e15cef2c6db07dfdf3afce83fede98268",
+      "bytes": 11746
     },
     {
       "path": "ruby/README.md",
