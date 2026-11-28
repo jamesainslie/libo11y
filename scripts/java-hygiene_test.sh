@@ -87,6 +87,18 @@ expect_pass "passes the cli handing its streams to run" "$(tree cli-streams \
 
 expect_failure "refuses a missing root" 2 "$work/missing" "$work/missing"
 
+# A file grep cannot read must fail the gate, not pass as clean. Root reads
+# any file whatever its mode, so the case only runs as another user.
+if [[ "$(id -u)" -ne 0 ]]; then
+	unreadable="$(tree unreadable \
+		"$lib=class Lib {\n    void f() { System.out.println(\"x\"); }\n}")"
+	chmod 000 "$unreadable/$lib"
+	expect_failure "refuses a file it cannot read" 2 "cannot search $unreadable/$lib" "$unreadable"
+	chmod 600 "$unreadable/$lib"
+else
+	echo "skip refuses a file it cannot read: running as root"
+fi
+
 if [[ "$failures" -gt 0 ]]; then
 	echo "$failures case(s) failed" >&2
 	exit 1
