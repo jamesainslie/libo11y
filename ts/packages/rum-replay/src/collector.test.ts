@@ -522,3 +522,30 @@ test("a session that rotates inside decide records only the new session", () => 
   stop();
   assert.equal(w.rec.stops, 1, "and the stop reaches it");
 });
+
+test("a resumed session with an unresolved or mismatched configVersion keeps replay off", async () => {
+  for (const [what, doc] of [
+    ["no remote document", undefined],
+    ["mismatched remote version", { version: "v2", replay: { enabled: true } }],
+  ] as const) {
+    const w = world();
+    w.rt.setSessionState({ ...(w.rt.session.current() as SessionState), configVersion: "v1" });
+    w.rt.document = doc;
+    const l = manualLoader(w);
+    const stop = replayWith(l.deps).start(w.rt);
+    assert.equal(l.loads(), 0, `${what}: recorder must not load`);
+    assert.equal(w.rec.starts, 0, `${what}: recorder must not start`);
+    stop();
+  }
+
+  const w = world();
+  w.rt.setSessionState({ ...(w.rt.session.current() as SessionState), configVersion: "v1" });
+  w.rt.document = { version: "v1", replay: { enabled: true } };
+  const l = manualLoader(w);
+  const stop = replayWith(l.deps).start(w.rt);
+  assert.equal(l.loads(), 1, "matching remote version loads recorder");
+  l.resolve();
+  await tick();
+  assert.equal(w.rec.starts, 1, "matching remote version starts recorder");
+  stop();
+});

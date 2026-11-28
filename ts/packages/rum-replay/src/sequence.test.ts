@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFakeStorage } from "../../rum/src/test-support/fake-storage.ts";
-import { allocateSegment, clearSequence, type LockManagerLike, SEQUENCE_KEY } from "./sequence.ts";
+import {
+  allocateSegment,
+  clearSequence,
+  type LockManagerLike,
+  MAX_TRACKED_SESSIONS,
+  SEQUENCE_KEY,
+} from "./sequence.ts";
 
 /** A lock manager that runs callbacks one at a time, as navigator.locks does for one name. */
 function serialLocks(): LockManagerLike & { readonly names: string[] } {
@@ -26,7 +32,12 @@ test("indexes start at 0 and increase per session", async () => {
     [0, 1],
   );
   assert.equal(await allocateSegment("s2", storage, locks), 0);
-  assert.deepEqual(JSON.parse(storage.getItem(SEQUENCE_KEY) ?? ""), { session: "s2", next: 1 });
+  assert.deepEqual(JSON.parse(storage.getItem(SEQUENCE_KEY) ?? ""), {
+    sessions: [
+      ["s1", 2],
+      ["s2", 1],
+    ],
+  });
   assert.deepEqual(new Set(locks.names), new Set(["libo11y.rum.replay.seq"]));
 });
 
@@ -125,7 +136,7 @@ test("mid-session storage failure and recovery never reuses a segment index", as
   for (let i = 0; i < 2; i++) got.push(await allocateSegment("s1", storage, locks));
 
   assert.deepEqual(got, [0, 1, 2, 3, 4, 5, 6]);
-  assert.deepEqual(JSON.parse(backing.getItem(SEQUENCE_KEY) ?? ""), { session: "s1", next: 7 });
+  assert.deepEqual(JSON.parse(backing.getItem(SEQUENCE_KEY) ?? ""), { sessions: [["s1", 7]] });
 
   // Also check when storage already holds a counter from another tab and the first write fails.
   const shared = createFakeStorage();
@@ -144,4 +155,80 @@ test("mid-session storage failure and recovery never reuses a segment index", as
   failSharedWrites = false;
   sharedGot.push(await allocateSegment("s2", sharedStorage, locks));
   assert.deepEqual(sharedGot, [3, 4, 5]);
+});
+
+test("interleaved sessions keep independent counters with working and throwing storage", async () => {
+  const storage = createFakeStorage();
+  const locks = serialLocks();
+  assert.deepEqual(
+    [
+      await allocateSegment("sA", storage, locks),
+      await allocateSegment("sB", storage, locks),
+      await allocateSegment("sA", storage, locks),
+      await allocateSegment("sB", storage, locks),
+    ],
+    [0, 0, 1, 1],
+  );
+
+  const throwing = {
+    getItem: (): string | null => {
+      throw new Error("denied");
+    },
+    setItem: (): void => {
+      throw new Error("denied");
+    },
+  };
+  assert.deepEqual(
+    [
+      await allocateSegment("sA", throwing, locks),
+      await allocateSegment("sB", throwing, locks),
+      await allocateSegment("sA", throwing, locks),
+      await allocateSegment("sB", throwing, locks),
+    ],
+    [0, 0, 1, 1],
+  );
+});
+
+test("stored session counters stay bounded when many distinct sessions allocate", async () => {
+  const storage = createFakeStorage();
+  const locks = serialLocks();
+  const total = MAX_TRACKED_SESSIONS + 8;
+  for (let i = 0; i < total; i++) {
+    assert.equal(await allocateSegment(`s-${i}`, storage, locks), 0);
+  }
+  const stored = JSON.parse(storage.getItem(SEQUENCE_KEY) ?? "") as { sessions?: unknown };
+  assert.ok(Array.isArray(stored.sessions));
+  assert.equal(stored.sessions.length, MAX_TRACKED_SESSIONS);
+  // Most recent sessions are retained and continue at 1.
+  assert.equal(await allocateSegment(`s-${total - 1}`, storage, locks), 1);
+  assert.equal(await allocateSegment(`s-${total - MAX_TRACKED_SESSIONS}`, storage, locks), 1);
+});
+
+test("mid-session write failure preserves high-water marks for multiple interleaved sessions", async () => {
+  const backing = createFakeStorage();
+  let failWrites = false;
+  const storage = {
+    getItem: (k: string): string | null => backing.getItem(k),
+    setItem: (k: string, v: string): void => {
+      if (failWrites) throw new Error("quota exceeded");
+      backing.setItem(k, v);
+    },
+  };
+  const locks = serialLocks();
+  assert.equal(await allocateSegment("sA", storage, locks), 0);
+  assert.equal(await allocateSegment("sB", storage, locks), 0);
+  failWrites = true;
+  assert.equal(await allocateSegment("sA", storage, locks), 1);
+  assert.equal(await allocateSegment("sB", storage, locks), 1);
+  failWrites = false;
+  assert.equal(await allocateSegment("sB", storage, locks), 2);
+  assert.equal(await allocateSegment("sA", storage, locks), 2);
+});
+
+test("legacy single-session storage format is still read and upgraded", async () => {
+  const storage = createFakeStorage();
+  const locks = serialLocks();
+  storage.setItem(SEQUENCE_KEY, JSON.stringify({ session: "s1", next: 4 }));
+  assert.equal(await allocateSegment("s1", storage, locks), 4);
+  assert.deepEqual(JSON.parse(storage.getItem(SEQUENCE_KEY) ?? ""), { sessions: [["s1", 5]] });
 });

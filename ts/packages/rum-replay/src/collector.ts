@@ -242,11 +242,9 @@ export function replayWith(deps: ReplayDeps | (() => ReplayDeps), options: Repla
       const begin = (session: SessionState | undefined): void => {
         stopRecording(false);
         if (loadFailed || session === undefined || !rt.gate.recording()) return;
-        const s = clampReplay(
-          code,
-          resolved.limits,
-          parseReplayRemote(rt.remoteDocument()?.replay, d.validSelector),
-        );
+        const remoteDoc = rt.remoteDocument();
+        if (session.configVersion !== undefined && remoteDoc?.version !== session.configVersion) return;
+        const s = clampReplay(code, resolved.limits, parseReplayRemote(remoteDoc?.replay, d.validSelector));
         if (!s.enabled || fnv1a32(`replay:${session.id}`) / 2 ** 32 >= s.sampleRate) return;
         if (!session.sampled && !s.onRetain) return;
         const loading = d.loadRecorder();
