@@ -387,32 +387,25 @@ public class O11yAutoConfiguration {
         }
     }
 
-    /** One context's {@link O11yLogbackAppender} on the Logback root logger. */
+    /**
+     * One context's {@link O11yLogbackAppender} on the Logback root logger, installed through
+     * {@link O11yLogbackAppender#install(Telemetry)}. While libo11y's console is enabled that
+     * detaches the root logger's console appenders, which would print every SLF4J line a second
+     * time unclassified, and closing the last such installation restores them.
+     */
     static final class LogbackAppenderRegistration implements SmartLifecycle, DisposableBean {
-        private final ch.qos.logback.classic.@Nullable Logger root;
         private final @Nullable O11yLogbackAppender appender;
-        private final AtomicBoolean attached = new AtomicBoolean(false);
+        private final AtomicBoolean attached;
 
         LogbackAppenderRegistration(Telemetry telemetry) {
-            if (org.slf4j.LoggerFactory.getILoggerFactory() instanceof ch.qos.logback.classic.LoggerContext lc) {
-                this.root = lc.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
-                this.appender = new O11yLogbackAppender(telemetry);
-                this.appender.setContext(lc);
-                this.appender.start();
-                this.root.addAppender(this.appender);
-                this.attached.set(true);
-            } else {
-                this.root = null;
-                this.appender = null;
-            }
+            this.appender = O11yLogbackAppender.install(telemetry);
+            this.attached = new AtomicBoolean(appender != null);
         }
 
         private void detach() {
-            ch.qos.logback.classic.Logger r = root;
             O11yLogbackAppender a = appender;
-            if (r != null && a != null && attached.compareAndSet(true, false)) {
-                r.detachAppender(a);
-                a.stop();
+            if (a != null && attached.compareAndSet(true, false)) {
+                a.close();
             }
         }
 

@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.core.Appender;
+import ch.qos.logback.core.ConsoleAppender;
 import ing.o11y.libo11y.O11y;
 import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
@@ -140,6 +141,57 @@ class StarterLifecycleTest {
                             .toString(StandardCharsets.UTF_8)
                             .contains("console check"));
                 });
+    }
+
+    private static List<Appender<ch.qos.logback.classic.spi.ILoggingEvent>> rootConsoles() {
+        List<Appender<ch.qos.logback.classic.spi.ILoggingEvent>> consoles = new ArrayList<>();
+        for (Iterator<Appender<ch.qos.logback.classic.spi.ILoggingEvent>> it = root().iteratorForAppenders();
+                it.hasNext(); ) {
+            Appender<ch.qos.logback.classic.spi.ILoggingEvent> a = it.next();
+            if (a instanceof ConsoleAppender<?>) {
+                consoles.add(a);
+            }
+        }
+        return consoles;
+    }
+
+    /** Attaches a console appender to the root logger, as Boot's default logging does. */
+    private static ConsoleAppender<ch.qos.logback.classic.spi.ILoggingEvent> attachBootConsole() {
+        ConsoleAppender<ch.qos.logback.classic.spi.ILoggingEvent> console = new ConsoleAppender<>();
+        console.setName("boot-console");
+        console.setContext((LoggerContext) LoggerFactory.getILoggerFactory());
+        console.setEncoder(new ch.qos.logback.classic.encoder.PatternLayoutEncoder());
+        console.start();
+        root().addAppender(console);
+        return console;
+    }
+
+    @Test
+    void enabledConsoleReplacesTheRootConsoleAndRestoresIt() {
+        ConsoleAppender<ch.qos.logback.classic.spi.ILoggingEvent> boot = attachBootConsole();
+        try {
+            List<Appender<ch.qos.logback.classic.spi.ILoggingEvent>> before = rootConsoles();
+            assertTrue(before.contains(boot));
+            ApplicationContextRunner consoleOn =
+                    runner.withUserConfiguration(Capture.class).withPropertyValues("libo11y.console-enabled=true");
+            consoleOn.run(first -> {
+                assertNull(first.getStartupFailure());
+                assertEquals(List.of(), rootConsoles(), "the root console would print every SLF4J line twice");
+                consoleOn.run(second -> assertEquals(List.of(), rootConsoles()));
+                assertEquals(List.of(), rootConsoles(), "the first context still owns the console");
+
+                LoggerFactory.getLogger("lifecycle.console").info("printed once");
+                String console = first.getBean(Capture.class).console.toString(StandardCharsets.UTF_8);
+                assertEquals(
+                        1,
+                        console.lines().filter(l -> l.contains("printed once")).count(),
+                        console);
+            });
+            assertEquals(before, rootConsoles(), "closing the last context must restore the root console");
+        } finally {
+            root().detachAppender(boot);
+            boot.stop();
+        }
     }
 
     @Test
