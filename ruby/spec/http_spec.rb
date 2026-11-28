@@ -584,6 +584,20 @@ RSpec.describe "The path of a Rack request" do
       expect(summary.attributes["url.path"]).to eq("/users/café")
     end
   end
+
+  it "is valid UTF-8 when the server gives binary bytes that do not decode" do
+    Libo11y::Testing.start_recorder do |rec|
+      app = Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry, canonical_line: true)
+      app.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/\xFF%zz".b)
+      app.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/caf%C3%A9/\xFF".b)
+
+      paths = rec.spans.map { |span| span.attributes["url.path"] }
+      expect(paths).to eq(["/�%zz", "/café/�"])
+      expect(paths.map(&:encoding).uniq).to eq([Encoding::UTF_8])
+      summaries = rec.logs.select { |record| record.event_name == Libo11y::Spec::EVENT_REQUEST_SUMMARY }
+      expect(summaries.map { |record| record.attributes["url.path"] }).to eq(paths)
+    end
+  end
 end
 
 RSpec.describe "The canonical line of a Rack request" do

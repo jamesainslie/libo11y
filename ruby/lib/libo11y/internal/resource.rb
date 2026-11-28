@@ -121,6 +121,10 @@ module Libo11y
         text.empty? ? nil : text
       end
 
+      def build_version(build_info)
+        build_value(build_info, "version") || build_value(build_info, "service.version")
+      end
+
       # Composes, validates and classifies the resource. Precedence, lowest to
       # highest: what libo11y detects and the build info, then the
       # environment (OTEL_RESOURCE_ATTRIBUTES, then OTEL_SERVICE_NAME), then
@@ -145,7 +149,9 @@ module Libo11y
           text = option.to_s.strip
           attrs[key] = text unless text.empty?
         end
-        attrs["service.version"] ||= build_value(build_info, "version") || build_value(build_info, "service.version")
+        # A blank version, from the environment or resource_attributes, is
+        # no version, so the build info still gives one.
+        attrs["service.version"] = build_version(build_info) if attrs["service.version"].to_s.strip.empty?
 
         enforce_identity(attrs, options, recorder)
 

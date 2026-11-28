@@ -370,10 +370,15 @@ module Libo11y
 
       def decode_path(raw)
         # Bytes that are not UTF-8 are replaced: one such attribute value
-        # fails a whole OTLP export.
-        URI.decode_www_form_component(raw.gsub("+", "%2B")).scrub
+        # fails a whole OTLP export. A server gives the path as binary, in
+        # which no byte is invalid, so it is read as UTF-8 first.
+        as_utf8(URI.decode_www_form_component(raw.gsub("+", "%2B")))
       rescue ArgumentError
-        raw.scrub
+        as_utf8(raw)
+      end
+
+      def as_utf8(text)
+        text.dup.force_encoding(Encoding::UTF_8).scrub
       end
 
       def request_headers(env)
@@ -401,7 +406,7 @@ module Libo11y
 
       def tracer
         provider = @telemetry ? @telemetry.tracer_provider : OpenTelemetry.tracer_provider
-        provider.tracer(SCOPE_NAME, Libo11y::VERSION)
+        provider.tracer(name: SCOPE_NAME, version: Libo11y::VERSION)
       end
 
       def duration

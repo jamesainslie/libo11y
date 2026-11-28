@@ -49,26 +49,52 @@ module Libo11y
         build_traces
         build_metrics
         build_logs
+        warn_of_refused_limits
         warn_of_cut_tokens
         self
       end
 
-      # The SDK cuts every attribute value to the length limit, after libo11y
-      # has classified it. Under PIIMode::HASH a limit below a token's length
-      # cuts the tokens on OTLP, so they no longer equal the ones on the
-      # console. The limit is the operator's, so libo11y says so and applies it.
+      # Says which limit variables of the env hold a value the OpenTelemetry
+      # Ruby SDK refuses, and what applies in their place. Go and Python
+      # apply a value length limit under 32. The Ruby SDK accepts none, so
+      # Ruby applies no limit there.
+      def warn_of_refused_limits
+        return if @disabled
+
+        Env.refused_limits(@env).each do |name, value, kind|
+          effect = if kind == :length
+                     "a value length limit (the least is #{Env::MIN_VALUE_LENGTH}), so no limit applies"
+                   else
+                     "a count limit, so the default of 128 applies"
+                   end
+          OpenTelemetry.logger.warn("libo11y: #{name} is #{value.inspect}, which the OpenTelemetry Ruby SDK does not accept as #{effect}")
+        end
+      end
+
+      # Says what a value length limit does to the tokens of PIIMode::HASH.
+      # The limit is the operator's, so libo11y says so and applies it.
+      #
+      # A log record is classified before the SDK cuts its values, so a
+      # limit under a token's length cuts the tokens. A span is classified
+      # when it is exported, as in Go, after the SDK has cut its values. A
+      # span value longer than the limit therefore gets a whole token of
+      # what the SDK left of it, which is not the token a log record or the
+      # console carries for the value.
       def warn_of_cut_tokens
         return if @disabled || @policy.pii_mode != PIIMode::HASH
 
-        { "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT" => Env.span_limits(@env).attribute_length_limit,
-          "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => Env.log_record_limits(@env).attribute_length_limit }.each do |variable, limit|
-          next if limit.nil? || limit >= PII::TOKEN_LENGTH
-
-          OpenTelemetry.logger.warn(
-            "libo11y: the limit of #{variable} is #{limit}, under the #{PII::TOKEN_LENGTH} characters of a PII token, " \
-            "so the SDK cuts the tokens of pii_mode hash"
-          )
+        log = Env.length_limit_source(@env, Env::LOG_RECORD_LIMIT_VARIABLES.fetch(:attribute_length_limit))
+        spans = Env::SPAN_LIMIT_VARIABLES.values_at(:attribute_length_limit, :event_attribute_length_limit)
+                                         .filter_map { |names| Env.length_limit_source(@env, names) }.uniq
+        warnings = spans.map do |name, limit|
+          "#{name} is #{limit}, and the SDK cuts a longer span value before libo11y hashes it, " \
+            "so under pii_mode hash its token is not the one a log record carries for the same value"
         end
+        if log && log.last < PII::TOKEN_LENGTH
+          warnings << "#{log.first} is #{log.last}, under the #{PII::TOKEN_LENGTH} characters of a PII token, " \
+                      "so the SDK cuts the tokens of pii_mode hash on log records"
+        end
+        warnings.each { |text| OpenTelemetry.logger.warn("libo11y: #{text}") }
       end
 
       def runtime_metrics?

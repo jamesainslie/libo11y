@@ -93,6 +93,44 @@ RSpec.describe "The public API's edges" do
     # Rack is the name the ecosystem gives a gem's Rack integration.
     expect(hidden - [:Rack]).to be_empty
   end
+  describe "Telemetry#tracer" do
+    it "takes the version and the scope attributes as keywords, as #meter does, and the version by position still" do
+      Libo11y::Testing.start_recorder do |rec|
+        rec.telemetry.tracer("billing", version: "2.1.0", attributes: { "team" => "payments" }).in_span("a") { nil }
+        rec.telemetry.tracer("billing", "1.0.0").in_span("b") { nil }
+
+        scopes = rec.spans.map(&:instrumentation_scope)
+        expect(scopes.map { |scope| [scope.name, scope.version] }).to eq([["billing", "2.1.0"], ["billing", "1.0.0"]])
+        expect(scopes.first.attributes).to eq("team" => "payments")
+        expect(otel_log).to be_empty
+      end
+    end
+  end
+
+  describe "a processor added to the handle's providers after the shutdown" do
+    it "is refused with a warning, as the SDK's providers refuse it, and joins no group" do
+      part = Class.new do
+        def shutdown(**) = 0
+        def force_flush(**) = 0
+        def on_start(*) = nil
+        def on_finish(*) = nil
+        def on_emit(*) = nil
+      end
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                         span_processors: [part.new], log_processors: [part.new])
+      bare = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+      [tel, bare].each(&:shutdown)
+
+      [tel, bare].each do |handle|
+        handle.tracer_provider.add_span_processor(part.new)
+        handle.logger_provider.add_log_record_processor(part.new)
+      end
+
+      expect(otel_log.scan("add_span_processor after shutdown").length).to eq(2)
+      expect(otel_log.scan("add_log_record_processor after shutdown").length).to eq(2)
+    end
+  end
+
   describe Libo11y::Record do
     it "keeps the larger value under max, as Go's Record.Max does" do
       record = described_class.new

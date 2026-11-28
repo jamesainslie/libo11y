@@ -26,16 +26,72 @@ RSpec.describe "Option validation" do
 
     expect(status).to be_success, output
     expect(output.lines.last).to eq("0/1/many,7,true")
+    expect(output).to match(/OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT holds a value .* default of 128/)
+    expect(output).to match(/OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT holds a value .* which is no limit/)
   end
 
-  it "warns when a log attribute length limit would cut the PII tokens of hash mode" do
-    env = { "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "32", "OTEL_LOGS_EXPORTER" => "none", "OTEL_TRACES_EXPORTER" => "none",
-            "OTEL_METRICS_EXPORTER" => "none" }
-    init(env: env, pii_mode: :hash, pii_hash_key: "k" * 32).shutdown
-    expect(otel_log).to include("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "PII token")
+  describe "an attribute value length limit under pii_mode hash" do
+    let(:no_export) { { "OTEL_LOGS_EXPORTER" => "none", "OTEL_TRACES_EXPORTER" => "none", "OTEL_METRICS_EXPORTER" => "none" } }
 
-    init(env: env.merge("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "64"), pii_mode: :hash, pii_hash_key: "k" * 32).shutdown
-    expect(otel_log.scan("PII token").length).to eq(1)
+    def started(env, **)
+      init(env: no_export.merge(env), pii_mode: :hash, pii_hash_key: "k" * 32, **).shutdown
+      otel_log
+    end
+
+    it "warns that a log record limit under a token's length cuts the tokens" do
+      expect(started({ "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "32" }))
+        .to include("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT is 32", "cuts the tokens")
+
+      expect(started({ "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "64" }).scan("cuts the tokens").length).to eq(1)
+    end
+
+    it "warns that a span or span event limit gives a longer value a token no log record carries" do
+      log = started({ "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "64", "OTEL_EVENT_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "48" })
+
+      expect(log).to include("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT is 64", "OTEL_EVENT_ATTRIBUTE_VALUE_LENGTH_LIMIT is 48")
+      expect(log.scan("before libo11y hashes it").length).to eq(2)
+      expect(log).not_to include("cuts the tokens")
+    end
+
+    it "names the variable that was read, once for each effect" do
+      log = started({ "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "40" })
+
+      expect(log.scan("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT is 40").length).to eq(2)
+      expect(log).to include("cuts the tokens", "before libo11y hashes it")
+      expect(log).not_to include("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT")
+    end
+
+    it "says nothing under another pii_mode" do
+      init(env: no_export.merge("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "40")).shutdown
+
+      expect(otel_log).not_to include("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT")
+    end
+
+    it "hashes what the SDK left of a span value, which ends in the SDK's three dots" do
+      key = "k" * 32
+      value = "203.0.113.7, #{"198.51.100.20, " * 4}".strip
+      env = { "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "40" }
+      spans = OpenTelemetry::SDK::Trace::Export::InMemorySpanExporter.new
+      tel = init(env: no_export.merge(env), pii_mode: :hash, pii_hash_key: key, span_exporter: spans)
+      tel.tracer("t").in_span("work", attributes: { "host.ip" => value }) { nil }
+      tel.force_flush
+      got = spans.finished_spans.first.attributes["host.ip"]
+      tel.shutdown
+
+      expect(value.length).to be > 40
+      expect(got).to eq("hmac-sha256:#{OpenSSL::HMAC.hexdigest("SHA256", key, "#{value[0, 37]}...")[0, 32]}")
+    end
+  end
+
+  it "warns when a limit of the handle's env is one the SDK refuses, and says what applies in its place" do
+    env = { "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "16", "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT" => "0", "OTEL_SPAN_EVENT_COUNT_LIMIT" => "many",
+            "OTEL_SPAN_LINK_COUNT_LIMIT" => "7", "OTEL_LOGS_EXPORTER" => "none", "OTEL_TRACES_EXPORTER" => "none", "OTEL_METRICS_EXPORTER" => "none" }
+    init(env: env).shutdown
+
+    expect(otel_log).to include('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT is "16"', "so no limit applies")
+    expect(otel_log).to include('OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT is "0"', 'OTEL_SPAN_EVENT_COUNT_LIMIT is "many"',
+                                "so the default of 128 applies")
+    expect(otel_log).not_to include("OTEL_SPAN_LINK_COUNT_LIMIT")
   end
 
   it "loads libo11y/options by itself" do
@@ -291,6 +347,17 @@ RSpec.describe "Option validation" do
       tel = init(build_info: { "vcs_revision" => " ", "build_time" => "" })
       expect(tel.resource.attributes.keys).not_to include("vcs.ref.head.revision", Libo11y::Spec::ATTR_BUILD_TIME)
       tel.shutdown
+    end
+
+    it "gives the version when the environment or resource_attributes holds a blank one" do
+      build = { "version" => "9.9.9" }
+      by_option = init(version: nil, build_info: build, resource_attributes: { "service.version" => " " })
+      by_env = init(version: nil, build_info: build,
+                    env: { "OTEL_RESOURCE_ATTRIBUTES" => "service.version=", "OTEL_LOGS_EXPORTER" => "none", "OTEL_TRACES_EXPORTER" => "none",
+                           "OTEL_METRICS_EXPORTER" => "none" })
+
+      expect([by_option, by_env].map { |tel| tel.resource.attributes["service.version"] }).to eq(%w[9.9.9 9.9.9])
+      [by_option, by_env].each(&:shutdown)
     end
 
     it "writes build_modified as a boolean, and not at all for anything else" do

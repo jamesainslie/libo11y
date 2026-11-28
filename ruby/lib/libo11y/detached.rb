@@ -227,7 +227,7 @@ module Libo11y
 
       provider = telemetry ? telemetry.tracer_provider : OpenTelemetry.tracer_provider
       OpenTelemetry::Context.with_current(context) do
-        provider.tracer(tracer_name, Libo11y::VERSION).in_span(span_name, links: links, kind: kind, attributes: attributes, &)
+        provider.tracer(name: tracer_name, version: Libo11y::VERSION).in_span(span_name, links: links, kind: kind, attributes: attributes, &)
       end
     end
 

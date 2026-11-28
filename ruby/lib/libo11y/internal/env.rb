@@ -223,24 +223,57 @@ module Libo11y
       # defaults read the process environment when the SDK loads, so they are
       # never used.
       def span_limits(env_map)
-        general_count = "OTEL_ATTRIBUTE_COUNT_LIMIT"
-        general_length = "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"
-        OpenTelemetry::SDK::Trace::SpanLimits.new(
-          attribute_count_limit: count_limit(env_map, "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", general_count),
-          attribute_length_limit: length_limit(env_map, "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", general_length),
-          event_count_limit: count_limit(env_map, "OTEL_SPAN_EVENT_COUNT_LIMIT"),
-          link_count_limit: count_limit(env_map, "OTEL_SPAN_LINK_COUNT_LIMIT"),
-          event_attribute_count_limit: count_limit(env_map, "OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT"),
-          event_attribute_length_limit: length_limit(env_map, "OTEL_EVENT_ATTRIBUTE_VALUE_LENGTH_LIMIT", general_length),
-          link_attribute_count_limit: count_limit(env_map, "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT")
-        )
+        OpenTelemetry::SDK::Trace::SpanLimits.new(**limits(env_map, SPAN_LIMIT_VARIABLES))
       end
 
       def log_record_limits(env_map)
-        OpenTelemetry::SDK::Logs::LogRecordLimits.new(
-          attribute_count_limit: count_limit(env_map, "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
-          attribute_length_limit: length_limit(env_map, "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT")
-        )
+        OpenTelemetry::SDK::Logs::LogRecordLimits.new(**limits(env_map, LOG_RECORD_LIMIT_VARIABLES))
+      end
+
+      # The variables each limit is read from, the first that is set.
+      SPAN_LIMIT_VARIABLES = {
+        attribute_count_limit: %w[OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT OTEL_ATTRIBUTE_COUNT_LIMIT],
+        attribute_length_limit: %w[OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT],
+        event_count_limit: %w[OTEL_SPAN_EVENT_COUNT_LIMIT],
+        link_count_limit: %w[OTEL_SPAN_LINK_COUNT_LIMIT],
+        event_attribute_count_limit: %w[OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT],
+        event_attribute_length_limit: %w[OTEL_EVENT_ATTRIBUTE_VALUE_LENGTH_LIMIT OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT],
+        link_attribute_count_limit: %w[OTEL_LINK_ATTRIBUTE_COUNT_LIMIT]
+      }.freeze
+      LOG_RECORD_LIMIT_VARIABLES = {
+        attribute_count_limit: %w[OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT OTEL_ATTRIBUTE_COUNT_LIMIT],
+        attribute_length_limit: %w[OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT]
+      }.freeze
+      # The least value length limit the SDK accepts.
+      MIN_VALUE_LENGTH = 32
+
+      def limits(env_map, variables)
+        variables.to_h do |limit, names|
+          [limit, limit.end_with?("length_limit") ? length_limit(env_map, *names) : count_limit(env_map, *names)]
+        end
+      end
+
+      # The limit variables of env_map that hold a value the SDK refuses,
+      # each once: its name, its value, and :count or :length for the kind
+      # of limit, which says what applies in its place.
+      def refused_limits(env_map)
+        [SPAN_LIMIT_VARIABLES, LOG_RECORD_LIMIT_VARIABLES].flat_map(&:to_a).filter_map do |limit, names|
+          name = names.find { |candidate| value(env_map, candidate) }
+          next if name.nil?
+
+          length = limit.end_with?("length_limit")
+          number = Integer(value(env_map, name), 10, exception: false)
+          next if number && number >= (length ? MIN_VALUE_LENGTH : 1)
+
+          [name, value(env_map, name), length ? :length : :count]
+        end.uniq
+      end
+
+      # The variable a value length limit is read from and the limit, or
+      # nil when none applies.
+      def length_limit_source(env_map, names)
+        limit = length_limit(env_map, *names)
+        limit && [names.find { |candidate| value(env_map, candidate) }, limit]
       end
 
       # A count limit: the first of the named variables that is set, when
@@ -254,10 +287,11 @@ module Libo11y
         128
       end
 
-      # A value length limit, or nil for none. The SDK accepts 32 or more.
+      # A value length limit, or nil for none. The SDK accepts 32 or more,
+      # so a smaller limit is not applied, which Pipeline warns of.
       def length_limit(env_map, *names)
         length = Integer(value(env_map, *names) || "", 10)
-        length >= 32 ? length : nil
+        length >= MIN_VALUE_LENGTH ? length : nil
       rescue ArgumentError
         nil
       end

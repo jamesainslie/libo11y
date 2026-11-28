@@ -37,7 +37,8 @@ module Libo11y
           hidden.each { |name, value| ENV[name] = value }
         end
         hidden.each_key do |name|
-          OpenTelemetry.logger.warn("libo11y: #{name} holds a value the OpenTelemetry Ruby SDK does not accept, so the SDK's default applies")
+          default = COUNT_LIMIT.match?(name) ? "the SDK's default of 128 applies" : "the SDK's default applies, which is no limit"
+          OpenTelemetry.logger.warn("libo11y: #{name} holds a value the OpenTelemetry Ruby SDK does not accept, so #{default}")
         end
       end
 

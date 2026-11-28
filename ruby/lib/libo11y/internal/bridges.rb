@@ -436,6 +436,7 @@ module Libo11y
           @group_policy = policy
           @failures = failures
           @group = nil
+          @closed = false
           @group_lock = Mutex.new
         end
 
@@ -454,14 +455,24 @@ module Libo11y
           @group_lock.synchronize { @group_policy = @group_policy.silent }
         end
 
+        # A processor added after the shutdown is refused with a warning,
+        # as the SDK's provider refuses it: nothing would shut it down.
         def add_span_processor(processor)
           @group_lock.synchronize do
+            next OpenTelemetry.logger.warn("libo11y: add_span_processor after shutdown, the processor is not added") if @closed
+
             if @group.nil?
               @group = PolicySpanProcessor.new([], @group_policy, @failures)
               register(@group)
             end
             @group.add(processor)
           end
+          nil
+        end
+
+        def shutdown(timeout: nil)
+          @group_lock.synchronize { @closed = true }
+          super
         end
       end
 
@@ -478,6 +489,7 @@ module Libo11y
           super(**)
           @failures = failures
           @group = nil
+          @closed = false
           @group_lock = Mutex.new
         end
 
@@ -488,14 +500,24 @@ module Libo11y
           OpenTelemetry::SDK::Logs::LoggerProvider.instance_method(:add_log_record_processor).bind_call(self, processor)
         end
 
+        # A processor added after the shutdown is refused with a warning,
+        # as the SDK's provider refuses it.
         def add_log_record_processor(processor)
           @group_lock.synchronize do
+            next OpenTelemetry.logger.warn("libo11y: add_log_record_processor after shutdown, the processor is not added") if @closed
+
             if @group.nil?
               @group = IsolatedLogProcessors.new([], @failures)
               register(@group)
             end
             @group.add(processor)
           end
+          nil
+        end
+
+        def shutdown(timeout: nil)
+          @group_lock.synchronize { @closed = true }
+          super
         end
       end
 

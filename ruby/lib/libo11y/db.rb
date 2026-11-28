@@ -150,7 +150,7 @@ module Libo11y
 
       def tracer
         provider = @telemetry ? @telemetry.tracer_provider : OpenTelemetry.tracer_provider
-        provider.tracer(SCOPE_NAME, Libo11y::VERSION)
+        provider.tracer(name: SCOPE_NAME, version: Libo11y::VERSION)
       end
 
       def duration

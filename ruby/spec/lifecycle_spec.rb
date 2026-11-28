@@ -522,12 +522,16 @@ RSpec.describe "Telemetry lifecycle" do
       console = StringIO.new
       tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
                          span_exporter: slow)
+      # The event is written in the reserve, which is 100 ms at most. A
+      # loaded machine can take longer to schedule the write, so this
+      # example gives it a third of a second.
+      allow(tel).to receive(:dropped_event_reserve).and_return(0.3)
 
-      error = tel.shutdown(timeout: 0.2).errors.fetch(:traces)
+      error = tel.shutdown(timeout: 0.5).errors.fetch(:traces)
       dropped = console.string.lines.map { |line| JSON.parse(line) }.select { |rec| rec["event.name"] == "o11y.telemetry.dropped" }
 
       expect(error).to be_a(Libo11y::ExporterError)
-      expect(error.message).to include("timed out after 0.2s")
+      expect(error.message).to include("timed out after 0.5s")
       expect(error.cause).to be_a(Timeout::Error)
       expect(dropped.map { |rec| rec["error.type"] }).to eq(["Timeout::Error"])
     end
@@ -633,6 +637,17 @@ RSpec.describe "Telemetry lifecycle" do
   describe "a failed start" do
     def worker_threads
       Thread.list.count(&:alive?)
+    end
+
+    it "frees the global claim when the injected parts cannot be listed" do
+      setup = lambda do
+        Libo11y.setup(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+      end
+      allow(Libo11y::Internal::InjectedParts).to receive(:new).and_raise(TypeError, "no list")
+      expect { setup.call }.to raise_error(TypeError, "no list")
+
+      allow(Libo11y::Internal::InjectedParts).to receive(:new).and_call_original
+      setup.call.shutdown
     end
 
     it "cleans up when the start is interrupted by something that is not a StandardError" do

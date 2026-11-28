@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Telemetry#tracer` takes `version:` and `attributes:` as keywords, as `Telemetry#meter` does and as the OpenTelemetry API now asks, and `#meter` takes `attributes:` too. The version as a second positional argument still works. 0.2.0 took keywords given to `tracer` for the version.
+- A span processor or a log record processor added to the handle's providers after the shutdown is refused with a warning, as the SDK's providers refuse it. It used to join a group that was already shut down, without a word.
 - `Telemetry#shutdown(timeout:)` holds to its deadline in every case. A caller that waits on a shutdown another thread started gets a report at its own deadline, with the error "shutdown is still in progress". Writing the `o11y.telemetry.dropped` events is bounded too, so a console or extra sink that blocks no longer holds shutdown open.
 - `Libo11y.shutdown_on_signals` gives `before_shutdown` and the shutdown one shared deadline. A callback that outlives it is left behind, and a callback that raises still gets the shutdown, then its error.
 - An OTLP endpoint that is not an absolute `http` or `https` URL with a host fails `setup` and `init` with `Libo11y::ExporterError`. The message names the variable and never the value. 0.2.0 let `URI::InvalidURIError` or an exporter's own error through.
@@ -16,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Rack::Middleware` matches `ignore_paths` as Go's `path.Match` does: `*` and `?` stop at a slash, `**` has no recursive meaning, and a malformed pattern matches nothing. 0.2.0 used `File.fnmatch`, whose `**` and escapes differ.
 - `DB::Client` records no `db.query.text` for a statement it cannot read with certainty, as `go/o11ysql` now does: a backslash before a quote in a plain PostgreSQL or MySQL string, whose end depends on `standard_conforming_strings`, `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`, and a MySQL or MariaDB versioned comment. 0.2.0 chose one reading, and under the other a part of a value stayed in the text. The operation and table are still recorded. A list of tables with aliases names no single table, and SQLite's `[name]` is read as a table name.
 - `OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE` turns certificate verification off only when it is `true`. In 0.2.0 any value turned it off, `false` included, as in the upstream trace and metric exporters.
-- A shutdown writes the `o11y.telemetry.dropped` events inside its deadline. The providers get the time less a reserve of at most 50 ms. 0.2.0 could run 50 ms past the deadline.
+- A shutdown writes the `o11y.telemetry.dropped` events inside its deadline. The providers get the time less a reserve of at most 100 ms, as in Go. 0.2.0 could run 50 ms past the deadline.
 - `Rack::Middleware` with `public_endpoint: true` keeps the caller's baggage beside the new trace and the link, as the Go and Python middleware do. 0.2.0 dropped the whole inbound context.
 - An invalid `pii_mode` and a `pii_hash_key` that is not a String raise `ArgumentError`, as other bad options do. 0.2.0 raised `Libo11y::Error` for the first and `NoMethodError` for the second.
 - A client certificate or key file that cannot be read or parsed fails `setup` and `init` with `Libo11y::ExporterError` that names the signal. 0.2.0 let `Errno::ENOENT` or an OpenSSL error through.
@@ -52,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `url.path` is valid UTF-8 for a path that does not percent-decode when the server gives it as binary, which Rack servers do. The bytes that are not UTF-8 were kept, and one such value fails a whole OTLP export.
+- A blank `service.version` in `OTEL_RESOURCE_ATTRIBUTES` or `resource_attributes` no longer keeps the build info from giving the version.
+- A global `setup` that fails while it lists the injected parts frees the global claim.
 - `Telemetry#inspect`, `Options#inspect` and the sensitivity policy's `inspect` printed the `pii_hash_key`. They now print the effective-config line, the options with the key filtered, and the PII mode.
 - An injected span processor could read the unredacted span: 0.2.0 handed it a view that kept the SDK span reachable. It now gets a finished span that holds the classified data only. With several injected processors each violation is counted once, where 0.2.0 counted it once per processor.
 - A meter taken from `OpenTelemetry.meter_provider` before `Libo11y.setup` raised `ArgumentError` on its first instrument after setup, because the wrapped meter did not take the options the OpenTelemetry API passes on. A `setup` that fails while it installs the globals now puts back the ones it had replaced.
@@ -114,7 +119,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed start no longer waits for an injected part that ignores its shutdown timeout. A processor listed twice in the options is registered once.
 - `add_view` on the handle's meter provider with a `nil` name is checked as the SDK reads it, as a view that selects by its other fields. A view of another kind may be added for a name in `histogram_buckets`.
 - The canonical line of a Rack request carries `http.request.method_original` when the method was not a standard one, as the Go and Python summaries do.
-- Under `PIIMode::HASH` a value length limit below the 44 characters of a token cuts the tokens on OTLP. libo11y warns of it at the start.
 - `container.id` was not detected under cgroup v2 with a cgroup namespace, which is what current Docker, containerd, Podman and Kubernetes run, and a run of 64 hex digits anywhere in a cgroup line was taken for one. The cgroup path is read segment by segment, and the mount of `/etc/hostname` in `/proc/self/mountinfo` is read when the cgroup file names no container, as the Python implementation does.
 - A span exporter whose shutdown or flush raises no longer keeps the injected span processors from being shut down.
 - A Rack response with no body, or one whose connection the application hijacks, ends the request when the application returns. The middleware wrapped it and waited for a close that never comes. A wrapped body no longer answers `to_str`.
@@ -134,6 +138,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A warning at the start for each limit variable that holds a value the OpenTelemetry Ruby SDK refuses, which says what applies in its place: the default of 128 for a count limit, and no limit for a value length limit under 32. The warning the gem writes when it loads names the same effect.
+- A warning at the start under `PIIMode::HASH` for a value length limit that changes the tokens. A log record limit under the 44 characters of a token cuts the tokens. A span or span event limit gives a longer value a token of what the SDK left of it, which no log record carries. The warning names the variable that was read.
 - `Record#max` keeps the larger of the value under a key and a new one, by the rule of Go's `Record.Max`: a Float under the key that is at least as large stays, and anything else under the key is replaced. NaN is ignored.
 - A "Wide events" section in the README shows `Libo11y.start_record`, `Record#set`, `add`, `max` and `emit_event`, and the record of a Rack request.
 - Every option is documented: in YARD on `Libo11y::Options` and in an "Options" table in the README, with its type, its default and the error it raises.

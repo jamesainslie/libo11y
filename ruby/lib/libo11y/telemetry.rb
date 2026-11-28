@@ -60,12 +60,26 @@ module Libo11y
       @shutdown_in_progress = false
     end
 
-    def tracer(name, version = nil)
-      @tracer_provider.tracer(name, version)
+    # A tracer of the handle's tracer provider.
+    #
+    # @param name [String] the instrumentation scope's name
+    # @param positional_version [String, nil] the scope's version as 0.2.0
+    #   took it. `version:` wins when both are given.
+    # @param version [String, nil] the scope's version
+    # @param attributes [Hash, nil] the scope's attributes, which the
+    #   sensitivity policy does not classify
+    def tracer(name, positional_version = nil, version: nil, attributes: nil)
+      @tracer_provider.tracer(name: name, version: version || positional_version, attributes: attributes)
     end
 
-    def meter(name, version: nil)
-      @meter_provider.meter(name, version: version)
+    # A meter of the handle's meter provider.
+    #
+    # @param name [String] the instrumentation scope's name
+    # @param version [String, nil] the scope's version
+    # @param attributes [Hash, nil] the scope's attributes, which the
+    #   sensitivity policy does not classify
+    def meter(name, version: nil, attributes: nil)
+      @meter_provider.meter(name, version: version, attributes: attributes)
     end
 
     # The resolved configuration as one line of key=value pairs: the
@@ -182,10 +196,10 @@ module Libo11y
     private
 
     SIGNALS = %i[logs metrics traces].freeze
-    # The part of a shutdown's time kept back for writing the
-    # o11y.telemetry.dropped events, in seconds. It is at most a quarter of
-    # the time that is left.
-    DROPPED_EVENT_RESERVE = 0.05
+    # The most a shutdown keeps back of its time for writing the
+    # o11y.telemetry.dropped events, in seconds: the 100 ms of Go's
+    # shutdownReserve.
+    DROPPED_EVENT_RESERVE = 0.1
     private_constant :SIGNALS, :DROPPED_EVENT_RESERVE
 
     def monotonic
@@ -198,7 +212,7 @@ module Libo11y
     # secs when Libo11y.shutdown_on_signals has spent some on before_shutdown.
     def run_shutdown(secs, deadline)
       remaining = [deadline - monotonic, 0.0].max
-      reserve = [DROPPED_EVENT_RESERVE, remaining / 4.0].min
+      reserve = dropped_event_reserve(remaining)
       budget = [remaining - reserve, 0.001].max
       left = -> { [deadline - reserve - monotonic, 0.001].max }
       errors = each_signal("shutdown", secs, deadline - reserve) do |provider, signal|
@@ -214,6 +228,12 @@ module Libo11y
       report_dropped(errors, deadline)
       @on_global_shutdown&.call if @is_global
       ShutdownReport.new(traces_error: errors[:traces], metrics_error: errors[:metrics], logs_error: errors[:logs])
+    end
+
+    # The time kept back for the dropped events: at most a quarter of what
+    # is left of the shutdown's time.
+    def dropped_event_reserve(remaining)
+      [DROPPED_EVENT_RESERVE, remaining / 4.0].min
     end
 
     # Writes one o11y.telemetry.dropped event per failed signal. The OTLP log
@@ -322,12 +342,13 @@ module Libo11y
       def build(options_or_nil = nil, is_global:, **)
         opts = Options.merge(options_or_nil, **)
 
-        # Claimed before anything is built, so a second caller fails at once
-        # and builds nothing.
-        claim_global! if is_global
         built = []
         injected = Internal::InjectedParts.new(opts)
         started = false
+        # Claimed before anything is built, so a second caller fails at once
+        # and builds nothing. Nothing stands between the claim and the
+        # begin, so whatever raises after the claim frees it.
+        claim_global! if is_global
         begin
           telemetry = construct(opts, is_global, built, injected)
           started = true
@@ -339,8 +360,6 @@ module Libo11y
         end
       end
 
-      # Stops the workers of every provider a failed start built, and frees
-      # the global claim.
       # How long a failed start waits for what it built to stop, in seconds.
       FAILED_START_CLEANUP = 1.5
       private_constant :FAILED_START_CLEANUP
@@ -349,7 +368,8 @@ module Libo11y
       # parts no provider had taken, each on its own thread, so that one
       # that blocks keeps none of the others from stopping. The start waits
       # for them briefly and no longer: a part that ignores its timeout
-      # must not hold up the error the caller is about to get.
+      # must not hold up the error the caller is about to get. Then it
+      # frees the global claim.
       def abandon(built, injected, is_global)
         stops = built.map { |provider| -> { provider.shutdown(timeout: 1.0) } }
         stops << -> { injected.discard }
