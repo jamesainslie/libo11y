@@ -49,9 +49,14 @@ OpenTelemetry Ruby (`opentelemetry-sdk`, `opentelemetry-metrics-sdk`,
 by row. .NET (`dotnet/`, `dotnet/v0.1.0`)
 targets .NET 10 over `OpenTelemetry` 1.21.0 (`Activity`, `Meter`, `ILogger`),
 shipping `Libo11y.Spec`, `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db`,
-`Libo11y.Testing`, and `Libo11y.Cli`. Both pass the full shared
-`conformance/` suite (instance-id, endpoint-sanitize, PII hash, and all 46
-application registry cases).
+`Libo11y.Testing`, and `Libo11y.Cli`. Java (`java/`, `java/v0.1.0`) targets
+Java 21+ over OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer
+Tracing 1.8.0 and Spring Boot 4.2.0, shipping `libo11y-bom`, `libo11y-spec`,
+`libo11y`, `libo11y-micrometer`, `libo11y-spring-boot-starter`,
+`libo11y-test`, and `libo11y-cli`. The "Java status" section lists its
+capabilities row by row. All three pass the full shared `conformance/` suite
+(instance-id, endpoint-sanitize, PII hash, and all 46 application registry
+cases).
 
 The matrix describes the latest releases: `go/v0.4.0`, `ts/v0.4.0`,
 `zig/v0.1.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.1.0`.
@@ -271,6 +276,83 @@ a deliberately different form or leave a gap.
 | Fiber-local scopes | idiom | `Libo11y.force_emit`, `Libo11y.start_record` and `Libo11y::Rack.set_route` keep their state in `Thread.current[]`, which Ruby scopes to the fiber, as OpenTelemetry Ruby scopes its context. A new thread or fiber starts without them. Each takes a block, so its scope always closes |
 | Test receiver on WEBrick | idiom | `OtlpHttpReceiver` serves through WEBrick, which the gem does not depend on, so a production bundle carries no web server. A consumer adds `webrick` to its test group |
 
+## Java status
+
+The Java columns describe the `libo11y-*` Maven artifacts (`java/v0.1.0`) on
+Java 21 and later, built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0,
+Micrometer Tracing 1.8.0 and Spring Boot 4.2.0. The rows are the capabilities
+of the matrix above, in the same order.
+
+| Capability | Java status | Java form |
+|---|---|---|
+| Three OTLP signals (traces, metrics, logs) | full | all three on by default, over `http/protobuf` or, with `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`, over `grpc`. Any other protocol fails with `UNSUPPORTED_PROTOCOL` |
+| Explicit init returning an owned handle, typed init errors | full | `O11y.setup`/`O11y.init` -> `Telemetry`, an `AutoCloseable`. `O11yException.code()` names the failure (`ALREADY_SETUP`, `NO_SERVICE_NAME`, `NO_ENVIRONMENT`, `INVALID_ENVIRONMENT`, `PII_HASH_KEY`, `INVALID_APP_REGISTRY`, `CANARY_REJECTED`, `UNSUPPORTED_PROTOCOL`, `EXPORTER`, `INVALID_OPTION`, `INVALID_CARRIER`). A failed `setup` or `init` stops what it built and the parts the options injected |
+| Idempotent bounded shutdown, per-signal errors | full | `Telemetry.shutdown(Duration)` runs once, stops traces, metrics and logs on their own threads under one deadline (`shutdownTimeout`, 5 s default) and returns a `ShutdownReport` with one error per signal, failed exports included. A failed signal emits `o11y.telemetry.dropped` to the console and extra sinks. Later and concurrent callers get the same report, or timeouts once their own deadline passes. `close()` never throws |
+| One trace identity across logs/spans/wire | full | the structured logger reads the span of the current OpenTelemetry `Context` at emission, W3C injected on egress (`O11yHttpClient`, `O11yRestClientInterceptor`) and adopted on ingress (`O11yServletFilter`) |
+| Propagation independent of process globals | full | `init`-built handles propagate without globals, and the Spring starter uses `init` unless `libo11y.install-global=true`. `O11yServletFilter`, `O11yHttpClient`, `O11yRestClientInterceptor`, `O11yDataSource`, `Detached`, `Proc.injectFrame`/`extractFrame` and `O11yLogbackAppender` take a `Telemetry` |
+| W3C TraceContext + Baggage default propagator | full | composite, replaceable through the `propagators` option or `OTEL_PROPAGATORS` (`tracecontext`, `baggage`, `b3`, `b3multi`, `none`). The baggage egress filter still wraps a replacement |
+| Baggage egress filter | full | inject-only `BaggageEgressPropagator` around the configured propagators. It allows every key by default, and the `baggageEgressAllow` option takes a predicate (`libo11y.baggage-egress-allow` lists keys in the starter). A member's metadata is kept, and extraction is never altered |
+| Standard env interop (OTEL_*) | full | libo11y's own parser reads the process environment by default or a map given to `env`. Honors `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_*_EXPORTER` (`otlp`, `console`, `none`, and lists), `OTEL_EXPORTER_OTLP_*` (protocol, endpoint, headers, timeout, compression, TLS, metrics temporality, and per-signal forms), `OTEL_TRACES_SAMPLER` with `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_METRIC_EXPORT_*`, `OTEL_BSP_*`, `OTEL_BLRP_*`, the span, event, link and log record limit variables, and `OTEL_PROPAGATORS`. Code options win. No proprietary variables (see the Java-only rows) |
+| Hermetic mode independent of OTEL_* | full | `env(O11yEnv.HERMETIC)` or `hermetic()`: options and library defaults only, no variable read, and a signal with nothing injected is off. `libo11y.hermetic` in the starter |
+| Init canary (sink-verified startup) | full | `setup` forces `o11y.telemetry.configured` through the structured logger before it installs the global. A console write that fails or an extra sink that throws fails setup with `CANARY_REJECTED`. `init` runs no canary, so the starter runs it only with `libo11y.install-global=true` |
+| Effective-config line | full | the startup event's `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) and `Telemetry.effectiveConfig()` |
+| Always-emit mechanism for audit records | full | `ForceEmit.withForceEmit(context)` and the `ForceEmit.enable()` scope let records pass the logger's level on every sink. Events and wide records are always force-emitted |
+| Attribute replacer across all slog sinks | full | the `attrReplacer` option, applied by the structured logger on the console, OTLP and extra sinks before classification, so to Logback appender records too. Records from other bridges on `Telemetry.loggerProvider()` do not pass through it |
+| Capture-time redaction | idiom | `Redact.Secret`, `Redact.Masked`, and `@Redact.O11yRedact` on record components and fields (`MASK`, `REDACT`, `OMIT`, `CONFIDENTIAL`, `SECRET`), applied by `Redact.scrub` and the structured logger, with the strictest protection winning through nesting. `Secret` and `Masked` guard `toString()` and are not `Serializable`. A record's generated `toString()` still prints raw component values |
+| Middleware: HTTP server | full | `O11yServletFilter`, registered by the Spring Boot starter for Spring MVC: one `SERVER` span per request that ends when the response completes (async included), route-aware names from the MVC pattern, stable HTTP semconv, `http.server.request.duration` with exemplars, `libo11y.http.public-endpoint`, `ignore-paths`, `server-timing` (HTML responses) and `canonical-line` |
+| Middleware: HTTP client | full | `O11yHttpClient` over `java.net.http.HttpClient` (`send` and both `sendAsync` overloads) and `O11yRestClientInterceptor` for `RestClient` and `RestTemplate`. W3C injection, URL credentials removed from `url.full`, a propagate predicate, `peer.service`, and `http.client.request.duration` with exemplars |
+| Middleware: gRPC | planned | no gRPC instrumentation yet |
+| Middleware: alternative web framework | planned | the server middleware covers Spring MVC on the servlet stack. No Spring WebFlux or other framework instrumentation yet |
+| Middleware: Connect RPC | planned | no Connect RPC instrumentation yet |
+| Database client instrumentation | idiom | `O11yDataSource` wraps any JDBC `DataSource`: parent-gated client spans, `db.client.operation.duration` with exemplars, sanitized `db.query.text` for `postgresql`, `sqlite`, `mysql` and `mariadb` with a port of the lexer of `go/o11ysql`, and `addBatch` batches as one `BATCH` operation. The starter wraps each `DataSource` bean and keeps its type. No pool metrics |
+| Detached work (jobs, queues) | full | `Detached`: `Carrier` with Go's text form (at most 32 KiB, egress-filtered baggage, `INVALID_CARRIER` on bad text), `capture`, and `startLinked`, which starts a linked root span and merges the carrier's baggage |
+| Child-process and framed-socket propagation | full | `Proc`: `injectEnv`, `envEntries` and `extractEnv` for `TRACEPARENT`/`TRACESTATE` (never baggage), and `injectFrame`/`extractFrame` over maps |
+| Application attribute registry at runtime | full | `addAppRegistryFile` and `addAppRegistryYaml` (`libo11y.app-registries` in the starter): strict YAML parser and Go-compatible validator passing all 46 conformance cases, keys classified like spec keys on every signal. Sensitivity only, not cardinality |
+| Ignore lists for noise endpoints | full | `libo11y.http.ignore-paths` (default `/actuator/health`, `/actuator/health/*`, `/healthz`, `/readyz`), matched like Go `path.Match` against the decoded path within the application. A malformed pattern fails startup |
+| Resource: host/process detectors | full | telemetry SDK, `process.runtime.name`, `process.runtime.version` and `host.name`. Never the command line, the pid or `host.id` |
+| Resource: container detector | full | `container.id` from the first `/proc/self/cgroup` line that matches the OpenTelemetry Go detector's pattern. In this release it reads only that file, so it finds none on cgroup v2 (see the known defects) |
+| Resource: Kubernetes identity | idiom | via Downward API + `OTEL_RESOURCE_ATTRIBUTES`, as in Go |
+| Resource: build info | idiom | the `buildInfo` option takes an `O11yOptions.BuildInfo` (`version`, `vcsRevision`, `buildTime`, `buildModified`) for `service.version`, `vcs.ref.head.revision`, `o11y.build.time` and `o11y.build.modified`. Nothing is detected automatically. `buildInfoEnabled(false)` turns it off |
+| Runtime metrics | idiom | a collector with no dependency (`jvm.memory.used` and `jvm.memory.committed` by `jvm.memory.type` and `jvm.memory.pool.name`, `jvm.thread.count` by `jvm.thread.daemon`, and the `jvm.gc.duration` histogram by `jvm.gc.name` and `jvm.gc.action` where `com.sun.management` exists), on by default. `runtimeMetrics(false)` turns it off |
+| Histogram bucket control | full | the `histogramBuckets` and `addView` options |
+| Exemplars (metric-to-trace reconciliation) | full | on by default (trace-based) through the SDK. The `exemplarFilter` option + `OTEL_METRICS_EXEMPLAR_FILTER`. `O11yRecorder.exemplars()` and `assertTriangle` for consumer assertions |
+| Sampler configuration | full | `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` + the `sampler` option |
+| TLS for exporters | full | standard `OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` and `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` (and per-signal forms), passed to the OTLP/HTTP and OTLP/gRPC exporters |
+| Signal-driven shutdown helper | idiom | `Signals.shutdownOnSignals(telemetry, timeout, beforeShutdown)` registers a JVM shutdown hook, which runs on SIGINT, SIGTERM and normal exit. It gives `beforeShutdown` at most half of the budget (5 s default) and shuts the telemetry down with the rest |
+| Hermetic test harness | full | `O11yRecorder.start()` (always `HERMETIC`, built with `init`, touches no globals) and the JUnit 5 `O11yExtension`, with `assertConforms`, `assertCorrelated`, `assertTriangle` and span, log, metric, exemplar and console queries |
+| OTLP wire-level verification | full | `OtlpHttpReceiver`, an in-process OTLP/HTTP receiver that decodes protobuf, plain or gzip, into the `opentelemetry-proto` types, with `assertNoAttributeKey`, `assertNoAttributeValue` and `assertLogsCorrelated`. No gRPC receiver |
+| Centralized telemetry specification | full | the same registry generates `java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated` (`make spec-drift` checks it). `libo11y-cli` `registry check` matches the Go binary |
+| Tiered resource identity enforced at init | full | tier-0 required (`service.name`, closed-set `deployment.environment.name`, `0.0.0-unknown` fallback). `environment`, `serviceNamespace`, `addExtraEnvironment`, `strictIdentity(false)` |
+| service.instance.id derivation | full | the same derivation, proven by `conformance/vectors/instance-id.json` |
+| Single schema URL per resource | full | `Spec.SCHEMA_URL` on the composed resource, which all three providers share |
+| Sensitivity classification: one policy | full | one key-based policy per handle, generated table. Secrets dropped, PII dropped by default (`piiMode`), keyed HMAC tokens under `PiiMode.HASH` (`piiHashKey`, at least 32 bytes), `PiiMode.KEEP` leaves PII, proven by `conformance/vectors/pii-hash.json`. `o11y.schema.violations` self-metric |
+| Sensitivity: slog sinks | idiom | `StructuredLogger` classifies each record once and writes the same attributes to the console, OTLP and the extra sinks. The Logback appender writes through it. Nested maps and collections are walked with cycle detection, a depth of 16 and a 2048-node budget, failing closed |
+| Sensitivity: OTLP log processor | full | one policy processor in front of every log processor on the logger provider classifies each record from another bridge, through `Telemetry.loggerProvider()` or the global, before any injected processor sees it. Record bodies are not classified |
+| Sensitivity: span redaction | full | exporter wrapper redacts span, event and link attributes. Each violation counted once |
+| Sensitivity: span processor wrapping | full | an injected processor gets at `onEnd` a span whose `getAttributes`, `getAttribute` and `toSpanData` (attributes, events, links) are redacted. `onStart` sees the live span |
+| Sensitivity: resource classification | full | resource classified at construction. No environment shadowing is needed, because the providers get libo11y's resource and merge nothing from the environment |
+| Sensitivity: metric classification | idiom | a meter wrapper classifies the attributes of synchronous measurements and of observable instruments before the SDK records them, so every view stream and exemplar holds classified attributes. PII is dropped even under `PiiMode.HASH`. The SDK meter provider is not exposed, and `SensitivityMeterFilter` also strips Micrometer tags |
+| Event API and wide events | full | `Telemetry.event`, `O11yRecord.start`/`create`/`current` wide records, and `libo11y.http.canonical-line` on the servlet filter. An observation inside a record adds its key values to it |
+| Emit-time span validator | planned | as in Go |
+| Cross-language OTLP conformance (golden corpus) | planned | the shared vectors under `conformance/` cover the instance ID, the PII token, endpoint sanitizing and the application registry cases |
+| Log/span event deduplication | excluded | as in Go. The structured logger writes each record once per sink |
+| Config file layering (YAML/TOML) | excluded | as in Go, superseded by OTEL declarative config |
+| Metrics cardinality cap + gauge | planned | the SDK keeps its default cardinality limit, and libo11y exposes no option for it yet. A view added with `addView` can set one |
+
+## Java-only rows
+
+These rows record where Java, the upstream OpenTelemetry Java SDK, Micrometer,
+or Spring Boot shape a deliberately different form or leave a gap.
+
+| Capability | Java status | Java form and reason |
+|---|---|---|
+| Micrometer bridge | idiom | `O11yMeterRegistry` exports every Micrometer meter through the one OpenTelemetry meter provider: counters as monotonic sums, gauges as gauges, `Timer` and `DistributionSummary` as explicit-bucket histograms (service level objectives or percentile histogram buckets, else the semantic-convention seconds buckets), `FunctionTimer` and `LongTaskTimer` as sums, and any other meter as one instrument per measurement. Client-side percentiles are not exported |
+| Spring's own HTTP observations | idiom | while the starter instruments HTTP servers, an `ObservationPredicate` turns Spring's server request observations off, and while it instruments `RestClient` and `RestTemplate` it turns the client request observations off, so each request has one span. `libo11y.http.enabled=false` or `libo11y.http.client-enabled=false` hands a side back to Spring |
+| Starter without process globals | idiom | the starter builds its handle with `O11y.init`, so several application contexts can run in one JVM, as a cached Spring test suite does. `libo11y.install-global=true` uses `O11y.setup`, which installs the global and runs the canary, and only one context per JVM can do that |
+| Global that cannot be unset | idiom | `GlobalOpenTelemetry` has no supported way to unset it. The first successful `setup` registers a libo11y instance that delegates to the active handle, and after shutdown it keeps pointing at the shut-down handle until the next `setup`. Because a `GlobalOpenTelemetry.get()` call before setup installs a no-op global, `setup` then fails with `ALREADY_SETUP` |
+| Own environment parser | idiom | libo11y parses `OTEL_*` itself and does not use `opentelemetry-sdk-extension-autoconfigure`. Autoconfigure 1.68.0 always reads the system properties and `System.getenv()`, and its public builder can only add to them, so it cannot honour hermetic mode or an explicit `env` map. `-Dotel.*` system properties are therefore not read |
+| Logback console appenders | idiom | while libo11y's console output is on, `O11yLogbackAppender.install` detaches the root logger's `ConsoleAppender`s, which would print every event a second time unclassified, and the last installation to close restores them. The starter turns libo11y's console output off by default when it installs the appender |
+
 ## Policy-layer capabilities (out of scope for a generic library)
 
 | Policy capability | Generic mechanism in libo11y |
@@ -315,17 +397,15 @@ them on 2026-11-28, and the next .NET release fixes them.
   from libo11y's own instrumentation.
 - The `o11y.config.*` keys differ from the registered ones.
 
+`java/v0.1.0` has this known defect. It is tracked in
+[#184](https://github.com/jamesainslie/libo11y/issues/184) and is being fixed
+for the next Java release.
+
+- The container detector reads the container ID from `/proc/self/cgroup`
+  only. On a cgroup v2 host it reports no `container.id`, and on a host that
+  is not a container it can report a short wrong value, such as `3` taken from
+  a systemd session scope name.
+
 `ruby/v0.1.0` had several, which the first review of the Ruby implementation
 found and `ruby/v0.2.0` fixed. [`ruby/CHANGELOG.md`](../ruby/CHANGELOG.md)
 lists them.
-
-## Upcoming and planned clients
-
-Java (`java/`, unreleased, targeting `java/v0.1.0`) targets Java 21+ over
-OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer Tracing 1.8.0,
-and Spring Boot 4.2.0 (`libo11y-spec`, `libo11y`, `libo11y-micrometer`,
-`libo11y-spring-boot-starter`, `libo11y-test`, and `libo11y-cli`), passing the
-full shared `conformance/` suite (instance-id, endpoint-sanitize, PII hash, and
-all 46 application registry cases). When it ships its first tagged release, it
-gets its own status and form columns in the matrix above, against the same
-baseline.
