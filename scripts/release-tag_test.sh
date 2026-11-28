@@ -115,6 +115,30 @@ changelog=go/o11yrum/CHANGELOG.md
 EOF
 )" go/o11yrum/v0.2.0-rc.1
 
+expect_route "routes the go/o11ymcp module on its own version line" "$(
+	cat <<'EOF'
+kind=go
+dir=go/o11ymcp
+module=github.com/jamesainslie/libo11y/go/o11ymcp
+version=0.1.0
+prerelease=false
+lockstep=false
+changelog=go/o11ymcp/CHANGELOG.md
+EOF
+)" go/o11ymcp/v0.1.0
+
+expect_route "marks a go/o11ymcp prerelease" "$(
+	cat <<'EOF'
+kind=go
+dir=go/o11ymcp
+module=github.com/jamesainslie/libo11y/go/o11ymcp
+version=0.2.0-rc.1
+prerelease=true
+lockstep=false
+changelog=go/o11ymcp/CHANGELOG.md
+EOF
+)" go/o11ymcp/v0.2.0-rc.1
+
 expect_route "marks a go prerelease" "$(
 	cat <<'EOF'
 kind=go

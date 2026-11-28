@@ -4,7 +4,7 @@ OpenTelemetry instrumentation for [`sqlx`](https://crates.io/crates/sqlx) follow
 
 ## Features
 
-- Dialect-aware SQL query sanitizer (`sqltext`) supporting `postgresql`, `sqlite`, `mysql`, and `mariadb`, removing literals and comments and bounding `db.query.text` at 4096 bytes on a UTF-8 boundary.
+- Dialect-aware SQL query sanitizer (`sqltext`) supporting `postgresql`, `sqlite`, `mysql`, and `mariadb`, removing literals and comments, omitting `db.query.text` for statements it cannot lex unambiguously, and bounding `db.query.text` at 4096 bytes on a UTF-8 boundary.
 - Parented `SpanKind::Client` spans (only emitted under a valid active parent span by default, configurable via `DbConfig::with_record_unparented_spans`), with sanitized `db.query.text`, `db.system.name`, `db.operation.name`, `db.collection.name`, `db.namespace`, `server.address`, `server.port`, `db.response.status_code`, and `error.type` (never recording raw database error messages on span status).
 - `db.client.operation.duration` histogram in seconds recorded through `Sdk::meter` so exemplars attach to the statement span.
 - Connection pool observable metrics (`db.client.connection.count` by `idle`/`used` state and `db.client.connection.max`) bound to `Sdk::meter`.
@@ -35,12 +35,15 @@ let pool = O11yPool::with_config(raw_pool, &sdk, config);
 
 ## Limits of query text sanitizing
 
-The sanitizer follows each server's default lexical rules. It cannot see the server's settings, and some settings change what counts as a literal. Under them part of a value can be kept in `db.query.text`:
+The sanitizer follows each server's default lexical rules. It cannot see the server's settings or version, so it fails closed on any construct whose literal or comment boundaries depend on them: it removes the rest of the statement from that construct onward and the span omits `db.query.text`. The constructs that fail closed are:
 
-- PostgreSQL with `standard_conforming_strings` off, and MySQL with `NO_BACKSLASH_ESCAPES`, read a backslash in `'...'` the other way.
-- MySQL with `ANSI_QUOTES` reads `"..."` as an identifier, in which a backslash is an ordinary character.
+- An odd run of backslashes before a closing quote in a plain PostgreSQL `'...'` string, which `standard_conforming_strings=off` reads the other way. `E'...'` strings always use backslash escapes and stay safe.
+- An odd run of backslashes before a closing quote in a MySQL or MariaDB `'...'` or `"..."` string, which `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` read the other way.
+- A MySQL `/*! ... */` or MariaDB `/*M! ... */` versioned comment, whose body runs as SQL or is skipped as a comment depending on the server version.
+
+Spans for these statements keep `db.operation.name` and `db.collection.name` derived from the text before the construct. A few settings still change what counts as a literal without a construct the sanitizer can detect, and under them part of a value can be kept in `db.query.text`:
+
 - A MySQL connection in a multibyte character set such as GBK, SJIS, or Big5 can read a backslash byte as half of a character.
-- MySQL skips a `/*!NNNNN ... */` body when its own version is lower than `NNNNN`, and MySQL, unlike MariaDB, skips every `/*M! ... */` body. The sanitizer lexes both bodies as SQL, as MariaDB does.
 - For MySQL and MariaDB, the sanitizer removes a `/*+ ... */` optimizer hint as a comment that ends at the first `*/`, even inside a quoted hint argument.
 
 If a server runs with one of these settings, turn query text off:

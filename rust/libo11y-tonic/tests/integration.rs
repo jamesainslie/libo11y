@@ -12,7 +12,7 @@ use http::header::HeaderValue;
 use http::uri::PathAndQuery;
 use http::{HeaderMap, Request, Response, StatusCode};
 use http_body::{Body as HttpBody, Frame};
-use http_body_util::BodyExt as _;
+use http_body_util::BodyExt;
 use libo11y_test::Recorder;
 use opentelemetry::baggage::BaggageExt as _;
 use opentelemetry::trace::{
@@ -839,6 +839,7 @@ async fn tower_service_handles_trailers_and_custom_filters() {
         .oneshot(
             Request::builder()
                 .uri("/pkg.Svc/Slow")
+                .header("content-type", "application/grpc")
                 .body(())
                 .expect("req"),
         )
@@ -852,6 +853,7 @@ async fn tower_service_handles_trailers_and_custom_filters() {
         .oneshot(
             Request::builder()
                 .uri("/skip.Svc/Call")
+                .header("content-type", "application/grpc")
                 .body(())
                 .expect("req"),
         )
@@ -862,6 +864,7 @@ async fn tower_service_handles_trailers_and_custom_filters() {
         .oneshot(
             Request::builder()
                 .uri("/pkg.Svc/Quiet")
+                .header("content-type", "application/grpc")
                 .body(())
                 .expect("req"),
         )
@@ -939,6 +942,7 @@ async fn tower_service_handles_transport_errors_and_panics() {
             .oneshot(
                 Request::builder()
                     .uri("/pkg.Svc/Boom")
+                    .header("content-type", "application/grpc")
                     .body(())
                     .expect("req"),
             )
@@ -982,6 +986,7 @@ fn outer_catch_unwind_still_records_panic_and_fallback_port_does_not_mix_with_re
         panic_svc.call(
             Request::builder()
                 .uri("/pkg.Svc/Caught")
+                .header("content-type", "application/grpc")
                 .body(())
                 .expect("req"),
         ),
@@ -1089,6 +1094,7 @@ async fn truncated_http_200_without_grpc_status_reads_unknown() {
         .oneshot(
             Request::builder()
                 .uri("/pkg.Svc/Cut")
+                .header("content-type", "application/grpc")
                 .body(())
                 .expect("req"),
         )
@@ -1127,6 +1133,7 @@ async fn truncated_http_200_without_grpc_status_reads_unknown() {
         .oneshot(
             Request::builder()
                 .uri("/pkg.Svc/Whole")
+                .header("content-type", "application/grpc")
                 .body(())
                 .expect("req"),
         )
@@ -1201,9 +1208,11 @@ async fn unrouted_paths_collapse_to_other_on_unimplemented() {
         .filter(|s| s.span_kind == SpanKind::Server)
         .collect();
     assert_eq!(servers.len(), 4);
+    // Semconv 1.41.0 names the span after rpc.system.name and keeps the
+    // caller's method as rpc.method_original on the span alone.
     let others: Vec<_> = servers
         .iter()
-        .filter(|s| s.name.as_ref() == "_OTHER")
+        .filter(|s| s.name.as_ref() == "grpc")
         .collect();
     assert_eq!(
         others.len(),
@@ -1211,6 +1220,12 @@ async fn unrouted_paths_collapse_to_other_on_unimplemented() {
         "{:?}",
         servers.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
+    let mut originals: Vec<_> = others
+        .iter()
+        .map(|s| span_attr(s, "rpc.method_original").expect("rpc.method_original"))
+        .collect();
+    originals.sort();
+    assert_eq!(originals, ["scan.a1/X", "scan.b2/Y", "scan.c3/Z"]);
     for span in &others {
         assert_eq!(span_attr(span, "rpc.method").as_deref(), Some("_OTHER"));
         assert_eq!(
@@ -1229,6 +1244,7 @@ async fn unrouted_paths_collapse_to_other_on_unimplemented() {
             (Some(ECHO_METHOD.to_owned()), Some("OK".to_owned())),
         ]
     );
+    assert_no_metric_method_original(&rec);
     rec.assert_conforms();
 }
 
@@ -1340,4 +1356,294 @@ async fn body_errors_keep_the_status_they_carry() {
         span_attr(&span, "rpc.response.status_code").as_deref(),
         Some("CANCELLED")
     );
+}
+
+/// Returns the attribute keys of every latest data point of the histogram
+/// `name`.
+fn metric_attr_keys(rec: &Recorder, name: &str) -> Vec<Vec<String>> {
+    use libo11y::opentelemetry_proto::tonic::metrics::v1::metric::Data;
+
+    let mut latest = Vec::new();
+    for batch in rec.metrics() {
+        for rm in batch.resource_metrics {
+            for sm in rm.scope_metrics {
+                for m in sm.metrics {
+                    if m.name != name {
+                        continue;
+                    }
+                    let Some(Data::Histogram(hist)) = m.data else {
+                        continue;
+                    };
+                    latest = hist
+                        .data_points
+                        .into_iter()
+                        .map(|dp| dp.attributes.into_iter().map(|kv| kv.key).collect())
+                        .collect();
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// Asserts that no `rpc.server.call.duration` point carries
+/// `rpc.method_original`, which belongs on spans alone.
+fn assert_no_metric_method_original(rec: &Recorder) {
+    let points = metric_attr_keys(rec, "rpc.server.call.duration");
+    assert!(!points.is_empty(), "server duration recorded");
+    for keys in points {
+        assert!(
+            !keys.iter().any(|k| k == "rpc.method_original"),
+            "metric carries rpc.method_original: {keys:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_grpc_requests_collapse_to_other() {
+    let rec = Recorder::start("tonic-non-grpc");
+    // tonic's router answers a request without a gRPC content type with an
+    // HTTP error and no grpc-status, as this stand-in does.
+    let svc = ServiceBuilder::new()
+        .layer(ServerLayer::new(rec.sdk()))
+        .service_fn(|_req: Request<()>| async move {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+                    .body(http_body_util::Empty::<Bytes>::new())
+                    .expect("resp"),
+            )
+        });
+    for (path, content_type) in [
+        ("/x9a1b", Some("application/x-www-form-urlencoded")),
+        ("/wp-login.php", Some("text/html")),
+        ("/scan.d4/W", None),
+    ] {
+        let mut builder = Request::builder().method("POST").uri(path);
+        if let Some(ct) = content_type {
+            builder = builder.header("content-type", ct);
+        }
+        let resp = svc
+            .clone()
+            .oneshot(builder.body(()).expect("req"))
+            .await
+            .expect("ok");
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let _ = resp.into_body().collect().await.expect("collect");
+    }
+
+    let spans = rec.spans();
+    assert_eq!(spans.len(), 3);
+    let mut originals = Vec::new();
+    for span in &spans {
+        assert_eq!(span.name.as_ref(), "grpc");
+        assert_eq!(span_attr(span, "rpc.method").as_deref(), Some("_OTHER"));
+        originals.push(span_attr(span, "rpc.method_original").expect("original"));
+    }
+    originals.sort();
+    assert_eq!(originals, ["scan.d4/W", "wp-login.php", "x9a1b"]);
+    let points = metric_points(&rec, "rpc.server.call.duration");
+    assert!(
+        points
+            .iter()
+            .all(|(method, _)| method.as_deref() == Some("_OTHER")),
+        "{points:?}"
+    );
+    assert_no_metric_method_original(&rec);
+    rec.assert_conforms();
+}
+
+#[tokio::test]
+async fn out_of_range_grpc_status_reads_unknown_on_span_and_metric() {
+    let rec = Recorder::start("tonic-status-clamp");
+    for code in ["99", "-3", "17"] {
+        let svc = ServiceBuilder::new()
+            .layer(ServerLayer::new(rec.sdk()))
+            .service_fn(move |_req: Request<()>| async move {
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static(code));
+                Ok::<_, Infallible>(Response::new(TrailerBody {
+                    data: Some(Bytes::from_static(b"payload")),
+                    trailers: Some(trailers),
+                }))
+            });
+        let resp = svc
+            .oneshot(
+                Request::builder()
+                    .uri("/pkg.Svc/Odd")
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .expect("req"),
+            )
+            .await
+            .expect("ok");
+        let _ = resp.into_body().collect().await.expect("collect");
+    }
+    for span in rec.spans() {
+        assert_eq!(
+            span_attr(&span, "rpc.response.status_code").as_deref(),
+            Some("UNKNOWN")
+        );
+    }
+    let points = metric_points(&rec, "rpc.server.call.duration");
+    assert_eq!(
+        points,
+        [(Some("pkg.Svc/Odd".to_owned()), Some("UNKNOWN".to_owned()))]
+    );
+}
+
+fn web_frame(flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![flags];
+    out.extend_from_slice(&u32::try_from(payload.len()).expect("len").to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Base64-encodes `data` with padding.
+fn base64(data: &[u8]) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ALPHABET[usize::try_from((n >> shift) & 0x3f).expect("idx")]);
+            } else {
+                out.push(b'=');
+            }
+        }
+    }
+    out
+}
+
+/// Sends a gRPC-Web call through `ServerLayer` (as when it sits outside
+/// `tonic_web::GrpcWebLayer`) or `ClientLayer`, answered with
+/// `content_type` and `chunks` and no HTTP trailers, and returns the span.
+async fn grpc_web_span(
+    rec: &Recorder,
+    server: bool,
+    path: &'static str,
+    content_type: &'static str,
+    chunks: Vec<Vec<u8>>,
+) -> SpanData {
+    let respond = move |_req: Request<()>| {
+        let chunks = chunks.clone();
+        async move {
+            let frames: Vec<Result<Frame<Bytes>, Infallible>> = chunks
+                .into_iter()
+                .map(|c| Ok(Frame::data(Bytes::from(c))))
+                .collect();
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header("content-type", content_type)
+                    .body(http_body_util::StreamBody::new(tokio_stream::iter(frames)))
+                    .expect("resp"),
+            )
+        }
+    };
+    let uri = if server {
+        path.to_owned()
+    } else {
+        format!("http://rpc.local{path}")
+    };
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", content_type)
+        .body(())
+        .expect("req");
+    let resp = if server {
+        ServiceBuilder::new()
+            .layer(ServerLayer::new(rec.sdk()))
+            .service_fn(respond)
+            .oneshot(req)
+            .await
+            .expect("ok")
+            .map(BodyExt::boxed)
+    } else {
+        ServiceBuilder::new()
+            .layer(ClientLayer::new(rec.sdk()))
+            .service_fn(respond)
+            .oneshot(req)
+            .await
+            .expect("ok")
+            .map(BodyExt::boxed)
+    };
+    let _ = resp.into_body().collect().await.expect("collect");
+    let kind = if server {
+        SpanKind::Server
+    } else {
+        SpanKind::Client
+    };
+    find_span(&rec.spans(), &kind, path.trim_start_matches('/')).expect("span")
+}
+
+#[tokio::test]
+async fn grpc_web_responses_report_their_trailer_frame_status() {
+    const BINARY: &str = "application/grpc-web+proto";
+    const TEXT: &str = "application/grpc-web-text+proto";
+    let rec = Recorder::start("tonic-grpc-web");
+    let msg = web_frame(0x00, b"\x0a\x02hi");
+
+    let mut wire = msg.clone();
+    wire.extend(web_frame(
+        0x80,
+        b"grpc-status: 5\r\ngrpc-message: item%20gone\r\n",
+    ));
+    let (a, b) = wire.split_at(msg.len() + 3);
+    let span = grpc_web_span(
+        &rec,
+        true,
+        "/web.S/NotFound",
+        BINARY,
+        vec![a.to_vec(), b.to_vec()],
+    )
+    .await;
+    assert_eq!(
+        span_attr(&span, "rpc.response.status_code").as_deref(),
+        Some("NOT_FOUND")
+    );
+    assert_eq!(
+        span_attr(&span, "rpc.method").as_deref(),
+        Some("web.S/NotFound")
+    );
+
+    let mut ok = msg.clone();
+    ok.extend(web_frame(0x80, b"grpc-status: 0\r\n"));
+    let span = grpc_web_span(&rec, false, "/web.S/ClientOk", BINARY, vec![ok]).await;
+    assert_eq!(
+        span_attr(&span, "rpc.response.status_code").as_deref(),
+        Some("OK")
+    );
+    assert_eq!(span.status, SpanStatus::Unset);
+
+    let mut text = base64(&msg);
+    text.extend(base64(&web_frame(
+        0x80,
+        b"grpc-status: 13\r\ngrpc-message: boom\r\n",
+    )));
+    let chunks: Vec<Vec<u8>> = text.chunks(6).map(<[u8]>::to_vec).collect();
+    let span = grpc_web_span(&rec, true, "/web.S/Text", TEXT, chunks).await;
+    assert_eq!(
+        span_attr(&span, "rpc.response.status_code").as_deref(),
+        Some("INTERNAL")
+    );
+    assert_eq!(span.status, SpanStatus::error("boom"));
+
+    // A gRPC-Web stream cut before its trailer frame never reads OK.
+    let span = grpc_web_span(&rec, true, "/web.S/Cut", BINARY, vec![msg]).await;
+    assert_eq!(
+        span_attr(&span, "rpc.response.status_code").as_deref(),
+        Some("UNKNOWN")
+    );
+    assert_eq!(
+        span.status,
+        SpanStatus::error("missing grpc-status trailer")
+    );
+    rec.assert_conforms();
 }

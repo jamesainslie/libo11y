@@ -1356,6 +1356,7 @@ dependencies = [
  "buffa-types",
  "bytes",
  "connectrpc",
+ "flate2",
  "futures-core",
  "futures-util",
  "http",

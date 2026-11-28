@@ -373,21 +373,19 @@ public static class O11y
                     }
                     if (otlpEndpoint is not null)
                     {
-                        o.AddOtlpExporter(e =>
+                        o.AddOtlpExporter((e, processor) =>
                         {
                             e.Protocol = otlpProto;
                             e.Endpoint = otlpEndpoint;
                             e.Headers = otlpHeaders;
                             e.Compression = O11yEnvParser.SignalCompression(envMap, "LOGS");
                             e.TimeoutMilliseconds = otlpTimeoutMs;
-                            e.ExportProcessorType = ExportProcessorType.Batch;
-                            e.BatchExportProcessorOptions = new BatchExportActivityProcessorOptions
-                            {
-                                ScheduledDelayMilliseconds = delayMs,
-                                MaxQueueSize = maxQueue,
-                                MaxExportBatchSize = maxBatch,
-                                ExporterTimeoutMilliseconds = exportTimeout,
-                            };
+                            processor.ExportProcessorType = ExportProcessorType.Batch;
+                            var batch = processor.BatchExportProcessorOptions;
+                            batch.ScheduledDelayMilliseconds = delayMs;
+                            batch.MaxQueueSize = maxQueue;
+                            batch.MaxExportBatchSize = maxBatch;
+                            batch.ExporterTimeoutMilliseconds = exportTimeout;
                         });
                     }
                     else if (options.LogExporter is null && logMode == "console")
