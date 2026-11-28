@@ -9,6 +9,7 @@
 #   go/vX.Y.Z                    github.com/jamesainslie/libo11y/go
 #   go/<sub>/vX.Y.Z              the o11ygin, o11yconnect and o11ysql submodules
 #   go/o11yrum/vX.Y.Z            the o11yrum RUM gateway module, on its own version line
+#   go/o11ymcp/vX.Y.Z            the o11ymcp MCP server module, on its own version line
 #   ts/vX.Y.Z                    every @libo11y/* package, at one version
 #   zig/vX.Y.Z                   the libo11y Zig package (libo11y-zig)
 #   python/vX.Y.Z                the libo11y Python distribution on PyPI
@@ -49,6 +50,10 @@ go/o11ygin/v* | go/o11yconnect/v* | go/o11ysql/v*)
 go/o11yrum/v*)
 	kind=go
 	dir=go/o11yrum
+	;;
+go/o11ymcp/v*)
+	kind=go
+	dir=go/o11ymcp
 	;;
 go/v*)
 	kind=go
@@ -92,7 +97,7 @@ ops/v*)
 	dir=ops
 	;;
 *)
-	echo "release-tag: $tag is not a release tag (go/vX.Y.Z, go/<submodule>/vX.Y.Z, go/o11yrum/vX.Y.Z, ts/vX.Y.Z, zig/vX.Y.Z, python/vX.Y.Z, rust/vX.Y.Z, c/vX.Y.Z, dotnet/vX.Y.Z, ruby/vX.Y.Z, java/vX.Y.Z or ops/vX.Y.Z)" >&2
+	echo "release-tag: $tag is not a release tag (go/vX.Y.Z, go/<submodule>/vX.Y.Z, go/o11yrum/vX.Y.Z, go/o11ymcp/vX.Y.Z, ts/vX.Y.Z, zig/vX.Y.Z, python/vX.Y.Z, rust/vX.Y.Z, c/vX.Y.Z, dotnet/vX.Y.Z, ruby/vX.Y.Z, java/vX.Y.Z or ops/vX.Y.Z)" >&2
 	exit 1
 	;;
 esac

@@ -538,6 +538,11 @@ func render(m *model) (map[string]string, error) {
 	outputs[javaSpecPath] = javaSpec
 	outputs[javaTablesPath] = javaTables
 	outputs[javaGoPrintPath] = genJavaGoPrint()
+	mcpRegistry, err := genMCPRegistry(m)
+	if err != nil {
+		return nil, err
+	}
+	outputs[mcpRegistryPath] = mcpRegistry
 	goSources := []struct{ rel, src string }{
 		{"go/spec/spec.go", genSpec(m)},
 		{"go/internal/spectables/tables.go", tables},
