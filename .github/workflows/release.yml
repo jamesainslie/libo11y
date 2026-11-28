@@ -366,7 +366,17 @@ jobs:
         if: steps.tag.outputs.kind == 'python'
         env:
           VERSION: ${{ steps.tag.outputs.version }}
-        run: scripts/python-release-check.sh "v$VERSION"
+        run: scripts/python-release-check.sh "v$VERSION" --out-dir "$RUNNER_TEMP/python-dist"
+      - name: Upload the validated Python distribution artifacts
+        if: steps.tag.outputs.kind == 'python'
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: |
+            ${{ runner.temp }}/python-dist/*.whl
+            ${{ runner.temp }}/python-dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
 
       # The Rust branch. Every publishable crate in rust/ must carry the tag's
       # version, rust/CHANGELOG.md must hold its release notes, and both the
@@ -1223,17 +1233,13 @@ jobs:
       # signs PEP 740 digital attestations. No PyPI token is stored.
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - name: Download the validated sdist and wheel from verify
+        uses: actions/download-artifact@v8
         with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: false
-          python-version: "3.13"
-      - name: Build sdist and wheel
-        run: uv build --out-dir dist python
+          name: python-dist
+          path: dist
       - name: Publish to PyPI with trusted publishing and attestations
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1 (v1.14.3)
         with:
           packages-dir: dist/
           attestations: true
