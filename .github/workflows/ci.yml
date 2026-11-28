@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [go, go/o11ygin, go/o11yconnect, go/o11ysql, go/o11yrum, ops]
+        module: [go, go/o11ygin, go/o11yconnect, go/o11ysql, go/o11yrum, go/o11ymcp, ops]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,6 +59,7 @@ jobs:
             go/o11yconnect/go.sum
             go/o11ysql/go.sum
             go/o11yrum/go.sum
+            go/o11ymcp/go.sum
             ops/go.sum
       - run: make vet test tidy-check GO_TEST_P=4
 
@@ -210,6 +211,19 @@ jobs:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - run: make o11yrum-image
+
+  # The libo11y-mcp image for the runner's platform: builds, reports its
+  # version, fits the size budget, runs as a numeric non-root user and serves
+  # /healthz and /readyz in read-only HTTP mode on a read-only root filesystem.
+  o11ymcp-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - run: make o11ymcp-image
 
   # The React Native packages in a real Expo app: packed tarballs, jest-expo
   # with real React Native JavaScript, Metro exports for iOS and Android with
@@ -508,6 +522,7 @@ jobs:
             go/o11yconnect/go.sum
             go/o11ysql/go.sum
             go/o11yrum/go.sum
+            go/o11ymcp/go.sum
             ops/go.sum
       - run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
       - run: make vuln
@@ -530,6 +545,7 @@ jobs:
             go/o11yconnect/go.sum
             go/o11ysql/go.sum
             go/o11yrum/go.sum
+            go/o11ymcp/go.sum
             ops/go.sum
       # The TypeScript half packs the packages and imports them under Bun and Node.
       - uses: oven-sh/setup-bun@v2
