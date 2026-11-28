@@ -2,9 +2,7 @@
 
 require "time"
 require "timeout"
-require "opentelemetry/sdk"
-require "opentelemetry-metrics-sdk"
-require "opentelemetry-logs-sdk"
+require_relative "internal/sdk_load"
 require_relative "errors"
 require_relative "options"
 require_relative "spec"
@@ -204,13 +202,14 @@ module Libo11y
       budget = [remaining - reserve, 0.001].max
       left = -> { [deadline - reserve - monotonic, 0.001].max }
       errors = each_signal("shutdown", secs, deadline - reserve) do |provider, signal|
+        steps = []
         # The SDK's periodic reader makes its last collection only if its
         # worker is already waiting, so the last collection is made here.
-        flushed = signal == :metrics ? provider.force_flush(timeout: budget) : nil
-        status = provider.shutdown(timeout: left.call)
+        steps << -> { provider.force_flush(timeout: budget) } if signal == :metrics
+        steps << -> { provider.shutdown(timeout: left.call) }
         # What the options injected and no provider took, as under OTEL_SDK_DISABLED.
-        @injected.stop_unused(signal, timeout: left.call)
-        [flushed, status].grep(Integer).max
+        steps << -> { @injected.stop_unused(signal, timeout: left.call) }
+        every(steps)
       end
       report_dropped(errors, deadline)
       @on_global_shutdown&.call if @is_global
@@ -235,6 +234,22 @@ module Libo11y
       end
       writer.report_on_exception = false
       writer.join([deadline - monotonic, 0].max)
+    end
+
+    # Runs every step, also after one has raised, so a flush that fails does
+    # not keep a provider from being shut down. Returns the worst status the
+    # steps answered with, and raises the first error when there was one.
+    def every(steps)
+      first = nil
+      statuses = steps.map do |step|
+        step.call
+      rescue StandardError => e
+        first ||= e
+        nil
+      end
+      raise first if first
+
+      statuses.grep(Integer).max
     end
 
     def in_progress_report(secs)
@@ -326,14 +341,25 @@ module Libo11y
 
       # Stops the workers of every provider a failed start built, and frees
       # the global claim.
+      # How long a failed start waits for what it built to stop, in seconds.
+      FAILED_START_CLEANUP = 1.5
+      private_constant :FAILED_START_CLEANUP
+
+      # Stops what a failed start built, on a thread it waits for briefly:
+      # a part that ignores its timeout must not hold up the error the
+      # caller is about to get.
       def abandon(built, injected, is_global)
-        built.each do |provider|
-          provider.shutdown(timeout: 1.0)
-        rescue StandardError
-          nil
+        cleanup = Thread.new do
+          built.each do |provider|
+            provider.shutdown(timeout: 1.0)
+          rescue StandardError
+            nil
+          end
+          # The injected parts no provider had taken yet.
+          injected.discard
         end
-        # The injected parts no provider had taken yet.
-        injected.discard
+        cleanup.report_on_exception = false
+        cleanup.join(FAILED_START_CLEANUP)
         reset_global! if is_global
       end
 

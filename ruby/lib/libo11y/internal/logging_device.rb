@@ -6,6 +6,7 @@ require "opentelemetry"
 require_relative "../spec"
 require_relative "bridges"
 require_relative "pii"
+require_relative "quiet_inspect"
 
 module Libo11y
   FORCE_EMIT_FIBER_KEY = :libo11y_force_emit
@@ -38,6 +39,8 @@ module Libo11y
     # Correlates every record with the active OpenTelemetry span context, applies attr_replacer
     # followed by SensitivityPolicy, and fans out to JSON console, OTLP logs, and extra sinks.
     class StructuredLogger < ::Logger
+      include QuietInspect
+
       SEVERITY_TO_OTEL = {
         ::Logger::DEBUG => [5, "DEBUG"],
         ::Logger::INFO => [9, "INFO"],

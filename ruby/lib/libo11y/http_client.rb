@@ -4,12 +4,15 @@ require "net/http"
 require "uri"
 require "opentelemetry"
 require_relative "internal/http_common"
+require_relative "internal/quiet_inspect"
 
 module Libo11y
   # An instrumented Net::HTTP client. It records a client span and the
   # http.client.request.duration histogram for each request and injects the
   # trace context into the request headers. It patches nothing globally.
   class HttpClient
+    include Internal::QuietInspect
+
     HTTP_DURATION_BUCKETS = Internal::HttpCommon::DURATION_BUCKETS
     SCOPE_NAME = Internal::HistogramBuckets::HTTP_SCOPE
 

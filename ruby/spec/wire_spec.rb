@@ -160,7 +160,9 @@ RSpec.describe "What reaches the wire and the SDK" do
           expect { provider.add_view(name, type: :histogram, aggregation: aggregation) }
             .to raise_error(ArgumentError, /views.*histogram_buckets/), name
         end
+        expect { provider.add_view(nil, type: :histogram, aggregation: aggregation) }.to raise_error(ArgumentError, /views.*histogram_buckets/)
         provider.add_view("orders.size", type: :histogram, aggregation: aggregation)
+        provider.add_view("payload.size", type: :counter, aggregation: OpenTelemetry::SDK::Metrics::Aggregation::Sum.new)
         provider.add_view("http.server.request.duration", meter_name: "orders", aggregation: aggregation)
       end
     end

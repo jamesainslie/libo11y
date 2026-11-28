@@ -39,7 +39,7 @@ module Libo11y
       # with its :name, selects the duration histogram of that name. The
       # SDK's own rules decide: name pattern, kind, unit, and the meter's
       # name and version. A histogram from the histogram_buckets option has
-      # no known meter, so its name decides.
+      # no known meter, so its name and its kind decide.
       #
       # The SDK calls the class that holds those rules internal. Should a
       # release change it so that it cannot be asked, the name decides and
@@ -47,7 +47,9 @@ module Libo11y
       def selected_by?(view, name)
         registered = OpenTelemetry::SDK::Metrics::View::RegisteredView.new(view[:name], **view.except(:name))
         scope = SCOPES[name]
-        return registered.name_match(name) if scope.nil?
+        # The SDK takes a view without a name for one that selects by its
+        # other fields alone.
+        return (view[:name].nil? || registered.name_match(name)) && [nil, :histogram].include?(view[:type]) if scope.nil?
 
         begin
           registered.match_instrument?(Stream.new(name, :histogram, "s", Scope.new(scope, Libo11y::VERSION)))

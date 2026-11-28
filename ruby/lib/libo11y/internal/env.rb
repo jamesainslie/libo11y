@@ -2,8 +2,7 @@
 
 require "openssl"
 require "uri"
-require "opentelemetry/sdk"
-require "opentelemetry-logs-sdk"
+require_relative "sdk_load"
 require_relative "../errors"
 
 module Libo11y

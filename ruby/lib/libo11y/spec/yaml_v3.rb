@@ -154,13 +154,17 @@ module Libo11y
         private
 
         # Undoes the stand-in for \' in a string Psych gives. decoded says
-        # that the string is the value of a double-quoted scalar, in which
-        # libyaml has decoded the escape to its character.
+        # that the string is the value of a double-quoted scalar. There
+        # libyaml has decoded the stand-in to its character, which nothing
+        # else in the text can produce, and that character is removed.
+        # Anywhere else the stand-in is still its own text, which the
+        # original did not hold, and it becomes the backslash again. A
+        # double-quoted value is never searched for the text: escapes such
+        # as \x5c can spell it there without it being a stand-in.
         def restore(text, decoded: false)
           return text if @stand.nil? || text.nil?
 
-          text = text.delete(@stand.character) if decoded
-          text.gsub(@stand.escape) { "\\" }
+          decoded ? text.delete(@stand.character) : text.gsub(@stand.escape) { "\\" }
         end
 
         def attach(node)
@@ -285,7 +289,9 @@ module Libo11y
         raise SyntaxError, "the text uses every private-use character" if code.nil?
 
         stand = Stand.new(format("\\u%04X", code), code.chr(Encoding::UTF_8))
-        [text.gsub("\\'") { "#{stand.escape}'" }, stand]
+        # Only a backslash that follows an even number of backslashes: after
+        # an odd number it is itself escaped, and libyaml takes \\' as it is.
+        [text.gsub(/(?<!\\)((?:\\\\)*)\\'/) { "#{Regexp.last_match(1)}#{stand.escape}'" }, stand]
       end
 
       # The index of the first character of each line.

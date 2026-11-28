@@ -5,6 +5,7 @@ require "opentelemetry"
 require_relative "record"
 require_relative "spec"
 require_relative "internal/http_common"
+require_relative "internal/quiet_inspect"
 require_relative "internal/path_match"
 
 module Libo11y
@@ -34,6 +35,8 @@ module Libo11y
     end
 
     class Middleware
+      include Internal::QuietInspect
+
       # @param telemetry [Libo11y::Telemetry, nil] the handle to record
       #   through. Without one the middleware uses the global providers.
       # @param route [#call, nil] returns the route template for a Rack env
@@ -79,7 +82,7 @@ module Libo11y
 
       private
 
-      Request = Struct.new(:verb, :scheme, :path, :started, :status, :error)
+      Request = Struct.new(:verb, :original, :scheme, :path, :started, :status, :error)
       # One request on its way to completion: what finish needs, and whether it ran.
       Exchange = Struct.new(:span, :context, :record, :request, :route, :done)
       private_constant :Request, :Exchange
@@ -89,6 +92,8 @@ module Libo11y
       # answers, so a server still sees an enumerable body, a streaming body
       # or a file as what it is.
       class Body
+        include Internal::QuietInspect
+
         # @param within [Proc] runs its block in the request's context
         def initialize(body, within, on_error, &on_close)
           @body = body
@@ -162,7 +167,7 @@ module Libo11y
       def serve(env, path)
         method, original = Internal::HttpCommon.normalize_method(env["REQUEST_METHOD"].to_s)
         scheme = env["rack.url_scheme"].to_s
-        request = Request.new(method, scheme.empty? ? "http" : scheme, path, Internal::HttpCommon.monotonic, 500, nil)
+        request = Request.new(method, original, scheme.empty? ? "http" : scheme, path, Internal::HttpCommon.monotonic, 500, nil)
         parent, links = parent_context(env)
         route = resolve_route(env)
 
@@ -281,6 +286,7 @@ module Libo11y
           Spec::ATTR_DURATION => elapsed,
           Spec::ATTR_OUTCOME => error_type ? Spec::Outcome::FAILURE : Spec::Outcome::SUCCESS
         )
+        summary["http.request.method_original"] = request.original if request.original
         summary["http.route"] = route if route
         summary["error.type"] = error_type if error_type
         @telemetry.event(Spec::EVENT_REQUEST_SUMMARY, summary)

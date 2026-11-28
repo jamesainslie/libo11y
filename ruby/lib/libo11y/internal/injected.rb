@@ -2,6 +2,7 @@
 
 require "timeout"
 require_relative "bridges"
+require_relative "quiet_inspect"
 
 module Libo11y
   module Internal
@@ -11,6 +12,8 @@ module Libo11y
     # OTEL_SDK_DISABLED switched the SDK off or the start failed first, is
     # shut down here, once.
     class InjectedParts
+      include QuietInspect
+
       def initialize(options)
         @parts = {
           traces: [options.span_exporter, *Array(options.span_processors)].compact,

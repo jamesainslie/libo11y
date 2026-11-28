@@ -34,6 +34,25 @@ RSpec.describe "What inspecting libo11y's objects shows" do
     tel.shutdown
   end
 
+  it "never shows an OTLP header or an endpoint's credentials, on the handle or anything it hands out" do
+    env = { "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://user:placeholder-pass@127.0.0.1:9",
+            "OTEL_EXPORTER_OTLP_HEADERS" => "authorization=Bearer placeholder-token" }
+    options = Libo11y::Options.new(service_name: "s", environment: "test", env: env, console_enabled: false, runtime_metrics: false)
+    tel = Libo11y.init(options)
+    counter = tel.meter("m").create_counter("jobs")
+    objects = [options, tel, tel.logger, tel.policy, tel.tracer_provider, tel.meter_provider, tel.logger_provider, tel.meter("m"), counter,
+               Libo11y::HttpClient.new(telemetry: tel), Libo11y::DB::Client.new(db_system: "sqlite", telemetry: tel),
+               Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: tel)]
+
+    objects.each do |object|
+      shown = [object.inspect, object.to_s, PP.pp(object, +"")].join
+      expect(shown).not_to include("placeholder"), object.class.name
+      expect(object.inspect.length).to be < 2_000, object.class.name
+    end
+    expect(options.env).to eq(env)
+    tel.shutdown(timeout: 0.2)
+  end
+
   it "shows an injected span processor the redacted span only" do
     seen = []
     Libo11y::Testing.start_recorder(span_processors: [capturing_processor(seen)], pii_mode: Libo11y::PIIMode::HASH,
@@ -82,5 +101,28 @@ RSpec.describe "Pretty printing a redacted value" do
 
     expect(printed).not_to include("placeholder")
     expect(printed).to include("id=1")
+  end
+end
+
+RSpec.describe "A span processor added to the handle's tracer provider after the start" do
+  it "gets the classified span, as one given in the options does, and the violation is counted once" do
+    seen = []
+    processor = lambda do
+      Class.new do
+        define_method(:on_start) { |*| nil }
+        define_method(:on_finish) { |span| seen << span.attributes }
+        define_method(:force_flush) { |**| 0 }
+        define_method(:shutdown) { |**| 0 }
+      end.new
+    end
+    Libo11y::Testing.start_recorder do |rec|
+      rec.telemetry.tracer_provider.add_span_processor(processor.call)
+      rec.telemetry.tracer_provider.add_span_processor(processor.call)
+      rec.telemetry.tracer("t").in_span("work", attributes: { "http.request.header.cookie" => "sid=placeholder", "ok" => "1" }) { nil }
+
+      expect(seen).to eq([{ "ok" => "1" }, { "ok" => "1" }])
+      violations = rec.metrics.find { |m| m.name == Libo11y::Spec::METRIC_SCHEMA_VIOLATIONS }
+      expect(violations.data_points.sum(&:value)).to eq(1)
+    end
   end
 end

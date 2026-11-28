@@ -1,12 +1,11 @@
 # frozen_string_literal: true
 
-require "opentelemetry/sdk"
-require "opentelemetry-metrics-sdk"
-require "opentelemetry-logs-sdk"
+require_relative "sdk_load"
 require_relative "bridges"
 require_relative "env"
 require_relative "histogram_buckets"
 require_relative "injected"
+require_relative "quiet_inspect"
 require_relative "runtime_metrics"
 
 module Libo11y
@@ -16,6 +15,8 @@ module Libo11y
     # wrapped so that its failures are observed and what it sends is
     # classified by the sensitivity policy.
     class Pipeline
+      include QuietInspect
+
       SIGNALS = %i[traces metrics logs].freeze
       EXPORTER_VARIABLES = {
         traces: "OTEL_TRACES_EXPORTER", metrics: "OTEL_METRICS_EXPORTER", logs: "OTEL_LOGS_EXPORTER"
@@ -48,7 +49,26 @@ module Libo11y
         build_traces
         build_metrics
         build_logs
+        warn_of_cut_tokens
         self
+      end
+
+      # The SDK cuts every attribute value to the length limit, after libo11y
+      # has classified it. Under PIIMode::HASH a limit below a token's length
+      # cuts the tokens on OTLP, so they no longer equal the ones on the
+      # console. The limit is the operator's, so libo11y says so and applies it.
+      def warn_of_cut_tokens
+        return if @disabled || @policy.pii_mode != PIIMode::HASH
+
+        { "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT" => Env.span_limits(@env).attribute_length_limit,
+          "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => Env.log_record_limits(@env).attribute_length_limit }.each do |variable, limit|
+          next if limit.nil? || limit >= PII::TOKEN_LENGTH
+
+          OpenTelemetry.logger.warn(
+            "libo11y: the limit of #{variable} is #{limit}, under the #{PII::TOKEN_LENGTH} characters of a PII token, " \
+            "so the SDK cuts the tokens of pii_mode hash"
+          )
+        end
       end
 
       def runtime_metrics?
@@ -99,7 +119,8 @@ module Libo11y
           if @disabled
             Bridges::NoopTracerProvider.new
           else
-            OpenTelemetry::SDK::Trace::TracerProvider.new(sampler: sampler, resource: @resource, span_limits: Env.span_limits(@env))
+            Bridges::PolicyTracerProvider.new(policy: @policy, failures: @failures.fetch(:traces), sampler: sampler, resource: @resource,
+                                              span_limits: Env.span_limits(@env))
           end
         )
         # An injected processor owns the export path, as an injected exporter
@@ -109,14 +130,14 @@ module Libo11y
         return if @disabled
 
         exporting = span_export_processor(mode)
-        @tracer_provider.add_span_processor(exporting) if exporting
-        unless processors.empty?
-          # The injected processors get a redacted snapshot of each finished
-          # span. A span's violations are counted once: by the exporter path
-          # when there is one, else here.
-          policy = exporting ? @policy.silent : @policy
-          @tracer_provider.add_span_processor(Bridges::PolicySpanProcessor.new(processors, policy, @failures.fetch(:traces)))
+        if exporting
+          @tracer_provider.register(exporting)
+          # A span's violations are counted once: by the exporter path when
+          # there is one, else by the group of injected processors.
+          @tracer_provider.export_path_counts!
         end
+        # The provider puts them behind the policy, each once.
+        processors.each { |processor| @tracer_provider.add_span_processor(processor) }
         @injected.hand_over(:traces)
       end
 
@@ -216,7 +237,7 @@ module Libo11y
       end
 
       def build_logs
-        provider = @disabled ? Bridges::DisabledLoggerProvider : OpenTelemetry::SDK::Logs::LoggerProvider
+        provider = @disabled ? Bridges::DisabledLoggerProvider : Bridges::QuietLoggerProvider
         @logger_provider = track(provider.new(resource: @resource, log_record_limits: Env.log_record_limits(@env)))
         # An injected processor owns the export path, as an injected
         # exporter does, so no exporter is built from the environment beside it.
@@ -229,7 +250,8 @@ module Libo11y
         # The exporting processor and the injected ones behind one that
         # isolates them: the SDK's provider stops at the first whose
         # shutdown raises.
-        group = [log_export_processor(mode), *processors].compact
+        # An injected processor listed twice is registered once.
+        group = [log_export_processor(mode), *processors].compact.uniq(&:object_id)
         @logger_provider.add_log_record_processor(Bridges::IsolatedLogProcessors.new(group, @failures.fetch(:logs))) unless group.empty?
         @injected.hand_over(:logs)
       end

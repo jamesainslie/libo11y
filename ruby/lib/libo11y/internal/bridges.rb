@@ -2,9 +2,7 @@
 
 require "delegate"
 require "timeout"
-require "opentelemetry/sdk"
-require "opentelemetry-metrics-sdk"
-require "opentelemetry-logs-sdk"
+require_relative "sdk_load"
 require "opentelemetry/exporter/otlp"
 require "opentelemetry/exporter/otlp_metrics"
 require "opentelemetry/exporter/otlp_logs"
@@ -13,6 +11,7 @@ require_relative "../options"
 require_relative "../spec"
 require_relative "env"
 require_relative "policy"
+require_relative "quiet_inspect"
 
 module Libo11y
   module Internal
@@ -21,6 +20,8 @@ module Libo11y
       # nothing and mint no trace identity, and an inbound trace context still
       # passes through them.
       class NoopTracerProvider < OpenTelemetry::Trace::TracerProvider
+        include QuietInspect
+
         def add_span_processor(_processor); end
 
         def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
@@ -61,6 +62,8 @@ module Libo11y
       # Wraps a span, metric or log record exporter and records every export
       # that fails, times out or raises.
       class ObservedExporter
+        include QuietInspect
+
         SUCCESS = OpenTelemetry::SDK::Trace::Export::SUCCESS
         TIMEOUT = OpenTelemetry::SDK::Trace::Export::TIMEOUT
 
@@ -95,6 +98,8 @@ module Libo11y
 
       # Wraps any span exporter so span, event, and link attributes pass through SensitivityPolicy once.
       class PolicySpanExporter
+        include QuietInspect
+
         def initialize(inner, policy)
           @inner = inner
           @policy = policy
@@ -198,6 +203,7 @@ module Libo11y
       # shutdown raises, which would leave the others running.
       class IsolatedLogProcessors
         include ProcessorFanOut
+        include QuietInspect
 
         def initialize(processors, failures)
           @processors = processors
@@ -219,11 +225,18 @@ module Libo11y
 
       class PolicySpanProcessor
         include ProcessorFanOut
+        include QuietInspect
 
         def initialize(processors, policy, failures = nil)
           @processors = processors
           @policy = policy
           @failures = failures
+        end
+
+        # Adds a processor to the group, once. The list is replaced and not
+        # changed, since spans are finishing on other threads.
+        def add(processor)
+          @processors = [*@processors, processor] unless @processors.any? { |known| known.equal?(processor) }
         end
 
         def on_start(span, parent_context)
@@ -292,6 +305,8 @@ module Libo11y
       # classified record. A record from the libo11y logger is already
       # classified and counted, and its context says so.
       class PolicyLogRecordProcessor
+        include QuietInspect
+
         CLASSIFIED_KEY = OpenTelemetry::Context.create_key("libo11y-log-classified")
 
         # Returns context marked as carrying a record the libo11y logger classified.
@@ -336,6 +351,8 @@ module Libo11y
       # A metric reader behind shutdown and force_flush methods that take a
       # timeout, which the reader's own may not.
       class TimeoutTolerantReader < SimpleDelegator
+        include QuietInspect
+
         def shutdown(timeout: nil)
           forward(:shutdown, timeout)
         end
@@ -354,10 +371,60 @@ module Libo11y
         end
       end
 
+      # The handle's tracer provider. A span processor added to it, at the
+      # start from the span_processors option or later by the application,
+      # joins one group behind the policy: each gets a finished span that
+      # holds classified data only, and a span's violations are counted once
+      # however many processors there are.
+      class PolicyTracerProvider < OpenTelemetry::SDK::Trace::TracerProvider
+        include QuietInspect
+
+        # @param failures [ExportFailures] where a processor's error is kept
+        #   for the shutdown report
+        def initialize(policy:, failures:, **)
+          super(**)
+          @group_policy = policy
+          @failures = failures
+          @group = nil
+          @group_lock = Mutex.new
+        end
+
+        # Registers a processor of libo11y's own, which classifies for itself.
+        #
+        # @api private
+        def register(processor)
+          OpenTelemetry::SDK::Trace::TracerProvider.instance_method(:add_span_processor).bind_call(self, processor)
+        end
+
+        # Says that the export path counts a span's violations, so the group
+        # of injected processors does not count them again.
+        #
+        # @api private
+        def export_path_counts!
+          @group_lock.synchronize { @group_policy = @group_policy.silent }
+        end
+
+        def add_span_processor(processor)
+          @group_lock.synchronize do
+            if @group.nil?
+              @group = PolicySpanProcessor.new([], @group_policy, @failures)
+              register(@group)
+            end
+            @group.add(processor)
+          end
+        end
+      end
+
+      # The handle's logger provider. It differs from the SDK's in what
+      # inspecting it shows.
+      class QuietLoggerProvider < OpenTelemetry::SDK::Logs::LoggerProvider
+        include QuietInspect
+      end
+
       # The log provider of a handle that OTEL_SDK_DISABLED switched off. A
       # processor added to it later is not registered, so nothing can switch
       # the export back on.
-      class DisabledLoggerProvider < OpenTelemetry::SDK::Logs::LoggerProvider
+      class DisabledLoggerProvider < QuietLoggerProvider
         def add_log_record_processor(_processor)
           nil
         end
@@ -366,6 +433,8 @@ module Libo11y
       # Policy-enforcing MeterProvider wrapper: classifies attributes before SDK recording so
       # every derived View stream and every Exemplar receives filtered attributes (PII always dropped).
       class PolicyMeterProvider
+        include QuietInspect
+
         # @param disabled [Boolean] OTEL_SDK_DISABLED switched the SDK off,
         #   so a reader added later is not registered
         # @param bucketed [Array<String>] the histograms libo11y has
@@ -403,7 +472,8 @@ module Libo11y
         #   would write the histogram as two streams.
         def add_view(name, **)
           options = Bridges.classified_view({ ** }, @policy)
-          taken = @bucketed.select { |histogram| HistogramBuckets.selected_by?(options.merge(name: name.to_s), histogram) }
+          # The name as the SDK will get it: nil selects by the other fields alone.
+          taken = @bucketed.select { |histogram| HistogramBuckets.selected_by?(options.merge(name: name), histogram) }
           unless taken.empty?
             raise ArgumentError,
                   "libo11y: #{taken.join(", ")} has a view already. Give this one in the views option, or its boundaries in histogram_buckets"
@@ -438,6 +508,8 @@ module Libo11y
       end
 
       class PolicyMeter
+        include QuietInspect
+
         def initialize(inner, policy)
           @inner = inner
           @policy = policy
@@ -488,6 +560,8 @@ module Libo11y
       # Wraps an observable instrument so the attributes it is given are
       # classified before the SDK records them.
       class PolicyAsyncInstrument
+        include QuietInspect
+
         def initialize(inner, policy)
           @inner = inner
           @policy = policy
@@ -511,6 +585,8 @@ module Libo11y
       end
 
       class PolicySyncInstrument
+        include QuietInspect
+
         def initialize(inner, policy)
           @inner = inner
           @policy = policy

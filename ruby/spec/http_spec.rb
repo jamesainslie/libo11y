@@ -530,3 +530,18 @@ RSpec.describe "The route of a Rack request" do
     end
   end
 end
+
+RSpec.describe "The canonical line of a Rack request" do
+  it "carries the method as it was sent when that is not a standard one, as the Go and Python summaries do" do
+    Libo11y::Testing.start_recorder do |rec|
+      Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry, canonical_line: true)
+                               .call("REQUEST_METHOD" => "PURGE", "PATH_INFO" => "/cache")
+      Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry, canonical_line: true)
+                               .call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/cache")
+
+      summaries = rec.logs.select { |record| record.event_name == Libo11y::Spec::EVENT_REQUEST_SUMMARY }.map(&:attributes)
+      expect(summaries.first).to include("http.request.method" => "_OTHER", "http.request.method_original" => "PURGE")
+      expect(summaries.last).not_to have_key("http.request.method_original")
+    end
+  end
+end

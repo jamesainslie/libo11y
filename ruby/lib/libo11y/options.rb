@@ -80,9 +80,12 @@ module Libo11y
   #     for none, in which case a signal with nothing injected is off.
   #     Anything else raises ArgumentError.
   # @!attribute pii_mode
-  #   @return [Symbol] what happens to PII-classified values on spans and
-  #     logs: PIIMode::DROP, HASH or ALLOW. Metrics always drop them.
-  #     Default: DROP. Another value raises ArgumentError.
+  #   @return [Symbol] what happens to PII-classified values. PIIMode::DROP
+  #     removes them from the resource, spans, logs and metrics. HASH puts
+  #     an HMAC token in their place on the resource, spans and logs, and
+  #     removes them from metrics. ALLOW keeps them on all four.
+  #     Secret-classified values are removed whatever the mode. Default:
+  #     DROP. Another value raises ArgumentError.
   # @!attribute pii_hash_key
   #   @return [String, nil] the HMAC key of PIIMode::HASH, at least 32
   #     bytes. Too short or missing raises PIIHashKey.
@@ -204,11 +207,25 @@ module Libo11y
       new(**options.to_h, **kwargs)
     end
 
-    # The options as text, with the PII hash key left out.
+    # The options as text. A text, a number, a symbol or a boolean is shown
+    # as it is, and anything else by its size or its class: an env Hash may
+    # hold OTLP headers, and an injected exporter holds its own. The PII
+    # hash key is never shown.
     def inspect
-      shown = to_h.compact
-      shown[:pii_hash_key] = "[FILTERED]" if shown.key?(:pii_hash_key)
-      "#<#{self.class.name} #{shown.map { |name, value| "#{name}=#{value.inspect}" }.join(", ")}>"
+      shown = to_h.compact.map do |name, value|
+        "#{name}=#{name == :pii_hash_key ? "[FILTERED]" : Options.summary_of(value)}"
+      end
+      "#<#{self.class.name} #{shown.join(", ")}>"
+    end
+
+    # @api private
+    def self.summary_of(value)
+      case value
+      when String, Symbol, Numeric, true, false then value.inspect
+      when Hash then "{#{value.size} entries}"
+      when Array then "[#{value.size} entries]"
+      else value.equal?(HERMETIC) ? "HERMETIC" : "#<#{value.class.name}>"
+      end
     end
     alias_method :to_s, :inspect
 

@@ -2,6 +2,7 @@
 
 require "opentelemetry"
 require_relative "internal/error_type"
+require_relative "internal/quiet_inspect"
 require_relative "internal/histogram_buckets"
 require_relative "internal/sql_text"
 
@@ -42,6 +43,8 @@ module Libo11y
     # Wraps database calls. One client describes one database, so it is safe
     # to share between threads.
     class Client
+      include Internal::QuietInspect
+
       # @param db_system [String] the db.system.name value, such as "postgresql"
       # @param db_namespace [String, nil] the database name
       # @param query_text [Boolean] record the sanitized statement as

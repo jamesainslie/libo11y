@@ -216,6 +216,18 @@ RSpec.describe "Application registries at setup" do
       expect(registry.attributes.fetch("acme.k7").brief).to eq("it's 7 \\'x\\'")
     end
 
+    it "leaves alone a value that only looks like its stand-in for the apostrophe escape" do
+      # \x5c\x75\x45\x30\x30\x30 decodes to the six characters , the
+      # stand-in's own text, in a document that also has a \' escape.
+      text = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n  " \
+             "acme.a: {type: string, sensitivity: internal, cardinality: unbounded, brief: \"\\x5c\\x75\\x45\\x30\\x30\\x30\"}\n  " \
+             "acme.b: {type: string, sensitivity: internal, cardinality: unbounded, brief: \"it\\'s \\\\'x\"}\n"
+
+      attributes = Libo11y::Spec::AppRegistry.parse(text).attributes
+      expect(attributes.fetch("acme.a").brief).to eq("\\uE000")
+      expect(attributes.fetch("acme.b").brief).to eq("it's \\'x")
+    end
+
     it "leaves a backslash and an apostrophe outside a double-quoted scalar as they are" do
       plain = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n  acme.id:\n    type: string\n    sensitivity: internal\n    " \
               "cardinality: unbounded\n    brief: don\\'t\n"

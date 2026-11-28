@@ -13,6 +13,31 @@ RSpec.describe "Option validation" do
                  runtime_metrics: false, **)
   end
 
+  it "loads when the process environment holds limits the OpenTelemetry SDK refuses to load with" do
+    env = { "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT" => "0", "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "1", "OTEL_SPAN_EVENT_COUNT_LIMIT" => "many",
+            "OTEL_SPAN_LINK_COUNT_LIMIT" => "7" }
+    script = <<~RUBY_SCRIPT
+      require "libo11y"
+      kept = ENV.values_at("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_SPAN_EVENT_COUNT_LIMIT")
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+      print [kept.join("/"), OpenTelemetry::SDK::Trace::SpanLimits::DEFAULT.link_count_limit, tel.shutdown.ok?].join(",")
+    RUBY_SCRIPT
+    output, status = Open3.capture2e(env, RbConfig.ruby, "-Ilib", "-e", script)
+
+    expect(status).to be_success, output
+    expect(output.lines.last).to eq("0/1/many,7,true")
+  end
+
+  it "warns when a log attribute length limit would cut the PII tokens of hash mode" do
+    env = { "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "32", "OTEL_LOGS_EXPORTER" => "none", "OTEL_TRACES_EXPORTER" => "none",
+            "OTEL_METRICS_EXPORTER" => "none" }
+    init(env: env, pii_mode: :hash, pii_hash_key: "k" * 32).shutdown
+    expect(otel_log).to include("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "PII token")
+
+    init(env: env.merge("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "64"), pii_mode: :hash, pii_hash_key: "k" * 32).shutdown
+    expect(otel_log.scan("PII token").length).to eq(1)
+  end
+
   it "loads libo11y/options by itself" do
     output, status = Open3.capture2e(RbConfig.ruby, "-Ilib", "-e", 'require "libo11y/options"; print Libo11y::Options.new.log_level')
 

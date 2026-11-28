@@ -9,6 +9,8 @@ module Libo11y
       MAX_COMPOSITE_NODES = 2048
       CANONICAL_TRUNCATED = "truncated"
       MIN_PII_HASH_KEY_LEN = 32
+      # The length of a PII token: "hmac-sha256:" and 32 hex digits.
+      TOKEN_LENGTH = 44
 
       class Walk
         def initialize

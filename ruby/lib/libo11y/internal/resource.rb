@@ -3,7 +3,7 @@
 require "json"
 require "pathname"
 require "socket"
-require "opentelemetry/sdk"
+require_relative "sdk_load"
 require_relative "../errors"
 require_relative "../spec"
 require_relative "env"

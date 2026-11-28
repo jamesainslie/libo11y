@@ -179,6 +179,43 @@ RSpec.describe "Telemetry lifecycle" do
       expect(calls).to eq([[:force_flush, true], [:shutdown, true]])
     end
 
+    it "are shut down when the last metric flush raises, and the report names that error" do
+      calls = []
+      reader = OpenTelemetry::SDK::Metrics::Export::MetricReader.new
+      reader.define_singleton_method(:force_flush) { |timeout: nil| (calls << [:force_flush, timeout.class]) && raise(IOError, "flush failed") }
+      reader.define_singleton_method(:shutdown) { |timeout: nil| (calls << [:shutdown, timeout.class]) && 0 }
+      tel = init(env: Libo11y::HERMETIC, metric_reader: reader)
+
+      report = tel.shutdown(timeout: 2)
+
+      expect(calls.map(&:first)).to eq(%i[force_flush shutdown])
+      expect(report.metrics_error.message).to include("flush failed")
+    end
+
+    it "are registered once when the options list one twice" do
+      twice = part.new
+      finished = 0
+      twice.define_singleton_method(:on_finish) { |_span| finished += 1 }
+      emitted = 0
+      logs = part.new
+      logs.define_singleton_method(:on_emit) { |*| emitted += 1 }
+      tel = init(env: Libo11y::HERMETIC, span_processors: [twice, twice], log_processors: [logs, logs])
+      tel.tracer("t").in_span("work") { tel.logger.info("x") }
+
+      expect(tel.shutdown(timeout: 2)).to be_ok
+      expect([finished, emitted, twice.shutdowns, logs.shutdowns]).to eq([1, 1, 1, 1])
+    end
+
+    it "do not hold a failed start up when one of them ignores its timeout" do
+      stuck = part.new
+      stuck.define_singleton_method(:shutdown) { |**| sleep 5 }
+      env = { "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://127.0.0.1:9", "OTEL_LOGS_EXPORTER" => "prometheus" }
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      expect { init(env: env, span_processors: [stuck]) }.to raise_error(Libo11y::UnsupportedProtocol)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.5
+    end
+
     it "report a timeout an injected processor answers with as a Timeout::Error" do
       timing_out = part.new
       timing_out.define_singleton_method(:shutdown) { |**| OpenTelemetry::SDK::Trace::Export::TIMEOUT }
