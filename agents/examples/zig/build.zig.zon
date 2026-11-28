@@ -1,0 +1,14 @@
+.{
+    .name = .libo11y_agent_examples,
+    .version = "0.1.0",
+    .fingerprint = 0x7d97b83526db1d2e,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .libo11y = .{ .path = "../../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
