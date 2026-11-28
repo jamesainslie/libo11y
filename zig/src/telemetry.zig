@@ -1306,7 +1306,13 @@ fn bspConfigFromEnv(env: resource_mod.Env) batch.Config {
             cfg.max_export_batch_size = std.math.cast(usize, n) orelse std.math.maxInt(usize);
         };
     }
-    cfg.max_export_batch_size = @min(cfg.max_export_batch_size, cfg.max_queue_size);
+    // As Go's NewBatchSpanProcessor: a batch size above the queue size is
+    // replaced by the default batch size, or by the queue size when that
+    // is smaller.
+    if (cfg.max_export_batch_size > cfg.max_queue_size) {
+        const default_batch: batch.Config = .{};
+        cfg.max_export_batch_size = @min(default_batch.max_export_batch_size, cfg.max_queue_size);
+    }
     return cfg;
 }
 
@@ -2116,6 +2122,36 @@ test "the derived service.instance.id is one per process, and an explicit one st
     });
     defer pod.deinit();
     try testing.expect(!std.mem.eql(u8, Id.of(pod), Id.of(a)));
+}
+
+test "OTEL_BSP_* map onto the batch settings as Go reads them" {
+    const cfg = bspConfigFromEnv(.{ .pairs = &.{
+        .{ "OTEL_BSP_MAX_QUEUE_SIZE", "4096" },
+        .{ "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1024" },
+        .{ "OTEL_BSP_SCHEDULE_DELAY", "250" },
+        .{ "OTEL_BSP_EXPORT_TIMEOUT", "1500" },
+    } });
+    try testing.expectEqual(@as(usize, 4096), cfg.max_queue_size);
+    try testing.expectEqual(@as(usize, 1024), cfg.max_export_batch_size);
+    try testing.expectEqual(@as(i64, 250), cfg.schedule_delay.toMilliseconds());
+    try testing.expectEqual(@as(i64, 1500), cfg.export_timeout.toMilliseconds());
+
+    // A batch larger than the queue is not cut to the queue size. Go falls
+    // back to the default batch size, or to the queue size when that is
+    // smaller still.
+    const over = bspConfigFromEnv(.{ .pairs = &.{
+        .{ "OTEL_BSP_MAX_QUEUE_SIZE", "1000" },
+        .{ "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "2000" },
+    } });
+    try testing.expectEqual(@as(usize, 512), over.max_export_batch_size);
+    const small = bspConfigFromEnv(.{ .pairs = &.{
+        .{ "OTEL_BSP_MAX_QUEUE_SIZE", "100" },
+        .{ "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "2000" },
+    } });
+    try testing.expectEqual(@as(usize, 100), small.max_export_batch_size);
+    // The default batch against a queue smaller than it.
+    const narrow = bspConfigFromEnv(.{ .pairs = &.{.{ "OTEL_BSP_MAX_QUEUE_SIZE", "100" }} });
+    try testing.expectEqual(@as(usize, 100), narrow.max_export_batch_size);
 }
 
 test "propagator wraps custom propagator in baggage egress filter without globals" {
