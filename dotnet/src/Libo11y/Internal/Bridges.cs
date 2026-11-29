@@ -28,36 +28,24 @@ internal sealed class PolicyActivityProcessor(SensitivityPolicy policy) : BasePr
                 data.SetTag(k, v);
             }
         }
-    }
-}
 
-/// <summary>
-/// Wraps an injected Activity exporter so span, event, and link tags are classified once before export.
-/// </summary>
-internal sealed class PolicyActivityExporter(BaseExporter<Activity> inner, SensitivityPolicy policy)
-    : BaseExporter<Activity>
-{
-    public override ExportResult Export(in Batch<Activity> batch)
-    {
-        foreach (var activity in batch)
+        foreach (ref var spanEvent in data.EnumerateEvents())
         {
-            var tags = activity.TagObjects.ToList();
-            var (classified, changed) = policy.ClassifyFlat(Signal.Traces, tags);
-            if (changed)
+            var (attributes, eventChanged) = policy.ClassifyFlat(Signal.Traces, spanEvent.Tags);
+            if (eventChanged)
             {
-                foreach (var (k, _) in tags) activity.SetTag(k, null);
-                foreach (var (k, v) in classified) activity.SetTag(k, v);
+                spanEvent = new ActivityEvent(spanEvent.Name, spanEvent.Timestamp, new ActivityTagsCollection(attributes));
             }
         }
-        return inner.Export(in batch);
-    }
 
-    protected override bool OnForceFlush(int timeoutMilliseconds) => inner.ForceFlush(timeoutMilliseconds);
-    protected override bool OnShutdown(int timeoutMilliseconds) => inner.Shutdown(timeoutMilliseconds);
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing) inner.Dispose();
-        base.Dispose(disposing);
+        foreach (ref var link in data.EnumerateLinks())
+        {
+            var (attributes, linkChanged) = policy.ClassifyFlat(Signal.Traces, link.Tags);
+            if (linkChanged)
+            {
+                link = new ActivityLink(link.Context, new ActivityTagsCollection(attributes));
+            }
+        }
     }
 }
 
