@@ -754,3 +754,201 @@ async def test_connect_async_server_stream_isolates_context_and_cross_task_aclos
         assert len(server_spans) == 1
         assert (server_spans[0].attributes or {})["rpc.response.status_code"] == "OK"
         rec.assert_conforms()
+
+
+async def test_connect_abandoned_sync_and_async_server_streams_close_in_context_and_export() -> (
+    None
+):
+    import gc
+    import time
+
+    from connectrpc.request import Headers as ConnectHeaders
+
+    from libo11y.record import current_record
+
+    # 1. Sync abandoned partially-consumed stream closes inside server context on worker.
+    sync_cleanup_span_ids: list[int] = []
+
+    def _sync_handler(_req: StringValue, _ctx: RPCContext) -> Iterator[StringValue]:
+        try:
+            yield StringValue(value="one")
+            yield StringValue(value="two")
+        finally:
+            sync_cleanup_span_ids.append(trace.get_current_span().get_span_context().span_id)
+            current_record().set("cleanup.sync", True)
+
+    with start_recorder(service_name="connect-orphan-sync") as rec:
+        sync_ic = instrument.sync_server_interceptor(telemetry=rec.telemetry, canonical_line=True)
+        ctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        stream = sync_ic.intercept_server_stream_sync(_sync_handler, StringValue(value="go"), ctx)
+        assert next(stream).value == "one"
+        del stream
+        gc.collect()
+        deadline = time.monotonic() + 2.0
+        while not rec.spans() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        [span] = [s for s in rec.spans() if s.kind is SpanKind.SERVER]
+        assert span.context is not None
+        assert sync_cleanup_span_ids == [span.context.span_id]
+        summaries = [
+            lr.log_record.attributes or {}
+            for lr in rec.otel_logs()
+            if (lr.log_record.attributes or {}).get("event.name") == "o11y.request.summary"
+        ]
+        assert len(summaries) == 1
+        assert summaries[0].get("cleanup.sync") is True
+
+    # 2. Async abandoned partially-consumed stream schedules scoped aclose and exports span.
+    async_cleanup_span_ids: list[int] = []
+
+    async def _async_handler(_req: StringValue, _ctx: RPCContext) -> AsyncIterator[StringValue]:
+        try:
+            yield StringValue(value="one")
+            yield StringValue(value="two")
+        finally:
+            async_cleanup_span_ids.append(trace.get_current_span().get_span_context().span_id)
+            current_record().set("cleanup.async", True)
+
+    with start_recorder(service_name="connect-orphan-async") as rec:
+        async_ic = instrument.server_interceptor(telemetry=rec.telemetry, canonical_line=True)
+        ctx2: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        astream = async_ic.intercept_server_stream(_async_handler, StringValue(value="go"), ctx2)
+        assert (await anext(astream)).value == "one"
+        del astream
+        gc.collect()
+        for _ in range(100):
+            if rec.spans():
+                break
+            await asyncio.sleep(0.01)
+        [aspan] = [s for s in rec.spans() if s.kind is SpanKind.SERVER]
+        assert aspan.context is not None
+        assert async_cleanup_span_ids == [aspan.context.span_id]
+        asummaries = [
+            lr.log_record.attributes or {}
+            for lr in rec.otel_logs()
+            if (lr.log_record.attributes or {}).get("event.name") == "o11y.request.summary"
+        ]
+        assert len(asummaries) == 1
+        assert asummaries[0].get("cleanup.async") is True
+
+
+async def test_connect_client_stream_iter_and_aiter_errors_mark_span_failed() -> None:
+    from connectrpc.request import Headers as ConnectHeaders
+
+    class _BadAsyncIterable:
+        def __aiter__(self) -> AsyncIterator[StringValue]:
+            raise RuntimeError("aiter exploded")
+
+    class _BadSyncIterable:
+        def __iter__(self) -> Iterator[StringValue]:
+            raise RuntimeError("iter exploded")
+
+    def _bad_async_call(_r: StringValue, _c: RPCContext) -> AsyncIterator[StringValue]:
+        return _BadAsyncIterable()  # type: ignore[return-value]
+
+    def _bad_sync_call(_r: StringValue, _c: RPCContext) -> Iterator[StringValue]:
+        return _BadSyncIterable()  # type: ignore[return-value]
+
+    ctx: RPCContext = RequestContext(
+        method=STREAM,
+        http_method="POST",
+        request_headers=ConnectHeaders(),
+        server_address="connect.test:8080",
+    )
+
+    with start_recorder(service_name="connect-bad-iter") as rec:
+        async_ic = instrument.client_interceptor(telemetry=rec.telemetry)
+        sync_ic = instrument.sync_client_interceptor(telemetry=rec.telemetry)
+
+        with pytest.raises(RuntimeError, match="aiter exploded"):
+            async for _ in async_ic.intercept_server_stream(
+                _bad_async_call,
+                StringValue(value="x"),
+                ctx,
+            ):
+                pass
+
+        with pytest.raises(RuntimeError, match="iter exploded"):
+            for _ in sync_ic.intercept_server_stream_sync(
+                _bad_sync_call,
+                StringValue(value="x"),
+                ctx,
+            ):
+                pass
+
+        spans = [s for s in rec.spans() if s.kind is SpanKind.CLIENT]
+        assert len(spans) == 2
+        for span in spans:
+            attrs = span.attributes or {}
+            assert span.status.status_code is StatusCode.ERROR
+            assert attrs["rpc.response.status_code"] == "UNKNOWN"
+            assert attrs["error.type"] == "RuntimeError"
+            assert [e.name for e in span.events] == ["exception"]
+
+
+def test_connect_sync_orphan_worker_survives_os_fork() -> None:
+    import gc
+    import os
+    import time
+
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork not available")
+
+    from connectrpc.request import Headers as ConnectHeaders
+
+    def _handler(_req: StringValue, _ctx: RPCContext) -> Iterator[StringValue]:
+        yield StringValue(value="one")
+        yield StringValue(value="two")
+
+    # Start the orphan worker in the parent before forking.
+    with start_recorder(service_name="connect-fork-parent") as parent_rec:
+        parent_ic = instrument.sync_server_interceptor(telemetry=parent_rec.telemetry)
+        parent_ctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        parent_stream = parent_ic.intercept_server_stream_sync(
+            _handler, StringValue(value="p"), parent_ctx
+        )
+        getattr(parent_stream, "close")()  # noqa: B009
+
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        exit_code = 1
+        try:
+            with start_recorder(service_name="connect-fork-child") as child_rec:
+                child_ic = instrument.sync_server_interceptor(telemetry=child_rec.telemetry)
+                child_ctx: RPCContext = RequestContext(
+                    method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+                )
+                child_stream = child_ic.intercept_server_stream_sync(
+                    _handler, StringValue(value="c"), child_ctx
+                )
+                next(child_stream)
+                del child_stream
+                gc.collect()
+                deadline = time.monotonic() + 2.0
+                while not child_rec.spans() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                count = len([s for s in child_rec.spans() if s.kind is SpanKind.SERVER])
+                os.write(write_fd, f"{count}".encode())
+                exit_code = 0 if count == 1 else 2
+        finally:
+            os.close(write_fd)
+            os._exit(exit_code)
+    else:
+        os.close(write_fd)
+        try:
+            data = os.read(read_fd, 32)
+        finally:
+            os.close(read_fd)
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, (
+            f"child failed with status={status}, data={data!r}"
+        )
+        assert data == b"1"

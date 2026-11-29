@@ -1005,3 +1005,305 @@ def test_httpx_redirect_strips_cross_mount_undeclared_and_filtered_hop_headers()
             assert resp2.status_code == 200
         assert "traceparent" not in seen_filtered
         assert "baggage" not in seen_filtered
+
+
+async def test_httpx_and_requests_omit_default_ports_and_emit_go_metric_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    import requests.adapters
+
+    seen = _Seen()
+    with start_recorder() as rec:
+        with _sync_client(rec, seen) as client:
+            client.get("http://api.local:80/a")
+            client.get("https://api.local:443/b")
+            client.get("http://api.local:8080/c")
+        spans = [_attrs(s) for s in _client_spans(rec)]
+        pts = rec.metric_points("http.client.request.duration")
+
+    assert spans[0]["server.address"] == "api.local"
+    assert "server.port" not in spans[0]
+    assert spans[1]["server.address"] == "api.local"
+    assert "server.port" not in spans[1]
+    assert (spans[2]["server.address"], spans[2]["server.port"]) == ("api.local", 8080)
+    by_scheme_port = {
+        (p["attributes"].get("url.scheme"), p["attributes"].get("server.port")): p["attributes"]
+        for p in pts
+    }
+    assert ("http", None) in by_scheme_port
+    assert ("https", None) in by_scheme_port
+    assert ("http", 8080) in by_scheme_port
+    for mattrs in by_scheme_port.values():
+        assert mattrs["network.protocol.name"] == "http"
+        assert mattrs["network.protocol.version"] == "2"
+
+    class _FakeRaw(io.BytesIO):
+        version = 11
+
+    def fake_send(
+        self: Any,
+        request: requests.PreparedRequest,
+        *args: Any,
+        **kwargs: Any,
+    ) -> requests.Response:
+        del self, args, kwargs
+        resp = requests.Response()
+        resp.request = request
+        resp.url = request.url or ""
+        resp.status_code = 200
+        resp.raw = _FakeRaw(b"ok")
+        return resp
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    with start_recorder() as rec:
+        sess = requests.Session()
+        o11y_requests.mount(sess, telemetry=rec.telemetry)
+        try:
+            sess.get("http://api.local:80/a")
+            sess.get("https://api.local:443/b")
+            sess.get("http://api.local:8080/c")
+        finally:
+            sess.close()
+        rspans = [_attrs(s) for s in _client_spans(rec)]
+        rpts = rec.metric_points("http.client.request.duration")
+
+    assert rspans[0]["server.address"] == "api.local"
+    assert "server.port" not in rspans[0]
+    assert rspans[1]["server.address"] == "api.local"
+    assert "server.port" not in rspans[1]
+    assert (rspans[2]["server.address"], rspans[2]["server.port"]) == ("api.local", 8080)
+    r_by_key = {
+        (p["attributes"].get("url.scheme"), p["attributes"].get("server.port")): p["attributes"]
+        for p in rpts
+    }
+    assert ("http", None) in r_by_key
+    assert ("https", None) in r_by_key
+    assert ("http", 8080) in r_by_key
+    for mattrs in r_by_key.values():
+        assert mattrs["network.protocol.name"] == "http"
+        assert mattrs["network.protocol.version"] == "1.1"
+
+
+async def test_httpx_cross_origin_redirect_to_uninstrumented_mount_strips_headers() -> None:
+    from opentelemetry import baggage, context
+
+    seen_a: list[dict[str, str]] = []
+    seen_b: list[dict[str, str]] = []
+
+    def _hop_a(req: httpx.Request) -> httpx.Response:
+        seen_a.append({k.lower(): v for k, v in req.headers.items()})
+        return httpx.Response(302, headers={"Location": "http://plain.test/dest"})
+
+    def _hop_b(req: httpx.Request) -> httpx.Response:
+        seen_b.append({k.lower(): v for k, v in req.headers.items()})
+        return httpx.Response(200, text="ok")
+
+    bag_ctx = baggage.set_baggage("tenant", "acme")
+    tok = context.attach(bag_ctx)
+    try:
+        with start_recorder() as rec:
+            # Sync: instrumented origin -> plain uninstrumented mount
+            sync_a = o11y_httpx.SyncTransport(httpx.MockTransport(_hop_a), telemetry=rec.telemetry)
+            plain_b = httpx.MockTransport(_hop_b)
+            with httpx.Client(
+                mounts={"http://inst.test": sync_a, "http://plain.test": plain_b},
+                follow_redirects=True,
+            ) as client:
+                assert client.get("http://inst.test/start").status_code == 200
+
+            # Async: instrumented origin -> plain uninstrumented mount
+            async_a = o11y_httpx.AsyncTransport(
+                httpx.MockTransport(_hop_a), telemetry=rec.telemetry
+            )
+            async with httpx.AsyncClient(
+                mounts={"http://inst.test": async_a, "http://plain.test": plain_b},
+                follow_redirects=True,
+            ) as aclient:
+                assert (await aclient.get("http://inst.test/start")).status_code == 200
+
+        assert len(seen_a) == 2
+        assert len(seen_b) == 2
+        for hdrs in seen_a:
+            assert "traceparent" in hdrs and "baggage" in hdrs
+        for hdrs in seen_b:
+            assert "traceparent" not in hdrs and "baggage" not in hdrs
+    finally:
+        context.detach(tok)
+
+
+def test_requests_copied_redirect_next_and_uninstrumented_adapter_strip_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    import requests.adapters
+    from opentelemetry import baggage, context
+
+    seen_hops: list[tuple[str, dict[str, str]]] = []
+
+    def fake_send(
+        self: Any,
+        request: requests.PreparedRequest,
+        *args: Any,
+        **kwargs: Any,
+    ) -> requests.Response:
+        del self, args, kwargs
+        url = request.url or ""
+        seen_hops.append((url, {k.lower(): str(v) for k, v in request.headers.items()}))
+        resp = requests.Response()
+        resp.request = request
+        resp.url = url
+        if url.endswith("/start"):
+            resp.status_code = 302
+            resp.headers["Location"] = "https://other.example/final"
+            resp.raw = io.BytesIO(b"")
+        else:
+            resp.status_code = 200
+            resp.raw = io.BytesIO(b"ok")
+        return resp
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    bag_ctx = baggage.set_baggage("tenant", "acme")
+    tok = context.attach(bag_ctx)
+    try:
+        with start_recorder() as rec:
+            # 1. Instrumented http:// redirecting to an UNINSTRUMENTED https:// adapter.
+            sess1 = requests.Session()
+            sess1.mount("http://", o11y_requests.HTTPAdapter(telemetry=rec.telemetry))
+            sess1.mount("https://", requests.adapters.HTTPAdapter())
+            try:
+                assert sess1.get("http://origin.example/start").status_code == 200
+            finally:
+                sess1.close()
+
+            # 2. Both adapters instrumented; copy response.next before sending and send both.
+            sess2 = requests.Session()
+            o11y_requests.mount(sess2, telemetry=rec.telemetry)
+            try:
+                r = sess2.get("http://origin.example/start", allow_redirects=False)
+                assert r.next is not None
+                next_copy = r.next.copy()
+                assert sess2.send(r.next).status_code == 200
+                assert sess2.send(next_copy).status_code == 200
+            finally:
+                sess2.close()
+
+        assert len(seen_hops) == 5
+        # Hop 0 (sess1 start) and Hop 2 (sess2 start) have trace context.
+        assert "traceparent" in seen_hops[0][1] and "baggage" in seen_hops[0][1]
+        assert "traceparent" in seen_hops[2][1] and "baggage" in seen_hops[2][1]
+        # Uninstrumented dest (hop 1), original next (hop 3), and copied next (hop 4) are clean.
+        for idx in (1, 3, 4):
+            assert "traceparent" not in seen_hops[idx][1]
+            assert "baggage" not in seen_hops[idx][1]
+    finally:
+        context.detach(tok)
+
+
+def test_requests_gzip_decode_error_and_buffered_reads_keep_span_open() -> None:
+    import gzip
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import urllib3.exceptions
+
+    valid_payload = b"abcdefghijklmnopqrstuvwxyz" * 4
+    valid_gzip = gzip.compress(valid_payload)
+
+    class _GzipHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"not-valid-gzip-bytes" if self.path == "/bad-gzip" else valid_gzip
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _GzipHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with start_recorder() as rec:
+            sess = requests.Session()
+            o11y_requests.mount(sess, telemetry=rec.telemetry)
+            try:
+                # 1. Invalid gzip body raises DecodeError after urllib3's internal release_conn().
+                r_bad = sess.get(f"http://127.0.0.1:{port}/bad-gzip", stream=True)
+                with pytest.raises(urllib3.exceptions.DecodeError):
+                    r_bad.raw.read(decode_content=True)
+                r_bad.close()
+
+                # 2. Valid gzip body read in small chunks keeps span open until buffered data ends.
+                r_ok = sess.get(f"http://127.0.0.1:{port}/ok-gzip", stream=True)
+                first = r_ok.raw.read(8, decode_content=True)
+                assert first == valid_payload[:8]
+                assert len(_client_spans(rec)) == 1
+                rest = r_ok.raw.read(decode_content=True)
+                assert first + rest == valid_payload
+                assert len(_client_spans(rec)) == 2
+                r_ok.close()
+            finally:
+                sess.close()
+
+            bad_span, ok_span = _client_spans(rec)
+            assert bad_span.status.status_code == StatusCode.ERROR
+            assert _attrs(bad_span)["error.type"] == "urllib3.exceptions.DecodeError"
+            assert _exception_events(bad_span) == ["exception"]
+            assert ok_span.status.status_code != StatusCode.ERROR
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_requests_slot_only_raw_proxy_readlines_positive_hint_ends_span_on_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests.adapters
+
+    class _SlotOnlyRaw:
+        __slots__ = ("_chunks", "version")
+
+        def __init__(self) -> None:
+            self._chunks = [[b"line1\n"], [b"line2\n"]]
+            self.version = 11
+
+        def readlines(self, hint: int = -1) -> list[bytes]:
+            del hint
+            if self._chunks:
+                return self._chunks.pop(0)
+            return []
+
+    def fake_send(
+        self: Any,
+        request: requests.PreparedRequest,
+        *args: Any,
+        **kwargs: Any,
+    ) -> requests.Response:
+        del self, args, kwargs
+        resp = requests.Response()
+        resp.request = request
+        resp.url = request.url or ""
+        resp.status_code = 200
+        resp.raw = _SlotOnlyRaw()
+        return resp
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    with start_recorder() as rec:
+        sess = requests.Session()
+        sess.mount("http://", o11y_requests.HTTPAdapter(telemetry=rec.telemetry))
+        try:
+            resp = sess.get("http://api.local/lines", stream=True)
+            assert resp.raw.readlines(10) == [b"line1\n"]
+            assert _client_spans(rec) == []
+            assert resp.raw.readlines(10) == [b"line2\n"]
+            assert _client_spans(rec) == []
+            assert resp.raw.readlines(10) == []
+            assert len(_client_spans(rec)) == 1
+        finally:
+            sess.close()
