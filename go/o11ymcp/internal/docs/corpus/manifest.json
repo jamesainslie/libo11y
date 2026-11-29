@@ -277,15 +277,15 @@
       "path": "docs/DESIGN.md",
       "title": "libo11y design contract",
       "category": "docs",
-      "sha256": "4fe9196b9f6e5f514c15ba6c725866784349046da71ce4320a570afe2360f21b",
-      "bytes": 14592
+      "sha256": "deca7c1fc9738ae98085a6f90bb0b18efa785906c0d40bcfd637ba7f67668732",
+      "bytes": 15165
     },
     {
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "3713b161e21a4b27c8fd5ff3c0a9af3540c0ec17c552a897c373b86798966c03",
-      "bytes": 119559
+      "sha256": "fe934f5b9523580f20de5b13dd54ca15aaa8eaabf34729553ea96c84f47df928",
+      "bytes": 120690
     },
     {
       "path": "docs/RUM.md",
@@ -298,8 +298,8 @@
       "path": "docs/SPEC.md",
       "title": "The libo11y telemetry specification",
       "category": "docs",
-      "sha256": "3fa9f0ca632ae111e6ccb39a0264910589b245a6e85c3229df3518c6e9ef2571",
-      "bytes": 34790
+      "sha256": "36147094d4d6f9981ddda09b5a7370b05a183709e9116417701670b5b4eb631a",
+      "bytes": 35048
     },
     {
       "path": "docs/taxonomy/resource.md",
@@ -347,8 +347,8 @@
       "path": "java/README.md",
       "title": "libo11y Java",
       "category": "readme",
-      "sha256": "a7bc39a47e6c67f756a69b06edf4a1ff8f4093a4595b010879b9749b14443337",
-      "bytes": 38382
+      "sha256": "e7c690bb454c3a5299f8a54a53fb86d334c41b62ad437c8fe1aaab15bbae2c95",
+      "bytes": 40671
     },
     {
       "path": "ops/README.md",
