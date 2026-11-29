@@ -434,59 +434,6 @@ class AttachModeTest {
     }
 
     @Test
-    void providerProcessorTextFallbackMatchesSdk168AndRejectsSpoofingAndMultiProcessor() {
-        O11yOptions opts = O11yOptions.builder()
-                .serviceName("fallback-check")
-                .environment("test")
-                .hermetic()
-                .consoleEnabled(false)
-                .build();
-        O11yPolicy policy = O11y.createPolicy(opts);
-        Resource resource = policy.composeResource(opts, null, null, null);
-        SpanProcessor spanFront = policy.wrapSpanProcessors(List.of());
-        LogRecordProcessor logFront = policy.wrapLogRecordProcessors(List.of(), LogLimits.getDefault());
-
-        SdkTracerProvider validTp = SdkTracerProvider.builder()
-                .setResource(resource)
-                .addSpanProcessor(spanFront)
-                .build();
-        SdkLoggerProvider validLp = SdkLoggerProvider.builder()
-                .setResource(resource)
-                .addLogRecordProcessor(logFront)
-                .build();
-        SdkTracerProvider multiTp = SdkTracerProvider.builder()
-                .setResource(resource)
-                .addSpanProcessor(spanFront)
-                .addSpanProcessor(new TestParts.StoppableSpanProcessor())
-                .build();
-        Resource spoofedResource = resource.merge(Resource.create(
-                Attributes.of(AttributeKey.stringKey("app.note"), ", spanProcessor=" + spanFront + ", x=1")));
-        SdkTracerProvider spoofedTp = SdkTracerProvider.builder()
-                .setResource(spoofedResource)
-                .addSpanProcessor(new TestParts.StoppableSpanProcessor())
-                .build();
-        try {
-            assertTrue(
-                    O11y.matchesProviderProcessorText(validTp.toString(), "spanProcessor", spanFront),
-                    "OTel SDK 1.68 SdkTracerProvider.toString() must match fallback boundary");
-            assertTrue(
-                    O11y.matchesProviderProcessorText(validLp.toString(), "logRecordProcessor", logFront),
-                    "OTel SDK 1.68 SdkLoggerProvider.toString() must match fallback boundary");
-            assertFalse(
-                    O11y.matchesProviderProcessorText(multiTp.toString(), "spanProcessor", spanFront),
-                    "MultiSpanProcessor wrapping front + extra must fail fallback");
-            assertFalse(
-                    O11y.matchesProviderProcessorText(spoofedTp.toString(), "spanProcessor", spanFront),
-                    "Resource attribute containing spoofed processor text must fail fallback");
-        } finally {
-            validTp.shutdown();
-            validLp.shutdown();
-            multiTp.shutdown();
-            spoofedTp.shutdown();
-        }
-    }
-
-    @Test
     void disabledAttachSuppressesEmissionsToHostSuppliedProvidersWhilePreservingLocalConsoleAndPropagation() {
         java.io.ByteArrayOutputStream consoleBuf = new java.io.ByteArrayOutputStream();
         O11yOptions opts = O11yOptions.builder()

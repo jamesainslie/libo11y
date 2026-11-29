@@ -563,6 +563,10 @@ public final class O11y {
      * detaches inside {@link Telemetry#shutdown(Duration)}, and runs the startup canary when
      * enabled.
      *
+     * <p>With telemetry enabled, the SDK trace and log provider packages and their shared-state
+     * packages must allow reflective access from libo11y. Attach fails with
+     * {@link O11yException.ErrorCode#INVALID_OPTION} when it cannot verify the installed processor.
+     *
      * @param attachment the host-owned providers, resource, policy, fronts and observers
      * @param options logger, console, sink and shutdown timeout options; {@code null} uses defaults
      * @return the attached handle
@@ -703,14 +707,7 @@ public final class O11y {
                     O11yException.ErrorCode.INVALID_OPTION,
                     "attached span front was not created by the attachment's O11yPolicy");
         }
-        Object installed = readSharedStateProcessor(provider, "activeSpanProcessor");
-        boolean exact;
-        if (installed != UNREADABLE_PROCESSOR) {
-            exact = installed == spanFront;
-        } else {
-            exact = matchesProviderProcessorText(provider.toString(), "spanProcessor", spanFront);
-        }
-        if (!exact) {
+        if (readSharedStateProcessor(provider, "activeSpanProcessor") != spanFront) {
             throw new O11yException(
                     O11yException.ErrorCode.INVALID_OPTION,
                     "SdkTracerProvider has a SpanProcessor registered outside libo11y's policy front ("
@@ -735,14 +732,7 @@ public final class O11y {
                     O11yException.ErrorCode.INVALID_OPTION,
                     "attached log front was not created by the attachment's O11yPolicy");
         }
-        Object installed = readSharedStateProcessor(provider, "logRecordProcessor");
-        boolean exact;
-        if (installed != UNREADABLE_PROCESSOR) {
-            exact = installed == logFront;
-        } else {
-            exact = matchesProviderProcessorText(provider.toString(), "logRecordProcessor", logFront);
-        }
-        if (!exact) {
+        if (readSharedStateProcessor(provider, "logRecordProcessor") != logFront) {
             throw new O11yException(
                     O11yException.ErrorCode.INVALID_OPTION,
                     "SdkLoggerProvider has a LogRecordProcessor registered outside libo11y's policy front ("
@@ -752,45 +742,24 @@ public final class O11y {
         }
     }
 
-    /**
-     * Fallback verification when reflective access to {@code sharedState} is unavailable. Matches
-     * the final {@code ", <fieldName>="} segment (which comes after {@code resource=} in OTel SDK
-     * {@code toString()} output) and requires the exact processor representation bounded by
-     * {@code ','} (before {@code tracerConfigurator}/{@code loggerConfigurator} in SDK 1.68+) or
-     * {@code '}'}.
-     */
-    static boolean matchesProviderProcessorText(String providerText, String fieldName, Object front) {
-        String key = ", " + fieldName + "=";
-        int keyIdx = providerText.lastIndexOf(key);
-        if (keyIdx < 0) {
-            return false;
-        }
-        String expected = front.toString();
-        int valueStart = keyIdx + key.length();
-        int valueEnd = valueStart + expected.length();
-        if (valueEnd >= providerText.length() || !providerText.startsWith(expected, valueStart)) {
-            return false;
-        }
-        char boundary = providerText.charAt(valueEnd);
-        return boundary == ',' || boundary == '}';
-    }
-
-    private static final Object UNREADABLE_PROCESSOR = new Object();
-
     private static @Nullable Object readSharedStateProcessor(Object provider, String processorFieldName) {
         try {
             var sharedField = provider.getClass().getDeclaredField("sharedState");
             sharedField.setAccessible(true);
             Object sharedState = sharedField.get(provider);
-            if (sharedState == null) {
-                return UNREADABLE_PROCESSOR;
+            if (sharedState != null) {
+                var procField = sharedState.getClass().getDeclaredField(processorFieldName);
+                procField.setAccessible(true);
+                return procField.get(sharedState);
             }
-            var procField = sharedState.getClass().getDeclaredField(processorFieldName);
-            procField.setAccessible(true);
-            return procField.get(sharedState);
-        } catch (ReflectiveOperationException | RuntimeException ex) {
-            return UNREADABLE_PROCESSOR;
+        } catch (ReflectiveOperationException | java.lang.reflect.InaccessibleObjectException | SecurityException ex) {
+            // Attach requires proof of the installed processor's identity.
         }
+        throw new O11yException(
+                O11yException.ErrorCode.INVALID_OPTION,
+                "cannot verify the installed policy processor on "
+                        + provider.getClass().getSimpleName()
+                        + ". Attach mode requires reflective access to the SDK provider's shared state.");
     }
 
     /** Optional Logback appender installer; only loads Logback types when Logback is present. */
