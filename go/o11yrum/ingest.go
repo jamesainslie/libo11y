@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"mime"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -14,6 +15,10 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	codepb "google.golang.org/genproto/googleapis/rpc/code"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 // sinkTimeout bounds export. The context survives the client going away,
@@ -41,7 +46,7 @@ func (h *Handler) ingest(w http.ResponseWriter, r *http.Request, sig Signal) {
 	defer func() { h.tel.report(r.Context(), sig, rep) }()
 	refuse := func(corsOrigins map[string]bool, rej rejection) {
 		rep.reject(rej.reason)
-		h.reject(w, r, corsOrigins, rej)
+		h.rejectOTLP(w, r, corsOrigins, rej)
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST, OPTIONS")
@@ -261,9 +266,9 @@ func decodeRejection(err error) rejection {
 	}
 }
 
-// reject writes a refusal. CORS headers are set when the request's origin
-// is in corsOrigins, so a browser can read the status and Retry-After;
-// pass nil when the origin itself was refused.
+// reject writes a plain-text refusal for non-OTLP endpoints. CORS headers are
+// set when the request's origin is in corsOrigins, so a browser can read the
+// status and Retry-After; pass nil when the origin itself was refused.
 func (h *Handler) reject(w http.ResponseWriter, r *http.Request, corsOrigins map[string]bool, rej rejection) {
 	setCORS(w, r, corsOrigins)
 	if rej.retryAfter > 0 {
@@ -271,6 +276,71 @@ func (h *Handler) reject(w http.ResponseWriter, r *http.Request, corsOrigins map
 		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
 	}
 	http.Error(w, http.StatusText(rej.status), rej.status)
+}
+
+// rejectOTLP writes an OTLP/HTTP failure response whose body is a
+// google.rpc.Status message encoded in the request's OTLP encoding (protobuf
+// for application/x-protobuf or application/protobuf, JSON otherwise), while
+// preserving the HTTP status code, CORS headers, and Retry-After.
+func (h *Handler) rejectOTLP(w http.ResponseWriter, r *http.Request, corsOrigins map[string]bool, rej rejection) {
+	setCORS(w, r, corsOrigins)
+	if rej.retryAfter > 0 {
+		secs := max(1, int64(math.Ceil(rej.retryAfter.Seconds())))
+		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
+	}
+	st := &statuspb.Status{
+		Code:    int32(otlpStatusCode(rej.status)),
+		Message: http.StatusText(rej.status),
+	}
+	ctype := "application/json"
+	isProto := false
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && (mt == "application/x-protobuf" || mt == "application/protobuf") {
+		ctype = "application/x-protobuf"
+		isProto = true
+	}
+	var body []byte
+	var err error
+	if isProto {
+		body, err = proto.Marshal(st)
+	} else {
+		body, err = protojson.Marshal(st)
+	}
+	if err != nil {
+		h.log.ErrorContext(r.Context(), "o11yrum: encoding the OTLP error status", slog.Any("error", err))
+		http.Error(w, http.StatusText(rej.status), rej.status)
+		return
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(rej.status)
+	_, _ = w.Write(body)
+}
+
+// otlpStatusCode maps an HTTP failure status code to the corresponding
+// google.rpc.Code for an OTLP/HTTP Status response.
+func otlpStatusCode(httpStatus int) codepb.Code {
+	switch httpStatus {
+	case http.StatusBadRequest, http.StatusUnsupportedMediaType:
+		return codepb.Code_INVALID_ARGUMENT
+	case http.StatusUnauthorized:
+		return codepb.Code_UNAUTHENTICATED
+	case http.StatusForbidden:
+		return codepb.Code_PERMISSION_DENIED
+	case http.StatusNotFound:
+		return codepb.Code_NOT_FOUND
+	case http.StatusMethodNotAllowed:
+		return codepb.Code_UNIMPLEMENTED
+	case http.StatusRequestEntityTooLarge, http.StatusTooManyRequests:
+		return codepb.Code_RESOURCE_EXHAUSTED
+	case http.StatusInternalServerError:
+		return codepb.Code_INTERNAL
+	case http.StatusBadGateway, http.StatusServiceUnavailable:
+		return codepb.Code_UNAVAILABLE
+	case http.StatusGatewayTimeout:
+		return codepb.Code_DEADLINE_EXCEEDED
+	default:
+		return codepb.Code_UNKNOWN
+	}
 }
 
 // respond writes the OTLP export response in the request's encoding, with
@@ -309,7 +379,7 @@ func (h *Handler) respond(w http.ResponseWriter, r *http.Request, corsOrigins ma
 	body, err := marshal()
 	if err != nil {
 		h.log.ErrorContext(r.Context(), "o11yrum: encoding the export response", slog.Any("error", err))
-		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		h.rejectOTLP(w, r, corsOrigins, rejection{status: http.StatusInternalServerError, reason: "encode"})
 		return
 	}
 	setCORS(w, r, corsOrigins)

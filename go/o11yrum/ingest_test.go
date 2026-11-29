@@ -13,6 +13,10 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	codepb "google.golang.org/genproto/googleapis/rpc/code"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 type recordingSink struct {
@@ -481,4 +485,116 @@ apps:
 			t.Errorf("trace batch %d resource service.name = %q (ok=%v), want %q", i, v.Str(), ok, wantLogs[i])
 		}
 	}
+}
+
+func TestIngestErrorResponsesAreOTLPStatus(t *testing.T) {
+	decodeStatus := func(t *testing.T, w *httptest.ResponseRecorder, wantCType string) *statuspb.Status {
+		t.Helper()
+		if got := w.Header().Get("Content-Type"); got != wantCType {
+			t.Fatalf("Content-Type = %q, want %q (body=%q)", got, wantCType, w.Body.String())
+		}
+		var st statuspb.Status
+		switch wantCType {
+		case "application/json":
+			if err := protojson.Unmarshal(w.Body.Bytes(), &st); err != nil {
+				t.Fatalf("unmarshal JSON Status %q: %v", w.Body.String(), err)
+			}
+		case "application/x-protobuf":
+			if err := proto.Unmarshal(w.Body.Bytes(), &st); err != nil {
+				t.Fatalf("unmarshal protobuf Status: %v", err)
+			}
+		default:
+			t.Fatalf("unexpected content type %q", wantCType)
+		}
+		return &st
+	}
+
+	t.Run("malformed JSON returns JSON Status with CORS", func(t *testing.T) {
+		w := send(newTestHandler(t), http.MethodPost, "/_o11y/v1/traces", "application/json", "https://shop.example", "203.0.113.5:1000", []byte("{bad"))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", w.Code)
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://shop.example" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want https://shop.example", got)
+		}
+		st := decodeStatus(t, w, "application/json")
+		if st.GetCode() != int32(codepb.Code_INVALID_ARGUMENT) || st.GetMessage() != "Bad Request" {
+			t.Fatalf("status = %+v, want INVALID_ARGUMENT / Bad Request", st)
+		}
+	})
+
+	t.Run("malformed protobuf returns protobuf Status with CORS", func(t *testing.T) {
+		w := send(newTestHandler(t), http.MethodPost, "/_o11y/v1/traces", "application/x-protobuf", "https://shop.example", "203.0.113.5:1000", []byte{0xff, 0xff, 0xff})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", w.Code)
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://shop.example" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want https://shop.example", got)
+		}
+		st := decodeStatus(t, w, "application/x-protobuf")
+		if st.GetCode() != int32(codepb.Code_INVALID_ARGUMENT) || st.GetMessage() != "Bad Request" {
+			t.Fatalf("status = %+v, want INVALID_ARGUMENT / Bad Request", st)
+		}
+	})
+
+	t.Run("rate limit preserves Retry-After, CORS, and protobuf Status", func(t *testing.T) {
+		h := newTestHandler(t, &recordingSink{})
+		ld := sampleLogs()
+		ld.ResourceLogs().At(0).Resource().Attributes().PutStr("service.name", "shop-web")
+		protoBody, err := plogotlp.NewExportRequestFromLogs(ld).MarshalProto()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if w := send(h, http.MethodPost, "/_o11y/v1/logs", "application/x-protobuf", "https://shop.example", "203.0.113.5:1000", protoBody); w.Code != http.StatusOK {
+				t.Fatalf("warmup status = %d", w.Code)
+			}
+		}
+		w := send(h, http.MethodPost, "/_o11y/v1/logs", "application/x-protobuf", "https://shop.example", "203.0.113.5:1000", protoBody)
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "20" {
+			t.Fatalf("status=%d Retry-After=%q, want 429 and 20", w.Code, w.Header().Get("Retry-After"))
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://shop.example" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want https://shop.example", got)
+		}
+		st := decodeStatus(t, w, "application/x-protobuf")
+		if st.GetCode() != int32(codepb.Code_RESOURCE_EXHAUSTED) || st.GetMessage() != "Too Many Requests" {
+			t.Fatalf("status = %+v, want RESOURCE_EXHAUSTED / Too Many Requests", st)
+		}
+	})
+
+	t.Run("unsupported media type returns JSON Status", func(t *testing.T) {
+		w := send(newTestHandler(t), http.MethodPost, "/_o11y/v1/logs", "text/plain", "https://shop.example", "203.0.113.5:1000", []byte("hi"))
+		if w.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("status = %d, want 415", w.Code)
+		}
+		st := decodeStatus(t, w, "application/json")
+		if st.GetCode() != int32(codepb.Code_INVALID_ARGUMENT) || st.GetMessage() != "Unsupported Media Type" {
+			t.Fatalf("status = %+v, want INVALID_ARGUMENT / Unsupported Media Type", st)
+		}
+	})
+
+	t.Run("sink failure returns protobuf Status with Retry-After and CORS", func(t *testing.T) {
+		h := newTestHandler(t, &recordingSink{err: errors.New("collector-secret-detail")})
+		ld := sampleLogs()
+		ld.ResourceLogs().At(0).Resource().Attributes().PutStr("service.name", "shop-web")
+		protoBody, err := plogotlp.NewExportRequestFromLogs(ld).MarshalProto()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := send(h, http.MethodPost, "/_o11y/v1/logs", "application/x-protobuf", "https://shop.example", "203.0.113.5:1000", protoBody)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+			t.Fatalf("status=%d Retry-After=%q, want 503 with Retry-After", w.Code, w.Header().Get("Retry-After"))
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://shop.example" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want https://shop.example", got)
+		}
+		if strings.Contains(w.Body.String(), "collector-secret-detail") {
+			t.Fatalf("error body leaked sink detail: %q", w.Body.String())
+		}
+		st := decodeStatus(t, w, "application/x-protobuf")
+		if st.GetCode() != int32(codepb.Code_UNAVAILABLE) || st.GetMessage() != "Service Unavailable" {
+			t.Fatalf("status = %+v, want UNAVAILABLE / Service Unavailable", st)
+		}
+	})
 }
