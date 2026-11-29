@@ -195,7 +195,7 @@ PYTHON_RELEASE_VERSION ?= v0.1.0
 
 # The lockstep version every publishable Rust crate in rust/ carries, which
 # rust-release-check.sh validates. Moves only in a release commit.
-RUST_RELEASE_VERSION ?= v0.1.0
+RUST_RELEASE_VERSION ?= v0.2.0
 
 # The version c/build.zig.zon carries, which c-release-check.sh validates.
 # Moves only in a release commit.
