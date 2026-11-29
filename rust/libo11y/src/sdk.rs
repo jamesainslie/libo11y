@@ -235,12 +235,14 @@ impl Sdk {
     pub fn shutdown_with_timeout(&self, timeout: Duration) -> Result<(), ShutdownError> {
         self.0.shutdown.run(timeout, || {
             // The global SDK's shutdown releases the setup guard however it
-            // ends, a panic included.
+            // ends, a panic included. Construct the guard lazily so shutting
+            // down a local `Builder::build` SDK never releases an active
+            // global SDK's setup guard.
             let _release = self
                 .0
                 .global
                 .load(Ordering::Acquire)
-                .then_some(crate::setup::ReleaseOnDrop);
+                .then(|| crate::setup::ReleaseOnDrop);
             let deadline = Instant::now().checked_add(timeout);
             // Open every failure window before waking sleeping metric retries,
             // so an export interrupted by shutdown cannot fail before the

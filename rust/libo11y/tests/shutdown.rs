@@ -9,8 +9,8 @@ use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::trace::{Span as _, Tracer as _};
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 
-use common::{Gate, HangingMetrics, HangingSpans, Release, Spans, hermetic};
-use libo11y::{Sdk, Signal};
+use common::{Gate, HangingMetrics, HangingSpans, Release, ShutdownCounter, Spans, hermetic};
+use libo11y::{EnvLookup, Environment, PiiMode, Sdk, Signal};
 
 /// Wide on purpose: it catches a call that ignores its deadline, not a
 /// slow machine.
@@ -123,4 +123,183 @@ async fn the_async_shutdown_is_bounded_too() {
     assert!(err.failures()[0].is_timeout(), "{err}");
     let again = sdk.shutdown_async().await.expect_err("the stored result");
     assert_eq!(again.to_string(), err.to_string());
+}
+
+fn assert_shut_once(case: &str, counters: [(&str, &ShutdownCounter); 5]) {
+    for (name, counter) in counters {
+        assert_eq!(counter.count(), 1, "{case}: {name}");
+    }
+}
+
+#[test]
+fn failed_build_shuts_down_injected_parts_exactly_once() {
+    // Early validation failures: missing service name, invalid PII key,
+    // unknown propagator, and unknown metric exporter.
+    let cases: Vec<(&str, libo11y::Builder)> = vec![
+        (
+            "no service name",
+            Sdk::builder()
+                .environment(Environment::Test)
+                .without_otel_env(),
+        ),
+        (
+            "short pii hash key",
+            hermetic("bad-key").pii_mode(PiiMode::Hash),
+        ),
+        (
+            "unknown propagator",
+            Sdk::builder()
+                .service_name("bad-prop")
+                .environment(Environment::Test)
+                .env_lookup(EnvLookup::from_pairs([("OTEL_PROPAGATORS", "bogus")])),
+        ),
+        (
+            "disabled with no service name",
+            Sdk::builder()
+                .environment(Environment::Test)
+                .env_lookup(EnvLookup::from_pairs([("OTEL_SDK_DISABLED", "true")])),
+        ),
+    ];
+    for (name, base) in cases {
+        let (span_exp, span_proc, metric_exp, extra_sink, log_exp) = (
+            ShutdownCounter::default(),
+            ShutdownCounter::default(),
+            ShutdownCounter::default(),
+            ShutdownCounter::default(),
+            ShutdownCounter::default(),
+        );
+        base.with_span_exporter(span_exp.clone())
+            .with_span_processor(span_proc.clone())
+            .with_metric_exporter(metric_exp.clone())
+            .with_extra_metric_sink(extra_sink.clone())
+            .with_log_exporter(log_exp.clone())
+            .build()
+            .expect_err(name);
+        assert_shut_once(
+            name,
+            [
+                ("span exporter", &span_exp),
+                ("span processor", &span_proc),
+                ("metric exporter", &metric_exp),
+                ("extra metric sink", &extra_sink),
+                ("log exporter", &log_exp),
+            ],
+        );
+    }
+
+    // Failure while selecting metric exporter from env tears down injected
+    // span processor, span exporter, extra metric sink, and log exporter.
+    let (span_exp, span_proc, extra_sink, log_exp) = (
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+    );
+    Sdk::builder()
+        .service_name("bad-metric-exporter")
+        .environment(Environment::Test)
+        .env_lookup(EnvLookup::from_pairs([("OTEL_METRICS_EXPORTER", "bogus")]))
+        .with_span_exporter(span_exp.clone())
+        .with_span_processor(span_proc.clone())
+        .with_extra_metric_sink(extra_sink.clone())
+        .with_log_exporter(log_exp.clone())
+        .build()
+        .expect_err("bogus metric exporter");
+    for (name, counter) in [
+        ("span exporter", &span_exp),
+        ("span processor", &span_proc),
+        ("extra metric sink", &extra_sink),
+        ("log exporter", &log_exp),
+    ] {
+        assert_eq!(counter.count(), 1, "bad metric exporter: {name}");
+    }
+}
+
+#[test]
+fn disabled_sdk_shuts_down_injected_parts_once() {
+    // Disabled SDK shuts down each injected part once (not twice on drop).
+    let (span_exp, span_proc, metric_sink, extra_sink, log_exp) = (
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+    );
+    let disabled = Sdk::builder()
+        .service_name("disabled-once")
+        .environment(Environment::Test)
+        .env_lookup(EnvLookup::from_pairs([("OTEL_SDK_DISABLED", "true")]))
+        .with_span_exporter(span_exp.clone())
+        .with_span_processor(span_proc.clone())
+        .with_metric_sink(metric_sink.clone())
+        .with_extra_metric_sink(extra_sink.clone())
+        .with_log_exporter(log_exp.clone())
+        .build()
+        .expect("disabled SDK");
+    disabled.shutdown().expect("disabled shutdown");
+    assert_shut_once(
+        "disabled SDK",
+        [
+            ("span exporter", &span_exp),
+            ("span processor", &span_proc),
+            ("metric sink", &metric_sink),
+            ("extra metric sink", &extra_sink),
+            ("log exporter", &log_exp),
+        ],
+    );
+}
+
+#[test]
+fn mid_exporter_failure_and_replacement_shut_down_injected_parts_once() {
+    // Replaced builder components shut down when superseded, and the active
+    // replacement shuts down on SDK shutdown.
+    let (first_span, second_span) = (ShutdownCounter::default(), ShutdownCounter::default());
+    let sdk = hermetic("replace")
+        .with_span_exporter(first_span.clone())
+        .with_span_exporter(second_span.clone())
+        .build()
+        .expect("SDK");
+    assert_eq!(first_span.count(), 1, "replaced span exporter");
+    assert_eq!(second_span.count(), 0, "active span exporter");
+    sdk.shutdown().expect("shutdown");
+    assert_eq!(first_span.count(), 1, "replaced not shut twice");
+    assert_eq!(second_span.count(), 1, "active shut once");
+
+    // When metrics and spans are injected (already taken into `Exporters`) and
+    // building the log exporter fails, both the taken exporters and all
+    // remaining injected components shut down exactly once.
+    #[cfg(feature = "otlp-http")]
+    {
+        let (metric_exp, span_exp, span_proc, extra_sink) = (
+            ShutdownCounter::default(),
+            ShutdownCounter::default(),
+            ShutdownCounter::default(),
+            ShutdownCounter::default(),
+        );
+        Sdk::builder()
+            .service_name("mid-exporters-fail")
+            .environment(Environment::Test)
+            .env_lookup(EnvLookup::from_pairs([
+                ("OTEL_LOGS_EXPORTER", "otlp"),
+                ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf"),
+                (
+                    "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
+                    "/nonexistent/libo11y-test-ca.pem",
+                ),
+            ]))
+            .with_metric_exporter(metric_exp.clone())
+            .with_span_exporter(span_exp.clone())
+            .with_span_processor(span_proc.clone())
+            .with_extra_metric_sink(extra_sink.clone())
+            .build()
+            .expect_err("unreadable log OTLP certificate");
+        for (name, counter) in [
+            ("metric exporter", &metric_exp),
+            ("span exporter", &span_exp),
+            ("span processor", &span_proc),
+            ("extra metric sink", &extra_sink),
+        ] {
+            assert_eq!(counter.count(), 1, "mid-exporters failure: {name}");
+        }
+    }
 }
