@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry;
 using Xunit;
 
 namespace Libo11y.Tests;
@@ -42,6 +43,64 @@ public sealed class IntegrationsTests
 
         using var json = await client.GetAsync("/data");
         Assert.Equal(["db;dur=1"], json.Headers.GetValues("Server-Timing"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AspNetCoreMiddleware_SeparatesRequestContextFromAmbientContext(bool publicEndpoint)
+    {
+        using var recorder = new O11yRecorder();
+        using var ambient = new Activity("host request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        ambient.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        var previousBaggage = Baggage.Current;
+        Baggage.Current = Baggage.Create(new() { ["outer"] = "kept" });
+
+        try
+        {
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Baggage handlerBaggage = default;
+            var middleware = new O11yHttpMiddleware(async _ =>
+            {
+                await release.Task;
+                handlerBaggage = Baggage.Current;
+            }, new O11yHttpMiddlewareOptions { Telemetry = recorder.Telemetry, PublicEndpoint = publicEndpoint });
+            var request = new DefaultHttpContext();
+            var remote = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(),
+                ActivityTraceFlags.Recorded, isRemote: true);
+            request.Request.Headers["traceparent"] = $"00-{remote.TraceId}-{remote.SpanId}-01";
+            request.Request.Headers["baggage"] = "remote=value";
+
+            Task invocation = middleware.InvokeAsync(request);
+            var outsideBaggage = Baggage.Current;
+            release.SetResult();
+            await invocation;
+
+            var span = Assert.Single(recorder.Spans());
+            if (publicEndpoint)
+            {
+                Assert.Equal(default, span.ParentSpanId);
+                Assert.NotEqual(ambient.TraceId, span.TraceId);
+                Assert.NotEqual(remote.TraceId, span.TraceId);
+                Assert.Equal(remote, Assert.Single(span.Links).Context);
+                Assert.Empty(handlerBaggage.GetBaggage());
+            }
+            else
+            {
+                Assert.Equal(remote.TraceId, span.TraceId);
+                Assert.Equal(remote.SpanId, span.ParentSpanId);
+                Assert.Empty(span.Links);
+                Assert.Equal("value", handlerBaggage.GetBaggage("remote"));
+                Assert.Null(handlerBaggage.GetBaggage("outer"));
+            }
+            Assert.Equal("kept", outsideBaggage.GetBaggage("outer"));
+            Assert.Equal("kept", Baggage.Current.GetBaggage("outer"));
+            Assert.Same(ambient, Activity.Current);
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
     }
 
     [Fact]
@@ -94,6 +153,23 @@ public sealed class IntegrationsTests
         rec.AssertTriangle();
     }
 
+    [Fact]
+    public async Task AspNetCoreMiddleware_RecordsExceptionTypeWithoutMessage()
+    {
+        using var recorder = new O11yRecorder();
+        var failure = new InvalidOperationException("private application details");
+        var middleware = new O11yHttpMiddleware(_ => Task.FromException(failure),
+            new O11yHttpMiddlewareOptions { Telemetry = recorder.Telemetry });
+
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(
+            () => middleware.InvokeAsync(new DefaultHttpContext())));
+
+        var span = Assert.Single(recorder.Spans());
+        Assert.Equal(ActivityStatusCode.Error, span.Status);
+        Assert.Null(span.StatusDescription);
+        Assert.Equal(typeof(InvalidOperationException).FullName, span.GetTagItem("error.type"));
+    }
+
     private sealed class StubHttpHandler(Action<HttpRequestMessage> onRequest) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -134,6 +210,90 @@ public sealed class IntegrationsTests
         string fullUrl = span.GetTagItem("url.full")?.ToString() ?? "";
         Assert.DoesNotContain("user:pass", fullUrl);
         Assert.Equal("inventory", span.GetTagItem("peer.service"));
+    }
+
+    [Fact]
+    public async Task HttpMessageHandler_RecordsExceptionTypeWithoutMessage()
+    {
+        using var recorder = new O11yRecorder();
+        var failure = new HttpRequestException("private transport details");
+        using var client = new HttpClient(new O11yHttpMessageHandler(
+            telemetry: recorder.Telemetry, innerHandler: new StubHttpHandler(_ => throw failure)));
+
+        Assert.Same(failure, await Assert.ThrowsAsync<HttpRequestException>(
+            () => client.GetAsync("https://example.test/ping")));
+
+        var span = Assert.Single(recorder.Spans());
+        Assert.Equal(ActivityStatusCode.Error, span.Status);
+        Assert.Null(span.StatusDescription);
+        Assert.Equal(typeof(HttpRequestException).FullName, span.GetTagItem("error.type"));
+    }
+
+    [Fact]
+    public async Task HttpMessageHandler_RedactsPresignedQueryValuesOnlyInTelemetry()
+    {
+        using var recorder = new O11yRecorder();
+        const string query = "?color=blue%26green&X-Amz-Signature=one&X-Amz-Credential=two&" +
+            "X-Amz-Security-Token=three&AWSAccessKeyId=four&Signature=five&%73ig=six&" +
+            "X-Goog-Signature=seven&sig=eight";
+        using var client = new HttpClient(new O11yHttpMessageHandler(
+            telemetry: recorder.Telemetry,
+            innerHandler: new StubHttpHandler(request =>
+                Assert.Equal("https://example.test/object" + query, request.RequestUri!.OriginalString))));
+
+        using var response = await client.GetAsync("https://example.test/object" + query);
+
+        var span = Assert.Single(recorder.Spans());
+        Assert.Equal("https://example.test/object?color=blue%26green&X-Amz-Signature=REDACTED&" +
+            "X-Amz-Credential=REDACTED&X-Amz-Security-Token=REDACTED&AWSAccessKeyId=REDACTED&" +
+            "Signature=REDACTED&sig=REDACTED&X-Goog-Signature=REDACTED&sig=REDACTED",
+            span.GetTagItem("url.full"));
+    }
+
+    [Theory]
+    [InlineData("/denied", HttpStatusCode.OK)]
+    [InlineData("/redirect", HttpStatusCode.Redirect)]
+    public async Task HttpMessageHandler_EnforcesPropagationFilterOnDefaultTransport(
+        string requestPath, HttpStatusCode expectedStatus)
+    {
+        using var recorder = new O11yRecorder();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var app = builder.Build();
+        app.MapGet("/redirect", () => Results.Redirect("/denied"));
+        app.MapGet("/{path}", (HttpContext context) => string.Join('|',
+            context.Request.Headers["traceparent"], context.Request.Headers["tracestate"],
+            context.Request.Headers["baggage"], context.Request.Headers["Correlation-Context"]));
+        await app.StartAsync();
+
+        using var ambient = new Activity("client request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        ambient.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        ambient.TraceStateString = "example=state";
+        ambient.AddBaggage("native", "ambient");
+        using var client = new HttpClient(new O11yHttpMessageHandler(
+            telemetry: recorder.Telemetry,
+            propagateFilter: uri => uri.AbsolutePath != "/denied"))
+        {
+            BaseAddress = new Uri(Assert.Single(app.Urls)),
+        };
+
+        using var denied = await client.GetAsync(requestPath);
+        Assert.Equal(expectedStatus, denied.StatusCode);
+        if (expectedStatus == HttpStatusCode.OK)
+        {
+            Assert.Equal("|||", await denied.Content.ReadAsStringAsync());
+        }
+        else
+        {
+            Assert.Equal("/denied", denied.Headers.Location?.OriginalString);
+        }
+
+        using var allowed = await client.GetAsync("/allowed");
+        var span = Assert.Single(recorder.Spans(),
+            span => Equals(span.GetTagItem("url.full"), new Uri(client.BaseAddress, "/allowed").AbsoluteUri));
+        Assert.Equal($"00-{span.TraceId}-{span.SpanId}-01|example=state||",
+            await allowed.Content.ReadAsStringAsync());
     }
 
     [Fact]

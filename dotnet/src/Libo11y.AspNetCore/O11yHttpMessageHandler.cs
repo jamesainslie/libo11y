@@ -9,6 +9,11 @@ namespace Libo11y.AspNetCore;
 /// Instrumented HttpClient DelegatingHandler that injects W3C headers, strips URL credentials,
 /// and records http.client.request.duration with exemplars.
 /// </summary>
+/// <remarks>
+/// The default transport leaves header injection to libo11y. With a propagation filter, it returns
+/// redirects to the caller so every subsequent request can pass through the filter.
+/// For a custom inner handler, disable its own propagation and automatic redirects when using a filter.
+/// </remarks>
 public sealed class O11yHttpMessageHandler : DelegatingHandler
 {
     private static readonly ActivitySource Source = new("libo11y.http", O11y.Version);
@@ -23,7 +28,11 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         Func<Uri, bool>? propagateFilter = null,
         string? peerService = null,
         HttpMessageHandler? innerHandler = null)
-        : base(innerHandler ?? new HttpClientHandler())
+        : base(innerHandler ?? new SocketsHttpHandler
+        {
+            ActivityHeadersPropagator = DistributedContextPropagator.CreateNoOutputPropagator(),
+            AllowAutoRedirect = propagateFilter is null,
+        })
     {
         _telemetry = telemetry;
         _propagateFilter = propagateFilter;
@@ -82,7 +91,7 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         catch (Exception ex)
         {
             error = ex;
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.SetStatus(ActivityStatusCode.Error);
             activity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
             throw;
         }
@@ -112,7 +121,24 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
 
     public static string StripCredentials(Uri uri)
     {
-        var b = new UriBuilder(uri) { UserName = "", Password = "" };
-        return b.Uri.AbsoluteUri;
+        var sanitized = new UriBuilder(uri) { UserName = "", Password = "" };
+        if (uri.Query.Length > 1)
+        {
+            string[] parameters = uri.Query[1..].Split('&');
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                int separator = parameters[i].IndexOf('=');
+                if (separator < 0) continue;
+
+                string key = parameters[i][..separator];
+                if (Uri.UnescapeDataString(key) is "X-Amz-Signature" or "X-Amz-Credential" or
+                    "X-Amz-Security-Token" or "AWSAccessKeyId" or "Signature" or "sig" or "X-Goog-Signature")
+                {
+                    parameters[i] = key + "=REDACTED";
+                }
+            }
+            sanitized.Query = string.Join('&', parameters);
+        }
+        return sanitized.Uri.AbsoluteUri;
     }
 }
