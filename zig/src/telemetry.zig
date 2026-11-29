@@ -377,11 +377,11 @@ pub const Telemetry = struct {
         }
     };
 
-    fn hasSignalProvider(self: *const Telemetry, signal: spec.Signal) bool {
+    fn hasActiveSignalWork(self: *const Telemetry, signal: spec.Signal) bool {
         return switch (signal) {
-            .logs => self.logger_provider != null,
-            .metrics => self.meter_provider != null,
-            .traces => self.tracer_provider != null,
+            .logs => if (self.logger_provider) |p| p.processors.len > 0 else false,
+            .metrics => if (self.meter_provider) |p| p.pipelines.len > 0 else false,
+            .traces => if (self.tracer_provider) |p| p.processors.len > 0 else false,
             else => false,
         };
     }
@@ -447,8 +447,10 @@ pub const Telemetry = struct {
         const signals = [_]spec.Signal{ .logs, .metrics, .traces };
         for (&self.shutdown_tasks, signals) |*task, signal| {
             task.* = .{ .telemetry = self, .signal = signal, .deadline = signal_deadline };
-            if (!self.hasSignalProvider(signal)) {
-                task.done.set(self.io);
+            if (!self.hasActiveSignalWork(signal)) {
+                // Null or processor/reader-free provider: mark shut down
+                // directly without needing a concurrent task.
+                SignalTask.run(task);
                 continue;
             }
             if (self.io.concurrent(SignalTask.run, .{task})) |future| {
@@ -535,6 +537,9 @@ pub const Telemetry = struct {
                     task.future = null;
                 } else if (task.unscheduled) {
                     task.unscheduled = false;
+                    // Give deferred teardown a fresh deadline so processors
+                    // that honor their deadline can still flush cleanly.
+                    task.deadline = deadline_mod.after(self.io, signals_mod.default_shutdown_timeout);
                     SignalTask.run(task);
                 }
             }
@@ -547,9 +552,11 @@ pub const Telemetry = struct {
         }
     }
 
-    /// Flushes logs, metrics, and traces sequentially under one shared timeout
-    /// (default 5 seconds).
+    /// Flushes logs, metrics, and traces under one shared timeout (default 5
+    /// seconds). Returns a clean report without touching providers once
+    /// shutdown has started, matching Go.
     pub fn forceFlush(self: *Telemetry, timeout: ?Io.Duration) ShutdownReport {
+        if (self.shutdown_started.load(.acquire)) return .{};
         const dl = deadline_mod.after(self.io, timeout orelse signals_mod.default_shutdown_timeout);
         var report: ShutdownReport = .{};
         if (self.logger_provider) |lp| {
@@ -3718,13 +3725,18 @@ test "deinit waits for a concurrent shutdown caller paused before deadline compu
 
 test "shutdown returns ExportFailed within deadline when concurrency is unavailable and deinit runs deferred teardown" {
     const RecordingProc = struct {
+        io: Io,
         shutdown_calls: std.atomic.Value(u32) = .init(0),
+        saw_fresh_deadline: std.atomic.Value(bool) = .init(false),
 
         fn onStart(_: *anyopaque, _: Context, _: *span_mod.SpanData) void {}
         fn onEnd(_: *anyopaque, _: *const span_mod.SpanData) void {}
         fn forceFlush(_: *anyopaque, _: Deadline) processor.ExportError!void {}
-        fn shutdown(ptr: *anyopaque, _: Deadline) processor.ExportError!void {
+        fn shutdown(ptr: *anyopaque, dl: Deadline) processor.ExportError!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (deadline_mod.remaining(self.io, dl).nanoseconds > 0) {
+                self.saw_fresh_deadline.store(true, .release);
+            }
             _ = self.shutdown_calls.fetchAdd(1, .acq_rel);
         }
         const vtable: processor.SpanProcessor.VTable = .{
@@ -3737,7 +3749,7 @@ test "shutdown returns ExportFailed within deadline when concurrency is unavaila
 
     var single: Io.Threaded = .init_single_threaded;
     const single_io = single.io();
-    var proc: RecordingProc = .{};
+    var proc: RecordingProc = .{ .io = single_io };
 
     const t = try init(testing.allocator, single_io, .{
         .service_name = "no-conc-svc",
@@ -3751,16 +3763,68 @@ test "shutdown returns ExportFailed within deadline when concurrency is unavaila
     defer if (!cleaned) t.deinit();
 
     // Under a single-threaded Io, io.concurrent returns ConcurrencyUnavailable.
-    // shutdown must not run active providers inline; it reports ExportFailed
-    // immediately for active providers (metrics and traces), leaves null
-    // providers (logs) as null, and defers teardown to deinit.
-    const report = t.shutdown(.fromMilliseconds(10));
+    // shutdown must not run active processors inline; it reports ExportFailed
+    // for the active trace processor, leaves processor/reader-free signals
+    // (logs and metrics) as null, and defers teardown to deinit with a fresh
+    // deadline.
+    const report = t.shutdown(.zero);
     try testing.expectEqual(@as(?processor.ExportError, null), report.logs);
-    try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), report.metrics);
+    try testing.expectEqual(@as(?processor.ExportError, null), report.metrics);
     try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), report.traces);
     try testing.expectEqual(@as(u32, 0), proc.shutdown_calls.load(.acquire));
 
     cleaned = true;
     t.deinit();
     try testing.expectEqual(@as(u32, 1), proc.shutdown_calls.load(.acquire));
+    try testing.expect(proc.saw_fresh_deadline.load(.acquire));
+}
+
+test "deep-then-shallow shared graph node produces identical PII tokens across raw slice, struct literal, and Record" {
+    var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
+    defer log_exp.deinit();
+
+    const pii_key = "0123456789abcdef0123456789abcdef";
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "depth-order-svc",
+        .environment = "test",
+        .pii_mode = .hash,
+        .pii_hash_key = pii_key,
+        .console_enabled = false,
+        .log_exporter = log_exp.exporter(),
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t.deinit();
+
+    // Build X = { k: { leaf: 1 } } reached first at depth 31 (past max_depth=32
+    // for its child) and then again at depth 1.
+    const leaf_map = [_]log_record.KeyValue{.{ .key = "leaf", .value = .{ .int = 1 } }};
+    const shared_x = [_]log_record.KeyValue{.{ .key = "k", .value = .{ .map = &leaf_map } }};
+    var chain: [30][1]log_record.KeyValue = undefined;
+    chain[0] = .{.{ .key = "x", .value = .{ .map = &shared_x } }};
+    for (1..chain.len) |i| {
+        chain[i] = .{.{ .key = "n", .value = .{ .map = &chain[i - 1] } }};
+    }
+    const root_map = [_]log_record.KeyValue{
+        .{ .key = "a", .value = .{ .map = &chain[chain.len - 1] } },
+        .{ .key = "b", .value = .{ .map = &shared_x } },
+    };
+    const root_val: log_record.Value = .{ .map = &root_map };
+
+    t.logger().info(.background, "raw", @as([]const log_record.KeyValue, &.{
+        .{ .key = "host.ip", .value = root_val },
+    }));
+    t.logger().info(.background, "struct", .{ .@"host.ip" = root_val });
+    var rec = record_mod.Record.init(testing.allocator, testing.io);
+    defer rec.deinit();
+    rec.set("host.ip", root_val);
+    rec.emitEvent(Context.background, t, "rec.depth", .{});
+    _ = t.forceFlush(.fromSeconds(5));
+
+    try testing.expectEqual(@as(usize, 3), log_exp.records.items.len);
+    const tok_raw = log_record.find(log_exp.records.items[0].attributes, "host.ip").?.string;
+    const tok_struct = log_record.find(log_exp.records.items[1].attributes, "host.ip").?.string;
+    const tok_rec = log_record.find(log_exp.records.items[2].attributes, "host.ip").?.string;
+    try testing.expectEqualStrings(tok_raw, tok_struct);
+    try testing.expectEqualStrings(tok_raw, tok_rec);
 }

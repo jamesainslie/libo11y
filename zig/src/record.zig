@@ -136,6 +136,11 @@ pub const Record = struct {
 
     /// Returns a snapshot of accumulated attributes in insertion order,
     /// allocated in `arena`.
+    ///
+    /// Note: cyclic `log_record.Value` graphs stored in the record are
+    /// preserved isomorphically inside `arena` so downstream PII hashing
+    /// matches `Telemetry.event`. Callers walking a snapshot recursively
+    /// should guard against cycles.
     pub fn snapshot(r: *Record, arena: Allocator) Allocator.Error![]log_record.KeyValue {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);

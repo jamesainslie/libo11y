@@ -581,8 +581,32 @@ fn connectOnce(gpa: Allocator, io: Io, endpoint: *const Endpoint, limit: ?Deadli
 
 const LookupResolverFn = *const fn (*LookupJob) void;
 
+/// Process-lifetime allocator for detached DNS lookup jobs so a worker that
+/// outlives `Telemetry.deinit()` never touches a caller-scoped allocator.
+const lookup_allocator: Allocator = if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
+
+/// Caps concurrent detached DNS lookup threads so repeated stalled dials cannot
+/// spawn unbounded OS threads.
+const max_lookup_threads: u32 = 16;
+var active_lookup_threads: std.atomic.Value(u32) = .init(0);
+
+fn acquireLookupSlot() bool {
+    var cur = active_lookup_threads.load(.acquire);
+    while (cur < max_lookup_threads) {
+        if (active_lookup_threads.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |updated| {
+            cur = updated;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Heap-allocated, refcounted state for a detached DNS resolution thread so a
 /// stalled libc `getaddrinfo` cannot block `connectPosix` past `limit`.
+/// Allocated from `lookup_allocator` (process lifetime) so an abandoned worker
+/// can finish and free itself safely even after the caller destroys its SDK
+/// and allocator.
 const LookupJob = struct {
     gpa: Allocator,
     host_buf: [net.HostName.max_len + 1]u8 = undefined,
@@ -613,6 +637,7 @@ const LookupJob = struct {
 };
 
 fn lookupWorkerMain(job: *LookupJob) void {
+    defer _ = active_lookup_threads.fetchSub(1, .acq_rel);
     defer job.release();
     job.resolver(job);
     job.done.store(true, .release);
@@ -742,11 +767,15 @@ fn connectPosixWithResolver(
         return connectIpPosix(io, address, limit);
     } else |_| {}
     _ = net.HostName.init(endpoint.host) catch return error.UnknownHostName;
-    if (endpoint.host.len > net.HostName.max_len) return error.UnknownHostName;
+    _ = gpa;
+    if (!acquireLookupSlot()) return error.SystemResources;
 
-    const job = gpa.create(LookupJob) catch return error.SystemResources;
+    const job = lookup_allocator.create(LookupJob) catch {
+        _ = active_lookup_threads.fetchSub(1, .acq_rel);
+        return error.SystemResources;
+    };
     job.* = .{
-        .gpa = gpa,
+        .gpa = lookup_allocator,
         .host_len = endpoint.host.len,
         .port = endpoint.port,
         .resolver = resolver,
@@ -755,7 +784,8 @@ fn connectPosixWithResolver(
     job.host_buf[endpoint.host.len] = 0;
 
     const thread = std.Thread.spawn(.{}, lookupWorkerMain, .{job}) catch {
-        gpa.destroy(job);
+        lookup_allocator.destroy(job);
+        _ = active_lookup_threads.fetchSub(1, .acq_rel);
         return error.SystemResources;
     };
     thread.detach();
@@ -1317,14 +1347,12 @@ test "connectPosix returns DeadlineExpired promptly when resolver stalls past li
     try testing.expect(elapsed_ns < 200 * std.time.ns_per_ms);
     try testing.expect(!Stall.worker_exited.load(.acquire));
 
-    // Unblock the detached worker and wait until it frees its refcounted job
-    // so testing.allocator verifies zero leaks.
+    // Unblock the detached worker and wait until its lookup slot is released
+    // (which runs after job.release() in lookupWorkerMain).
     Stall.release.store(true, .release);
-    while (!Stall.worker_exited.load(.acquire)) {
+    while (active_lookup_threads.load(.acquire) != 0) {
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     }
-    // Allow worker's defer job.release() to finish right after worker_exited.
-    try testing.io.sleep(.fromMilliseconds(5), .awake);
 }
 
 test "connectPosix drains more than 32 resolved addresses without deadlocking" {

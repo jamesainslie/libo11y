@@ -423,9 +423,14 @@ pub const LogPipeline = struct {
             var cur = a;
             if (cur.value == .array) {
                 if (self.attr_replacer) |rep| {
-                    const replaced = rep.replace(rep.ptr, path, cur, arena) orelse continue;
-                    if (replaced.key.len == 0) continue;
-                    if (path.len == 0 and isReservedKey(replaced.key)) continue;
+                    const replaced = rep.replace(rep.ptr, path, cur, arena) orelse {
+                        if (depth > 0 and !walk.spend()) break;
+                        continue;
+                    };
+                    if (replaced.key.len == 0 or (path.len == 0 and isReservedKey(replaced.key))) {
+                        if (depth > 0 and !walk.spend()) break;
+                        continue;
+                    }
                     cur = replaced;
                 }
                 if (cur.value == .array) {
@@ -436,6 +441,9 @@ pub const LogPipeline = struct {
                     };
                     const processed_arr = self.processArray(arena, path, cur.key, cur.value.array, depth, walk) orelse continue;
                     cur.value = .{ .array = processed_arr };
+                } else if (depth > 0 and !walk.spend()) {
+                    if (walk.whole) out.appendSlice(arena, attrs[idx..]) catch {};
+                    break;
                 }
                 out.append(arena, cur) catch {};
                 continue;

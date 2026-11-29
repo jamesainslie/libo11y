@@ -745,8 +745,10 @@ pub const MeterProvider = struct {
     }
 
     /// Flushes every reader in order, under one deadline, and returns the
-    /// first error.
+    /// first error. After shutdown it does nothing, matching Go and the trace
+    /// and log providers.
     pub fn forceFlush(p: *MeterProvider, deadline: Deadline) ExportError!void {
+        if (p.is_shutdown.load(.acquire)) return;
         var first: ?ExportError = null;
         for (p.pipelines) |*pl| {
             pl.reader.forceFlush(deadline) catch |err| {
