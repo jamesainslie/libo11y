@@ -2,11 +2,14 @@
  * The SDK exporters over a Delivery, and the ExporterSet a platform builds.
  */
 import {
+  baselineOf,
   type ExporterRequest,
   type ExporterSet,
   exemplarMetricExporter,
+  type MetricBaseline,
   O11yError,
   type RecordingGate,
+  sinceBaseline,
 } from "@libo11y/core";
 import { type ExportResult, ExportResultCode } from "@opentelemetry/core";
 import {
@@ -27,7 +30,6 @@ import { OTLP_SIGNALS, type OtlpSignal } from "../contracts/otlp.ts";
 import type { Delivery, DeliveryResult, SendMode } from "../contracts/transport.ts";
 import type { SignalEndpoints } from "./endpoints.ts";
 import { UNLOAD_BODY_LIMIT } from "./http.ts";
-import { baselineOf, type MetricBaseline, sinceBaseline } from "./metric-baseline.ts";
 import { serializeLogs, serializeMetrics, serializeSpans } from "./serialize.ts";
 
 /** Options the exporters share. */

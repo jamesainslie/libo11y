@@ -198,7 +198,7 @@ export function instrumentFetchWith(
     };
 
     let args: [string | URL | Request, RequestInit | undefined] = [input, init];
-    if (shouldPropagate(url, propagateTo)) {
+    if (grant.recording() && shouldPropagate(url, propagateTo)) {
       // fetch takes init's headers over the Request's, so the copy starts from the same source.
       let headers: Headers | undefined;
       try {

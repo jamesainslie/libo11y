@@ -58,6 +58,7 @@ import { ExportWatch } from "./export-watch.ts";
 import {
   gatedLogExporter,
   gatedLogRecordProcessor,
+  gatedMetricReader,
   gatedSampler,
   gatedSpanExporter,
   gatedSpanProcessor,
@@ -841,7 +842,16 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
       needsPlatform ? platform.buildExporters({ config, exemplars }) : {},
     );
 
-    const readers: IMetricReader[] = exporters.metricReader === undefined ? [] : [exporters.metricReader];
+    const gate = platform.gate;
+    const metricReader = exporters.metricReader;
+    const readers: IMetricReader[] = [];
+    if (metricReader !== undefined) {
+      readers.push(
+        gate !== undefined && metricReader === options.metricReader
+          ? gatedMetricReader(metricReader, gate)
+          : metricReader,
+      );
+    }
     const views = [...(options.views ?? []), ...bucketViews(options.histogramBuckets)];
     // sdk-metrics refuses a view with a name whose instrumentName is missing or a wildcard, so every
     // renaming view the store learns maps its stream back to one instrument.
@@ -872,7 +882,6 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
       }
     }
 
-    const gate = platform.gate;
     if (!config.sdkDisabled) {
       const spanProcessors: SpanProcessor[] = [];
       if (exporters.spanProcessor !== undefined) {
@@ -1043,15 +1052,11 @@ function deferCanary(handle: TelemetryHandle): void {
     handle.stopDeferredCanary?.();
     handle.stopDeferredCanary = undefined;
     try {
-      parts.pipeline.emit(
-        "info",
-        EVENT_TELEMETRY_CONFIGURED,
-        eventAttributes(EVENT_TELEMETRY_CONFIGURED, parts.summaryAttributes),
-        {
-          ctx: forceEmit(ROOT_CONTEXT),
-          otlpOnly: true,
-        },
-      );
+      parts.pipeline.emit("info", EVENT_TELEMETRY_CONFIGURED, parts.summaryAttributes, {
+        ctx: forceEmit(ROOT_CONTEXT),
+        otlpOnly: true,
+        eventName: EVENT_TELEMETRY_CONFIGURED,
+      });
     } catch {
       // Not strict: the deferred leg is best effort.
     }

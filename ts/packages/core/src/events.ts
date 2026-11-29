@@ -46,6 +46,6 @@ export function emitEvent(
     ...opts,
     ...(ctx === undefined ? {} : { ctx }),
     force: true,
-    shape: (read) => eventAttributes(name, read),
+    eventName: name,
   });
 }

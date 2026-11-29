@@ -10,7 +10,7 @@
  * for the duration of the OnEmit call"); the probe in logs-processor.test.ts proves the export then
  * lacks it. The record's attribute-count limit is not decremented for a deleted key.
  */
-import { type Context, context, createContextKey } from "@opentelemetry/api";
+import { type Context, context, createContextKey, SeverityNumber } from "@opentelemetry/api";
 import type { LogRecordProcessor, ReadWriteLogRecord } from "@opentelemetry/sdk-logs";
 import { Coalesced } from "./internal/coalesce.ts";
 import type { LogAttributes } from "./log-values.ts";
@@ -38,6 +38,12 @@ export class RedactingLogRecordProcessor implements LogRecordProcessor {
   }
 
   onEmit(record: ReadWriteLogRecord, ctx?: Context): void {
+    if (record.severityNumber === undefined || record.severityNumber === SeverityNumber.UNSPECIFIED) {
+      record.severityNumber = SeverityNumber.INFO;
+    }
+    if (record.severityText === undefined || record.severityText === "") {
+      record.severityText = SeverityNumber[record.severityNumber] ?? `Severity(${record.severityNumber})`;
+    }
     if (isClassified(ctx ?? context.active())) return;
     const attrs = record.attributes as Record<string, unknown>;
     const out = this.policy.logAttributes(attrs as LogAttributes) as Record<string, unknown>;

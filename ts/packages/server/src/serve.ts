@@ -52,8 +52,8 @@ export interface ServeOptions {
   readonly telemetry?: Telemetry;
   /**
    * Resolves the route template of a request, such as "/projects/:id", for the span name,
-   * http.route and the metric. A template that starts with a method and a space ("GET /x") names
-   * the span verbatim, as a Go ServeMux pattern does. Without a route the span is named by method.
+   * http.route and the metric. A method prefix such as "GET /x" is removed from the template.
+   * The span name uses the normalized request method followed by the route when present.
    * A function that throws leaves the request unrouted, and is reported to the error handler by the
    * class of what it threw, never with its message, which can quote the URL.
    */
@@ -176,8 +176,7 @@ export function instrumentServe<A extends unknown[]>(
       // By class only: the function is handed the request, and its error can quote the URL.
       reportError(opts.telemetry, "instrumentServe: the route option failed, the request is unrouted", err);
     }
-    const route = resolved === "" ? undefined : resolved;
-    const startRoute = route === undefined ? undefined : routeOnly(route);
+    const startRoute = routeOnly(resolved);
     const scheme = schemeOf(url);
 
     let extracted = context.active();
@@ -208,7 +207,7 @@ export function instrumentServe<A extends unknown[]>(
         spanOptions.links = [{ context: inbound }];
       }
     }
-    const span = tracer.startSpan(spanName(method, route), spanOptions, extracted);
+    const span = tracer.startSpan(spanName(method, startRoute), spanOptions, extracted);
     const routeSlot: RouteSlot = { open: true };
     let handlerContext = trace.setSpan(extracted, span).setValue(ROUTE_KEY, routeSlot);
     let record: WideRecord | undefined;
@@ -275,8 +274,8 @@ export function instrumentServe<A extends unknown[]>(
     const end = (outcome: Outcome): void => {
       let httpRoute = startRoute;
       if (routeSlot.route !== undefined) {
-        httpRoute = routeOnly(routeSlot.route);
-        span.updateName(spanName(method, routeSlot.route));
+        httpRoute = routeSlot.route;
+        span.updateName(spanName(method, httpRoute));
         span.setAttribute("http.route", httpRoute);
       }
       const failure = outcome.failure;
@@ -386,7 +385,7 @@ const ROUTE_KEY = createContextKey("libo11y.server.route");
  * Sets the route template of the server request being handled, such as "/projects/:id", for
  * frameworks that route inside the handler, as TanStack Start does. It is the counterpart of Go
  * reading r.Pattern after the ServeMux has run. When the request ends, the route set last names
- * the span ("<METHOD> <route>", or the route verbatim when it starts with a method and a space)
+ * the span using the normalized request method and the route template
  * and is the http.route of the span, the duration metric and the summary, in place of the one
  * ServeOptions.route resolved. The span starts under the name ServeOptions.route gives, so a
  * sampler sees that one.
@@ -396,21 +395,25 @@ const ROUTE_KEY = createContextKey("libo11y.server.route");
  * an empty route, it does nothing.
  */
 export function setRoute(route: string): void {
-  if (route === "") return;
+  const template = routeOnly(route);
+  if (template === undefined) return;
   const slot = context.active().getValue(ROUTE_KEY) as RouteSlot | undefined;
-  if (slot?.open === true) slot.route = route;
+  if (slot?.open === true) slot.route = template;
 }
 
 function spanName(method: string, route: string | undefined): string {
-  if (route === undefined || route === "") return methodName(method);
-  if (route.includes(" ")) return route;
-  return `${methodName(method)} ${route}`;
+  const name = methodName(method);
+  return route === undefined ? name : `${name} ${route}`;
 }
 
-// routeOnly strips a leading method from a route template ("GET /users/:id" -> "/users/:id").
-function routeOnly(route: string): string {
-  const space = route.indexOf(" ");
-  return space < 0 ? route : route.slice(space + 1);
+// Like Go's ServeMux, a route pattern can have a method and host before the path.
+function routeOnly(route: string | undefined): string | undefined {
+  if (route === undefined) return undefined;
+  const template = route.trimStart();
+  const pathStart = template.indexOf("/");
+  if (pathStart >= 0) return template.slice(pathStart).trimEnd();
+  const separator = template.search(/\s/);
+  return template.slice(separator + 1).trim() || undefined;
 }
 
 /**
