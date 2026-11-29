@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Libo11y.Internal;
 using OpenTelemetry;
 using OpenTelemetry.Context.Propagation;
 
@@ -16,8 +17,9 @@ namespace Libo11y.AspNetCore;
 /// </remarks>
 public sealed class O11yHttpMessageHandler : DelegatingHandler
 {
-    private static readonly ActivitySource Source = new("libo11y.http", O11y.Version);
+    private static readonly ActivitySource DefaultSource = new(TraceSources.Http, O11y.Version);
 
+    private readonly ActivitySource? _source;
     private readonly Telemetry? _telemetry;
     private readonly Func<Uri, bool>? _propagateFilter;
     private readonly string? _peerService;
@@ -35,11 +37,12 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         })
     {
         _telemetry = telemetry;
+        _source = telemetry is null ? DefaultSource : telemetry.GetIntegrationActivitySource(TraceSources.Http);
         _propagateFilter = propagateFilter;
         _peerService = peerService;
         if (_telemetry is not null)
         {
-            var meter = _telemetry.CreateMeter("libo11y.http", O11y.Version);
+            var meter = _telemetry.CreateMeter(TraceSources.Http, O11y.Version);
             _durationHist = meter.CreateHistogram<double>(
                 "http.client.request.duration",
                 unit: "s",
@@ -54,7 +57,7 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         string sanitizedUrl = uri is null ? "" : StripCredentials(uri);
 
         var sw = Stopwatch.StartNew();
-        using var activity = Source.StartActivity(method, ActivityKind.Client);
+        using var activity = _source?.StartActivity(method, ActivityKind.Client);
         activity?.SetTag("http.request.method", method);
         if (uri is not null)
         {

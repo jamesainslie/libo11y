@@ -5,6 +5,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Libo11y.AspNetCore;
 using Libo11y.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -649,6 +650,45 @@ public sealed class OtlpConfigurationTests
         while (receiver.LogRequests.Count == 0 && elapsed.Elapsed < TimeSpan.FromSeconds(4))
         {
             await Task.Delay(20);
+        }
+    }
+
+    [Fact]
+    public async Task OtlpTrace_KeepsGlobalAndHandleOwnedIntegrationSpansSeparate()
+    {
+        using var globalReceiver = new OtlpHttpReceiver();
+        using var localReceiver = new OtlpHttpReceiver();
+        const string service = "trace-isolation";
+        await using var global = O11y.Setup(OtlpOptions(service, TraceEnvironment(globalReceiver.Endpoint)));
+        await using var local = O11y.Init(OtlpOptions(service, TraceEnvironment(localReceiver.Endpoint)));
+
+        await Task.WhenAll(
+            ServeAsync("GET", telemetry: null),
+            ServeAsync("POST", local));
+        Assert.True((await local.ShutdownAsync()).IsOk);
+        Assert.True((await global.ShutdownAsync()).IsOk);
+
+        AssertScopeAndSpan(globalReceiver, "GET");
+        AssertScopeAndSpan(localReceiver, "POST");
+
+        static Task ServeAsync(string method, Telemetry? telemetry)
+        {
+            var middleware = new O11yHttpMiddleware(_ => Task.CompletedTask,
+                new O11yHttpMiddlewareOptions { Telemetry = telemetry });
+            var context = new DefaultHttpContext();
+            context.Request.Method = method;
+            return middleware.InvokeAsync(context);
+        }
+
+        static void AssertScopeAndSpan(OtlpHttpReceiver receiver, string name)
+        {
+            byte[] request = Assert.Single(receiver.TraceRequests).Body;
+            var scopeSpans = Assert.Single(ReadMessages(Assert.Single(ReadMessages(request, 1)), 2));
+            var scope = Assert.Single(ReadMessages(scopeSpans, 1));
+            Assert.Equal("libo11y.aspnetcore", Encoding.UTF8.GetString(Assert.Single(ReadMessages(scope, 1))));
+            Assert.Equal(O11y.Version, Encoding.UTF8.GetString(Assert.Single(ReadMessages(scope, 2))));
+            var span = Assert.Single(ReadMessages(scopeSpans, 2));
+            Assert.Equal(name, Encoding.UTF8.GetString(Assert.Single(ReadMessages(span, 5))));
         }
     }
 

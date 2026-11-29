@@ -299,20 +299,21 @@ public static class O11y
         // 1. TracerProvider
         TracerProvider? tracerProvider = null;
         ExportFailures? traceExportFailures = null;
+        TraceSources? traceSources = null;
         if (!sdkDisabled)
         {
+            var sharedSources = new List<string>(options.ActivitySources) { res.ServiceName };
+            if (installGlobals) sharedSources.Add("libo11y*");
+
+            // The SDK appends its configured processors to this composite and owns their lifecycle.
+            var processors = new CompositeProcessor<Activity>([new PolicyActivityProcessor(policy)]);
+            traceSources = new TraceSources(sharedSources, sampler, processors);
             var tb = Sdk.CreateTracerProviderBuilder()
                 .ConfigureServices(ConfigureSdkEnvironment)
                 .SetResourceBuilder(res.Builder)
                 .SetSampler(sampler)
-                .AddSource(res.ServiceName)
-                .AddSource("libo11y*")
-                .AddProcessor(new PolicyActivityProcessor(policy));
-
-            foreach (string src in options.ActivitySources)
-            {
-                tb.AddSource(src);
-            }
+                .AddProcessor(processors)
+                .AddInstrumentation(() => traceSources);
 
             if (options.SpanExporter is { } spanExporter)
             {
@@ -365,6 +366,7 @@ public static class O11y
 
             tracerProvider = tb.Build();
             rollback.Push(tracerProvider);
+            traceSources.Start();
         }
 
         // 2. MeterProvider
@@ -589,6 +591,7 @@ public static class O11y
 
         var telemetry = new Telemetry(
             tracerProvider: tracerProvider,
+            traceSources: traceSources,
             traceExportFailures: traceExportFailures,
             meterProvider: meterProvider,
             metricScope: metricScope,

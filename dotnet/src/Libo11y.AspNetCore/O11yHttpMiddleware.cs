@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Text.RegularExpressions;
+using Libo11y.Internal;
 using Libo11y.Spec;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -30,21 +31,25 @@ public sealed class O11yHttpMiddleware
 
     private sealed class RouteBox { public string? Route; }
 
-    private static readonly ActivitySource Source = new("libo11y.aspnetcore", O11y.Version);
+    private static readonly ActivitySource DefaultSource = new(TraceSources.AspNetCore, O11y.Version);
     private static readonly AsyncLocal<RouteBox?> RouteOverride = new();
     private const string BaggageSlot = "otel.baggage";
 
     private readonly RequestDelegate _next;
     private readonly O11yHttpMiddlewareOptions _options;
+    private readonly Telemetry? _telemetry;
+    private readonly ActivitySource? _source;
     private readonly Histogram<double>? _durationHist;
 
     public O11yHttpMiddleware(RequestDelegate next, O11yHttpMiddlewareOptions? options = null)
     {
         _next = next;
         _options = options ?? new O11yHttpMiddlewareOptions();
-        if (_options.Telemetry is not null)
+        _telemetry = _options.Telemetry;
+        _source = _telemetry is null ? DefaultSource : _telemetry.GetIntegrationActivitySource(TraceSources.AspNetCore);
+        if (_telemetry is not null)
         {
-            var meter = _options.Telemetry.CreateMeter("libo11y.aspnetcore", O11y.Version);
+            var meter = _telemetry.CreateMeter(TraceSources.AspNetCore, O11y.Version);
             _durationHist = meter.CreateHistogram<double>(
                 "http.server.request.duration",
                 unit: "s",
@@ -77,7 +82,7 @@ public sealed class O11yHttpMiddleware
             return;
         }
 
-        var prop = _options.Telemetry?.Propagator ?? Propagators.DefaultTextMapPropagator;
+        var prop = _telemetry?.Propagator ?? Propagators.DefaultTextMapPropagator;
         var extracted = prop.Extract(default, context.Request.Headers, static (headers, key) =>
             headers.TryGetValue(key, out var vals) ? vals.Where(static v => v is not null).Cast<string>() : []);
 
@@ -125,7 +130,7 @@ public sealed class O11yHttpMiddleware
         Exception? error = null;
         int statusCode = 500;
 
-        using var activity = Source.StartActivity(spanName, ActivityKind.Server, parent, links: links);
+        using var activity = _source?.StartActivity(spanName, ActivityKind.Server, parent, links: links);
         activity?.SetTag("http.request.method", method);
         activity?.SetTag("url.path", rawPath);
         activity?.SetTag("url.scheme", scheme);
@@ -208,7 +213,7 @@ public sealed class O11yHttpMiddleware
                 _durationHist.Record(durationSec, [.. tags]);
             }
 
-            if (_options.CanonicalLine && _options.Telemetry is not null)
+            if (_options.CanonicalLine && _telemetry is not null)
             {
                 var summary = rec.Snapshot();
                 summary["http.request.method"] = method;
@@ -218,7 +223,7 @@ public sealed class O11yHttpMiddleware
                 summary[SpecAttributes.Outcome] = (error is not null || statusCode >= 500) ? Outcome.Failure : Outcome.Success;
                 if (!string.IsNullOrEmpty(finalRoute)) summary["http.route"] = finalRoute;
                 if (error is not null) summary["error.type"] = error.GetType().FullName ?? error.GetType().Name;
-                _options.Telemetry.Event(SpecEvents.RequestSummary, summary);
+                _telemetry.Event(SpecEvents.RequestSummary, summary);
             }
 
             RouteOverride.Value = prevRoute;
