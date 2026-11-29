@@ -225,6 +225,27 @@ impl GrpcWebInspector {
     }
 }
 
+/// Trims leading and trailing HTTP optional whitespace (SP and HTAB, RFC 9110),
+/// preserving control bytes such as form feed (`0x0c`) and CR so they fail
+/// [`visible_ascii`] validation just like HTTP headers.
+fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if matches!(first, b' ' | b'\t') {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if matches!(last, b' ' | b'\t') {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Decodes an HTTP header value when every byte is visible ASCII or HTAB,
 /// matching `http::HeaderValue::to_str` and the gRPC ASCII `grpc-message` spec.
 fn visible_ascii(raw: &[u8]) -> Option<&str> {
@@ -250,8 +271,8 @@ fn parse_trailer_block(payload: &[u8]) -> Option<GrpcStatus> {
         let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
-        let key = line[..colon].trim_ascii();
-        let value = line[colon + 1..].trim_ascii();
+        let key = trim_ows(&line[..colon]);
+        let value = trim_ows(&line[colon + 1..]);
         if key.eq_ignore_ascii_case(b"grpc-status") {
             if status.is_none() {
                 status = Some(value);
@@ -543,6 +564,37 @@ mod tests {
             scan(GrpcWebFraming::Binary, &pct_utf8_msg, 64),
             Some(GrpcStatus::with_message(CODE_INTERNAL, "café"))
         );
+        // Only HTTP OWS (SP and HTAB) is trimmed in `0x80` trailer lines; a
+        // control byte such as form feed (`0x0c`) makes `grpc-status` malformed
+        // (`UNKNOWN`) and discards `grpc-message` (`None`).
+        let ows_ok = frame(TRAILER_FLAG, b"grpc-status: \t0 \r\n");
+        assert_eq!(
+            scan(GrpcWebFraming::Binary, &ows_ok, 64),
+            Some(GrpcStatus::new(CODE_OK))
+        );
+        for bad_status in [
+            b"grpc-status: \x0c0\r\n".as_slice(),
+            b"grpc-status: 0\x0c\r\n",
+        ] {
+            let wire = frame(TRAILER_FLAG, bad_status);
+            assert_eq!(
+                scan(GrpcWebFraming::Binary, &wire, 64),
+                Some(GrpcStatus::with_message(
+                    CODE_UNKNOWN,
+                    "invalid grpc-status"
+                ))
+            );
+        }
+        for bad_msg in [
+            b"grpc-status: 13\r\ngrpc-message: \x0cboom\r\n".as_slice(),
+            b"grpc-status: 13\r\ngrpc-message: boom\x0c\r\n",
+        ] {
+            let wire = frame(TRAILER_FLAG, bad_msg);
+            assert_eq!(
+                scan(GrpcWebFraming::Binary, &wire, 64),
+                Some(GrpcStatus::new(CODE_INTERNAL))
+            );
+        }
     }
 
     /// Scans a `grpc-web-text` body fed as `chunks`, then ends it.
