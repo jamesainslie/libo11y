@@ -262,8 +262,12 @@ func TestOwnersAreSeparateMetrics(t *testing.T) {
 	a := New(10, time.Now)
 	sum := Desc{Owner: "a", Scope: "app", Name: "x", Unit: "1", Kind: Sum, Monotonic: true}
 	hist := Desc{Owner: "b", Scope: "app", Name: "x", Unit: "s", Kind: Histogram, Bounds: []float64{1}}
-	if err := a.Add(sum, attribute.NewSet(attribute.String("service.name", "a")), 1); err != nil {
+	if err := a.Add(sum, attribute.NewSet(attribute.String("service.name", "a")), 5); err != nil {
 		t.Fatal(err)
+	}
+	before := a.Produce()
+	if len(before) != 1 || before[0].Scope.Name != "app" || before[0].Scope.Attributes.Len() != 0 {
+		t.Fatalf("before conflict: got %+v, want 1 unattributed ScopeMetrics", before)
 	}
 	if err := a.Record(hist, attribute.NewSet(attribute.String("service.name", "b")), 1); err != nil {
 		t.Fatalf("another owner's definition conflicted: %v", err)
@@ -272,34 +276,43 @@ func TestOwnersAreSeparateMetrics(t *testing.T) {
 	if len(sms) != 2 {
 		t.Fatalf("got %d ScopeMetrics, want 2 distinct scopes for incompatible definitions: %+v", len(sms), sms)
 	}
-	seenOwners := map[string]bool{}
-	for _, sm := range sms {
-		if sm.Scope.Name != "app" || len(sm.Metrics) != 1 || sm.Metrics[0].Name != "x" {
-			t.Fatalf("unexpected ScopeMetrics: %+v", sm)
-		}
-		v, ok := sm.Scope.Attributes.Value("service.name")
-		if !ok {
-			t.Fatalf("conflicting scope missing service.name attribute: %+v", sm.Scope)
-		}
-		seenOwners[v.AsString()] = true
+	// Owner "a" was already exported under the unattributed scope and must keep
+	// that exact scope identity after "b" introduces an incompatible definition.
+	if sms[0].Scope.Name != "app" || sms[0].Scope.Attributes.Len() != 0 || len(sms[0].Metrics) != 1 || sms[0].Metrics[0].Name != "x" {
+		t.Fatalf("established metric changed scope after conflict: got %+v", sms[0])
 	}
-	if !seenOwners["a"] || !seenOwners["b"] {
-		t.Fatalf("scope owners = %v, want a and b", seenOwners)
+	if got := sms[0].Metrics[0].Data.(metricdata.Sum[float64]).DataPoints[0].Value; got != 5 {
+		t.Fatalf("established metric value = %v, want 5", got)
+	}
+	v, ok := sms[1].Scope.Attributes.Value("service.name")
+	if sms[1].Scope.Name != "app" || !ok || v.AsString() != "b" || len(sms[1].Metrics) != 1 || sms[1].Metrics[0].Name != "x" {
+		t.Fatalf("conflicting owner scope = %+v, want app with service.name=b", sms[1])
 	}
 
-	// Adding a third owner with the same definition as "a" and an unconflicted
-	// metric in the same scope keeps every ScopeMetrics free of duplicate names.
+	// Adding a third owner compatible with "a" merges into the established
+	// unattributed scope; a fourth owner incompatible with "a" gets its own
+	// scoped ScopeMetrics; an unconflicted metric shares the unattributed scope.
 	sumC := Desc{Owner: "c", Scope: "app", Name: "x", Unit: "1", Kind: Sum, Monotonic: true}
+	histD := Desc{Owner: "d", Scope: "app", Name: "x", Unit: "s", Kind: Histogram, Bounds: []float64{1}}
 	other := Desc{Owner: "a", Scope: "app", Name: "y", Unit: "1", Kind: Sum, Monotonic: true}
 	if err := a.Add(sumC, attribute.NewSet(attribute.String("service.name", "c")), 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Record(histD, attribute.NewSet(attribute.String("service.name", "d")), 2); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.Add(other, attribute.NewSet(attribute.String("service.name", "a")), 3); err != nil {
 		t.Fatal(err)
 	}
 	sms = a.Produce()
-	if len(sms) != 4 {
-		t.Fatalf("got %d ScopeMetrics, want 4 (3 conflicting + 1 unconflicted): %+v", len(sms), sms)
+	if len(sms) != 3 {
+		t.Fatalf("got %d ScopeMetrics, want 3 (unattributed + b + d): %+v", len(sms), sms)
+	}
+	if sms[0].Scope.Attributes.Len() != 0 || len(sms[0].Metrics) != 2 {
+		t.Fatalf("unattributed scope = %+v, want x (merged a+c) and y", sms[0])
+	}
+	if pts := sms[0].Metrics[0].Data.(metricdata.Sum[float64]).DataPoints; len(pts) != 2 {
+		t.Fatalf("merged compatible sum points = %d, want 2", len(pts))
 	}
 	for _, sm := range sms {
 		seenNames := map[string]bool{}
@@ -311,33 +324,44 @@ func TestOwnersAreSeparateMetrics(t *testing.T) {
 		}
 	}
 
-	// An unowned metric conflicting with an owned metric stays in the
-	// unattributed scope without emitting an empty service.name attribute.
-	b := New(10, time.Now)
-	unowned := Desc{Owner: "", Scope: "app", Name: "x", Unit: "1", Kind: Sum, Monotonic: true}
-	if err := b.Add(unowned, attribute.NewSet(attribute.String("service.name", "sys")), 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Record(hist, attribute.NewSet(attribute.String("service.name", "b")), 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Add(other, attribute.NewSet(attribute.String("service.name", "a")), 2); err != nil {
-		t.Fatal(err)
-	}
-	sms = b.Produce()
-	if len(sms) != 2 {
-		t.Fatalf("got %d ScopeMetrics for unowned+owned conflict, want 2: %+v", len(sms), sms)
-	}
-	for _, sm := range sms {
-		if v, ok := sm.Scope.Attributes.Value("service.name"); ok && v.AsString() == "" {
-			t.Fatalf("emitted empty service.name scope attribute: %+v", sm.Scope)
-		}
-		seenNames := map[string]bool{}
-		for _, m := range sm.Metrics {
-			if seenNames[m.Name] {
-				t.Fatalf("ScopeMetrics %+v emitted duplicate metric name %q", sm.Scope, m.Name)
+	// An unowned metric conflicting with an owned metric (in either order)
+	// never emits an empty service.name attribute and never duplicates names.
+	for _, ownedFirst := range []bool{false, true} {
+		b := New(10, time.Now)
+		unowned := Desc{Owner: "", Scope: "app", Name: "x", Unit: "1", Kind: Sum, Monotonic: true}
+		if ownedFirst {
+			if err := b.Record(hist, attribute.NewSet(attribute.String("service.name", "b")), 1); err != nil {
+				t.Fatal(err)
 			}
-			seenNames[m.Name] = true
+			if err := b.Add(unowned, attribute.NewSet(attribute.String("service.name", "sys")), 1); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := b.Add(unowned, attribute.NewSet(attribute.String("service.name", "sys")), 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Record(hist, attribute.NewSet(attribute.String("service.name", "b")), 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := b.Add(other, attribute.NewSet(attribute.String("service.name", "a")), 2); err != nil {
+			t.Fatal(err)
+		}
+		sms = b.Produce()
+		if len(sms) != 2 {
+			t.Fatalf("ownedFirst=%v: got %d ScopeMetrics, want 2: %+v", ownedFirst, len(sms), sms)
+		}
+		for _, sm := range sms {
+			if v, ok := sm.Scope.Attributes.Value("service.name"); ok && v.AsString() == "" {
+				t.Fatalf("ownedFirst=%v: emitted empty service.name scope attribute: %+v", ownedFirst, sm.Scope)
+			}
+			seenNames := map[string]bool{}
+			for _, m := range sm.Metrics {
+				if seenNames[m.Name] {
+					t.Fatalf("ownedFirst=%v: ScopeMetrics %+v emitted duplicate metric name %q", ownedFirst, sm.Scope, m.Name)
+				}
+				seenNames[m.Name] = true
+			}
 		}
 	}
 }

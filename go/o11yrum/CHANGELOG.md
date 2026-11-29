@@ -10,17 +10,25 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- OTLP/HTTP ingest error responses now encode a `google.rpc.Status` message in
+  the request's OTLP encoding (`application/x-protobuf` or `application/json`)
+  instead of plain text, preserving HTTP status codes, CORS headers, and
+  `Retry-After`.
 - Incompatible metric definitions for the same scope and metric name from
-  different apps now emit in distinct `ScopeMetrics` keyed by the owner's
-  `service.name` scope attribute, so no `ScopeMetrics` carries duplicate
-  metric names.
-- App histogram ingestion now validates that `count` matches the sum of
-  `bucket_counts` without overflow and that `len(bucket_counts)` equals
-  `len(explicit_bounds) + 1`, rejecting inconsistent deltas as
-  `invalid_value`.
+  different apps now keep the first-seen definition (and compatible owners) in
+  the established unattributed scope while isolating only later incompatible
+  owners into distinct `ScopeMetrics` keyed by `service.name`, preserving
+  cumulative stream scope identity across collections without duplicate metric
+  names.
+- App histogram ingestion now accepts valid bucketless OTLP histograms (empty
+  `explicit_bounds` and empty `bucket_counts`, carrying `count` and `sum`) and
+  validates that `count` matches the sum of `bucket_counts` without overflow
+  and that `len(bucket_counts)` equals `len(explicit_bounds) + 1`, rejecting
+  inconsistent deltas as `invalid_value`.
 - App sum and histogram ingestion now ignore data points carrying the
-  OpenTelemetry `NoRecordedValue` flag without aggregating stale values or
-  consuming a `max_metrics_per_app` slot.
+  OpenTelemetry `NoRecordedValue` flag without aggregating stale values,
+  consuming a `max_metrics_per_app` slot, or counting flagged points in
+  whole-metric rejections (including at admission capacity).
 - Cumulative histogram merging now tracks `min` and `max` availability
   independently across every nonempty delta, omitting either extremum when
   any merged delta lacked it instead of fabricating or retaining stale values.

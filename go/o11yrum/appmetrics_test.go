@@ -757,3 +757,106 @@ func TestAppMetricNoRecordedValuePointsIgnored(t *testing.T) {
 		t.Fatalf("collected = %v, want only shop.live=3", got)
 	}
 }
+
+func TestAppMetricNoRecordedValueExcludedAtCapacity(t *testing.T) {
+	p := NewMetricProducer()
+	r := newManualReader(t, p)
+	cfg, err := ParseConfig([]byte("aggregation: {max_metrics_per_app: 1}\n" + testConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(WithConfig(cfg), WithMetricProducer(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	// Fill the single slot.
+	md1, ms1 := appMetricsBatch()
+	addDeltaSum(ms1, "shop.filled", 1, nil)
+	if code, resp := postMetrics(t, h, md1, "203.0.113.5:1000"); code != 200 || resp.PartialSuccess().RejectedDataPoints() != 0 {
+		t.Fatalf("fill: code=%d rejected=%d msg=%q", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+
+	// Send one metric with 1 live + 2 NoRecordedValue points, plus a histogram
+	// whose points are all flagged NoRecordedValue. Only the 1 live point should
+	// be counted as rejected under metric_limit.
+	md2, ms2 := appMetricsBatch()
+	mixed := addDeltaSum(ms2, "shop.over_cap", 5, nil)
+	for range 2 {
+		dp := mixed.Sum().DataPoints().AppendEmpty()
+		dp.SetIntValue(10)
+		dp.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+	}
+	flaggedHist := addDeltaHistogram(ms2, "shop.over_cap_flagged", []float64{1}, []uint64{1, 0}, 0.5)
+	flaggedHist.Histogram().DataPoints().At(0).SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+
+	code, resp := postMetrics(t, h, md2, "203.0.113.5:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 1 || !strings.Contains(resp.PartialSuccess().ErrorMessage(), "metric_limit=1") {
+		t.Fatalf("code=%d rejected=%d msg=%q, want 200 with metric_limit=1", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+	got := flatten(collect(t, r))
+	if len(got) != 1 || got["shop.filled{service.name=shop-web}"] != 1 {
+		t.Fatalf("collected = %v, want only shop.filled=1", got)
+	}
+}
+
+func TestAppMetricBucketlessHistogramAccepted(t *testing.T) {
+	p := NewMetricProducer()
+	r := newManualReader(t, p)
+	cfg, err := ParseConfig([]byte("aggregation: {max_metrics_per_app: 1}\n" + testConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(WithConfig(cfg), WithMetricProducer(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	// Empty bucketless delta consumes no slot; bogus bucketless delta (count=0,
+	// sum=3) is rejected; valid bucketless delta (bounds=[], counts=[], count=2,
+	// sum=3) is accepted and takes the slot.
+	md, ms := appMetricsBatch()
+	addBucketless := func(name string, count uint64, sum float64, lo, hi *float64) {
+		m := ms.AppendEmpty()
+		m.SetName(name)
+		m.SetUnit("s")
+		hm := m.SetEmptyHistogram()
+		hm.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+		dp := hm.DataPoints().AppendEmpty()
+		dp.SetCount(count)
+		dp.SetSum(sum)
+		if lo != nil {
+			dp.SetMin(*lo)
+		}
+		if hi != nil {
+			dp.SetMax(*hi)
+		}
+	}
+	addBucketless("shop.empty_bucketless", 0, 0, nil, nil)
+	addBucketless("shop.bogus_bucketless", 0, 3, nil, nil)
+	lo1, hi1 := 1.0, 2.0
+	addBucketless("shop.bucketless", 2, 3, &lo1, &hi1)
+	lo2, hi2 := 4.0, 4.0
+	addBucketless("shop.bucketless", 1, 4, &lo2, &hi2)
+
+	code, resp := postMetrics(t, h, md, "203.0.113.5:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 1 || !strings.Contains(resp.PartialSuccess().ErrorMessage(), "invalid_value=1") {
+		t.Fatalf("code=%d rejected=%d msg=%q, want 200 with invalid_value=1", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+	sms := collect(t, r)
+	if len(sms) != 1 || len(sms[0].Metrics) != 1 || sms[0].Metrics[0].Name != "shop.bucketless" {
+		t.Fatalf("unexpected collected metrics: %+v", sms)
+	}
+	dp := sms[0].Metrics[0].Data.(metricdata.Histogram[float64]).DataPoints[0]
+	if dp.Count != 3 || dp.Sum != 7 || len(dp.Bounds) != 0 || !slices.Equal(dp.BucketCounts, []uint64{3}) {
+		t.Fatalf("got count=%d sum=%v bounds=%v buckets=%v, want count=3 sum=7 bounds=[] buckets=[3]", dp.Count, dp.Sum, dp.Bounds, dp.BucketCounts)
+	}
+	if lo, ok := dp.Min.Value(); !ok || lo != 1 {
+		t.Fatalf("min = (%v, %v), want (1, true)", lo, ok)
+	}
+	if hi, ok := dp.Max.Value(); !ok || hi != 4 {
+		t.Fatalf("max = (%v, %v), want (4, true)", hi, ok)
+	}
+}
