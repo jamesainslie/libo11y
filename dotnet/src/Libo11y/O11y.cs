@@ -5,6 +5,8 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using Libo11y.Internal;
 using Libo11y.Spec;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Context.Propagation;
@@ -150,6 +152,22 @@ public static class O11y
         bool hermetic = O11yEnv.IsHermetic(options.Env);
         bool sdkDisabled = !hermetic && O11yEnvParser.IsSdkDisabled(envMap);
 
+        ConfigurationManager? sdkConfiguration = null;
+        if (options.Env is not null && !sdkDisabled)
+        {
+            sdkConfiguration = new ConfigurationManager();
+            ownedDisposables.Add(sdkConfiguration);
+            // IConfiguration matches keys case-insensitively. Keep the exact OTEL environment names.
+            sdkConfiguration.AddInMemoryCollection(envMap
+                .Where(entry => entry.Key.StartsWith("OTEL_", StringComparison.Ordinal) && entry.Key == entry.Key.ToUpperInvariant())
+                .Select(entry => new KeyValuePair<string, string?>(entry.Key, entry.Value)));
+        }
+
+        void ConfigureSdkEnvironment(IServiceCollection services)
+        {
+            if (sdkConfiguration is not null) services.AddSingleton<IConfiguration>(sdkConfiguration);
+        }
+
         var appClasses = SensitivityPolicy.LoadAppRegistries(options.AppRegistries);
         var violationRecorder = new ViolationRecorder();
         var policy = new SensitivityPolicy(options.PiiMode, options.PiiHashKey, appClasses, violationRecorder);
@@ -232,6 +250,7 @@ public static class O11y
         if (!sdkDisabled)
         {
             var tb = Sdk.CreateTracerProviderBuilder()
+                .ConfigureServices(ConfigureSdkEnvironment)
                 .SetResourceBuilder(res.Builder)
                 .SetSampler(sampler)
                 .AddSource(res.ServiceName)
@@ -268,13 +287,11 @@ public static class O11y
                     o.TimeoutMilliseconds = timeoutMs;
                     traceClient.Configure(o);
                     o.ExportProcessorType = ExportProcessorType.Batch;
-                    o.BatchExportProcessorOptions = new BatchExportActivityProcessorOptions
-                    {
-                        ScheduledDelayMilliseconds = delayMs,
-                        MaxQueueSize = maxQueue,
-                        MaxExportBatchSize = maxBatch,
-                        ExporterTimeoutMilliseconds = exportTimeout,
-                    };
+                    var batch = o.BatchExportProcessorOptions;
+                    batch.ScheduledDelayMilliseconds = delayMs;
+                    batch.MaxQueueSize = maxQueue;
+                    batch.MaxExportBatchSize = maxBatch;
+                    batch.ExporterTimeoutMilliseconds = exportTimeout;
                 });
             }
             else if (traceMode == "console")
@@ -299,6 +316,7 @@ public static class O11y
         if (!sdkDisabled)
         {
             var mb = Sdk.CreateMeterProviderBuilder()
+                .ConfigureServices(ConfigureSdkEnvironment)
                 .SetResourceBuilder(res.Builder)
                 .AddMeter(res.ServiceName)
                 .AddMeter("libo11y*");
@@ -415,6 +433,7 @@ public static class O11y
 
             var bridgeFactory = Microsoft.Extensions.Logging.LoggerFactory.Create(builder =>
             {
+                ConfigureSdkEnvironment(builder.Services);
                 builder.SetMinimumLevel(LogLevel.Trace);
                 builder.AddOpenTelemetry(o =>
                 {
