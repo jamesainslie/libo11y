@@ -514,29 +514,63 @@ RSpec.describe "A Rack response body" do
 
   it "has the status 101 after the application has taken the connection over, as in Go, whatever it returns or raises" do
     Libo11y::Testing.start_recorder do |rec|
-      hijacked = env.merge("rack.hijack" => -> { :io })
-      returning = ->(rack_env) { rack_env["rack.hijack"].call && [-1, {}, []] }
+      hijacked_headers = { "content-type" => "text/html" }
+      returning_tuple = ->(rack_env) { rack_env["rack.hijack"].call && [200, hijacked_headers, []] }
+      returning_nil = ->(rack_env) { rack_env["rack.hijack"].call && nil }
       raising = ->(rack_env) { rack_env["rack.hijack"].call && raise(IOError, "socket gone") }
 
-      Libo11y::Rack::Middleware.new(returning, telemetry: rec.telemetry, canonical_line: true).call(hijacked.dup)
-      expect { Libo11y::Rack::Middleware.new(raising, telemetry: rec.telemetry).call(hijacked.dup) }.to raise_error(IOError)
+      original_hijack = ->(*args, **kwargs, &blk) { [args, kwargs, blk&.call] }
+      seen_args = nil
+      with_args = lambda do |rack_env|
+        seen_args = rack_env["rack.hijack"].call(:a, mode: :raw) { :ok }
+        [-1, {}, []]
+      end
 
-      expect(rec.spans.map { |span| span.attributes.values_at("http.response.status_code", "error.type") }).to eq([[101, nil], [101, "IOError"]])
-      expect(duration_points(rec).map { |dp| dp.attributes["http.response.status_code"] }).to eq([101, 101])
+      tuple_env = env.merge("rack.hijack" => original_hijack)
+      tuple_response = Libo11y::Rack::Middleware.new(
+        returning_tuple, telemetry: rec.telemetry, server_timing: true, canonical_line: true
+      ).call(tuple_env)
+      nil_response = Libo11y::Rack::Middleware.new(
+        returning_nil, telemetry: rec.telemetry, server_timing: true
+      ).call(env.merge("rack.hijack" => -> { :io }))
+      args_env = env.merge("rack.hijack" => original_hijack)
+      Libo11y::Rack::Middleware.new(with_args, telemetry: rec.telemetry).call(args_env)
+      expect { Libo11y::Rack::Middleware.new(raising, telemetry: rec.telemetry).call(env.merge("rack.hijack" => -> { :io })) }.to raise_error(IOError)
+
+      expect(tuple_response).to eq([200, hijacked_headers, []])
+      expect(tuple_response[1]).not_to have_key("server-timing")
+      expect(tuple_env["rack.hijack"]).to equal(original_hijack)
+      expect(nil_response).to be_nil
+      expect(seen_args).to eq([[:a], { mode: :raw }, :ok])
+      expect(args_env["rack.hijack"]).to equal(original_hijack)
+      expect(rec.spans.map { |span| span.attributes.values_at("http.response.status_code", "error.type") })
+        .to eq([[101, nil], [101, nil], [101, nil], [101, "IOError"]])
+      expect(duration_points(rec).map { |dp| [dp.attributes["http.response.status_code"], dp.count] })
+        .to contain_exactly([101, 3], [101, 1])
       summary = rec.logs.find { |record| record.event_name == Libo11y::Spec::EVENT_REQUEST_SUMMARY }
       expect(summary.attributes["http.response.status_code"]).to eq(101)
     end
   end
 
-  it "keeps the response's status when the hijack itself fails, since the server still answers" do
+  it "keeps the response's status and wraps a streaming body when the hijack itself fails" do
     Libo11y::Testing.start_recorder do |rec|
+      original_hijack = -> { raise IOError, "no socket" }
+      stream = Class.new do
+        def each = yield("chunk")
+        def close = nil
+      end.new
       app = lambda do |rack_env|
         rack_env["rack.hijack"].call
       rescue IOError
-        [503, {}, []]
+        [503, {}, stream]
       end
-      Libo11y::Rack::Middleware.new(app, telemetry: rec.telemetry).call(env.merge("rack.hijack" => -> { raise IOError, "no socket" }))
+      rack_env = env.merge("rack.hijack" => original_hijack)
+      _status, _headers, body = Libo11y::Rack::Middleware.new(app, telemetry: rec.telemetry).call(rack_env)
 
+      expect(rack_env["rack.hijack"]).to equal(original_hijack)
+      expect(rec.spans).to be_empty
+      body.each { nil }
+      body.close
       expect(rec.spans.first.attributes["http.response.status_code"]).to eq(503)
     end
   end

@@ -76,12 +76,12 @@ module Libo11y
       # Says what a value length limit does to the tokens of PIIMode::HASH.
       # The limit is the operator's, so libo11y says so and applies it.
       #
-      # A log record is classified before the SDK cuts its values, so a
-      # limit under a token's length cuts the tokens. A span is classified
-      # when it is exported, as in Go, after the SDK has cut its values. A
-      # span value longer than the limit therefore gets a whole token of
-      # what the SDK left of it, which is not the token a log record or the
-      # console carries for the value.
+      # A Telemetry#logger record is classified before the SDK cuts its
+      # values, so a limit under a token's length cuts the tokens. A span
+      # and a record emitted through the OpenTelemetry Logs API are
+      # classified after the SDK has cut their values. A value longer than
+      # the limit therefore gets a whole token of what the SDK left of it,
+      # which is not the token Telemetry#logger or the console carries.
       def warn_of_cut_tokens
         return if @disabled || @policy.pii_mode != PIIMode::HASH
 
@@ -90,11 +90,15 @@ module Libo11y
                                          .filter_map { |names| Env.length_limit_source(@env, names) }.uniq
         warnings = spans.map do |name, limit|
           "#{name} is #{limit}, and the SDK cuts a longer span value before libo11y hashes it, " \
-            "so under pii_mode hash its token is not the one a log record carries for the same value"
+            "so under pii_mode hash its token is not the one a Telemetry#logger record carries for the same value"
         end
-        if log && log.last < PII::TOKEN_LENGTH
-          warnings << "#{log.first} is #{log.last}, under the #{PII::TOKEN_LENGTH} characters of a PII token, " \
-                      "so the SDK cuts the tokens of pii_mode hash on log records"
+        if log
+          warnings << "#{log.first} is #{log.last}, and the SDK cuts a longer OpenTelemetry Logs API attribute value " \
+                      "before libo11y hashes it, so under pii_mode hash its token is not the one Telemetry#logger or the console carries"
+          if log.last < PII::TOKEN_LENGTH
+            warnings << "#{log.first} is #{log.last}, under the #{PII::TOKEN_LENGTH} characters of a PII token, " \
+                        "so the SDK cuts the tokens of pii_mode hash on Telemetry#logger log records"
+          end
         end
         warnings.each { |text| OpenTelemetry.logger.warn("libo11y: #{text}") }
       end
@@ -190,23 +194,32 @@ module Libo11y
         filter = @disabled ? ExemplarFilter::ALWAYS_OFF : Env.parse_exemplar_filter(@options.exemplar_filter, @env)
         Bridges.configure_exemplar_filter(raw, filter)
         mode = exporter_mode(:metrics, @options.metric_reader)
-        unless @disabled
-          reader = metric_reader(mode)
-          raw.add_metric_reader(reader) if reader
-          @injected.hand_over(:metrics)
-          add_views(raw)
-        end
+        add_views(raw) unless @disabled
 
         # The histograms libo11y has a view for, which add_view may not select again.
         bucketed = @disabled ? [] : HistogramBuckets::DEFAULTS.keys | (@options.histogram_buckets || {}).to_h.keys.map(&:to_s)
         @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy, disabled: @disabled, bucketed: bucketed, views: @views || [],
                                                                          failures: @failures.fetch(:metrics))
+        unless @disabled
+          reader = metric_reader(mode)
+          if reader
+            begin
+              @meter_provider.add_metric_reader(reader)
+            rescue ArgumentError
+              # Already owned by another provider; leave it untouched on abandon.
+              @injected.hand_over(:metrics) if @options.metric_reader
+              raise
+            end
+          end
+          @injected.hand_over(:metrics)
+        end
+
         count_violations(raw)
         RuntimeMetrics.register(@meter_provider) if runtime_metrics?
       end
 
       def metric_reader(mode)
-        return Bridges.reader_for_provider(@options.metric_reader, @failures.fetch(:metrics)) if @options.metric_reader
+        return @options.metric_reader if @options.metric_reader
 
         exporter = case mode
                    when "otlp" then observe(Bridges.build_otlp_metric_exporter(@env), :metrics)

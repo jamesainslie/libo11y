@@ -227,6 +227,30 @@ RSpec.describe "Propagation beyond a request" do
       end
     end
 
+    it "on the global propagator does not fail HttpClient#request when fields raises or is absent" do
+      original = OpenTelemetry.propagation
+      broken = Class.new do
+        def inject(*, **) = raise("global inject failed")
+        def fields = raise("global fields failed")
+      end.new
+      missing = Class.new do
+        def inject(*, **) = nil
+      end.new
+      response = instance_double(Net::HTTPResponse, code: "200")
+      http = instance_double(Net::HTTP, :use_ssl= => nil, :open_timeout= => nil, :read_timeout= => nil, request: response)
+      allow(Net::HTTP).to receive(:new).and_return(http)
+
+      begin
+        [broken, missing].each do |propagator|
+          OpenTelemetry.propagation = propagator
+          expect(Libo11y::HttpClient.new.request(:get, "http://example.test/ok")).to equal(response)
+        end
+        expect(otel_log).to include("global fields failed", "global inject failed")
+      ensure
+        OpenTelemetry.propagation = original
+      end
+    end
+
     it "does not fail a request, an outbound call or the handle's own inject and extract" do
       trace_context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator
       Libo11y::Testing.start_recorder(propagators: [bad, trace_context]) do |rec|

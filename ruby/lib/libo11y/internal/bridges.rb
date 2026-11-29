@@ -360,8 +360,11 @@ module Libo11y
         private
 
         SEVERITY_TEXT = %w[TRACE DEBUG INFO WARN ERROR FATAL].freeze
+        SEVERITY_NUMBERS = {
+          "TRACE" => 1, "DEBUG" => 5, "INFO" => 9, "WARN" => 13, "WARNING" => 13, "ERROR" => 17, "FATAL" => 21
+        }.freeze
         INFO_NUMBER = 9
-        private_constant :SEVERITY_TEXT, :INFO_NUMBER
+        private_constant :SEVERITY_TEXT, :SEVERITY_NUMBERS, :INFO_NUMBER
 
         # Every exported record carries a timestamp and a severity number
         # and text. The OpenTelemetry log API lets a caller leave them out.
@@ -372,13 +375,14 @@ module Libo11y
         # number of 0 is the data model's "unspecified", so it is no number.
         def fill_required_fields(log_record)
           log_record.timestamp ||= log_record.observed_timestamp || Time.now
+          text = log_record.severity_text
+          text = nil if text.nil? || text.to_s.strip.empty?
           number = log_record.severity_number
           unless number.is_a?(Integer) && number.positive?
-            level = SEVERITY_TEXT.index(log_record.severity_text.to_s.upcase)
-            number = level ? (level * 4) + 1 : INFO_NUMBER
+            number = (text && SEVERITY_NUMBERS[text.to_s.strip.upcase]) || INFO_NUMBER
             log_record.severity_number = number
           end
-          log_record.severity_text ||= SEVERITY_TEXT[(number.clamp(1, 24) - 1) / 4]
+          log_record.severity_text = SEVERITY_TEXT[(number.clamp(1, 24) - 1) / 4] if text.nil?
         end
 
         # A record's trace identity is the active span's and nothing else.
@@ -527,6 +531,14 @@ module Libo11y
           @group_lock.synchronize { @closed = true }
           super
         end
+
+        # Copies the caller's attributes before the SDK builds a LogRecord:
+        # the SDK retains a plain Hash via to_h and trims it in place, which
+        # mutates reusable hashes and raises FrozenError on frozen ones.
+        def on_emit(attributes: nil, **)
+          copied = attributes.respond_to?(:to_h) ? attributes.to_h.dup : attributes
+          super(attributes: copied, **)
+        end
       end
 
       # The log provider of a handle that OTEL_SDK_DISABLED switched off. A
@@ -559,6 +571,8 @@ module Libo11y
           @failures = failures
           @mutex = Mutex.new
           @meters = {}
+          @readers = {}.compare_by_identity
+          @closed = false
         end
 
         def meter(name, version: nil, attributes: nil)
@@ -571,7 +585,24 @@ module Libo11y
         def add_metric_reader(reader)
           return nil if @disabled
 
-          @inner.add_metric_reader(Bridges.reader_for_provider(reader, @failures))
+          raw = Bridges.unwrap_reader(reader)
+          @mutex.synchronize do
+            if @closed
+              OpenTelemetry.logger.warn("libo11y: add_metric_reader after shutdown, the reader is not added")
+              return nil
+            end
+            return nil if @readers[raw]
+
+            Bridges.claim_reader(raw, self)
+            begin
+              @inner.add_metric_reader(Bridges.reader_for_provider(raw, @failures))
+            rescue StandardError
+              Bridges.release_reader(raw, self)
+              raise
+            end
+            @readers[raw] = true
+          end
+          nil
         end
 
         # Adds a view, under the rules of the views option. The SDK adds a
@@ -596,9 +627,10 @@ module Libo11y
           named = options.merge(name: name)
           @mutex.synchronize do
             Bridges.refuse_mixed_views(named, @views)
+            @inner.add_view(name, **options)
             @views << named
           end
-          @inner.add_view(name, **options)
+          nil
         end
 
         def resource
@@ -614,6 +646,7 @@ module Libo11y
         end
 
         def shutdown(timeout: nil)
+          @mutex.synchronize { @closed = true }
           @inner.shutdown(timeout: timeout)
         end
 
@@ -756,9 +789,39 @@ module Libo11y
         object.method(name).parameters.any? { |kind, parameter| kind == :keyrest || (%i[key keyreq].include?(kind) && parameter == :timeout) }
       end
 
+      READER_OWNERS = ObjectSpace::WeakMap.new
+      READER_OWNERS_MUTEX = Mutex.new
+      private_constant :READER_OWNERS, :READER_OWNERS_MUTEX
+
       # A metric reader as the SDK's meter provider gets it from libo11y.
       def reader_for_provider(reader, failures)
         reader.is_a?(IsolatedReader) ? reader : IsolatedReader.new(reader, failures)
+      end
+
+      def unwrap_reader(reader)
+        reader.is_a?(IsolatedReader) ? reader.__getobj__ : reader
+      end
+
+      def reader_owned?(reader)
+        raw = unwrap_reader(reader)
+        READER_OWNERS_MUTEX.synchronize { !READER_OWNERS[raw].nil? }
+      end
+
+      def claim_reader(reader, owner)
+        raw = unwrap_reader(reader)
+        READER_OWNERS_MUTEX.synchronize do
+          existing = READER_OWNERS[raw]
+          raise ArgumentError, "MetricReader cannot be registered with more than one MeterProvider" if existing && !existing.equal?(owner)
+
+          READER_OWNERS[raw] = owner
+        end
+      end
+
+      def release_reader(reader, owner)
+        raw = unwrap_reader(reader)
+        READER_OWNERS_MUTEX.synchronize do
+          READER_OWNERS.delete(raw) if READER_OWNERS[raw].equal?(owner)
+        end
       end
 
       # Whether two views, each the arguments of add_view with its :name,

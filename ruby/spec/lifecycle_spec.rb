@@ -240,6 +240,52 @@ RSpec.describe "Telemetry lifecycle" do
       expect(report.logs_error.message).to include("late log processor gone")
     end
 
+    it "keeps an already-owned metric reader running when a second start tries to take it" do
+      exported = []
+      exporter_shutdowns = 0
+      exporter = Class.new do
+        define_method(:export) do |metrics, **|
+          return 1 if exporter_shutdowns.positive?
+
+          exported.concat(metrics)
+          0
+        end
+        def force_flush(**) = 0
+        define_method(:shutdown) do |**|
+          exporter_shutdowns += 1
+          0
+        end
+      end.new
+      reader = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(exporter: exporter, export_interval_millis: 60_000)
+      first = init(env: Libo11y::HERMETIC, metric_reader: reader)
+
+      expect { init(env: Libo11y::HERMETIC, metric_reader: reader) }.to raise_error(ArgumentError)
+      expect(exporter_shutdowns).to eq(0)
+
+      first.meter("m").create_counter("still.running").add(1)
+      expect(first.force_flush(timeout: 2)).to be(true)
+      expect(exported.map(&:name)).to include("still.running")
+      expect(first.shutdown(timeout: 2)).to be_ok
+      expect(exporter_shutdowns).to eq(1)
+    end
+
+    it "registers a metric reader once on a provider and refuses a duck-typed reader owned by another" do
+      reader = part.new
+      reader.define_singleton_method(:metric_store) { @metric_store ||= OpenTelemetry::SDK::Metrics::State::MetricStore.new }
+      reader.define_singleton_method(:collect) { [] }
+      first = init(env: Libo11y::HERMETIC, metric_reader: reader)
+      second = init(env: Libo11y::HERMETIC)
+
+      first.meter_provider.add_metric_reader(reader)
+      expect { second.meter_provider.add_metric_reader(reader) }.to raise_error(ArgumentError)
+      expect { init(env: Libo11y::HERMETIC, metric_reader: reader) }.to raise_error(ArgumentError)
+      expect(reader.shutdowns).to eq(0)
+
+      expect(second.shutdown(timeout: 2)).to be_ok
+      expect(first.shutdown(timeout: 2)).to be_ok
+      expect(reader.shutdowns).to eq(1)
+    end
+
     it "are shut down when the last metric flush raises, and the report names that error" do
       calls = []
       reader = OpenTelemetry::SDK::Metrics::Export::MetricReader.new
@@ -646,6 +692,45 @@ RSpec.describe "Telemetry lifecycle" do
         release << true
         first.value.shutdown
       end
+    end
+
+    it "shuts down the second caller's unowned injected parts when setup raises AlreadySetup" do
+      owned_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      owned_shutdowns = 0
+      owned_reader.define_singleton_method(:shutdown) do
+        owned_shutdowns += 1
+        super()
+      end
+      first = setup_with(metric_reader: owned_reader)
+      counting_exporter = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(*, **) = 0
+        def force_flush(**) = 0
+        def shutdown(**) = (@shutdowns += 1) && 0
+      end
+      fresh_span = counting_exporter.new
+      fresh_log = counting_exporter.new
+      fresh_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      fresh_reader_shutdowns = 0
+      fresh_reader.define_singleton_method(:shutdown) do
+        fresh_reader_shutdowns += 1
+        super()
+      end
+
+      begin
+        expect do
+          setup_with(span_exporter: fresh_span, log_exporter: fresh_log, metric_reader: fresh_reader)
+        end.to raise_error(Libo11y::AlreadySetup)
+        expect([fresh_span.shutdowns, fresh_log.shutdowns, fresh_reader_shutdowns]).to eq([1, 1, 1])
+
+        expect { setup_with(metric_reader: owned_reader) }.to raise_error(Libo11y::AlreadySetup)
+        expect(owned_shutdowns).to eq(0)
+      ensure
+        first.shutdown
+      end
+      expect(owned_shutdowns).to eq(1)
     end
   end
 

@@ -183,54 +183,65 @@ module Libo11y
         attrs["server.address"] = env["SERVER_NAME"].to_s unless env["SERVER_NAME"].to_s.empty?
         attrs["server.port"] = env["SERVER_PORT"].to_i unless env["SERVER_PORT"].to_s.empty?
 
-        taken = watch_hijack(env)
-        OpenTelemetry::Context.with_current(parent) do
-          span = tracer.start_span(Internal::HttpCommon.span_name(method, route), attributes: attrs, links: links, kind: :server)
-          # The request's context: the caller's, with the server span current.
-          exchange = Exchange.new(span, OpenTelemetry::Trace.context_with_span(span), nil, request, route, false)
-          returned = false
-          begin
-            response = OpenTelemetry::Trace.with_span(span) do
-              Libo11y.start_record do |record|
-                exchange.record = record
-                @app.call(env)
-              end
-            end
-            request.status = response[0].to_i
-            returned = true
-          rescue StandardError => e
-            request.error = e
-            raise
-          ensure
-            # After a full hijack the server sends no status of its own,
-            # whatever the application returns or raises. The request is
-            # recorded as 101 Switching Protocols, as in Go.
-            request.status = HIJACKED_STATUS if taken.call
-            # Read here: the route a router set is cleared when call returns.
-            exchange.route = Thread.current[ROUTE_FIBER_KEY] || route || resolve_route(env)
-            # The application raised or was unwound, so no body follows.
-            complete(exchange) unless returned
+        taken, restore_hijack = watch_hijack(env)
+        begin
+          OpenTelemetry::Context.with_current(parent) do
+            span = tracer.start_span(Internal::HttpCommon.span_name(method, route), attributes: attrs, links: links, kind: :server)
+            # The request's context: the caller's, with the server span current.
+            exchange = Exchange.new(span, OpenTelemetry::Trace.context_with_span(span), nil, request, route, false)
+            dispatch(env, exchange, taken)
           end
-          response = with_server_timing(response, span) if @server_timing
-          deliver(response, exchange, taken: taken.call)
+        ensure
+          restore_hijack&.call
         end
+      end
+
+      def dispatch(env, exchange, taken)
+        returned = false
+        begin
+          response = OpenTelemetry::Trace.with_span(exchange.span) do
+            Libo11y.start_record do |record|
+              exchange.record = record
+              @app.call(env)
+            end
+          end
+          exchange.request.status = response[0].to_i unless taken.call
+          returned = true
+        rescue StandardError => e
+          exchange.request.error = e
+          raise
+        ensure
+          # After a full hijack the server sends no status of its own,
+          # whatever the application returns or raises. The request is
+          # recorded as 101 Switching Protocols, as in Go.
+          exchange.request.status = HIJACKED_STATUS if taken.call
+          # Read here: the route a router set is cleared when call returns.
+          exchange.route = Thread.current[ROUTE_FIBER_KEY] || exchange.route || resolve_route(env)
+          # The application raised or was unwound, so no body follows.
+          complete(exchange) unless returned
+        end
+        if taken.call
+          complete(exchange)
+          return response
+        end
+        response = with_server_timing(response, exchange.span) if @server_timing
+        deliver(response, exchange)
       end
 
       # The response the server gets. An Array body is complete when the
       # application returns, so the request ends here, as it does for no
-      # body and for a hijacked connection. Any other body is
-      # produced while the server sends it: it is wrapped, and the request
-      # ends when the server closes it, as the Rack specification requires
-      # of a server. The body is produced in the request's context, with
-      # the span, the baggage and the wide record current, so what it logs
-      # is correlated. The time it takes counts, and an error it raises is
-      # recorded.
-      def deliver(response, exchange, taken:)
+      # body and for a partial hijack. Any other body is produced while the
+      # server sends it: it is wrapped, and the request ends when the server
+      # closes it, as the Rack specification requires of a server. The body
+      # is produced in the request's context, with the span, the baggage and
+      # the wide record current, so what it logs is correlated. The time it
+      # takes counts, and an error it raises is recorded.
+      def deliver(response, exchange)
         status, headers, body = response
         # Nothing of these is produced later: an Array is whole, a 204 or a
-        # HEAD response may have no body, and after a hijack the server
-        # ignores the body and never closes it.
-        if taken || body.is_a?(Array) || body.nil? || (headers.is_a?(Hash) && headers.key?("rack.hijack"))
+        # HEAD response may have no body, and after a partial hijack the
+        # server runs the response callback and ignores the body.
+        if body.is_a?(Array) || body.nil? || (headers.is_a?(Hash) && headers.key?("rack.hijack"))
           complete(exchange)
           return response
         end
@@ -240,19 +251,22 @@ module Libo11y
       end
 
       # Puts a wrapper around the request's hijack callback and returns a
-      # callable that says whether the application called it. After a full
-      # hijack the server ignores the response and closes no body, so the
-      # request ends when the application returns.
+      # callable that says whether the application called it, plus a
+      # restorer for env["rack.hijack"]. After a full hijack the server
+      # ignores the response and closes no body, so the request ends when
+      # the application returns.
       def watch_hijack(env)
         hijack = env["rack.hijack"]
-        return -> { false } unless hijack.respond_to?(:call)
+        return [-> { false }, nil] unless hijack.respond_to?(:call)
 
         called = false
-        env["rack.hijack"] = lambda do |*arguments|
+        wrapper = lambda do |*arguments, **keywords, &block|
           # A hijack that raises leaves the connection with the server.
-          hijack.call(*arguments).tap { called = true }
+          hijack.call(*arguments, **keywords, &block).tap { called = true }
         end
-        -> { called }
+        env["rack.hijack"] = wrapper
+        restore = -> { env["rack.hijack"] = hijack if env["rack.hijack"].equal?(wrapper) }
+        [-> { called }, restore]
       end
 
       # Runs the block in the request's context, as while the application
@@ -329,7 +343,12 @@ module Libo11y
       # and Python middleware do.
       def parent_context(env)
         propagator = @telemetry ? @telemetry.propagator : OpenTelemetry.propagation
-        extracted = propagator.extract(request_headers(env), context: OpenTelemetry::Context.empty)
+        extracted = begin
+          propagator.extract(request_headers(env), context: OpenTelemetry::Context.empty)
+        rescue StandardError => e
+          OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in extract")
+          OpenTelemetry::Context.empty
+        end
         return [extracted, nil] unless @public_endpoint
 
         remote = OpenTelemetry::Trace.current_span(extracted).context

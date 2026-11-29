@@ -38,11 +38,13 @@ RSpec.describe "Option validation" do
       otel_log
     end
 
-    it "warns that a log record limit under a token's length cuts the tokens" do
-      expect(started({ "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "32" }))
-        .to include("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT is 32", "cuts the tokens")
+    it "warns for a log record limit on the OpenTelemetry Logs API, and on Telemetry#logger when under a token's length" do
+      under = started({ "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "32" })
+      expect(under).to include("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT is 32", "cuts the tokens", "OpenTelemetry Logs API")
 
-      expect(started({ "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "64" }).scan("cuts the tokens").length).to eq(1)
+      over = started({ "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "64" })
+      expect(over).to include("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT is 64", "OpenTelemetry Logs API")
+      expect(over.scan("cuts the tokens").length).to eq(1)
     end
 
     it "warns that a span or span event limit gives a longer value a token no log record carries" do
@@ -56,8 +58,8 @@ RSpec.describe "Option validation" do
     it "names the variable that was read, once for each effect" do
       log = started({ "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "40" })
 
-      expect(log.scan("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT is 40").length).to eq(2)
-      expect(log).to include("cuts the tokens", "before libo11y hashes it")
+      expect(log.scan("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT is 40").length).to eq(3)
+      expect(log).to include("cuts the tokens", "before libo11y hashes it", "OpenTelemetry Logs API")
       expect(log).not_to include("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT")
     end
 
@@ -197,6 +199,8 @@ RSpec.describe "Option validation" do
       expect(Libo11y::Internal::Env.signal_headers(env, "OTEL_EXPORTER_OTLP_TRACES_HEADERS")).to eq("Other" => "1", "x-api-key" => "specific")
       expect(Libo11y::Internal::Env.signal_headers(env, "OTEL_EXPORTER_OTLP_LOGS_HEADERS")).to eq("X-Api-Key" => "general", "Other" => "1")
       expect(Libo11y::Internal::Env.parse_headers("X-Api-Key=a,Other=1,x-api-key=b")).to eq("Other" => "1", "x-api-key" => "b")
+      expect(Libo11y::Internal::Env.parse_headers("X-Label=one,x-label=two,X-Label=three")).to eq("X-Label" => "three")
+      expect(Libo11y::Internal::Env.parse_resource_attributes("K=1,k=2,K=3")).to eq("K" => "3", "k" => "2")
     end
 
     it "reports a certificate file it cannot read as an exporter error" do

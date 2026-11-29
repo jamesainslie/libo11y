@@ -208,8 +208,9 @@ container (`O11Y_PG_TEST_DSN`).
 The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 (`opentelemetry-sdk`, `opentelemetry-metrics-sdk` and
 `opentelemetry-logs-sdk`) and uses Bundler with a committed
-`ruby/Gemfile.lock`. CI installs Ruby with `ruby/setup-ruby` and runs
-`make ruby-check` on Linux and macOS across Ruby 3.3 and 3.4.
+`ruby/Gemfile.lock`. CI installs Ruby with `ruby/setup-ruby`, pinned by
+commit, and runs `make ruby-check` on Linux and macOS across Ruby 3.3 and
+3.4.
 
 - **Linting.** `bundle exec rubocop` enforces the rules in
   `ruby/.rubocop.yml` with zero offenses. It skips the generated files
@@ -217,10 +218,12 @@ The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 - **Tests.** `bundle exec rspec` runs the unit, shared `conformance/`,
   integration and OTLP/HTTP wire suites.
 - **Hygiene gate.** `scripts/ruby-hygiene.sh` (tested by
-  `make ruby-hygiene-test`) rejects `puts`, `pp`, `binding.pry`,
-  `binding.irb`, `debugger`, `byebug` and `rescue Exception` under
-  `ruby/lib`, outside the generated files. It reads the files with Ruby's
-  lexer, so a word in a comment or a string is not a finding.
+  `make ruby-hygiene-test`) rejects `puts`, `print`, `pp`, `p` as a call,
+  `binding.pry`, `binding.irb`, `binding.break`, `binding.b`, `debugger`,
+  `byebug` and `rescue Exception` under `ruby/lib`, outside the generated
+  files. It reads the files with Ruby's lexer and parser, so a word in a
+  comment or a string, a local variable named `p` and a method defined
+  with one of the names are not findings.
 - **Packaging.** The gem ships `lib/`, `exe/libo11y`, `LICENSE`,
   `README.md` and `CHANGELOG.md`. `ruby/LICENSE` is a copy of the
   repository's `LICENSE`. The gem version comes from
@@ -230,6 +233,7 @@ The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 - **Prose and commits.** Never use the em dash character anywhere in Ruby
   sources, docs, or commit messages. Commits use
   `ruby: <type>: <description>` and release tags use `ruby/vX.Y.Z`.
+
 ## Java toolchain
 
 The Java reactor in `java/` targets Java 21 and builds with Maven 3.9. Its

@@ -45,10 +45,9 @@ module Libo11y
       # The pairs of a "k=v,k2=v2" list, as OTEL_RESOURCE_ATTRIBUTES and the
       # OTLP header variables hold one. Values are percent-decoded, and a
       # pair with no "=" or no key is skipped.
-      def parse_pairs(raw)
-        return {} if raw.nil? || raw.strip.empty?
+      def each_pair(raw)
+        return if raw.nil? || raw.strip.empty?
 
-        out = {}
         raw.split(",").each do |pair|
           k, v = pair.split("=", 2)
           next if k.nil? || v.nil?
@@ -56,8 +55,13 @@ module Libo11y
           key = k.strip
           next if key.empty?
 
-          out[key] = decode_percent(v.strip)
+          yield key, decode_percent(v.strip)
         end
+      end
+
+      def parse_pairs(raw)
+        out = {}
+        each_pair(raw) { |key, value| out[key] = value }
         out
       end
 
@@ -74,10 +78,12 @@ module Libo11y
       # The headers of an OTLP header variable. A header name is not
       # case-sensitive, so of two that differ in case only the later stays.
       def parse_headers(raw)
-        parse_pairs(raw).each_with_object({}) do |(name, value), headers|
+        headers = {}
+        each_pair(raw) do |name, value|
           headers.delete_if { |known, _| known.casecmp?(name) }
           headers[name] = value
         end
+        headers
       end
 
       def parse_exporter_choice(env_map, var_name, default:)

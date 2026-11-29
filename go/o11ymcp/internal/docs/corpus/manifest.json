@@ -270,8 +270,8 @@
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "cd5fed0238f2a4ecf9e5b431d841db843558a666cf905fcd5ef293deb0b73b43",
-      "bytes": 58591
+      "sha256": "41476626adaf2192eb9489a823c2fb07f745d53ba4c25fce50466b52200a12cc",
+      "bytes": 58751
     },
     {
       "path": "docs/DESIGN.md",
@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "ed3b652d572bcb68c20c293b796844a34989a84ded35849339f3682aa3d9f21d",
-      "bytes": 115316
+      "sha256": "6c2231482a314e10f9ff46140cad5b52ddb2bdc2958f53375f53254e56a1471b",
+      "bytes": 118563
     },
     {
       "path": "docs/RUM.md",
@@ -368,8 +368,8 @@
       "path": "ruby/README.md",
       "title": "libo11y (Ruby)",
       "category": "readme",
-      "sha256": "349b68e22d21545c543b3cfa171ec8af56d3dc03e20a1bf5b9e4f78a047bcebd",
-      "bytes": 5790
+      "sha256": "f37b81a952004d301c00d2b5a2e0d74ae7a213bb900d4216e15a46c1a8324873",
+      "bytes": 13762
     },
     {
       "path": "rust/README.md",

@@ -188,6 +188,23 @@ RSpec.describe "What reaches the wire and the SDK" do
       end
     end
 
+    it "does not keep a failed view when the SDK rejects add_view" do
+      sum = OpenTelemetry::SDK::Metrics::Aggregation::Sum.new
+      Libo11y::Testing.start_recorder do |rec|
+        provider = rec.telemetry.meter_provider
+        calls = 0
+        allow(OpenTelemetry::SDK::Metrics::View::RegisteredView).to receive(:new).and_wrap_original do |original, *args, **kwargs|
+          raise ArgumentError, "rejected by sdk" if (calls += 1) == 1
+
+          original.call(*args, **kwargs)
+        end
+
+        expect { provider.add_view("widgets", aggregation: sum, attribute_keys: { "tier" => "a" }) }
+          .to raise_error(ArgumentError, "rejected by sdk")
+        provider.add_view("widgets", aggregation: sum, attribute_keys: { "tier" => "b" })
+      end
+    end
+
     it "leaves a histogram of the same name in another meter to the caller's view alone" do
       aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
       view = { name: "http.server.request.duration", meter_name: "orders", aggregation: aggregation }

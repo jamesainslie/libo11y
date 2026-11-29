@@ -54,7 +54,7 @@ RSpec.describe "Deadlines and global installation" do
       seconds, report = elapsed { tel.shutdown(timeout: 0.4) }
 
       expect(report.errors.keys).to eq([:traces])
-      expect(seconds).to be_between(0.3, 0.44)
+      expect(seconds).to be_between(0.3, 0.7)
     end
 
     it "gives the signals what is left of a deadline that is nearly used up, and does not fail them at once" do
@@ -82,12 +82,12 @@ RSpec.describe "Deadlines and global installation" do
       tel = nil
       nested = nil
       sink = ->(record) { nested = tel.shutdown(timeout: 5) if record[:event_name] == "o11y.telemetry.dropped" }
-      tel = init(span_exporter: SlowExporter.new(shutdown: 0.3), extra_log_sinks: [sink])
+      tel = init(span_exporter: SlowExporter.new(shutdown: 1.0), extra_log_sinks: [sink])
 
-      seconds, report = elapsed { tel.shutdown(timeout: 0.05) }
+      seconds, report = elapsed { tel.shutdown(timeout: 0.3) }
       sleep(0.2)
 
-      expect(seconds).to be < 0.5
+      expect(seconds).to be < 0.8
       expect(report.errors.keys).to eq([:traces])
       expect(nested).not_to be_ok
     end

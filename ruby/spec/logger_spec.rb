@@ -173,15 +173,43 @@ RSpec.describe "The libo11y logger as a Logger" do
       otel_logger = rec.telemetry.logger_provider.logger(name: "direct")
       otel_logger.on_emit(body: "zero", severity_number: 0)
       otel_logger.on_emit(body: "text", severity_text: "warn")
+      otel_logger.on_emit(body: "warning", severity_text: "WARNING")
+      otel_logger.on_emit(body: "blank", severity_text: "")
+      otel_logger.on_emit(body: "blank_err", severity_number: 18, severity_text: "")
       otel_logger.on_emit(body: "own", severity_text: "notice")
       otel_logger.on_emit(body: "number", severity_number: 18)
 
-      severity = %w[zero text own number].to_h do |body|
+      severity = %w[zero text warning blank blank_err own number].to_h do |body|
         record = rec.logs.find { |candidate| candidate.body == body }
         [body, [record.severity_number, record.severity_text]]
       end
-      expect(severity).to eq("zero" => [9, "INFO"], "text" => [13, "warn"], "own" => [9, "notice"], "number" => [18, "ERROR"])
+      expect(severity).to eq(
+        "zero" => [9, "INFO"], "text" => [13, "warn"], "warning" => [13, "WARNING"],
+        "blank" => [9, "INFO"], "blank_err" => [18, "ERROR"], "own" => [9, "notice"], "number" => [18, "ERROR"]
+      )
     end
+  end
+
+  it "does not mutate a caller's attributes hash or raise on a frozen hash on the OpenTelemetry log API" do
+    exporter = OpenTelemetry::SDK::Logs::Export::InMemoryLogRecordExporter.new
+    tel = Libo11y.init(
+      service_name: "s", environment: "test", console_enabled: false, runtime_metrics: false,
+      log_exporter: exporter,
+      env: { "OTEL_TRACES_EXPORTER" => "none", "OTEL_METRICS_EXPORTER" => "none",
+             "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "32" }
+    )
+    otel_logger = tel.logger_provider.logger(name: "direct")
+    long = "a" * 50
+    mutable = { "note" => long }
+    frozen = { "note" => long }.freeze
+
+    otel_logger.on_emit(body: "mutable", attributes: mutable)
+    otel_logger.on_emit(body: "frozen", attributes: frozen)
+    tel.force_flush
+
+    expect(mutable["note"]).to eq(long)
+    expect(exporter.emitted_log_records.map { |r| [r.body, r.attributes["note"].length] }).to eq([["mutable", 32], ["frozen", 32]])
+    tel.shutdown
   end
 
   it "logs the progname when a call gives no message, as Logger does" do

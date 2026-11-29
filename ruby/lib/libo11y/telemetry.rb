@@ -345,18 +345,22 @@ module Libo11y
         built = []
         injected = Internal::InjectedParts.new(opts)
         started = false
-        # Claimed before anything is built, so a second caller fails at once
-        # and builds nothing. Nothing stands between the claim and the
-        # begin, so whatever raises after the claim frees it.
-        claim_global! if is_global
+        claimed = false
         begin
+          # Claimed before anything is built, so a second caller fails at
+          # once and builds nothing, while still shutting down any unowned
+          # parts it injected.
+          if is_global
+            claim_global!
+            claimed = true
+          end
           telemetry = construct(opts, is_global, built, injected)
           started = true
           telemetry
         ensure
           # In an ensure, so an Interrupt or a LoadError cleans up as an
           # ordinary error does.
-          abandon(built, injected, is_global) unless started
+          abandon(built, injected, claimed) unless started
         end
       end
 

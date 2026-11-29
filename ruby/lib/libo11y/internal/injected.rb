@@ -64,8 +64,10 @@ module Libo11y
         @mutex.synchronize do
           next [] if @handed[signal]
 
-          # One at a time, so a part listed twice is claimed once.
+          # One at a time, so a part listed twice is claimed once. A metric
+          # reader already owned by another provider is left alone.
           @parts.fetch(signal).select do |part|
+            next false if signal == :metrics && Bridges.reader_owned?(part)
             next false if @stopped[part]
 
             @stopped[part] = true

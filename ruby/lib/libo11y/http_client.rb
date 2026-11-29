@@ -84,13 +84,28 @@ module Libo11y
     # baggage is what the egress filter lets out.
     def outbound_headers(headers, uri)
       propagator = @telemetry ? @telemetry.propagator : OpenTelemetry.propagation
-      owned = propagator.fields
+      owned = propagator_fields(propagator)
       out = headers.to_h { |key, value| [key.to_s, value.to_s] }.reject { |key, _| owned.any? { |name| name.casecmp?(key) } }
       return out unless @propagate_fn.nil? || @propagate_fn.call(uri)
 
       injected = {}
-      propagator.inject(injected)
+      inject_headers(propagator, injected)
       out.merge(injected)
+    end
+
+    def propagator_fields(propagator)
+      return [] unless propagator.respond_to?(:fields)
+
+      Array(propagator.fields).map(&:to_s)
+    rescue StandardError => e
+      OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in fields")
+      []
+    end
+
+    def inject_headers(propagator, carrier)
+      propagator.inject(carrier)
+    rescue StandardError => e
+      OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in inject")
     end
 
     def send_request(uri, verb, headers, body, open_timeout:, read_timeout:)
