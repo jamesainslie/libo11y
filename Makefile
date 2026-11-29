@@ -177,7 +177,7 @@ vuln:
 # The version release-check validates. It matches the version the
 # submodules require, and a release commit moves both (see
 # scripts/release-check.sh). CI uses this default.
-RELEASE_VERSION ?= v0.5.0
+RELEASE_VERSION ?= v0.5.1
 
 # The version every @libo11y/* package carries, which ts-release-check.sh
 # validates. Like RELEASE_VERSION, it moves only in a release commit,
@@ -217,7 +217,7 @@ JAVA_RELEASE_VERSION ?= v0.2.0
 # o11yrum-release-check.sh validates and the release workflow requires to
 # match the tag. Moves only in a release commit, together with the
 # script's default and a dated go/o11yrum/CHANGELOG.md section.
-O11YRUM_RELEASE_VERSION ?= v0.5.1
+O11YRUM_RELEASE_VERSION ?= v0.5.2
 
 # The o11ymcp MCP server module's own version line (go/o11ymcp/vX.Y.Z),
 # which o11ymcp-release-check.sh validates and the release workflow

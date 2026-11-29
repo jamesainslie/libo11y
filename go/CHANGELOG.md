@@ -8,6 +8,8 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-29
+
 ### Fixed
 
 - `SDK.ForceFlush` now flushes active log, metric, and trace providers
@@ -762,7 +764,8 @@ tracking one of those commits can see what moved.
   GO-2026-6599, GO-2026-6600), `net/url` (GO-2026-6218), and
   `encoding/asn1` (GO-2026-5972).
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/go/v0.5.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/v0.5.1...HEAD
+[0.5.1]: https://github.com/libo11y/libo11y/compare/go/v0.5.0...go/v0.5.1
 [0.5.0]: https://github.com/libo11y/libo11y/compare/go/v0.4.0...go/v0.5.0
 [0.4.0]: https://github.com/libo11y/libo11y/compare/go/v0.3.0...go/v0.4.0
 [0.3.0]: https://github.com/libo11y/libo11y/releases/tag/go/v0.3.0

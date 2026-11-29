@@ -5,11 +5,11 @@ Requires Go 1.26+. Core and submodules (`go`, `go/o11ygin`, `go/o11yconnect`, `g
 ## Install
 
 ```sh
-go get github.com/libo11y/libo11y/go@v0.5.0
+go get github.com/libo11y/libo11y/go@v0.5.1
 # Optional submodules (match go version):
-go get github.com/libo11y/libo11y/go/o11ygin@v0.5.0
-go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.0
-go get github.com/libo11y/libo11y/go/o11ysql@v0.5.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.5.1
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.1
+go get github.com/libo11y/libo11y/go/o11ysql@v0.5.1
 ```
 
 ## Setup and signals

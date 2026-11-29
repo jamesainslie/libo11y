@@ -4,7 +4,7 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "8ac26906f1e71526317c040d05fd25a9d31fffd471813c9b0c707fdae8688a7c",
+      "sha256": "5cf3f072cc7113685ff9cba1158814895a3b22c08fc319084207c916c038a0c2",
       "bytes": 37684
     },
     {
@@ -32,14 +32,14 @@
       "path": "agents/skills/libo11y-contributing/references/releases.md",
       "title": "Releases and Tag Routes",
       "category": "skill",
-      "sha256": "44dfefc0548f8232a6da0230b4a2abbeae97bde8b6b93e06c7ffc9b297f1747d",
+      "sha256": "01cb23edb74e3de566ab073667fe0b56a931523b23b33f5ff55384f53f84d4e6",
       "bytes": 4110
     },
     {
       "path": "agents/skills/libo11y-contributing/references/repo-map.md",
       "title": "Repository Map",
       "category": "skill",
-      "sha256": "9eff60590254d7fb951e76ce15da0b16c8dfcc98a6561b4242f5539fa630f42d",
+      "sha256": "3f96e10957ce41133888147c406e04ac09bd0c0cca1280a28d3269feba9158dd",
       "bytes": 4980
     },
     {
@@ -60,7 +60,7 @@
       "path": "agents/skills/libo11y/references/concepts.md",
       "title": "libo11y Concepts and Data Model",
       "category": "skill",
-      "sha256": "4859672c2c1d659d1f242b3bac0ac1e2b2e155050ffdef055403cefbd4bd58ed",
+      "sha256": "2969ec75d750e7d444464cf8cf481f8b6d2609487576717062f4c41e8b25b132",
       "bytes": 10758
     },
     {
@@ -95,7 +95,7 @@
       "path": "agents/skills/libo11y/references/platforms/go.md",
       "title": "Go (`github.com/libo11y/libo11y/go`)",
       "category": "skill",
-      "sha256": "7b64becd4a79f81bbbec8b8de8c8e62db53e691dc4cdf1e4a0ca42334bbfdc9d",
+      "sha256": "5c02d7475512b8181c69ff3e60d91bfb41f18aed24110aff87a4d2ce4a36bdd4",
       "bytes": 5492
     },
     {
@@ -270,7 +270,7 @@
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "830ea457a5c7b4368ce94e9ae55d5d1eea569211d5e039e2c0a67612471a542f",
+      "sha256": "36df8c43c299a705fd4a71856fa2611a673f4fd2056735bc0e6e838acac3a28f",
       "bytes": 59177
     },
     {
@@ -284,7 +284,7 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "11beb7c9ffc219b0bbd485129cfe92bbded0e91b8d3f7eda1845f8dbb3b1697c",
+      "sha256": "cc2aa3331d1d5d1bfb2b72325ef007e05f7221d4b3ba2ee43ac52c9612f7012b",
       "bytes": 126840
     },
     {
@@ -319,7 +319,7 @@
       "path": "go/README.md",
       "title": "libo11y for Go",
       "category": "readme",
-      "sha256": "4f34fa29fb09634ca6808fc99f481038fa50a86fc33fb507b9a599b40c6c2a91",
+      "sha256": "0e550c3e3d1e9dda357d47ae042d6200e25c2bcb7697b6526e88d52ecbf514bd",
       "bytes": 43480
     },
     {
@@ -333,8 +333,8 @@
       "path": "go/o11yrum/README.md",
       "title": "o11yrum",
       "category": "readme",
-      "sha256": "7c6d8b1d03c696982482b9e15f610baabfae956ebce9de128792186698aa2237",
-      "bytes": 31427
+      "sha256": "fb6b4c0c44c0d6adf9d076cb3e63c73c8792d7beee4d0de8c2adbea122e258e8",
+      "bytes": 31634
     },
     {
       "path": "go/o11ysql/README.md",

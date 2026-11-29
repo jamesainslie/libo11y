@@ -173,10 +173,10 @@ for libo11y RUM.
 ## Installation (Go)
 
 ```sh
-go get github.com/libo11y/libo11y/go@v0.5.0
-go get github.com/libo11y/libo11y/go/o11ygin@v0.5.0       # only for Gin
-go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.0   # only for Connect
-go get github.com/libo11y/libo11y/go/o11ysql@v0.5.0       # only for database/sql
+go get github.com/libo11y/libo11y/go@v0.5.1
+go get github.com/libo11y/libo11y/go/o11ygin@v0.5.1       # only for Gin
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.1   # only for Connect
+go get github.com/libo11y/libo11y/go/o11ysql@v0.5.1       # only for database/sql
 ```
 
 The Gin, Connect, and database/sql integrations (`go/o11ygin`,
@@ -193,8 +193,8 @@ forwards it to your collector. It also stores session replay from
 on request. Install the command or pull the image:
 
 ```sh
-go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.5.1
-docker pull ghcr.io/libo11y/o11yrum-gateway:0.5.1
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.5.2
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.5.2
 ```
 
 [`go/o11yrum/README.md`](go/o11yrum/README.md) covers configuration and
@@ -207,7 +207,7 @@ alert rules as rule files and a `PrometheusRule`. Import the JSON files into
 Grafana, provision them, or install the whole pack with kustomize from the
 `libo11y-ops-vX.Y.Z.tar.gz` archive on its GitHub Release.
 
-The latest Go release, `go/v0.5.0`, implements spec 1.3.0 and stamps that
+The latest Go release, `go/v0.5.1`, implements spec 1.3.0 and stamps that
 version's schema URL on every resource. The TypeScript packages at
 `ts/v0.4.0` implement spec 1.3.0 too.
 

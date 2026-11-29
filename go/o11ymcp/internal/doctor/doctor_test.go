@@ -34,7 +34,7 @@ func TestDoctorHealthyGoProject(t *testing.T) {
 
 go 1.26.0
 
-require github.com/libo11y/libo11y/go v0.5.0
+require github.com/libo11y/libo11y/go v0.5.1
 `)
 	writeFixture(t, dir, "main.go", `package main
 
