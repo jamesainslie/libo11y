@@ -322,6 +322,20 @@ public final class StructuredLogger {
     }
 
     /**
+     * Force-emits a record, classified as every record is, on the console leg and the extra sinks
+     * only, never on the OTLP log leg: libo11y's own shutdown diagnostics, which must not feed a
+     * log pipeline that is stopping or that failed.
+     */
+    void emitLocalForced(
+            @Nullable Context context,
+            Severity severity,
+            String message,
+            @Nullable String eventName,
+            @Nullable Map<String, Object> attrs) {
+        emitRecord(context, severity, message, eventName, attrs, true, false, false);
+    }
+
+    /**
      * Emits the startup canary: force-emitted, and a console or extra sink failure is thrown, so
      * {@link O11y#setup} can fail with {@code CANARY_REJECTED}.
      */
