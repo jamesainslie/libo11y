@@ -13,7 +13,7 @@ use opentelemetry::logs::{AnyValue, LoggerProvider as _};
 use opentelemetry::{Key, KeyValue};
 use opentelemetry_sdk::logs::{LogExporter, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
-use opentelemetry_sdk::trace::{SdkTracerProvider, ShouldSample, SpanExporter, SpanProcessor};
+use opentelemetry_sdk::trace::{ShouldSample, SpanExporter, SpanProcessor};
 
 use libo11y_spec::{Signal, go_quote};
 
@@ -31,15 +31,16 @@ use crate::metrics::process::ProcessMetrics;
 use crate::metrics::provider::HistogramBucketRule;
 use crate::metrics::{
     ExemplarFilter, Libo11yMeterProvider, MeterParts, MetricRetryDrain, MetricSink, MetricView,
-    PendingMetric, PendingMetricExporter, PendingSink, build_meter_provider, metric_exporter_for,
+    PendingMetric, PendingMetricExporter, PendingSink, build_meter_provider, export_interval,
+    metric_exporter_for,
 };
 use crate::propagation::{BoxedPropagator, Propagator};
 use crate::resource::build_resource;
 use crate::sdk::{Inner, Sdk};
 use crate::summary::{SummaryInputs, build_summary};
 use crate::traces::{
-    Pending, PendingSpanExporter, SamplerChoice, TraceParts, batch_config, build_tracer_provider,
-    span_limits,
+    Pending, PendingSpanExporter, SamplerChoice, TraceParts, TracePipeline, batch_config,
+    build_tracer_provider, span_limits,
 };
 use crate::violations::{ViolationRecorder, scope};
 use crate::{AppRegistry, BuildInfo, EnvLookup, Error, MIN_PII_HASH_KEY_LEN, PiiMode, Policy};
@@ -764,10 +765,11 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
         &metric_retry_drain,
     )?;
 
-    // Run every user callback that only inspects configuration before any
-    // provider is built, so a panicking error handler or sampler Debug impl
-    // unwinds while exporters and processors are still guarded by `Exporters`
-    // and `Settings`.
+    // Resolve every env-driven provider setting and configuration callback
+    // before taking any component out of `settings` or `exporters`, so a
+    // panicking `EnvLookup`, `ErrorHandler`, or sampler `Debug` impl unwinds
+    // while every exporter and processor is still guarded by `Exporters` and
+    // `Settings`.
     let sampler = SamplerChoice::resolve(settings.sampler.take(), &env, &*handler);
     warn_on_disabled_value(&disabled_value, &handler);
     let summary = build_summary(&SummaryInputs {
@@ -783,6 +785,11 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
         version_fallback: resolved.version_fallback,
         env: &env,
     });
+    let exemplar_filter = ExemplarFilter::resolve(settings.exemplar_filter, &env);
+    let metric_export_interval = export_interval(&env);
+    let trace_limits = span_limits(&env);
+    let trace_batch = batch_config(&env);
+    let log_batch = crate::logs::batch_config(&env);
 
     // Guard constructed providers so an unwind during subsequent assembly
     // (such as a panicking user metric view) shuts them down through
@@ -793,8 +800,8 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
     built.meter = Some(build_meter_provider(MeterParts {
         resource: resolved.resource.clone(),
         policy: policy.clone(),
-        env: &env,
-        exemplar_filter: settings.exemplar_filter,
+        exemplar_filter,
+        export_interval: metric_export_interval,
         histogram_rules: std::mem::take(&mut settings.histogram_rules),
         views: std::mem::take(&mut settings.metric_views),
         exporter: exporters.metrics.take(),
@@ -816,8 +823,8 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
     built.tracer = Some(build_tracer_provider(TraceParts {
         resource: resolved.resource.clone(),
         sampler: sampler.sampler,
-        limits: span_limits(&env),
-        batch: batch_config(&env),
+        limits: trace_limits,
+        batch: trace_batch,
         processor: settings.span_processor.take(),
         exporter: exporters.spans.take(),
         policy: policy.clone(),
@@ -829,7 +836,7 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
     let log_failures = ExportFailures::default();
     built.logger = build_logger_provider(
         resolved.resource.clone(),
-        &env,
+        log_batch,
         exporters.logs.take(),
         policy.clone(),
         violations.clone(),
@@ -844,7 +851,11 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
     );
     let parts = Arc::new(Parts {
         tracer: opentelemetry::trace::TracerProvider::tracer_with_scope(
-            built.tracer.as_ref().expect("tracer provider built"),
+            built
+                .tracer
+                .as_ref()
+                .expect("tracer provider built")
+                .provider(),
             scope(),
         ),
         span_level: settings.span_level,
@@ -940,7 +951,7 @@ struct BuiltProviders {
     metric_retry_drain: MetricRetryDrain,
     meter: Option<Libo11yMeterProvider>,
     process_metrics: Option<ProcessMetrics>,
-    tracer: Option<SdkTracerProvider>,
+    tracer: Option<TracePipeline>,
     logger: Option<SdkLoggerProvider>,
 }
 
@@ -959,7 +970,7 @@ impl BuiltProviders {
 impl Drop for BuiltProviders {
     fn drop(&mut self) {
         let _ = self.process_metrics.take();
-        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(3);
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(4);
         if let Some(logger) = self.logger.take() {
             stops.push(Box::new(move || {
                 let _ = logger.shutdown_with_timeout(Duration::ZERO);
@@ -972,9 +983,7 @@ impl Drop for BuiltProviders {
             }));
         }
         if let Some(tracer) = self.tracer.take() {
-            stops.push(Box::new(move || {
-                let _ = tracer.shutdown_with_timeout(Duration::ZERO);
-            }));
+            stops.extend(tracer.discard_stops());
         }
         discard_all(stops);
     }
@@ -995,8 +1004,10 @@ impl Drop for PendingDiscards {
 /// or ones built from the environment.
 ///
 /// An injected exporter the selection does not use (the SDK is disabled,
-/// or log export is off) is shut down before this returns: the SDK owns what
-/// it was given.
+/// or log export is off) is queued for bounded background shutdown (up to
+/// 500 ms) before this returns: a blocked hook may outlive that wait, and a
+/// hook whose worker thread cannot be spawned is left unrun rather than
+/// executed inline.
 fn exporters(
     settings: &mut Settings,
     selection: &Selection,
@@ -1135,7 +1146,7 @@ mod tests {
     use opentelemetry_sdk::error::OTelSdkResult;
     use opentelemetry_sdk::metrics::Temporality;
     use opentelemetry_sdk::metrics::data::ResourceMetrics;
-    use opentelemetry_sdk::trace::{Span, SpanData};
+    use opentelemetry_sdk::trace::{SdkTracerProvider, Span, SpanData};
 
     use super::*;
 
@@ -1178,8 +1189,8 @@ mod tests {
         let meter = build_meter_provider(MeterParts {
             resource: Resource::builder_empty().build(),
             policy: Policy::new(PiiMode::Drop, &[], HashMap::new()).expect("policy"),
-            env: &EnvLookup::empty(),
-            exemplar_filter: None,
+            exemplar_filter: ExemplarFilter::TraceBased,
+            export_interval: Duration::from_secs(60),
             histogram_rules: Vec::new(),
             views: Vec::new(),
             exporter: Some(Box::new(PendingMetric(metric_shutdowns.clone()))),
@@ -1187,9 +1198,11 @@ mod tests {
             failures: ExportFailures::default(),
             disabled: false,
         });
-        let tracer = SdkTracerProvider::builder()
-            .with_span_processor(PanickingSpanProcessor)
-            .build();
+        let tracer = TracePipeline::from_provider(
+            SdkTracerProvider::builder()
+                .with_span_processor(PanickingSpanProcessor)
+                .build(),
+        );
 
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut built = BuiltProviders::new(MetricRetryDrain::default());

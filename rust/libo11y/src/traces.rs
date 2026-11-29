@@ -2,12 +2,17 @@
 //! batch span processor over the selected exporter, every span redacted by
 //! the sensitivity policy on its way out.
 
+use std::any::Any;
 use std::fmt;
-use std::time::Duration;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::{
     BatchConfig, BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider, ShouldSample,
     Span, SpanData, SpanExporter, SpanLimits, SpanProcessor,
@@ -138,9 +143,267 @@ impl SpanProcessor for RedactingSpanProcessor {
         self.inner.shutdown_with_timeout(timeout)
     }
 
-    fn set_resource(&mut self, resource: &Resource) {
-        self.inner.set_resource(resource);
+    fn set_resource(&mut self, _resource: &Resource) {
+        // `build_tracer_provider` already delivers the resource once while the
+        // injected processor is still guarded by `PendingTraceParts`, so
+        // upstream `SdkTracerProviderBuilder::build` does not re-invoke user
+        // code after sibling processors have been started.
     }
+}
+
+/// A span processor shared between `SdkTracerProvider` (which drives
+/// `on_start`/`on_end` in registration order) and [`TracePipeline`] (which
+/// shuts down and flushes each processor independently).
+///
+/// Shutdown is claimed atomically so the underlying processor's
+/// `shutdown_with_timeout` executes at most once across explicit shutdown,
+/// abandonment, direct `SdkTracerProvider::shutdown`, and provider drop.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedSpanProcessor(Arc<OnceSpanProcessor>);
+
+#[derive(Debug)]
+struct OnceSpanProcessor {
+    inner: Box<dyn SpanProcessor>,
+    shutdown_claimed: AtomicBool,
+}
+
+impl SharedSpanProcessor {
+    fn new<P: SpanProcessor + 'static>(processor: P) -> Self {
+        Self(Arc::new(OnceSpanProcessor {
+            inner: Box::new(processor),
+            shutdown_claimed: AtomicBool::new(false),
+        }))
+    }
+
+    /// Claims the one-time shutdown for this processor, returning `true` only
+    /// for the first caller.
+    fn try_claim_shutdown(&self) -> bool {
+        !self.0.shutdown_claimed.swap(true, Ordering::AcqRel)
+    }
+
+    /// Runs the inner processor's `shutdown_with_timeout` after
+    /// [`Self::try_claim_shutdown`] succeeded.
+    fn run_claimed_shutdown(&self, timeout: Duration) -> OTelSdkResult {
+        self.0.inner.shutdown_with_timeout(timeout)
+    }
+}
+
+impl SpanProcessor for SharedSpanProcessor {
+    fn on_start(&self, span: &mut Span, cx: &Context) {
+        self.0.inner.on_start(span, cx);
+    }
+
+    fn on_end(&self, span: SpanData) {
+        self.0.inner.on_end(span);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.0.inner.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        if self.try_claim_shutdown() {
+            self.run_claimed_shutdown(timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_resource(&mut self, _resource: &Resource) {
+        // Resources are delivered to each concrete processor before wrapping
+        // in `SharedSpanProcessor`.
+    }
+}
+
+/// The tracer provider together with independent handles to its registered
+/// span processors so an injected processor that panics or hangs during
+/// shutdown or flush never prevents the batch span exporter from flushing and
+/// shutting down under the same deadline.
+#[derive(Clone, Debug)]
+pub(crate) struct TracePipeline {
+    provider: SdkTracerProvider,
+    processors: Vec<SharedSpanProcessor>,
+}
+
+enum ProcessorOutcome {
+    Result(OTelSdkResult),
+    TimedOut(Duration),
+    Panicked(Box<dyn Any + Send>),
+}
+
+impl TracePipeline {
+    pub(crate) fn provider(&self) -> &SdkTracerProvider {
+        &self.provider
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_provider(provider: SdkTracerProvider) -> Self {
+        Self {
+            provider,
+            processors: Vec::new(),
+        }
+    }
+
+    /// Shuts down every registered span processor independently under one
+    /// shared `timeout`, then marks the provider shut down.
+    pub(crate) fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        if self.processors.len() <= 1 {
+            return self.provider.shutdown_with_timeout(timeout);
+        }
+        let mut claimed = Vec::with_capacity(self.processors.len());
+        for processor in &self.processors {
+            if processor.try_claim_shutdown() {
+                claimed.push(processor.clone());
+            }
+        }
+        // Mark `SdkTracerProvider` shut down immediately; every processor is
+        // already claimed so upstream's loop is an instantaneous no-op.
+        let _ = self.provider.shutdown_with_timeout(Duration::ZERO);
+        if claimed.is_empty() {
+            return Ok(());
+        }
+        run_processors_bounded(claimed, timeout, true)
+    }
+
+    /// Flushes every registered span processor independently under one shared
+    /// `timeout`.
+    pub(crate) fn force_flush(&self, timeout: Duration) -> OTelSdkResult {
+        if self.processors.len() <= 1 {
+            return self.provider.force_flush();
+        }
+        run_processors_bounded(self.processors.clone(), timeout, false)
+    }
+
+    /// Claims one-time shutdown on every processor, marks the provider shut
+    /// down, and returns one independent teardown hook per claimed processor
+    /// for [`crate::lifecycle::discard_all`].
+    pub(crate) fn discard_stops(&self) -> Vec<Box<dyn FnOnce() + Send>> {
+        if self.processors.is_empty() {
+            let provider = self.provider.clone();
+            return vec![Box::new(move || {
+                let _ = provider.shutdown_with_timeout(Duration::ZERO);
+            })];
+        }
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(self.processors.len());
+        for processor in &self.processors {
+            if processor.try_claim_shutdown() {
+                let proc_handle = processor.clone();
+                stops.push(Box::new(move || {
+                    let _ = proc_handle.run_claimed_shutdown(Duration::ZERO);
+                }));
+            }
+        }
+        // Every processor is already claimed, so marking the provider shut
+        // down returns immediately and prevents `SdkTracerProvider::drop` from
+        // invoking any processor inline later.
+        let _ = self.provider.shutdown_with_timeout(Duration::ZERO);
+        stops
+    }
+}
+
+/// Runs shutdown or flush across multiple [`SharedSpanProcessor`] handles in
+/// parallel under a single `timeout` deadline so a panicking or hung processor
+/// never starves its sibling.
+fn run_processors_bounded(
+    processors: Vec<SharedSpanProcessor>,
+    timeout: Duration,
+    is_shutdown: bool,
+) -> OTelSdkResult {
+    let deadline = Instant::now().checked_add(timeout);
+    let (tx, rx) = mpsc::channel::<(usize, ProcessorOutcome)>();
+    let mut outcomes: Vec<Option<ProcessorOutcome>> = (0..processors.len()).map(|_| None).collect();
+    let mut pending = 0usize;
+    let op_name = if is_shutdown { "shutdown" } else { "flush" };
+
+    for (i, processor) in processors.into_iter().enumerate() {
+        let tx = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("libo11y-traces-{op_name}-{i}"))
+            .spawn(move || {
+                let left =
+                    deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
+                let outcome = match catch_unwind(AssertUnwindSafe(|| {
+                    if is_shutdown {
+                        processor.run_claimed_shutdown(left)
+                    } else {
+                        processor.force_flush()
+                    }
+                })) {
+                    Ok(res) => ProcessorOutcome::Result(res),
+                    Err(payload) => ProcessorOutcome::Panicked(payload),
+                };
+                let _ = tx.send((i, outcome));
+            });
+        match spawned {
+            Ok(_) => {
+                outcomes[i] = Some(ProcessorOutcome::TimedOut(timeout));
+                pending += 1;
+            }
+            Err(err) => {
+                outcomes[i] = Some(ProcessorOutcome::Result(Err(
+                    OTelSdkError::InternalFailure(err.to_string()),
+                )));
+            }
+        }
+    }
+    drop(tx);
+
+    while pending > 0 {
+        let received = match deadline {
+            Some(d) => rx
+                .recv_timeout(d.saturating_duration_since(Instant::now()))
+                .ok(),
+            None => rx.recv().ok(),
+        };
+        let Some((i, outcome)) = received else {
+            break;
+        };
+        outcomes[i] = Some(outcome);
+        pending -= 1;
+    }
+
+    aggregate_processor_outcomes(outcomes)
+}
+
+fn aggregate_processor_outcomes(outcomes: Vec<Option<ProcessorOutcome>>) -> OTelSdkResult {
+    let mut panic_payload: Option<Box<dyn Any + Send>> = None;
+    let mut non_timeout_errors: Vec<String> = Vec::new();
+    let mut longest_timeout: Option<Duration> = None;
+
+    for outcome in outcomes.into_iter().flatten() {
+        match outcome {
+            ProcessorOutcome::Result(Ok(())) => {}
+            ProcessorOutcome::Result(Err(OTelSdkError::Timeout(after)))
+            | ProcessorOutcome::TimedOut(after) => {
+                longest_timeout = Some(longest_timeout.map_or(after, |cur| cur.max(after)));
+            }
+            ProcessorOutcome::Result(Err(err)) => {
+                non_timeout_errors.push(err.to_string());
+            }
+            ProcessorOutcome::Panicked(payload) => {
+                if panic_payload.is_none() {
+                    panic_payload = Some(payload);
+                }
+            }
+        }
+    }
+
+    if !non_timeout_errors.is_empty() {
+        if let Some(after) = longest_timeout {
+            non_timeout_errors.push(format!("Timeout({after:?})"));
+        }
+        if panic_payload.is_some() {
+            non_timeout_errors.push("span processor panicked".to_owned());
+        }
+        return Err(OTelSdkError::InternalFailure(non_timeout_errors.join("; ")));
+    }
+    if let Some(payload) = panic_payload {
+        std::panic::resume_unwind(payload);
+    }
+    if let Some(after) = longest_timeout {
+        return Err(OTelSdkError::Timeout(after));
+    }
+    Ok(())
 }
 
 /// A span exporter waiting to be wrapped and batched. It erases the
@@ -327,44 +590,103 @@ pub(crate) struct TraceParts {
     pub(crate) disabled: bool,
 }
 
-/// Builds the tracer provider, in Go's order: the injected processor
-/// (redacting, silent when an exporter also runs), then the batch processor
-/// over the exporter. While the SDK is disabled nothing is registered and
-/// nothing is sampled, so no span records while context still propagates,
-/// and what was injected is shut down now.
-pub(crate) fn build_tracer_provider(parts: TraceParts) -> SdkTracerProvider {
-    let builder = SdkTracerProvider::builder()
-        .with_resource(parts.resource)
-        .with_span_limits(parts.limits);
-    if parts.disabled {
-        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
-        if let Some(processor) = parts.processor {
+/// Guards injected trace components inside [`build_tracer_provider`] so an
+/// unwind (for example a panicking `SpanProcessor::set_resource`) routes every
+/// remaining component through [`crate::lifecycle::discard_all`].
+struct PendingTraceParts {
+    processor: Option<Box<dyn SpanProcessor>>,
+    exporter: Option<Box<dyn PendingSpanExporter>>,
+}
+
+impl Drop for PendingTraceParts {
+    fn drop(&mut self) {
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(2);
+        if let Some(processor) = self.processor.take() {
             stops.push(Box::new(move || {
                 let _ = processor.shutdown_with_timeout(Duration::ZERO);
             }));
         }
-        if let Some(exporter) = parts.exporter {
+        if let Some(exporter) = self.exporter.take() {
             stops.push(Box::new(move || exporter.discard()));
         }
         crate::lifecycle::discard_all(stops);
-        return builder.with_sampler(Sampler::AlwaysOff).build();
     }
+}
+
+/// Guards already-wrapped [`SharedSpanProcessor`] handles inside
+/// [`build_tracer_provider`] until [`TracePipeline`] takes ownership.
+#[derive(Default)]
+struct GuardedProcessors(Vec<SharedSpanProcessor>);
+
+impl Drop for GuardedProcessors {
+    fn drop(&mut self) {
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(self.0.len());
+        for processor in std::mem::take(&mut self.0) {
+            if processor.try_claim_shutdown() {
+                stops.push(Box::new(move || {
+                    let _ = processor.run_claimed_shutdown(Duration::ZERO);
+                }));
+            }
+        }
+        crate::lifecycle::discard_all(stops);
+    }
+}
+
+/// Builds the tracer provider, in Go's order: the injected processor
+/// (redacting, silent when an exporter also runs), then the batch processor
+/// over the exporter. While the SDK is disabled nothing is registered and
+/// nothing is sampled, so no span records while context still propagates,
+/// and what was injected is shut down via `discard_all`.
+pub(crate) fn build_tracer_provider(parts: TraceParts) -> TracePipeline {
+    let mut pending = PendingTraceParts {
+        processor: parts.processor,
+        exporter: parts.exporter,
+    };
+    let builder = SdkTracerProvider::builder()
+        .with_resource(parts.resource.clone())
+        .with_span_limits(parts.limits);
+    if parts.disabled {
+        drop(pending);
+        return TracePipeline {
+            provider: builder.with_sampler(Sampler::AlwaysOff).build(),
+            processors: Vec::new(),
+        };
+    }
+
+    // Deliver the resource to an injected processor before starting the batch
+    // worker so a panicking `set_resource` unwinds through `PendingTraceParts`
+    // and cleanly shuts down both the injected processor and the exporter.
+    if let Some(processor) = pending.processor.as_mut() {
+        processor.set_resource(&parts.resource);
+    }
+
     let mut builder = builder.with_sampler(parts.sampler);
-    if let Some(processor) = parts.processor {
-        let recorder = parts.exporter.is_none().then(|| parts.recorder.clone());
-        builder = builder.with_span_processor(RedactingSpanProcessor::new(
+    let mut processors = GuardedProcessors(Vec::with_capacity(2));
+    if let Some(processor) = pending.processor.take() {
+        let recorder = pending.exporter.is_none().then(|| parts.recorder.clone());
+        let shared = SharedSpanProcessor::new(RedactingSpanProcessor::new(
             processor,
             SpanRedactor::new(parts.policy.clone(), recorder),
         ));
+        builder = builder.with_span_processor(shared.clone());
+        processors.0.push(shared);
     }
-    if let Some(exporter) = parts.exporter {
-        builder = builder.with_span_processor(exporter.into_processor(
+    if let Some(exporter) = pending.exporter.take() {
+        let mut batch = exporter.into_processor(
             SpanRedactor::new(parts.policy, Some(parts.recorder)),
             parts.failures,
             parts.batch,
-        ));
+        );
+        batch.set_resource(&parts.resource);
+        let shared = SharedSpanProcessor::new(batch);
+        builder = builder.with_span_processor(shared.clone());
+        processors.0.push(shared);
     }
-    builder.build()
+    let provider = builder.build();
+    TracePipeline {
+        provider,
+        processors: std::mem::take(&mut processors.0),
+    }
 }
 
 impl fmt::Debug for TraceParts {

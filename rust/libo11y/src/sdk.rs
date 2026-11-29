@@ -32,6 +32,7 @@ use crate::metrics::process::ProcessMetrics;
 use crate::metrics::{Libo11yMeterProvider, MetricRetryDrain};
 use crate::propagation::Propagator;
 use crate::summary::Summary;
+use crate::traces::TracePipeline;
 use crate::{Builder, Policy, Violations};
 
 /// A configured libo11y SDK: tracer and meter providers that share one
@@ -57,7 +58,7 @@ pub(crate) struct Inner {
     pub(crate) selection: Selection,
     pub(crate) summary: Summary,
     pub(crate) startup_summary: bool,
-    pub(crate) tracer_provider: SdkTracerProvider,
+    pub(crate) tracer_provider: TracePipeline,
     pub(crate) span_failures: ExportFailures,
     pub(crate) meter_provider: Libo11yMeterProvider,
     pub(crate) _process_metrics: ProcessMetrics,
@@ -126,14 +127,14 @@ impl Sdk {
     /// context still propagates.
     #[must_use]
     pub fn tracer_provider(&self) -> &SdkTracerProvider {
-        &self.0.tracer_provider
+        self.0.tracer_provider.provider()
     }
 
     /// A tracer on the SDK's tracer provider, for spans built with the
     /// OpenTelemetry API.
     #[must_use]
     pub fn tracer(&self, name: impl Into<Cow<'static, str>>) -> SdkTracer {
-        self.0.tracer_provider.tracer(name)
+        self.0.tracer_provider.provider().tracer(name)
     }
 
     /// The classifying, exemplar-aware meter provider. While
@@ -314,7 +315,7 @@ impl Sdk {
             failures: Some(failures),
             run: Box::new(move |timeout| match op {
                 Op::Shutdown => tracers.shutdown_with_timeout(timeout),
-                Op::Flush => tracers.force_flush(),
+                Op::Flush => tracers.force_flush(timeout),
             }),
         });
         steps
@@ -370,16 +371,13 @@ impl Sdk {
             return;
         }
         self.0.metric_retry_drain.trigger();
-        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(3);
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(4);
         if let Some(logs) = self.0.logger_provider.clone() {
             stops.push(Box::new(move || {
                 let _ = logs.shutdown_with_timeout(Duration::ZERO);
             }));
         }
-        let traces = self.0.tracer_provider.clone();
-        stops.push(Box::new(move || {
-            let _ = traces.shutdown_with_timeout(Duration::ZERO);
-        }));
+        stops.extend(self.0.tracer_provider.discard_stops());
         let metrics = self.0.meter_provider.clone();
         stops.push(Box::new(move || {
             let _ = metrics.shutdown_with_timeout(Duration::ZERO);

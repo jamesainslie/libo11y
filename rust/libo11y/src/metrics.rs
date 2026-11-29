@@ -7,8 +7,9 @@ pub(crate) mod process;
 pub(crate) mod provider;
 pub(crate) mod sink;
 
+use std::collections::HashSet;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use opentelemetry_sdk::Resource;
@@ -29,7 +30,7 @@ pub use provider::Libo11yMeterProvider;
 pub(crate) use sink::MetricRetryDrain;
 pub use sink::{MemoryMetricSink, MetricSink};
 
-use exemplar::ExemplarRegistry;
+use exemplar::{ExemplarRegistry, ScopeKey};
 use exporter::{ExemplarMetricExporter, RenamedStreams, stream_custom_name};
 use provider::{HistogramBucketRule, wildcard_match};
 use sink::{ConsoleMetricSink, temporality_preference};
@@ -204,11 +205,11 @@ fn otlp_metric_exporter(
 }
 
 /// Everything needed to assemble the meter provider.
-pub(crate) struct MeterParts<'a> {
+pub(crate) struct MeterParts {
     pub(crate) resource: Resource,
     pub(crate) policy: Policy,
-    pub(crate) env: &'a EnvLookup,
-    pub(crate) exemplar_filter: Option<ExemplarFilter>,
+    pub(crate) exemplar_filter: ExemplarFilter,
+    pub(crate) export_interval: Duration,
     pub(crate) histogram_rules: Vec<HistogramBucketRule>,
     pub(crate) views: Vec<MetricView>,
     pub(crate) exporter: Option<Box<dyn PendingMetricExporter>>,
@@ -217,23 +218,41 @@ pub(crate) struct MeterParts<'a> {
     pub(crate) disabled: bool,
 }
 
-/// Builds the classifying, exemplar-aware [`Libo11yMeterProvider`].
-///
-/// While the SDK is disabled no reader is registered and any injected
-/// exporters or sinks are shut down immediately. Process runtime metrics are
-/// registered by the caller once the provider is stored inside an
-/// unwind-safe teardown guard, so a panicking user metric view cannot drop an
-/// unguarded provider inline.
-pub(crate) fn build_meter_provider(parts: MeterParts<'_>) -> Libo11yMeterProvider {
-    let filter = ExemplarFilter::resolve(parts.exemplar_filter, parts.env);
-    let registry = Arc::new(ExemplarRegistry::default());
+/// Identifies an instrument across view callbacks within one meter provider so
+/// the catch-all cardinality view can tell whether a user view already matched
+/// it without invoking user view closures a second time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ViewInstrumentKey {
+    scope: ScopeKey,
+    name: String,
+    unit: String,
+    kind: String,
+}
 
-    let mut builder = SdkMeterProvider::builder().with_resource(parts.resource);
+impl ViewInstrumentKey {
+    fn from_instrument(inst: &Instrument) -> Self {
+        Self {
+            scope: ScopeKey::from_scope(inst.scope()),
+            name: inst.name().to_owned(),
+            unit: inst.unit().to_owned(),
+            kind: format!("{:?}", inst.kind()),
+        }
+    }
+}
 
+/// Registers histogram bucket rules, user views (recording stream renames and
+/// memoizing matches), and the default cardinality-limit catch-all view on
+/// `builder`.
+fn register_views(
+    mut builder: MeterProviderBuilder,
+    histogram_rules: &[HistogramBucketRule],
+    views: &[MetricView],
+    renamed: &Arc<RenamedStreams>,
+) -> MeterProviderBuilder {
     // Register a single combined view for explicit histogram bucket rules so
     // the last matching rule wins, agreeing with `Libo11yMeterProvider`.
-    if !parts.histogram_rules.is_empty() {
-        let rules = parts.histogram_rules.clone();
+    if !histogram_rules.is_empty() {
+        let rules = histogram_rules.to_vec();
         builder = builder.with_view(move |inst: &Instrument| {
             if inst.kind() != InstrumentKind::Histogram {
                 return None;
@@ -254,13 +273,20 @@ pub(crate) fn build_meter_provider(parts: MeterParts<'_>) -> Libo11yMeterProvide
     }
 
     // Register user views, recording any stream renames so exemplars from an
-    // original instrument are never attached to an unrelated renamed stream.
-    let renamed = Arc::new(RenamedStreams::default());
-    for view in &parts.views {
+    // original instrument are never attached to an unrelated renamed stream,
+    // and memoizing matches so the catch-all cardinality view never calls user
+    // view closures a second time per instrument.
+    let matched_by_user: Arc<Mutex<HashSet<ViewInstrumentKey>>> = Arc::default();
+    for view in views {
         let view = Arc::clone(view);
-        let renamed = Arc::clone(&renamed);
+        let renamed = Arc::clone(renamed);
+        let matched = Arc::clone(&matched_by_user);
         builder = builder.with_view(move |inst: &Instrument| {
             let stream = view(inst)?;
+            matched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(ViewInstrumentKey::from_instrument(inst));
             if let Some(new_name) = stream_custom_name(&stream) {
                 renamed.record_rename(inst.scope(), inst.name(), &new_name);
             }
@@ -271,25 +297,44 @@ pub(crate) fn build_meter_provider(parts: MeterParts<'_>) -> Libo11yMeterProvide
     // Catch-all view pinning the default cardinality limit (2000) for any
     // instrument that neither a histogram-buckets rule nor a user view matched,
     // without clobbering user views or instrument advisory boundaries.
-    let catchall_hist: Vec<String> = parts
-        .histogram_rules
-        .iter()
-        .map(|r| r.pattern.clone())
-        .collect();
-    let catchall_views = parts.views;
-    builder = builder.with_view(move |inst: &Instrument| {
+    let catchall_hist: Vec<String> = histogram_rules.iter().map(|r| r.pattern.clone()).collect();
+    builder.with_view(move |inst: &Instrument| {
         let hist_matched = inst.kind() == InstrumentKind::Histogram
             && catchall_hist
                 .iter()
                 .any(|pattern| wildcard_match(pattern, inst.name()));
-        if hist_matched || catchall_views.iter().any(|v| v(inst).is_some()) {
+        let user_matched = matched_by_user
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&ViewInstrumentKey::from_instrument(inst));
+        if hist_matched || user_matched {
             return None;
         }
         Stream::builder()
             .with_cardinality_limit(DEFAULT_CARDINALITY_LIMIT)
             .build()
             .ok()
-    });
+    })
+}
+
+/// Builds the classifying, exemplar-aware [`Libo11yMeterProvider`].
+///
+/// While the SDK is disabled no reader is registered and any injected
+/// exporters or sinks are shut down immediately. Process runtime metrics are
+/// registered by the caller once the provider is stored inside an
+/// unwind-safe teardown guard, so a panicking user metric view cannot drop an
+/// unguarded provider inline.
+pub(crate) fn build_meter_provider(parts: MeterParts) -> Libo11yMeterProvider {
+    let filter = parts.exemplar_filter;
+    let registry = Arc::new(ExemplarRegistry::default());
+    let renamed = Arc::new(RenamedStreams::default());
+
+    let mut builder = register_views(
+        SdkMeterProvider::builder().with_resource(parts.resource),
+        &parts.histogram_rules,
+        &parts.views,
+        &renamed,
+    );
 
     if parts.disabled {
         let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
@@ -301,7 +346,7 @@ pub(crate) fn build_meter_provider(parts: MeterParts<'_>) -> Libo11yMeterProvide
         }
         crate::lifecycle::discard_all(stops);
     } else {
-        let interval = export_interval(parts.env);
+        let interval = parts.export_interval;
         if let Some(exporter) = parts.exporter {
             builder = exporter.register(
                 builder,
@@ -346,5 +391,51 @@ mod tests {
             export_interval(&EnvLookup::empty()),
             DEFAULT_EXPORT_INTERVAL
         );
+    }
+
+    #[test]
+    fn user_view_closure_is_called_once_per_instrument() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::InMemoryMetricExporter;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_view = Arc::clone(&calls);
+        let view: MetricView = Arc::new(move |inst: &Instrument| {
+            if inst.name() == "custom.counter" {
+                calls_for_view.fetch_add(1, Ordering::SeqCst);
+                return Stream::builder()
+                    .with_name("custom.counter.renamed")
+                    .build()
+                    .ok();
+            }
+            None
+        });
+        let exporter = InMemoryMetricExporter::default();
+        let provider = build_meter_provider(MeterParts {
+            resource: Resource::builder_empty().build(),
+            policy: Policy::new(crate::PiiMode::Drop, &[], HashMap::new()).expect("policy"),
+            exemplar_filter: ExemplarFilter::TraceBased,
+            export_interval: Duration::from_secs(60),
+            histogram_rules: Vec::new(),
+            views: vec![view],
+            exporter: Some(Box::new(PendingMetric(exporter))),
+            extra_sinks: Vec::new(),
+            failures: ExportFailures::default(),
+            disabled: false,
+        });
+        provider
+            .meter("view-once")
+            .u64_counter("custom.counter")
+            .build()
+            .add(1, &[]);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "catch-all cardinality view must not invoke user with_view closure a second time"
+        );
+        let _ = provider.shutdown_with_timeout(Duration::from_secs(1));
     }
 }
