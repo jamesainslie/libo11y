@@ -12,30 +12,58 @@ import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Records the export failures of one signal so a shutdown or flush can report them. The batch
- * processors and the periodic reader discard an export's result, so the exporters they drive are
- * wrapped with {@link #observe(SpanExporter)} and its overloads, and every failed export is handed
- * to each {@link Window} open at the time: a shutdown or flush opens one around its own work, and
- * so also sees a batch a background worker exported while it ran, as Go's SDK does.
+ * processors and the periodic reader discard an export's result and can also time out a slow
+ * export while its {@link CompletableResultCode} is still pending, so the exporters they drive are
+ * wrapped with {@link #observe(SpanExporter)} and its overloads. Every failed or expired export is
+ * recorded once and handed to each {@link Window} open at the time: a shutdown or flush opens one
+ * around its own work, and so also sees a batch a background worker exported while it ran, as Go's
+ * SDK does.
  */
 public final class ExportFailures {
+    /** Default exporter timeout matching the OpenTelemetry Java SDK's 30-second default. */
+    public static final Duration DEFAULT_EXPORT_TIMEOUT = Duration.ofSeconds(30);
+
     /** Failures reported in full; later ones are only counted. */
     static final int REPORTED = 5;
 
     private final Spec.Signal signal;
-    private final List<Window> open = new CopyOnWriteArrayList<>();
+    private final Duration exporterTimeout;
+    private final long exporterTimeoutNanos;
+    private final Object lock = new Object();
+    private final List<Window> open = new ArrayList<>();
+    private final Set<Attempt> inFlight = ConcurrentHashMap.newKeySet();
+    private @Nullable ScheduledThreadPoolExecutor timeoutScheduler;
+    private boolean closed;
 
-    /** Creates the recorder of {@code signal}: traces, metrics or logs. */
+    /** Creates the recorder of {@code signal} with the default 30-second exporter timeout. */
     public ExportFailures(Spec.Signal signal) {
+        this(signal, DEFAULT_EXPORT_TIMEOUT);
+    }
+
+    /** Creates the recorder of {@code signal}: traces, metrics or logs, with its exporter timeout. */
+    public ExportFailures(Spec.Signal signal, @Nullable Duration exporterTimeout) {
         this.signal = signal;
+        Duration effective = exporterTimeout != null && !exporterTimeout.isNegative() && !exporterTimeout.isZero()
+                ? exporterTimeout
+                : DEFAULT_EXPORT_TIMEOUT;
+        this.exporterTimeout = effective;
+        this.exporterTimeoutNanos = effective.toNanos();
     }
 
     /** Raised for an export that failed without saying why. */
@@ -47,10 +75,41 @@ public final class ExportFailures {
         }
     }
 
+    /** Stops the lazy export-timeout scheduler, if any async export created one. */
+    public void close() {
+        ScheduledThreadPoolExecutor exec;
+        synchronized (lock) {
+            closed = true;
+            exec = timeoutScheduler;
+            timeoutScheduler = null;
+        }
+        if (exec != null) {
+            exec.shutdownNow();
+        }
+    }
+
+    private ScheduledThreadPoolExecutor schedulerLocked() {
+        if (timeoutScheduler == null) {
+            ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(1, r -> {
+                Thread t = Thread.ofPlatform()
+                        .daemon()
+                        .name("libo11y-export-timeout-" + signal)
+                        .unstarted(r);
+                t.setContextClassLoader(null);
+                return t;
+            });
+            exec.setRemoveOnCancelPolicy(true);
+            timeoutScheduler = exec;
+        }
+        return timeoutScheduler;
+    }
+
     /** Opens a window that collects every failure recorded until it is closed. */
     public Window open() {
         Window w = new Window();
-        open.add(w);
+        synchronized (lock) {
+            open.add(w);
+        }
         return w;
     }
 
@@ -58,10 +117,11 @@ public final class ExportFailures {
     public final class Window {
         private final List<Throwable> failures = new ArrayList<>();
         private int count;
+        private boolean windowClosed;
 
         private Window() {}
 
-        private synchronized void add(Throwable failure) {
+        private void addLocked(Throwable failure) {
             count++;
             if (failures.size() < REPORTED) {
                 failures.add(failure);
@@ -72,19 +132,123 @@ public final class ExportFailures {
          * Closes the window and returns what failed while it was open: {@code null} when nothing
          * did, the failure itself when one export failed, and otherwise an
          * {@link ExportFailedException} that counts them and carries the first few as suppressed.
+         * Calling {@code close()} more than once is a no-op returning {@code null}.
+         *
+         * <p>Any pending export attempt whose configured exporter timeout has already elapsed is
+         * settled as an expiry before the window closes, while healthy exports still within their
+         * own deadlines remain untouched.
          */
-        public synchronized @Nullable Throwable close() {
-            open.remove(this);
-            if (count == 0) {
-                return null;
+        public @Nullable Throwable close() {
+            List<Attempt> expired = List.of();
+            Throwable result;
+            synchronized (lock) {
+                if (windowClosed) {
+                    return null;
+                }
+                windowClosed = true;
+                long now = System.nanoTime();
+                for (Attempt attempt : new ArrayList<>(inFlight)) {
+                    if (!attempt.raw.isDone() && now - attempt.deadlineNanos >= 0L) {
+                        if (attempt.expireLocked()) {
+                            if (expired.isEmpty()) {
+                                expired = new ArrayList<>();
+                            }
+                            expired.add(attempt);
+                        }
+                    }
+                }
+                open.remove(this);
+                if (count == 0) {
+                    result = null;
+                } else if (count == 1) {
+                    result = failures.get(0);
+                } else {
+                    ExportFailedException all = new ExportFailedException(
+                            String.format(Locale.ROOT, "%d %s exports failed", count, signal));
+                    failures.forEach(all::addSuppressed);
+                    result = all;
+                }
             }
-            if (count == 1) {
-                return failures.get(0);
+            for (Attempt attempt : expired) {
+                attempt.finishExpired();
             }
-            ExportFailedException all =
-                    new ExportFailedException(String.format(Locale.ROOT, "%d %s exports failed", count, signal));
-            failures.forEach(all::addSuppressed);
-            return all;
+            return result;
+        }
+    }
+
+    private final class Attempt {
+        final CompletableResultCode raw;
+        final CompletableResultCode observed = new CompletableResultCode();
+        final AtomicBoolean settled = new AtomicBoolean();
+        final long deadlineNanos;
+        volatile @Nullable ScheduledFuture<?> timer;
+        volatile @Nullable TimeoutException expiredError;
+
+        Attempt(CompletableResultCode raw, long deadlineNanos) {
+            this.raw = raw;
+            this.deadlineNanos = deadlineNanos;
+        }
+
+        void complete() {
+            synchronized (lock) {
+                if (!settled.compareAndSet(false, true)) {
+                    return;
+                }
+                inFlight.remove(this);
+                if (!raw.isSuccess()) {
+                    recordLocked(raw);
+                }
+            }
+            cancelTimer();
+            if (raw.isSuccess()) {
+                observed.succeed();
+            } else {
+                Throwable cause = raw.getFailureThrowable();
+                if (cause != null) {
+                    observed.failExceptionally(cause);
+                } else {
+                    observed.fail();
+                }
+            }
+        }
+
+        void expire() {
+            boolean won;
+            synchronized (lock) {
+                won = expireLocked();
+            }
+            if (won) {
+                finishExpired();
+            }
+        }
+
+        boolean expireLocked() {
+            if (!settled.compareAndSet(false, true)) {
+                return false;
+            }
+            inFlight.remove(this);
+            TimeoutException err =
+                    new TimeoutException(signal + " export timed out after " + exporterTimeout.toMillis() + " ms");
+            expiredError = err;
+            recordLocked(err);
+            return true;
+        }
+
+        void finishExpired() {
+            cancelTimer();
+            TimeoutException err = expiredError;
+            if (err != null) {
+                observed.failExceptionally(err);
+            } else {
+                observed.fail();
+            }
+        }
+
+        private void cancelTimer() {
+            ScheduledFuture<?> f = timer;
+            if (f != null) {
+                f.cancel(false);
+            }
         }
     }
 
@@ -92,19 +256,45 @@ public final class ExportFailures {
         if (result.isSuccess()) {
             return;
         }
-        Throwable cause = result.getFailureThrowable();
-        record(cause != null ? cause : new ExportFailedException(signal + " export failed"));
-    }
-
-    void record(Throwable failure) {
-        for (Window w : open) {
-            w.add(failure);
+        synchronized (lock) {
+            recordLocked(result);
         }
     }
 
-    private CompletableResultCode watch(CompletableResultCode result) {
-        result.whenComplete(() -> record(result));
-        return result;
+    private void recordLocked(CompletableResultCode result) {
+        if (result.isSuccess()) {
+            return;
+        }
+        Throwable cause = result.getFailureThrowable();
+        recordLocked(cause != null ? cause : new ExportFailedException(signal + " export failed"));
+    }
+
+    void record(Throwable failure) {
+        synchronized (lock) {
+            recordLocked(failure);
+        }
+    }
+
+    private void recordLocked(Throwable failure) {
+        for (Window w : open) {
+            w.addLocked(failure);
+        }
+    }
+
+    private CompletableResultCode watch(CompletableResultCode result, long startNanos) {
+        if (result.isDone()) {
+            record(result);
+            return result;
+        }
+        Attempt attempt = new Attempt(result, startNanos + exporterTimeoutNanos);
+        synchronized (lock) {
+            inFlight.add(attempt);
+            if (!closed) {
+                attempt.timer = schedulerLocked().schedule(attempt::expire, exporterTimeoutNanos, TimeUnit.NANOSECONDS);
+            }
+        }
+        result.whenComplete(attempt::complete);
+        return attempt.observed;
     }
 
     private RuntimeException recorded(RuntimeException ex) {
@@ -117,8 +307,9 @@ public final class ExportFailures {
         return new SpanExporter() {
             @Override
             public CompletableResultCode export(Collection<SpanData> spans) {
+                long startNanos = System.nanoTime();
                 try {
-                    return watch(delegate.export(spans));
+                    return watch(delegate.export(spans), startNanos);
                 } catch (RuntimeException ex) {
                     throw recorded(ex);
                 }
@@ -146,8 +337,9 @@ public final class ExportFailures {
         return new LogRecordExporter() {
             @Override
             public CompletableResultCode export(Collection<LogRecordData> logs) {
+                long startNanos = System.nanoTime();
                 try {
-                    return watch(delegate.export(logs));
+                    return watch(delegate.export(logs), startNanos);
                 } catch (RuntimeException ex) {
                     throw recorded(ex);
                 }
@@ -175,8 +367,9 @@ public final class ExportFailures {
         return new MetricExporter() {
             @Override
             public CompletableResultCode export(Collection<MetricData> metrics) {
+                long startNanos = System.nanoTime();
                 try {
-                    return watch(delegate.export(metrics));
+                    return watch(delegate.export(metrics), startNanos);
                 } catch (RuntimeException ex) {
                     throw recorded(ex);
                 }

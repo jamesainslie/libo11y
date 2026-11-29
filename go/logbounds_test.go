@@ -3,8 +3,10 @@ package o11y_test
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
@@ -180,4 +182,107 @@ func TestBridgePIITokenOfSharedDeepMapIsDeterministic(t *testing.T) {
 	if first.Type() != attribute.STRING || first.AsString() != second.AsString() {
 		t.Errorf("tokens %v and %v, want one string token", first, second)
 	}
+}
+
+// TestSlogGroupFailsClosedPastDepthAndNodeBudget checks that nested slog
+// groups (both slog.Group attributes and WithGroup chains) and wide shared
+// slog.GroupValue DAGs obey the documented depth and node limits in fanout
+// and per-sink classification.
+func TestSlogGroupFailsClosedPastDepthAndNodeBudget(t *testing.T) {
+	t.Parallel()
+	t.Run("nested slog.Group depth", func(t *testing.T) {
+		t.Parallel()
+		levels := o11y.MaxCompositeDepth + 4
+		g := slog.Group("n", slog.String("leaf", "too-deep-leaf"))
+		for i := levels - 1; i >= 0; i-- {
+			g = slog.Group("n", g, slog.String("level", fmt.Sprint(i)))
+		}
+		exp := &memLogExporter{}
+		sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp))
+		sdk.Logger().Info("deep", g, slog.String("safe", "ok"))
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(console.String(), "too-deep-leaf") {
+			t.Errorf("console forwarded leaf past group depth bound: %s", console.String())
+		}
+		got := exportedAttrs(exp.snapshot()[0])
+		if strings.Contains(got["n"].String(), "too-deep-leaf") {
+			t.Errorf("OTLP forwarded leaf past group depth bound: %s", got["n"].String())
+		}
+		if !strings.Contains(got["n"].String(), `"level":"0"`) {
+			t.Errorf("shallow group level lost: %s", got["n"].String())
+		}
+		if got["safe"].AsString() != "ok" {
+			t.Errorf("sibling safe attr lost: %v", got)
+		}
+	})
+
+	t.Run("WithGroup chain depth", func(t *testing.T) {
+		t.Parallel()
+		exp := &memLogExporter{}
+		sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp))
+		l := sdk.Logger()
+		for i := range o11y.MaxCompositeDepth + 4 {
+			l = l.WithGroup(fmt.Sprintf("g%d", i))
+		}
+		l.Info("deep-chain", slog.String("leaf", "too-deep-chain"))
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(console.String(), "too-deep-chain") {
+			t.Errorf("console forwarded leaf past WithGroup depth bound: %s", console.String())
+		}
+		if strings.Contains(fmt.Sprint(exportedAttrs(exp.snapshot()[0])), "too-deep-chain") {
+			t.Errorf("OTLP forwarded leaf past WithGroup depth bound")
+		}
+	})
+
+	t.Run("nested inline empty-keyed groups", func(t *testing.T) {
+		t.Parallel()
+		g := slog.Group("", slog.String("leaf", "too-deep-inline"))
+		for range o11y.MaxCompositeDepth + 4 {
+			g = slog.Group("", g)
+		}
+		exp := &memLogExporter{}
+		sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp))
+		sdk.Logger().Info("deep-inline", g, slog.String("safe", "ok"))
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(console.String(), "too-deep-inline") {
+			t.Errorf("console forwarded leaf past inline group depth bound: %s", console.String())
+		}
+		got := exportedAttrs(exp.snapshot()[0])
+		if strings.Contains(fmt.Sprint(got), "too-deep-inline") {
+			t.Errorf("OTLP forwarded leaf past inline group depth bound: %v", got)
+		}
+		if got["safe"].AsString() != "ok" {
+			t.Errorf("sibling safe attr lost: %v", got)
+		}
+	})
+
+	t.Run("wide shared slog.GroupValue DAG", func(t *testing.T) {
+		t.Parallel()
+		v := slog.GroupValue(slog.String("leaf", "v"))
+		for range 14 {
+			v = slog.GroupValue(slog.Attr{Key: "a", Value: v}, slog.Attr{Key: "b", Value: v})
+		}
+		exp := &memLogExporter{}
+		sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp))
+		start := time.Now()
+		sdk.Logger().Info("wide-dag", slog.Attr{Key: "dag", Value: v}, slog.String("safe", "ok"))
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("wide shared slog.GroupValue DAG took %v", elapsed)
+		}
+		if console.Len() > 512<<10 {
+			t.Errorf("console line is %d bytes; want bounded expansion", console.Len())
+		}
+		if got := exportedAttrs(exp.snapshot()[0])["safe"].AsString(); got != "ok" {
+			t.Errorf("sibling safe attr = %q, want ok", got)
+		}
+	})
 }

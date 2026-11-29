@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "b346e7e7b797469b4524de5092bb0a3da7d201d87901e7e65259de4200b76204",
-      "bytes": 118844
+      "sha256": "bdc644cab0dd70d4cd0009412be0c3840af575575ffd81022f0d82087554818c",
+      "bytes": 118915
     },
     {
       "path": "docs/RUM.md",
@@ -319,8 +319,8 @@
       "path": "go/README.md",
       "title": "libo11y for Go",
       "category": "readme",
-      "sha256": "de5c59d6b15d44a1dee8fdb4d09b3bcaf79f21903d17cb71e6312ad9070fda7f",
-      "bytes": 42943
+      "sha256": "4f34fa29fb09634ca6808fc99f481038fa50a86fc33fb507b9a599b40c6c2a91",
+      "bytes": 43480
     },
     {
       "path": "go/o11ymcp/README.md",
@@ -375,8 +375,8 @@
       "path": "rust/README.md",
       "title": "libo11y Rust",
       "category": "readme",
-      "sha256": "bcac463fcb4d5086ab9029a04ea589137d56b50363a5b6f869fb4fd6777640b0",
-      "bytes": 9649
+      "sha256": "cc4c29de0105e562bd552c72fd0a0f1e7be93755ad687cf03223413fb2f404a8",
+      "bytes": 9662
     },
     {
       "path": "spec/CHANGELOG.md",

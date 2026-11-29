@@ -76,13 +76,19 @@ impl Compression {
 ///
 /// Input may be split at any byte across calls. ASCII whitespace is
 /// ignored, and `=` padding may appear mid-stream, because a gRPC-Web-Text
-/// server may encode each frame separately. Any other byte outside the
-/// alphabet marks the decoder failed, after which it decodes nothing.
+/// server may encode each frame separately. A padded quantum emits its
+/// bytes only once its padding is complete, so the byte a `==` quantum
+/// carries is held back until the second `=` arrives, and a padded quantum
+/// whose unused bits are not zero is rejected. Any byte outside the
+/// alphabet, or padding in the wrong place, marks the decoder failed, after
+/// which it decodes nothing.
 #[derive(Debug, Default)]
 pub(crate) struct Base64Decoder {
     quantum: u32,
     filled: u8,
-    expect_pad: u8,
+    /// The byte of a two-sextet quantum whose first `=` has arrived,
+    /// emitted only when the second `=` completes it.
+    pending: Option<u8>,
     failed: bool,
 }
 
@@ -104,7 +110,7 @@ impl Base64Decoder {
                 }
                 continue;
             }
-            if self.expect_pad > 0 {
+            if self.pending.is_some() {
                 self.failed = true;
                 return false;
             }
@@ -124,26 +130,46 @@ impl Base64Decoder {
         true
     }
 
-    /// Handles one `=`, flushing a partial quantum. Returns `false` when the
-    /// padding cannot end a quantum or exceeds the required pad count.
+    /// Reports whether the input ended on a quantum boundary: not failed,
+    /// with no partial quantum and no `==` quantum missing its second `=`.
+    /// A body that ends any other way is truncated or malformed, so the
+    /// decoder is marked failed.
+    pub(crate) fn finish(&mut self) -> bool {
+        let complete = !self.failed && self.filled == 0 && self.pending.is_none();
+        if !complete {
+            self.failed = true;
+        }
+        complete
+    }
+
+    /// Handles one `=`. Returns `false` when the padding cannot end a
+    /// quantum, exceeds the required pad count, or follows unused bits that
+    /// are not zero.
     fn pad(&mut self, out: &mut Vec<u8>) -> bool {
         match self.filled {
-            0 => {
-                if self.expect_pad > 0 {
-                    self.expect_pad -= 1;
+            // The second `=` of a `==` quantum completes it.
+            0 => match self.pending.take() {
+                Some(a) => {
+                    out.push(a);
                     return true;
                 }
-                return false;
-            }
+                None => return false,
+            },
+            // Two sextets carry one byte and four unused bits.
             2 => {
+                if self.quantum & 0x0f != 0 {
+                    return false;
+                }
                 let [_, a, _, _] = (self.quantum << 12).to_be_bytes();
-                out.push(a);
-                self.expect_pad = 1;
+                self.pending = Some(a);
             }
+            // Three sextets carry two bytes and two unused bits.
             3 => {
+                if self.quantum & 0x03 != 0 {
+                    return false;
+                }
                 let [_, a, b, _] = (self.quantum << 6).to_be_bytes();
                 out.extend_from_slice(&[a, b]);
-                self.expect_pad = 0;
             }
             _ => return false,
         }
@@ -240,6 +266,72 @@ pub(crate) mod tests {
         assert_eq!(decode_in_chunks(b"Q===", 4), None);
         assert_eq!(decode_in_chunks(b"=", 1), None);
         assert_eq!(decode_in_chunks(b"\xff\xfe", 1), None);
+    }
+
+    /// Decodes `chunks` in order, returning what was emitted after each
+    /// one, or `None` once a chunk is rejected.
+    fn emitted_per_chunk(chunks: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+        let mut dec = Base64Decoder::default();
+        let mut steps = Vec::new();
+        for chunk in chunks {
+            let mut out = Vec::new();
+            if !dec.decode(chunk, &mut out) {
+                return None;
+            }
+            steps.push(out);
+        }
+        Some(steps)
+    }
+
+    #[test]
+    fn a_double_pad_quantum_emits_only_after_its_second_pad() {
+        // "QQ==" is "A": nothing is emitted until the second `=`.
+        assert_eq!(
+            emitted_per_chunk(&[b"QQ", b"=", b"="]),
+            Some(vec![vec![], vec![], b"A".to_vec()])
+        );
+        let mut dec = Base64Decoder::default();
+        let mut out = Vec::new();
+        assert!(dec.decode(b"QQ=", &mut out));
+        assert!(out.is_empty());
+        assert!(!dec.finish(), "a missing second pad is truncation");
+        assert!(!dec.decode(b"=", &mut out), "failed for good");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn padding_followed_by_data_or_a_third_pad_is_rejected() {
+        assert_eq!(emitted_per_chunk(&[b"QQ=", b"Q"]), None);
+        assert_eq!(emitted_per_chunk(&[b"QQ=", b"*"]), None);
+        assert_eq!(emitted_per_chunk(&[b"QQ==", b"="]), None);
+        assert_eq!(emitted_per_chunk(&[b"QUI=", b"="]), None);
+    }
+
+    #[test]
+    fn padded_quanta_emit_exactly_their_bytes_and_reject_stray_bits() {
+        assert_eq!(decode_in_chunks(b"QUI=", 1).as_deref(), Some(&b"AB"[..]));
+        assert_eq!(decode_in_chunks(b"QQ==", 1).as_deref(), Some(&b"A"[..]));
+        // Non-zero unused bits mean the text is no canonical encoding.
+        assert_eq!(decode_in_chunks(b"QR==", 4), None);
+        assert_eq!(decode_in_chunks(b"QUJ=", 4), None);
+    }
+
+    #[test]
+    fn finish_requires_a_quantum_boundary() {
+        for (input, complete) in [
+            (&b""[..], true),
+            (b"QUJD", true),
+            (b"QUI=", true),
+            (b"QQ==", true),
+            (b"QQ=", false),
+            (b"QUJDQQ", false),
+            (b"Q", false),
+            (b"QUJD*", false),
+        ] {
+            let mut dec = Base64Decoder::default();
+            let _ = dec.decode(input, &mut Vec::new());
+            assert_eq!(dec.finish(), complete, "{input:?}");
+        }
     }
 
     fn gzip(data: &[u8]) -> Vec<u8> {

@@ -34,6 +34,7 @@ import jakarta.servlet.Filter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.HashSet;
@@ -63,6 +64,7 @@ import org.springframework.core.io.Resource;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.http.client.observation.ClientRequestObservationContext;
 import org.springframework.http.server.observation.ServerRequestObservationContext;
+import org.springframework.util.ResourceUtils;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -108,10 +110,9 @@ public class O11yAutoConfiguration {
      * @param resourceLoader loads each {@code libo11y.app-registries} location
      * @param customizers the option customizers, applied in their order
      * @return the handle
-     * @throws IOException when an application registry resource cannot be read
-     * @throws O11yException when the options are invalid, which fails startup, including when
-     *     {@code libo11y.pii-mode} asks for {@code keep} or {@code libo11y.pii-hash-key} cannot be
-     *     decoded
+     * @throws O11yException when the options or an application registry are invalid or unreadable,
+     *     which fails startup, including when {@code libo11y.pii-mode} asks for {@code keep} or
+     *     {@code libo11y.pii-hash-key} cannot be decoded
      */
     @Bean
     @ConditionalOnMissingBean
@@ -119,8 +120,7 @@ public class O11yAutoConfiguration {
             O11yProperties props,
             Environment springEnv,
             ResourceLoader resourceLoader,
-            ObjectProvider<O11yOptionsCustomizer> customizers)
-            throws IOException {
+            ObjectProvider<O11yOptionsCustomizer> customizers) {
         O11yOptions.Builder builder = O11yOptions.builder();
 
         String serviceName = props.getServiceName();
@@ -181,9 +181,25 @@ public class O11yAutoConfiguration {
                 // Raw bytes, so the registry parser decodes them as strictly as the CLI does.
                 try (InputStream in = res.getInputStream()) {
                     builder.addAppRegistryBytes(in.readAllBytes(), location);
+                } catch (IOException ex) {
+                    throw new O11yException(
+                            O11yException.ErrorCode.INVALID_APP_REGISTRY,
+                            "reading application registry " + location + ": " + ex.getMessage(),
+                            ex);
                 }
+            } else if (ResourceUtils.isUrl(location) || location.startsWith("classpath*:")) {
+                throw new O11yException(
+                        O11yException.ErrorCode.INVALID_APP_REGISTRY,
+                        "application registry resource not found: " + location);
             } else {
-                builder.addAppRegistryFile(Path.of(location));
+                try {
+                    builder.addAppRegistryFile(Path.of(location));
+                } catch (InvalidPathException ex) {
+                    throw new O11yException(
+                            O11yException.ErrorCode.INVALID_APP_REGISTRY,
+                            "invalid application registry path " + location + ": " + ex.getMessage(),
+                            ex);
+                }
             }
         }
 
@@ -482,7 +498,7 @@ public class O11yAutoConfiguration {
         public void onStop(Observation.Context context) {
             TracingObservationHandler.TracingContext tc = context.get(TracingObservationHandler.TracingContext.class);
             Span span = tc != null ? tc.getSpan() : null;
-            io.opentelemetry.api.trace.Span otelSpan = span != null ? OtelSpan.toOtel(span) : null;
+            io.opentelemetry.api.trace.Span otelSpan = span instanceof OtelSpan ? OtelSpan.toOtel(span) : null;
             if (otelSpan == null) {
                 delegate.onStop(context);
                 return;

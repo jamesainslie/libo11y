@@ -56,7 +56,6 @@ import io.opentelemetry.sdk.metrics.SdkMeterProviderBuilder;
 import io.opentelemetry.sdk.metrics.View;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
-import io.opentelemetry.sdk.metrics.export.PeriodicMetricReaderBuilder;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import io.opentelemetry.sdk.trace.SdkTracerProviderBuilder;
 import io.opentelemetry.sdk.trace.SpanProcessor;
@@ -490,7 +489,8 @@ public final class O11y {
         LogRecordExporter envLogExporter = buildLogExporter(logs, owned);
 
         // 7. Traces pipeline
-        ExportFailures spanFailures = new ExportFailures(Spec.Signal.TRACES);
+        ExportFailures spanFailures =
+                new ExportFailures(Spec.Signal.TRACES, env.spanBatch().exportTimeout());
         SdkTracerProviderBuilder tracerBuilder =
                 SdkTracerProvider.builder().setResource(composed.resource()).setSampler(sampler);
         List<Object> tracePartsHanded = new ArrayList<>();
@@ -526,7 +526,10 @@ public final class O11y {
         owned.handOverAll(tracePartsHanded);
 
         // 8. Metrics pipeline (exemplar filter + custom histogram buckets)
-        ExportFailures metricFailures = new ExportFailures(Spec.Signal.METRICS);
+        Duration metricExportInterval = env.metricExportInterval();
+        Duration metricExportTimeout =
+                env.metricExportTimeout() != null ? env.metricExportTimeout() : metricExportInterval;
+        ExportFailures metricFailures = new ExportFailures(Spec.Signal.METRICS, metricExportTimeout);
         ExemplarFilter otelExemplarFilter = switch (exemplarMode) {
             case TRACE_BASED -> ExemplarFilter.traceBased();
             case ALWAYS_ON -> ExemplarFilter.alwaysOn();
@@ -552,14 +555,11 @@ public final class O11y {
                 meterBuilder.registerMetricReader(options.metricReader());
                 metricPartsHanded.add(options.metricReader());
             }
-            Duration exportTimeout = envMetricExporters.isEmpty() ? null : env.metricExportTimeout();
             for (MetricExporter exporter : envMetricExporters) {
-                PeriodicMetricReaderBuilder rb = PeriodicMetricReader.builder(metricFailures.observe(exporter))
-                        .setInterval(env.metricExportInterval());
-                if (exportTimeout != null) {
-                    rb.setExporterTimeout(exportTimeout);
-                }
-                PeriodicMetricReader reader = rb.build();
+                PeriodicMetricReader reader = PeriodicMetricReader.builder(metricFailures.observe(exporter))
+                        .setInterval(metricExportInterval)
+                        .setExporterTimeout(metricExportTimeout)
+                        .build();
                 owned.own(Spec.Signal.METRICS, reader, reader::shutdown);
                 owned.handOver(exporter);
                 meterBuilder.registerMetricReader(reader);
@@ -599,7 +599,8 @@ public final class O11y {
         }
 
         // 9. Logs pipeline
-        ExportFailures logFailures = new ExportFailures(Spec.Signal.LOGS);
+        ExportFailures logFailures =
+                new ExportFailures(Spec.Signal.LOGS, env.logBatch().exportTimeout());
         SdkLoggerProviderBuilder loggerBuilder = SdkLoggerProvider.builder().setResource(composed.resource());
         List<Object> logPartsHanded = new ArrayList<>();
         UnaryOperator<Context> classifiedMark = UnaryOperator.identity();

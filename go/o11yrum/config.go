@@ -449,7 +449,7 @@ func validOrigin(o string) bool {
 		return false
 	}
 	return u.Scheme != "" && u.Host != "" && u.Path == "" && u.RawQuery == "" &&
-		u.Fragment == "" && u.User == nil && !u.ForceQuery && u.Opaque == ""
+		u.Fragment == "" && !strings.Contains(o, "#") && u.User == nil && !u.ForceQuery && u.Opaque == ""
 }
 
 // normalizeOrigin lowercases an origin and removes the scheme's default

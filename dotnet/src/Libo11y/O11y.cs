@@ -120,6 +120,23 @@ public static class O11y
 
     private static Telemetry Build(O11yOptions options, bool isGlobal)
     {
+        var ownedDisposables = new List<IDisposable>();
+        try
+        {
+            return Build(options, isGlobal, ownedDisposables);
+        }
+        catch
+        {
+            foreach (var disposable in ownedDisposables)
+            {
+                try { disposable.Dispose(); } catch { }
+            }
+            throw;
+        }
+    }
+
+    private static Telemetry Build(O11yOptions options, bool isGlobal, List<IDisposable> ownedDisposables)
+    {
         ArgumentNullException.ThrowIfNull(options);
         if (isGlobal)
         {
@@ -176,9 +193,6 @@ public static class O11y
             }
         }
 
-        var ownedDisposables = new List<IDisposable>();
-
-        // 1. TracerProvider
         string traceMode = sdkDisabled || (options.SpanExporter is null && hermetic)
             ? "none"
             : options.SpanExporter is not null
@@ -186,6 +200,34 @@ public static class O11y
                 : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_TRACES_EXPORTER", "otlp");
         cfg["traces"] = traceMode;
 
+        string metricMode = sdkDisabled || (options.MetricReader is null && hermetic)
+            ? "none"
+            : options.MetricReader is not null
+                ? "injected"
+                : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_METRICS_EXPORTER", "otlp");
+        cfg["metrics"] = metricMode;
+
+        string logMode = sdkDisabled || (options.LogExporter is null && hermetic)
+            ? "none"
+            : options.LogExporter is not null
+                ? "injected"
+                : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_LOGS_EXPORTER", "otlp");
+        cfg["logs"] = logMode;
+
+        OtlpHttpClient? CreateOtlpClient(string mode, string signal)
+        {
+            if (mode != "otlp") return null;
+            var client = OtlpHttpClient.Create(envMap, signal);
+            ownedDisposables.Add(client);
+            return client;
+        }
+
+        // Validate each active exporter's TLS files before starting any provider.
+        var traceClient = CreateOtlpClient(traceMode, "TRACES");
+        var metricClient = CreateOtlpClient(metricMode, "METRICS");
+        var logClient = CreateOtlpClient(logMode, "LOGS");
+
+        // 1. TracerProvider
         TracerProvider? tracerProvider = null;
         if (!sdkDisabled)
         {
@@ -205,7 +247,7 @@ public static class O11y
             {
                 tb.AddProcessor(new SimpleActivityExportProcessor(new PolicyActivityExporter(options.SpanExporter, policy)));
             }
-            else if (traceMode == "otlp")
+            else if (traceClient is not null)
             {
                 var proto = O11yEnvParser.ParseProtocol(envMap, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL");
                 Uri endpoint = O11yEnvParser.SignalEndpoint(envMap, "TRACES", proto);
@@ -224,6 +266,7 @@ public static class O11y
                     o.Headers = headers;
                     o.Compression = O11yEnvParser.SignalCompression(envMap, "TRACES");
                     o.TimeoutMilliseconds = timeoutMs;
+                    traceClient.Configure(o);
                     o.ExportProcessorType = ExportProcessorType.Batch;
                     o.BatchExportProcessorOptions = new BatchExportActivityProcessorOptions
                     {
@@ -251,13 +294,6 @@ public static class O11y
         var exemplarFilter = sdkDisabled
             ? ExemplarFilterMode.AlwaysOff
             : O11yEnvParser.ParseExemplarFilter(options.ExemplarFilter, envMap);
-
-        string metricMode = sdkDisabled || (options.MetricReader is null && hermetic)
-            ? "none"
-            : options.MetricReader is not null
-                ? "injected"
-                : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_METRICS_EXPORTER", "otlp");
-        cfg["metrics"] = metricMode;
 
         MeterProvider? meterProvider = null;
         if (!sdkDisabled)
@@ -293,7 +329,7 @@ public static class O11y
             {
                 mb.AddReader(options.MetricReader);
             }
-            else if (metricMode == "otlp")
+            else if (metricClient is not null)
             {
                 var proto = O11yEnvParser.ParseProtocol(envMap, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL");
                 Uri endpoint = O11yEnvParser.SignalEndpoint(envMap, "METRICS", proto);
@@ -310,6 +346,7 @@ public static class O11y
                     o.Headers = headers;
                     o.Compression = O11yEnvParser.SignalCompression(envMap, "METRICS");
                     o.TimeoutMilliseconds = timeoutMs;
+                    metricClient.Configure(o);
                     readerOpts.TemporalityPreference = O11yEnvParser.ParseMetricTemporality(envMap);
                     readerOpts.PeriodicExportingMetricReaderOptions.ExportIntervalMilliseconds = intervalMs;
                     readerOpts.PeriodicExportingMetricReaderOptions.ExportTimeoutMilliseconds = exportTimeout;
@@ -338,13 +375,6 @@ public static class O11y
         });
 
         // 3. LoggerProvider + ILoggerFactory
-        string logMode = sdkDisabled || (options.LogExporter is null && hermetic)
-            ? "none"
-            : options.LogExporter is not null
-                ? "injected"
-                : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_LOGS_EXPORTER", "otlp");
-        cfg["logs"] = logMode;
-
         LoggerProvider? otelLoggerProvider = null;
         ILogger? otelBridgeLogger = null;
         Action<int>? logsForceFlush = null;
@@ -365,7 +395,7 @@ public static class O11y
             string otlpHeaders = "";
             int otlpTimeoutMs = 10_000;
             int delayMs = 1000, maxQueue = 2048, maxBatch = 512, exportTimeout = 30_000;
-            if (options.LogExporter is null && logMode == "otlp")
+            if (logClient is not null)
             {
                 otlpProto = O11yEnvParser.ParseProtocol(envMap, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL");
                 otlpEndpoint = O11yEnvParser.SignalEndpoint(envMap, "LOGS", otlpProto);
@@ -396,7 +426,7 @@ public static class O11y
                     {
                         o.AddProcessor(proc);
                     }
-                    if (otlpEndpoint is not null)
+                    if (otlpEndpoint is not null && logClient is not null)
                     {
                         o.AddOtlpExporter((e, processor) =>
                         {
@@ -405,6 +435,7 @@ public static class O11y
                             e.Headers = otlpHeaders;
                             e.Compression = O11yEnvParser.SignalCompression(envMap, "LOGS");
                             e.TimeoutMilliseconds = otlpTimeoutMs;
+                            logClient.Configure(e);
                             processor.ExportProcessorType = ExportProcessorType.Batch;
                             var batch = processor.BatchExportProcessorOptions;
                             batch.ScheduledDelayMilliseconds = delayMs;
@@ -471,7 +502,6 @@ public static class O11y
                 try { meterProvider?.Dispose(); } catch { }
                 try { otelLoggerProvider?.Dispose(); } catch { }
                 try { loggerFactory.Dispose(); } catch { }
-                foreach (var d in ownedDisposables) { try { d.Dispose(); } catch { } }
                 throw new CanaryRejectedException($"o11y: startup canary rejected by sink: {ex.Message}", ex);
             }
 

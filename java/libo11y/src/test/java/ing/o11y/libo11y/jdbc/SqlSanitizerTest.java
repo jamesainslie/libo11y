@@ -20,7 +20,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 /**
  * Mirrors the table tests of the Go reference lexer, {@code go/o11ysql/internal/sqltext/sqltext_test.go}.
  * The four tables are extracted from the Go source mechanically, case for case, so the two
- * implementations agree on every input Go tests. Go has 22, 44, 26 and 25 cases in them.
+ * implementations agree on every input Go tests. Go has 22, 44, 39 and 25 cases in them.
  */
 class SqlSanitizerTest {
 
@@ -368,6 +368,19 @@ class SqlSanitizerTest {
                 arguments(
                         "SELECT * FROM [main].[user items] WHERE id = ?", "SELECT", "main.user items", Dialect.SQLITE),
                 arguments("SELECT * FROM [users] [u], [orders] [o]", "SELECT", "", Dialect.SQLITE),
+                arguments("SELECT * FROM users AS u INDEXED BY users_id, orders AS o", "SELECT", "", Dialect.SQLITE),
+                arguments("SELECT * FROM users u INDEXED BY [users_id], orders o", "SELECT", "", Dialect.SQLITE),
+                arguments("SELECT * FROM users INDEXED BY users_id, orders", "SELECT", "", Dialect.SQLITE),
+                arguments("SELECT * FROM users INDEXED BY ?, orders", "SELECT", "", Dialect.SQLITE),
+                arguments("SELECT * FROM users AS u NOT INDEXED, orders AS o", "SELECT", "", Dialect.SQLITE),
+                arguments("SELECT * FROM users NOT INDEXED, orders", "SELECT", "", Dialect.SQLITE),
+                arguments(
+                        "SELECT * FROM users AS u INDEXED BY users_id WHERE u.id = ?",
+                        "SELECT",
+                        "users",
+                        Dialect.SQLITE),
+                arguments("SELECT * FROM users NOT INDEXED WHERE id = ?", "SELECT", "users", Dialect.SQLITE),
+                arguments("SELECT * FROM users indexed WHERE indexed.id = ?", "SELECT", "users", Dialect.SQLITE),
                 arguments("SELECT arr[(SELECT id FROM u)] FROM t", "SELECT", "", Dialect.STANDARD),
                 arguments("SELECT * FROM generate_series(?, ?)", "SELECT", "", Dialect.STANDARD),
                 arguments("SELECT * FROM jobs FOR UPDATE NOWAIT", "SELECT", "jobs", Dialect.STANDARD),
@@ -377,7 +390,11 @@ class SqlSanitizerTest {
                 arguments("SELECT ?", "SELECT", "", Dialect.STANDARD),
                 arguments("", "", "", Dialect.STANDARD),
                 arguments("hello world", "", "", Dialect.STANDARD),
-                arguments("SELECT * FROM " + "t".repeat(200), "SELECT", "", Dialect.STANDARD));
+                arguments("SELECT * FROM " + "t".repeat(200), "SELECT", "", Dialect.STANDARD),
+                arguments("SELECT * FROM users AS ? INDEXED BY users_id, orders AS o", "SELECT", "", Dialect.SQLITE),
+                arguments("SELECT * FROM users ? INDEXED BY users_id, orders ?", "SELECT", "", Dialect.SQLITE),
+                arguments("SELECT * FROM users ?, orders ?", "SELECT", "", Dialect.SQLITE),
+                arguments("SELECT * FROM users AS ? WHERE id = ?", "SELECT", "users", Dialect.SQLITE));
     }
 
     /** Go {@code TestSummarizeClauses}. */
@@ -433,6 +450,21 @@ class SqlSanitizerTest {
     @MethodSource("summarizeClauses")
     void summarizesClausesLikeGo(String in, String operation, String collection) {
         summarizesLikeGo(in, operation, collection, Dialect.STANDARD);
+    }
+
+    @Test
+    void sqliteSanitizedQuotedAliasWithIndexHintOmitsCollection() {
+        List<String> queries = List.of(
+                "SELECT * FROM users AS \"u\" INDEXED BY users_id, orders AS o",
+                "SELECT * FROM users \"u\" INDEXED BY \"users_id\", orders \"o\"",
+                "SELECT * FROM users \"u\", orders \"o\"");
+        for (String q : queries) {
+            SqlSanitizer.Sanitized sanitized = SqlSanitizer.sanitizeText(q, Dialect.SQLITE);
+            assertTrue(sanitized.safe(), q);
+            SqlSanitizer.Summary summary = SqlSanitizer.summarize(sanitized.text(), Dialect.SQLITE);
+            assertEquals("SELECT", summary.operation(), q);
+            assertEquals("", summary.collection(), q + " -> " + sanitized.text());
+        }
     }
 
     @Test

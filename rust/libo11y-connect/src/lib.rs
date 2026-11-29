@@ -8,7 +8,11 @@
 //! - [`ServerInterceptor`] implements [`connectrpc::Interceptor`] for direct
 //!   use with `ConnectRpcService::with_interceptor`.
 //! - [`ServerLayer`] wraps a `ConnectRpcService` (or any HTTP Tower service)
-//!   at the Tower layer boundary.
+//!   at the Tower layer boundary. Give it the registered routes with
+//!   [`ServerLayer::wrap_service`], [`ServerLayer::with_router`], or
+//!   [`ServerLayer::with_registered_methods`] so a path the service rejects
+//!   before routing, such as an oversized body on an unregistered path,
+//!   still records `rpc.method` `_OTHER` rather than the caller's text.
 //! - [`ClientLayer`] wraps a client Tower service or wraps any
 //!   [`connectrpc::client::ClientTransport`] via
 //!   [`ClientLayer::wrap_transport`].

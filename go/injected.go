@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"time"
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
@@ -82,22 +81,20 @@ func (s *SDK) stopInjected(ctx context.Context, signal string) error {
 // flush: the context is already past its deadline, errors are dropped, and
 // a panic from the part is recovered.
 func (s *SDK) stopInjectedNow(ctx context.Context, signal string) {
-	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), time.Unix(0, 0))
-	defer cancel()
+	var stops []func(context.Context) error
 	for _, p := range s.injected {
-		if p.signal == signal {
-			stopQuietly(ctx, p.stop)
+		if signal == "" || p.signal == signal {
+			stops = append(stops, p.stop)
 		}
 	}
+	stopAllBounded(ctx, stops, nil)
 }
 
 // discardInjected stops every part s injects, for a call that returns
 // before an SDK exists to own them: each exactly once, with a context that
-// is already past its deadline so nothing waits on the network, and with a
-// panic from a part recovered.
+// is already past its deadline, bounded by ctx.Done(), and with a panic
+// from any part recovered.
 func discardInjected(ctx context.Context, s *settings) {
 	sdk := &SDK{injected: injectedParts(s)}
-	sdk.stopInjectedNow(ctx, "traces")
-	sdk.stopInjectedNow(ctx, "logs")
-	sdk.stopInjectedNow(ctx, "metrics")
+	sdk.stopInjectedNow(ctx, "")
 }

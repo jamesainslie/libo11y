@@ -8,6 +8,33 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `complex64` and `complex128` values (and pointers, slices, or maps holding
+  them) are now classified on their `r` and `i` components on every slog
+  sink and rendered as `{i, r}` objects under `PIIHash`, matching `otelslog`.
+- Failed `New` and `Setup` initialization cleanup now bounds its wait by
+  `ctx.Done()`, so an unresponsive injected exporter or reader cannot hang
+  failed construction past the caller's deadline.
+- Nested `slog.Group` attributes and `WithGroup` chains now enforce the same
+  16-level depth and 2048-node limits in both fan-out preprocessing and
+  per-sink classification, failing closed past either bound.
+- PII hashing now iterates Go maps with `MapRange`, avoiding a panic when a
+  map under a classified key contains a `math.NaN()` float key.
+- `Shutdown` drop reporting now isolates panics per log sink so healthy
+  sinks registered after a panicking sink still receive
+  `o11y.telemetry.dropped`.
+- `o11ytest`: `(*Recorder).AssertConforms` now checks span event and span
+  link attributes for secret-classified keys in the clear, in addition to
+  top-level span attributes.
+- `o11ygin`: every instrumented middleware path now copies `MultipartForm`
+  back to the original `*http.Request` on return or panic so `net/http` can
+  clean up spilled temporary upload files.
+- `o11ysql`: collection inference now recognizes `DELETE ... USING` and
+  `MERGE ... USING` table clauses (when not parenthesized), MySQL
+  `{USE|FORCE|IGNORE} {INDEX|KEY}` hints, and `TABLESAMPLE` clauses before
+  table-list commas.
+
 ## [0.5.0] - 2026-11-29
 
 ### Changed

@@ -28,7 +28,7 @@ import org.springframework.util.ClassUtils;
  *
  * <p>Nothing happens at startup: the telemetry and the properties are looked up lazily, no
  * connection is opened, and {@code db.system.name}, unless {@code libo11y.jdbc.db-system} sets it,
- * is read from the JDBC URL of the first connection the application borrows.
+ * is read from each borrowed connection's JDBC URL.
  */
 public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor {
     private final ObjectProvider<Telemetry> telemetryProvider;

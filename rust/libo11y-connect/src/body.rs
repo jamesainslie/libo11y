@@ -76,8 +76,13 @@ pub(crate) struct ServerMethod {
     pub(crate) original: Option<String>,
     /// Whether the request is not a recognizable RPC (no Connect, gRPC, or
     /// gRPC-Web content type and no Connect GET query, or no procedure
-    /// path), so its method collapses whatever the outcome.
+    /// path), or names no route the layer knows is registered, so its
+    /// method collapses whatever the outcome.
     pub(crate) unrecognized: bool,
+    /// Whether the layer knows the service's registered routes. A call on
+    /// a registered route then keeps its `rpc.method` even when the handler
+    /// itself returns `UNIMPLEMENTED`.
+    pub(crate) has_registered_routes: bool,
 }
 
 enum BodyInspector {
@@ -160,6 +165,38 @@ impl BodyInspector {
             Self::Envelope(inspector) => inspector.feed(chunk),
         }
     }
+
+    /// Records that the response body ended.
+    fn on_eof(&mut self) {
+        if let Self::Envelope(inspector) = self {
+            inspector.on_eof();
+        }
+    }
+
+    /// Discards any decoded outcome when a response frame cannot be inspected
+    /// in full, so the stream fails closed instead of trusting a prefix.
+    fn invalidate(&mut self) {
+        match self {
+            Self::None => {}
+            Self::ConnectUnaryError { buf, overflow, .. } => {
+                *overflow = true;
+                buf.clear();
+            }
+            Self::Envelope(inspector) => inspector.invalidate(),
+        }
+    }
+
+    /// The status the body itself decided: a decoded terminal frame, or a
+    /// parsed Connect unary error.
+    fn body_outcome(&self) -> Option<RpcStatusOutcome> {
+        match self {
+            Self::None => None,
+            Self::ConnectUnaryError {
+                buf, compression, ..
+            } => Self::unary_error(buf, *compression).map(Err),
+            Self::Envelope(inspector) => inspector.outcome().cloned(),
+        }
+    }
 }
 
 struct RpcStateInner {
@@ -173,11 +210,12 @@ struct RpcStateInner {
     request_framing: Framing,
     server_method: Option<ServerMethod>,
     http_status: Option<StatusCode>,
-    observed_grpc: Option<RpcStatusOutcome>,
+    observed_header_grpc: Option<RpcStatusOutcome>,
+    observed_trailer_grpc: Option<RpcStatusOutcome>,
     saw_trailers: bool,
+    saw_body_data: bool,
     inspector: BodyInspector,
     canonical: Option<CanonicalState>,
-    seen_end_stream: bool,
 }
 
 impl RpcStateInner {
@@ -189,16 +227,27 @@ impl RpcStateInner {
     /// it; a gRPC-Web stream without `grpc-status` reads `UNKNOWN`; and a
     /// gRPC stream reads `INTERNAL` with no trailers at all or `UNKNOWN`
     /// with trailers that lack `grpc-status`, as the `connectrpc` client
-    /// classifies it.
+    /// classifies it. A Connect call reads only its body and HTTP status,
+    /// never a `grpc-status` header or trailer.
     fn resolve_error(&self) -> Option<(ErrorCode, Option<String>)> {
         let http_error = || {
             self.http_status
                 .and_then(error_code_from_http_status)
                 .map(|c| (c, None))
         };
+        let grpc_trailer_or_header = || {
+            self.observed_trailer_grpc
+                .as_ref()
+                .or(self.observed_header_grpc.as_ref())
+        };
         match self.protocol {
             Some(Protocol::Grpc) => {
-                if let Some(grpc_res) = &self.observed_grpc {
+                if let Some(grpc_res) = &self.observed_trailer_grpc {
+                    return grpc_res.clone().err();
+                }
+                if !self.saw_body_data
+                    && let Some(grpc_res) = &self.observed_header_grpc
+                {
                     return grpc_res.clone().err();
                 }
                 http_error().or_else(|| {
@@ -216,52 +265,63 @@ impl RpcStateInner {
                 })
             }
             Some(Protocol::GrpcWeb) => {
-                // A trailer frame in the body is the final word; a
-                // trailers-only response carries the status in its headers.
-                if let BodyInspector::Envelope(inspector) = &self.inspector
-                    && let Some(outcome) = inspector.outcome()
-                {
-                    return outcome.clone().err();
-                }
-                if let Some(grpc_res) = &self.observed_grpc {
+                // A `0x80` trailer frame in the body is the final word. When
+                // no body trailer frame arrived and the body ended cleanly at
+                // a frame boundary, HTTP/2 trailers carrying `grpc-status`
+                // settle the call (matching `connectrpc` 0.9.1). A response
+                // header `grpc-status` applies only to a trailers-only
+                // (empty-body) response; a non-empty body without a valid
+                // body trailer frame or HTTP trailer status fails closed.
+                if let BodyInspector::Envelope(inspector) = &self.inspector {
+                    if let Some(outcome) = inspector.outcome() {
+                        return outcome.clone().err();
+                    }
+                    if inspector.can_accept_http_trailers()
+                        && let Some(grpc_res) = &self.observed_trailer_grpc
+                    {
+                        return grpc_res.clone().err();
+                    }
+                    if !inspector.saw_body()
+                        && let Some(grpc_res) = &self.observed_header_grpc
+                    {
+                        return grpc_res.clone().err();
+                    }
+                } else if let Some(grpc_res) = grpc_trailer_or_header() {
                     return grpc_res.clone().err();
                 }
                 http_error().or_else(|| {
                     Some((ErrorCode::Unknown, Some(MISSING_GRPC_WEB_STATUS.to_owned())))
                 })
             }
-            _ => {
-                if let Some(grpc_res) = &self.observed_grpc {
+            Some(Protocol::Connect) => {
+                // A Connect response states its status in its body or its
+                // HTTP status alone: a stray `grpc-status` header or
+                // trailer never stands in for the end-of-stream frame.
+                if let Some(outcome) = self.inspector.body_outcome() {
+                    return outcome.err();
+                }
+                http_error().or_else(|| {
+                    (!self.is_unary)
+                        .then(|| (ErrorCode::Internal, Some(MISSING_END_STREAM.to_owned())))
+                })
+            }
+            None | Some(_) => {
+                if let Some(grpc_res) = grpc_trailer_or_header() {
                     return grpc_res.clone().err();
                 }
-                match &self.inspector {
-                    BodyInspector::Envelope(inspector) => {
-                        if let Some(outcome) = inspector.outcome() {
-                            return outcome.clone().err();
-                        }
-                    }
-                    BodyInspector::ConnectUnaryError {
-                        buf, compression, ..
-                    } => {
-                        if let Some(parsed) = BodyInspector::unary_error(buf, *compression) {
-                            return Some(parsed);
-                        }
-                    }
-                    BodyInspector::None => {}
+                if let Some(outcome) = self.inspector.body_outcome() {
+                    return outcome.err();
                 }
-                let streaming = self.protocol == Some(Protocol::Connect) && !self.is_unary;
-                http_error().or_else(|| {
-                    streaming.then(|| (ErrorCode::Internal, Some(MISSING_END_STREAM.to_owned())))
-                })
+                http_error()
             }
         }
     }
 
     /// Reports whether a server call's `rpc.method` collapses to `_OTHER`:
-    /// the request was no recognizable RPC, or the server answered
-    /// `UNIMPLEMENTED`, so the path is the caller's text and a scanner's
-    /// random paths must not each become a span name, metric series, or
-    /// canonical method.
+    /// the request was no recognizable RPC or named no registered route, or,
+    /// with no route table to consult, the server answered `UNIMPLEMENTED`.
+    /// The path is then the caller's text, and a scanner's random paths must
+    /// not each become a span name, metric series, or canonical method.
     fn collapses_method(
         &self,
         error: Option<&(ErrorCode, Option<String>)>,
@@ -271,7 +331,9 @@ impl RpcStateInner {
             return false;
         };
         method.unrecognized
-            || (!panicked && error.is_some_and(|(c, _)| *c == ErrorCode::Unimplemented))
+            || (!method.has_registered_routes
+                && !panicked
+                && error.is_some_and(|(c, _)| *c == ErrorCode::Unimplemented))
     }
 
     fn finish(mut self, error: Option<(ErrorCode, Option<String>)>, panicked: bool) {
@@ -381,12 +443,35 @@ impl RpcStateInner {
         self.finish(Some((ErrorCode::Internal, Some("panic".to_owned()))), true);
     }
 
-    fn finish_on_drop(self) {
+    fn finish_on_drop(mut self) {
         if std::thread::panicking() {
             self.finish_panic();
             return;
         }
-        if self.seen_end_stream || self.observed_grpc.is_some() {
+        // Validate any partial trailing base64 quantum before checking
+        // whether a complete terminal frame was already decoded.
+        self.inspector.on_eof();
+        // Once HTTP trailers arrive on a gRPC or gRPC-Web stream, terminal
+        // metadata is in hand (for example, `connectrpc` drops the body right
+        // after reading `Frame::trailers` without polling for `None`), so
+        // resolve identically to EOF. A response-head `grpc-status` also
+        // settles a plain gRPC call (or a non-RPC response), never a Connect
+        // call, and on gRPC-Web applies only at EOF for an empty body.
+        let settled = match self.protocol {
+            Some(Protocol::Grpc) => {
+                self.saw_trailers
+                    || self.observed_trailer_grpc.is_some()
+                    || (!self.saw_body_data && self.observed_header_grpc.is_some())
+            }
+            Some(Protocol::GrpcWeb) => self.saw_trailers,
+            None => {
+                self.saw_trailers
+                    || self.observed_trailer_grpc.is_some()
+                    || self.observed_header_grpc.is_some()
+            }
+            Some(_) => false,
+        };
+        if settled {
             let err = self.resolve_error();
             self.finish(err, false);
             return;
@@ -395,22 +480,9 @@ impl RpcStateInner {
         // frame, Connect end-of-stream frame (including `{}` on success), or
         // Connect unary JSON error body has been decoded, dropping the body
         // before a trailing `None` poll.
-        match &self.inspector {
-            BodyInspector::Envelope(inspector) => {
-                if let Some(outcome) = inspector.outcome().cloned() {
-                    self.finish(outcome.err(), false);
-                    return;
-                }
-            }
-            BodyInspector::ConnectUnaryError {
-                buf, compression, ..
-            } => {
-                if let Some(err) = BodyInspector::unary_error(buf, *compression) {
-                    self.finish(Some(err), false);
-                    return;
-                }
-            }
-            BodyInspector::None => {}
+        if let Some(outcome) = self.inspector.body_outcome() {
+            self.finish(outcome.err(), false);
+            return;
         }
         self.finish(Some((ErrorCode::Canceled, None)), false);
     }
@@ -449,11 +521,12 @@ impl RpcState {
                 request_framing: Framing::Binary,
                 server_method: None,
                 http_status: None,
-                observed_grpc: None,
+                observed_header_grpc: None,
+                observed_trailer_grpc: None,
                 saw_trailers: false,
+                saw_body_data: false,
                 inspector: BodyInspector::None,
                 canonical,
-                seen_end_stream: false,
             })),
         }
     }
@@ -496,15 +569,17 @@ impl RpcState {
     fn inspect_trailers(&mut self, trailers: &http::HeaderMap) {
         if let Some(inner) = self.inner.as_deref_mut() {
             inner.saw_trailers = true;
+            if let Some(res) = parse_grpc_status_headers(trailers) {
+                inner.observed_trailer_grpc = Some(res);
+            }
         }
-        self.inspect_headers(trailers);
     }
 
     pub(crate) fn inspect_headers(&mut self, headers: &http::HeaderMap) {
         if let Some(inner) = self.inner.as_deref_mut()
             && let Some(res) = parse_grpc_status_headers(headers)
         {
-            inner.observed_grpc = Some(res);
+            inner.observed_header_grpc = Some(res);
         }
     }
 
@@ -512,11 +587,12 @@ impl RpcState {
         let Some(inner) = self.inner.as_deref_mut() else {
             return;
         };
-        if matches!(inner.inspector, BodyInspector::None) {
-            return;
-        }
         let total = data.remaining();
         if total == 0 {
+            return;
+        }
+        inner.saw_body_data = true;
+        if matches!(inner.inspector, BodyInspector::None) {
             return;
         }
         let first = data.chunk();
@@ -535,16 +611,29 @@ impl RpcState {
             }
             return;
         }
+        if count < stack_slices.len() {
+            // The Buf did not expose all remaining bytes non-destructively
+            // (for example, a segmented Buf using the default
+            // `chunks_vectored` implementation). Fail closed instead of
+            // trusting a prefix whose uninspected trailing bytes could
+            // invalidate the terminal frame.
+            inner.inspector.invalidate();
+            return;
+        }
         let mut cap = 64;
         loop {
             let mut vec_slices = vec![IoSlice::new(&[]); cap];
             let n = data.chunks_vectored(&mut vec_slices);
             let sum: usize = vec_slices[..n].iter().map(|s| s.len()).sum();
-            if sum >= total || n < cap || cap >= MAX_VECTORED_CHUNKS {
+            if sum >= total {
                 for slice in &vec_slices[..n] {
                     inner.inspector.feed(slice);
                 }
-                break;
+                return;
+            }
+            if n < cap || cap >= MAX_VECTORED_CHUNKS {
+                inner.inspector.invalidate();
+                return;
             }
             cap = (cap * 2).min(MAX_VECTORED_CHUNKS);
         }
@@ -552,7 +641,7 @@ impl RpcState {
 
     pub(crate) fn finish_from_stream_end(&mut self) {
         if let Some(mut inner) = self.inner.take() {
-            inner.seen_end_stream = true;
+            inner.inspector.on_eof();
             let err = inner.resolve_error();
             inner.finish(err, false);
         }

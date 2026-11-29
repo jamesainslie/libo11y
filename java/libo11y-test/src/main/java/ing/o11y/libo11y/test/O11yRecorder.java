@@ -3,11 +3,11 @@ package ing.o11y.libo11y.test;
 import ing.o11y.libo11y.O11y;
 import ing.o11y.libo11y.O11yEnv;
 import ing.o11y.libo11y.O11yOptions;
+import ing.o11y.libo11y.ShutdownReport;
 import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.spec.generated.Spec;
 import ing.o11y.libo11y.spec.generated.SpecTables;
-import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
 import io.opentelemetry.sdk.metrics.data.ExemplarData;
@@ -24,9 +24,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
@@ -174,40 +178,45 @@ public final class O11yRecorder implements AutoCloseable {
     }
 
     /**
-     * Flushes the trace and log pipelines, so spans and log records buffered by a batch processor
-     * reach their exporters. Metrics are not flushed: the recorder reads them by collecting its
-     * in-memory reader, and flushing that reader would run a collection that discards the
-     * exemplars recorded since the last one. It waits up to two seconds and does not report a
-     * failed or timed-out flush. {@link #assertConforms()} reports one.
+     * Captures any exemplars recorded so far and flushes the telemetry pipelines through {@link
+     * Telemetry#forceFlush(Duration)} with a two-second deadline, so buffered spans and log records
+     * reach their exporters without losing recorded exemplars. Does not report a failed or timed-out
+     * flush; {@link #assertConforms()} reports one.
      */
     public void forceFlush() {
-        flushTracesAndLogs();
+        metrics();
+        telemetry.forceFlush(FLUSH_TIMEOUT);
     }
 
     /**
-     * Flushes the trace and log pipelines and waits up to {@link #FLUSH_TIMEOUT}.
-     *
-     * @return the combined result, not done when the wait timed out
-     */
-    private CompletableResultCode flushTracesAndLogs() {
-        return CompletableResultCode.ofAll(List.of(
-                        telemetry.sdkTracerProvider().forceFlush(),
-                        telemetry.sdkLoggerProvider().forceFlush()))
-                .join(FLUSH_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-    }
-
-    /**
-     * Flushes as {@link #forceFlush()} does and adds a problem when the flush failed or timed out,
-     * because the checks after it would then miss whatever stayed buffered.
+     * Flushes through {@link Telemetry#forceFlush(Duration)} and records any flush failure, timeout,
+     * or batch export failure, because the checks after it would otherwise miss buffered or dropped
+     * telemetry.
      */
     private void flushForChecks(List<String> problems) {
-        CompletableResultCode flushed = flushTracesAndLogs();
-        if (!flushed.isDone()) {
-            problems.add("flushing the trace and log pipelines before the checks timed out after "
-                    + FLUSH_TIMEOUT.toMillis() + " ms, so buffered spans and log records may be missing");
-        } else if (!flushed.isSuccess()) {
-            problems.add("flushing the trace and log pipelines before the checks failed,"
-                    + " so buffered spans and log records may be missing");
+        ShutdownReport report = telemetry.forceFlush(FLUSH_TIMEOUT);
+        reportFlushProblem("traces", report.traceError(), problems);
+        reportFlushProblem("metrics", report.metricError(), problems);
+        reportFlushProblem("logs", report.logError(), problems);
+    }
+
+    private static void reportFlushProblem(String signal, @Nullable Throwable err, List<String> problems) {
+        if (err == null) {
+            return;
+        }
+        String detail = err.getMessage() == null ? err.getClass().getSimpleName() : err.getMessage();
+        if (err instanceof TimeoutException) {
+            problems.add("flushing the "
+                    + signal
+                    + " pipeline before the checks timed out after "
+                    + FLUSH_TIMEOUT.toMillis()
+                    + " ms, so buffered telemetry may be missing: "
+                    + detail);
+        } else {
+            problems.add("flushing the "
+                    + signal
+                    + " pipeline before the checks failed, so buffered telemetry may be missing: "
+                    + detail);
         }
     }
 
@@ -329,64 +338,400 @@ public final class O11yRecorder implements AutoCloseable {
      * </ol>
      * Sensitivity comes from the telemetry's policy, so keys an application registry classifies are
      * checked too. The environment is validated by the SDK at startup against the specification
-     * values and any {@code extraEnvironments}; a lenient startup that failed it is reported in step 2.
+     * values and any {@code extraEnvironments}; a lenient startup that failed it is reported in step 3.
      *
      * @throws AssertionError listing every problem, when any check fails
      */
     public void assertConforms() {
         List<String> problems = new ArrayList<>();
         ConformanceChecks.checkResource(telemetry.resource(), problems);
+        // Capture metrics and exemplars before forceFlush() resets the in-memory reader's
+        // exemplar reservoirs, then collect again after flush for violations recorded during flush.
+        List<MetricData> beforeFlush = metrics();
         flushForChecks(problems);
         List<MetricData> collected = metrics();
         ConformanceChecks.checkViolations(collected, problems);
         ConformanceChecks.checkLogs(telemetry.policy(), logs(), entries(), problems);
         ConformanceChecks.checkSpans(telemetry.policy(), spans(), problems);
-        ConformanceChecks.checkMetrics(telemetry.policy(), collected, problems);
+        List<String> metricProblems = new ArrayList<>();
+        ConformanceChecks.checkMetrics(telemetry.policy(), beforeFlush, metricProblems);
+        ConformanceChecks.checkMetrics(telemetry.policy(), collected, metricProblems);
+        problems.addAll(new LinkedHashSet<>(metricProblems));
         if (!problems.isEmpty()) {
             throw new AssertionError("libo11y conformance check failed:\n  - " + String.join("\n  - ", problems));
         }
     }
 
     /**
-     * Asserts that a span, an OTLP log record and a structured log entry all carry {@code
-     * traceId}.
+     * Asserts that a recorded span for {@code traceId} shares its {@code (traceId, spanId)} pair
+     * with an OTLP log record, a structured log entry, and a console JSON line.
      *
      * @param traceId the trace ID in hex
-     * @throws AssertionError when {@code traceId} is empty or one of the three is missing
+     * @throws AssertionError when {@code traceId} is empty or no recorded span matches all three log
+     *     representations
      */
     public void assertCorrelated(String traceId) {
-        if (traceId == null || traceId.isEmpty()) {
-            throw new AssertionError("traceId must not be empty");
-        }
-        boolean hasSpan = spans().stream().anyMatch(s -> traceId.equals(s.getTraceId()));
-        if (!hasSpan) {
-            throw new AssertionError("no span found with traceId=" + traceId);
-        }
-        boolean hasLog =
-                logs().stream().anyMatch(l -> traceId.equals(l.getSpanContext().getTraceId()));
-        if (!hasLog) {
-            throw new AssertionError("no OTLP log record found with traceId=" + traceId);
-        }
-        boolean hasEntry = entries().stream().anyMatch(e -> traceId.equals(e.traceId()));
-        if (!hasEntry) {
-            throw new AssertionError("no structured log entry found with traceId=" + traceId);
-        }
+        correlatedSpanIds(traceId);
     }
 
     /**
-     * Asserts the three-signal triangle for {@code traceId}: what {@link #assertCorrelated} checks,
-     * and a metric exemplar with the same trace ID.
+     * Asserts the three-signal triangle for {@code traceId}: a recorded span shares its {@code
+     * (traceId, spanId)} pair with an OTLP log record, a structured log entry, a console JSON line,
+     * and a metric exemplar.
      *
      * @param traceId the trace ID in hex
-     * @throws AssertionError when any of the four is missing
+     * @throws AssertionError when any leg is missing or tied to a different span
      */
     public void assertTriangle(String traceId) {
-        assertCorrelated(traceId);
-        boolean hasExemplar = exemplars().stream().anyMatch(ex -> traceId.equals(ex.traceId()));
+        Set<String> correlated = correlatedSpanIds(traceId);
+        List<RecordedExemplar> allExemplars = exemplars();
+        boolean hasExemplar =
+                allExemplars.stream().anyMatch(ex -> traceId.equals(ex.traceId()) && correlated.contains(ex.spanId()));
         if (!hasExemplar) {
-            throw new AssertionError(
-                    "no metric exemplar found with traceId=" + traceId + " (recorded exemplars: " + exemplars() + ")");
+            throw new AssertionError("no metric exemplar found matching correlated span(s) "
+                    + correlated
+                    + " for traceId="
+                    + traceId
+                    + " (recorded exemplars: "
+                    + allExemplars
+                    + ")");
         }
+    }
+
+    private Set<String> correlatedSpanIds(String traceId) {
+        if (traceId == null || traceId.isEmpty()) {
+            throw new AssertionError("traceId must not be empty");
+        }
+        Set<String> spanIds = new LinkedHashSet<>();
+        for (SpanData span : spans()) {
+            if (traceId.equals(span.getTraceId()) && !span.getSpanId().isEmpty()) {
+                spanIds.add(span.getSpanId());
+            }
+        }
+        if (spanIds.isEmpty()) {
+            throw new AssertionError("no span found with traceId=" + traceId);
+        }
+
+        Set<String> otlpSpanIds = new LinkedHashSet<>();
+        for (LogRecordData log : logs()) {
+            var sc = log.getSpanContext();
+            if (sc.isValid() && traceId.equals(sc.getTraceId()) && spanIds.contains(sc.getSpanId())) {
+                otlpSpanIds.add(sc.getSpanId());
+            }
+        }
+        if (otlpSpanIds.isEmpty()) {
+            throw new AssertionError(
+                    "no OTLP log record found matching span(s) " + spanIds + " for traceId=" + traceId);
+        }
+
+        Set<String> entrySpanIds = new LinkedHashSet<>();
+        for (StructuredLogger.LogEntry entry : entries()) {
+            if (traceId.equals(entry.traceId()) && spanIds.contains(entry.spanId())) {
+                entrySpanIds.add(entry.spanId());
+            }
+        }
+        if (entrySpanIds.isEmpty()) {
+            throw new AssertionError(
+                    "no structured log entry found matching span(s) " + spanIds + " for traceId=" + traceId);
+        }
+
+        Set<String> consoleSpanIds = new LinkedHashSet<>();
+        for (String line : consoleLines()) {
+            Map<String, String> fields = topLevelJsonStrings(line);
+            String lineTrace = fields.get("trace_id");
+            String lineSpan = fields.get("span_id");
+            if (traceId.equals(lineTrace) && lineSpan != null && spanIds.contains(lineSpan)) {
+                consoleSpanIds.add(lineSpan);
+            }
+        }
+        if (consoleSpanIds.isEmpty()) {
+            throw new AssertionError(
+                    "no console JSON line found matching span(s) " + spanIds + " for traceId=" + traceId);
+        }
+
+        Set<String> shared = new LinkedHashSet<>(otlpSpanIds);
+        shared.retainAll(entrySpanIds);
+        shared.retainAll(consoleSpanIds);
+        if (shared.isEmpty()) {
+            throw new AssertionError("OTLP log records "
+                    + otlpSpanIds
+                    + ", structured log entries "
+                    + entrySpanIds
+                    + ", and console JSON lines "
+                    + consoleSpanIds
+                    + " do not share a spanId for traceId="
+                    + traceId);
+        }
+        return shared;
+    }
+
+    /**
+     * Parses top-level string fields of one complete, valid JSON object line, ignoring nested
+     * objects and arrays so caller attributes or messages cannot shadow top-level {@code trace_id}
+     * or {@code span_id}. Returns an empty map if the line is not a valid RFC 8259 JSON object.
+     */
+    static Map<String, String> topLevelJsonStrings(String line) {
+        Map<String, String> out = new LinkedHashMap<>();
+        int[] pos = {skipWs(line, 0)};
+        int n = line.length();
+        if (pos[0] >= n || line.charAt(pos[0]) != '{') {
+            return Map.of();
+        }
+        pos[0]++;
+        pos[0] = skipWs(line, pos[0]);
+        if (pos[0] < n && line.charAt(pos[0]) == '}') {
+            pos[0] = skipWs(line, pos[0] + 1);
+            return pos[0] == n ? out : Map.of();
+        }
+        while (true) {
+            pos[0] = skipWs(line, pos[0]);
+            String key = readJsonString(line, pos);
+            if (key == null) {
+                return Map.of();
+            }
+            pos[0] = skipWs(line, pos[0]);
+            if (pos[0] >= n || line.charAt(pos[0]) != ':') {
+                return Map.of();
+            }
+            pos[0] = skipWs(line, pos[0] + 1);
+            if (pos[0] < n && line.charAt(pos[0]) == '"') {
+                String value = readJsonString(line, pos);
+                if (value == null) {
+                    return Map.of();
+                }
+                out.put(key, value);
+            } else if (!validateJsonValue(line, pos, 0)) {
+                return Map.of();
+            }
+            pos[0] = skipWs(line, pos[0]);
+            if (pos[0] >= n) {
+                return Map.of();
+            }
+            char next = line.charAt(pos[0]);
+            if (next == ',') {
+                pos[0]++;
+                continue;
+            }
+            if (next == '}') {
+                pos[0] = skipWs(line, pos[0] + 1);
+                return pos[0] == n ? out : Map.of();
+            }
+            return Map.of();
+        }
+    }
+
+    private static int skipWs(String s, int i) {
+        int n = s.length();
+        while (i < n) {
+            char c = s.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                i++;
+            } else {
+                break;
+            }
+        }
+        return i;
+    }
+
+    private static @Nullable String readJsonString(String s, int[] pos) {
+        int i = pos[0];
+        int n = s.length();
+        if (i >= n || s.charAt(i) != '"') {
+            return null;
+        }
+        i++;
+        StringBuilder sb = new StringBuilder();
+        while (i < n) {
+            char c = s.charAt(i++);
+            if (c == '"') {
+                pos[0] = i;
+                return sb.toString();
+            }
+            if (c < 0x20) {
+                return null;
+            }
+            if (c == '\\') {
+                if (i >= n) {
+                    return null;
+                }
+                char esc = s.charAt(i++);
+                switch (esc) {
+                    case '"', '\\', '/' -> sb.append(esc);
+                    case 'b' -> sb.append('\b');
+                    case 'f' -> sb.append('\f');
+                    case 'n' -> sb.append('\n');
+                    case 'r' -> sb.append('\r');
+                    case 't' -> sb.append('\t');
+                    case 'u' -> {
+                        if (i + 4 > n) {
+                            return null;
+                        }
+                        int code = 0;
+                        for (int k = 0; k < 4; k++) {
+                            int d = Character.digit(s.charAt(i + k), 16);
+                            if (d < 0) {
+                                return null;
+                            }
+                            code = (code << 4) | d;
+                        }
+                        sb.append((char) code);
+                        i += 4;
+                    }
+                    default -> {
+                        return null;
+                    }
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return null;
+    }
+
+    private static final int MAX_JSON_DEPTH = 128;
+
+    private static boolean validateJsonValue(String s, int[] pos, int depth) {
+        if (depth > MAX_JSON_DEPTH) {
+            return false;
+        }
+        int i = skipWs(s, pos[0]);
+        int n = s.length();
+        if (i >= n) {
+            return false;
+        }
+        pos[0] = i;
+        char c = s.charAt(i);
+        return switch (c) {
+            case '"' -> readJsonString(s, pos) != null;
+            case '{' -> validateJsonObject(s, pos, depth + 1);
+            case '[' -> validateJsonArray(s, pos, depth + 1);
+            case 't' -> matchLiteral(s, pos, "true");
+            case 'f' -> matchLiteral(s, pos, "false");
+            case 'n' -> matchLiteral(s, pos, "null");
+            default -> validateJsonNumber(s, pos);
+        };
+    }
+
+    private static boolean validateJsonObject(String s, int[] pos, int depth) {
+        int n = s.length();
+        pos[0]++; // '{'
+        pos[0] = skipWs(s, pos[0]);
+        if (pos[0] < n && s.charAt(pos[0]) == '}') {
+            pos[0]++;
+            return true;
+        }
+        while (true) {
+            pos[0] = skipWs(s, pos[0]);
+            if (readJsonString(s, pos) == null) {
+                return false;
+            }
+            pos[0] = skipWs(s, pos[0]);
+            if (pos[0] >= n || s.charAt(pos[0]) != ':') {
+                return false;
+            }
+            pos[0]++;
+            if (!validateJsonValue(s, pos, depth)) {
+                return false;
+            }
+            pos[0] = skipWs(s, pos[0]);
+            if (pos[0] >= n) {
+                return false;
+            }
+            char next = s.charAt(pos[0]);
+            if (next == ',') {
+                pos[0]++;
+                continue;
+            }
+            if (next == '}') {
+                pos[0]++;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static boolean validateJsonArray(String s, int[] pos, int depth) {
+        int n = s.length();
+        pos[0]++; // '['
+        pos[0] = skipWs(s, pos[0]);
+        if (pos[0] < n && s.charAt(pos[0]) == ']') {
+            pos[0]++;
+            return true;
+        }
+        while (true) {
+            if (!validateJsonValue(s, pos, depth)) {
+                return false;
+            }
+            pos[0] = skipWs(s, pos[0]);
+            if (pos[0] >= n) {
+                return false;
+            }
+            char next = s.charAt(pos[0]);
+            if (next == ',') {
+                pos[0]++;
+                continue;
+            }
+            if (next == ']') {
+                pos[0]++;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static boolean matchLiteral(String s, int[] pos, String literal) {
+        if (!s.startsWith(literal, pos[0])) {
+            return false;
+        }
+        pos[0] += literal.length();
+        return true;
+    }
+
+    private static boolean validateJsonNumber(String s, int[] pos) {
+        int i = pos[0];
+        int n = s.length();
+        if (i < n && s.charAt(i) == '-') {
+            i++;
+        }
+        if (i >= n) {
+            return false;
+        }
+        char first = s.charAt(i);
+        if (first == '0') {
+            i++;
+        } else if (first >= '1' && first <= '9') {
+            i++;
+            while (i < n && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                i++;
+            }
+        } else {
+            return false;
+        }
+        if (i < n && s.charAt(i) == '.') {
+            i++;
+            int fracStart = i;
+            while (i < n && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                i++;
+            }
+            if (i == fracStart) {
+                return false;
+            }
+        }
+        if (i < n && (s.charAt(i) == 'e' || s.charAt(i) == 'E')) {
+            i++;
+            if (i < n && (s.charAt(i) == '+' || s.charAt(i) == '-')) {
+                i++;
+            }
+            int expStart = i;
+            while (i < n && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                i++;
+            }
+            if (i == expStart) {
+                return false;
+            }
+        }
+        pos[0] = i;
+        return true;
     }
 
     /** Closes the handle under test, as {@link Telemetry#close()} does. */

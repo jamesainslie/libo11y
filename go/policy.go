@@ -412,7 +412,8 @@ const canonicalTruncated = "truncated"
 // slices as base64; time.Duration and time.Time (and non-nil pointers to
 // them) as nanoseconds and Unix nanoseconds, matching otelslog; unsigned
 // integers (uint, uint64, uintptr) as decimal text, matching otelslog's
-// composite converter; other types with a text form (encoding.TextMarshaler,
+// composite converter; complex64 and complex128 as {i, r} objects, matching
+// otelslog; other types with a text form (encoding.TextMarshaler,
 // error, or fmt.Stringer) as that text, so net.IP, net.HardwareAddr, and
 // error values match the string a span or bridge carries for them; non-nil
 // pointers as what they point to; other slices and arrays as an array of
@@ -461,6 +462,10 @@ func anyNode(x any, depth int, w *compositeWalk) any {
 		return strconv.FormatUint(val, 10)
 	case uintptr:
 		return strconv.FormatUint(uint64(val), 10)
+	case complex64:
+		return complexNode(complex128(val), depth, w)
+	case complex128:
+		return complexNode(val, depth, w)
 	}
 	if text, ok := textForm(x); ok {
 		return text
@@ -488,16 +493,18 @@ func anyNode(x any, depth int, w *compositeWalk) any {
 		}
 		return arr
 	case reflect.Map:
-		keys := rv.MapKeys()
-		names := make([]string, len(keys))
-		order := make([]int, len(keys))
-		for i, k := range keys {
-			names[i], order[i] = mapKey(k), i
+		type pair struct {
+			name string
+			val  any
 		}
-		slices.SortFunc(order, func(a, b int) int { return strings.Compare(names[a], names[b]) })
-		obj := make(map[string]any, len(keys))
-		for _, i := range order {
-			obj[names[i]] = anyNode(rv.MapIndex(keys[i]).Interface(), depth+1, w)
+		pairs := make([]pair, 0, rv.Len())
+		for it := rv.MapRange(); it.Next(); {
+			pairs = append(pairs, pair{mapKey(it.Key()), it.Value().Interface()})
+		}
+		slices.SortFunc(pairs, func(a, b pair) int { return strings.Compare(a.name, b.name) })
+		obj := make(map[string]any, len(pairs))
+		for _, p := range pairs {
+			obj[p.name] = anyNode(p.val, depth+1, w)
 		}
 		return obj
 	}
@@ -505,6 +512,23 @@ func anyNode(x any, depth int, w *compositeWalk) any {
 		return slogNode(v)
 	}
 	return fmt.Sprintf("%+v", x)
+}
+
+// complexNode renders a complex number as the {i, r} map object otelslog
+// converts it into, spending nodes in sorted key order as attrNode does.
+func complexNode(z complex128, depth int, w *compositeWalk) map[string]any {
+	obj := make(map[string]any, 2)
+	for _, part := range [2]struct {
+		key string
+		val float64
+	}{{"i", imag(z)}, {"r", real(z)}} {
+		if depth+1 > maxCompositeDepth || !w.spend() {
+			obj[part.key] = canonicalTruncated
+			continue
+		}
+		obj[part.key] = canonicalFloat(part.val)
+	}
+	return obj
 }
 
 // textForm returns the text of a value implementing encoding.TextMarshaler

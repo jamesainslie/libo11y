@@ -97,34 +97,52 @@ impl GrpcStatus {
         canonical_code(self.code)
     }
 
-    /// Extracts a `GrpcStatus` from HTTP headers or trailers if `grpc-status`
-    /// is present and parses as an integer (see [`Self::from_raw`]).
+    /// Extracts a `GrpcStatus` from HTTP headers or trailers when `grpc-status`
+    /// is present (see [`Self::from_raw`]).
+    ///
+    /// Returns `None` only when `grpc-status` is absent. A present but
+    /// malformed `grpc-status` value returns `Some(CODE_UNKNOWN)` (preserving
+    /// any percent-decoded `grpc-message`, or `"invalid grpc-status"` when
+    /// absent) so it overrides any HTTP status fallback or earlier response
+    /// header.
     pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
-        let raw = headers.get(GRPC_STATUS_HEADER)?.to_str().ok()?;
+        let val = headers.get(GRPC_STATUS_HEADER)?;
         let message = headers
             .get(GRPC_MESSAGE_HEADER)
             .and_then(|val| val.to_str().ok());
-        Self::from_raw(raw, message)
+        Some(Self::from_raw(val.to_str().unwrap_or(""), message))
     }
 
     /// Builds a status from a raw `grpc-status` value and an optional
-    /// percent-encoded `grpc-message`. Returns `None` when the status is not
-    /// an integer.
+    /// percent-encoded `grpc-message`.
     ///
-    /// A code outside the `0..=16` the gRPC specification defines reads
-    /// `UNKNOWN`, as `tonic::Code::from_i32` maps it, so a peer cannot mint
-    /// a `CODE(n)` metric label per integer it sends.
-    pub(crate) fn from_raw(raw_status: &str, raw_message: Option<&str>) -> Option<Self> {
-        let code = raw_status.trim().parse::<i32>().ok()?;
-        let code = if (CODE_OK..=CODE_MAX).contains(&code) {
-            code
+    /// Requires plain ASCII digits (`1*DIGIT` per the gRPC wire ABNF), so
+    /// non-numeric or signed values (such as `"-0"` or `"+0"`) read `UNKNOWN`
+    /// (preserving `raw_message` if present, or `"invalid grpc-status"`
+    /// otherwise). Leading-zero decimal strings like `"05"` are accepted to
+    /// match `libo11y-connect` and Go `strconv.ParseUint`. A numeric code
+    /// outside the `0..=16` the gRPC specification defines also reads
+    /// `UNKNOWN`, as `tonic::Code::from_i32` maps it, so a peer cannot mint a
+    /// `CODE(n)` metric label per integer it sends.
+    pub(crate) fn from_raw(raw_status: &str, raw_message: Option<&str>) -> Self {
+        let message = raw_message.map(percent_decode);
+        let trimmed = raw_status.trim_ascii();
+        let numeric = if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            trimmed.parse::<u32>().ok()
         } else {
-            CODE_UNKNOWN
+            None
         };
-        Some(Self {
-            code,
-            message: raw_message.map(percent_decode),
-        })
+        let Some(numeric) = numeric else {
+            return Self {
+                code: CODE_UNKNOWN,
+                message: message.or_else(|| Some("invalid grpc-status".to_owned())),
+            };
+        };
+        let code = i32::try_from(numeric)
+            .ok()
+            .filter(|c| (CODE_OK..=CODE_MAX).contains(c))
+            .unwrap_or(CODE_UNKNOWN);
+        Self { code, message }
     }
 
     /// Maps an HTTP status code to a gRPC status code per the gRPC over HTTP/2
@@ -477,11 +495,17 @@ mod tests {
 
     #[test]
     fn out_of_range_grpc_status_reads_unknown() {
+        let empty = HeaderMap::new();
+        assert_eq!(GrpcStatus::from_headers(&empty), None);
+
         for (raw, want) in [
             ("0", CODE_OK),
             ("16", CODE_UNAUTHENTICATED),
             ("17", CODE_UNKNOWN),
             ("-1", CODE_UNKNOWN),
+            ("-0", CODE_UNKNOWN),
+            ("+0", CODE_UNKNOWN),
+            ("+5", CODE_UNKNOWN),
             ("99", CODE_UNKNOWN),
             ("2147483647", CODE_UNKNOWN),
         ] {
@@ -492,8 +516,27 @@ mod tests {
             assert!(!status.canonical_name().starts_with("CODE("), "{raw}");
         }
         let mut headers = HeaderMap::new();
+        headers.insert("grpc-status", HeaderValue::from_static("+0"));
+        assert_eq!(
+            GrpcStatus::from_headers(&headers),
+            Some(GrpcStatus::with_message(
+                CODE_UNKNOWN,
+                "invalid grpc-status"
+            ))
+        );
         headers.insert("grpc-status", HeaderValue::from_static("abc"));
-        assert_eq!(GrpcStatus::from_headers(&headers), None);
+        assert_eq!(
+            GrpcStatus::from_headers(&headers),
+            Some(GrpcStatus::with_message(
+                CODE_UNKNOWN,
+                "invalid grpc-status"
+            ))
+        );
+        headers.insert("grpc-message", HeaderValue::from_static("bad%20hdr"));
+        assert_eq!(
+            GrpcStatus::from_headers(&headers),
+            Some(GrpcStatus::with_message(CODE_UNKNOWN, "bad hdr"))
+        );
     }
 
     #[test]

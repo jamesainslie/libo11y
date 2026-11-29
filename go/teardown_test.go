@@ -264,3 +264,57 @@ func TestSetupPanicSurvivesPanickingTeardown(t *testing.T) {
 		t.Errorf("processor Shutdown ran %d times, want exactly once", n)
 	}
 }
+
+type unresponsiveSpanExporter struct {
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (e *unresponsiveSpanExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error {
+	return nil
+}
+
+func (e *unresponsiveSpanExporter) Shutdown(context.Context) error {
+	if e.calls.Add(1) == 1 {
+		close(e.entered)
+	}
+	<-e.release
+	return nil
+}
+
+// TestNewFailureBoundsCleanupOnUnresponsiveExporter checks that a failed
+// New does not hang past the caller's context deadline when an injected
+// exporter ignores cancellation during abandon.
+func TestNewFailureBoundsCleanupOnUnresponsiveExporter(t *testing.T) {
+	t.Parallel()
+	exp := &unresponsiveSpanExporter{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	t.Cleanup(func() { close(exp.release) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	took, err := timed(t, func() error {
+		_, err := o11y.New(ctx,
+			o11y.WithoutOTELEnv(),
+			o11y.WithEnvironment(spec.EnvironmentTest),
+			o11y.WithTraceExporter(exp),
+			o11y.WithoutLogExport(),
+			o11y.WithoutRuntimeMetrics(),
+			o11y.WithoutConsoleLog(),
+		)
+		return err
+	})
+	if !errors.Is(err, o11y.ErrNoServiceName) {
+		t.Fatalf("New err = %v, want ErrNoServiceName", err)
+	}
+	if took > promptly {
+		t.Errorf("New took %v on unresponsive exporter, want <= %v", took, promptly)
+	}
+	<-exp.entered
+	if got := exp.calls.Load(); got != 1 {
+		t.Errorf("exporter Shutdown called %d times, want 1", got)
+	}
+}

@@ -155,14 +155,15 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
 
     /**
      * Records the larger of the existing and the new value at {@code key}, for example the slowest
-     * downstream call in a request. A key holding a value of another kind is replaced by {@code value}.
+     * downstream call in a request. {@code Double.NaN} is ignored, as in Go's {@code Record.Max}. A
+     * key holding a value of another kind is replaced by {@code value}.
      *
      * @param key the attribute key
      * @param value the candidate maximum
      * @return this record
      */
     public O11yRecord max(@Nullable String key, double value) {
-        if (this == NOOP || key == null || key.isEmpty()) {
+        if (this == NOOP || key == null || key.isEmpty() || Double.isNaN(value)) {
             return this;
         }
         attrs.compute(

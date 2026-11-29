@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -521,20 +522,23 @@ func newMapCache(store ObjectStore, cfg SymbolicationConfig, maxBytes int64, now
 
 // get returns the parsed map under key, nil with no error when there is
 // none, or an error when it cannot be read or parsed. It starts no store
-// read if ctx has already ended, and stops waiting on a shared load if ctx
-// ends while the load is in flight.
+// read if ctx has already ended, stops waiting on a shared load if ctx ends
+// while the load is in flight, and fences singleflight keys by invalidation
+// generation so lookups started after an upload never join a pre-upload read.
 func (c *mapCache) get(ctx context.Context, key string) (*sourcemap.Map, error) {
-	if m, err, ok := c.lookup(key); ok {
+	m, ok, gen, err := c.lookupGen(key)
+	if ok {
 		return m, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ch := c.loads.DoChan(key, func() (any, error) {
-		if m, err, ok := c.lookup(key); ok {
+	flightKey := strconv.FormatUint(gen, 10) + "\x00" + key
+	ch := c.loads.DoChan(flightKey, func() (any, error) {
+		if m, ok, _, err := c.lookupGen(key); ok {
 			return m, err
 		}
-		return c.load(ctx, key)
+		return c.load(ctx, key, gen)
 	})
 	select {
 	case res := <-ch:
@@ -547,34 +551,39 @@ func (c *mapCache) get(ctx context.Context, key string) (*sourcemap.Map, error) 
 
 // lookup answers from memory when it can.
 func (c *mapCache) lookup(key string) (*sourcemap.Map, error, bool) {
+	m, ok, _, err := c.lookupGen(key)
+	return m, err, ok
+}
+
+// lookupGen answers from memory when it can and returns the cache's current
+// invalidation generation.
+func (c *mapCache) lookupGen(key string) (*sourcemap.Map, bool, uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el, ok := c.entries[key]; ok {
 		e := el.Value.(*cacheEntry)
 		if c.posTTL <= 0 || c.now().Before(e.until) {
 			c.lru.MoveToFront(el)
-			return e.m, nil, true
+			return e.m, true, c.gen, nil
 		}
 		c.evict(el)
 	}
 	if neg, ok := c.missing[key]; ok {
 		if c.now().Before(neg.until) {
 			if neg.broken {
-				return nil, errBrokenMap, true
+				return nil, true, c.gen, errBrokenMap
 			}
-			return nil, nil, true
+			return nil, true, c.gen, nil
 		}
 		c.forgetNegative(key)
 	}
-	return nil, nil, false
+	return nil, false, c.gen, nil
 }
 
-// load reads and parses one map. The read is detached from the request,
-// because other requests may be waiting on the same load, and bounded.
-func (c *mapCache) load(ctx context.Context, key string) (*sourcemap.Map, error) {
-	c.mu.Lock()
-	gen := c.gen
-	c.mu.Unlock()
+// load reads and parses one map for generation gen. The read is detached
+// from the request, because other requests may be waiting on the same load,
+// and bounded.
+func (c *mapCache) load(ctx context.Context, key string, gen uint64) (*sourcemap.Map, error) {
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeReadTimeout)
 	defer cancel()
 	raw, err := c.store.Get(readCtx, key)
@@ -607,8 +616,11 @@ func (c *mapCache) remember(key string, gen uint64, m *sourcemap.Map, broken boo
 	if c.gen != gen {
 		return
 	}
+	if el, ok := c.entries[key]; ok {
+		c.evict(el)
+	}
+	c.forgetNegative(key)
 	if m == nil {
-		c.forgetNegative(key)
 		for len(c.missing) >= c.maxNeg {
 			c.forgetNegative(c.negLRU.Back().Value.(string))
 		}

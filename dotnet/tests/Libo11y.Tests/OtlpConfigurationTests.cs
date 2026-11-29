@@ -1,7 +1,16 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Libo11y.Testing;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -92,6 +101,199 @@ public sealed class OtlpConfigurationTests
         {
             System.Environment.SetEnvironmentVariable(variable, original);
         }
+    }
+
+    [Theory]
+    [InlineData("http/protobuf", false, null)]
+    [InlineData("http/protobuf", true, null)]
+    [InlineData("grpc", true, null)]
+    [InlineData("http/protobuf", false, "pem")]
+    [InlineData("grpc", true, "pem")]
+    [InlineData("http/protobuf", false, "combined-pem")]
+    [InlineData("http/protobuf", false, "pkcs12")]
+    public async Task CollectorTls_UsesTheSelectedCertificates(string protocol, bool signalOverride, string? clientFormat)
+    {
+        var directory = Directory.CreateTempSubdirectory("libo11y-otlp-tls-");
+        const string caVariable = "OTEL_EXPORTER_OTLP_CERTIFICATE";
+        const string service = "otlp-tls";
+        string? originalCa = System.Environment.GetEnvironmentVariable(caVariable);
+        try
+        {
+            string caPath = Path.Combine(directory.FullName, "root.pem");
+            string missingCa = Path.Combine(directory.FullName, "missing.pem");
+            System.Environment.SetEnvironmentVariable(caVariable, missingCa);
+            using var root = CreateTlsRoot();
+            using var server = CreateTlsCertificate(root, forClient: false);
+            using var client = clientFormat is null ? null : CreateTlsCertificate(root, forClient: true);
+            File.WriteAllText(caPath, root.ExportCertificatePem());
+
+            var requests = new ConcurrentQueue<string>();
+            await using var collector = CreateTlsCollector(server, client, requests);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await collector.StartAsync(deadline.Token);
+            var env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = Assert.Single(collector.Urls),
+                ["OTEL_EXPORTER_OTLP_PROTOCOL"] = protocol,
+                [caVariable] = signalOverride ? missingCa : caPath,
+                ["OTEL_EXPORTER_OTLP_TIMEOUT"] = "5000",
+            };
+            if (signalOverride)
+            {
+                env["OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE"] = caPath;
+                env["OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE"] = caPath;
+                env["OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE"] = caPath;
+            }
+            if (client is not null)
+            {
+                var (certificatePath, keyPath) = WriteClientCredentials(client, directory.FullName, clientFormat!);
+                env["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"] = signalOverride ? missingCa : certificatePath;
+                if (keyPath is not null) env["OTEL_EXPORTER_OTLP_CLIENT_KEY"] = signalOverride ? missingCa : keyPath;
+                if (signalOverride)
+                {
+                    foreach (string signal in new[] { "TRACES", "METRICS", "LOGS" })
+                    {
+                        env[$"OTEL_EXPORTER_OTLP_{signal}_CLIENT_CERTIFICATE"] = certificatePath;
+                        if (keyPath is not null) env[$"OTEL_EXPORTER_OTLP_{signal}_CLIENT_KEY"] = keyPath;
+                    }
+                }
+            }
+
+            using var telemetry = O11y.Init(OtlpOptions(service, env));
+            using var meter = new Meter(service);
+            meter.CreateCounter<long>("tls.requests").Add(1);
+            telemetry.Log(LogLevel.Information, "tls test");
+            ExportSpan(telemetry, service);
+            Assert.True(telemetry.Shutdown().IsOk);
+
+            string[] paths = protocol == "grpc"
+                ? [
+                    "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+                    "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+                    "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+                ]
+                : ["/v1/traces", "/v1/metrics", "/v1/logs"];
+            foreach (string path in paths) Assert.Contains(path, requests);
+        }
+        finally
+        {
+            System.Environment.SetEnvironmentVariable(caVariable, originalCa);
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CollectorTls_RejectsInvalidClientCredentialsWithoutDisclosingPaths(bool configureKey)
+    {
+        const string signal = "OTEL_EXPORTER_OTLP_LOGS_CLIENT_";
+        const string privateFile = "private-client.pem";
+        var env = new Dictionary<string, string>
+        {
+            ["OTEL_EXPORTER_OTLP_ENDPOINT"] = "https://collector.example",
+            [signal + "CERTIFICATE"] = privateFile,
+        };
+        if (configureKey) env[signal + "KEY"] = "private-key.pem";
+
+        var error = Assert.Throws<InvalidOptionException>(() =>
+        {
+            using var telemetry = O11y.Init(OtlpOptions("invalid-tls", env));
+        });
+        Assert.Contains(signal + "CERTIFICATE", error.Message);
+        if (configureKey) Assert.Contains(signal + "KEY", error.Message);
+        Assert.DoesNotContain(privateFile, error.ToString());
+        Assert.DoesNotContain("private-key.pem", error.ToString());
+    }
+
+    private static (string Certificate, string? Key) WriteClientCredentials(
+        X509Certificate2 client, string directory, string format)
+    {
+        if (format == "pkcs12")
+        {
+            string path = Path.Combine(directory, "client.pfx");
+            File.WriteAllBytes(path, client.Export(X509ContentType.Pkcs12));
+            return (path, null);
+        }
+
+        string certificatePath = Path.Combine(directory, "client.pem");
+        using var clientKey = client.GetRSAPrivateKey()!;
+        string pemKey = clientKey.ExportPkcs8PrivateKeyPem();
+        if (format == "combined-pem")
+        {
+            File.WriteAllText(certificatePath, $"{client.ExportCertificatePem()}\n{pemKey}");
+            return (certificatePath, null);
+        }
+
+        string keyPath = Path.Combine(directory, "client-key.pem");
+        File.WriteAllText(certificatePath, client.ExportCertificatePem());
+        File.WriteAllText(keyPath, pemKey);
+        return (certificatePath, keyPath);
+    }
+
+
+    private static X509Certificate2 CreateTlsRoot()
+    {
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=Test OTLP CA", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
+        var now = DateTimeOffset.UtcNow;
+        return request.CreateSelfSigned(now.AddDays(-2), now.AddDays(2));
+    }
+
+    private static X509Certificate2 CreateTlsCertificate(X509Certificate2 root, bool forClient)
+    {
+        using var key = RSA.Create(2048);
+        string subject = forClient ? "CN=Test OTLP Client" : "CN=Test Collector";
+        var request = new CertificateRequest(subject, key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        if (!forClient)
+        {
+            var san = new SubjectAlternativeNameBuilder();
+            san.AddIpAddress(IPAddress.Loopback);
+            request.CertificateExtensions.Add(san.Build());
+        }
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        string usage = forClient ? "1.3.6.1.5.5.7.3.2" : "1.3.6.1.5.5.7.3.1";
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new(usage) }, true));
+        var now = DateTimeOffset.UtcNow;
+        using var certificate = request.Create(root, now.AddDays(-1), now.AddDays(1), RandomNumberGenerator.GetBytes(16));
+        return certificate.CopyWithPrivateKey(key);
+    }
+
+    private static WebApplication CreateTlsCollector(
+        X509Certificate2 server, X509Certificate2? expectedClient, ConcurrentQueue<string> requests)
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listener =>
+        {
+            listener.Protocols = HttpProtocols.Http1AndHttp2;
+            listener.UseHttps(https =>
+            {
+                https.ServerCertificate = server;
+                if (expectedClient is not null)
+                {
+                    https.ClientCertificateMode = ClientCertificateMode.RequireCertificate;
+                    https.ClientCertificateValidation = (certificate, _, _) =>
+                        certificate.Thumbprint == expectedClient.Thumbprint;
+                }
+            });
+        }));
+        var app = builder.Build();
+        app.MapPost("/{**path}", async context =>
+        {
+            await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted);
+            requests.Enqueue(context.Request.Path.Value!);
+            context.Response.ContentType = context.Request.ContentType;
+            if (context.Request.ContentType == "application/grpc")
+            {
+                context.Response.AppendTrailer("grpc-status", "0");
+                await context.Response.Body.WriteAsync(new byte[5], context.RequestAborted);
+            }
+        });
+        return app;
     }
 
     [Theory]
