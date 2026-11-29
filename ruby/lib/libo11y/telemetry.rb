@@ -315,10 +315,12 @@ module Libo11y
           Thread.current[Internal::Bridges::DEADLINE_KEY] = deadline
           status, failed = @failures.fetch(signal).during { yield providers.fetch(signal), signal }
           original = failed.first
-          # The SDK's code for a part that ran out of time.
+          # The SDK's code for a part that ran out of time. Prefer a Timeout::Error
+          # over an earlier non-timeout export failure so an expired deadline is
+          # never masked by a prior export rejection.
           if status.is_a?(Integer) && status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
             msg = monotonic >= deadline ? "timed out after #{secs}s" : "the provider answered with a timeout"
-            original ||= Timeout::Error.new(msg)
+            original = failed.find { |err| err.is_a?(Timeout::Error) } || Timeout::Error.new(msg)
           end
           cause = original&.message
           cause ||= "the provider answered #{status}" if status.is_a?(Integer) && !status.zero?

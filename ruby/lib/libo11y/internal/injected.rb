@@ -80,6 +80,7 @@ module Libo11y
         join_unused_workers(parts, threads, deadline, errors)
         collected = errors.compact
         raise collected.first if collected.length == 1
+        raise Timeout::Error, collected.map(&:message).join("; ") if collected.any?(Timeout::Error)
         raise ExporterError, collected.map(&:message).join("; ") unless collected.empty?
 
         nil
@@ -92,7 +93,9 @@ module Libo11y
       def discards
         @parts.keys.flat_map { |signal| unclaimed(signal) }.map do |part|
           lambda do
-            Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: 0) : part.shutdown
+            if part.respond_to?(:shutdown)
+              Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: 0) : part.shutdown
+            end
           ensure
             release_part(part)
           end
@@ -109,6 +112,8 @@ module Libo11y
         parts.each_with_index.map do |part, idx|
           Thread.new do
             Thread.current[Bridges::DEADLINE_KEY] = deadline
+            next unless part.respond_to?(:shutdown)
+
             rem = [deadline - monotonic, 0.001].max
             status = Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: rem) : part.shutdown
             code = Bridges.normalize_lifecycle_status(status)

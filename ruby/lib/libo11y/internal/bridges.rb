@@ -128,11 +128,11 @@ module Libo11y
         end
 
         def force_flush(timeout: nil)
-          @inner.force_flush(timeout: timeout)
+          Bridges.takes_timeout?(@inner, :force_flush) ? @inner.force_flush(timeout: timeout) : @inner.force_flush
         end
 
         def shutdown(timeout: nil)
-          @inner.shutdown(timeout: timeout)
+          Bridges.takes_timeout?(@inner, :shutdown) ? @inner.shutdown(timeout: timeout) : @inner.shutdown
         end
 
         def self.redact_span_data(sd, policy)
@@ -218,6 +218,7 @@ module Libo11y
       # Telemetry#force_flush and Telemetry#run_shutdown into providers and
       # ReaderCoordinator so nested queues never start a second, later clock.
       DEADLINE_KEY = :libo11y_lifecycle_deadline
+      CREATING_STREAMS_KEY = :libo11y_creating_streams
 
       # Calls a list of injected processors so that one that raises does not
       # keep the others from running, as the SDK's tracer provider does for
@@ -237,9 +238,12 @@ module Libo11y
 
         # Calls the block with each processor. An error is kept for the
         # signal's report, sent to OpenTelemetry's error handler, and counted
-        # as a failure.
+        # as a failure. Checks @stopped before each processor so an in-progress
+        # span or log call cannot invoke a sibling processor after shutdown.
         def each_processor(action)
           @processors.map do |processor|
+            break if @stopped
+
             yield processor
           rescue StandardError => e
             @failures&.record(e)
@@ -410,11 +414,11 @@ module Libo11y
         end
 
         def force_flush(timeout: nil)
-          @inner.force_flush(timeout: timeout)
+          Bridges.takes_timeout?(@inner, :force_flush) ? @inner.force_flush(timeout: timeout) : @inner.force_flush
         end
 
         def shutdown(timeout: nil)
-          @inner.shutdown(timeout: timeout)
+          Bridges.takes_timeout?(@inner, :shutdown) ? @inner.shutdown(timeout: timeout) : @inner.shutdown
         end
 
         private
@@ -759,6 +763,7 @@ module Libo11y
         def add_metric_stream(stream)
           return nil if @lock.synchronize { @attached.key?(stream) }
 
+          Thread.current[CREATING_STREAMS_KEY]&.push([stream, @inner, @attached, @lock])
           @inner.add_metric_stream(stream)
           @lock.synchronize { @attached[stream] = true }
           nil
@@ -1079,16 +1084,15 @@ module Libo11y
                            super
                          end
             status = Bridges.normalize_lifecycle_status(raw_status)
-            return status unless status == OpenTelemetry::SDK::Metrics::Export::SUCCESS
-
             failed = slot.reject { |code| code.nil? || (code.is_a?(Integer) && code == OpenTelemetry::SDK::Metrics::Export::SUCCESS) }
             return status if failed.empty?
 
-            if failed.any? { |code| code.is_a?(Integer) && code == OpenTelemetry::SDK::Metrics::Export::TIMEOUT }
-              OpenTelemetry::SDK::Metrics::Export::TIMEOUT
-            else
-              OpenTelemetry::SDK::Metrics::Export::FAILURE
-            end
+            slot_status = if failed.any? { |code| code.is_a?(Integer) && code == OpenTelemetry::SDK::Metrics::Export::TIMEOUT }
+                            OpenTelemetry::SDK::Metrics::Export::TIMEOUT
+                          else
+                            OpenTelemetry::SDK::Metrics::Export::FAILURE
+                          end
+            [status, slot_status].max
           ensure
             Thread.current[FLUSH_RESULT_KEY] = prev
           end
@@ -1203,7 +1207,11 @@ module Libo11y
 
         # @api private
         def stop_tracking_streams!
-          @stream_lock.synchronize { @tracking_streams = false }
+          @stream_lock.synchronize do
+            @tracking_streams = false
+            @attached_streams.clear
+            @rejected_streams.clear
+          end
         end
 
         # @api private
@@ -1304,7 +1312,7 @@ module Libo11y
             next OpenTelemetry.logger.warn("libo11y: add_span_processor after shutdown, the processor is not added") if @closed
             next if @group&.include?(processor)
 
-            claimed = Ownership.claim_part!(processor, @owner)
+            claimed = Ownership.claim_part!(processor, @owner, signal: :traces)
             if @group.nil?
               @group = PolicySpanProcessor.new([], @group_policy, @failures)
               register(@group)
@@ -1395,7 +1403,7 @@ module Libo11y
             next OpenTelemetry.logger.warn("libo11y: add_log_record_processor after shutdown, the processor is not added") if @closed
             next if @group&.include?(processor)
 
-            claimed = Ownership.claim_part!(processor, @owner)
+            claimed = Ownership.claim_part!(processor, @owner, signal: :logs)
             if @group.nil?
               @group = IsolatedLogProcessors.new([], @failures)
               register(@group)
@@ -1560,10 +1568,10 @@ module Libo11y
         def with_shutdown_gate(reader)
           g = gate(reader)
           g.mutex.synchronize do
-            g.cv.wait(g.mutex) while g.busy
-            g.busy = true
             g.stopped = true
             g.cv.broadcast
+            g.cv.wait(g.mutex) while g.busy
+            g.busy = true
           end
           yield
         ensure
@@ -1718,6 +1726,8 @@ module Libo11y
                             end
           key = [safe_name, safe_version, norm_attributes]
           @mutex.synchronize do
+            return @inner.meter(safe_name, version: safe_version, attributes: norm_attributes) if @closed || @inner.instance_variable_get(:@stopped)
+
             @meters[key] ||= PolicyMeter.new(
               @inner.meter(safe_name, version: safe_version, attributes: norm_attributes),
               @policy,
@@ -1974,7 +1984,7 @@ module Libo11y
           define_method(factory) do |name, **options|
             safe_name = Bridges.snapshot_utf8(name)
             safe_options = scrub_instrument_options(options)
-            instrument = @inner.public_send(factory, safe_name, **safe_options)
+            instrument = with_stream_rollback { @inner.public_send(factory, safe_name, **safe_options) }
             track_instrument(instrument, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
             PolicySyncInstrument.new(instrument, @policy)
           end
@@ -1990,7 +2000,7 @@ module Libo11y
             rest = rest.dup
             rest[3] = normalize_histogram_advisory({ advisory: rest[3] }, nil)[:advisory]
           end
-          instrument = @inner.create_instrument(kind, safe_name, safe_unit, safe_desc, *rest)
+          instrument = with_stream_rollback { @inner.create_instrument(kind, safe_name, safe_unit, safe_desc, *rest) }
           track_instrument(instrument, name: safe_name, unit: safe_unit, description: safe_desc)
           wrapper = kind.to_s.start_with?("observable") ? PolicyAsyncInstrument : PolicySyncInstrument
           wrapper.new(instrument, @policy)
@@ -2004,7 +2014,7 @@ module Libo11y
           safe_name = Bridges.snapshot_utf8(name)
           options = scrub_instrument_options(options)
           options = normalize_histogram_advisory(options, explicit_bucket_boundaries)
-          instrument = @inner.create_histogram(safe_name, **options)
+          instrument = with_stream_rollback { @inner.create_histogram(safe_name, **options) }
           track_instrument(instrument, name: safe_name, unit: options[:unit], description: options[:description])
           PolicySyncInstrument.new(instrument, @policy)
         end
@@ -2016,7 +2026,7 @@ module Libo11y
           define_method(factory) do |name, **options|
             safe_name = Bridges.snapshot_utf8(name)
             safe_options = scrub_instrument_options(options)
-            instrument = @inner.public_send(factory, safe_name, **safe_options)
+            instrument = with_stream_rollback { @inner.public_send(factory, safe_name, **safe_options) }
             track_instrument(instrument, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
             PolicyAsyncInstrument.new(instrument, @policy)
           end
@@ -2031,6 +2041,43 @@ module Libo11y
         end
 
         private
+
+        # Rolls back any streams registered on partial readers if instrument
+        # creation itself raises before returning an instrument to the caller,
+        # clearing observable callbacks and pruning orphaned SDK streams.
+        def with_stream_rollback
+          prev = Thread.current[CREATING_STREAMS_KEY]
+          created = []
+          Thread.current[CREATING_STREAMS_KEY] = created
+          yield
+        rescue StandardError
+          rollback_created_streams(created)
+          raise
+        ensure
+          Thread.current[CREATING_STREAMS_KEY] = prev
+        end
+
+        def rollback_created_streams(created)
+          created.each do |stream, store, attached, lock|
+            if stream.instance_variable_defined?(:@callbacks)
+              cbs = stream.instance_variable_get(:@callbacks)
+              cbs.clear if cbs.is_a?(Array)
+            end
+            prune_stream_from_store(store, stream)
+            lock.synchronize { attached.delete(stream) }
+          end
+        end
+
+        def prune_stream_from_store(store, stream)
+          return unless store.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
+
+          store_mutex = store.instance_variable_get(:@mutex)
+          remove = lambda do
+            streams = store.instance_variable_get(:@metric_streams)
+            streams.reject! { |ms| ms.equal?(stream) } if streams.is_a?(Array)
+          end
+          store_mutex.is_a?(Mutex) ? store_mutex.synchronize(&remove) : remove.call
+        end
 
         def track_instrument(instrument, name:, unit:, description:)
           return unless instrument.respond_to?(:register_with_new_metric_store) && instrument.respond_to?(:instrument_kind)
@@ -2475,8 +2522,9 @@ module Libo11y
         READER_OWNERS = ObjectSpace::WeakMap.new
         READER_OWNERS_MUTEX = Mutex.new
         PART_OWNERS = ObjectSpace::WeakMap.new
+        PART_SIGNALS = ObjectSpace::WeakMap.new
         PART_OWNERS_MUTEX = Mutex.new
-        private_constant :READER_OWNERS, :READER_OWNERS_MUTEX, :PART_OWNERS, :PART_OWNERS_MUTEX
+        private_constant :READER_OWNERS, :READER_OWNERS_MUTEX, :PART_OWNERS, :PART_SIGNALS, :PART_OWNERS_MUTEX
 
         module_function
 
@@ -2516,15 +2564,19 @@ module Libo11y
           !provider.nil? && !provider.equal?(allowed_owner)
         end
 
-        def claim_upstream_reader(raw, sdk_provider)
+        def claim_upstream_reader(raw, sdk_provider, allowed_owner: nil)
           owners, mutex = upstream_reader_owners
           if owners
             claim = lambda do
               existing = owners[raw]
-              raise ArgumentError, READER_OWNERSHIP_ERROR if existing && !existing.equal?(sdk_provider)
+              if existing && !existing.equal?(sdk_provider) && !(allowed_owner && existing.equal?(allowed_owner))
+                raise ArgumentError, READER_OWNERSHIP_ERROR
+              end
 
               provider = raw.instance_variable_get(:@meter_provider)
-              raise ArgumentError, READER_OWNERSHIP_ERROR if !provider.nil? && !provider.equal?(sdk_provider)
+              if !provider.nil? && !provider.equal?(sdk_provider) && !(allowed_owner && provider.equal?(allowed_owner))
+                raise ArgumentError, READER_OWNERSHIP_ERROR
+              end
 
               owners[raw] = sdk_provider if sdk_provider
             end
@@ -2549,12 +2601,15 @@ module Libo11y
           PART_OWNERS_MUTEX.synchronize do
             existing_part = PART_OWNERS[raw]
             raise ArgumentError, READER_OWNERSHIP_ERROR if !existing_part.nil? && !existing_part.equal?(part_owner)
+            if existing_part.equal?(part_owner) && PART_SIGNALS[raw] && PART_SIGNALS[raw] != :metrics
+              raise ArgumentError, "libo11y: injected #{raw.class} cannot be shared across signals"
+            end
 
             READER_OWNERS_MUTEX.synchronize do
               existing = READER_OWNERS[raw]
               raise ArgumentError, READER_OWNERSHIP_ERROR if existing && !existing.equal?(owner)
 
-              claim_upstream_reader(raw, sdk_provider)
+              claim_upstream_reader(raw, sdk_provider, allowed_owner: part_owner)
               READER_OWNERS[raw] = owner
             end
           end
@@ -2573,55 +2628,103 @@ module Libo11y
         # claimed it, and false if another owner holds it.
         def try_claim_part!(part, owner, signal: nil)
           PART_OWNERS_MUTEX.synchronize do
-            return false if signal == :metrics && reader_owned?(part)
-
             existing = PART_OWNERS[part]
             return false if !existing.nil? && !existing.equal?(owner)
+            return false if existing.equal?(owner) && signal && PART_SIGNALS[part] && PART_SIGNALS[part] != signal
+
+            if signal == :metrics
+              raw = unwrap_reader(part)
+              return false if READER_OWNERS_MUTEX.synchronize { !READER_OWNERS[raw].nil? }
+
+              begin
+                claim_upstream_reader(raw, owner, allowed_owner: owner)
+              rescue ArgumentError
+                return false
+              end
+            end
 
             PART_OWNERS[part] = owner
+            PART_SIGNALS[part] = signal if signal
             true
           end
         end
 
-        # Atomically verifies that none of parts_by_signal are owned by another
-        # active handle or provider, and claims them for owner. Raises
-        # ArgumentError without mutating ownership on conflict.
+        # Atomically verifies that none of parts_by_signal are shared across
+        # signals or owned by another active handle or provider, and claims them
+        # for owner. Raises ArgumentError without mutating ownership on conflict.
         def reserve_parts!(parts_by_signal, owner)
           PART_OWNERS_MUTEX.synchronize do
+            validate_parts_for_reserve!(parts_by_signal, owner)
+            claimed_upstream = []
+            begin
+              Array(parts_by_signal[:metrics]).each do |part|
+                raw = unwrap_reader(part)
+                claim_upstream_reader(raw, owner, allowed_owner: owner)
+                claimed_upstream << raw
+              end
+            rescue StandardError
+              claimed_upstream.each { |raw| release_upstream_reader(raw, owner) }
+              raise
+            end
             parts_by_signal.each do |signal, list|
               list.each do |part|
-                raise ArgumentError, READER_OWNERSHIP_ERROR if signal == :metrics && reader_owned?(part)
-
-                existing = PART_OWNERS[part]
-                if !existing.nil? && !existing.equal?(owner)
-                  raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle"
-                end
+                PART_OWNERS[part] = owner
+                PART_SIGNALS[part] = signal
               end
             end
-            parts_by_signal.each_value do |list|
-              list.each { |part| PART_OWNERS[part] = owner }
+          end
+        end
+
+        def validate_parts_for_reserve!(parts_by_signal, owner)
+          seen_signal = {}.compare_by_identity
+          parts_by_signal.each do |signal, list|
+            list.each do |part|
+              prev = seen_signal[part]
+              raise ArgumentError, "libo11y: injected #{part.class} cannot be shared across signals" if prev && prev != signal
+
+              seen_signal[part] = signal
+              raise ArgumentError, READER_OWNERSHIP_ERROR if signal == :metrics && reader_owned?(part)
+
+              existing = PART_OWNERS[part]
+              if !existing.nil? && !existing.equal?(owner)
+                raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle"
+              end
             end
           end
         end
 
         # Claims part for owner during late provider registration. Returns false
-        # if owner already holds part, raises ArgumentError if another active
-        # handle holds part, and returns true when newly claimed.
-        def claim_part!(part, owner)
+        # if owner already holds part for the same signal, raises ArgumentError
+        # if another active handle holds part or owner holds it on another
+        # signal, and returns true when newly claimed.
+        def claim_part!(part, owner, signal: nil)
           PART_OWNERS_MUTEX.synchronize do
             existing = PART_OWNERS[part]
-            return false if existing.equal?(owner)
+            if existing.equal?(owner)
+              if signal && PART_SIGNALS[part] && PART_SIGNALS[part] != signal
+                raise ArgumentError, "libo11y: injected #{part.class} cannot be shared across signals"
+              end
+
+              return false
+            end
 
             raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle" unless existing.nil?
 
             PART_OWNERS[part] = owner
+            PART_SIGNALS[part] = signal if signal
             true
           end
         end
 
         def release_parts(parts, owner)
           PART_OWNERS_MUTEX.synchronize do
-            parts.each { |part| PART_OWNERS.delete(part) if PART_OWNERS[part].equal?(owner) }
+            parts.each do |part|
+              next unless PART_OWNERS[part].equal?(owner)
+
+              PART_OWNERS.delete(part)
+              PART_SIGNALS.delete(part)
+              release_upstream_reader(unwrap_reader(part), owner)
+            end
           end
         end
       end

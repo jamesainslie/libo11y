@@ -86,6 +86,7 @@ expect_failure "fails begin-wrapped (begin; binding; end).pry" 1 "a.rb:1: bindin
 expect_failure "fails rescue-branch binding.pry" 1 "a.rb:1: binding.pry in library code" "$(tree rescue-pry 'a.rb=(begin; raise "x"; rescue RuntimeError; binding; end).pry')"
 expect_failure "fails else-branch binding.pry" 1 "a.rb:1: binding.pry in library code" "$(tree else-pry 'a.rb=(begin; Object.new; rescue RuntimeError; Object.new; else; binding; end).pry')"
 expect_failure "fails if-branch and ternary binding.pry" 1 "a.rb:1: binding.pry in library code" "$(tree if-pry 'a.rb=(if ok; binding; else; nil; end).pry\n(ok ? binding : nil).pry')"
+expect_failure "fails modifier-if and modifier-unless binding.pry" 1 "a.rb:1: binding.pry in library code" "$(tree mod-pry 'a.rb=(binding if true).pry\n(binding unless false).pry')"
 expect_failure "fails printf and putc" 1 "a.rb:1: printf in library code" "$(tree printf-putc 'a.rb=printf("%s", x)\nputc(65)')"
 expect_failure "fails parenthesized (::Kernel).p" 1 "a.rb:1: p in library code" "$(tree paren-kernel-p 'a.rb=(::Kernel).p(3)')"
 expect_failure "fails self.p" 1 "a.rb:1: p in library code" "$(tree self-p 'a.rb=self.p 1')"
@@ -103,6 +104,7 @@ expect_pass "passes the words in comments, strings, symbols and heredocs" "$(tre
 	'a.rb=# puts nearly every request in the first bucket\nMSG = "puts pp debugger rescue Exception"\nNAMES = %i[puts pp byebug]\nTEXT = <<~T\n  binding.pry\n  rescue Exception\nT\nx = :puts')"
 expect_pass "passes a method that is defined with a listed name" "$(tree def 'a.rb=class Sink\n  def puts(line) = write(line)\nend')"
 expect_pass "passes rescue of a namespaced Exception class" "$(tree namespaced 'a.rb=begin\n  work\nrescue Timeout::Exception, MyLib::Exception\n  nil\nend')"
+expect_pass "passes inline modifier rescue returning Exception.new" "$(tree rescue-mod 'a.rb=Integer("x") rescue Exception.new("fallback")')"
 expect_pass "passes identifiers that only contain a listed name" "$(tree idents 'a.rb=inputs = outputs\nppid = Process.pid\ndebugger_enabled = false')"
 expect_pass "passes p as a local variable, a parameter and a method of another object" "$(tree p-var \
 	'a.rb=def f(list)\n  p = list.first\n  q = p + 1\n  list.each { |p| q += p }\n  point.p\n  q\nend')"

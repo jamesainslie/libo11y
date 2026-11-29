@@ -34,7 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Libo11y::Proc` is now `Libo11y::ChildProcess`, in `libo11y/child_process`. Inside the `Libo11y` namespace the old name hid Ruby's own `Proc`.
 - `Logger::UNKNOWN` is written as severity 21 with the text `ANY`. 0.2.0 wrote it as `INFO`, below a warning, although Ruby ranks it above `FATAL`.
 - An entry of the `views` option must name an `:aggregation`, and raises `ArgumentError` without one. The OpenTelemetry Ruby SDK records nothing through a view that names none and writes an empty stream for it.
-- Injected parts that no provider takes are shut down by the handle, once: under `OTEL_SDK_DISABLED=true`, where 0.2.0 never shut them down, and after a start that fails before a provider is built around them.
+- Injected parts that no provider takes are shut down by the handle, once, concurrently under one deadline: under `OTEL_SDK_DISABLED=true`, where 0.2.0 never shut them down, and after a start that fails before a provider is built around them. Sharing one injected exporter, processor, or reader across different signals raises `ArgumentError`.
+- A span opened before `Telemetry#shutdown` and finished after shutdown no longer reaches injected span processors or exporters.
+- Under `strict_identity: false`, an explicit non-String `service.name` in `resource_attributes` (such as `42`) is preserved rather than rewritten to `"unknown_service"`, matching Go.
 - `HttpClient` sends a method given as a String as it is written, since a method token is case-sensitive, and a Symbol in upper case. 0.2.0 upper-cased both.
 - `HttpClient` never sends a `traceparent`, `tracestate` or `baggage` header the caller passed as it came. To a destination `propagate_fn` refuses none is sent, and to any other only what the propagator writes, which for baggage is what the egress filter lets out.
 - A record on the OpenTelemetry log API takes its trace and span ids from the context, as the specification reserves them. 0.2.0 exported ids a caller passed to `on_emit`.

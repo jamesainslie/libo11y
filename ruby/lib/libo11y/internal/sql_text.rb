@@ -199,10 +199,31 @@ module Libo11y
           collection = name
           k = after - 1 if after > k
         end
-        scrubbed = String.new(collection, encoding: Encoding::UTF_8).scrub
+        scrubbed = to_valid_utf8(collection)
         return [operation, ""] if scrubbed.bytesize > MAX_COLLECTION_BYTES
 
         [operation, scrubbed]
+      end
+
+      # Matches Go's strings.ToValidUTF8(raw, "\uFFFD"): replaces each
+      # contiguous run of invalid UTF-8 bytes with one U+FFFD while preserving
+      # valid U+FFFD characters already present in the input.
+      def to_valid_utf8(raw)
+        str = raw.encoding == Encoding::UTF_8 ? raw : String.new(raw.b, encoding: Encoding::UTF_8)
+        return str.dup if str.valid_encoding?
+
+        out = +""
+        in_invalid = false
+        str.each_char do |ch|
+          if ch.valid_encoding?
+            out << ch
+            in_invalid = false
+          elsif !in_invalid
+            out << "\uFFFD"
+            in_invalid = true
+          end
+        end
+        out
       end
 
       # Looks past the table name at toks[j] for the comma of a list of

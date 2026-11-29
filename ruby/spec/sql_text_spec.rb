@@ -174,9 +174,13 @@ RSpec.describe Libo11y::Internal::SqlText do
       end
       unclosed = "DELETE t FROM t JOIN t USING (#{"id, " * 5_000}"
       expect(described_class.summarize(unclosed, :standard)).to eq(["DELETE", ""])
-      # MAX_COLLECTION_BYTES (128) applies after UTF-8 scrubbing so 100 invalid bytes (300 scrubbed bytes) drop to "".
-      invalid_table = "SELECT * FROM ".b + ("\xFF".b * 100)
-      expect(described_class.summarize(invalid_table, :standard)).to eq(["SELECT", ""])
+      # Contiguous invalid UTF-8 runs collapse to one U+FFFD (matching Go strings.ToValidUTF8) before MAX_COLLECTION_BYTES (128).
+      expect(described_class.summarize("SELECT * FROM t\xFF\xFE\xFD".b, :standard)).to eq(["SELECT", "t\uFFFD"])
+      kept_table = "SELECT * FROM ".b + ("a".b * 120) + "\xFF\xFF\xFF".b
+      expect(described_class.summarize(kept_table, :standard)).to eq(["SELECT", "#{"a" * 120}\uFFFD"])
+      dropped_table = "SELECT * FROM ".b + ("a\xFF".b * 40)
+      expect(described_class.summarize(dropped_table, :standard)).to eq(["SELECT", ""])
+      expect(described_class.to_valid_utf8("a\xFF\xFEb\uFFFD\uFFFDc".b)).to eq("a\uFFFDb\uFFFD\uFFFDc")
     end
   end
 end

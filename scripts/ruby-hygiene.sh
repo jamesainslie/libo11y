@@ -28,27 +28,19 @@ ruby -rripper - "$root" <<'RUBY'
 root = ARGV.fetch(0)
 CALLS = %w[puts print printf putc pp debugger byebug].freeze
 BREAKPOINTS = %w[pry irb break b].freeze
-BLANK = %i[on_sp on_ignored_nl on_comment].freeze
 
-# Token-based findings: rescue ::Exception (Timeout::Exception is another class).
-def rescue_findings(tokens)
-  code = tokens.reject { |token| BLANK.include?(token[1]) }
-  found = []
-  code.each_with_index do |(position, type, text), index|
-    if type == :on_kw && text == "rescue" && rescues_exception?(code, index + 1)
-      found << [position[0], "rescue Exception"]
-    end
-  end
-  found
-end
-
-# AST-based findings for forbidden calls and breakpoints. Using the parser AST
-# distinguishes local variables and parameters (such as print = 1 or p = 1)
-# from method calls, and catches both dot (.) and safe-navigation (&.) calls.
+# AST-based findings for forbidden calls, breakpoints, and `rescue Exception`.
+# Using the parser AST distinguishes local variables and parameters (such as
+# print = 1 or p = 1) from method calls, catches both dot (.) and
+# safe-navigation (&.) calls, and distinguishes rescue clauses from inline
+# modifier `expr rescue Exception.new(...)` fallbacks.
 def ast_findings(tree, found = [])
   return found unless tree.is_a?(Array)
 
-  if %i[command fcall vcall].include?(tree[0]) && ident_node?(tree[1])
+  if tree[0] == :rescue && exception_const?(tree[1])
+    line = exception_const_line(tree[1])
+    found << [line, "rescue Exception"] if line
+  elsif %i[command fcall vcall].include?(tree[0]) && ident_node?(tree[1])
     name = tree[1][1]
     found << [tree[1][2][0], name] if CALLS.include?(name) || name == "p"
   elsif %i[command_call call].include?(tree[0]) && ident_node?(tree[3])
@@ -66,14 +58,37 @@ def ast_findings(tree, found = [])
   found
 end
 
+def exception_const?(node)
+  return false unless node.is_a?(Array)
+
+  case node[0]
+  when :var_ref, :top_const_ref
+    node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Exception"
+  when :const_path_ref
+    false
+  else
+    node.any? { |child| exception_const?(child) }
+  end
+end
+
+def exception_const_line(node)
+  return node[2][0] if node.is_a?(Array) && node[0] == :@const && node[1] == "Exception"
+  return nil unless node.is_a?(Array)
+
+  node.each do |child|
+    line = exception_const_line(child)
+    return line if line
+  end
+  nil
+end
+
 def ident_node?(node)
   node.is_a?(Array) && node[0] == :@ident
 end
 
 # Returns all possible tail expression nodes of a receiver, unwrapping
-# parentheses, begin/rescue/else blocks, and if/unless/ternary expressions so
-# receivers from any branch (such as (begin; raise; rescue; binding; end).pry)
-# are inspected.
+# parentheses, begin/rescue/else blocks, and if/unless/modifier/ternary
+# expressions so receivers from any branch are inspected.
 def receiver_tails(node, out = [])
   return out unless node.is_a?(Array)
 
@@ -100,6 +115,8 @@ def receiver_tails(node, out = [])
     body, rest = node[2], node[3]
     receiver_tails(body.last, out) if body.is_a?(Array) && !body.empty?
     receiver_tails(rest, out) if rest.is_a?(Array)
+  when :if_mod, :unless_mod
+    receiver_tails(node[2], out)
   when :else
     receiver_tails(node[1].last, out) if node[1].is_a?(Array) && !node[1].empty?
   when :ifop
@@ -140,24 +157,6 @@ def binding_call?(node)
   end
 end
 
-# Whether the rescue clause that starts at index lists ::Exception itself.
-# Timeout::Exception is another class.
-def rescues_exception?(code, index)
-  while (token = code[index])
-    _, type, text = token
-    return false if %i[on_nl on_semicolon].include?(type) || (type == :on_op && text == "=>") || (type == :on_kw && text == "then")
-
-    if type == :on_const && text == "Exception"
-      scope = code[index - 1]
-      owner = code[index - 2]
-      namespaced = scope && scope[1] == :on_op && scope[2] == "::" && owner && owner[1] == :on_const
-      return true unless namespaced
-    end
-    index += 1
-  end
-  false
-end
-
 failed = false
 files = Dir.glob(File.join(root, "**", "*.rb")).reject { |path| path.split(File::SEPARATOR).include?("generated") }.sort
 files.each do |path|
@@ -168,7 +167,7 @@ files.each do |path|
     failed = true
     next
   end
-  (rescue_findings(Ripper.lex(source)) + ast_findings(tree)).sort.each do |line, what|
+  ast_findings(tree).uniq.sort.each do |line, what|
     warn "ruby-hygiene: #{path}:#{line}: #{what} in library code"
     failed = true
   end
