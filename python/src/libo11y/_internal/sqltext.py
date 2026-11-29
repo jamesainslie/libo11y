@@ -83,6 +83,7 @@ _CLAUSE_KEYWORDS: Final[frozenset[str]] = frozenset(
         "WINDOW",
         "INTO",
         "FROM",
+        "TABLESAMPLE",
     }
 )
 
@@ -415,7 +416,7 @@ def _tokenize(s: str, sqlite: bool) -> list[str]:
     return toks
 
 
-def _names_table(keyword: str, toks: list[str], k: int) -> bool:
+def _names_table(operation: str, keyword: str, toks: list[str], k: int, in_subquery: bool) -> bool:
     prev = toks[k - 1].upper() if k > 0 else ""
     if keyword in ("JOIN", "INTO", "TABLE"):
         return True
@@ -423,6 +424,8 @@ def _names_table(keyword: str, toks: list[str], k: int) -> bool:
         return prev != "DISTINCT"
     if keyword == "UPDATE":
         return prev not in _UPDATE_CLAUSE
+    if keyword == "USING":
+        return operation in ("DELETE", "MERGE") and not in_subquery
     return False
 
 
@@ -438,11 +441,116 @@ def _skip_if_exists(toks: list[str], j: int) -> int:
     return n
 
 
+def _skip_balanced_parens(toks: list[str], p: int) -> tuple[int, bool]:
+    """Advance past a balanced (...) group starting at toks[p].
+
+    Returns ``(p, False)`` if ``toks[p]`` is not ``(``, ``(end, False)`` when
+    a matching ``)`` is found, and ``(len(toks), True)`` when unclosed.
+    """
+    n = len(toks)
+    if p >= n or toks[p] != "(":
+        return p, False
+    depth = 1
+    for i in range(p + 1, n):
+        if toks[i] == "(":
+            depth += 1
+        elif toks[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1, False
+    return n, True
+
+
+def _skip_sqlite_index_hint(toks: list[str], i: int) -> int:
+    """Advance past SQLite INDEXED BY <name> or NOT INDEXED at toks[i]."""
+    n = len(toks)
+    if (
+        i + 2 < n
+        and toks[i].upper() == "INDEXED"
+        and toks[i + 1].upper() == "BY"
+        and (_is_name(toks[i + 2], True) or toks[i + 2] == "?")
+    ):
+        return i + 3
+    if i + 1 < n and toks[i].upper() == "NOT" and toks[i + 1].upper() == "INDEXED":
+        return i + 2
+    return i
+
+
+def _skip_mysql_index_hints(toks: list[str], i: int) -> tuple[int, bool]:
+    """Advance past zero or more MySQL index hints: {USE|FORCE|IGNORE} {INDEX|KEY} (...)."""
+    n = len(toks)
+    while i + 2 < n:
+        if toks[i].upper() not in ("USE", "FORCE", "IGNORE"):
+            break
+        if toks[i + 1].upper() not in ("INDEX", "KEY"):
+            break
+        p = i + 2
+        if p < n and toks[p].upper() == "FOR":
+            p += 1
+            if p < n and toks[p].upper() == "JOIN":
+                p += 1
+            elif (
+                p + 1 < n and toks[p].upper() in ("ORDER", "GROUP") and toks[p + 1].upper() == "BY"
+            ):
+                p += 2
+            else:
+                return i, False
+        after, unclosed = _skip_balanced_parens(toks, p)
+        if unclosed:
+            return n, True
+        if after == p:
+            return i, False
+        i = after
+    return i, False
+
+
+def _skip_table_sample(toks: list[str], i: int) -> tuple[int, bool]:
+    """Advance past TABLESAMPLE <method> (...) [REPEATABLE (...)]."""
+    n = len(toks)
+    if i + 2 >= n or toks[i].upper() != "TABLESAMPLE":
+        return i, False
+    p = i + 1
+    if _is_name(toks[p], False):
+        p += 1
+    after, unclosed = _skip_balanced_parens(toks, p)
+    if unclosed:
+        return n, True
+    if after == p:
+        return i, False
+    p = after
+    if p < n and toks[p].upper() == "REPEATABLE":
+        rep, rep_unclosed = _skip_balanced_parens(toks, p + 1)
+        if rep_unclosed:
+            return n, True
+        if rep > p + 1:
+            p = rep
+    return p, False
+
+
+def _skip_table_hints(toks: list[str], i: int, sqlite: bool) -> tuple[int, bool]:
+    """Advance past SQLite/MySQL index hints and TABLESAMPLE clauses."""
+    n = len(toks)
+    while True:
+        prev = i
+        if sqlite:
+            i = _skip_sqlite_index_hint(toks, i)
+        i, unclosed = _skip_mysql_index_hints(toks, i)
+        if unclosed:
+            return n, True
+        i, unclosed = _skip_table_sample(toks, i)
+        if unclosed:
+            return n, True
+        if i == prev:
+            return i, False
+
+
 def _check_table_follower(keyword: str, toks: list[str], j: int, sqlite: bool) -> tuple[int, bool]:
     """Inspect tokens after the table name at toks[j] for a comma-list or table function.
 
     Matches go/o11ysql's checkTableFollower, skipping optional aliases
-    (``t u``, ``t AS u``, and optional flat column alias lists ``t u(a, b)``).
+    (``t u``, ``t AS u``, sanitized SQLite double-quoted aliases ``?``, and
+    optional flat column alias lists ``t u(a, b)``) plus SQLite/MySQL index
+    hints and ``TABLESAMPLE`` clauses.
     """
     n = len(toks)
     next_idx = j + 1
@@ -450,27 +558,39 @@ def _check_table_follower(keyword: str, toks: list[str], j: int, sqlite: bool) -
         return next_idx, False
     if toks[next_idx] == ",":
         return next_idx, True
-    if toks[next_idx] == "(" and keyword in ("FROM", "JOIN"):
+    if toks[next_idx] == "(" and keyword in ("FROM", "JOIN", "USING"):
         return next_idx, True
-    if keyword not in ("FROM", "JOIN", "UPDATE"):
+    if keyword not in ("FROM", "JOIN", "UPDATE", "USING"):
         return next_idx, False
 
+    after_hints, unclosed = _skip_table_hints(toks, next_idx, sqlite)
+    if unclosed:
+        return n, True
+    if after_hints != next_idx:
+        return after_hints, after_hints < n and toks[after_hints] == ","
+
+    def _is_alias(tok: str) -> bool:
+        return _is_name(tok, sqlite) or (sqlite and tok == "?")
+
     if toks[next_idx].upper() == "AS":
-        if next_idx + 1 >= n or not _is_name(toks[next_idx + 1], sqlite):
+        if next_idx + 1 >= n or not _is_alias(toks[next_idx + 1]):
             return next_idx, False
         next_idx += 2
-    elif _is_name(toks[next_idx], sqlite) and toks[next_idx].upper() not in _CLAUSE_KEYWORDS:
+    elif _is_alias(toks[next_idx]) and toks[next_idx].upper() not in _CLAUSE_KEYWORDS:
         next_idx += 1
     else:
         return next_idx, False
 
-    if next_idx < n and toks[next_idx] == "(" and keyword in ("FROM", "JOIN"):
+    if next_idx < n and toks[next_idx] == "(" and keyword in ("FROM", "JOIN", "USING"):
         close_idx = next_idx + 1
         while close_idx < n and toks[close_idx] not in (")", "("):
             close_idx += 1
         if close_idx < n and toks[close_idx] == ")":
             next_idx = close_idx + 1
 
+    next_idx, unclosed = _skip_table_hints(toks, next_idx, sqlite)
+    if unclosed:
+        return n, True
     return next_idx, next_idx < n and toks[next_idx] == ","
 
 
@@ -532,7 +652,7 @@ def summarize(sanitized: str, dialect: Dialect = Dialect.STANDARD) -> tuple[str,
             continue
 
         keyword = tok.upper()
-        if not _names_table(keyword, toks, k):
+        if not _names_table(operation, keyword, toks, k, bool(subquery)):
             k += 1
             continue
         j = k + 1

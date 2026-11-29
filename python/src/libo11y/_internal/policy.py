@@ -186,17 +186,39 @@ class SensitivityPolicy:
         """Apply capture-time redaction, the user replacer and the policy to log attributes.
 
         Nested mappings and sequences are walked so every member is judged on
-        its dotted effective key, as go/logredact.go does. The walk fails
-        closed: one budget of 2048 nodes is shared by the whole call and spent
-        before a node is examined, a mapping whose effective key has more than
-        16 parts or a sequence nested 16 deep is not entered, and a reference
-        back into the current path (the root mapping included) is cut. What
-        the walk did not examine is dropped, and so is a mapping or sequence
-        that classification emptied.
+        its dotted effective key, as go/logredact.go does. Each top-level
+        composite attribute starts its own 2048-node walk budget (top-level
+        scalars spend no walk budget), a mapping whose effective key has more
+        than 16 parts or a sequence nested 16 deep is not entered, and a
+        reference back into the current path (the root mapping included) is
+        cut. What the walk did not examine is dropped, and so is a mapping or
+        sequence that classification emptied.
         """
-        budget = [MAX_COMPOSITE_NODES]
-        active = {id(attrs)}
-        out, _ = self._walk_mapping(attrs, (), budget, active, replacer)
+        out: dict[str, Any] = {}
+        root_id = id(attrs)
+        for raw_k, raw_v in attrs.items():
+            k = str(raw_k)
+            # Capture-time redaction first so the user replacer never sees a raw Secret or Masked.
+            val: Any = render_redacted(raw_v) if contains_redactable(raw_v) else raw_v
+
+            if replacer is not None:
+                replaced = replacer((), k, val)
+                if replaced is None or not replaced[0]:
+                    continue
+                k, val = replaced
+
+            act = self.decide(Signal.LOGS, k)
+            if act is Action.DROP:
+                continue
+            if act is Action.REWRITE:
+                out[k] = self.tokenize(val)
+                continue
+
+            budget = [MAX_COMPOSITE_NODES]
+            active = {root_id}
+            member, keep, _ = self._walk_value(val, (k,), 0, budget, active, replacer)
+            if keep:
+                out[k] = member
         return out
 
     def _spend(self, budget: list[int]) -> bool:

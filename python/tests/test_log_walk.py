@@ -47,23 +47,28 @@ def _nested_sequences(levels: int) -> dict[str, Any]:
     return {"s": inner}
 
 
-def test_wide_top_level_mapping_keeps_only_the_budgeted_members() -> None:
-    attrs = {f"app.k{i:04d}": i for i in range(MAX_COMPOSITE_NODES + 12)}
+def test_separate_top_level_composites_each_get_their_own_budget() -> None:
+    attrs = {
+        "a": {"items": list(range(1500))},
+        "b": {"items": list(range(1500))},
+        **{f"scalar.{i}": i for i in range(100)},
+    }
 
     out = SensitivityPolicy().classify_log_attributes(attrs)
 
-    assert len(out) == MAX_COMPOSITE_NODES
-    assert list(out) == list(attrs)[:MAX_COMPOSITE_NODES]
+    assert len(out["a"]["items"]) == 1500
+    assert len(out["b"]["items"]) == 1500
+    assert len(out) == 102
     assert not _contains_placeholder(out)
 
 
-def test_wide_nested_mapping_spends_budget_on_holder_and_entry() -> None:
+def test_wide_nested_mapping_spends_budget_on_entry_and_members() -> None:
     wide = {f"k{i:04d}": i for i in range(MAX_COMPOSITE_NODES + 12)}
 
     out = SensitivityPolicy().classify_log_attributes({"m": wide})
 
-    # One node for the member "m", one for entering its mapping.
-    assert len(out["m"]) == MAX_COMPOSITE_NODES - 2
+    # One node for entering the composite mapping "m", then MAX_COMPOSITE_NODES - 1 members.
+    assert len(out["m"]) == MAX_COMPOSITE_NODES - 1
     assert not _contains_placeholder(out)
 
 
@@ -76,25 +81,26 @@ def test_replacer_is_not_called_past_the_budget() -> None:
         calls += 1
         return (key, val)
 
-    attrs = {f"app.k{i:04d}": i for i in range(MAX_COMPOSITE_NODES + 12)}
+    attrs = {"m": {f"k{i:04d}": i for i in range(MAX_COMPOSITE_NODES + 12)}}
 
     SensitivityPolicy().classify_log_attributes(attrs, replacer)
 
+    # 1 call for top-level "m" + (MAX_COMPOSITE_NODES - 1) inside "m".
     assert calls == MAX_COMPOSITE_NODES
 
 
 def test_hash_mode_spends_budget_on_rewritten_members() -> None:
-    keys = [f"app.pii{i:04d}" for i in range(MAX_COMPOSITE_NODES + 12)]
+    keys = [f"pii{i:04d}" for i in range(MAX_COMPOSITE_NODES + 12)]
     policy = SensitivityPolicy(
         pii_mode=PIIMode.HASH,
         pii_hash_key=_HASH_KEY,
-        app_classes=dict.fromkeys(keys, Sensitivity.PII),
+        app_classes={f"m.{k}": Sensitivity.PII for k in keys},
     )
 
-    out = policy.classify_log_attributes({k: "someone" for k in keys})
+    out = policy.classify_log_attributes({"m": {k: "someone" for k in keys}})
 
-    assert len(out) == MAX_COMPOSITE_NODES
-    assert all(v == policy.tokenize("someone") for v in out.values())
+    assert len(out["m"]) == MAX_COMPOSITE_NODES - 1
+    assert all(v == policy.tokenize("someone") for v in out["m"].values())
 
 
 def test_mapping_at_the_depth_bound_is_walked() -> None:
@@ -187,5 +193,5 @@ def test_budget_exhausted_inside_a_sequence_drops_the_remaining_elements() -> No
 
     out = SensitivityPolicy().classify_log_attributes({"s": seq})
 
-    # One node for the member "s", one for entering the sequence.
-    assert out["s"] == seq[: MAX_COMPOSITE_NODES - 2]
+    # One node for entering the sequence; top-level key "s" spends no composite budget.
+    assert out["s"] == seq[: MAX_COMPOSITE_NODES - 1]

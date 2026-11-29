@@ -813,3 +813,59 @@ def test_dbapi_wrappers_forward_attribute_writes_and_cursor_next(rec: Recorder) 
         assert next(cur2)["id"] == 3
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("query", "dialect", "want_op", "want_col"),
+    [
+        ("DELETE FROM a USING b WHERE a.id = b.id", _PG, "DELETE", ""),
+        ("DELETE FROM dst USING (SELECT 1) AS s(id) WHERE dst.id = s.id", _PG, "DELETE", ""),
+        (
+            "MERGE INTO dst USING (VALUES (1)) AS s(id) ON dst.id = s.id WHEN MATCHED THEN DELETE",
+            _PG,
+            "MERGE",
+            "",
+        ),
+        ("SELECT * FROM a INDEXED BY idx, b", _SQ, "SELECT", ""),
+        ("SELECT * FROM a NOT INDEXED, b", _SQ, "SELECT", ""),
+        ('SELECT * FROM a "x", b', _SQ, "SELECT", ""),
+        ("SELECT * FROM t1 USE INDEX (idx), t2", _MY, "SELECT", ""),
+        ("SELECT * FROM t1 FORCE KEY FOR ORDER BY (idx), t2", _MY, "SELECT", ""),
+        ("SELECT * FROM t1 TABLESAMPLE SYSTEM (10), t2", _PG, "SELECT", ""),
+        ("SELECT * FROM t1 TABLESAMPLE BERNOULLI (5) REPEATABLE (1), t2", _PG, "SELECT", ""),
+        ("SELECT * FROM t1 USE INDEX (unclosed", _MY, "SELECT", ""),
+        ("SELECT * FROM users INDEXED BY users_id WHERE id = 1", _SQ, "SELECT", "users"),
+    ],
+)
+def test_sqltext_summarize_matches_go_table_hints_and_using(
+    query: str, dialect: Dialect, want_op: str, want_col: str
+) -> None:
+    sanitized, _safe = sanitize(query, dialect)
+    assert summarize(sanitized, dialect) == (want_op, want_col)
+
+
+def test_sqlite_indexed_by_multi_table_omits_collection_end_to_end(rec: Recorder) -> None:
+    raw = sqlite3.connect(":memory:")
+    conn = dbapi.wrap(raw, system="sqlite", telemetry=rec.telemetry)
+    try:
+        conn.execute("CREATE TABLE users (id INTEGER)")
+        conn.execute("CREATE INDEX users_id ON users (id)")
+        conn.execute("CREATE TABLE orders (id INTEGER)")
+        with rec.telemetry.tracer_provider.get_tracer("app").start_as_current_span("parent"):
+            conn.execute("SELECT * FROM users INDEXED BY users_id, orders").fetchall()
+    finally:
+        conn.close()
+
+    spans = [s for s in _client_spans(rec) if s.name.startswith("SELECT")]
+    assert len(spans) == 1
+    assert spans[0].name == "SELECT"
+    attrs = dict(spans[0].attributes or {})
+    assert attrs["db.operation.name"] == "SELECT"
+    assert "db.collection.name" not in attrs
+    pts = [
+        p
+        for p in rec.metric_points("db.client.operation.duration")
+        if p["attributes"].get("db.operation.name") == "SELECT"
+    ]
+    assert pts
+    assert all("db.collection.name" not in p["attributes"] for p in pts)
