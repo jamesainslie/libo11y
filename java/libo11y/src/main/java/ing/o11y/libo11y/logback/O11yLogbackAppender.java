@@ -10,16 +10,19 @@ import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import ch.qos.logback.core.Appender;
 import ch.qos.logback.core.ConsoleAppender;
 import ch.qos.logback.core.UnsynchronizedAppenderBase;
+import ing.o11y.libo11y.O11yException;
 import ing.o11y.libo11y.Redact;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.internal.CaptureScrub;
 import io.opentelemetry.api.logs.Severity;
 import io.opentelemetry.context.Context;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -33,10 +36,14 @@ import org.slf4j.helpers.MessageFormatter;
  * and MDC attributes) through {@link Telemetry#logger()} with automatic trace correlation
  * and the handle's sensitivity policy.
  *
- * <p>{@link #install(Telemetry)} attaches a new appender to the root logger and returns it; closing
- * it detaches exactly that appender. While libo11y's console leg is enabled, an installation also
- * detaches the root logger's {@link ConsoleAppender}s, which would otherwise print every event a
- * second time without classification, and restores them when the last such installation is closed.
+ * <p>{@link #install(Telemetry)} attaches a single owning appender to the default Logback
+ * {@link LoggerContext}'s root logger, and {@link #install(Telemetry, LoggerContext)} attaches to
+ * an isolated {@link LoggerContext}. At most one {@code O11yLogbackAppender} may own a given
+ * {@link LoggerContext} at a time so multiple application contexts sharing one root logger cannot
+ * silently cross-deliver logs to each other's collectors or sensitivity policies. While libo11y's
+ * console leg is enabled, the installation detaches that context's root {@link ConsoleAppender}s,
+ * which would otherwise print every event a second time without classification, and restores them
+ * when it closes.
  *
  * <p>Records carry the event's own timestamp ({@link ILoggingEvent#getInstant()}) so they keep
  * their occurrence time even behind a Logback {@code AsyncAppender}. Trace correlation reads
@@ -59,19 +66,32 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
     private static final ThreadLocal<Boolean> APPENDING = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final Set<O11yLogbackAppender> INSTALLED = ConcurrentHashMap.newKeySet();
 
-    /** Console appenders detached while any installation owns the console; shared by all of them. */
-    private static final Object CONSOLE_LOCK = new Object();
+    /** Per-LoggerContext ownership and detached console appenders. */
+    private static final Object INSTALL_LOCK = new Object();
 
-    private static List<Appender<ILoggingEvent>> detachedConsoles = List.of(); // guarded by CONSOLE_LOCK
-    private static int consoleOwners; // guarded by CONSOLE_LOCK
+    private static final IdentityHashMap<LoggerContext, ContextState> CONTEXT_STATES =
+            new IdentityHashMap<>(); // guarded by INSTALL_LOCK
+
+    private static final class ContextState {
+        final O11yLogbackAppender owner;
+        final List<Appender<ILoggingEvent>> detachedConsoles;
+        final boolean ownsConsole;
+
+        ContextState(O11yLogbackAppender owner, List<Appender<ILoggingEvent>> detachedConsoles, boolean ownsConsole) {
+            this.owner = owner;
+            this.detachedConsoles = detachedConsoles;
+            this.ownsConsole = ownsConsole;
+        }
+    }
 
     private final Telemetry telemetry;
-    private @Nullable Logger root; // guarded by CONSOLE_LOCK
-    private boolean ownsConsole; // guarded by CONSOLE_LOCK
+    private @Nullable LoggerContext ownerContext; // guarded by INSTALL_LOCK
+    private @Nullable Logger root; // guarded by INSTALL_LOCK
 
     /**
      * Creates an appender that writes through {@code telemetry}'s structured logger. It is not
-     * attached to any logger; {@link #install(Telemetry)} creates, starts and attaches one.
+     * attached to any logger; {@link #install(Telemetry)} or
+     * {@link #install(Telemetry, LoggerContext)} creates, starts and attaches one.
      *
      * @param telemetry the handle to log through
      */
@@ -81,37 +101,62 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
     }
 
     /**
-     * Installs a new appender on the Logback root logger and returns it, or returns {@code null}
-     * when Logback is not the SLF4J backend. Close the returned appender to uninstall it; that
-     * leaves every other installation in place.
+     * Installs an appender on the default Logback {@link LoggerContext}'s root logger and returns
+     * it, or returns {@code null} when Logback is not the SLF4J backend. Close the returned
+     * appender to uninstall it.
      *
      * @param telemetry the handle to log through
      * @return the installed appender, or {@code null} when Logback is not the SLF4J backend
+     * @throws O11yException {@code ALREADY_SETUP} if another {@code O11yLogbackAppender} already
+     *     owns the default Logback {@link LoggerContext}
      */
     public static @Nullable O11yLogbackAppender install(Telemetry telemetry) {
+        Objects.requireNonNull(telemetry, "telemetry");
         if (!(LoggerFactory.getILoggerFactory() instanceof LoggerContext lc)) {
             return null;
         }
-        Logger root = lc.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        return install(telemetry, lc);
+    }
+
+    /**
+     * Installs an appender on the given Logback {@link LoggerContext}'s root logger and returns it.
+     * Each {@link LoggerContext} has at most one active {@code O11yLogbackAppender} owner at a
+     * time, preventing overlapping contexts from cross-delivering logs across collectors or
+     * sensitivity policies.
+     *
+     * @param telemetry the handle to log through
+     * @param loggerContext the Logback logger context to attach to
+     * @return the installed appender
+     * @throws O11yException {@code ALREADY_SETUP} if another {@code O11yLogbackAppender} already
+     *     owns {@code loggerContext}
+     */
+    public static O11yLogbackAppender install(Telemetry telemetry, LoggerContext loggerContext) {
+        Objects.requireNonNull(telemetry, "telemetry");
+        Objects.requireNonNull(loggerContext, "loggerContext");
+        Logger root = loggerContext.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
         O11yLogbackAppender appender = new O11yLogbackAppender(telemetry);
-        appender.setContext(lc);
-        appender.start();
-        synchronized (CONSOLE_LOCK) {
-            appender.root = root;
-            if (telemetry != null && telemetry.logger().consoleEnabled()) {
-                if (consoleOwners == 0) {
-                    detachedConsoles = detachConsoleAppenders(root);
-                }
-                consoleOwners++;
-                appender.ownsConsole = true;
+        appender.setContext(loggerContext);
+        synchronized (INSTALL_LOCK) {
+            if (CONTEXT_STATES.containsKey(loggerContext)) {
+                throw new O11yException(
+                        O11yException.ErrorCode.ALREADY_SETUP,
+                        "O11yLogbackAppender is already installed on this Logback LoggerContext; close the "
+                                + "existing installation, supply an isolated LoggerContext, or set "
+                                + "libo11y.install-logback-appender=false on secondary contexts");
             }
+            appender.start();
+            boolean detachConsole = telemetry.logger().consoleEnabled();
+            List<Appender<ILoggingEvent>> detached = detachConsole ? detachConsoleAppenders(root) : List.of();
+            appender.ownerContext = loggerContext;
+            appender.root = root;
+            CONTEXT_STATES.put(loggerContext, new ContextState(appender, detached, detachConsole));
             root.addAppender(appender);
+            INSTALLED.add(appender);
         }
-        INSTALLED.add(appender);
         return appender;
     }
 
-    /** Closes every appender {@link #install(Telemetry)} returned that is still installed. */
+    /** Closes every appender {@link #install(Telemetry)} or {@link #install(Telemetry, LoggerContext)} returned that is still installed. */
     public static void uninstall() {
         for (O11yLogbackAppender appender : List.copyOf(INSTALLED)) {
             appender.close();
@@ -119,24 +164,28 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
     }
 
     /**
-     * Detaches this appender from the root logger and stops it. Closing the last installation that
-     * detached the console appenders reattaches them. Closing twice does nothing.
+     * Detaches this appender from its {@link LoggerContext}'s root logger, restores any console
+     * appenders it detached, and stops it. Closing twice does nothing.
      */
+    @SuppressWarnings("ReferenceEquality")
     @Override
     public void close() {
-        synchronized (CONSOLE_LOCK) {
-            if (root == null) {
+        synchronized (INSTALL_LOCK) {
+            if (root == null || ownerContext == null) {
                 return;
             }
             root.detachAppender(this);
-            if (ownsConsole && --consoleOwners == 0) {
-                for (Appender<ILoggingEvent> console : detachedConsoles) {
-                    root.addAppender(console);
+            ContextState state = CONTEXT_STATES.get(ownerContext);
+            if (state != null && state.owner == this) {
+                CONTEXT_STATES.remove(ownerContext);
+                if (state.ownsConsole) {
+                    for (Appender<ILoggingEvent> console : state.detachedConsoles) {
+                        root.addAppender(console);
+                    }
                 }
-                detachedConsoles = List.of();
             }
-            ownsConsole = false;
             root = null;
+            ownerContext = null;
         }
         INSTALLED.remove(this);
         stop();
@@ -174,7 +223,7 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
         if (event.getLoggerName() != null && !event.getLoggerName().isEmpty()) {
             attrs.put("logger.name", event.getLoggerName());
         }
-        Map<String, String> mdc = event.getMDCPropertyMap();
+        Map<String, String> mdc = readMdc(event);
         if (mdc != null && !mdc.isEmpty()) {
             attrs.putAll(mdc);
         }
@@ -215,6 +264,17 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
         telemetry
                 .logger()
                 .emit(Context.current(), event.getInstant(), severity, formatMessage(event), null, attrs, true);
+    }
+
+    private static @Nullable Map<String, String> readMdc(ILoggingEvent event) {
+        try {
+            return event.getMDCPropertyMap();
+        } catch (NullPointerException ignored) {
+            // Isolated LoggerContext instances created without setMDCAdapter(...) throw NPE inside
+            // Logback's LoggingEvent.getMDCPropertyMap(); treat their MDC as empty rather than
+            // dropping the log event.
+            return null;
+        }
     }
 
     /**

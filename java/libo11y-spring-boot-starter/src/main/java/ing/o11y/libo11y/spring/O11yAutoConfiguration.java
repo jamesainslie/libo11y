@@ -71,6 +71,7 @@ import javax.sql.DataSource;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.BeansException;
+import org.springframework.beans.factory.BeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
@@ -101,6 +102,7 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
 import org.springframework.core.io.ResourceLoader;
+import org.springframework.util.ClassUtils;
 import org.springframework.util.ResourceUtils;
 
 /**
@@ -546,7 +548,8 @@ public class O11yAutoConfiguration {
             ObjectProvider<ContextPropagators> propagatorsProvider,
             PolicyFronts fronts,
             ExportObservers observers,
-            Environment env) {
+            Environment env,
+            BeanFactory beanFactory) {
         OpenTelemetryProperties otelProps =
                 bind(env, "management.opentelemetry", OpenTelemetryProperties.class, OpenTelemetryProperties::new);
         boolean disabled = !otelProps.isEnabled();
@@ -596,6 +599,7 @@ public class O11yAutoConfiguration {
                 .metricFailures(observers.metrics())
                 .logFailures(observers.logs())
                 .installLogbackAppender(props.isInstallLogbackAppender())
+                .logbackLoggerContext(props.isInstallLogbackAppender() ? LogbackContextLookup.find(beanFactory) : null)
                 .onShutdownReport(report -> {
                     if (!report.isOk()) {
                         slf4j.warn("libo11y telemetry shutdown incomplete: {}", report);
@@ -827,6 +831,27 @@ public class O11yAutoConfiguration {
     static final class PolicyFronts {
         volatile @Nullable SpanProcessor spanFront;
         volatile @Nullable LogRecordProcessor logFront;
+    }
+
+    /** Lazy lookup for an isolated Logback {@code LoggerContext} bean without hard-depending on Logback. */
+    private static final class LogbackContextLookup {
+        private static final boolean LOGBACK_PRESENT = ClassUtils.isPresent(
+                "ch.qos.logback.classic.LoggerContext", O11yAutoConfiguration.class.getClassLoader());
+
+        static @Nullable Object find(BeanFactory beanFactory) {
+            if (!LOGBACK_PRESENT) {
+                return null;
+            }
+            return Delegate.find(beanFactory);
+        }
+
+        private static final class Delegate {
+            static @Nullable Object find(BeanFactory beanFactory) {
+                return beanFactory
+                        .getBeanProvider(ch.qos.logback.classic.LoggerContext.class)
+                        .getIfUnique();
+            }
+        }
     }
 
     @SuppressWarnings("deprecation")

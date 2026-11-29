@@ -281,6 +281,7 @@ public final class O11y {
         private final boolean disabled;
         private final boolean runCanary;
         private final boolean installLogbackAppender;
+        private final @Nullable Object logbackLoggerContext;
         private final Map<String, Object> effectiveConfig;
         private final @Nullable Consumer<ShutdownReport> onShutdownReport;
 
@@ -299,6 +300,7 @@ public final class O11y {
             this.disabled = b.disabled;
             this.runCanary = b.runCanary;
             this.installLogbackAppender = b.installLogbackAppender;
+            this.logbackLoggerContext = b.logbackLoggerContext;
             this.effectiveConfig = Collections.unmodifiableMap(new LinkedHashMap<>(b.effectiveConfig));
             this.onShutdownReport = b.onShutdownReport;
         }
@@ -328,6 +330,7 @@ public final class O11y {
             private boolean disabled;
             private boolean runCanary = true;
             private boolean installLogbackAppender;
+            private @Nullable Object logbackLoggerContext;
             private final Map<String, Object> effectiveConfig = new LinkedHashMap<>();
             private @Nullable Consumer<ShutdownReport> onShutdownReport;
 
@@ -495,6 +498,20 @@ public final class O11y {
             }
 
             /**
+             * Sets an isolated Logback {@code LoggerContext} to attach {@link O11yLogbackAppender}
+             * to when {@link #installLogbackAppender(boolean)} is {@code true}. When {@code null},
+             * the default SLF4J Logback context is used.
+             *
+             * @param logbackLoggerContext a {@code ch.qos.logback.classic.LoggerContext}, or
+             *     {@code null}
+             * @return this builder
+             */
+            public Builder logbackLoggerContext(@Nullable Object logbackLoggerContext) {
+                this.logbackLoggerContext = logbackLoggerContext;
+                return this;
+            }
+
+            /**
              * Sets the effective configuration map reported by {@link Telemetry#effectiveConfig()}
              * and the startup canary.
              *
@@ -649,7 +666,7 @@ public final class O11y {
                 attachment.onShutdownReport));
 
         if (attachment.installLogbackAppender) {
-            Runnable detach = LogbackInstaller.install(telemetry);
+            Runnable detach = LogbackInstaller.install(telemetry, attachment.logbackLoggerContext);
             if (detach != null) {
                 telemetry.setBeforeShutdown(detach);
             }
@@ -768,16 +785,26 @@ public final class O11y {
             }
         }
 
-        static @Nullable Runnable install(Telemetry telemetry) {
+        static @Nullable Runnable install(Telemetry telemetry, @Nullable Object loggerContext) {
             if (!AVAILABLE) {
                 return null;
             }
-            return Delegate.install(telemetry);
+            return Delegate.install(telemetry, loggerContext);
         }
 
         private static final class Delegate {
-            static @Nullable Runnable install(Telemetry telemetry) {
-                O11yLogbackAppender appender = O11yLogbackAppender.install(telemetry);
+            static @Nullable Runnable install(Telemetry telemetry, @Nullable Object loggerContext) {
+                O11yLogbackAppender appender;
+                if (loggerContext == null) {
+                    appender = O11yLogbackAppender.install(telemetry);
+                } else if (loggerContext instanceof ch.qos.logback.classic.LoggerContext lc) {
+                    appender = O11yLogbackAppender.install(telemetry, lc);
+                } else {
+                    throw new O11yException(
+                            O11yException.ErrorCode.INVALID_OPTION,
+                            "logbackLoggerContext must be a ch.qos.logback.classic.LoggerContext, got "
+                                    + loggerContext.getClass().getName());
+                }
                 return appender == null ? null : appender::close;
             }
         }

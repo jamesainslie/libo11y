@@ -23,8 +23,14 @@ public final class O11yFailureAnalyzer extends AbstractFailureAnalyzer<O11yExcep
                 "Validate your application attribute registry YAML with 'libo11y registry check <path>'.";
             case CANARY_REJECTED ->
                 "Check that the configured log sink accepts startup events; see the underlying exception for details.";
-            case ALREADY_SETUP ->
-                "Only one process-global libo11y handle can be active per JVM; use O11y.init or Spring Boot's attached Telemetry.";
+            case ALREADY_SETUP -> {
+                String msg = cause.getMessage();
+                if (msg != null && msg.contains("O11yLogbackAppender")) {
+                    yield "Close the existing O11yLogbackAppender, provide an isolated Logback LoggerContext bean per "
+                            + "application context, or set 'libo11y.install-logback-appender=false' on secondary contexts.";
+                }
+                yield "Only one process-global libo11y handle can be active per JVM; use O11y.init or Spring Boot's attached Telemetry.";
+            }
             case UNSUPPORTED_PROTOCOL ->
                 "Set OTEL_EXPORTER_OTLP_PROTOCOL and OTEL_EXPORTER_OTLP_*_PROTOCOL to a supported OTLP value (http/protobuf or grpc).";
             case EXPORTER ->
