@@ -59,6 +59,35 @@ using (var span = source.StartActivity("startup"))
 
 Use `O11y.Init(options)` for non-global handles in tests and dependency injection.
 
+### Detached jobs
+
+Capture the carrier while the enqueue activity is active, then store the text
+alongside the job. This example uses the activity source and telemetry handle
+from the quick start.
+
+```csharp
+string carrierText;
+using (source.StartActivity("receipt.enqueue"))
+{
+    carrierText = Detached.Capture(telemetry).MarshalText();
+}
+```
+
+Read the carrier text in the worker. The job starts a new trace with a link to
+the captured activity. An empty carrier starts an unlinked trace. Carrier
+baggage overrides matching worker keys for the lifetime of the scope.
+
+```csharp
+var carrier = Detached.Carrier.UnmarshalText(carrierText);
+using var job = Detached.StartLinked(carrier, "receipt.send", source, telemetry);
+job.Activity?.SetTag("job.kind", "receipt");
+telemetry.Logger.LogInformation("Sending receipt");
+```
+
+Dispose the scope in the async flow that started the job, including when
+`job.Activity` is null. If upgrading from 0.1.0, read the span from the scope's
+`Activity` property and keep the scope in the `using` declaration.
+
 ### Graceful shutdown on signals
 
 ```csharp

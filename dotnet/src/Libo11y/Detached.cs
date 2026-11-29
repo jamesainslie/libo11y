@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using OpenTelemetry;
+using OpenTelemetry.Context;
 using OpenTelemetry.Context.Propagation;
 
 namespace Libo11y;
@@ -18,6 +19,7 @@ public static class Detached
     private const string TraceParent = "traceparent";
     private const string TraceState = "tracestate";
     private const string BaggageHeader = "baggage";
+    private const string BaggageSlot = "otel.baggage";
     private const int MaxBaggageBytes = 8192;
     private const int MaxBaggageMembers = 64;
     private static readonly string[] HeaderNames = [BaggageHeader, TraceParent, TraceState];
@@ -263,7 +265,12 @@ public static class Detached
     public static Baggage RestoreBaggage(Carrier carrier, Telemetry? telemetry = null) =>
         Extract(carrier, telemetry).Baggage;
 
-    public static Activity? StartLinked(
+    /// <summary>
+    /// Starts a root activity with a link if the carrier contains an origin. Carrier baggage
+    /// overrides matching worker keys. Dispose the scope in the same async flow to restore the
+    /// worker's context, even if the source did not create an activity.
+    /// </summary>
+    public static LinkedScope StartLinked(
         Carrier carrier,
         string spanName,
         ActivitySource source,
@@ -277,10 +284,64 @@ public static class Detached
             ? [new ActivityLink(extracted.ActivityContext)]
             : null;
 
-        // Restore baggage from carrier onto current async flow
-        Baggage.Current = extracted.Baggage;
+        var previousActivity = Activity.Current;
+        var baggage = Baggage.Current.SetBaggage(extracted.Baggage.GetBaggage().Select(
+            item => new KeyValuePair<string, string?>(item.Key, item.Value)));
+        var previousBaggageHolder = RuntimeContext.GetValue(BaggageSlot);
+        Activity? activity = null;
+        try
+        {
+            // OpenTelemetry mutates the current holder, which other async flows can share.
+            RuntimeContext.SetValue(BaggageSlot, null);
+            Baggage.Current = baggage;
+            Activity.Current = null;
+            activity = source.CreateActivity(spanName, kind, parentContext: default, tags: tags, links: links);
+            activity?.Start();
+            return new LinkedScope(activity, previousActivity, previousBaggageHolder);
+        }
+        catch
+        {
+            EndScope(activity, previousActivity, previousBaggageHolder);
+            throw;
+        }
+    }
 
-        // Start a brand-new root span (parentContext = default) linked to the captured span
-        return source.StartActivity(spanName, kind, parentContext: default, tags: tags, links: links);
+    private static void EndScope(Activity? activity, Activity? previousActivity, object? previousBaggageHolder)
+    {
+        try
+        {
+            activity?.Dispose();
+        }
+        finally
+        {
+            RuntimeContext.SetValue(BaggageSlot, previousBaggageHolder);
+            Activity.Current = previousActivity;
+        }
+    }
+
+    /// <summary>Owns the ambient context for a detached job.</summary>
+    public sealed class LinkedScope : IDisposable
+    {
+        private readonly Activity? _previousActivity;
+        private readonly object? _previousBaggageHolder;
+        private bool _disposed;
+
+        internal LinkedScope(Activity? activity, Activity? previousActivity, object? previousBaggageHolder)
+        {
+            Activity = activity;
+            _previousActivity = previousActivity;
+            _previousBaggageHolder = previousBaggageHolder;
+        }
+
+        /// <summary>The job activity, or null if the source did not create one.</summary>
+        public Activity? Activity { get; }
+
+        /// <summary>Ends the job activity and restores the worker's context.</summary>
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            EndScope(Activity, _previousActivity, _previousBaggageHolder);
+        }
     }
 }

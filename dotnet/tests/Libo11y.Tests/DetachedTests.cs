@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using OpenTelemetry;
 using OpenTelemetry.Context.Propagation;
 using Xunit;
 
@@ -105,6 +106,132 @@ public sealed class DetachedTests
         {
             Activity.Current = previous;
         }
+    }
+
+    [Fact]
+    public void StartLinked_CreatesANewTraceAndRestoresTheWorkerActivity()
+    {
+        using var source = new ActivitySource("detached-root-test");
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(source, candidate),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var worker = source.StartActivity("worker")!;
+        var carrier = Detached.Carrier.UnmarshalText($"traceparent={Traceparent}&tracestate=vendor%3Dqueue");
+
+        using (Detached.StartLinked(carrier, "job", source, kind: ActivityKind.Internal, tags: [new("job.kind", "receipt")]))
+        {
+            var job = Assert.IsType<Activity>(Activity.Current);
+            Assert.NotEqual(worker.TraceId, job.TraceId);
+            Assert.Null(job.Parent);
+            Assert.Null(job.ParentId);
+            Assert.Equal(ActivityKind.Internal, job.Kind);
+            Assert.Equal("receipt", job.GetTagItem("job.kind"));
+            var link = Assert.Single(job.Links).Context;
+            Assert.Equal("4bf92f3577b34da6a3ce929d0e0e4736", link.TraceId.ToHexString());
+            Assert.Equal("00f067aa0ba902b7", link.SpanId.ToHexString());
+            Assert.Equal("vendor=queue", link.TraceState);
+            Assert.True(link.IsRemote);
+            Assert.NotEqual(link.TraceId, job.TraceId);
+        }
+
+        Assert.Same(worker, Activity.Current);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartLinked_ScopesMergedBaggageWhenNoActivityIsCreated(bool hasListener)
+    {
+        using var source = new ActivitySource("detached-unrecorded-test");
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => hasListener && ReferenceEquals(source, candidate),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.None,
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var worker = new Activity("worker").Start();
+        var previousBaggage = Baggage.Current;
+        var workerBaggage = Baggage.Create(new Dictionary<string, string>
+        {
+            ["tenant"] = "worker",
+            ["worker"] = "west",
+        });
+        Baggage.Current = workerBaggage;
+        var carrier = Detached.Carrier.UnmarshalText($"traceparent={Traceparent}&baggage=tenant%3Dqueue%2Cregion%3Deast");
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var job = RunJobAsync();
+            var activityWhileJobIsOpen = Activity.Current;
+            var baggageWhileJobIsOpen = Baggage.Current;
+            resume.SetResult();
+            await job;
+
+            Assert.Same(worker, activityWhileJobIsOpen);
+            Assert.Equal(workerBaggage, baggageWhileJobIsOpen);
+            Assert.Same(worker, Activity.Current);
+            Assert.Equal(workerBaggage, Baggage.Current);
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
+
+        async Task RunJobAsync()
+        {
+            var failure = new InvalidOperationException("job failed");
+            try
+            {
+                using var scope = Detached.StartLinked(carrier, "job", source);
+                await resume.Task;
+                Assert.Null(scope.Activity);
+                Assert.Null(Activity.Current);
+                Assert.Equal("queue", Baggage.Current.GetBaggage("tenant"));
+                Assert.Equal("east", Baggage.Current.GetBaggage("region"));
+                Assert.Equal("west", Baggage.Current.GetBaggage("worker"));
+                Baggage.SetBaggage("job-only", "value");
+                throw failure;
+            }
+            catch (InvalidOperationException ex) when (ReferenceEquals(failure, ex))
+            {
+                Assert.Same(worker, Activity.Current);
+                Assert.Equal(workerBaggage, Baggage.Current);
+            }
+        }
+    }
+
+    [Fact]
+    public void StartLinked_StopsTheJobActivityIfAStartListenerThrows()
+    {
+        using var source = new ActivitySource("detached-start-failure-test");
+        var failure = new InvalidOperationException("start listener failed");
+        Activity? started = null;
+        Activity? stopped = null;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(source, candidate),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStarted = activity =>
+            {
+                started = activity;
+                throw failure;
+            },
+            ActivityStopped = activity => stopped = activity,
+        };
+        ActivitySource.AddActivityListener(listener);
+        using var worker = new Activity("worker").Start();
+        var previousBaggage = Baggage.Current;
+        var carrier = Detached.Carrier.UnmarshalText($"traceparent={Traceparent}&baggage=tenant%3Dqueue");
+
+        var thrown = Assert.Throws<InvalidOperationException>(() => Detached.StartLinked(carrier, "job", source));
+
+        Assert.Same(failure, thrown);
+        Assert.Same(worker, Activity.Current);
+        Assert.Equal(previousBaggage, Baggage.Current);
+        Assert.Same(Assert.IsType<Activity>(started), stopped);
     }
 
     private static Telemetry InitWithBaggage(string baggage) => O11y.Init(new O11yOptions
