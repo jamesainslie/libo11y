@@ -1574,3 +1574,59 @@ def test_connect_close_failure_preserves_active_handler_error_and_combines_repea
         )
         sync_ic.intercept_unary_sync(_unary_handler, StringValue(value="ok"), bctx)
         assert seen_baggage == {"a": "1", "b": "2"}
+
+
+def test_connect_client_stream_close_failure_preserves_active_connect_error() -> None:
+    from connectrpc.request import Headers as ConnectHeaders
+
+    closed: list[str] = []
+
+    class _SyncClientErrStream:
+        def __iter__(self) -> _SyncClientErrStream:
+            return self
+
+        def __next__(self) -> StringValue:
+            raise ConnectError(Code.INTERNAL, "real sync rpc failure")
+
+        def close(self) -> None:
+            closed.append("sync")
+            raise RuntimeError("sync cleanup close boom")
+
+    class _AsyncClientErrStream:
+        def __aiter__(self) -> _AsyncClientErrStream:
+            return self
+
+        async def __anext__(self) -> StringValue:
+            raise ConnectError(Code.INTERNAL, "real async rpc failure")
+
+        async def aclose(self) -> None:
+            closed.append("async")
+            raise RuntimeError("async cleanup close boom")
+
+    with start_recorder(service_name="connect-client-close-err") as rec:
+        sync_ic = instrument.sync_client_interceptor(telemetry=rec.telemetry)
+        async_ic = instrument.client_interceptor(telemetry=rec.telemetry)
+
+        sctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        sstream = sync_ic.intercept_server_stream_sync(
+            lambda _r, _c: _SyncClientErrStream(), StringValue(value="x"), sctx
+        )
+        with pytest.raises(ConnectError) as s_exc:
+            next(sstream)
+        assert s_exc.value.code is Code.INTERNAL
+
+        async def _run_async() -> None:
+            actx: RPCContext = RequestContext(
+                method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+            )
+            astream = async_ic.intercept_server_stream(
+                lambda _r, _c: _AsyncClientErrStream(), StringValue(value="x"), actx
+            )
+            with pytest.raises(ConnectError) as a_exc:
+                await anext(astream)
+            assert a_exc.value.code is Code.INTERNAL
+
+        asyncio.run(_run_async())
+        assert closed == ["sync", "async"]

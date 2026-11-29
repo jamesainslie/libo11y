@@ -1847,8 +1847,6 @@ def test_httpx_sync_and_async_stream_close_error_marks_span_error() -> None:
 def test_cross_origin_redirect_does_not_forward_egress_rejected_baggage() -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    import requests.adapters
-
     httpx_seen: list[tuple[str, dict[str, str]]] = []
     req_seen: list[tuple[str, dict[str, str]]] = []
 
@@ -1856,7 +1854,8 @@ def test_cross_origin_redirect_does_not_forward_egress_rejected_baggage() -> Non
         return False
 
     with start_recorder(baggage_egress_allow=_deny_all) as rec:
-        # 1. httpx: cross-origin redirect to BOTH instrumented and uninstrumented mounts.
+        # 1. httpx: cross-origin redirect across instrumented mounts strips rejected baggage
+        #    while leaving the caller's Request.headers untouched (exact httpx.Headers instance).
         def _origin_a(req: httpx.Request) -> httpx.Response:
             httpx_seen.append((str(req.url), {k.lower(): v for k, v in req.headers.items()}))
             return httpx.Response(302, headers={"Location": "http://origin-b.test/target"})
@@ -1866,28 +1865,41 @@ def test_cross_origin_redirect_does_not_forward_egress_rejected_baggage() -> Non
             return httpx.Response(200, text="ok")
 
         t_a = o11y_httpx.SyncTransport(httpx.MockTransport(_origin_a), telemetry=rec.telemetry)
-        t_b_inst = o11y_httpx.SyncTransport(httpx.MockTransport(_origin_b), telemetry=rec.telemetry)
-        t_b_raw = httpx.MockTransport(_origin_b)
+        t_b = o11y_httpx.SyncTransport(httpx.MockTransport(_origin_b), telemetry=rec.telemetry)
 
-        for dest_transport in (t_b_inst, t_b_raw):
-            httpx_seen.clear()
-            with httpx.Client(
-                mounts={"http://origin-a.test": t_a, "http://origin-b.test": dest_transport},
-                follow_redirects=True,
-            ) as client:
-                req = httpx.Request(
-                    "GET", "http://origin-a.test/start", headers={"baggage": "private=old"}
-                )
-                resp = client.send(req)
-                assert resp.status_code == 200
-                assert req.headers.get("baggage") == "private=old"
-            assert len(httpx_seen) == 2
-            assert "baggage" not in httpx_seen[0][1]
-            assert "traceparent" in httpx_seen[0][1]
-            assert "baggage" not in httpx_seen[1][1]
-            assert "traceparent" not in httpx_seen[1][1]
+        with httpx.Client(
+            mounts={"http://origin-a.test": t_a, "http://origin-b.test": t_b},
+            follow_redirects=True,
+        ) as client:
+            req = httpx.Request(
+                "GET", "http://origin-a.test/start", headers={"baggage": "private=old"}
+            )
+            orig_hdrs = req.headers
+            resp = client.send(req)
+            assert resp.status_code == 200
+            assert req.headers is orig_hdrs
+            assert type(req.headers) is httpx.Headers
+            assert req.headers.get("baggage") == "private=old"
+        assert len(httpx_seen) == 2
+        assert "baggage" not in httpx_seen[0][1]
+        assert "traceparent" in httpx_seen[0][1]
+        assert "baggage" not in httpx_seen[1][1]
+        assert "traceparent" not in httpx_seen[1][1]
 
-        # 2. requests: cross-origin redirect to instrumented and uninstrumented adapters.
+        # Direct SyncTransport.handle_request() on a 302 never mutates req.headers.
+        direct_req = httpx.Request(
+            "GET",
+            "http://origin-a.test/start",
+            headers={"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
+        )
+        direct_orig = direct_req.headers
+        direct_resp = t_a.handle_request(direct_req)
+        assert direct_resp.status_code == 302
+        assert direct_req.headers is direct_orig
+        assert type(direct_req.headers) is httpx.Headers
+
+        # 2. requests: cross-origin redirect across instrumented adapters strips rejected baggage
+        #    while never patching prep.copy or mutating prep.headers.
         dest_port = 0
 
         class _H(BaseHTTPRequestHandler):
@@ -1916,35 +1928,43 @@ def test_cross_origin_redirect_does_not_forward_egress_rejected_baggage() -> Non
         th1.start()
         th2.start()
         try:
-            for dest_adapter in (
-                o11y_requests.HTTPAdapter(telemetry=rec.telemetry),
-                requests.adapters.HTTPAdapter(),
-            ):
-                req_seen.clear()
-                sess = requests.Session()
-                sess.mount(
-                    f"http://127.0.0.1:{port1}/",
-                    o11y_requests.HTTPAdapter(telemetry=rec.telemetry),
-                )
-                sess.mount(f"http://127.0.0.1:{dest_port}/", dest_adapter)
-                try:
-                    prep = sess.prepare_request(
-                        requests.Request(
-                            "GET",
-                            f"http://127.0.0.1:{port1}/start",
-                            headers={"baggage": "private=old"},
-                        )
+            sess = requests.Session()
+            adapter_a = o11y_requests.HTTPAdapter(telemetry=rec.telemetry)
+            adapter_b = o11y_requests.HTTPAdapter(telemetry=rec.telemetry)
+            sess.mount(f"http://127.0.0.1:{port1}/", adapter_a)
+            sess.mount(f"http://127.0.0.1:{dest_port}/", adapter_b)
+            try:
+                prep = sess.prepare_request(
+                    requests.Request(
+                        "GET",
+                        f"http://127.0.0.1:{port1}/start",
+                        headers={"baggage": "private=old"},
                     )
-                    resp = sess.send(prep, allow_redirects=True)
-                    assert resp.status_code == 200
-                    assert prep.headers.get("baggage") == "private=old"
-                finally:
-                    sess.close()
-                assert [p for p, _ in req_seen] == ["/start", "/target"]
-                assert "baggage" not in req_seen[0][1]
-                assert "traceparent" in req_seen[0][1]
-                assert "baggage" not in req_seen[1][1]
-                assert "traceparent" not in req_seen[1][1]
+                )
+                resp = sess.send(prep, allow_redirects=True)
+                assert resp.status_code == 200
+                assert prep.headers.get("baggage") == "private=old"
+                assert "copy" not in prep.__dict__
+
+                # Direct adapter.send() on a 302 does not patch prep.copy().
+                direct_prep = sess.prepare_request(
+                    requests.Request(
+                        "GET",
+                        f"http://127.0.0.1:{port1}/start",
+                        headers={"baggage": "private=old"},
+                    )
+                )
+                direct_r = adapter_a.send(direct_prep)
+                assert direct_r.status_code == 302
+                assert "copy" not in direct_prep.__dict__
+                assert direct_prep.copy().headers.get("baggage") == "private=old"
+            finally:
+                sess.close()
+            assert [p for p, _ in req_seen[:2]] == ["/start", "/target"]
+            assert "baggage" not in req_seen[0][1]
+            assert "traceparent" in req_seen[0][1]
+            assert "baggage" not in req_seen[1][1]
+            assert "traceparent" not in req_seen[1][1]
         finally:
             s1.shutdown()
             s1.server_close()
@@ -1952,6 +1972,69 @@ def test_cross_origin_redirect_does_not_forward_egress_rejected_baggage() -> Non
             s2.server_close()
             th1.join(timeout=2.0)
             th2.join(timeout=2.0)
+
+
+def test_abandoned_partial_http_streams_end_spans_on_gc() -> None:
+    import gc
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _TwoChunksSync(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"chunk1"
+            yield b"chunk2"
+
+    class _TwoChunksHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"chunk1chunk2"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _TwoChunksHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with start_recorder() as rec:
+            # 1. httpx: partial iter_bytes abandoned without close() still ends span on GC.
+            t = o11y_httpx.SyncTransport(
+                httpx.MockTransport(lambda _r: httpx.Response(200, stream=_TwoChunksSync())),
+                telemetry=rec.telemetry,
+            )
+            with httpx.Client(transport=t) as client:
+
+                def _abandon_httpx() -> None:
+                    r = client.send(client.build_request("GET", "https://api.local/a"), stream=True)
+                    it = r.iter_bytes()
+                    assert next(it) == b"chunk1"
+
+                _abandon_httpx()
+                gc.collect()
+            assert len(_client_spans(rec)) == 1
+
+            # 2. requests: partial iter_content abandoned without close() still ends span on GC.
+            sess = requests.Session()
+            o11y_requests.mount(sess, telemetry=rec.telemetry)
+            try:
+
+                def _abandon_requests() -> None:
+                    r = sess.get(f"http://127.0.0.1:{port}/b", stream=True)
+                    it = r.iter_content(chunk_size=6)
+                    assert next(it) == b"chunk1"
+
+                _abandon_requests()
+                gc.collect()
+            finally:
+                sess.close()
+            assert len(_client_spans(rec)) == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2.0)
 
 
 async def test_httpx_concurrent_sends_do_not_share_headers_and_preserve_raw_casing_order() -> None:

@@ -13,6 +13,7 @@ from opentelemetry import metrics, trace
 from opentelemetry.metrics import CallbackOptions, Histogram, Meter, MeterProvider, Observation
 from opentelemetry.trace import SpanKind, StatusCode, Tracer
 
+from libo11y._internal.error_guard import ErrorGuard
 from libo11y._internal.http_common import error_type_for_exception
 from libo11y._internal.metrics_bridge import is_global_meter_provider
 from libo11y._internal.sqltext import (
@@ -97,28 +98,6 @@ def _db_error_type(exc: BaseException) -> str:
     return error_type_for_exception(exc)
 
 
-class _CaptureBaseError:
-    """Capture any Exception or BaseException without using except BaseException."""
-
-    __slots__ = ("error",)
-
-    def __init__(self) -> None:
-        self.error: BaseException | None = None
-
-    def __enter__(self) -> _CaptureBaseError:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        del exc_type, tb
-        if exc is not None:
-            self.error = exc
-
-
 class _Instrumenter:
     def __init__(
         self,
@@ -187,7 +166,7 @@ class _Instrumenter:
     ) -> Any:
         has_parent = trace.get_current_span().get_span_context().is_valid
         start_ns = time.perf_counter_ns()
-        guard = _CaptureBaseError()
+        guard = ErrorGuard()
         if not has_parent:
             try:
                 with guard:

@@ -207,3 +207,30 @@ def test_sync_signal_delivery_wakes_without_deadlocking() -> None:
         "assert called == ['before']\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True, timeout=10)
+
+
+def test_async_signal_delivery_via_loop_signal_handler_restores_prior_handler() -> None:
+    import subprocess
+    import sys
+
+    if not hasattr(signal, "SIGUSR1"):
+        pytest.skip("SIGUSR1 not available")
+
+    script = (
+        "import asyncio, os, signal\n"
+        "import libo11y\n"
+        "def prior(signum, frame): pass\n"
+        "signal.signal(signal.SIGUSR1, prior)\n"
+        "async def main():\n"
+        "    tel = libo11y.init(\n"
+        "        env=libo11y.HERMETIC, service_name='asig-test', environment='test',\n"
+        "        console_enabled=False, runtime_metrics=False,\n"
+        "    )\n"
+        "    loop = asyncio.get_running_loop()\n"
+        "    loop.call_later(0.03, os.kill, os.getpid(), signal.SIGUSR1)\n"
+        "    report = await libo11y.ashutdown_on_signals(tel, signals=(signal.SIGUSR1,))\n"
+        "    assert report.ok\n"
+        "    assert signal.getsignal(signal.SIGUSR1) is prior\n"
+        "asyncio.run(main())\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=10)

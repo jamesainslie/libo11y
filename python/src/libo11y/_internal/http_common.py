@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequenc
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit, urlunsplit
 
 from opentelemetry import metrics, trace
@@ -28,6 +28,7 @@ from opentelemetry.trace import (
 )
 from opentelemetry.util.types import AttributeValue
 
+from libo11y._internal.error_guard import ErrorGuard
 from libo11y._internal.logging_handler import default_error_handler
 from libo11y._internal.propagators import egress_cleared_fields, get_global_propagator
 from libo11y.record import Record
@@ -562,19 +563,11 @@ def strip_headers(propagator: TextMapPropagator, headers: MutableMapping[str, st
     strip_header_names(set(propagator.fields) | egress_cleared_fields(propagator), headers)
 
 
-def redirect_strip_fields(
-    propagator: TextMapPropagator,
-    *,
-    cross_origin: bool,
-    allow_prop: bool,
-) -> frozenset[str]:
-    """Return lowercased propagation header names that must be stripped on a redirect copy."""
+def strip_egress_cleared(propagator: TextMapPropagator, headers: MutableMapping[str, str]) -> None:
+    """Remove headers explicitly cleared by the baggage egress filter (if any)."""
     cleared = egress_cleared_fields(propagator)
-    if cross_origin:
-        return frozenset({f.lower() for f in propagator.fields} | cleared)
-    if allow_prop and cleared:
-        return cleared
-    return frozenset()
+    if cleared:
+        strip_header_names(cleared, headers)
 
 
 # ---------------------------------------------------------------- server requests
@@ -704,9 +697,9 @@ class ServerExchange:
         if self.error is None:
             self.error = error
 
-    def capture_error(self) -> _CaptureServerError:
+    def capture_error(self) -> ErrorGuard:
         """Context manager recording any raised Exception or BaseException without swallowing it."""
-        return _CaptureServerError(self)
+        return ErrorGuard(self.fail)
 
     def chosen_route(self, detect: Callable[[], str | None]) -> str | None:
         """Return the route set with set_route, or else the one detect finds."""
@@ -777,26 +770,6 @@ class ServerExchange:
             span.end()
 
 
-class _CaptureServerError:
-    __slots__ = ("_exchange",)
-
-    def __init__(self, exchange: ServerExchange) -> None:
-        self._exchange = exchange
-
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        del exc_type, tb
-        if exc is not None:
-            self._exchange.fail(exc)
-
-
 # ---------------------------------------------------------------- client requests
 
 
@@ -831,64 +804,6 @@ def should_propagate[T](propagate_fn: Callable[[T], bool] | None, destination: T
             RuntimeError(f"propagate_fn raised {type(exc).__name__}, the trace context is not sent")
         )
         return False
-
-
-type HeaderSnapshot = dict[str, list[tuple[str, str]]]
-
-
-def _snapshot_headers(headers: Mapping[str, str]) -> HeaderSnapshot:
-    """Capture all header (name, value) pairs per lowercased name, preserving repeated lines."""
-    snap: HeaderSnapshot = {}
-    multi_fn: object = getattr(headers, "multi_items", None)
-    if callable(multi_fn):
-        for k, v in cast(Iterable[tuple[str, str]], multi_fn()):
-            snap.setdefault(k.lower(), []).append((k, v))
-    else:
-        for k, v in headers.items():
-            snap.setdefault(k.lower(), []).append((k, v))
-    return snap
-
-
-class _RecordingHeaderSetter(Setter[MutableMapping[str, str]]):
-    """OTel Setter that writes to headers and records every lowercased header name written."""
-
-    __slots__ = ("written",)
-
-    def __init__(self) -> None:
-        self.written: set[str] = set()
-
-    def set(self, carrier: MutableMapping[str, str], key: str, value: str) -> None:
-        self.written.add(key.lower())
-        carrier[key] = value
-
-
-def restore_injected_headers(
-    prior: Mapping[str, list[tuple[str, str]]],
-    headers: MutableMapping[str, str],
-) -> None:
-    """Undo only the header writes libo11y performed, preserving repeated caller-set headers."""
-    for low_key, orig_pairs in prior.items():
-        for k in [k for k in headers if k.lower() == low_key]:
-            headers.pop(k, None)
-        if not orig_pairs:
-            continue
-        if len(orig_pairs) == 1:
-            orig_key, orig_val = orig_pairs[0]
-            headers[orig_key] = orig_val
-            continue
-        raw_list: object = getattr(headers, "_list", None)
-        if isinstance(raw_list, list):
-            enc_obj: object = (
-                getattr(headers, "_encoding", None) or getattr(headers, "encoding", None) or "utf-8"
-            )
-            enc = enc_obj if isinstance(enc_obj, str) else "utf-8"
-            raw_items = cast(list[tuple[bytes, bytes, bytes]], raw_list)
-            for orig_key, orig_val in orig_pairs:
-                set_key = orig_key.encode(enc)
-                raw_items.append((set_key, set_key.lower(), orig_val.encode(enc)))
-        else:
-            for orig_key, orig_val in orig_pairs:
-                headers[orig_key] = orig_val
 
 
 class ClientExchange:
@@ -947,20 +862,14 @@ class ClientExchange:
         self.context: Context = trace.set_span_in_context(self.span)
         self._start_ns = time.perf_counter_ns()
 
-    def inject(self, headers: MutableMapping[str, str]) -> HeaderSnapshot:
-        """Inject the client span's trace context and baggage into headers.
+    def inject(self, headers: MutableMapping[str, str]) -> None:
+        """Inject the client span's trace context and baggage into an isolated header copy.
 
         Errors from the propagator or a user predicate are reported by class
-        only and never abort the outbound request. Returns a snapshot mapping
-        each header written or mutated during injection (lowercased) to its
-        prior list of ``(key, value)`` pairs (empty if absent) so callers can
-        restore headers after the send completes without clobbering caller-set
-        or repeated headers.
+        only and never abort the outbound request.
         """
-        before = _snapshot_headers(headers)
-        setter = _RecordingHeaderSetter()
         try:
-            self._instruments.propagator.inject(headers, context=self.context, setter=setter)
+            self._instruments.propagator.inject(headers, context=self.context, setter=HEADER_SETTER)
         except Exception as exc:
             default_error_handler(
                 RuntimeError(
@@ -968,15 +877,14 @@ class ClientExchange:
                     "trace context may be incomplete"
                 )
             )
-        after = _snapshot_headers(headers)
-        changed = setter.written | {
-            low for low in before.keys() | after.keys() if before.get(low) != after.get(low)
-        }
-        return {low: before.get(low, []) for low in changed}
 
     def strip(self, headers: MutableMapping[str, str]) -> None:
-        """Remove every header the propagator injects, such as traceparent and baggage."""
+        """Remove every header the propagator injects or clears, such as traceparent and baggage."""
         strip_headers(self._instruments.propagator, headers)
+
+    def strip_egress_cleared(self, headers: MutableMapping[str, str]) -> None:
+        """Remove headers rejected by the baggage egress filter (if any)."""
+        strip_egress_cleared(self._instruments.propagator, headers)
 
     def observe(self) -> _ObserveClientExchange:
         """Run with span active, finalizing on any Exception or BaseException."""
@@ -1062,29 +970,17 @@ class ClientExchange:
             self.end_span()
 
 
-class BodySpanGuard:
+def BodySpanGuard(exchange: ClientExchange) -> ErrorGuard:  # noqa: N802
     """Record any body-read Exception or BaseException (except GeneratorExit/Stop*Iteration)."""
 
-    __slots__ = ("_exchange",)
+    def _on_error(exc: BaseException) -> None:
+        exchange.fail_body(exc)
+        exchange.end_span()
 
-    def __init__(self, exchange: ClientExchange) -> None:
-        self._exchange = exchange
-
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        del exc_type, tb
-        if exc is not None and not isinstance(
-            exc, (GeneratorExit, StopIteration, StopAsyncIteration)
-        ):
-            self._exchange.fail_body(exc)
-            self._exchange.end_span()
+    return ErrorGuard(
+        _on_error,
+        ignore=(GeneratorExit, StopIteration, StopAsyncIteration),
+    )
 
 
 class _ObserveClientExchange:
