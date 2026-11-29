@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { OtlpBatch } from "../contracts/otlp.ts";
 import type { NewQueueEntry, QueueEntry } from "../contracts/queue.ts";
-import type { DeliveryOptions, SendMode } from "../contracts/transport.ts";
+import type { DeliveryOptions, SendMode, SendResult } from "../contracts/transport.ts";
 import {
   createFakeGate,
   createFakeQueue,
@@ -127,6 +127,24 @@ test("with the gate closed the batch is dropped with no request and no queue wri
   assert.deepEqual(got, { outcome: "dropped" });
   assert.equal(s.transport.requests.length, 0);
   assert.equal(s.queue.entries.size, 0);
+});
+
+test("disabled delivery ignores new and queued batches but can erase the queue", async () => {
+  const s = setupDelivery({ disabled: true, persistFirst: true });
+  await s.queue.put({ ...BATCH, body: "seeded" });
+  try {
+    assert.deepEqual(await s.delivery.deliver(BATCH), { outcome: "dropped" });
+    await s.delivery.drain();
+    assert.deepEqual(s.transport.requests, []);
+    assert.deepEqual(
+      [...s.queue.entries.values()].map((entry) => entry.body),
+      ["seeded"],
+    );
+    await s.delivery.clear();
+    assert.equal(s.queue.entries.size, 0);
+  } finally {
+    await s.delivery.shutdown();
+  }
 });
 
 test("a retry with Retry-After queues the batch for then and arms the timer", async () => {
@@ -402,37 +420,79 @@ test("clear empties the queue and cancels the timer", async () => {
   assert.equal(s.timers.armed.size, 0);
 });
 
-test("clear waits for a running drain round", async () => {
-  const s = setupDelivery();
-  await seed(s.queue, s.advance, ["a"]);
-  let release: () => void = () => {};
-  const slow = {
-    send: async () => {
-      await new Promise<void>((r) => (release = r));
-      return { kind: "retry", reason: "HTTP 503" } as const;
+test("clear aborts a drain and erases its queue while the transport ignores abort", async () => {
+  const queue = createFakeQueue();
+  const log: string[] = [];
+  const held = heldTransport({ kind: "retry", reason: "HTTP 503" });
+  const s = setupDelivery({
+    now: Date.now,
+    queue: recordingQueue(queue, log),
+    transport: {
+      async send(req) {
+        return req.body === "old" ? held.send(req) : { kind: "ok" };
+      },
     },
-  };
-  const d = createDelivery({
-    transport: slow,
-    queue: s.queue,
-    gate: s.gate,
-    isOnline: () => true,
-    setTimer: s.timers.setTimer,
-    clearTimer: s.timers.clearTimer,
   });
-  const draining = d.drain();
-  await settle();
+  await queue.put({ ...BATCH, body: "old" });
+  const draining = s.delivery.drain();
   let cleared = false;
-  const clearing = d.clear().then(() => {
+  await settle();
+  assert.equal(held.aborts.length, 1, "the old batch is on the wire");
+  const erasing = s.delivery.clear().then(() => {
     cleared = true;
   });
-  await settle();
-  assert.equal(cleared, false);
-  release();
-  await Promise.all([draining, clearing]);
-  assert.equal(s.queue.entries.size, 0);
+  try {
+    await settle();
+    assert.equal(cleared, true, "erasure finishes before the transport responds");
+    assert.equal(held.aborts[0]?.aborted, true);
+    assert.equal(queue.entries.size, 0);
+
+    await queue.put({ ...BATCH, body: "new" });
+    const freshDrain = s.delivery.drain();
+    await settle();
+    assert.equal(queue.entries.size, 0, "the fresh drain runs before the old send settles");
+    await freshDrain;
+  } finally {
+    held.release();
+    await Promise.all([draining, erasing]);
+    await s.delivery.shutdown();
+  }
+  assert.deepEqual(log, ["remove 1"], "only the fresh drain mutated the queue after erasure");
   assert.equal(s.timers.armed.size, 0);
-  await d.shutdown();
+});
+
+test("clear waits for a drain's queue mutation before erasing", async () => {
+  const queue = createFakeQueue();
+  let removing = false;
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const s = setupDelivery({
+    now: Date.now,
+    queue: {
+      ...queue,
+      async remove(ids) {
+        removing = true;
+        await held;
+        await queue.remove(ids);
+      },
+    },
+  });
+  await queue.put(BATCH);
+  const draining = s.delivery.drain();
+  await settle();
+  const clearing = s.delivery.clear();
+  try {
+    assert.equal(removing, true);
+    await settle();
+    assert.equal(queue.entries.size, 1, "the removal still holds up erasure");
+  } finally {
+    release();
+    await Promise.all([clearing, draining]);
+    await s.delivery.shutdown();
+  }
+  assert.equal(queue.entries.size, 0);
 });
 
 test("shutdown cancels the timer, stops listening, and leaves entries", async () => {
@@ -492,6 +552,77 @@ test("a retry that settles after revocation cleared the queue does not refill it
   assert.equal(s.queue.entries.size, 0, "nothing is stored after revocation");
   assert.equal(s.timers.armed.size, 0);
   await d.shutdown();
+});
+
+for (const boundary of ["gate closure", "clear"] as const) {
+  test(`a direct retry from before ${boundary} is discarded`, async () => {
+    const transport = heldTransport({ kind: "retry", reason: "HTTP 503" });
+    const s = setupDelivery({ transport });
+    const delivering = s.delivery.deliver(BATCH);
+    assert.equal(transport.aborts.length, 1);
+
+    if (boundary === "clear") {
+      await s.delivery.clear();
+    } else {
+      s.gate.set(false);
+      s.gate.set(true);
+    }
+    transport.release();
+    assert.deepEqual(await delivering, { outcome: "dropped" });
+    assert.equal(s.queue.entries.size, 0);
+    assert.equal(s.timers.armed.size, 0);
+    await s.delivery.shutdown();
+  });
+}
+
+test("a drain retry after a regrant leaves its old round alone", async () => {
+  const queue = createFakeQueue();
+  const log: string[] = [];
+  const transport = heldTransport({ kind: "retry", reason: "HTTP 503" });
+  const s = setupDelivery({ transport, queue: recordingQueue(queue, log), now: Date.now });
+  await queue.put({ ...BATCH, body: "oldest" });
+  await queue.put({ ...BATCH, body: "next" });
+  const draining = s.delivery.drain();
+  await settle();
+  assert.equal(transport.aborts.length, 1);
+
+  s.gate.set(false);
+  const clearing = s.delivery.clear();
+  s.gate.set(true);
+  transport.release();
+  await Promise.all([draining, clearing]);
+  assert.equal(transport.aborts.length, 1);
+  assert.deepEqual(log, []);
+  assert.equal(queue.entries.size, 0);
+  await s.delivery.shutdown();
+});
+
+test("clear discards a persist-first write that has yet to reach the queue", async () => {
+  const queue = createFakeQueue();
+  let finishWrite: () => void = () => {};
+  const write = new Promise<void>((resolve) => (finishWrite = resolve));
+  const s = setupDelivery({
+    persistFirst: true,
+    queue: {
+      ...queue,
+      async put(batch) {
+        await write;
+        return queue.put(batch);
+      },
+    },
+  });
+  const delivering = s.delivery.deliver(BATCH);
+  s.gate.set(false);
+  const clearing = s.delivery.clear();
+  // The old write completes only after clear has had a chance to empty the queue.
+  await settle();
+  s.gate.set(true);
+  finishWrite();
+  await clearing;
+  assert.deepEqual(await delivering, { outcome: "dropped" });
+  assert.deepEqual(s.transport.requests, []);
+  assert.equal(queue.entries.size, 0);
+  await s.delivery.shutdown();
 });
 
 test("a Retry-After of zero still backs off, so a rate-limiting collector is not hammered", async () => {
@@ -576,31 +707,32 @@ test("a hidden page with an empty queue arms no polling timer", async () => {
   assert.equal(s.transport.requests.length, 0);
 });
 
-test("persistFirst keeps nothing when the gate closes while the attempt is on the wire", async () => {
-  const s = setupDelivery();
-  const closing = {
-    send: async () => {
-      s.gate.set(false);
-      return { kind: "retry", reason: "HTTP 503" } as const;
-    },
-  };
-  const d = createDelivery({
-    transport: closing,
-    queue: s.queue,
-    gate: s.gate,
+test("a persist-first retry that settles after regrant leaves the cleared queue alone", async () => {
+  const queue = createFakeQueue();
+  const log: string[] = [];
+  const transport = heldTransport({ kind: "retry", reason: "HTTP 503" });
+  const s = setupDelivery({
+    transport,
+    queue: recordingQueue(queue, log),
     persistFirst: true,
-    isOnline: () => true,
-    setTimer: s.timers.setTimer,
-    clearTimer: s.timers.clearTimer,
   });
-  assert.deepEqual(await d.deliver(BATCH), { outcome: "dropped" });
-  assert.equal(s.queue.entries.size, 0);
-  await d.shutdown();
+  const delivering = s.delivery.deliver(BATCH);
+  await settle();
+  assert.equal(transport.aborts.length, 1);
+  s.gate.set(false);
+  await s.delivery.clear();
+  s.gate.set(true);
+  transport.release();
+  assert.deepEqual(await delivering, { outcome: "dropped" });
+  assert.deepEqual(log, ["put leased"]);
+  assert.equal(queue.entries.size, 0);
+  assert.equal(s.timers.armed.size, 0);
+  await s.delivery.shutdown();
 });
 
 // heldTransport answers no send until release, and records each send's abort signal.
-function heldTransport(): {
-  send: (req: { signal: string; abortSignal?: AbortSignal }) => Promise<{ kind: "ok" }>;
+function heldTransport(result: SendResult = { kind: "ok" }): {
+  send: (req: { signal: string; abortSignal?: AbortSignal }) => Promise<SendResult>;
   readonly aborts: (AbortSignal | undefined)[];
   release(): void;
 } {
@@ -614,7 +746,7 @@ function heldTransport(): {
     async send(req) {
       aborts.push(req.abortSignal);
       await held;
-      return { kind: "ok" };
+      return result;
     },
     release: () => release(),
   };
@@ -654,6 +786,48 @@ test("shutdown with a deadline reports the signals of deliveries still in flight
   t.release();
   await delivered;
   assert.equal(s.queue.entries.size, 0, "nothing is queued after the deadline");
+});
+
+test("a stalled lease reschedule cannot hold shutdown past its deadline", async () => {
+  const queue = createFakeQueue();
+  const held = heldTransport();
+  let rescheduling = false;
+  let release: () => void = () => {};
+  const stalled = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const s = setupDelivery({
+    now: Date.now,
+    transport: held,
+    queue: {
+      ...queue,
+      async reschedule(id, at) {
+        rescheduling = true;
+        await stalled;
+        await queue.reschedule(id, at);
+      },
+    },
+  });
+  await queue.put({ ...BATCH, signal: "logs" });
+  const draining = s.delivery.drain();
+  await settle();
+  assert.equal(held.aborts.length, 1);
+
+  const shutdown = s.delivery.shutdown({ timeoutMillis: 5 });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const overdue = new Promise<"overdue">((resolve) => {
+    timer = setTimeout(() => resolve("overdue"), 30);
+  });
+  try {
+    assert.deepEqual(await Promise.race([shutdown, overdue]), { timedOut: ["logs"] });
+    assert.equal(held.aborts[0]?.aborted, true);
+    assert.equal(rescheduling, true);
+  } finally {
+    clearTimeout(timer);
+    release();
+    held.release();
+    await Promise.all([shutdown, draining]);
+  }
 });
 
 test("a persist-first batch in flight at the deadline stays queued with its lease released", async () => {

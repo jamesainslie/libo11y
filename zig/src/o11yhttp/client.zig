@@ -140,10 +140,14 @@ pub const Client = struct {
         // `Io.Reader.ending`, a shared constant, and draining that writes
         // to read-only memory in a release build (Zig 0.17.1).
         if (response.request.method == .HEAD) return;
+        // Nor has a 1xx, 204 or 304 response, whatever its headers say. A
+        // 304 may carry the Content-Length of the body it does not send,
+        // and reading for it would wait on the open connection.
+        if (isBodyless(response.head.status)) return;
         const response_writer = options.response_writer orelse {
             const reader = response.reader(&.{});
             _ = reader.discardRemaining() catch |err| switch (err) {
-                error.ReadFailed => return response.bodyErr().?,
+                error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
             };
             return;
         };
@@ -161,7 +165,9 @@ pub const Client = struct {
         const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
 
         _ = reader.streamRemaining(response_writer) catch |err| switch (err) {
-            error.ReadFailed => return response.bodyErr().?,
+            // The transport records its own error. A body that does not
+            // decompress fails in the decompressor and records none.
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
             else => |e| return e,
         };
     }
@@ -185,12 +191,47 @@ pub const Client = struct {
         const start_time = Io.Clock.awake.now(self.http_client.io);
         const info = self.startSpan(a, ctx, method, uri);
         var span = info.span;
-        const span_ctx = ctx.withSpan(&span);
+        // Whatever fails from here on, the span ends with that error.
+        const opened = self.open(a, ctx.withSpan(&span), method, uri, options) catch |err| {
+            self.finishError(&span, ctx, info, start_time, err);
+            return err;
+        };
 
-        const orig_extra = try dupeHeaders(a, options.extra_headers);
-        const orig_priv = try dupeHeaders(a, options.privileged_headers);
+        return .{
+            .client = self,
+            .raw = opened.raw,
+            .has_raw = true,
+            .arena = arena_state,
+            .parent_ctx = ctx,
+            .span = span,
+            .info = info,
+            .start_time = start_time,
+            .redirect_behavior = options.redirect_behavior,
+            .orig_extra_headers = opened.extra,
+            .orig_privileged_headers = opened.privileged,
+            .initial_uri = uri,
+        };
+    }
 
-        const header_set = try self.buildHopHeaders(a, span_ctx, uri, orig_extra, orig_priv, true);
+    const Opened = struct {
+        raw: std.http.Client.Request,
+        extra: []const std.http.Header,
+        privileged: []const std.http.Header,
+    };
+
+    /// Copies the caller's headers, builds the first hop's header set and
+    /// opens the underlying request.
+    fn open(
+        self: *const Client,
+        arena: Allocator,
+        span_ctx: o11y.Context,
+        method: std.http.Method,
+        uri: std.Uri,
+        options: std.http.Client.RequestOptions,
+    ) std.http.Client.RequestError!Opened {
+        const orig_extra = try dupeHeaders(arena, options.extra_headers);
+        const orig_priv = try dupeHeaders(arena, options.privileged_headers);
+        const header_set = try self.buildHopHeaders(arena, span_ctx, uri, orig_extra, orig_priv, true);
 
         var patched = options;
         // Handle redirects inside ClientRequest.receiveHead so propagated
@@ -200,24 +241,10 @@ pub const Client = struct {
         patched.extra_headers = header_set.wire_headers;
         patched.privileged_headers = header_set.privileged_headers;
 
-        const raw = self.http_client.request(method, uri, patched) catch |err| {
-            self.finishError(&span, ctx, info, start_time, err);
-            return err;
-        };
-
         return .{
-            .client = self,
-            .raw = raw,
-            .has_raw = true,
-            .arena = arena_state,
-            .parent_ctx = ctx,
-            .span = span,
-            .info = info,
-            .start_time = start_time,
-            .redirect_behavior = options.redirect_behavior,
-            .orig_extra_headers = orig_extra,
-            .orig_privileged_headers = orig_priv,
-            .initial_uri = uri,
+            .raw = try self.http_client.request(method, uri, patched),
+            .extra = orig_extra,
+            .privileged = orig_priv,
         };
     }
 
@@ -451,6 +478,8 @@ pub const ClientRequest = struct {
     /// stripped headers are never restored. `std.http.Client` drops its
     /// privileged headers for good in the same way.
     left_origin: bool = false,
+    /// Whether the last response received is one that never has a body.
+    bodyless: bool = false,
     /// Whether `receiveHead` ends the span. `Client.fetch` clears it and
     /// ends the span after it has read the body.
     finish_on_head: bool = true,
@@ -500,6 +529,7 @@ pub const ClientRequest = struct {
             // HEAD, and a 304, ends at its header block and is returned
             // as it is, never followed as a redirect.
             const final = self.raw.method == .HEAD or head.status == .not_modified;
+            self.bodyless = self.raw.method != .HEAD and isBodyless(head.status);
             if (!final and head.status.class() == .redirect and self.redirect_behavior != .unhandled) {
                 if (self.redirect_behavior == .not_allowed) {
                     const body_r = resp.reader(&.{});
@@ -553,6 +583,16 @@ pub const ClientRequest = struct {
 
                 const a = self.arena.allocator();
                 if (!common.sameOrigin(a, self.initial_uri, new_uri)) self.left_origin = true;
+                // A typed Authorization value is written apart from the
+                // header lists, so it is stripped here. The default, which
+                // derives the header from the new URI, stays.
+                if (self.left_origin and next_headers.authorization == .override) {
+                    next_headers.authorization = .default;
+                }
+                // A Host the caller set names the first origin, not this one.
+                if (self.left_origin and next_headers.host == .override) {
+                    next_headers.host = .default;
+                }
                 const same_origin = !self.left_origin;
                 const span_ctx = self.parent_ctx.withSpan(&self.span);
                 const header_set = self.client.buildHopHeaders(
@@ -617,6 +657,12 @@ pub const ClientRequest = struct {
             self.span.end();
         }
         if (self.has_raw) {
+            // `Request.deinit` drains an unread body so the connection can
+            // be reused. A bodyless response has none, and a 304 can name
+            // a Content-Length it never sends, so the drain would wait.
+            if (self.bodyless and self.raw.reader.state == .received_head) {
+                self.raw.reader.state = .ready;
+            }
             self.raw.deinit();
             self.has_raw = false;
         }
@@ -629,6 +675,12 @@ pub const ClientRequest = struct {
         self.client.finishError(&self.span, self.parent_ctx, self.info, self.start_time, err);
     }
 };
+
+/// Reports whether a response with `status` never has a body: 1xx, 204
+/// and 304 (RFC 9110 section 6.4.1).
+fn isBodyless(status: std.http.Status) bool {
+    return status.class() == .informational or status == .no_content or status == .not_modified;
+}
 
 fn dupeHeaders(arena: Allocator, headers: []const std.http.Header) Allocator.Error![]const std.http.Header {
     if (headers.len == 0) return &.{};

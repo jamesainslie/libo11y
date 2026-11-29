@@ -92,7 +92,10 @@ effect of the root component. It ends the first screen's span and the
 
 Revoking consent removes the session, the retention buffer and the
 remote configuration cache from the app's storage, also when only an
-earlier launch had consent.
+earlier launch had consent. An awaited `consent.revoke()` resolves once
+storage holds none of them. A launch that starts with consent `denied`
+removes them before setup resolves, so a later grant starts a new
+session. A launch that starts `pending` leaves them in place.
 
 The resource carries `o11y.rum.platform` `react_native`, and so do RUM's
 own spans, summaries and `o11y.rum.session.start`. App metrics export

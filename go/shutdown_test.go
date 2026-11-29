@@ -157,17 +157,49 @@ func (p stuckSpanProcessor) Shutdown(context.Context) error {
 
 // refusingAfterDone is a log sink that, like many handlers, refuses a record
 // whose context has ended. It records the signal of each dropped event it
-// accepts.
-type refusingAfterDone struct{ droppedEvents }
+// accepts and signals received on the first one.
+type refusingAfterDone struct {
+	droppedEvents
+	received chan struct{}
+	once     sync.Once
+}
 
 func (h *refusingAfterDone) Handle(ctx context.Context, r slog.Record) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return h.droppedEvents.Handle(ctx, r)
+	err := h.droppedEvents.Handle(ctx, r)
+	if h.received != nil {
+		h.once.Do(func() { close(h.received) })
+	}
+	return err
 }
 func (h *refusingAfterDone) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *refusingAfterDone) WithGroup(string) slog.Handler      { return h }
+
+// blockingDropSink blocks in Handle until release is closed.
+type blockingDropSink struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *blockingDropSink) Enabled(context.Context, slog.Level) bool { return true }
+func (h *blockingDropSink) Handle(context.Context, slog.Record) error {
+	h.once.Do(func() { close(h.entered) })
+	<-h.release
+	return nil
+}
+func (h *blockingDropSink) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *blockingDropSink) WithGroup(string) slog.Handler      { return h }
+
+// errLogExporter fails Shutdown immediately so Shutdown emits a dropped
+// event right away.
+type errLogExporter struct{ err error }
+
+func (e errLogExporter) Export(context.Context, []sdklog.Record) error { return e.err }
+func (e errLogExporter) Shutdown(context.Context) error                { return e.err }
+func (errLogExporter) ForceFlush(context.Context) error                { return nil }
 
 // A part that ignores its context must not hold Shutdown past the caller's
 // deadline. Shutdown returns when the context ends, with an error that
@@ -183,7 +215,7 @@ func TestShutdownReturnsWhenAPartIgnoresTheContext(t *testing.T) {
 		release:       make(chan struct{}),
 	}
 	t.Cleanup(func() { close(stuck.release) })
-	sink := &refusingAfterDone{}
+	sink := &refusingAfterDone{received: make(chan struct{})}
 	sdk, err := o11y.New(context.Background(),
 		o11y.WithServiceName("shutdown4"), o11y.WithEnvironment("test"),
 		o11y.WithoutOTELEnv(), o11y.WithoutConsoleLog(), o11y.WithoutRuntimeMetrics(),
@@ -212,11 +244,56 @@ func TestShutdownReturnsWhenAPartIgnoresTheContext(t *testing.T) {
 	if again := sdk.Shutdown(context.Background()); again != err { //nolint:errorlint // the identical stored result is expected
 		t.Errorf("a later Shutdown returned %v, want the first result %v", again, err)
 	}
+	select {
+	case <-sink.received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for o11y.telemetry.dropped on refusingAfterDone sink")
+	}
 	if !sink.has("traces") {
 		t.Error("no o11y.telemetry.dropped event for traces reached a sink that refuses an ended context")
 	}
 	if got, want := sink.errorType("traces"), "*errors.errorString"; got != want {
 		t.Errorf("dropped event error.type = %q, want %q (context.Canceled)", got, want)
+	}
+}
+
+// A log sink that blocks while writing o11y.telemetry.dropped must not hold
+// the first Shutdown caller past its context deadline or cancellation.
+func TestShutdownReturnsWhenDroppedSinkBlocks(t *testing.T) {
+	t.Parallel()
+	sink := &blockingDropSink{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	t.Cleanup(func() { close(sink.release) })
+	wantErr := errors.New("export failed")
+	sdk, err := o11y.New(context.Background(),
+		o11y.WithServiceName("shutdown-blocked-sink"), o11y.WithEnvironment("test"),
+		o11y.WithoutOTELEnv(), o11y.WithoutConsoleLog(), o11y.WithoutRuntimeMetrics(),
+		o11y.WithLogExporter(errLogExporter{err: wantErr}),
+		o11y.WithExtraLogHandler(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- sdk.Shutdown(ctx) }()
+
+	<-sink.entered
+	// Concurrent caller observes the published result while the sink is blocked.
+	if secondErr := sdk.Shutdown(context.Background()); !errors.Is(secondErr, wantErr) {
+		t.Errorf("second Shutdown error = %v, want %v", secondErr, wantErr)
+	}
+	cancel()
+	select {
+	case firstErr := <-done:
+		if !errors.Is(firstErr, wantErr) {
+			t.Errorf("first Shutdown error = %v, want %v", firstErr, wantErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Shutdown caller blocked past cancellation on dropped-event sink")
 	}
 }
 

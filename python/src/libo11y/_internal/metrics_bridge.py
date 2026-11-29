@@ -56,13 +56,14 @@ from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, V
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.util.types import Attributes
 
-from libo11y._internal.env import EnvView
+from libo11y._internal.env import SDK_DISABLED, EnvView
 from libo11y._internal.exporters import (
     ExportFailures,
     ObservedMetricExporter,
     build_metric_exporter,
 )
 from libo11y._internal.policy import SensitivityPolicy
+from libo11y.errors import O11yError
 from libo11y.options import Options
 
 DEFAULT_CARDINALITY_LIMIT = 2000
@@ -431,6 +432,15 @@ def build_meter_provider(
         shutdown_on_exit=False,
         views=[*opts.views, *histogram_bucket_views(opts.histogram_buckets)],
     )
+    # SDKMeterProvider reads os.environ["OTEL_SDK_DISABLED"] directly; align it
+    # with our resolved EnvView so explicit env= and HERMETIC stay authoritative.
+    if disabled:
+        sdk_mp._disabled = True  # pyright: ignore[reportPrivateUsage]
+    else:
+        if getattr(sdk_mp, "_disabled", False):
+            sdk_mp._disabled = False  # pyright: ignore[reportPrivateUsage]
+        if getattr(sdk_mp, "_disabled", False):
+            raise O11yError(f"o11y: MeterProvider was disabled by ambient {SDK_DISABLED}")
     return MetricPipeline(PolicyMeterProvider(sdk_mp, policy), kind, failures)
 
 
@@ -718,3 +728,12 @@ class GlobalMeterProvider(MeterProvider):
                 meter.bind(self._target)
                 self._meters[key] = meter
             return meter
+
+
+def is_global_meter_provider(provider: MeterProvider) -> bool:
+    """Report whether provider is libo11y's GlobalMeterProvider or OTel's initial proxy."""
+    from opentelemetry.metrics._internal import (
+        _ProxyMeterProvider,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    return isinstance(provider, (GlobalMeterProvider, _ProxyMeterProvider))

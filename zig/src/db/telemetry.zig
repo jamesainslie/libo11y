@@ -10,7 +10,8 @@
 //!   exemplar pointing at the client span when one was created.
 //! - `db.query.text` is sanitized under the engine's SQL dialect, forced to
 //!   valid UTF-8, bounded to 4096 bytes on a UTF-8 boundary, and placed on
-//!   spans only (never on metrics).
+//!   spans only (never on metrics). It is omitted when the sanitizer reports
+//!   a lexical ambiguity that depends on server settings or version.
 //! - On error, `error.type` and optional `db.response.status_code` are recorded
 //!   and span status is set to `.@"error"` with an EMPTY description so raw
 //!   database error messages never leak literal statement values.
@@ -135,12 +136,16 @@ pub const Operation = struct {
 
         switch (self.kind) {
             .sql => |raw_sql| {
-                const sanitized_raw = sqltext.sanitize(a, raw_sql, self.in.dialect) catch "";
-                const sanitized = sqltext.toValidUtf8(a, sanitized_raw) catch "";
-                const sum = sqltext.summarize(a, sanitized) catch sqltext.Summary{};
+                // An allocation failure keeps no text, so it is never safe.
+                const res = sqltext.sanitize(a, raw_sql, self.in.dialect) catch
+                    sqltext.Sanitized{ .text = "", .safe = false };
+                const sanitized = sqltext.toValidUtf8(a, res.text) catch "";
+                const sum = sqltext.summarize(a, sanitized, self.in.dialect) catch sqltext.Summary{};
                 op_name = sum.operation;
                 coll_name = sum.collection;
-                if (self.in.query_text and sanitized.len > 0) {
+                // A lexical ambiguity that depends on server settings or
+                // version omits db.query.text, so no literal or comment leaks.
+                if (self.in.query_text and res.safe and sanitized.len > 0) {
                     query_text = sqltext.truncateUtf8(sanitized, sqltext.max_query_text);
                 }
             },

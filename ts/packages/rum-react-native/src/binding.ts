@@ -11,7 +11,6 @@ import {
   setupReactNativeWith,
 } from "@libo11y/react-native/internal";
 import type { RumBind, RumLifecycle } from "@libo11y/rum/core";
-import type { ConsentController } from "@libo11y/web/portable";
 
 /** A binding of React Native: its setup options and telemetry. */
 export type ReactNativeRumBind = RumBind<ReactNativeSetupOptions, ReactNativeTelemetry>;
@@ -22,8 +21,6 @@ export interface ReactNativeBindingOptions {
   readonly install: boolean;
   /** The fetch the OTLP transport sends with instead of the pristine global fetch, as in tests. */
   readonly fetch?: typeof globalThis.fetch;
-  /** Called with the consent controller the platform built, after RUM's gate took it. */
-  readonly onConsent?: (controller: ConsentController) => void;
 }
 
 /** The React Native binding: setupReactNativeWith over deps with RUM's wrappers. */
@@ -34,11 +31,7 @@ export function reactNativeBinding(deps: ReactNativeDeps, o: ReactNativeBindingO
       options,
       {
         ...deps,
-        createConsentController: (co) => {
-          const c = w.consentController(deps.createConsentController(co));
-          o.onConsent?.(c);
-          return c;
-        },
+        createConsentController: (co) => w.consentController(deps.createConsentController(co)),
         createHttpTransport: (t) =>
           deps.createHttpTransport(w.transportOptions(fetch === undefined ? t : { ...t, fetch })),
         // Traces are injected, so the platform's span exporter goes unused; logs are routed by

@@ -36,6 +36,8 @@ fail() {
 }
 
 for manifest in "$ts"/packages/*/package.json; do
+	# @libo11y/mcp versions and releases on the go/o11ymcp/v* tag route.
+	[[ "$manifest" == "$ts/packages/mcp/package.json" ]] && continue
 	got="$(jq -r .version "$manifest")"
 	[[ "$got" == "$plain" ]] || fail "${manifest#"$repo_root/"} is at version $got, want $plain"
 done

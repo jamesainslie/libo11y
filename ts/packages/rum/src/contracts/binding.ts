@@ -14,6 +14,7 @@ import type {
   UrlMatcher,
 } from "@libo11y/web/portable";
 import type { ContextManager } from "@opentelemetry/api";
+import type { LogRecordExporter } from "@opentelemetry/sdk-logs";
 import type { SpanExporter, SpanProcessor } from "@opentelemetry/sdk-trace";
 import type { RequestStartHook } from "./runtime.ts";
 
@@ -22,6 +23,7 @@ export interface RumPlatformOptions {
   readonly hermetic?: boolean;
   readonly spanExporter?: SpanExporter;
   readonly spanProcessor?: SpanProcessor;
+  readonly logExporter?: LogRecordExporter;
   readonly contextManager?: () => ContextManager;
   readonly transport?: { readonly timeoutMillis?: number };
   readonly instrumentations?: { readonly ignoreUrls?: readonly UrlMatcher[] };

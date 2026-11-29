@@ -108,6 +108,7 @@ ts/
   packages/web/        @libo11y/web, with its Playwright specs and fixture server in browser/
   packages/webext/     @libo11y/webext, with its Playwright specs and test extension in browser/
   packages/rum/        @libo11y/rum, with its Playwright specs and fixtures in browser/
+  packages/rum-replay/ @libo11y/rum-replay, session replay collector and scrubber, with browser/ specs
   packages/rum-*/      the RUM adapters for React, TanStack Router and Connect, each with browser/ specs
   packages/sourcemaps/ @libo11y/sourcemaps, with the gateway end-to-end journey in src/e2e/
   packages/react-native/ @libo11y/react-native, tested under Node and Bun with fakes for React Native

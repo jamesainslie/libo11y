@@ -129,7 +129,7 @@ The `app_registry` option names a file. Setup validates it with the rules and me
 
 ### Events and wide events
 
-`telemetry.event(name, attributes)` emits a registered event and checks it against the specification's event contracts. `libo11y.start_record()` returns a context manager that carries a `Record` accumulator for a canonical line. The startup canary forces `o11y.telemetry.configured` through the pipeline with the `o11y.config.*` attributes, and a sink that rejects it fails `setup` with `CanaryRejected`. `telemetry.effective_config()` returns the same values. Endpoints are sanitized as in `conformance/vectors/endpoint-sanitize.json`.
+`telemetry.event(name, attributes)` emits a registered event past the configured log level gate (event contracts are checked by the conformance harness rather than at emission, per `docs/SPEC.md` §4). `libo11y.start_record()` returns a context manager that carries a `Record` accumulator for a canonical line. The startup canary forces `o11y.telemetry.configured` through the pipeline with the `o11y.config.*` attributes, and a sink that rejects it fails `setup` with `CanaryRejected`. `telemetry.effective_config()` returns the same values. Endpoints are sanitized as in `conformance/vectors/endpoint-sanitize.json`.
 
 ### Propagation and detached work
 
@@ -137,7 +137,7 @@ The default propagator is W3C tracecontext plus W3C baggage, and the `propagator
 
 ### Hermetic mode and upstream gaps
 
-With `env=HERMETIC`, libo11y passes every setting the SDK would read from the environment explicitly. Two reads cannot be overridden: `OTEL_SDK_DISABLED` in `LoggerProvider` and `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` in the exporters. A hermetic SDK checks after construction that its providers are live, and raises `O11yError` if `OTEL_SDK_DISABLED` disabled one. The internal metrics flag adds SDK self-metrics but changes no recorded telemetry. PARITY.md lists both as gaps. P2 inventories every environment read in the pinned SDK and adds a test for each.
+With `env=HERMETIC` (or an explicit `env=` mapping), libo11y passes every setting the SDK would read from the environment explicitly, defers `opentelemetry.propagate` imports so invalid ambient `OTEL_PROPAGATORS` does not crash import or isolated handles, and aligns the upstream providers' disabled flags with the resolved `env` mapping. One remaining read cannot be overridden: `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` in the exporters, which adds SDK self-metrics but changes no recorded telemetry. PARITY.md lists this remaining gap.
 
 ## Integrations
 

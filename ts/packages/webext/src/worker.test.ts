@@ -799,6 +799,44 @@ test("a worker that starts denied by its initial option clears the earlier queue
   });
 });
 
+for (const hermetic of [false, true]) {
+  test(`worker retry delivery and forwarding with OTEL_SDK_DISABLED and hermetic=${hermetic}`, async () => {
+    const queue = seededQueue();
+    const r = rig({ queue });
+    const transport = createFakeTransport();
+    const h = await setupWorkerWith(
+      {
+        ...BASE,
+        hermetic,
+        env: { OTEL_SDK_DISABLED: "true" },
+        consent: { initial: "granted" },
+      },
+      {
+        ...r.deps,
+        createDelivery,
+        createHttpTransport: () => transport,
+      },
+    );
+    try {
+      await r.ext.settle();
+      assert.equal(transport.requests.length, hermetic ? 1 : 0, "startup");
+      const reply = await r.content.chrome.runtime.sendMessage(exportMessage());
+      assert.deepEqual(reply, { libo11y: 1, type: "export-reply", ok: true });
+      await r.ext.settle();
+      assert.equal(transport.requests.length, hermetic ? 2 : 0, "forwarded export");
+      if (!hermetic) assert.equal(queue.entries.size, 1, "only the seeded batch remains");
+      await h.consent.revoke();
+      assert.equal(queue.entries.size, 0, "revocation still erases the queue");
+      await queue.put({ signal: "traces", body: "grant" });
+      h.consent.grant();
+      await r.ext.settle();
+      assert.equal(transport.requests.length, hermetic ? 3 : 0, "grant");
+    } finally {
+      await h.shutdown();
+    }
+  });
+}
+
 test("worker shutdown keeps its deadline with a drain send held open, and reports the timeout", async () => {
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => {

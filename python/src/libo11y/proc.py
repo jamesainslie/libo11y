@@ -11,10 +11,12 @@ import os
 from collections.abc import Mapping, MutableMapping
 from typing import TYPE_CHECKING, Final
 
-from opentelemetry import context, propagate, trace
+from opentelemetry import context, trace
 from opentelemetry.context import Context
 from opentelemetry.propagators.textmap import Setter
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+from libo11y._internal.propagators import get_global_propagator
 
 if TYPE_CHECKING:
     from libo11y.telemetry import Telemetry
@@ -95,7 +97,7 @@ def inject_frame(
 ) -> None:
     """Inject trace context and egress-filtered baggage into a string map frame."""
     active = context.get_current() if ctx is None else ctx
-    prop = telemetry.propagator if telemetry is not None else propagate.get_global_textmap()
+    prop = telemetry.propagator if telemetry is not None else get_global_propagator()
     prop.inject(frame, context=active, setter=_STR_MAP_SETTER)
 
 
@@ -107,7 +109,7 @@ def extract_frame(
 ) -> Context:
     """Extract trace context and baggage from a string map frame."""
     base = context.get_current() if ctx is None else ctx
-    prop = telemetry.propagator if telemetry is not None else propagate.get_global_textmap()
+    prop = telemetry.propagator if telemetry is not None else get_global_propagator()
     return prop.extract(frame, context=base)
 
 

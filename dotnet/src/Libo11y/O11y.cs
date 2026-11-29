@@ -86,13 +86,12 @@ public static class O11y
         return await telemetry.ShutdownAsync(remaining).ConfigureAwait(false);
     }
 
-    private static Sampler BuildSampler(Sampler? optSampler, IReadOnlyDictionary<string, string> env)
+    private static (Sampler Sampler, string Name) BuildSampler(Sampler? optSampler, IReadOnlyDictionary<string, string> env)
     {
-        if (optSampler is not null) return optSampler;
-        if (!env.TryGetValue("OTEL_TRACES_SAMPLER", out string? raw) || string.IsNullOrWhiteSpace(raw))
-        {
-            return new ParentBasedSampler(new AlwaysOnSampler());
-        }
+        if (optSampler is not null) return (optSampler, optSampler.Description);
+        string name = env.TryGetValue("OTEL_TRACES_SAMPLER", out string? raw) && !string.IsNullOrWhiteSpace(raw)
+            ? raw.Trim().ToLowerInvariant()
+            : "parentbased_always_on";
         string arg = env.TryGetValue("OTEL_TRACES_SAMPLER_ARG", out string? a) ? a.Trim() : "";
         double ParseRatio()
         {
@@ -106,7 +105,7 @@ public static class O11y
             Trace.TraceWarning("o11y: ignoring invalid OTEL_TRACES_SAMPLER_ARG");
             return 1.0;
         }
-        return raw.Trim().ToLowerInvariant() switch
+        Sampler sampler = name switch
         {
             "always_on" => new AlwaysOnSampler(),
             "always_off" => new AlwaysOffSampler(),
@@ -116,6 +115,7 @@ public static class O11y
             "parentbased_traceidratio" => new ParentBasedSampler(new TraceIdRatioBasedSampler(ParseRatio())),
             var other => throw new ExporterException($"o11y: unsupported trace sampler '{other}'"),
         };
+        return (sampler, name);
     }
 
     private static Telemetry Build(O11yOptions options, bool isGlobal)
@@ -138,28 +138,53 @@ public static class O11y
         var policy = new SensitivityPolicy(options.PiiMode, options.PiiHashKey, appClasses, violationRecorder);
 
         var res = ResourceComposer.Build(options, envMap, policy, violationRecorder);
-        var propagator = BaggageEgressPropagator.Build(options.Propagators, options.BaggageEgressAllow);
+        var (propagator, propagatorSummary) = BaggageEgressPropagator.BuildWithSummary(
+            options.Propagators, options.BaggageEgressAllow);
+        var (sampler, samplerName) = BuildSampler(options.Sampler, envMap);
 
         var cfg = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["service.name"] = res.ServiceName,
-            ["deployment.environment.name"] = res.Environment,
             ["service.version"] = res.ServiceVersion,
-            ["service.instance.id"] = res.InstanceId,
-            ["sdk.disabled"] = sdkDisabled ? "true" : "false",
+            ["console"] = options.ConsoleEnabled ? "json" : "off",
+            ["level"] = options.ConsoleLevel == LogLevel.None ? "NONE" : O11yLogRouter.MapSeverity(options.ConsoleLevel).Text,
+            ["sampler"] = samplerName,
+            ["propagators"] = propagatorSummary,
+            ["runtime_metrics"] = options.RuntimeMetrics && !sdkDisabled ? "true" : "false",
         };
         if (res.ServiceVersionFallback) cfg["service_version_fallback"] = "true";
+
+        foreach (var (key, variable) in new[]
+        {
+            ("endpoint", "OTEL_EXPORTER_OTLP_ENDPOINT"),
+            ("traces_endpoint", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+            ("metrics_endpoint", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
+            ("logs_endpoint", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
+        })
+        {
+            if (envMap.TryGetValue(variable, out string? configured) && !string.IsNullOrWhiteSpace(configured))
+            {
+                cfg[key] = EndpointSanitizer.Sanitize(configured.Trim());
+            }
+        }
+
+        void SetResolvedEndpoint(string key, Uri endpoint)
+        {
+            if (cfg.TryGetValue(key, out string? sanitized) && sanitized != EndpointSanitizer.Withheld)
+            {
+                cfg[key] = EndpointSanitizer.Sanitize(endpoint.AbsoluteUri);
+            }
+        }
 
         var ownedDisposables = new List<IDisposable>();
 
         // 1. TracerProvider
-        var sampler = BuildSampler(options.Sampler, envMap);
         string traceMode = sdkDisabled || (options.SpanExporter is null && hermetic)
             ? "none"
             : options.SpanExporter is not null
                 ? "injected"
                 : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_TRACES_EXPORTER", "otlp");
-        cfg["traces.exporter"] = traceMode;
+        cfg["traces"] = traceMode;
 
         TracerProvider? tracerProvider = null;
         if (!sdkDisabled)
@@ -184,7 +209,7 @@ public static class O11y
             {
                 var proto = O11yEnvParser.ParseProtocol(envMap, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL");
                 Uri endpoint = O11yEnvParser.SignalEndpoint(envMap, "TRACES", proto);
-                cfg["traces.endpoint"] = EndpointSanitizer.Sanitize(endpoint.AbsoluteUri);
+                SetResolvedEndpoint("traces_endpoint", endpoint);
                 string headers = O11yEnvParser.SignalHeaders(envMap, "OTEL_EXPORTER_OTLP_TRACES_HEADERS");
                 int timeoutMs = O11yEnvParser.SignalTimeoutMs(envMap, "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT");
                 int delayMs = O11yEnvParser.ParseInt(envMap, "OTEL_BSP_SCHEDULE_DELAY", 5000);
@@ -226,14 +251,13 @@ public static class O11y
         var exemplarFilter = sdkDisabled
             ? ExemplarFilterMode.AlwaysOff
             : O11yEnvParser.ParseExemplarFilter(options.ExemplarFilter, envMap);
-        cfg["metrics.exemplar_filter"] = exemplarFilter.ToString().ToLowerInvariant();
 
         string metricMode = sdkDisabled || (options.MetricReader is null && hermetic)
             ? "none"
             : options.MetricReader is not null
                 ? "injected"
                 : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_METRICS_EXPORTER", "otlp");
-        cfg["metrics.exporter"] = metricMode;
+        cfg["metrics"] = metricMode;
 
         MeterProvider? meterProvider = null;
         if (!sdkDisabled)
@@ -273,7 +297,7 @@ public static class O11y
             {
                 var proto = O11yEnvParser.ParseProtocol(envMap, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL");
                 Uri endpoint = O11yEnvParser.SignalEndpoint(envMap, "METRICS", proto);
-                cfg["metrics.endpoint"] = EndpointSanitizer.Sanitize(endpoint.AbsoluteUri);
+                SetResolvedEndpoint("metrics_endpoint", endpoint);
                 string headers = O11yEnvParser.SignalHeaders(envMap, "OTEL_EXPORTER_OTLP_METRICS_HEADERS");
                 int timeoutMs = O11yEnvParser.SignalTimeoutMs(envMap, "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT");
                 int intervalMs = O11yEnvParser.ParseInt(envMap, "OTEL_METRIC_EXPORT_INTERVAL", 60_000);
@@ -318,7 +342,7 @@ public static class O11y
             : options.LogExporter is not null
                 ? "injected"
                 : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_LOGS_EXPORTER", "otlp");
-        cfg["logs.exporter"] = logMode;
+        cfg["logs"] = logMode;
 
         LoggerProvider? otelLoggerProvider = null;
         ILogger? otelBridgeLogger = null;
@@ -344,7 +368,7 @@ public static class O11y
             {
                 otlpProto = O11yEnvParser.ParseProtocol(envMap, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL");
                 otlpEndpoint = O11yEnvParser.SignalEndpoint(envMap, "LOGS", otlpProto);
-                cfg["logs.endpoint"] = EndpointSanitizer.Sanitize(otlpEndpoint.AbsoluteUri);
+                SetResolvedEndpoint("logs_endpoint", otlpEndpoint);
                 otlpHeaders = O11yEnvParser.SignalHeaders(envMap, "OTEL_EXPORTER_OTLP_LOGS_HEADERS");
                 otlpTimeoutMs = O11yEnvParser.SignalTimeoutMs(envMap, "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT");
                 delayMs = O11yEnvParser.ParseInt(envMap, "OTEL_BLRP_SCHEDULE_DELAY", 1000);
@@ -426,7 +450,10 @@ public static class O11y
         if (isGlobal)
         {
             var canaryAttrs = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (var (k, v) in cfg) canaryAttrs[$"o11y.config.{k}"] = v;
+            foreach (var (key, value) in cfg)
+            {
+                canaryAttrs[key is "service.name" or "service.version" ? key : $"o11y.config.{key}"] = value;
+            }
             try
             {
                 router.Emit(

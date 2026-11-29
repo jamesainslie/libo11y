@@ -135,7 +135,9 @@ export type CollectorName = "views" | "actions" | "errors" | "vitals" | "resourc
 export const CONFIG_STORAGE_KEY = "libo11y.rum.config";
 
 // @public
-export type ConfigCacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+export type ConfigCacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem"> & {
+    flush?(): Promise<void>;
+};
 
 // @public
 export function createBus(): RumBus;
@@ -230,6 +232,7 @@ export interface RemoteConfigClient {
     clear(): void;
     current(): RemoteConfigDocument | undefined;
     find(version: string | undefined): RemoteConfigDocument | undefined;
+    pin?(doc: RemoteConfigDocument): void;
     refresh(): Promise<boolean>;
     start(onChange: (doc: RemoteConfigDocument | undefined) => void): () => void;
 }
@@ -494,6 +497,8 @@ export interface RumPlatformOptions {
         readonly ignoreUrls?: readonly UrlMatcher[];
     };
     // (undocumented)
+    readonly logExporter?: LogRecordExporter;
+    // (undocumented)
     readonly spanExporter?: SpanExporter;
     // (undocumented)
     readonly spanProcessor?: SpanProcessor;
@@ -726,6 +731,7 @@ export interface SessionState {
 export interface SessionStore {
     // (undocumented)
     close(): void;
+    flush?(): Promise<void>;
     load(): Promise<SessionState | undefined>;
     onChange(listener: (state: SessionState | undefined) => void): () => void;
     save(state: SessionState | undefined): void;

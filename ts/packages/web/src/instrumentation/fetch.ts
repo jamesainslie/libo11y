@@ -34,6 +34,7 @@ import {
   sentMethod,
   serverAttributes,
   spanName,
+  trackRequestConsent,
   urlAttributes,
 } from "./http-common.ts";
 import { isIgnored, shouldPropagate } from "./origins.ts";
@@ -49,6 +50,7 @@ interface Begun {
   readonly raw: string;
   readonly method: string;
   readonly server: Attributes;
+  readonly grant: ReturnType<typeof trackRequestConsent>;
 }
 
 /** Injects ctx into headers. A propagator that throws is reported, and false is returned. */
@@ -117,7 +119,17 @@ export function instrumentFetchWith(
     const attributes: Attributes = { ...methodAttributes(raw), ...urlAttributes(url) };
     const parent = context.active();
     const span = tracer.startSpan(spanName(raw), { kind: SpanKind.CLIENT, attributes }, parent);
-    return { span, spanContext: trace.setSpan(parent, span), histogram, propagator, raw, method, server };
+    const grant = trackRequestConsent(consent);
+    return {
+      span,
+      spanContext: trace.setSpan(parent, span),
+      histogram,
+      propagator,
+      raw,
+      method,
+      server,
+      grant,
+    };
   };
 
   const traced = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -138,7 +150,7 @@ export function instrumentFetchWith(
       return base(input, init);
     }
     if (begun === undefined) return base(input, init);
-    const { span, spanContext, histogram, propagator, raw, method, server } = begun;
+    const { span, spanContext, histogram, propagator, raw, method, server, grant } = begun;
     callOnStart(opts.onStart, span, { kind: "fetch", url, method: raw });
 
     const end = (response: Response | undefined, failure?: { error: unknown }): void => {
@@ -158,6 +170,7 @@ export function instrumentFetchWith(
         span.setStatus({ code: SpanStatusCode.ERROR });
       }
       if (failure !== undefined) span.recordException(asException(failure.error));
+      if (!grant.recording()) return;
       histogram.record(
         (performance.now() - start) / 1000,
         {
@@ -168,13 +181,17 @@ export function instrumentFetchWith(
         },
         trace.setSpan(ROOT_CONTEXT, span),
       );
-      span.end();
     };
     // finish guards end, so a throw from a span processor or an instrument never replaces the
     // response or fetch's own error.
     const finish = (response: Response | undefined, failure?: { error: unknown }): void => {
       try {
-        end(response, failure);
+        try {
+          end(response, failure);
+        } finally {
+          grant.unsubscribe();
+          span.end();
+        }
       } catch (err) {
         reportError(opts.telemetry, "instrumentFetch: ending the request's telemetry failed", err);
       }

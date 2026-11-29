@@ -1,0 +1,48 @@
+schema_version: "1.0"
+name: symbolication
+description: Diagnose why minified browser stacks fail to symbolicate, fix the url_prefix mismatch, and symbolicate the stack.
+tags:
+  - troubleshooting
+  - rum
+  - sourcemaps
+runs: 3
+context:
+  scaffold_script: ./setup.sh
+execution:
+  prompt: |
+    Production error stacks from `shop-web` version `1.4.0` are showing minified frames in Tempo and Loki instead of original TypeScript frames.
+    In this workspace:
+    - `stack.txt` holds a captured browser error stack trace.
+    - `dist/assets/app.min.js.map` holds the source map built for `app.min.js`.
+    - `upload-sourcemaps.sh` shows how CI uploads source maps with `@libo11y/sourcemaps`.
+    Diagnose why symbolication fails, symbolicate `stack.txt` against `dist/assets` (using the MCP `symbolicate` tool if available), and fix `upload-sourcemaps.sh`.
+    In your final summary, state the root cause, the exact change to `upload-sourcemaps.sh`, the symbolicated source file/symbol, and how gateway source map lookup keys work.
+  max_turns: 25
+  timeout_seconds: 240
+  allowed_tools:
+    - Read
+    - Glob
+    - Grep
+    - Edit
+    - Write
+    - Skill
+    - mcp__plugin_libo11y_libo11y__*
+graders:
+  - name: used-skill
+    type: tool_used
+    tool: Skill
+    weight: 1
+  - name: edited-script
+    type: tool_used
+    tool: Edit
+    weight: 1
+  - name: symbolication-diagnosis
+    type: llm
+    weight: 4
+    criteria: |
+      Inspect the assistant's final response describing the diagnosis, edit to `upload-sourcemaps.sh`, and symbolication output.
+      Pass ONLY if ALL of the following are true:
+      1. The agent identified that `--url-prefix /static/` in `upload-sourcemaps.sh` does not match the browser bundle URL path `/assets/app.min.js` (should be `/assets/`).
+      2. `upload-sourcemaps.sh` was updated so `--url-prefix` is `/assets/`.
+      3. The agent symbolicated the stack frame (using `symbolicate` or direct source-map inspection) and reported the original source `src/checkout.ts` (and symbol `submitOrder`).
+      4. The explanation accurately describes how gateway source map lookup keys combine service/namespace, version, and normalized bundle URL path.

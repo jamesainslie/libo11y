@@ -15,6 +15,7 @@
 set -euo pipefail
 
 version="${1:-v0.1.0}"
+plain="${version#v}"
 module="github.com/jamesainslie/libo11y"
 
 work="$(mktemp -d)"
@@ -83,6 +84,52 @@ got="$("$work/bin/libo11y-mcp" -version)"
 if [[ "$got" != "$version" ]]; then
 	echo "o11ymcp-release-check: the installed libo11y-mcp reports \"$got\", not $version" >&2
 	exit 1
+fi
+
+# Verify plugin, marketplace, .mcp.json, and @libo11y/mcp package versions track the release.
+check_ver() {
+	local file="$1" got_v="$2" want_v="$3"
+	if [[ "$got_v" != "$want_v" ]]; then
+		echo "o11ymcp-release-check: $file has $got_v, want $want_v" >&2
+		exit 1
+	fi
+}
+check_ver "agents/.claude-plugin/plugin.json" "$(jq -r .version "$clone/agents/.claude-plugin/plugin.json")" "$plain"
+check_ver ".claude-plugin/marketplace.json" "$(jq -r '.plugins[] | select(.name == "libo11y") | .version' "$clone/.claude-plugin/marketplace.json")" "$plain"
+check_ver "agents/.mcp.json" "$(jq -r '.mcpServers.libo11y.args[-1]' "$clone/agents/.mcp.json")" "@libo11y/mcp@$plain"
+check_ver "ts/packages/mcp/package.json" "$(jq -r .version "$clone/ts/packages/mcp/package.json")" "$plain"
+while IFS= read -r opt_ver; do
+	check_ver "ts/packages/mcp/package.json optionalDependencies" "$opt_ver" "$plain"
+done < <(jq -r '.optionalDependencies[]' "$clone/ts/packages/mcp/package.json")
+
+# Verify @libo11y/mcp wrapper tests and host-platform tarball install when Node and npm are available.
+if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+	node --test "$clone/ts/packages/mcp/wrapper.test.mjs"
+	host_os="$(go env GOOS)"
+	host_arch="$(go env GOARCH)"
+	bin_name="libo11y-mcp"
+	if [[ "$host_os" == "windows" ]]; then
+		bin_name="libo11y-mcp.exe"
+	fi
+	mkdir -p "$work/mcp-bins/$host_os-$host_arch" "$work/mcp-packs" "$work/mcp-consumer"
+	cp "$work/bin/$bin_name" "$work/mcp-bins/$host_os-$host_arch/$bin_name"
+	mapfile -t mcp_tarballs < <(
+		node "$clone/ts/packages/mcp/pack.mjs" \
+			--only-host \
+			--version "$plain" \
+			--bin-dir "$work/mcp-bins" \
+			--out-dir "$work/mcp-packs"
+	)
+	printf '{ "name": "libo11y-mcp-consumer", "private": true, "type": "module" }\n' >"$work/mcp-consumer/package.json"
+	(
+		cd "$work/mcp-consumer"
+		npm install --no-audit --no-fund --ignore-scripts --loglevel=error "${mcp_tarballs[@]}"
+		got_npm="$(npx --no-install libo11y-mcp -version)"
+		if [[ "$got_npm" != "$version" ]]; then
+			echo "o11ymcp-release-check: @libo11y/mcp reports \"$got_npm\", not $version" >&2
+			exit 1
+		fi
+	)
 fi
 
 echo "o11ymcp-release-check: OK, go/o11ymcp/$version builds against go/$req_go and go/o11yrum/$req_rum"

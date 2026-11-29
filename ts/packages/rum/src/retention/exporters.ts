@@ -3,11 +3,14 @@
  * split by the session.id of its records: kept sessions go to the inner exporter, the current
  * unkept session is serialized into the retention buffer, and an old unkept session is dropped.
  * Every o11y.rum.view.summary record goes to the inner exporter, because summaries are sent for
- * every consented session. Metrics pass through untouched.
+ * every consented session. Metrics pass through untouched. holdingSpanExporter and holdingLogExporter
+ * route the records of an exporter the app injected, or of a console exporter, the same way, holding
+ * the current unkept session's in memory.
  */
 import type { ExporterSet } from "@libo11y/core";
 import { EVENT_RUM_VIEW_SUMMARY } from "@libo11y/spec";
 import { serializeLogs, serializeSpans } from "@libo11y/web/portable";
+import { diag } from "@opentelemetry/api";
 import { type ExportResult, ExportResultCode } from "@opentelemetry/core";
 import type { LogRecordExporter, ReadableLogRecord } from "@opentelemetry/sdk-logs";
 import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace";
@@ -47,6 +50,263 @@ export function retainingSpanExporter(inner: SpanExporter, routing: RetentionRou
       ? {}
       : { forceFlush: () => inner.forceFlush?.() ?? Promise.resolve() }),
   };
+}
+
+/** The most spans holdingSpanExporter holds. Past it the oldest are dropped first. */
+export const HELD_SPANS_MAX = 1000;
+/** The most log records holdingLogExporter holds. Past it the oldest are dropped first. */
+export const HELD_LOGS_MAX = 1000;
+/** How long one export the holding exporters start may take before it counts as failed, as upstream's batch processors wait. */
+const HELD_EXPORT_TIMEOUT_MILLIS = 30_000;
+
+/** What a holding exporter adds to the exporter it wraps. */
+export interface Holding {
+  /**
+   * Exports, in the order they were held, the held items of every session decide now sends, and
+   * drops those of every session it drops. The items of a session still to be buffered stay held.
+   * The export waits for any export in flight, so the inner exporter never exports two batches at
+   * once, and is dropped if allowed is false when its turn comes.
+   */
+  release(): void;
+  /** Drops the held items of sessionId, or every held item without it. */
+  discard(sessionId?: string): void;
+  /**
+   * Stops for good: drops what is held and queued, ends a shutdown still waiting for a release, and
+   * stops the inner exporter if nothing has yet. Called once the caller's shutdown deadline passed.
+   */
+  close(): Promise<void>;
+}
+
+/** A SpanExporter that holds the spans of the current unkept session in memory. */
+export interface HoldingSpanExporter extends SpanExporter, Holding {}
+
+/** A LogRecordExporter that holds the records of the current unkept session in memory. */
+export interface HoldingLogExporter extends LogRecordExporter, Holding {}
+
+export interface HoldingOptions {
+  /** The most items held. Default HELD_SPANS_MAX or HELD_LOGS_MAX. */
+  readonly max?: number;
+  /** False while nothing may be exported, as after a revoke. A queued release that finds it false is dropped. Default always true. */
+  readonly allowed?: () => boolean;
+  /** How long one export may take. Default 30000. */
+  readonly timeoutMillis?: number;
+}
+
+interface Inner<T> {
+  export(items: T[], done: (r: ExportResult) => void): void;
+  shutdown(): Promise<void>;
+  forceFlush?(): Promise<void>;
+}
+
+/** One export waiting for its turn. */
+interface Job<T> {
+  readonly items: T[];
+  readonly done: (r: ExportResult) => void;
+  readonly release: boolean;
+}
+
+function asError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+function holding<T>(
+  inner: Inner<T>,
+  what: string,
+  route: (item: T) => SessionDecision,
+  idOf: (item: T) => string | undefined,
+  max: number,
+  o: HoldingOptions,
+): Inner<T> & Holding {
+  const allowed = o.allowed ?? (() => true);
+  const timeoutMillis = o.timeoutMillis ?? HELD_EXPORT_TIMEOUT_MILLIS;
+  let held: { readonly id: string | undefined; readonly item: T }[] = [];
+  const jobs: Job<T>[] = [];
+  let busy = false;
+  let closed = false;
+  /** The first release export that failed and was not yet reported by forceFlush or shutdown. */
+  let failure: Error | undefined;
+  /** Waiting for every queued and in-flight export to finish. */
+  let idleWaiters: (() => void)[] = [];
+  let innerStopped: Promise<void> | undefined;
+  /** Ends a shutdown that waits for a release, once close is called. */
+  let abort: () => void = () => {};
+  const aborted = new Promise<void>((resolve) => {
+    abort = resolve;
+  });
+
+  const idle = (): Promise<void> =>
+    !busy && jobs.length === 0 ? Promise.resolve() : new Promise((resolve) => idleWaiters.push(resolve));
+  const settleIdle = (): void => {
+    const waiters = idleWaiters;
+    idleWaiters = [];
+    for (const w of waiters) w();
+  };
+  const stopInner = (): Promise<void> => {
+    innerStopped ??= Promise.resolve().then(() => inner.shutdown());
+    return innerStopped;
+  };
+  const pump = (): void => {
+    while (!busy) {
+      const job = jobs.shift();
+      if (job === undefined) {
+        settleIdle();
+        return;
+      }
+      // A release whose turn comes after a revoke exports nothing.
+      if (job.release && (closed || !allowed())) {
+        job.done(SUCCESS);
+        continue;
+      }
+      busy = true;
+      let finished = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (r: ExportResult): void => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        busy = false;
+        job.done(r);
+        pump();
+      };
+      timer = setTimeout(
+        () =>
+          finish({
+            code: ExportResultCode.FAILED,
+            error: new Error(`o11y: rum: exporting ${what} timed out`),
+          }),
+        timeoutMillis,
+      );
+      (timer as { unref?: () => void }).unref?.();
+      try {
+        inner.export(job.items, finish);
+      } catch (err) {
+        finish({ code: ExportResultCode.FAILED, error: asError(err) });
+      }
+    }
+  };
+  const enqueue = (job: Job<T>): void => {
+    jobs.push(job);
+    pump();
+  };
+  const report = (): void => {
+    const err = failure;
+    failure = undefined;
+    if (err !== undefined) throw err;
+  };
+
+  return {
+    export(items, done) {
+      if (closed) {
+        done({ code: ExportResultCode.FAILED, error: new Error(`o11y: rum: ${what} exporter is shut down`) });
+        return;
+      }
+      const send: T[] = [];
+      for (const item of items) {
+        const r = route(item);
+        if (r === "send") send.push(item);
+        else if (r === "buffer") held.push({ id: idOf(item), item });
+      }
+      if (held.length > max) held = held.slice(held.length - max);
+      if (send.length === 0) done(SUCCESS);
+      else enqueue({ items: send, done, release: false });
+    },
+    release() {
+      if (closed) return;
+      const send: T[] = [];
+      const keep: typeof held = [];
+      for (const h of held) {
+        const r = h.id === undefined ? "drop" : route(h.item);
+        if (r === "send") send.push(h.item);
+        else if (r === "buffer") keep.push(h);
+      }
+      held = keep;
+      if (send.length === 0) return;
+      enqueue({
+        items: send,
+        release: true,
+        done: (r) => {
+          if (r.code === ExportResultCode.SUCCESS) return;
+          const err = r.error ?? new Error(`o11y: rum: exporting held ${what} failed`);
+          diag.warn(`o11y: rum: exporting held ${what} failed`, err);
+          failure ??= err;
+        },
+      });
+    },
+    discard(sessionId) {
+      held = sessionId === undefined ? [] : held.filter((h) => h.id !== sessionId);
+    },
+    async forceFlush() {
+      await Promise.race([idle(), aborted]);
+      await inner.forceFlush?.();
+      report();
+    },
+    async shutdown() {
+      await Promise.race([idle(), aborted]);
+      await stopInner();
+      report();
+    },
+    async close() {
+      closed = true;
+      held = [];
+      abort();
+      // What still waits for its turn is not exported. A queued release is dropped as a revoke drops it.
+      for (const job of jobs.splice(0)) {
+        if (job.release) continue;
+        job.done({
+          code: ExportResultCode.FAILED,
+          error: new Error(`o11y: rum: ${what} exporter is shut down`),
+        });
+      }
+      settleIdle();
+      try {
+        await stopInner();
+      } catch (err) {
+        diag.debug(`o11y: rum: stopping the ${what} exporter failed`, err);
+      }
+    },
+  };
+}
+
+/**
+ * A SpanExporter that routes each span by its session.id as retainingSpanExporter does, but holds
+ * the spans to be buffered in memory, at most max of them, instead of in the retention buffer. The
+ * retention buffer sends through the platform's delivery, so an exporter the app injected, or the
+ * console exporter, would never see a span that waited there. A held span without a session.id is
+ * never released.
+ */
+export function holdingSpanExporter(
+  inner: SpanExporter,
+  decide: (sessionId: string | undefined) => SessionDecision,
+  o: HoldingOptions = {},
+): HoldingSpanExporter {
+  return holding<ReadableSpan>(
+    inner,
+    "spans",
+    (s) => decide(sessionOf(s.attributes)),
+    (s) => sessionOf(s.attributes),
+    o.max ?? HELD_SPANS_MAX,
+    o,
+  );
+}
+
+/**
+ * A LogRecordExporter that routes each record as holdingSpanExporter routes spans, sending every
+ * o11y.rum.view.summary record at once, as retainingLogExporter does.
+ */
+export function holdingLogExporter(
+  inner: LogRecordExporter,
+  decide: (sessionId: string | undefined) => SessionDecision,
+  o: HoldingOptions = {},
+): HoldingLogExporter {
+  const h = holding<ReadableLogRecord>(
+    inner,
+    "log records",
+    (l) => (l.attributes["event.name"] === EVENT_RUM_VIEW_SUMMARY ? "send" : decide(sessionOf(l.attributes))),
+    (l) => sessionOf(l.attributes),
+    o.max ?? HELD_LOGS_MAX,
+    o,
+  );
+  return { ...h, forceFlush: () => h.forceFlush?.() ?? Promise.resolve() };
 }
 
 /** A LogRecordExporter that routes each record by its session.id, sending every view summary. */

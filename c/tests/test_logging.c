@@ -7,6 +7,7 @@ static bool g_strict_over_budget_rejected = false;
 static bool g_strict_null_slice_rejected = false;
 static bool g_strict_bad_kind_rejected = false;
 static bool g_strict_empty_arr_ok = false;
+static bool g_strict_shared_prefix_ok = false;
 
 static bool replacer_rename_and_drop(
     void *userdata,
@@ -104,6 +105,14 @@ static bool replacer_rename_and_drop(
     if (strcmp(key, "empty_array_replacement") == 0) {
         o11y_log_value_t empty_arr = o11y_log_val_array(NULL, 0);
         g_strict_empty_arr_ok = (o11y_attr_replacement_set_value(out_replacement, &empty_arr) == O11Y_OK);
+        return true;
+    }
+    if (strcmp(key, "shared_prefix_array_replacement") == 0) {
+        o11y_log_value_t outer[2];
+        outer[0] = o11y_log_val_int(7);
+        outer[1] = o11y_log_val_array(outer, 1);
+        o11y_log_value_t root = o11y_log_val_array(outer, 2);
+        g_strict_shared_prefix_ok = (o11y_attr_replacement_set_value(out_replacement, &root) == O11Y_OK);
         return true;
     }
     return true;
@@ -212,6 +221,7 @@ static void test_attr_replacer_runs_before_sensitivity(void) {
     g_strict_null_slice_rejected = false;
     g_strict_bad_kind_rejected = false;
     g_strict_empty_arr_ok = false;
+    g_strict_shared_prefix_ok = false;
     o11y_test_options_t topts = o11y_test_options_default();
     topts.attr_replacer_fn = replacer_rename_and_drop;
     o11y_test_recorder_t *rec = NULL;
@@ -230,8 +240,9 @@ static void test_attr_replacer_runs_before_sensitivity(void) {
         o11y_log_kv_str("null_slice_replacement", "should-drop"),
         o11y_log_kv_str("bad_kind_replacement", "should-drop"),
         o11y_log_kv_str("empty_array_replacement", "replaced-with-empty"),
+        o11y_log_kv_str("shared_prefix_array_replacement", "replaced-with-prefix"),
     };
-    o11y_log_info(o11y_test_sdk(rec), NULL, "replaced", attrs, 12);
+    o11y_log_info(o11y_test_sdk(rec), NULL, "replaced", attrs, 13);
 
     const o11y_test_log_t *lr = o11y_test_find_log(rec, "replaced");
     ASSERT_NOT_NULL(lr);
@@ -241,6 +252,7 @@ static void test_attr_replacer_runs_before_sensitivity(void) {
     ASSERT_TRUE(g_strict_null_slice_rejected);
     ASSERT_TRUE(g_strict_bad_kind_rejected);
     ASSERT_TRUE(g_strict_empty_arr_ok);
+    ASSERT_TRUE(g_strict_shared_prefix_ok);
     ASSERT_FALSE(o11y_test_log_has_attr(lr, "drop_me"));
     ASSERT_FALSE(o11y_test_log_has_attr(lr, "alias_secret"));
     ASSERT_FALSE(o11y_test_log_has_attr(lr, "http.request.header.authorization"));
@@ -252,6 +264,7 @@ static void test_attr_replacer_runs_before_sensitivity(void) {
     ASSERT_FALSE(o11y_test_log_has_attr(lr, "null_slice_replacement"));
     ASSERT_FALSE(o11y_test_log_has_attr(lr, "bad_kind_replacement"));
     ASSERT_TRUE(o11y_test_log_has_attr(lr, "empty_array_replacement"));
+    ASSERT_TRUE(o11y_test_log_has_attr(lr, "shared_prefix_array_replacement"));
     ASSERT_EQ_STR("rewritten", o11y_test_log_attr_str(lr, "rewrite_val"));
     int64_t replaced_int = 0;
     ASSERT_TRUE(o11y_test_log_attr_int(lr, "rewrite_int", &replaced_int));

@@ -3,12 +3,16 @@ import { afterEach, test } from "node:test";
 import { O11yError } from "@libo11y/core";
 import type { WebSetupOptions, WebTelemetry } from "@libo11y/web";
 import {
+  createConsentController,
   createMemoryQueue,
   defaultSetupDeps,
   type HttpTransportOptions,
   type PersistentQueue,
   type SetupDeps,
 } from "@libo11y/web/internal";
+import { type ExportResult, ExportResultCode } from "@opentelemetry/core";
+import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
+import { InMemorySpanExporter, type SpanExporter, type SpanProcessor } from "@opentelemetry/sdk-trace";
 import { createFakeTransport, type FakeTransport } from "../../web/src/test-support/index.ts";
 import { type RumWrappers, webBinding } from "./bind.ts";
 import { installRumBootstrapOn, takeBootstrap } from "./bootstrap/buffer.ts";
@@ -358,24 +362,27 @@ test("a grant right after a revoke leaves RUM running", async () => {
   open.consent.grant();
   await revoked;
   await until(() => open?.rum.sessionId() !== undefined, "a session after the grant");
-  // The page already loaded under the first grant, so the new session's view is soft (P14).
+  // The page already loaded under the first grant, so the new session's view is soft.
   assert.equal(runtimeOf(open)?.views.current()?.kind, "soft");
 });
 
-test("a revoke before any grant touches no storage", async () => {
-  const h = harness();
-  let opened = 0;
-  open = await setupRumWith(OPTS, {
-    ...h.deps,
-    openRetentionQueue: async (o) => {
-      opened++;
-      return createMemoryQueue(o);
+test("a revoke before any grant removes what an earlier page stored", async () => {
+  const h = harness({ fetch: configFetch().f });
+  const queue = await earlierPage(h);
+  open = await setupRumWith(
+    { ...OPTS, rum: { remoteConfig: remoteConfig() } },
+    {
+      ...h.deps,
+      openRetentionQueue: async () => queue,
     },
-  });
-  h.storage.setItem(SESSION_STORAGE_KEY, "untouched");
+  );
   await open.consent.revoke();
-  assert.equal(opened, 0);
-  assert.equal(h.storage.items.get(SESSION_STORAGE_KEY), "untouched");
+  assert.equal(h.storage.items.has(SESSION_STORAGE_KEY), false);
+  assert.equal(h.storage.items.has(CONFIG_STORAGE_KEY), false);
+  assert.equal((await queue.size()).entries, 0);
+  open.consent.grant();
+  await until(() => open?.rum.sessionId() !== undefined, "a session after the grant");
+  assert.notEqual(open.rum.sessionId(), "s-old");
 });
 
 test("a failing retention queue never breaks revoke or shutdown", async () => {
@@ -414,7 +421,8 @@ test("a stored kept session sends what an earlier page left in the buffer", asyn
   assert.equal(open.rum.sessionId(), "s-kept");
   await until(() => spanNames(h.transport).includes("left"), "the leftover span");
   assert.equal(spanNames(h.transport).includes("other"), false);
-  assert.equal((await queue.size()).entries, 0);
+  // Another session's batch stays for that session's own flush, until the buffer's age bound.
+  assert.equal((await queue.size()).entries, 1);
 });
 
 test("a failed setup removes RUM's listeners", async () => {
@@ -1090,7 +1098,7 @@ test("a revoke and a grant while the session loads start the collectors once", a
   assert.equal(starts, 1);
 });
 
-// Remote configuration (decisions P15 and P16).
+// Remote configuration.
 
 function configBody(version: string, config: Record<string, unknown>): string {
   return JSON.stringify({ version, config });
@@ -1105,7 +1113,11 @@ function configFetch(...responses: Response[]) {
     inits.push(init ?? {});
     return responses.shift() ?? new Response(null, { status: 304 });
   }) as unknown as typeof fetch;
-  return { f, urls, inits };
+  /** Queues more scripted responses. */
+  const respond = (...more: Response[]): void => {
+    responses.push(...more);
+  };
+  return { f, urls, inits, respond };
 }
 
 function recorder(name: CollectorName, calls: string[]) {
@@ -1312,7 +1324,7 @@ test("remoteConfig refuses limits outside [0, 1] and a refresh interval that is 
   }
 });
 
-// The two-part loader (decision P9).
+// The two-part loader.
 
 function bootstrapWith(consent: "pending" | "granted"): EventTarget {
   const target = new EventTarget();
@@ -1356,7 +1368,7 @@ test("a bootstrap buffer is discarded when consent is no longer granted at start
   assert.equal(takeBootstrap(), undefined);
 });
 
-// Router adapters and consent (R3e open items).
+// Router adapters and consent.
 
 test("a view start breadcrumb carries the name the router gave it", async () => {
   const h = harness();
@@ -1469,7 +1481,7 @@ test("a route named before consent on another path keeps neither its name nor it
   assert.deepEqual(seen, ["start /b", "rename /b"]);
 });
 
-// Platform bindings and asynchronous session stores (R3f).
+// Platform bindings and asynchronous session stores.
 
 type OtlpSpan = { name: string; attributes: OtlpAttr[] };
 
@@ -1783,4 +1795,644 @@ test("ignoreUrl adds a URL to RUM's own traffic until it is removed", async () =
   assert.equal(rt.ignored("https://app.test/_o11y/v1/replayed"), false);
   off();
   assert.equal(rt.ignored("https://app.test/_o11y/v1/replay?segment=0"), false);
+});
+
+// OTEL_SDK_DISABLED.
+
+test("OTEL_SDK_DISABLED starts no session, collector, remote configuration or bootstrap replay, even on a grant", async () => {
+  bootstrapWith("granted");
+  const calls: string[] = [];
+  const replayed: string[] = [];
+  const c = configFetch(new Response(configBody("c1", {}), { status: 200 }));
+  const h = harness({ fetch: c.f });
+  let opened = 0;
+  open = await setupRumWith(
+    {
+      ...OPTS,
+      env: { OTEL_SDK_DISABLED: " TRUE " },
+      consent: { initial: "granted" },
+      rum: { collectors: [recorder("errors", calls)], remoteConfig: remoteConfig() },
+    },
+    {
+      ...h.deps,
+      openRetentionQueue: async (o) => {
+        opened++;
+        return createMemoryQueue(o);
+      },
+      onRuntime: (rt) => {
+        rt.bus.subscribe((s) => {
+          if (s.type === "bootstrap") replayed.push(s.entry.kind);
+        });
+      },
+    },
+  );
+  const quiet = async (revoked = false): Promise<void> => {
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(open?.rum.sessionId(), undefined);
+    assert.equal(runtimeOf(open as RumTelemetry)?.session.current(), undefined);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(replayed, []);
+    assert.deepEqual(c.urls, []);
+    assert.equal(h.storage.items.size, 0);
+    // A revoke erases the retention buffer, which opens it; nothing else does.
+    if (!revoked) assert.equal(opened, 0);
+  };
+  await quiet();
+  open.rum.addError(new Error("x"));
+  open.rum.startView({ name: "next" });
+  await quiet();
+  await open.consent.revoke();
+  open.consent.grant();
+  await quiet(true);
+  const report = await open.shutdown();
+  open = undefined;
+  assert.equal(report.ok, true);
+});
+
+// Consent denied at start, and revoked before any grant.
+
+/** Storage an earlier page left: a kept session, its cached configuration and a retained batch. */
+async function earlierPage(h: Harness): Promise<PersistentQueue> {
+  const now = Date.now();
+  h.storage.setItem(
+    SESSION_STORAGE_KEY,
+    JSON.stringify({
+      v: 1,
+      id: "s-old",
+      startedAt: now,
+      lastActivityAt: now,
+      sampled: false,
+      retained: "error",
+    }),
+  );
+  h.storage.setItem(CONFIG_STORAGE_KEY, JSON.stringify({ body: { version: "c-old", config: {} } }));
+  const queue = createMemoryQueue({});
+  await queue.put({ signal: "traces", body: tracesBody("left", "s-old") });
+  return queue;
+}
+
+for (const [how, consent, signals] of [
+  ["consent.initial denied", { initial: "denied" }, undefined],
+  [
+    "a respected Global Privacy Control",
+    { initial: "granted", respectGlobalPrivacyControl: true },
+    { globalPrivacyControl: true },
+  ],
+  ["a respected Do Not Track", { initial: "granted", respectDoNotTrack: true }, { doNotTrack: "1" }],
+] as const) {
+  test(`a start denied by ${how} removes what an earlier page stored`, async () => {
+    const h = harness({ fetch: configFetch().f });
+    const queue = await earlierPage(h);
+    open = await setupRumWith(
+      { ...OPTS, consent, rum: { remoteConfig: remoteConfig() } },
+      {
+        ...h.deps,
+        openRetentionQueue: async () => queue,
+        web: {
+          ...h.deps.web,
+          createConsentController: (o) =>
+            createConsentController({ ...o, ...(signals === undefined ? {} : { navigator: signals }) }),
+        },
+      },
+    );
+    assert.equal(open.consent.state(), "denied");
+    assert.equal(h.storage.items.has(SESSION_STORAGE_KEY), false);
+    assert.equal(h.storage.items.has(CONFIG_STORAGE_KEY), false);
+    assert.equal((await queue.size()).entries, 0);
+    if (signals !== undefined) return;
+    open.consent.grant();
+    await until(() => open?.rum.sessionId() !== undefined, "a session after the grant");
+    assert.notEqual(open.rum.sessionId(), "s-old");
+    await new Promise((r) => setTimeout(r, 20));
+    await open.forceFlush();
+    assert.equal(spanNames(h.transport).includes("left"), false);
+  });
+}
+
+test("a pending start leaves what an earlier page stored for a later grant", async () => {
+  const h = harness({ fetch: configFetch().f });
+  const queue = await earlierPage(h);
+  let opened = 0;
+  open = await setupRumWith(
+    { ...OPTS, rum: { remoteConfig: remoteConfig() } },
+    {
+      ...h.deps,
+      openRetentionQueue: async () => {
+        opened++;
+        return queue;
+      },
+    },
+  );
+  assert.equal(open.consent.state(), "pending");
+  assert.ok(h.storage.items.has(SESSION_STORAGE_KEY));
+  assert.ok(h.storage.items.has(CONFIG_STORAGE_KEY));
+  assert.equal((await queue.size()).entries, 1);
+  assert.equal(opened, 0);
+});
+
+// An injected span exporter and retention.
+
+test("an injected span exporter receives the held spans of a session kept later, and the transport gets none", async () => {
+  const h = harness();
+  const exporter = new InMemorySpanExporter();
+  open = await setupRumWith(
+    { ...OPTS, consent: { initial: "granted" }, spanExporter: exporter, rum: { sessionSampleRate: 0 } },
+    h.deps,
+  );
+  open.tracerProvider.getTracer("app").startSpan("work").end();
+  await open.forceFlush();
+  assert.deepEqual(
+    exporter.getFinishedSpans().map((s) => s.name),
+    [],
+  );
+  open.rum.addError(new Error("x"));
+  await until(() => exporter.getFinishedSpans().some((s) => s.name === "work"), "the held span");
+  await open.forceFlush();
+  assert.deepEqual(spanNames(h.transport), []);
+});
+
+test("an injected span exporter never receives the held spans of a session that ended unkept", async () => {
+  let now = 1_000_000;
+  const h = harness({ now: () => now });
+  const exporter = new InMemorySpanExporter();
+  open = await setupRumWith(
+    { ...OPTS, consent: { initial: "granted" }, spanExporter: exporter, rum: { sessionSampleRate: 0 } },
+    h.deps,
+  );
+  const rt = runtimeOf(open);
+  assert.ok(rt);
+  const first = open.rum.sessionId();
+  open.tracerProvider.getTracer("app").startSpan("old").end();
+  await open.forceFlush();
+  now += 900_000;
+  rt.session.touch();
+  assert.notEqual(open.rum.sessionId(), first);
+  rt.session.retain("error");
+  await new Promise((r) => setTimeout(r, 20));
+  await open.forceFlush();
+  assert.equal(
+    exporter.getFinishedSpans().some((s) => s.name === "old"),
+    false,
+  );
+  assert.deepEqual(spanNames(h.transport), []);
+});
+
+// Shutdown.
+
+test("shutdown keeps to its deadline while a retention write is blocked", async () => {
+  const h = harness();
+  const memory = createMemoryQueue({});
+  const blocked: PersistentQueue = {
+    kind: memory.kind,
+    put: () => new Promise(() => {}),
+    claim: (...a) => memory.claim(...a),
+    reschedule: (...a) => memory.reschedule(...a),
+    remove: (...a) => memory.remove(...a),
+    clear: () => memory.clear(),
+    releaseLeases: () => memory.releaseLeases(),
+    nextDue: () => memory.nextDue(),
+    size: () => memory.size(),
+    close: () => memory.close(),
+  };
+  open = await setupRumWith(
+    { ...OPTS, consent: { initial: "granted" }, rum: { sessionSampleRate: 0 } },
+    { ...h.deps, openRetentionQueue: async () => blocked },
+  );
+  open.tracerProvider.getTracer("app").startSpan("work").end();
+  await open.forceFlush();
+  const t = open;
+  open = undefined;
+  const started = Date.now();
+  const report = await t.shutdown({ timeoutMillis: 40 });
+  const took = Date.now() - started;
+  assert.ok(took < 1000, `shutdown took ${took}ms`);
+  assert.equal(report.ok, false);
+  assert.ok(
+    report.errors.some((e) => /deadline exceeded/.test(String((e.error as Error).message))),
+    JSON.stringify(report.errors.map((e) => String(e.error))),
+  );
+});
+
+// Remote configuration pins the document of the running session.
+
+test("a session keeps its document after newer ones push it out of the cache, and a kill switch still stops it", async () => {
+  const calls: string[] = [];
+  const doc = (version: string, config: Record<string, unknown>) =>
+    new Response(configBody(version, config), { status: 200 });
+  const c = configFetch(
+    doc("v2", { collectors: { errors: true } }),
+    doc("v3", { collectors: { errors: true } }),
+    doc("v4", { collectors: { errors: true } }),
+    doc("v5", { collectors: { errors: true } }),
+  );
+  const h = harness({ fetch: c.f });
+  h.storage.setItem(
+    CONFIG_STORAGE_KEY,
+    JSON.stringify({ etag: '"v1"', body: { version: "v1", config: { collectors: { errors: false } } } }),
+  );
+  open = await setupRumWith(
+    {
+      ...OPTS,
+      consent: { initial: "granted" },
+      rum: {
+        collectors: [recorder("errors", calls), recorder("actions", calls)],
+        remoteConfig: remoteConfig({ refreshMillis: 5 }),
+      },
+    },
+    h.deps,
+  );
+  const rt = runtimeOf(open);
+  assert.ok(rt);
+  assert.equal(rt.session.current()?.configVersion, "v1");
+  await until(() => c.urls.length >= 6, "the refreshes through v5");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(rt.settings().configVersion, "v1");
+  assert.deepEqual(calls, ["start actions"], "v1 keeps errors off");
+  assert.equal(rt.remoteDocument()?.version, "v1");
+  // The kill switch of the newest document still acts at once.
+  c.respond(doc("v6", { enabled: false }));
+  await until(() => calls.includes("stop actions"), "the kill switch");
+  assert.deepEqual(calls, ["start actions", "stop actions"]);
+});
+
+// The trace protocol.
+
+for (const [name, protocol] of [
+  ["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc"],
+  ["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf"],
+  ["OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"],
+] as const) {
+  test(`setupRum refuses ${name}=${protocol} for the span exporter it builds`, async () => {
+    const h = harness();
+    await assert.rejects(
+      setupRumWith(
+        { ...OPTS, env: { OTEL_METRICS_EXPORTER: "none", OTEL_LOGS_EXPORTER: "none", [name]: protocol } },
+        { ...h.deps, install: false },
+      ),
+      (e: unknown) => e instanceof O11yError && e.code === "UNSUPPORTED_PROTOCOL",
+    );
+  });
+}
+
+for (const protocol of ["http/json", " ", ""]) {
+  test(`setupRum accepts the trace protocol ${JSON.stringify(protocol)}`, async () => {
+    const h = harness();
+    open = await setupRumWith(
+      {
+        ...OPTS,
+        consent: { initial: "granted" },
+        env: { OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: protocol },
+      },
+      h.deps,
+    );
+    open.tracerProvider.getTracer("app").startSpan("work").end();
+    await open.forceFlush();
+    assert.deepEqual(spanNames(h.transport), ["work"]);
+  });
+}
+
+test("an injected span exporter is not held to the trace protocol", async () => {
+  const h = harness();
+  open = await setupRumWith(
+    {
+      ...OPTS,
+      consent: { initial: "granted" },
+      spanExporter: new InMemorySpanExporter(),
+      env: { OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: "grpc" },
+    },
+    h.deps,
+  );
+});
+
+// An injected span processor's onEnding.
+
+test("an injected span processor's onEnding runs and can still change the span", async () => {
+  const h = harness();
+  const exporter = new InMemorySpanExporter();
+  const seen: unknown[] = [];
+  const processor: SpanProcessor = {
+    onStart: () => {},
+    onEnding(span) {
+      seen.push(this);
+      span.setAttribute("app.ending", true);
+    },
+    onEnd: () => {},
+    forceFlush: async () => {},
+    shutdown: async () => {},
+  };
+  open = await setupRumWith(
+    {
+      ...OPTS,
+      hermetic: true,
+      consent: { initial: "granted" },
+      spanProcessor: processor,
+      spanExporter: exporter,
+    },
+    h.deps,
+  );
+  open.tracerProvider.getTracer("app").startSpan("work").end();
+  await open.forceFlush();
+  assert.deepEqual(seen, [processor], "onEnding ran once, with its own receiver");
+  assert.equal(exporter.getFinishedSpans()[0]?.attributes["app.ending"], true);
+});
+
+// Console-routed traces and logs never go out through the platform's delivery.
+
+/**
+ * What the console exporters print: upstream's console exporters write each item with console.dir.
+ * The test that captures shuts its telemetry down and then restores console.dir.
+ */
+function consoleDir(): {
+  spans: () => string[];
+  events: () => unknown[];
+  restore: () => Promise<void>;
+} {
+  const seen: Record<string, unknown>[] = [];
+  const dir = console.dir;
+  console.dir = (item: unknown) => {
+    if (typeof item === "object" && item !== null) seen.push(item as Record<string, unknown>);
+  };
+  return {
+    restore: async () => {
+      await open?.shutdown();
+      open = undefined;
+      console.dir = dir;
+    },
+    spans: () => seen.flatMap((i) => (typeof i.name === "string" && "traceId" in i ? [i.name] : [])),
+    events: () =>
+      seen.flatMap((i) => {
+        const attrs = i.attributes as Record<string, unknown> | undefined;
+        return "body" in i && attrs !== undefined ? [attrs["event.name"]] : [];
+      }),
+  };
+}
+
+test("console-routed spans of an unkept session wait in memory and go to the console once kept, never to HTTP", async () => {
+  const out = consoleDir();
+  try {
+    const h = harness();
+    open = await setupRumWith(
+      {
+        ...OPTS,
+        consent: { initial: "granted" },
+        env: { OTEL_TRACES_EXPORTER: "console" },
+        rum: { sessionSampleRate: 0 },
+      },
+      h.deps,
+    );
+    open.tracerProvider.getTracer("app").startSpan("work").end();
+    await open.forceFlush();
+    assert.equal(out.spans().includes("work"), false, "held while the session is unkept");
+    open.rum.addError(new Error("x"));
+    await until(() => out.spans().includes("work"), "the held span on the console");
+    await new Promise((r) => setTimeout(r, 20));
+    await open.forceFlush();
+    assert.deepEqual(spanNames(h.transport), []);
+    assert.equal(h.transport.requests.filter((r) => r.signal === "traces").length, 0);
+  } finally {
+    await out.restore();
+  }
+});
+
+test("console-routed logs of an unkept session wait in memory and go to the console once kept, never to HTTP", async () => {
+  const out = consoleDir();
+  try {
+    const h = harness();
+    open = await setupRumWith(
+      {
+        ...OPTS,
+        consent: { initial: "granted" },
+        env: { OTEL_LOGS_EXPORTER: "console" },
+        rum: { sessionSampleRate: 0 },
+      },
+      h.deps,
+    );
+    const rt = runtimeOf(open);
+    assert.ok(rt);
+    rt.emit("app.custom");
+    await open.forceFlush();
+    assert.equal(out.events().includes("app.custom"), false, "held while the session is unkept");
+    rt.session.retain("error");
+    await until(() => out.events().includes("app.custom"), "the held record on the console");
+    await new Promise((r) => setTimeout(r, 20));
+    await open.forceFlush();
+    assert.equal(h.transport.requests.filter((r) => r.signal === "logs").length, 0);
+  } finally {
+    await out.restore();
+  }
+});
+
+test("an injected log exporter receives the held records of a session kept later, and the transport gets none", async () => {
+  const h = harness();
+  const exporter = new InMemoryLogRecordExporter();
+  const names = (): unknown[] => exporter.getFinishedLogRecords().map((l) => l.attributes["event.name"]);
+  open = await setupRumWith(
+    { ...OPTS, consent: { initial: "granted" }, logExporter: exporter, rum: { sessionSampleRate: 0 } },
+    h.deps,
+  );
+  const rt = runtimeOf(open);
+  assert.ok(rt);
+  rt.emit("app.custom");
+  await open.forceFlush();
+  assert.equal(names().includes("app.custom"), false, "held while the session is unkept");
+  rt.session.retain("error");
+  await until(() => names().includes("app.custom"), "the held record");
+  await open.forceFlush();
+  assert.equal(h.transport.requests.filter((r) => r.signal === "logs").length, 0);
+});
+
+// A session's pinned document across reloads.
+
+test("a reload resuming a session finds its document after newer ones pushed it out, and a revoke removes it", async () => {
+  const storage = createFakeStorage();
+  const hub = createChannelHub();
+  const doc = (version: string) => new Response(configBody(version, {}), { status: 200 });
+  const c = configFetch(doc("B"), doc("C"));
+  storage.setItem(CONFIG_STORAGE_KEY, JSON.stringify({ etag: '"A"', body: { version: "A", config: {} } }));
+  const first = await setupRumWith(
+    {
+      ...OPTS,
+      consent: { initial: "granted" },
+      rum: { remoteConfig: remoteConfig({ refreshMillis: 5 }) },
+    },
+    harness({ storage, hub, fetch: c.f }).deps,
+  );
+  const id = first.rum.sessionId();
+  assert.equal(runtimeOf(first)?.session.current()?.configVersion, "A");
+  await until(() => c.urls.length >= 3, "the refreshes through C");
+  await new Promise((r) => setTimeout(r, 20));
+  const cached = JSON.parse(storage.getItem(CONFIG_STORAGE_KEY) ?? "{}") as { body?: { version?: string } };
+  assert.equal(cached.body?.version, "C");
+  await first.shutdown();
+  open = await setupRumWith(
+    { ...OPTS, consent: { initial: "granted" }, rum: { remoteConfig: remoteConfig() } },
+    harness({ storage, hub, fetch: configFetch().f }).deps,
+  );
+  assert.equal(open.rum.sessionId(), id);
+  assert.equal(runtimeOf(open)?.remoteDocument()?.version, "A");
+  assert.equal(runtimeOf(open)?.settings().configVersion, "A");
+  await open.consent.revoke();
+  assert.equal(storage.items.has(CONFIG_STORAGE_KEY), false);
+});
+
+// Erasure does not depend on OTEL_SDK_DISABLED or on remote configuration.
+
+test("with OTEL_SDK_DISABLED a denied start removes what an earlier page stored", async () => {
+  const h = harness({ fetch: configFetch().f });
+  const queue = await earlierPage(h);
+  open = await setupRumWith(
+    {
+      ...OPTS,
+      env: { OTEL_SDK_DISABLED: "true" },
+      consent: { initial: "denied" },
+      rum: { remoteConfig: remoteConfig() },
+    },
+    { ...h.deps, openRetentionQueue: async () => queue },
+  );
+  assert.equal(h.storage.items.has(SESSION_STORAGE_KEY), false);
+  assert.equal(h.storage.items.has(CONFIG_STORAGE_KEY), false);
+  assert.equal((await queue.size()).entries, 0);
+});
+
+test("with OTEL_SDK_DISABLED a pending start leaves what an earlier page stored, a grant starts nothing and a revoke removes it", async () => {
+  const c = configFetch();
+  const h = harness({ fetch: c.f });
+  const queue = await earlierPage(h);
+  let opened = 0;
+  open = await setupRumWith(
+    { ...OPTS, env: { OTEL_SDK_DISABLED: "true" }, rum: { remoteConfig: remoteConfig() } },
+    {
+      ...h.deps,
+      openRetentionQueue: async () => {
+        opened++;
+        return queue;
+      },
+    },
+  );
+  assert.ok(h.storage.items.has(SESSION_STORAGE_KEY));
+  assert.ok(h.storage.items.has(CONFIG_STORAGE_KEY));
+  assert.equal((await queue.size()).entries, 1);
+  assert.equal(opened, 0);
+  open.consent.grant();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(open.rum.sessionId(), undefined);
+  assert.deepEqual(c.urls, []);
+  assert.equal(opened, 0);
+  assert.ok(h.storage.items.has(SESSION_STORAGE_KEY), "a grant resumes nothing");
+  await open.consent.revoke();
+  assert.equal(h.storage.items.has(SESSION_STORAGE_KEY), false);
+  assert.equal(h.storage.items.has(CONFIG_STORAGE_KEY), false);
+  assert.equal((await queue.size()).entries, 0);
+});
+
+test("without remote configuration a denied start and a revoke still remove the cached configuration", async () => {
+  const h = harness();
+  const queue = await earlierPage(h);
+  open = await setupRumWith(
+    { ...OPTS, consent: { initial: "denied" } },
+    { ...h.deps, openRetentionQueue: async () => queue },
+  );
+  assert.equal(h.storage.items.has(CONFIG_STORAGE_KEY), false);
+  await open.shutdown();
+  open = undefined;
+  h.storage.setItem(CONFIG_STORAGE_KEY, JSON.stringify({ body: { version: "c-old", config: {} } }));
+  open = await setupRumWith({ ...OPTS }, { ...h.deps, openRetentionQueue: async () => queue });
+  assert.ok(h.storage.items.has(CONFIG_STORAGE_KEY), "a pending start keeps it");
+  await open.consent.revoke();
+  assert.equal(h.storage.items.has(CONFIG_STORAGE_KEY), false);
+});
+
+// Spans an injected exporter receives on promotion, and shutdown.
+
+const OK: ExportResult = { code: ExportResultCode.SUCCESS };
+
+/** An injected span exporter whose export of the span named work answers through answer. */
+function withheldExporter(answer: (done: (r: ExportResult) => void) => void) {
+  const state = { shutdowns: [] as number[], exported: [] as string[], work: false };
+  const exporter: SpanExporter = {
+    export(spans, done) {
+      state.exported.push(...spans.map((s) => s.name));
+      if (spans.some((s) => s.name === "work")) {
+        state.work = true;
+        answer(done);
+      } else done(OK);
+    },
+    shutdown: async () => {
+      state.shutdowns.push(Date.now());
+    },
+    forceFlush: async () => {},
+  };
+  return { exporter, state };
+}
+
+test("shutdown keeps to its deadline while a promoted batch never answers, and stops the exporter only after it", async () => {
+  const h = harness();
+  const { exporter, state } = withheldExporter(() => {});
+  const t = await setupRumWith(
+    { ...OPTS, consent: { initial: "granted" }, spanExporter: exporter, rum: { sessionSampleRate: 0 } },
+    h.deps,
+  );
+  t.tracerProvider.getTracer("app").startSpan("work").end();
+  await t.forceFlush();
+  t.rum.addError(new Error("x"));
+  await until(() => state.work, "the promoted batch");
+  const started = Date.now();
+  let early: number | undefined;
+  setTimeout(() => (early = state.shutdowns.length), 10);
+  const report = await t.shutdown({ timeoutMillis: 20 });
+  const took = Date.now() - started;
+  assert.ok(took < 1000, `shutdown took ${took}ms`);
+  assert.equal(early, 0, "the exporter is not stopped before the deadline");
+  assert.equal(state.shutdowns.length, 1, "the exporter is stopped once");
+  assert.equal(report.ok, false);
+  assert.ok(
+    report.errors.some(
+      (e) => e.signal === "traces" && /deadline exceeded/.test(String((e.error as Error).message)),
+    ),
+    JSON.stringify(report.errors.map((e) => `${e.signal}: ${String(e.error)}`)),
+  );
+});
+
+test("shutdown reports a promoted batch that failed", async () => {
+  const h = harness();
+  const { exporter, state } = withheldExporter((done) =>
+    setTimeout(() => done({ code: ExportResultCode.FAILED, error: new Error("collector said no") }), 5),
+  );
+  const t = await setupRumWith(
+    { ...OPTS, consent: { initial: "granted" }, spanExporter: exporter, rum: { sessionSampleRate: 0 } },
+    h.deps,
+  );
+  t.tracerProvider.getTracer("app").startSpan("work").end();
+  await t.forceFlush();
+  t.rum.addError(new Error("x"));
+  await until(() => state.work, "the promoted batch");
+  const report = await t.shutdown({ timeoutMillis: 2000 });
+  assert.equal(report.ok, false);
+  assert.ok(
+    report.errors.some(
+      (e) => e.signal === "traces" && /collector said no/.test(String((e.error as Error).message)),
+    ),
+    JSON.stringify(report.errors.map((e) => `${e.signal}: ${String(e.error)}`)),
+  );
+  assert.equal(state.shutdowns.length, 1);
+});
+
+test("setupRum refuses a gRPC trace protocol for OTLP traces even without a trace endpoint", async () => {
+  const h = harness();
+  const { endpoint: _, ...noEndpoint } = OPTS;
+  await assert.rejects(
+    setupRumWith(
+      {
+        ...noEndpoint,
+        env: {
+          OTEL_TRACES_EXPORTER: "otlp",
+          OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: "grpc",
+          OTEL_METRICS_EXPORTER: "none",
+          OTEL_LOGS_EXPORTER: "none",
+        },
+      },
+      { ...h.deps, install: false },
+    ),
+    (e: unknown) => e instanceof O11yError && e.code === "UNSUPPORTED_PROTOCOL",
+  );
 });

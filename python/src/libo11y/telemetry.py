@@ -16,7 +16,6 @@ from functools import partial
 from types import MappingProxyType, TracebackType
 from typing import Any
 
-from opentelemetry import propagate
 from opentelemetry.context import Context
 from opentelemetry.propagators.textmap import TextMapPropagator
 from opentelemetry.sdk.resources import Resource
@@ -38,7 +37,11 @@ from libo11y._internal.metrics_bridge import (
     build_meter_provider,
 )
 from libo11y._internal.policy import SensitivityPolicy, ViolationRecorder, load_app_registries
-from libo11y._internal.propagators import build_propagator
+from libo11y._internal.propagators import (
+    build_propagator,
+    set_global_propagator,
+    swap_global_propagator,
+)
 from libo11y._internal.resource import build_resource
 from libo11y._internal.runtime_metrics import register_runtime_metrics
 from libo11y._internal.trace_bridge import GlobalTracerProvider, build_tracer_provider
@@ -409,7 +412,7 @@ class Telemetry:
                 _GLOBAL_METERS.unbind(self.meter_provider)
                 _GLOBAL_LOGS.unbind(self.logger_provider)
                 if self._prev_global_propagator is not None:
-                    propagate.set_global_textmap(self._prev_global_propagator)
+                    set_global_propagator(self._prev_global_propagator)
                     self._prev_global_propagator = None
 
     def _activate_globals(self, cfg_attrs: Mapping[str, str], run_canary: bool) -> None:
@@ -420,8 +423,7 @@ class Telemetry:
         _GLOBAL_METERS.bind(self.meter_provider)
         _GLOBAL_TRACES.bind(self.tracer_provider)
         _GLOBAL_LOGS.bind(self.logger_provider)
-        self._prev_global_propagator = propagate.get_global_textmap()
-        propagate.set_global_textmap(self.propagator)
+        self._prev_global_propagator = swap_global_propagator(self.propagator)
 
         root_logger = logging.getLogger()
         self._prev_root_level = root_logger.level
@@ -496,7 +498,10 @@ class Telemetry:
                 self._shutdown_done.wait(_remaining(deadline))
             if self._shutdown_report is not None:
                 return self._shutdown_report
-            return _report({"shutdown": TimeoutError("o11y: timed out waiting for shutdown")})
+            return _report(
+                {"shutdown": TimeoutError("o11y: timed out waiting for shutdown")},
+                ("shutdown",),
+            )
 
         report = _report({"shutdown": O11yError("o11y: shutdown interrupted")})
         try:

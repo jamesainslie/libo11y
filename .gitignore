@@ -42,3 +42,9 @@ java/**/target/
 ts/fixtures/expo-app/.packs/
 ts/fixtures/expo-app/.expo/
 ts/fixtures/expo-app/dist-size/
+
+# Agent example build outputs
+agents/examples/rust/target/
+agents/examples/rust/Cargo.lock
+agents/examples/dotnet/bin/
+agents/examples/dotnet/obj/

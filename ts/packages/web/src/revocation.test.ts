@@ -6,10 +6,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { exemplarStoreOf } from "@libo11y/core/testing";
 import { context, trace } from "@opentelemetry/api";
-import type { SendRequest } from "./contracts/transport.ts";
+import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
+import type { Delivery, SendRequest, SendResult } from "./contracts/transport.ts";
 import type { WebSetupOptions, WebTelemetry } from "./options.ts";
-import { defaultSetupDeps, type SetupDeps, setupWithDeps } from "./setup.ts";
+import { createTelemetry, defaultSetupDeps, type SetupDeps, setupWithDeps } from "./setup.ts";
 import { createFakeQueue, createFakeTransport } from "./test-support/index.ts";
+import { createDelivery } from "./transport/delivery.ts";
 
 const OPTIONS: WebSetupOptions = {
   serviceName: "shop",
@@ -114,6 +117,46 @@ function nanos(v: unknown): bigint {
   return BigInt(String(v));
 }
 
+test("revocation drops buffered spans and logs before calling injected exporters", async () => {
+  const spanExporter = new InMemorySpanExporter();
+  const logExporter = new InMemoryLogRecordExporter();
+  const web = await createTelemetry({
+    ...OPTIONS,
+    hermetic: true,
+    transport: { offlineQueue: false },
+    spanExporter,
+    logExporter,
+  });
+  try {
+    const tracer = web.tracerProvider.getTracer("t");
+    tracer.startSpan("before").end();
+    web.logger.info("before");
+    assert.deepEqual(spanExporter.getFinishedSpans(), []);
+    assert.deepEqual(logExporter.getFinishedLogRecords(), []);
+
+    await web.consent.revoke();
+    assert.deepEqual(
+      [spanExporter.getFinishedSpans().length, logExporter.getFinishedLogRecords().length],
+      [0, 0],
+    );
+
+    web.consent.grant();
+    tracer.startSpan("after").end();
+    web.logger.info("after");
+    await web.forceFlush();
+    assert.deepEqual(
+      spanExporter.getFinishedSpans().map((span) => span.name),
+      ["after"],
+    );
+    assert.deepEqual(
+      logExporter.getFinishedLogRecords().map((record) => record.body),
+      ["after"],
+    );
+  } finally {
+    await web.shutdown();
+  }
+});
+
 test("an immediate regrant exports no span, log record or metric point from before the revoke", async () => {
   const { web, collector } = await start();
   try {
@@ -143,6 +186,38 @@ test("an immediate regrant exports no span, log record or metric point from befo
   }
 });
 
+test("console metrics export only measurements made since revocation", async () => {
+  const printed: unknown[] = [];
+  const originalDir = console.dir;
+  console.dir = (entry?: unknown) => {
+    printed.push(entry);
+  };
+  let web: WebTelemetry | undefined;
+  const values = (): number[] =>
+    printed.flatMap((entry) => {
+      const metric = entry as { descriptor?: { name?: string }; dataPoints?: { value: number }[] };
+      return metric?.descriptor?.name === "console.counter"
+        ? (metric.dataPoints ?? []).map((point) => point.value)
+        : [];
+    });
+  try {
+    ({ web } = await start({ env: { OTEL_METRICS_EXPORTER: "console" } }));
+    const counter = web.meterProvider.getMeter("m").createCounter("console.counter");
+    counter.add(10);
+    await web.consent.revoke();
+    web.consent.grant();
+    await web.forceFlush();
+    assert.deepEqual(values(), []);
+
+    counter.add(2);
+    await web.forceFlush();
+    assert.deepEqual(values(), [2]);
+  } finally {
+    console.dir = originalDir;
+    await web?.shutdown();
+  }
+});
+
 test("a regrant after an awaited revoke, with no new measurement, exports no metric point", async () => {
   const { web, collector } = await start();
   try {
@@ -160,6 +235,63 @@ test("a regrant after an awaited revoke, with no new measurement, exports no met
     await web.forceFlush();
     for (const name of ["c", "u", "h", "g"]) assert.deepEqual(points(collector, name), [], name);
   } finally {
+    await web.shutdown();
+  }
+});
+
+test("a span held across revocation is discarded when it ends after regrant", async () => {
+  const { web, collector } = await start();
+  try {
+    const tracer = web.tracerProvider.getTracer("t");
+    const pre = tracer.startSpan("pre-revoke");
+    await web.consent.revoke();
+    web.consent.grant();
+    pre.end();
+    tracer.startSpan("post-regrant").end();
+    await web.forceFlush();
+    assert.deepEqual(spanNames(collector), ["post-regrant"]);
+  } finally {
+    await web.shutdown();
+  }
+});
+
+test("a delivery retry that settles after regrant cannot resend a pre-revoke batch", async () => {
+  const collector: Collector = { requests: [] };
+  const queue = createFakeQueue();
+  let reply: (result: SendResult) => void = () => {};
+  const response = new Promise<SendResult>((resolve) => (reply = resolve));
+  let delivery: Delivery | undefined;
+  const web = await setupWithDeps(
+    OPTIONS,
+    {
+      ...deps(collector),
+      openQueue: async () => queue,
+      createHttpTransport: () => ({
+        send(req) {
+          collector.requests.push(req);
+          return response;
+        },
+      }),
+      createDelivery(opts) {
+        delivery = createDelivery({ ...opts, isOnline: () => true });
+        return delivery;
+      },
+    },
+    false,
+  );
+  try {
+    assert.ok(delivery);
+    const first = delivery.deliver({ signal: "traces", body: '{"resourceSpans":[]}' });
+    assert.equal(collector.requests.length, 1);
+
+    await web.consent.revoke();
+    assert.equal(web.consent.grant(), "granted");
+    reply({ kind: "retry", reason: "HTTP 503" });
+    assert.deepEqual(await first, { outcome: "dropped" });
+    assert.equal((await queue.size()).entries, 0);
+    assert.equal(collector.requests.length, 1);
+  } finally {
+    reply({ kind: "ok" });
     await web.shutdown();
   }
 });

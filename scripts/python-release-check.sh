@@ -2,37 +2,123 @@
 # python-release-check.sh: validate the libo11y Python distribution as an
 # external consumer installs and runs it.
 #
-# Usage: python-release-check.sh [VERSION] [--from-pypi]
+# Usage: python-release-check.sh [VERSION] [--from-pypi] [--out-dir DIR]
+#        python-release-check.sh --pep440 VERSION
 #
 # Defaults:
 #   VERSION  v0.1.0 (leading v is optional; `make python-release-check` passes
 #            $(PYTHON_RELEASE_VERSION)).
 #
+# With --pep440 VERSION:
+#   Prints the PEP 440 normalized version (for example 0.2.0-rc.1 -> 0.2.0rc1)
+#   used in wheel/sdist filenames, importlib.metadata, and PyPI URLs.
+#
 # Without --from-pypi:
-#   Verifies python/pyproject.toml carries VERSION and python/CHANGELOG.md has
-#   release notes for VERSION, builds sdist and wheel with `uv build`, verifies
-#   neither ships conformance/ or tests/ and that LICENSE and py.typed are
-#   present, installs the wheel into a throwaway venv, and runs a consumer smoke
-#   test against an in-process OTLPHTTPReceiver and `python -m libo11y registry
-#   check`.
+#   Verifies python/pyproject.toml carries VERSION (after PEP 440 normalization)
+#   and python/CHANGELOG.md has release notes for VERSION, builds sdist and
+#   wheel with `uv build` (into --out-dir when given, else a throwaway
+#   directory), verifies neither ships conformance/ or tests/ and that LICENSE
+#   and py.typed are present, installs the wheel into a throwaway venv, and runs
+#   a consumer smoke test against an in-process OTLPHTTPReceiver and
+#   `python -m libo11y registry check`.
 #
 # With --from-pypi (used by the release workflow's pypi-smoke job):
-#   Installs `libo11y==VERSION` directly from PyPI into a throwaway venv and
-#   runs the same consumer smoke test.
+#   Installs `libo11y==PEP440_VERSION` directly from PyPI into a throwaway venv
+#   and runs the same consumer smoke test.
 set -euo pipefail
+
+pep440_normalize() {
+	python3 - "$1" <<'PY'
+import re
+import sys
+
+raw = sys.argv[1].strip()
+if not raw:
+    raise SystemExit("python-release-check: version must not be empty")
+
+try:
+    from packaging.version import InvalidVersion, Version
+except ImportError:
+    Version = None  # type: ignore[assignment]
+    InvalidVersion = ValueError  # type: ignore[assignment]
+
+if Version is not None:
+    try:
+        print(str(Version(raw)))
+        raise SystemExit(0)
+    except InvalidVersion as exc:
+        raise SystemExit(f"python-release-check: invalid PEP 440 version {raw!r}: {exc}")
+
+match = re.fullmatch(
+    r"v?"
+    r"(?:(?P<epoch>[0-9]+)!)?"
+    r"(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre_l>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_n>[0-9]+)?)?"
+    r"(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?"
+    r"(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?",
+    raw,
+    re.IGNORECASE,
+)
+if match is None:
+    raise SystemExit(f"python-release-check: invalid PEP 440 version {raw!r}")
+
+parts: list[str] = []
+epoch = int(match.group("epoch") or 0)
+if epoch:
+    parts.append(f"{epoch}!")
+parts.append(".".join(str(int(seg)) for seg in match.group("release").split(".")))
+pre_l = match.group("pre_l")
+if pre_l:
+    norm_pre = {
+        "alpha": "a",
+        "a": "a",
+        "beta": "b",
+        "b": "b",
+        "c": "rc",
+        "pre": "rc",
+        "preview": "rc",
+        "rc": "rc",
+    }[pre_l.lower()]
+    parts.append(f"{norm_pre}{int(match.group('pre_n') or 0)}")
+if match.group("post_n1") is not None or match.group("post_l"):
+    post_n = match.group("post_n1") if match.group("post_n1") is not None else match.group("post_n2")
+    parts.append(f".post{int(post_n or 0)}")
+if match.group("dev_l"):
+    parts.append(f".dev{int(match.group('dev_n') or 0)}")
+print("".join(parts))
+PY
+}
 
 version="v0.1.0"
 version_set=false
 from_pypi=false
+out_dir=""
 
 while (($# > 0)); do
 	case "$1" in
+	--pep440)
+		[[ $# -eq 2 ]] || {
+			echo "usage: python-release-check.sh --pep440 VERSION" >&2
+			exit 2
+		}
+		pep440_normalize "$2"
+		exit 0
+		;;
 	--from-pypi)
 		from_pypi=true
 		shift
 		;;
+	--out-dir)
+		[[ $# -ge 2 ]] || {
+			echo "python-release-check: --out-dir requires a directory" >&2
+			exit 2
+		}
+		out_dir="$2"
+		shift 2
+		;;
 	-h | --help)
-		echo "usage: python-release-check.sh [VERSION] [--from-pypi]" >&2
+		echo "usage: python-release-check.sh [VERSION] [--from-pypi] [--out-dir DIR]" >&2
+		echo "       python-release-check.sh --pep440 VERSION" >&2
 		exit 0
 		;;
 	-*)
@@ -41,7 +127,7 @@ while (($# > 0)); do
 		;;
 	*)
 		if [[ "$version_set" == true ]]; then
-			echo "usage: python-release-check.sh [VERSION] [--from-pypi]" >&2
+			echo "usage: python-release-check.sh [VERSION] [--from-pypi] [--out-dir DIR]" >&2
 			exit 2
 		fi
 		version="$1"
@@ -56,6 +142,7 @@ if [[ -z "$plain" ]]; then
 	echo "python-release-check: version must not be empty" >&2
 	exit 1
 fi
+pep440="$(pep440_normalize "$plain")"
 
 fail() {
 	echo "python-release-check: $*" >&2
@@ -73,23 +160,30 @@ uv venv --quiet --python ">=3.12" "$venv"
 venv_py="$venv/bin/python"
 
 if [[ "$from_pypi" == true ]]; then
-	uv pip install --quiet --python "$venv_py" "libo11y==$plain"
-	echo "python-release-check: installed libo11y==$plain from PyPI"
+	uv pip install --quiet --python "$venv_py" "libo11y==$pep440"
+	echo "python-release-check: installed libo11y==$pep440 from PyPI"
 else
 	repo_root="$(git rev-parse --show-toplevel)"
 	got="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$repo_root/python/pyproject.toml" | head -n 1)"
-	[[ "$got" == "$plain" ]] || fail "python/pyproject.toml is at version ${got:-unset}, want $plain"
+	[[ -n "$got" ]] || fail "python/pyproject.toml is missing a version"
+	got_pep440="$(pep440_normalize "$got")"
+	[[ "$got_pep440" == "$pep440" ]] || fail "python/pyproject.toml is at version ${got} (PEP 440: ${got_pep440}), want $plain (PEP 440: $pep440)"
 
 	"$repo_root/scripts/release-notes.sh" "$plain" "$repo_root/python/CHANGELOG.md" >/dev/null
-	echo "python-release-check: python/pyproject.toml and python/CHANGELOG.md match $plain"
+	echo "python-release-check: python/pyproject.toml ($got) and python/CHANGELOG.md match $plain (PEP 440: $pep440)"
 
-	dist="$tmp/dist"
+	if [[ -n "$out_dir" ]]; then
+		mkdir -p "$out_dir"
+		dist="$out_dir"
+	else
+		dist="$tmp/dist"
+	fi
 	uv build --quiet --out-dir "$dist" "$repo_root/python"
 
-	wheel="$(find "$dist" -maxdepth 1 -name "libo11y-${plain}-*.whl" | head -n 1)"
-	sdist="$(find "$dist" -maxdepth 1 -name "libo11y-${plain}.tar.gz" | head -n 1)"
-	[[ -n "$wheel" ]] || fail "expected wheel libo11y-${plain}-*.whl in $dist"
-	[[ -n "$sdist" ]] || fail "expected sdist libo11y-${plain}.tar.gz in $dist"
+	wheel="$(find "$dist" -maxdepth 1 -name "libo11y-${pep440}-*.whl" | head -n 1)"
+	sdist="$(find "$dist" -maxdepth 1 -name "libo11y-${pep440}.tar.gz" | head -n 1)"
+	[[ -n "$wheel" ]] || fail "expected wheel libo11y-${pep440}-*.whl in $dist"
+	[[ -n "$sdist" ]] || fail "expected sdist libo11y-${pep440}.tar.gz in $dist"
 
 	"$venv_py" - "$wheel" "$sdist" <<'PY'
 import sys, tarfile, zipfile
@@ -129,7 +223,7 @@ fi
 # Run consumer smoke test against an in-process OTLP/HTTP receiver outside the repository.
 (
 	cd "$tmp"
-	"$venv_py" - "$plain" <<'PY'
+	"$venv_py" - "$pep440" <<'PY'
 import importlib.metadata
 import logging
 import sys
