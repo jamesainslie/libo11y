@@ -1132,10 +1132,20 @@ fn idle_direct_shutdown_and_drop_stay_bounded_and_flush_sibling_exporter() {
     sdk.tracer("t").start("direct-op").end();
 
     let start = Instant::now();
-    let err = sdk
-        .tracer_provider()
-        .shutdown_with_timeout(Duration::from_millis(150))
-        .expect_err("blocking processor times out");
+    let provider = sdk.tracer_provider().clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        let res = provider.shutdown_with_timeout(Duration::from_millis(150));
+        let _ = done_tx.send(res);
+    });
+    let err = match done_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(res) => res.expect_err("blocking processor times out"),
+        Err(recv_err) => {
+            release.open();
+            let _ = caller.join();
+            panic!("idle direct shutdown did not return within 2s: {recv_err}");
+        }
+    };
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "idle direct shutdown waited {:?}",
@@ -1149,6 +1159,7 @@ fn idle_direct_shutdown_and_drop_stay_bounded_and_flush_sibling_exporter() {
     );
     assert_eq!(spans.names(), ["direct-op"]);
     release.open();
+    caller.join().expect("direct shutdown helper joined");
 
     // 2. Dropping an un-shut-down Sdk with an idle blocking processor stays
     //    bounded by upstream SdkTracerProvider::drop's 5s timeout and still
@@ -1337,4 +1348,188 @@ fn repeated_flush_does_not_spawn_workers_while_panic_payload_drop_blocks() {
         .expect("shutdown completes cleanly while payload drop is pending");
     assert!(spans.was_shut_down());
     release.open();
+}
+
+#[derive(Debug)]
+struct BlockingDropProcessor {
+    dropped: Gate,
+    release: Gate,
+}
+
+impl Drop for BlockingDropProcessor {
+    fn drop(&mut self) {
+        self.dropped.open();
+        self.release.wait();
+    }
+}
+
+impl opentelemetry_sdk::trace::SpanProcessor for BlockingDropProcessor {
+    fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+    fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {}
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct PanickingDropProcessor;
+
+impl Drop for PanickingDropProcessor {
+    fn drop(&mut self) {
+        panic!("processor destructor boom");
+    }
+}
+
+impl opentelemetry_sdk::trace::SpanProcessor for PanickingDropProcessor {
+    fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+    fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {}
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+}
+
+#[test]
+fn blocking_and_panicking_processor_destructors_do_not_hang_or_abort() {
+    // 1. A processor whose shutdown returns Ok immediately but whose Drop
+    //    blocks must not hang the thread dropping the last Sdk handle.
+    let dropped = Gate::default();
+    let release = Gate::default();
+    let _release = Release(release.clone());
+    let sdk = hermetic("blocking-drop-processor")
+        .with_span_processor(BlockingDropProcessor {
+            dropped: dropped.clone(),
+            release: release.clone(),
+        })
+        .build()
+        .expect("SDK");
+    sdk.shutdown().expect("shutdown succeeds");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let start = Instant::now();
+    let worker = std::thread::spawn(move || {
+        drop(sdk);
+        let _ = done_tx.send(());
+    });
+    dropped.wait();
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("dropping Sdk stayed bounded while processor destructor blocked");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "drop waited {:?}",
+        start.elapsed()
+    );
+    release.open();
+    worker.join().expect("worker joined");
+
+    // 2. A processor whose Drop panics when the last Sdk handle drops during
+    //    an application unwind must not abort the process.
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("panicking_processor_destructor_during_unwind_child")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("LIBO11Y_UNWIND_DROP_DESTRUCTOR_CHILD", "1")
+        .output()
+        .expect("spawn child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "child aborted or failed: status={:?}\nstdout={stdout}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("panicking_processor_destructor_during_unwind_child ... ok")
+            && stdout.contains("1 passed"),
+        "child test did not execute as expected:\n{stdout}"
+    );
+}
+
+#[test]
+#[ignore = "invoked in a subprocess by blocking_and_panicking_processor_destructors_do_not_hang_or_abort"]
+fn panicking_processor_destructor_during_unwind_child() {
+    if std::env::var_os("LIBO11Y_UNWIND_DROP_DESTRUCTOR_CHILD").is_none() {
+        return;
+    }
+    let spans = Spans::default();
+    let spans_for_check = spans.clone();
+    let sdk = hermetic("unwind-panicking-destructor")
+        .with_span_processor(PanickingDropProcessor)
+        .with_span_exporter(spans)
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("op").end();
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _sdk = sdk;
+        panic!("application unwind while holding last SDK reference");
+    }));
+    assert!(caught.is_err(), "outer application panic should be caught");
+    assert!(spans_for_check.was_shut_down());
+    assert_eq!(spans_for_check.names(), ["op"]);
+}
+
+#[derive(Debug, Clone)]
+struct SignalingFailingShutdownProcessor {
+    message: &'static str,
+    failed: Gate,
+}
+
+impl opentelemetry_sdk::trace::SpanProcessor for SignalingFailingShutdownProcessor {
+    fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+    fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {}
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.failed.open();
+        Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+            self.message.to_owned(),
+        ))
+    }
+}
+
+#[test]
+fn caller_deadline_preserves_completed_processor_error_while_sibling_blocks() {
+    let failed = Gate::default();
+    let export_release = Gate::default();
+    let _release = Release(export_release.clone());
+    let sdk = hermetic("deadline-preserves-proc-error")
+        .with_span_processor(SignalingFailingShutdownProcessor {
+            message: "injected processor failed immediately",
+            failed: failed.clone(),
+        })
+        .with_span_exporter(HangingSpans(export_release.clone()))
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("op").end();
+
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_millis(200))
+        .expect_err("timeout and completed processor error both reported");
+    assert!(
+        failed.is_open(),
+        "injected processor failed before caller deadline"
+    );
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(
+        err.failures()[0].is_timeout(),
+        "deadline failure must keep is_timeout() == true: {err}"
+    );
+    assert!(
+        err.failures()[0].errors().any(|e| e
+            .to_string()
+            .contains("injected processor failed immediately")),
+        "completed processor error lost at caller deadline: {err}"
+    );
+    export_release.open();
 }

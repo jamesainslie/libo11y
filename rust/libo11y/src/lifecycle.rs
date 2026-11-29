@@ -62,8 +62,10 @@ where
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            if let Some(stop) = stop {
-                let _ = catch_unwind(AssertUnwindSafe(stop));
+            if let Some(stop) = stop
+                && let Err(payload) = catch_unwind(AssertUnwindSafe(stop))
+            {
+                drop_panic_payload(payload);
             }
         });
         if spawn(task).is_ok() {
@@ -411,6 +413,62 @@ pub(crate) struct StepOutcome {
     pub(crate) panicked: bool,
 }
 
+impl StepOutcome {
+    fn merge(&mut self, other: Self) {
+        self.errors.extend(other.errors);
+        if let Some(after) = other.timeout {
+            self.timeout = Some(self.timeout.map_or(after, |cur| cur.max(after)));
+        }
+        self.still_running |= other.still_running;
+        self.panicked |= other.panicked;
+    }
+}
+
+/// Monotonic shared accumulator allowing a multi-processor pipeline (such as
+/// [`TracePipeline`](crate::traces::TracePipeline)) to publish each completed
+/// processor's error, panic, timeout, or still-running status immediately upon
+/// completion.
+///
+/// Only the holder of the [`StepSlot`] lock drains `StepProgress` (either the
+/// step worker on completion or the caller at its deadline), so outcomes from
+/// processors that finished in time are never discarded when a sibling
+/// processor remains blocked past the caller deadline.
+#[derive(Clone, Default)]
+pub(crate) struct StepProgress(Arc<Mutex<StepOutcome>>);
+
+impl StepProgress {
+    pub(crate) fn record_error(&self, err: SharedError) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .errors
+            .push(err);
+    }
+
+    pub(crate) fn record_timeout(&self, after: Duration) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.timeout = Some(state.timeout.map_or(after, |cur| cur.max(after)));
+    }
+
+    pub(crate) fn record_still_running(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .still_running = true;
+    }
+
+    pub(crate) fn record_panic(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .panicked = true;
+    }
+
+    fn take(&self) -> StepOutcome {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 impl From<OTelSdkResult> for StepOutcome {
     fn from(result: OTelSdkResult) -> Self {
         match result {
@@ -482,7 +540,10 @@ impl Drop for StepBusyGuard {
 /// wait and no handoff gap where a slow panic-payload destructor could hide a
 /// recorded export rejection.
 enum StepSlot {
-    Open(Option<crate::export::failures::FailureWindow>),
+    Open {
+        window: Option<crate::export::failures::FailureWindow>,
+        progress: Option<StepProgress>,
+    },
     Finished(Option<FailureKind>),
 }
 
@@ -537,6 +598,10 @@ pub(crate) struct Step {
     /// still captures export failures recorded before the provider's shutdown
     /// runs.
     pub(crate) failures: Option<ExportFailures>,
+    /// Optional monotonic accumulator shared with a multi-processor pipeline
+    /// so errors or panics from completed processors survive a caller deadline
+    /// while a sibling processor remains blocked.
+    pub(crate) progress: Option<StepProgress>,
     /// Given the time left before the deadline, runs the provider operation.
     pub(crate) run: Box<dyn FnOnce(Duration) -> StepOutcome + Send + 'static>,
 }
@@ -544,7 +609,8 @@ pub(crate) struct Step {
 /// Runs every step on a thread of its own under one deadline, `timeout`
 /// from now, and returns the failures in step order. A step still running
 /// at the deadline is reported as timed out (carrying any export failures
-/// already recorded before the deadline) and left to finish on its own.
+/// or completed sibling processor errors recorded before the deadline) and
+/// left to finish on its own.
 /// For steps with a signal-wide [`Busy`] gate, a later flush starts no step
 /// while the earlier one runs and a shutdown step waits for it on its own
 /// thread before stopping the provider; steps without a signal-wide gate
@@ -574,21 +640,16 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
     let signals: Vec<Signal> = steps.iter().map(|step| step.signal).collect();
     let claimed = op == Op::Flush;
     let mut prepared = Vec::with_capacity(step_count);
-    for (i, step) in steps.into_iter().enumerate() {
-        // A flush with a signal-wide gate claims it here so a second flush
-        // adds no thread. A shutdown claims it on its own thread, where it can
-        // wait.
+    for (i, mut step) in steps.into_iter().enumerate() {
         if claimed && step.busy.as_ref().is_some_and(|busy| !busy.try_claim()) {
             slots.push(Arc::new(Mutex::new(StepSlot::Finished(Some(
                 FailureKind::StillRunning { errors: Vec::new() },
             )))));
             continue;
         }
-        // Open the failure-recording window before waiting on `busy` so a
-        // shutdown queued behind an active flush captures any export failure
-        // that happens while the flush finishes.
         let window = step.failures.as_ref().map(ExportFailures::open);
-        let slot = Arc::new(Mutex::new(StepSlot::Open(window)));
+        let progress = step.progress.take();
+        let slot = Arc::new(Mutex::new(StepSlot::Open { window, progress }));
         slots.push(Arc::clone(&slot));
         prepared.push((i, step, slot));
     }
@@ -609,10 +670,6 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
                     let left = deadline.map_or(timeout, |deadline| {
                         deadline.saturating_duration_since(Instant::now())
                     });
-                    // Separate any caught panic payload before closing the
-                    // failure window or releasing `busy` so a payload whose
-                    // `Drop` blocks or panics cannot delay publication or
-                    // hide recorded export rejections.
                     let (step_outcome, payload) = match catch_unwind(AssertUnwindSafe(|| run(left)))
                     {
                         Ok(outcome) => (outcome, None),
@@ -625,23 +682,23 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
                         ),
                     };
                     let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let StepSlot::Open(window) = &mut *guard {
-                        let outcome = finish_step_outcome(step_outcome, window.take());
+                    if let StepSlot::Open { window, progress } = &mut *guard {
+                        let mut merged = progress
+                            .take()
+                            .map_or_else(StepOutcome::default, |p| p.take());
+                        merged.merge(step_outcome);
+                        let outcome = finish_step_outcome(merged, window.take());
                         *guard = StepSlot::Finished(outcome);
                     }
                     payload
                 };
-                // `_busy_guard` and `StepSlot` lock are both dropped before
-                // waking the caller and before disposing of any panic payload.
                 let _ = tx.send(i);
                 if let Some(payload) = panic_payload {
                     drop_panic_payload(payload);
                 }
             });
         match spawned {
-            Ok(_) => {
-                pending += 1;
-            }
+            Ok(_) => pending += 1,
             Err(err) => {
                 if claimed && let Some(busy) = &step.busy {
                     busy.release();
@@ -668,8 +725,8 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
 }
 
 /// Atomically collects each step's published outcome, or closes and drains
-/// its still-open failure window into [`FailureKind::TimedOut`] at the caller
-/// deadline.
+/// its still-open failure window and partial processor progress into
+/// [`FailureKind::TimedOut`] at the caller deadline.
 fn collect_step_outcomes(
     op: Op,
     slots: Vec<Arc<Mutex<StepSlot>>>,
@@ -683,12 +740,10 @@ fn collect_step_outcomes(
             let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
             let kind = match std::mem::replace(&mut *guard, StepSlot::Finished(None)) {
                 StepSlot::Finished(outcome) => outcome,
-                StepSlot::Open(window) => {
-                    let errors = window.map_or_else(Vec::new, |w| w.finish_with_errors(Vec::new()));
-                    Some(FailureKind::TimedOut {
-                        after: timeout,
-                        errors,
-                    })
+                StepSlot::Open { window, progress } => {
+                    let mut partial = progress.map_or_else(StepOutcome::default, |p| p.take());
+                    partial.timeout = Some(timeout);
+                    finish_step_outcome(partial, window)
                 }
             };
             kind.map(|kind| SignalFailure { op, signal, kind })
@@ -932,6 +987,7 @@ mod tests {
             signal,
             busy: Some(Arc::default()),
             failures: None,
+            progress: None,
             run: run_result(run),
         }
     }
@@ -1064,6 +1120,7 @@ mod tests {
                 signal: Signal::Metrics,
                 busy: Some(Arc::clone(&busy)),
                 failures: None,
+                progress: None,
                 run: run_result(hung),
             }],
             Duration::from_millis(50),
@@ -1076,6 +1133,7 @@ mod tests {
                     signal: Signal::Metrics,
                     busy: Some(Arc::clone(&busy)),
                     failures: None,
+                    progress: None,
                     run: Box::new(|_| unreachable!("no second thread")),
                 },
                 step(Signal::Traces, ok()),
@@ -1099,6 +1157,7 @@ mod tests {
                     signal: Signal::Metrics,
                     busy: Some(busy),
                     failures: None,
+                    progress: None,
                     run: run_result(ok()),
                 }],
                 Duration::from_secs(5),
@@ -1118,6 +1177,7 @@ mod tests {
                 signal: Signal::Metrics,
                 busy: Some(Arc::clone(&busy)),
                 failures: None,
+                progress: None,
                 run: run_result(hung),
             }],
             Duration::from_millis(50),
@@ -1134,6 +1194,7 @@ mod tests {
                 signal: Signal::Metrics,
                 busy: Some(busy),
                 failures: None,
+                progress: None,
                 run: Box::new(move |left| {
                     let _ = ran_tx.send(left);
                     StepOutcome::default()
@@ -1160,6 +1221,7 @@ mod tests {
                 signal: Signal::Logs,
                 busy: Some(Arc::clone(&busy)),
                 failures: None,
+                progress: None,
                 run: run_result(hung),
             }],
             Duration::from_millis(50),
@@ -1172,6 +1234,7 @@ mod tests {
                 signal: Signal::Logs,
                 busy: Some(busy),
                 failures: None,
+                progress: None,
                 run: Box::new(move |left| {
                     let _ = ran_tx.send(left);
                     StepOutcome::default()
@@ -1206,6 +1269,7 @@ mod tests {
                     signal: Signal::Traces,
                     busy: Some(flush_busy),
                     failures: Some(flush_recorder.clone()),
+                    progress: None,
                     run: Box::new(move |_| {
                         let _ = flush_started_tx.send(());
                         let _ = release_rx.recv();
@@ -1231,6 +1295,7 @@ mod tests {
                 signal: Signal::Traces,
                 busy: Some(busy),
                 failures: Some(recorder.clone()),
+                progress: None,
                 run: run_result(ok()),
             }],
             Duration::from_secs(10),
@@ -1359,6 +1424,7 @@ mod tests {
                 signal: Signal::Logs,
                 busy: Some(busy),
                 failures: None,
+                progress: None,
                 run: Box::new(|_| {
                     StepOutcome::from(Err(OTelSdkError::Timeout(Duration::from_millis(40))))
                 }),
@@ -1461,6 +1527,7 @@ mod tests {
                 signal: Signal::Traces,
                 busy: Some(Arc::default()),
                 failures: Some(recorder.clone()),
+                progress: None,
                 run: Box::new(move |_| {
                     recorder.record(&Err(OTelSdkError::InternalFailure(
                         "collector rejected batch".to_owned(),
@@ -1767,6 +1834,7 @@ mod tests {
                 signal: Signal::Traces,
                 busy: None,
                 failures: Some(recorder.clone()),
+                progress: None,
                 run: Box::new(move |_| {
                     step_recorder.record(&Err(OTelSdkError::InternalFailure(
                         "collector rejected batch before deadline".to_owned(),
@@ -1826,6 +1894,7 @@ mod tests {
                 signal: Signal::Traces,
                 busy: Some(Arc::clone(&busy)),
                 failures: Some(recorder.clone()),
+                progress: None,
                 run: Box::new(move |_| {
                     step_recorder.record(&Err(OTelSdkError::InternalFailure(
                         "batch rejected before panic".to_owned(),
@@ -1873,6 +1942,7 @@ mod tests {
                 signal: Signal::Traces,
                 busy: Some(Arc::clone(&busy)),
                 failures: None,
+                progress: None,
                 run: Box::new(|_| std::panic::panic_any(PanicOnDrop)),
             }],
             Duration::from_secs(2),
@@ -1885,6 +1955,66 @@ mod tests {
         assert!(
             !busy.is_claimed(),
             "Busy must be released even when dropping the panic payload panics"
+        );
+    }
+
+    #[test]
+    fn timeout_with_panic_or_sibling_error_classifies_as_export_error() {
+        // Timeout paired with a sibling processor panic (and no export
+        // rejection) keeps is_timeout() == true, surfaces the panic through
+        // errors(), and classifies error_type() as export_error.
+        let failures = run_steps(
+            Op::Shutdown,
+            vec![Step {
+                signal: Signal::Traces,
+                busy: None,
+                failures: None,
+                progress: None,
+                run: Box::new(|_| StepOutcome {
+                    timeout: Some(Duration::from_millis(50)),
+                    panicked: true,
+                    ..StepOutcome::default()
+                }),
+            }],
+            Duration::from_secs(2),
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].is_timeout(), "{failures:?}");
+        assert_eq!(failures[0].error_type(), "export_error");
+        assert!(
+            failures[0]
+                .errors()
+                .any(|err| err.to_string().contains("the provider panicked")),
+            "{failures:?}"
+        );
+
+        // StillRunning paired with a sibling processor error keeps
+        // is_timeout() == true and classifies error_type() as export_error.
+        let failures = run_steps(
+            Op::Flush,
+            vec![Step {
+                signal: Signal::Traces,
+                busy: None,
+                failures: None,
+                progress: None,
+                run: Box::new(|_| StepOutcome {
+                    still_running: true,
+                    errors: vec![Arc::new(OTelSdkError::InternalFailure(
+                        "sibling processor error".to_owned(),
+                    )) as SharedError],
+                    ..StepOutcome::default()
+                }),
+            }],
+            Duration::from_secs(2),
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].is_timeout(), "{failures:?}");
+        assert_eq!(failures[0].error_type(), "export_error");
+        assert!(
+            failures[0]
+                .errors()
+                .any(|err| err.to_string().contains("sibling processor error")),
+            "{failures:?}"
         );
     }
 }
