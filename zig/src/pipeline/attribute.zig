@@ -56,19 +56,20 @@ pub const Value = union(enum) {
     }
 
     /// Returns a copy of the value whose strings and slices live in
-    /// `gpa`. A string longer than `max_len` bytes is cut to at most
-    /// `max_len` bytes on a UTF-8 boundary, as the OpenTelemetry attribute
-    /// value length limit requires. A null `max_len` keeps every byte.
+    /// `gpa`. A string longer than `max_len` bytes keeps its first
+    /// `max_len` Unicode code points (stripping invalid UTF-8 bytes when
+    /// truncating), matching OpenTelemetry's attribute value length limit
+    /// and Go's `sdk/trace`. A null `max_len` keeps every byte.
     pub fn dupe(value: Value, gpa: Allocator, max_len: ?usize) Allocator.Error!Value {
         return switch (value) {
-            .string => |s| .{ .string = try gpa.dupe(u8, truncate(s, max_len)) },
+            .string => |s| .{ .string = try truncateChars(gpa, s, max_len) },
             .bool, .int, .double => value,
             .bool_array => |a| .{ .bool_array = try gpa.dupe(bool, a) },
             .int_array => |a| .{ .int_array = try gpa.dupe(i64, a) },
             .double_array => |a| .{ .double_array = try gpa.dupe(f64, a) },
             .string_array => |a| blk: {
                 const out = try gpa.alloc([]const u8, a.len);
-                for (out, a) |*o, s| o.* = try gpa.dupe(u8, truncate(s, max_len));
+                for (out, a) |*o, s| o.* = try truncateChars(gpa, s, max_len);
                 break :blk .{ .string_array = out };
             },
         };
@@ -92,16 +93,48 @@ pub const Value = union(enum) {
     }
 };
 
-/// Cuts `s` to at most `max_len` bytes without splitting a UTF-8 sequence.
-/// Invalid UTF-8 is cut at the byte limit.
-pub fn truncate(s: []const u8, max_len: ?usize) []const u8 {
-    const limit = max_len orelse return s;
-    if (s.len <= limit) return s;
-    if (!std.unicode.utf8ValidateSlice(s)) return s[0..limit];
-    var end = limit;
-    // Step back over continuation bytes to the start of the cut sequence.
-    while (end > 0 and (s[end] & 0xc0) == 0x80) end -= 1;
-    return s[0..end];
+/// The length of the valid UTF-8 sequence at the start of `s`, or null
+/// when `s` starts with an invalid byte, as Go's decoder sees it.
+fn sequenceLength(s: []const u8) ?usize {
+    const len = std.unicode.utf8ByteSequenceLength(s[0]) catch return null;
+    if (len > s.len) return null;
+    _ = std.unicode.utf8Decode(s[0..len]) catch return null;
+    return len;
+}
+
+/// Copies `s` cut to at most `max_len` Unicode code points, matching Go's
+/// `sdk/internal/attrnorm` truncate. A string no longer than `limit` bytes is
+/// kept as it is. A longer one keeps its first `limit` code points; when it
+/// holds invalid UTF-8, the invalid bytes are removed first.
+pub fn truncateChars(gpa: Allocator, s: []const u8, max_len: ?usize) Allocator.Error![]const u8 {
+    const limit = max_len orelse return gpa.dupe(u8, s);
+    if (s.len <= limit) return gpa.dupe(u8, s);
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const len = sequenceLength(s[i..]) orelse {
+            if (limit == 0) return "";
+            break;
+        };
+        count += 1;
+        if (count > limit) return gpa.dupe(u8, s[0..i]);
+        i += len;
+    }
+    if (i == s.len) return gpa.dupe(u8, s);
+    // An invalid byte at `i`: keep the valid prefix, then copy valid code
+    // points, skipping invalid bytes, up to the limit.
+    var out: std.ArrayList(u8) = try .initCapacity(gpa, s.len - 1);
+    out.appendSliceAssumeCapacity(s[0..i]);
+    while (i < s.len and count < limit) {
+        const len = sequenceLength(s[i..]) orelse {
+            i += 1;
+            continue;
+        };
+        out.appendSliceAssumeCapacity(s[i .. i + len]);
+        i += len;
+        count += 1;
+    }
+    return out.items;
 }
 
 /// An attribute: a key and its value.
@@ -147,7 +180,7 @@ test "Value.from converts Zig values" {
     try testing.expect(!Value.from(1).eql(.{ .double = 1 }));
 }
 
-test "dupe copies every byte and applies the length limit on a UTF-8 boundary" {
+test "dupe copies every byte and truncates by Unicode code points matching Go" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var buf = "héllo".*;
@@ -156,12 +189,19 @@ test "dupe copies every byte and applies the length limit on a UTF-8 boundary" {
     buf[0] = 'X';
     try testing.expectEqualStrings("héllo", copy.value.string);
 
-    // "é" is two bytes at offsets 1 and 2; a limit of 2 must not split it.
+    // Code-point limit of 2 keeps both 'h' and 'é' (3 UTF-8 bytes), matching Go.
     const cut = try kv("k", "héllo").dupe(arena.allocator(), 2);
-    try testing.expectEqualStrings("h", cut.value.string);
-    const strings: []const []const u8 = &.{ "abcdef", "xy" };
-    const cut_array = try kv("k", strings).dupe(arena.allocator(), 3);
-    try testing.expectEqualStrings("abc", cut_array.value.string_array[0]);
+    try testing.expectEqualStrings("hé", cut.value.string);
+    // "café" is 4 code points (5 bytes): limit 4 keeps the whole string.
+    const cafe = try kv("k", "café").dupe(arena.allocator(), 4);
+    try testing.expectEqualStrings("café", cafe.value.string);
+    // Invalid UTF-8 bytes are skipped while counting valid code points.
+    const malformed = try kv("k", "a\xffé\xfez").dupe(arena.allocator(), 2);
+    try testing.expectEqualStrings("aé", malformed.value.string);
+
+    const strings: []const []const u8 = &.{ "héllo", "xy" };
+    const cut_array = try kv("k", strings).dupe(arena.allocator(), 2);
+    try testing.expectEqualStrings("hé", cut_array.value.string_array[0]);
     try testing.expectEqualStrings("xy", cut_array.value.string_array[1]);
 }
 

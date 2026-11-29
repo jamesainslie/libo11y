@@ -6,6 +6,7 @@ using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
+using OpenTelemetry.Metrics;
 using Xunit;
 
 namespace Libo11y.Tests;
@@ -105,7 +106,93 @@ public sealed class CoreTests : IDisposable
                 RuntimeMetrics = false,
                 ExtraLogSinks = [_ => throw new InvalidOperationException("broken sink")],
             }));
+
+        using var recovered = O11y.Setup(HermeticOptions("checkout"));
     }
+
+    [Fact]
+    public async Task Setup_RejectsAConcurrentCallerBeforeInvokingItsCanary()
+    {
+        var enteredCanary = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var finishCanary = new ManualResetEventSlim();
+        var first = HermeticOptions("first-global");
+        first.ExtraLogSinks.Add(_ =>
+        {
+            enteredCanary.SetResult();
+            if (!finishCanary.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("canary was not released");
+        });
+
+        var second = HermeticOptions("second-global");
+        int secondCanaries = 0;
+        second.ExtraLogSinks.Add(_ => secondCanaries++);
+        var firstSetup = Task.Run(() => O11y.Setup(first));
+        try
+        {
+            await enteredCanary.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Throws<AlreadySetupException>(() =>
+            {
+                using var losingSetup = O11y.Setup(second);
+            });
+            Assert.Equal(0, secondCanaries);
+        }
+        finally
+        {
+            finishCanary.Set();
+            using var winner = await firstSetup.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "METRICS")]
+    [InlineData(true, "LOGS")]
+    public void Initialization_DisposesProvidersWhenALaterExporterCannotStart(bool global, string failingSignal)
+    {
+        string service = $"rollback-{failingSignal.ToLowerInvariant()}";
+        using var source = new ActivitySource(service);
+        var spans = new DisposalTrackingExporter<Activity>();
+        var metrics = failingSignal == "LOGS" ? new DisposalTrackingExporter<Metric>() : null;
+        var options = HermeticOptions(service);
+        options.SpanExporter = spans;
+        if (metrics is not null) options.MetricReader = new BaseExportingMetricReader(metrics);
+        options.Env = new Dictionary<string, string>
+        {
+            [$"OTEL_EXPORTER_OTLP_{failingSignal}_ENDPOINT"] = "ftp://collector.invalid",
+            ["OTEL_LOGS_EXPORTER"] = failingSignal == "LOGS" ? "otlp" : "none",
+        };
+        Func<O11yOptions, Telemetry> initialize = global ? O11y.Setup : O11y.Init;
+
+        Assert.Throws<InvalidOptionException>(() =>
+        {
+            using var unexpected = initialize(options);
+        });
+
+        Assert.Equal(1, spans.Disposals);
+        if (metrics is not null) Assert.Equal(1, metrics.Disposals);
+        Assert.False(source.HasListeners());
+        using var replacement = O11y.Setup(HermeticOptions("recovered-global"));
+    }
+
+    private sealed class DisposalTrackingExporter<T> : BaseExporter<T> where T : class
+    {
+        public int Disposals { get; private set; }
+
+        public override ExportResult Export(in Batch<T> batch) => ExportResult.Success;
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Disposals++;
+            base.Dispose(disposing);
+        }
+    }
+
+    private static O11yOptions HermeticOptions(string service) => new()
+    {
+        ServiceName = service,
+        Environment = "test",
+        Env = O11yEnv.Hermetic,
+        ConsoleEnabled = false,
+        RuntimeMetrics = false,
+    };
 
     [Fact]
     public void Init_HonorsSdkDisabledAndRejectsUnsupportedExporters()

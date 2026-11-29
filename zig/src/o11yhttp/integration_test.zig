@@ -1423,3 +1423,60 @@ test "o11yhttp loopback: url.path records percent-decoded path matching Go otelh
     const sp = try rec.expectSpan("GET /files/{name}");
     try testing.expectEqualStrings("/files/a b", findAttr(sp.attributes.items, "url.path").?.string);
 }
+
+test "o11yhttp loopback: absolute-form request target extracts path for url.path and ignore_paths" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const Handler = struct {
+        fn run(sreq: *o11yhttp.ServerRequest) !void {
+            try sreq.respond("ok", .{});
+        }
+    };
+    const srv = try LoopbackServer(void, Handler.run).start(testing.allocator, testing.io, .{
+        .telemetry = rec.telemetry(),
+        .ignore_paths = &.{"/ignored/*"},
+    }, {});
+    defer srv.deinit();
+
+    // Send raw HTTP/1.1 requests with absolute-form targets over TCP.
+    const addr = srv.listener.socket.address;
+    {
+        var stream = try addr.connect(testing.io, .{ .mode = .stream });
+        defer stream.close(testing.io);
+        var wbuf: [512]u8 = undefined;
+        var rbuf: [512]u8 = undefined;
+        var w = stream.writer(testing.io, &wbuf);
+        var r = stream.reader(testing.io, &rbuf);
+        try w.interface.writeAll(
+            "GET http://example.test/files/a%20b?x=1 HTTP/1.1\r\n" ++
+                "Host: example.test\r\n" ++
+                "Connection: close\r\n\r\n",
+        );
+        try w.interface.flush();
+        _ = try r.interface.discardRemaining();
+    }
+    try srv.waitHandled(1);
+    const sp = try rec.expectSpan("GET");
+    try testing.expectEqualStrings("/files/a b", findAttr(sp.attributes.items, "url.path").?.string);
+    rec.reset();
+
+    // Ignored absolute-form target matches /ignored/* after stripping authority and decoding.
+    {
+        var stream = try addr.connect(testing.io, .{ .mode = .stream });
+        defer stream.close(testing.io);
+        var wbuf: [512]u8 = undefined;
+        var rbuf: [512]u8 = undefined;
+        var w = stream.writer(testing.io, &wbuf);
+        var r = stream.reader(testing.io, &rbuf);
+        try w.interface.writeAll(
+            "GET http://example.test/ignored/a%20b HTTP/1.1\r\n" ++
+                "Host: example.test\r\n" ++
+                "Connection: close\r\n\r\n",
+        );
+        try w.interface.flush();
+        _ = try r.interface.discardRemaining();
+    }
+    try srv.waitHandled(2);
+    try testing.expectEqual(@as(usize, 0), rec.spans().len);
+}

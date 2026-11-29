@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const attribute = @import("attribute.zig");
 const KeyValue = attribute.KeyValue;
 const ids = @import("ids.zig");
+const log_processor = @import("log_processor.zig");
 const SpanContext = ids.SpanContext;
 const Tracer = @import("tracer.zig").Tracer;
 const resource_mod = @import("resource.zig");
@@ -60,8 +61,9 @@ pub const Link = struct {
 /// Span limits. A null limit is unlimited. The defaults are the
 /// OpenTelemetry defaults.
 pub const Limits = struct {
-    /// The longest string attribute value kept, in bytes. Longer values
-    /// are cut on a UTF-8 boundary.
+    /// The longest string attribute value kept, in Unicode code points.
+    /// Longer values keep their first `attribute_value_length` valid code
+    /// points, matching Go's `sdk/trace`.
     attribute_value_length: ?usize = null,
     attribute_count: ?u32 = 128,
     event_count: ?u32 = 128,
@@ -79,8 +81,9 @@ pub const Limits = struct {
 /// - `OTEL_SPAN_LINK_COUNT_LIMIT`
 /// - `OTEL_LINK_ATTRIBUTE_COUNT_LIMIT`
 ///
-/// A negative integer means unlimited (`null`). Invalid or blank values are
-/// ignored so the fallback or default applies.
+/// A negative integer means unlimited (`null`). Unset or empty values fall
+/// through to the next key; a non-empty invalid value stops the lookup and
+/// leaves the default in place, matching Go's `sdk/trace/internal/env.firstInt`.
 pub fn limitsFromEnv(env: anytype) Limits {
     var limits: Limits = .{};
     if (firstEnvInt(env, &.{ "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT" })) |n| {
@@ -107,10 +110,7 @@ pub fn limitsFromEnv(env: anytype) Limits {
 fn firstEnvInt(env: anytype, comptime keys: []const []const u8) ?i64 {
     inline for (keys) |key| {
         if (env.get(key)) |raw| {
-            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            if (trimmed.len > 0) {
-                if (std.fmt.parseInt(i64, trimmed, 10)) |n| return n else |_| {}
-            }
+            if (raw.len > 0) return log_processor.parseAtoi(raw);
         }
     }
     return null;
