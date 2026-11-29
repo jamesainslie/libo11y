@@ -160,6 +160,24 @@ export function conformanceProblems(input: ConformanceInput): string[] {
         );
       }
     }
+    for (const ev of span.events ?? []) {
+      for (const key of Object.keys(ev.attributes ?? {})) {
+        if (isSecret(key)) {
+          problems.push(
+            `o11ytest: span ${goQuote(span.name)} event ${goQuote(ev.name)} carries secret-classified attribute ${goQuote(key)} in the clear`,
+          );
+        }
+      }
+    }
+    for (const [i, link] of (span.links ?? []).entries()) {
+      for (const key of Object.keys(link.attributes ?? {})) {
+        if (isSecret(key)) {
+          problems.push(
+            `o11ytest: span ${goQuote(span.name)} link ${i} carries secret-classified attribute ${goQuote(key)} in the clear`,
+          );
+        }
+      }
+    }
   }
   return problems;
 }

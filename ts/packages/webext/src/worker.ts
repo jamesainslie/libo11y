@@ -178,11 +178,14 @@ function isExportFrame(m: unknown): boolean {
 async function accept(message: unknown, target: Accepting | undefined): Promise<ExportReply> {
   if (target === undefined) return refused("the worker's telemetry is not set up");
   if (!isExportMessage(message)) return refused("malformed export message");
-  const epoch = target.grantEpoch();
+  let epoch = target.grantEpoch();
+  const beforeRevocation = target.consentSync.observedRevocation();
   const stillGranted = () => epoch === target.grantEpoch() && target.gate.recording();
   if (!(await target.consentSync.refresh())) return refused("stored consent could not be read");
   const revocation = target.consentSync.observedRevocation();
   if ((message.revocation ?? 0) !== revocation) return refused(CONSENT_CLOSED);
+  // Catching up to the message's own revocation generation re-opened consent cleanly.
+  if (revocation !== beforeRevocation) epoch = target.grantEpoch();
   if (target.sdkDisabled) return ACCEPTED;
   if (!stillGranted()) return refused(CONSENT_CLOSED);
   // Register the write before starting it, and keep it pending until any rollback finishes.
@@ -342,6 +345,7 @@ export async function setupWorkerWith(
   let queueRevocation: number;
   let queueUsable = true;
   let persistentQueue = false;
+  let consentSync: ConsentSync | undefined;
   const markQueue = async (generation: number): Promise<void> => {
     // A memory fallback cannot attest to any IndexedDB batches left by an earlier wake.
     if (!persistentQueue || generation <= queueRevocation) return;
@@ -380,7 +384,7 @@ export async function setupWorkerWith(
       await markQueue(storedRevocation);
     }
     const deliveryGate = {
-      recording: () => queueUsable && controller.recording(),
+      recording: () => queueUsable && (consentSync?.verified() ?? false) && controller.recording(),
       subscribe: controller.subscribe,
     };
     const endpoints = deps.resolveEndpoints(options, hermetic);
@@ -430,6 +434,7 @@ export async function setupWorkerWith(
   const { controller, deliveryGate, queue, delivery, endpoints } = built;
   const telemetry = core;
   const sync = syncConsent(controller, chrome, storedRevocation, true);
+  consentSync = sync;
   steps.push(sync.stop);
   let grantEpoch = 0;
   const pendingAccepts = new Set<Promise<ExportReply>>();
@@ -488,8 +493,9 @@ export async function setupWorkerWith(
     return shutdownPromise;
   };
 
+  let refreshed = false;
   try {
-    await sync.refresh();
+    refreshed = await sync.refresh();
     setActiveConsent(controller.consent);
     if (options.fetch !== false) {
       const f = typeof options.fetch === "object" ? options.fetch : {};
@@ -521,6 +527,6 @@ export async function setupWorkerWith(
     markQueue,
   });
   setTimeout(releaseHeld, 0);
-  void delivery.drain();
+  if (refreshed) void delivery.drain();
   return handle;
 }

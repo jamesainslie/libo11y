@@ -344,15 +344,18 @@ three keys inside `config` and ignores the rest:
 
 Code sets the limits. Without `limits.sessionSampleRate`, the range is
 `[rate, rate]`, so the rate does not move. A document applies to the next
-session, never to the running one, except for `enabled: false`. The
-newest document and the one before it are cached in `localStorage` under
-`libo11y.rum.config`, and up to 8 pinned documents for active sessions are
-stored under `libo11y.rum.config.pinned` (in `chrome.storage.local` in
-extensions), so a reload or another tab resuming a session keeps the
-document that session started under even after newer versions arrive. A
-new session takes the newest. Each session records the version it started
-under as `o11y.rum.config.version` on its `o11y.rum.session.start` event
-and its view summaries. Revoking consent removes both keys.
+session, never to the running one, except for kill-switch transitions
+(`enabled: false` and back to `true`), which take effect at once, and a
+resumed session that started on fallback settings, which adopts its own
+pinned document if it arrives on a later refresh. The newest document and
+the one before it are cached in `localStorage` under `libo11y.rum.config`,
+and up to 8 pinned documents for active sessions are stored under
+`libo11y.rum.config.pinned` (in `chrome.storage.local` in extensions), so
+a reload or another tab resuming a session keeps the document that session
+started under even after newer versions arrive. A new session takes the
+newest. Each session records the version it started under as
+`o11y.rum.config.version` on its `o11y.rum.session.start` event and its
+view summaries. Revoking consent removes both keys.
 
 ## Loading
 

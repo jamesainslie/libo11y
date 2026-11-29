@@ -133,14 +133,20 @@ export async function openStorageQueue(opts: StorageQueueOptions): Promise<Persi
     try {
       keys = await storage.getAllKeys();
     } catch (err) {
-      if (requireSuccess) throw err;
+      if (requireSuccess) {
+        cleaned = false;
+        throw err;
+      }
       diag.warn("libo11y: react-native: listing the retry queue's orphans failed", err);
       return;
     }
     for (const key of keys) {
       if (key.startsWith(bodyPrefix) && !entries.has(key.slice(bodyPrefix.length))) {
         await storage.removeItem(key).catch((err: unknown) => {
-          if (requireSuccess) throw err;
+          if (requireSuccess) {
+            cleaned = false;
+            throw err;
+          }
           diag.warn("libo11y: react-native: removing an orphan of the retry queue failed", err);
         });
       }

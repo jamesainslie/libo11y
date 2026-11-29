@@ -1079,3 +1079,44 @@ test("the worker serializes revocation writes from two extension contexts", asyn
     }
   });
 });
+
+test("a running worker accepts a post-regrant frame that arrives before storage.onChanged", async () => {
+  const queue = { ...seededQueue(), kind: "indexeddb" as const };
+  const r = rig({ stored: "granted", queue });
+  await withWorker(r, BASE, async (h) => {
+    await r.ext.settle();
+    // Mutate storage directly without emitting storage.onChanged, simulating a message racing ahead.
+    r.ext.stored.set(CONSENT_STORAGE_KEY, "denied");
+    r.ext.stored.set(CONSENT_REVOCATION_KEY, 1);
+    r.ext.stored.set(CONSENT_STORAGE_KEY, "granted");
+    const reply = (await r.content.chrome.runtime.sendMessage({ ...exportMessage(), revocation: 1 })) as {
+      ok: boolean;
+      reason?: string;
+    };
+    assert.equal(reply.ok, true, `expected post-regrant frame to be accepted, got ${reply.reason}`);
+    assert.equal(h.consent.state(), "granted");
+    assert.equal(queue.entries.size, 1);
+  });
+});
+
+test("a worker keeps delivery closed when its final startup consent refresh fails", async () => {
+  const queue = { ...seededQueue(), kind: "indexeddb" as const };
+  const r = rig({ stored: "granted", queue });
+  const local = r.worker.chrome.storage?.local;
+  assert.ok(local);
+  const origGet = local.get;
+  let reads = 0;
+  local.get = async (keys) => {
+    reads++;
+    if (reads === 1) {
+      const snap = await origGet(keys);
+      r.ext.stored.set(CONSENT_STORAGE_KEY, "denied");
+      return snap;
+    }
+    throw new Error("storage unavailable during refresh");
+  };
+  await withWorker(r, BASE, async () => {
+    assert.ok(!r.log.includes("drain"), "seeded batch must not drain when startup refresh failed");
+    assert.equal(queue.entries.size, 1);
+  });
+});
