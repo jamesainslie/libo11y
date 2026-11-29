@@ -6,10 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import ing.o11y.libo11y.O11yRecord;
+import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.common.KeyValue;
+import io.opentelemetry.api.common.Value;
+import io.opentelemetry.api.logs.Severity;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.SpanKind;
@@ -260,6 +264,95 @@ class AssertConformsTest {
                         .contains("log record \"login\" carries secret-classified attribute \"" + SECRET_KEY
                                 + "\" in the clear"),
                 err.getMessage());
+    }
+
+    private static LogRecordData logRecordWith(O11yRecorder rec, Attributes attrs) {
+        return TestLogRecordData.builder()
+                .setResource(rec.telemetry().resource())
+                .setInstrumentationScopeInfo(InstrumentationScopeInfo.create("bridge"))
+                .setTimestamp(1L, java.util.concurrent.TimeUnit.NANOSECONDS)
+                .setBody("login")
+                .setAttributes(attrs)
+                .build();
+    }
+
+    private static List<String> logProblems(O11yRecorder rec, List<LogRecordData> records, Map<String, Object> attrs) {
+        List<String> problems = new ArrayList<>();
+        StructuredLogger.LogEntry entry =
+                new StructuredLogger.LogEntry(java.time.Instant.EPOCH, Severity.INFO, "login", null, "", "", "", attrs);
+        ConformanceChecks.checkLogs(rec.telemetry().policy(), records, List.of(entry), problems);
+        return problems;
+    }
+
+    @Test
+    void secretNestedInAKeyValueListLogAttributeFails(O11yRecorder rec) {
+        Attributes attrs = Attributes.of(
+                AttributeKey.valueKey("http"),
+                Value.of(KeyValue.of("request.header.authorization", Value.of("Bearer x"))));
+        List<String> problems = logProblems(rec, List.of(logRecordWith(rec, attrs)), Map.of());
+        assertEquals(
+                List.of("log record \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void secretInAMapInsideAnArrayLogAttributeFails(O11yRecorder rec) {
+        Value<?> header = Value.of(KeyValue.of("header.authorization", Value.of("Bearer x")));
+        Attributes attrs = Attributes.of(AttributeKey.valueKey("http.request"), Value.of(List.of(header, header)));
+        List<String> problems = logProblems(rec, List.of(logRecordWith(rec, attrs)), Map.of());
+        assertEquals(
+                List.of("log record \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void compositeUnderASecretLogAttributeKeyFails(O11yRecorder rec) {
+        Attributes attrs = Attributes.of(
+                AttributeKey.valueKey("http.request"),
+                Value.of(KeyValue.of("header.authorization", Value.of(KeyValue.of("scheme", Value.of("Bearer"))))));
+        List<String> problems = logProblems(rec, List.of(logRecordWith(rec, attrs)), Map.of());
+        assertEquals(
+                List.of("log record \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void secretInAMapInsideAListOnALogEntryFails(O11yRecorder rec) {
+        Map<String, Object> header = Map.of("header.authorization", "Bearer x");
+        List<String> problems = logProblems(rec, List.of(), Map.of("http.request", List.of(header, header)));
+        assertEquals(
+                List.of("log entry \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void secretInAMapInsideAnArrayOnALogEntryFails(O11yRecorder rec) {
+        Object[] headers = {Map.of("header.authorization", "Bearer x")};
+        List<String> problems = logProblems(rec, List.of(), Map.of("http.request", headers));
+        assertEquals(
+                List.of("log entry \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void compositeUnderASecretKeyOnALogEntryFails(O11yRecorder rec) {
+        List<String> problems =
+                logProblems(rec, List.of(), Map.of(SECRET_KEY, Map.of("scheme", "Bearer", "token", "x")));
+        assertEquals(
+                List.of("log entry \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void cleanNestedLogAttributesPass(O11yRecorder rec) {
+        Attributes attrs = Attributes.of(
+                AttributeKey.valueKey("http"),
+                Value.of(KeyValue.of("request.method", Value.of(List.of(Value.of("GET"))))));
+        Map<String, Object> nested = new LinkedHashMap<>();
+        nested.put("request.method", List.of(Map.of("verb", "GET")));
+        nested.put("optional", null);
+        List<String> problems = logProblems(rec, List.of(logRecordWith(rec, attrs)), Map.of("http", nested));
+        assertEquals(List.of(), problems);
     }
 
     private static MetricData sumWithExemplar(Attributes pointAttrs, Attributes exemplarAttrs) {
