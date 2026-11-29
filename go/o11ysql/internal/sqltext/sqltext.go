@@ -232,7 +232,7 @@ func Summarize(sanitized string, dialect Dialect) (operation, collection string)
 			continue // inside a call or a column list
 		}
 		keyword := strings.ToUpper(toks[k])
-		if !namesTable(operation, keyword, toks, k) {
+		if !namesTable(operation, keyword, toks, k, len(subquery) > 0) {
 			continue
 		}
 		j := k + 1
@@ -455,8 +455,8 @@ func skipSQLiteIndexHint(toks []string, i int) int {
 }
 
 // namesTable reports whether keyword, the upper-cased toks[k], is followed
-// by a table name.
-func namesTable(operation, keyword string, toks []string, k int) bool {
+// by a table name (or derived source such as MERGE/DELETE ... USING (...)).
+func namesTable(operation, keyword string, toks []string, k int, inSubquery bool) bool {
 	prev := ""
 	if k > 0 {
 		prev = strings.ToUpper(toks[k-1])
@@ -469,7 +469,7 @@ func namesTable(operation, keyword string, toks []string, k int) bool {
 	case "UPDATE":
 		return !updateClause[prev]
 	case "USING":
-		return (operation == "DELETE" || operation == "MERGE") && k+1 < len(toks) && toks[k+1] != "("
+		return (operation == "DELETE" || operation == "MERGE") && !inSubquery
 	}
 	return false
 }
