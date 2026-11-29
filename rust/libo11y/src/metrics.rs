@@ -83,7 +83,9 @@ impl<E: PushMetricExporter> PendingMetricExporter for PendingMetric<E> {
     }
 
     fn discard(self: Box<Self>) {
-        let _ = self.0.shutdown_with_timeout(Duration::ZERO);
+        crate::lifecycle::shutdown_then_drop(self.0, |exporter| {
+            let _ = exporter.shutdown_with_timeout(Duration::ZERO);
+        });
     }
 }
 
@@ -110,7 +112,9 @@ impl<S: MetricSink> PendingMetricExporter for PendingSink<S> {
     }
 
     fn discard(self: Box<Self>) {
-        let _ = self.0.shutdown_with_timeout(Duration::ZERO);
+        crate::lifecycle::shutdown_then_drop(self.0, |sink| {
+            let _ = sink.shutdown_with_timeout(Duration::ZERO);
+        });
     }
 }
 

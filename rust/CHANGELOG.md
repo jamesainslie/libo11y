@@ -190,15 +190,17 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   `Builder::build()` or `Builder::setup()` fails early, replaces a component,
   drops an unused builder, or unwinds from a panicking user callback (error
   handler, metric view, `EnvLookup`, or `SpanProcessor::set_resource`), running
-  each teardown hook independently with panic recovery and a bounded wait
-  (leaking rather than running inline any hook whose worker thread cannot be
-  spawned); isolate injected and batch span processors independently during
-  both explicit SDK shutdown/flush and `Sdk::abandon` with per-processor busy
-  serialization (shared with direct `SdkTracerProvider::force_flush()`, which
-  returns `"still running from an earlier call"` while a flush or panic-payload
-  cleanup is already active on that processor, and with direct
-  `SdkTracerProvider::shutdown_with_timeout()` and provider drop, which run
-  through the bounded worker path and convert processor shutdown panics into
+  each teardown hook independently with panic recovery (catching shutdown and
+  `Drop` panics separately) and a bounded wait (leaking rather than running
+  inline any hook whose worker thread cannot be spawned); isolate injected and
+  batch span processors independently during both explicit SDK shutdown/flush
+  and `Sdk::abandon` with per-processor busy serialization (shared with direct
+  `SdkTracerProvider::force_flush()`, which returns `"still running from an
+  earlier call"` while a flush or panic-payload cleanup is already active on
+  that processor, and with direct `SdkTracerProvider::shutdown_with_timeout()`
+  and provider drop, which run through the bounded worker path, offload final
+  processor `Drop` to a bounded 500 ms panic-safe worker that leaks on
+  thread-spawn exhaustion, and convert processor shutdown panics into
   `OTelSdkError::InternalFailure`), shared shutdown completion/result
   tracking, caller-deadline export-failure draining, and combined
   panic-plus-export-error reporting so a panicking or blocked custom span

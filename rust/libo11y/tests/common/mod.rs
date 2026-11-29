@@ -105,6 +105,16 @@ impl Gate {
         let _open = cv.wait_while(guard, |open| !*open).expect("gate");
     }
 
+    /// Waits up to `timeout` for the gate to open, returning whether it opened.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let (open, cv) = &*self.0;
+        let guard = open.lock().expect("gate");
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |open| !*open)
+            .expect("gate");
+        *guard
+    }
+
     pub fn open(&self) {
         let (open, cv) = &*self.0;
         *open.lock().expect("gate") = true;

@@ -401,13 +401,17 @@ impl Sdk {
         let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(4);
         if let Some(logs) = self.0.logger_provider.clone() {
             stops.push(Box::new(move || {
-                let _ = logs.shutdown_with_timeout(Duration::ZERO);
+                crate::lifecycle::shutdown_then_drop(logs, |l| {
+                    let _ = l.shutdown_with_timeout(Duration::ZERO);
+                });
             }));
         }
         stops.extend(self.0.tracer_provider.discard_stops());
         let metrics = self.0.meter_provider.clone();
         stops.push(Box::new(move || {
-            let _ = metrics.shutdown_with_timeout(Duration::ZERO);
+            crate::lifecycle::shutdown_then_drop(metrics, |m| {
+                let _ = m.shutdown_with_timeout(Duration::ZERO);
+            });
         }));
         crate::lifecycle::discard_all(stops);
     }

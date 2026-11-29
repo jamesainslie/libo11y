@@ -190,7 +190,9 @@ impl Drop for OnceSpanProcessor {
 enum ProcessorShutdownState {
     #[default]
     Idle,
-    Running,
+    Running {
+        observers: Vec<StepProgress>,
+    },
     Done(StoredShutdownOutcome),
 }
 
@@ -235,6 +237,12 @@ impl StoredShutdownOutcome {
 enum ShutdownClaim {
     Run,
     Wait,
+}
+
+enum ObserveShutdownClaim {
+    Run,
+    Wait,
+    AlreadyRecorded,
 }
 
 enum FlushClaim {
@@ -318,10 +326,43 @@ impl SharedSpanProcessor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, ProcessorShutdownState::Idle) {
-            *state = ProcessorShutdownState::Running;
+            *state = ProcessorShutdownState::Running {
+                observers: Vec::new(),
+            };
             ShutdownClaim::Run
         } else {
             ShutdownClaim::Wait
+        }
+    }
+
+    /// Transitions shutdown from `Idle` to `Running` for the first caller,
+    /// attaches `progress` as an observer when another caller is currently
+    /// running shutdown so completion publishes immediately into `progress`,
+    /// or immediately records the stored outcome when shutdown already
+    /// finished.
+    fn begin_or_observe_shutdown(&self, progress: &StepProgress) -> ObserveShutdownClaim {
+        let mut state = self
+            .0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &mut *state {
+            ProcessorShutdownState::Idle => {
+                *state = ProcessorShutdownState::Running {
+                    observers: Vec::new(),
+                };
+                ObserveShutdownClaim::Run
+            }
+            ProcessorShutdownState::Running { observers } => {
+                observers.push(progress.clone());
+                ObserveShutdownClaim::Wait
+            }
+            ProcessorShutdownState::Done(outcome) => {
+                let outcome = outcome.clone();
+                drop(state);
+                record_processor_outcome(progress, outcome.into_processor_outcome());
+                ObserveShutdownClaim::AlreadyRecorded
+            }
         }
     }
 
@@ -367,13 +408,25 @@ impl SharedSpanProcessor {
         FlushClaim::Claimed(guard)
     }
 
-    /// Records the final shutdown outcome and wakes every waiting caller.
+    /// Records the final shutdown outcome, publishes it to any registered
+    /// [`StepProgress`] observers before releasing the state lock (so waiters
+    /// observing `Done` never race ahead of observer publication), and wakes
+    /// every waiting caller.
     fn finish_shutdown(&self, outcome: StoredShutdownOutcome) {
-        *self
+        let mut state = self
             .0
             .shutdown
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = ProcessorShutdownState::Done(outcome);
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev = std::mem::replace(&mut *state, ProcessorShutdownState::Done(outcome));
+        if let ProcessorShutdownState::Running { observers } = prev
+            && let ProcessorShutdownState::Done(ref stored) = *state
+        {
+            for observer in observers {
+                record_processor_outcome(&observer, stored.clone().into_processor_outcome());
+            }
+        }
+        drop(state);
         self.0.shutdown_done.notify_all();
     }
 
@@ -429,7 +482,7 @@ impl SharedSpanProcessor {
                         .0
                         .shutdown_done
                         .wait_timeout_while(state, left, |s| {
-                            matches!(s, ProcessorShutdownState::Running)
+                            matches!(s, ProcessorShutdownState::Running { .. })
                         })
                         .unwrap_or_else(PoisonError::into_inner);
                     state
@@ -438,13 +491,66 @@ impl SharedSpanProcessor {
             None => self
                 .0
                 .shutdown_done
-                .wait_while(state, |s| matches!(s, ProcessorShutdownState::Running))
+                .wait_while(state, |s| {
+                    matches!(s, ProcessorShutdownState::Running { .. })
+                })
                 .unwrap_or_else(PoisonError::into_inner),
         };
         match &*state {
             ProcessorShutdownState::Done(outcome) => outcome.clone().into_processor_outcome(),
-            ProcessorShutdownState::Running => ProcessorOutcome::TimedOut(timeout),
+            ProcessorShutdownState::Running { .. } => ProcessorOutcome::TimedOut(timeout),
             ProcessorShutdownState::Idle => ProcessorOutcome::Result(Ok(())),
+        }
+    }
+
+    /// Waits up to `deadline` for an in-flight shutdown observed via
+    /// [`Self::begin_or_observe_shutdown`], recording a timeout in `progress`
+    /// only if the shutdown is still running when `deadline` elapses.
+    ///
+    /// Completed outcomes are published into `progress` by
+    /// [`Self::finish_shutdown`] while holding `self.0.shutdown`, so this
+    /// waiter never double-records completed outcomes.
+    fn wait_observed_shutdown(
+        &self,
+        deadline: Option<Instant>,
+        timeout: Duration,
+        progress: &StepProgress,
+    ) {
+        let state = self
+            .0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*state, ProcessorShutdownState::Running { .. }) {
+            return;
+        }
+        let state = match deadline {
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    state
+                } else {
+                    let (state, _) = self
+                        .0
+                        .shutdown_done
+                        .wait_timeout_while(state, left, |s| {
+                            matches!(s, ProcessorShutdownState::Running { .. })
+                        })
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state
+                }
+            }
+            None => self
+                .0
+                .shutdown_done
+                .wait_while(state, |s| {
+                    matches!(s, ProcessorShutdownState::Running { .. })
+                })
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+        if matches!(*state, ProcessorShutdownState::Running { .. }) {
+            drop(state);
+            progress.record_timeout(timeout);
         }
     }
 
@@ -583,9 +689,10 @@ impl TracePipeline {
         let mut to_run = Vec::with_capacity(self.processors.len());
         let mut to_wait = Vec::new();
         for (i, processor) in self.processors.iter().enumerate() {
-            match processor.begin_shutdown() {
-                ShutdownClaim::Run => to_run.push((i, processor.clone())),
-                ShutdownClaim::Wait => to_wait.push(processor.clone()),
+            match processor.begin_or_observe_shutdown(progress) {
+                ObserveShutdownClaim::Run => to_run.push((i, processor.clone())),
+                ObserveShutdownClaim::Wait => to_wait.push(processor.clone()),
+                ObserveShutdownClaim::AlreadyRecorded => {}
             }
         }
         // Mark `SdkTracerProvider` shut down immediately; every processor is
@@ -640,7 +747,7 @@ impl TracePipeline {
         }
 
         for processor in to_wait {
-            record_processor_outcome(progress, processor.wait_shutdown(deadline, report_timeout));
+            processor.wait_observed_shutdown(deadline, report_timeout, progress);
         }
 
         StepOutcome::default()
@@ -755,7 +862,9 @@ impl TracePipeline {
         if self.processors.is_empty() {
             let provider = self.provider.clone();
             return vec![Box::new(move || {
-                let _ = provider.shutdown_with_timeout(Duration::ZERO);
+                crate::lifecycle::shutdown_then_drop(provider, |p| {
+                    let _ = p.shutdown_with_timeout(Duration::ZERO);
+                });
             })];
         }
         let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(self.processors.len());
@@ -828,7 +937,9 @@ impl<E: SpanExporter + 'static> PendingSpanExporter for Pending<E> {
 
     fn discard(self: Box<Self>) {
         // Nothing reached the exporter, so there is nothing to flush.
-        let _ = self.0.shutdown_with_timeout(Duration::ZERO);
+        crate::lifecycle::shutdown_then_drop(self.0, |exporter| {
+            let _ = exporter.shutdown_with_timeout(Duration::ZERO);
+        });
     }
 }
 
@@ -990,7 +1101,9 @@ impl Drop for PendingTraceParts {
         let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(2);
         if let Some(processor) = self.processor.take() {
             stops.push(Box::new(move || {
-                let _ = processor.shutdown_with_timeout(Duration::ZERO);
+                crate::lifecycle::shutdown_then_drop(processor, |processor| {
+                    let _ = processor.shutdown_with_timeout(Duration::ZERO);
+                });
             }));
         }
         if let Some(exporter) = self.exporter.take() {
