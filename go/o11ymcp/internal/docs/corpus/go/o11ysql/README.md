@@ -1,8 +1,12 @@
 # o11ysql
 
 o11ysql instruments `database/sql` with the database semantic conventions.
-It wraps a `driver.Connector`, so it works with any driver. The usage guide
-is in [the Go README](../README.md).
+It wraps a `driver.Connector` whose connections implement `driver.ConnBeginTx`
+and whose prepared statements implement `driver.StmtExecContext` and
+`driver.StmtQueryContext`; transactions or prepared statements on legacy
+drivers lacking those interfaces return `ErrLegacyDriver` (see package docs
+in [o11ysql.go](o11ysql.go)). The usage guide is in
+[the Go README](../README.md).
 
 ## Why libo11y owns this code
 

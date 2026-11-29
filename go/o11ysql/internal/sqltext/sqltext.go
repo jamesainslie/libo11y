@@ -469,7 +469,23 @@ func namesTable(operation, keyword string, toks []string, k int, inSubquery bool
 	case "UPDATE":
 		return !updateClause[prev]
 	case "USING":
-		return (operation == "DELETE" || operation == "MERGE") && !inSubquery
+		if (operation != "DELETE" && operation != "MERGE") || inSubquery {
+			return false
+		}
+		if k+1 < len(toks) && toks[k+1] == "(" {
+			// Distinguish JOIN ... USING (col, ...) from derived sources
+			// such as MERGE/DELETE ... USING (VALUES|SELECT|WITH|TABLE ...).
+			p := k + 1
+			for p < len(toks) && toks[p] == "(" {
+				p++
+			}
+			if p >= len(toks) {
+				return true // fail closed on a truncated USING (
+			}
+			next := strings.ToUpper(toks[p])
+			return next == "SELECT" || next == "WITH" || next == "VALUES" || next == "TABLE"
+		}
+		return true
 	}
 	return false
 }

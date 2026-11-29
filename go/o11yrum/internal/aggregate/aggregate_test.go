@@ -81,7 +81,8 @@ func TestMergeDeltaHistogram(t *testing.T) {
 	if err := a.Merge(d, set, []uint64{1, 0, 1}, 3.2, &lo, &hi); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Merge(d, set, []uint64{0, 2, 0}, 3.0, nil, nil); err != nil {
+	lo2, hi2 := 1.2, 1.8
+	if err := a.Merge(d, set, []uint64{0, 2, 0}, 3.0, &lo2, &hi2); err != nil {
 		t.Fatal(err)
 	}
 	h := a.Produce()[0].Metrics[0].Data.(metricdata.Histogram[float64]).DataPoints[0]
@@ -352,6 +353,98 @@ func TestMergeExtrema(t *testing.T) {
 	if got := a.Produce(); len(got) != 0 {
 		t.Fatalf("an empty delta or a refused one left %+v", got)
 	}
+}
+
+func TestMergeExtremaTrackedIndependently(t *testing.T) {
+	d := Desc{Scope: "s", Name: "h", Unit: "s", Kind: Histogram, Bounds: []float64{10}}
+	set := attribute.NewSet()
+	ptr := func(v float64) *float64 { return &v }
+	dpOf := func(a *Aggregator) metricdata.HistogramDataPoint[float64] {
+		t.Helper()
+		return a.Produce()[0].Metrics[0].Data.(metricdata.Histogram[float64]).DataPoints[0]
+	}
+
+	t.Run("min-only delta does not fabricate max", func(t *testing.T) {
+		a := New(10, time.Now)
+		if err := a.Merge(d, set, []uint64{1, 0}, 3, ptr(3), nil); err != nil {
+			t.Fatal(err)
+		}
+		dp := dpOf(a)
+		if v, ok := dp.Min.Value(); !ok || v != 3 {
+			t.Errorf("Min = (%v, %v), want (3, true)", v, ok)
+		}
+		if v, ok := dp.Max.Value(); ok {
+			t.Errorf("Max = (%v, true), want unset", v)
+		}
+	})
+
+	t.Run("nonempty delta without extrema clears prior extrema", func(t *testing.T) {
+		a := New(10, time.Now)
+		if err := a.Merge(d, set, []uint64{1, 0}, 3, ptr(3), ptr(3)); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Merge(d, set, []uint64{0, 1}, 20, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		dp := dpOf(a)
+		if v, ok := dp.Min.Value(); ok {
+			t.Errorf("Min = (%v, true), want unset after delta without min", v)
+		}
+		if v, ok := dp.Max.Value(); ok {
+			t.Errorf("Max = (%v, true), want unset after delta without max", v)
+		}
+	})
+
+	t.Run("missing min stays omitted even after later delta provides min", func(t *testing.T) {
+		a := New(10, time.Now)
+		if err := a.Merge(d, set, []uint64{1, 0}, 5, nil, ptr(5)); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Merge(d, set, []uint64{0, 1}, 20, ptr(2), ptr(20)); err != nil {
+			t.Fatal(err)
+		}
+		dp := dpOf(a)
+		if v, ok := dp.Min.Value(); ok {
+			t.Errorf("Min = (%v, true), want unset because earlier delta lacked min", v)
+		}
+		if v, ok := dp.Max.Value(); !ok || v != 20 {
+			t.Errorf("Max = (%v, %v), want (20, true)", v, ok)
+		}
+	})
+
+	t.Run("max-only delta does not fabricate min and Record preserves omission", func(t *testing.T) {
+		a := New(10, time.Now)
+		if err := a.Merge(d, set, []uint64{1, 0}, 4, nil, ptr(4)); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Record(d, set, 1); err != nil {
+			t.Fatal(err)
+		}
+		dp := dpOf(a)
+		if v, ok := dp.Min.Value(); ok {
+			t.Errorf("Min = (%v, true), want unset", v)
+		}
+		if v, ok := dp.Max.Value(); !ok || v != 4 {
+			t.Errorf("Max = (%v, %v), want (4, true)", v, ok)
+		}
+	})
+
+	t.Run("empty delta without extrema preserves prior extrema", func(t *testing.T) {
+		a := New(10, time.Now)
+		if err := a.Merge(d, set, []uint64{1, 0}, 3, ptr(3), ptr(3)); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Merge(d, set, []uint64{0, 0}, 0, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		dp := dpOf(a)
+		if v, ok := dp.Min.Value(); !ok || v != 3 {
+			t.Errorf("Min = (%v, %v), want (3, true)", v, ok)
+		}
+		if v, ok := dp.Max.Value(); !ok || v != 3 {
+			t.Errorf("Max = (%v, %v), want (3, true)", v, ok)
+		}
+	})
 }
 
 func TestRefusedFirstMeasurementLeavesNoSeries(t *testing.T) {

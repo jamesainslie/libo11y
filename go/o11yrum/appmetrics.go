@@ -133,26 +133,49 @@ type appMetricSet struct {
 	mu    sync.Mutex
 	max   int
 	known map[string]map[appMetricID]bool // by service.name
+	admit map[string]*sync.Mutex          // serializes first admission per service.name
 }
 
 type appMetricID struct{ scope, name string }
 
-// room reports whether service may aggregate the metric: it already has,
-// or it has a slot left.
-func (s *appMetricSet) room(service string, id appMetricID) bool {
+// has reports whether service has already admitted id.
+func (s *appMetricSet) has(service string, id appMetricID) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	known := s.known[service]
-	return known[id] || len(known) < s.max
+	return s.known[service][id]
 }
 
-// add takes a slot for a metric that aggregated a point. Requests racing
-// for the last slot can each aggregate a point before one takes it; every
-// one of them keeps its slot, so a metric in the aggregator never stops
-// updating. The overshoot is bounded by the number of concurrent requests.
+// hasRoom reports whether service has a free slot for a new metric.
+func (s *appMetricSet) hasRoom(service string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.known[service]) < s.max
+}
+
+// admitLock returns the per-service mutex that serializes first-time metric
+// admission so concurrent requests cannot exceed max_metrics_per_app while
+// rejected metrics still consume no slot.
+func (s *appMetricSet) admitLock(service string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.admit == nil {
+		s.admit = map[string]*sync.Mutex{}
+	}
+	m := s.admit[service]
+	if m == nil {
+		m = &sync.Mutex{}
+		s.admit[service] = m
+	}
+	return m
+}
+
+// add records id as an admitted metric for service.
 func (s *appMetricSet) add(service string, id appMetricID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.known == nil {
+		s.known = map[string]map[appMetricID]bool{}
+	}
 	known := s.known[service]
 	if known == nil {
 		known = map[appMetricID]bool{}
@@ -213,17 +236,40 @@ func (d *deriver) appMetric(service, scope string, m pmetric.Metric, drops dropC
 		return reasonUnsupportedMetric
 	}
 	id := appMetricID{scope, name}
-	if !d.apps.room(service, id) {
+	// Already admitted metrics aggregate without taking the per-service
+	// admission lock.
+	if d.apps.has(service, id) {
+		d.aggregateAppMetric(service, desc, m, drops)
+		return ""
+	}
+	return d.admitAndAggregate(service, id, desc, m, drops)
+}
+
+// admitAndAggregate serializes first-time admission per service so concurrent
+// requests racing for the last slot cannot exceed max_metrics_per_app, while
+// a metric whose points are all refused still consumes no slot.
+func (d *deriver) admitAndAggregate(service string, id appMetricID, desc aggregate.Desc, m pmetric.Metric, drops dropCounts) string {
+	admitMu := d.apps.admitLock(service)
+	admitMu.Lock()
+	if d.apps.has(service, id) {
+		admitMu.Unlock()
+		d.aggregateAppMetric(service, desc, m, drops)
+		return ""
+	}
+	defer admitMu.Unlock()
+	if !d.apps.hasRoom(service) {
 		return reasonMetricLimit
 	}
-	// A metric takes a slot only once a point aggregates, so junk metrics
-	// whose points are all refused cannot use up the app's slots.
+	if d.aggregateAppMetric(service, desc, m, drops) {
+		d.apps.add(service, id)
+	}
+	return ""
+}
+
+// aggregateAppMetric aggregates the data points of m and reports whether at
+// least one point succeeded.
+func (d *deriver) aggregateAppMetric(service string, desc aggregate.Desc, m pmetric.Metric, drops dropCounts) bool {
 	aggregated := false
-	defer func() {
-		if aggregated {
-			d.apps.add(service, id)
-		}
-	}()
 	count := func(err error) {
 		switch {
 		case err == nil:
@@ -254,7 +300,7 @@ func (d *deriver) appMetric(service, scope string, m pmetric.Metric, drops dropC
 			}
 			count(d.agg.Add(desc, set, v))
 		}
-		return ""
+		return aggregated
 	}
 	for i := range m.Histogram().DataPoints().Len() {
 		p := m.Histogram().DataPoints().At(i)
@@ -287,7 +333,7 @@ func (d *deriver) appMetric(service, scope string, m pmetric.Metric, drops dropC
 		}
 		count(d.agg.Merge(pd, set, counts, p.Sum(), lo, hi))
 	}
-	return ""
+	return aggregated
 }
 
 // deltaOnly returns the reason a temporality is refused, or "".

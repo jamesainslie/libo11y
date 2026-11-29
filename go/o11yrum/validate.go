@@ -65,6 +65,10 @@ var serverOnlyResourcePrefixes = []string{"host.", "k8s.", "container.", "cloud.
 
 func (v *validator) resource(res pcommon.Resource) {
 	attrs := res.Attributes()
+	var admittedService string
+	if s, ok := attrs.Get(keyServiceName); ok && s.Type() == pcommon.ValueTypeStr {
+		admittedService = s.Str()
+	}
 	attrs.RemoveIf(func(k string, _ pcommon.Value) bool {
 		if k == "service.instance.id" || hasAnyPrefix(k, serverOnlyResourcePrefixes) {
 			v.attrsRemoved++
@@ -73,6 +77,12 @@ func (v *validator) resource(res pcommon.Resource) {
 		return false
 	})
 	v.filter(attrs)
+	// Preserve the admitted resource service.name verbatim so max_value_length
+	// truncation cannot collapse distinct configured apps with a shared prefix
+	// or diverge from derived metrics.
+	if admittedService != "" {
+		attrs.PutStr(keyServiceName, admittedService)
+	}
 }
 
 // filter applies the attribute policy to m and counts what it removed.

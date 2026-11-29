@@ -10,6 +10,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Cumulative histogram merging now tracks `min` and `max` availability
+  independently across every nonempty delta, omitting either extremum when
+  any merged delta lacked it instead of fabricating or retaining stale values.
+- Per-app metric admission now serializes first-time metric registration per
+  service so concurrent requests cannot exceed `max_metrics_per_app`, while
+  metrics whose points are all rejected still consume no slot.
+- Forwarded trace and log resources now preserve the exact admitted
+  `service.name` verbatim rather than truncating it under `max_value_length`,
+  matching derived metrics and preventing apps with a shared prefix from
+  collapsing.
 - Source map cache invalidation now tracks generations per active key rather
   than cache-wide, so invalidating one map no longer discards an unrelated
   in-flight load.
