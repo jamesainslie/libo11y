@@ -281,10 +281,7 @@ module Libo11y
         counter = raw.meter("libo11y", version: Libo11y::VERSION).create_counter(
           Spec::METRIC_SCHEMA_VIOLATIONS, unit: unit, description: description
         )
-        @meter_provider.track_internal_instrument(
-          counter, scope_name: "libo11y", scope_version: Libo11y::VERSION,
-                   name: Spec::METRIC_SCHEMA_VIOLATIONS, unit: unit, description: description
-        )
+        @meter_provider.track_internal_instrument(counter)
         @violations.attach(lambda do |signal, rule|
           counter.add(1, attributes: { Spec::ATTR_SIGNAL => signal.to_s, Spec::ATTR_RULE => rule.to_s })
         end)

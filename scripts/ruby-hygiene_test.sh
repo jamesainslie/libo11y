@@ -99,6 +99,8 @@ expect_failure "fails self.p" 1 "a.rb:1: p in library code" "$(tree self-p 'a.rb
 expect_failure "fails binding.irb" 1 "a.rb:1: binding.irb in library code" "$(tree irb 'a.rb=binding.irb')"
 expect_failure "fails binding.irb via pattern-matching case in branch" 1 "a.rb:1: binding.irb in library code" \
 	"$(tree binding-case-in 'a.rb=(case [1]; in [1] then binding; else Object.new; end).irb')"
+expect_failure "fails Object::Kernel.p and ::Object::Kernel.binding.irb" 1 "a.rb:1: p in library code" \
+	"$(tree object-kernel 'a.rb=Object::Kernel.p("debug")\n::Object::Kernel.binding.irb')"
 expect_failure "fails debugger" 1 "a.rb:1: debugger in library code" "$(tree debugger 'a.rb=debugger')"
 expect_failure "fails byebug" 1 "a.rb:1: byebug in library code" "$(tree byebug 'a.rb=byebug')"
 expect_failure "fails rescue Exception" 1 "a.rb:3: rescue Exception in library code" \

@@ -68,6 +68,10 @@ RSpec.describe Libo11y::Internal::SqlText do
       expect(described_class.summarize('SELECT * FROM "a.b".c JOIN a."b.c" ON TRUE')).to eq(["SELECT", ""])
       expect(described_class.summarize('SELECT * FROM "a.b".c')).to eq(["SELECT", "a.b.c"])
       expect(described_class.summarize('SELECT * FROM public."users" JOIN "public".users ON TRUE')).to eq(["SELECT", "public.users"])
+      expect(described_class.summarize('SELECT * FROM "" JOIN t ON 1')).to eq(["SELECT", ""])
+      expect(described_class.summarize("SELECT * FROM main . x JOIN main . y ON TRUE", :sqlite)).to eq(["SELECT", ""])
+      expect(described_class.summarize("SELECT * FROM main . x", :sqlite)).to eq(["SELECT", "main.x"])
+      expect(described_class.summarize('SELECT * FROM "a . b" . c')).to eq(["SELECT", "a . b.c"])
     end
   end
 

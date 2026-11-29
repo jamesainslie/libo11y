@@ -159,10 +159,15 @@ def receiver_tails(node, out = [])
   out
 end
 
-# Whether a receiver node is the constant Kernel or ::Kernel.
+# Whether a receiver node is Kernel, ::Kernel, Object::Kernel, or ::Object::Kernel.
 def kernel?(node)
   receiver_tails(node).any? do |tail|
-    %i[var_ref top_const_ref].include?(tail[0]) && tail[1].is_a?(Array) && tail[1][0] == :@const && tail[1][1] == "Kernel"
+    case tail[0]
+    when :var_ref, :top_const_ref
+      tail[1].is_a?(Array) && tail[1][0] == :@const && tail[1][1] == "Kernel"
+    when :const_path_ref
+      object_const?(tail[1]) && tail[2].is_a?(Array) && tail[2][0] == :@const && tail[2][1] == "Kernel"
+    end
   end
 end
 

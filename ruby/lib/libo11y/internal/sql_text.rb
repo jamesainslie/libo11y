@@ -439,14 +439,19 @@ module Libo11y
 
       # Splits a possibly qualified name into unquoted components, turning a
       # doubled quote inside a quoted part back into one. Keeping component
-      # boundaries prevents `"a.b".c` and `a."b.c"` from comparing equal.
+      # boundaries prevents `"a.b".c` and `a."b.c"` from comparing equal, and
+      # skipping unquoted whitespace around `.` handles `main . x`.
       def unquote_name_parts(tok, sqlite)
         parts = []
         i = 0
         n = tok.bytesize
         while i < n
+          i += 1 while i < n && [SPACE, 9, 10, 13].include?(tok.getbyte(i))
+          break if i >= n
+
           part, i = read_unquoted_part(tok, i, sqlite)
           parts << part
+          i += 1 while i < n && [SPACE, 9, 10, 13].include?(tok.getbyte(i))
           i += 1 if i < n && tok.getbyte(i) == DOT
         end
         parts
@@ -455,8 +460,10 @@ module Libo11y
       def read_unquoted_part(tok, i, sqlite)
         part = +"".b
         n = tok.bytesize
-        while i < n && tok.getbyte(i) != DOT
+        while i < n
           q = tok.getbyte(i)
+          break if q == DOT || [SPACE, 9, 10, 13].include?(q)
+
           bracket = q == LBRACKET && sqlite
           unless bracket || q == DQUOTE || q == BACKTICK
             part << q.chr
@@ -492,7 +499,7 @@ module Libo11y
       end
 
       # The end of a name that may be qualified and quoted, such as users,
-      # "Users", public."Users", or SQLite's [users].
+      # "Users", public."Users", main . x, or SQLite's [users].
       def skip_name(s, i, sqlite)
         n = s.bytesize
         loop do
@@ -502,9 +509,15 @@ module Libo11y
               else
                 skip_ident(s, i)
               end
-          return i unless i + 1 < n && s.getbyte(i) == DOT && name_start?(s.getbyte(i + 1), sqlite)
+          j = i
+          j += 1 while j < n && [SPACE, 9, 10, 13].include?(s.getbyte(j))
+          return i unless j < n && s.getbyte(j) == DOT
 
-          i += 1
+          k = j + 1
+          k += 1 while k < n && [SPACE, 9, 10, 13].include?(s.getbyte(k))
+          return i unless k < n && name_start?(s.getbyte(k), sqlite)
+
+          i = k
         end
       end
 
