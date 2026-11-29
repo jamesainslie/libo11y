@@ -63,6 +63,19 @@ RSpec.describe Libo11y::Internal::SqlText do
         expect(described_class.summarize(sanitized, :sqlite)).to eq(["SELECT", ""])
       end
     end
+
+    it "keeps component boundaries when comparing quoted qualified table names" do
+      expect(described_class.summarize('SELECT * FROM "a.b".c JOIN a."b.c" ON TRUE')).to eq(["SELECT", ""])
+      expect(described_class.summarize('SELECT * FROM "a.b".c')).to eq(["SELECT", "a.b.c"])
+      expect(described_class.summarize('SELECT * FROM public."users" JOIN "public".users ON TRUE')).to eq(["SELECT", "public.users"])
+      expect(described_class.summarize('SELECT * FROM "" JOIN t ON 1')).to eq(["SELECT", ""])
+      expect(described_class.summarize("SELECT * FROM main . x JOIN main . y ON TRUE", :sqlite)).to eq(["SELECT", ""])
+      expect(described_class.summarize("SELECT * FROM main . x", :sqlite)).to eq(["SELECT", "main.x"])
+      expect(described_class.summarize("SELECT * FROM main\f.\fx JOIN main\f.\fy ON x.id = y.id", :sqlite)).to eq(["SELECT", ""])
+      expect(described_class.summarize("SELECT * FROM t1 . JOIN t1 ON 1")).to eq(%w[SELECT t1])
+      expect(described_class.summarize('SELECT * FROM t1 . "JOIN"')).to eq(["SELECT", "t1.JOIN"])
+      expect(described_class.summarize('SELECT * FROM "a . b" . c')).to eq(["SELECT", "a . b.c"])
+    end
   end
 
   describe ".truncate" do
@@ -144,6 +157,50 @@ RSpec.describe Libo11y::Internal::SqlText do
           expect(got).not_to include(marker), "#{query.inspect} sanitized to #{got.inspect}"
         end
       end
+    end
+  end
+
+  describe ".summarize on MERGE/DELETE USING derived sources" do
+    it "matches go/o11ysql seenJoin and flat column list rules for parenthesized USING clauses" do
+      [
+        ["MERGE INTO accounts USING (VALUES (1)) AS src(id) ON accounts.id = src.id WHEN MATCHED THEN UPDATE SET id = src.id", "MERGE", ""],
+        ["MERGE INTO accounts USING (TABLE staging) AS src ON accounts.id = src.id WHEN MATCHED THEN UPDATE SET id = src.id", "MERGE", ""],
+        ["DELETE FROM orders USING (VALUES (1)) AS v(id) WHERE orders.id = v.id", "DELETE", ""],
+        ["DELETE FROM orders USING (SELECT id FROM orders) s WHERE orders.id = s.id", "DELETE", ""],
+        ["DELETE FROM orders USING (", "DELETE", ""],
+        ["DELETE FROM orders USING (col", "DELETE", ""],
+        ["DELETE FROM orders USING ()", "DELETE", ""],
+        ["DELETE FROM t USING (a JOIN b ON a.id = b.id) WHERE t.id = a.id", "DELETE", ""],
+        ["MERGE INTO t USING (a JOIN b ON a.id = b.id) ON t.id = a.id WHEN MATCHED THEN DELETE", "MERGE", ""],
+        ["DELETE FROM t USING ((a JOIN b ON a.id = b.id)) WHERE t.id = a.id", "DELETE", ""],
+        ["DELETE FROM t USING (a CROSS JOIN b) WHERE t.id = a.id", "DELETE", ""],
+        ["DELETE FROM t USING (a) WHERE t.id = a.id", "DELETE", ""],
+        ["MERGE INTO t USING (a) ON t.id = a.id WHEN MATCHED THEN DELETE", "MERGE", ""],
+        ["DELETE FROM t USING (a, b) WHERE t.id = a.id", "DELETE", ""],
+        ["DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b ON a.id = b.id) USING (a)", "DELETE", ""],
+        ["DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)", "DELETE", "t"],
+        ["DELETE FROM t USING t AS a JOIN t AS b USING (values) WHERE t.values = a.values", "DELETE", "t"],
+        ["MERGE INTO t USING t AS a JOIN t AS b USING (values) ON t.values = a.values WHEN MATCHED THEN DELETE", "MERGE", "t"],
+        ["DELETE t FROM t JOIN t AS b USING (VALUES (?))", "DELETE", ""],
+        ["SELECT * FROM main . offset JOIN main ON 1", "SELECT", ""],
+        ["SELECT * FROM main . offset WHERE id = 1", "SELECT", "main.offset"],
+        ["SELECT * FROM db . full JOIN db ON 1", "SELECT", ""],
+        ["SELECT * FROM t1 . JOIN t1 ON 1", "SELECT", "t1"],
+        ["SELECT * FROM\fusers", "SELECT", "users"]
+      ].each do |query, op, coll|
+        expect(described_class.summarize(query, :standard)).to eq([op, coll]), query
+      end
+      expect(described_class.summarize("SELECT * FROM main . offset JOIN main ON 1", :sqlite)).to eq(["SELECT", ""])
+      expect(described_class.summarize("SELECT * FROM main . offset JOIN main ON 1", :mysql)).to eq(["SELECT", ""])
+      unclosed = "DELETE t FROM t JOIN t USING (#{"id, " * 5_000}"
+      expect(described_class.summarize(unclosed, :standard)).to eq(["DELETE", ""])
+      # Contiguous invalid UTF-8 runs collapse to one U+FFFD (matching Go strings.ToValidUTF8) before MAX_COLLECTION_BYTES (128).
+      expect(described_class.summarize("SELECT * FROM t\xFF\xFE\xFD".b, :standard)).to eq(["SELECT", "t\uFFFD"])
+      kept_table = "SELECT * FROM ".b + ("a".b * 120) + "\xFF\xFF\xFF".b
+      expect(described_class.summarize(kept_table, :standard)).to eq(["SELECT", "#{"a" * 120}\uFFFD"])
+      dropped_table = "SELECT * FROM ".b + ("a\xFF".b * 40)
+      expect(described_class.summarize(dropped_table, :standard)).to eq(["SELECT", ""])
+      expect(described_class.to_valid_utf8("a\xFF\xFEb\uFFFD\uFFFDc".b)).to eq("a\uFFFDb\uFFFD\uFFFDc")
     end
   end
 end

@@ -8,6 +8,7 @@ require_relative "../errors"
 require_relative "../spec"
 require_relative "env"
 require_relative "identity"
+require_relative "policy"
 
 module Libo11y
   module Internal
@@ -96,7 +97,7 @@ module Libo11y
       # Pathname names. Anything else, and a file that cannot be read or
       # holds no JSON object, gives no build info.
       def load_build_info(opt)
-        return opt.transform_keys(&:to_s) if opt.is_a?(Hash)
+        return opt.transform_keys { |k| SensitivityPolicy.utf8_safe(k.to_s) } if opt.is_a?(Hash)
         return {} unless opt.is_a?(String) || opt.is_a?(Pathname)
         return {} unless File.file?(opt)
 
@@ -112,12 +113,12 @@ module Libo11y
         return value if [true, false].include?(value)
         return nil unless value.is_a?(String)
 
-        { "true" => true, "false" => false }[value.strip.downcase]
+        { "true" => true, "false" => false }[SensitivityPolicy.utf8_safe(value).strip.downcase]
       end
 
       # A build info value as text, or nil when it is missing or blank.
       def build_value(build_info, key)
-        text = build_info[key].to_s.strip
+        text = SensitivityPolicy.utf8_safe(build_info[key].to_s).strip
         text.empty? ? nil : text
       end
 
@@ -138,36 +139,18 @@ module Libo11y
         env_name = Env.value(env_map, "OTEL_SERVICE_NAME")
         attrs["service.name"] = env_name if env_name
 
-        attrs.merge!((options.resource_attributes || {}).transform_keys(&:to_s))
-        {
-          "service.name" => options.service_name,
-          "service.namespace" => options.service_namespace,
-          "deployment.environment.name" => options.environment,
-          "service.version" => options.version,
-          "service.instance.id" => options.service_instance_id
-        }.each do |key, option|
-          text = option.to_s.strip
-          attrs[key] = text unless text.empty?
-        end
-        # A blank version, from the environment or resource_attributes, is
-        # no version, so the build info still gives one.
-        attrs["service.version"] = build_version(build_info) if attrs["service.version"].to_s.strip.empty?
-
+        attrs.merge!((options.resource_attributes || {}).transform_keys { |k| SensitivityPolicy.normalize_key(k) })
+        apply_named_options(attrs, options, build_info)
         enforce_identity(attrs, options, recorder)
 
-        version_fallback = attrs["service.version"].to_s.strip.empty?
+        version_fallback = string_attr(attrs, "service.version").empty?
         attrs["service.version"] = UNKNOWN_VERSION if version_fallback
-        if attrs["service.instance.id"].to_s.strip.empty?
-          attrs["service.instance.id"] = Identity.derive_instance_id(
-            pod_uid: attrs["k8s.pod.uid"].to_s, pod_name: attrs["k8s.pod.name"].to_s, namespace: attrs["k8s.namespace.name"].to_s
-          ) || Identity.random_instance_id
-        end
-        attrs.delete("deployment.environment.name") if attrs["deployment.environment.name"].to_s.strip.empty?
+        ensure_instance_id(attrs)
 
-        service_name = attrs["service.name"]
-        environment = attrs["deployment.environment.name"].to_s
-        version = attrs["service.version"]
-        instance_id = attrs["service.instance.id"]
+        service_name = raw_string_attr(attrs, "service.name")
+        environment = raw_string_attr(attrs, "deployment.environment.name")
+        version = raw_string_attr(attrs, "service.version")
+        instance_id = raw_string_attr(attrs, "service.instance.id")
 
         # Classify the entire resource through the sensitivity policy once at construction
         classified, = policy.classify_flat(Spec::Signal::RESOURCE, attrs)
@@ -226,22 +209,68 @@ module Libo11y
         nil
       end
 
+      # Trims Go Unicode White_Space after normalizing to valid UTF-8 so
+      # non-UTF-8 or BINARY values never raise EncodingError.
+      def trim_unicode_space(str)
+        Spec::AppRegistry.go_trim_space(SensitivityPolicy.utf8_safe(str))
+      end
+
+      # Returns the Go-trimmed (Unicode White_Space) String value of attrs[key],
+      # or "" when missing or not a String, matching Go's strings.TrimSpace(resourceString(...)).
+      def string_attr(attrs, key)
+        val = attrs[key]
+        val.is_a?(String) ? trim_unicode_space(val) : ""
+      end
+
+      # Returns the UTF-8-normalized raw String value of attrs[key] without
+      # trimming, or "" when missing or not a String, matching Go's resourceString.
+      def raw_string_attr(attrs, key)
+        val = attrs[key]
+        val.is_a?(String) ? SensitivityPolicy.utf8_safe(val) : ""
+      end
+
+      def apply_named_options(attrs, options, build_info)
+        {
+          "service.name" => options.service_name,
+          "service.namespace" => options.service_namespace,
+          "deployment.environment.name" => options.environment,
+          "service.version" => options.version,
+          "service.instance.id" => options.service_instance_id
+        }.each do |key, option|
+          text = trim_unicode_space(option.to_s)
+          attrs[key] = text unless text.empty?
+        end
+        return unless string_attr(attrs, "service.version").empty?
+
+        bv = build_version(build_info)
+        attrs["service.version"] = bv if bv
+      end
+
+      def ensure_instance_id(attrs)
+        return unless string_attr(attrs, "service.instance.id").empty?
+
+        attrs["service.instance.id"] = Identity.derive_instance_id(
+          pod_uid: raw_string_attr(attrs, "k8s.pod.uid"),
+          pod_name: raw_string_attr(attrs, "k8s.pod.name"),
+          namespace: raw_string_attr(attrs, "k8s.namespace.name")
+        ) || Identity.random_instance_id
+      end
+
       # Applies the tier-0 identity contract. Under strict identity a
       # violation raises. Otherwise each one is counted on
       # o11y.schema.violations.
       def enforce_identity(attrs, options, recorder)
-        name = attrs["service.name"].to_s.strip
+        name = string_attr(attrs, "service.name")
         if name.empty? || name == "unknown_service" || name.start_with?("unknown_service:")
           raise NoServiceName if options.strict_identity
 
           recorder&.record(Spec::Signal::RESOURCE, "identity_service_name")
-          attrs["service.name"] = "unknown_service" if name.empty?
-        else
-          attrs["service.name"] = name
+          attrs["service.name"] = "unknown_service" if attrs["service.name"].nil?
         end
 
-        environment = attrs["deployment.environment.name"].to_s.strip
-        allowed = Spec::ENVIRONMENT_VALUES.to_a.map(&:to_s) | Array(options.extra_environments).map(&:to_s)
+        environment = raw_string_attr(attrs, "deployment.environment.name")
+        allowed = Spec::ENVIRONMENT_VALUES.to_a.map(&:to_s) |
+                  Array(options.extra_environments).map { |e| SensitivityPolicy.utf8_safe(e.to_s) }
         if environment.empty?
           raise NoEnvironment if options.strict_identity
 
@@ -254,18 +283,28 @@ module Libo11y
 
           recorder&.record(Spec::Signal::RESOURCE, "identity_environment_invalid")
         end
-        attrs["deployment.environment.name"] = environment
       end
 
       # An attribute value OpenTelemetry accepts. A list of strings, of
       # booleans or of numbers keeps its type, and any other list becomes
-      # strings.
+      # strings. Mutable strings and arrays are snapshotted and frozen so
+      # later caller edits cannot corrupt exported resources.
       def normalize_otel_value(v)
         case v
-        when String, Integer, Float, TrueClass, FalseClass then v
-        when Array then typed_list?(v) ? v : v.map(&:to_s)
-        else v.to_s
+        when String then snapshot_string(v)
+        when Integer then v.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? v : v.to_s.freeze
+        when Float, TrueClass, FalseClass then v
+        when Array
+          items = v.map { |el| el.is_a?(Integer) && !el.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? el.to_s : el }
+          items = items.map(&:to_s) unless typed_list?(items)
+          items.map { |el| el.is_a?(String) ? snapshot_string(el) : el }.freeze
+        else snapshot_string(v.to_s)
         end
+      end
+
+      def snapshot_string(str)
+        safe = SensitivityPolicy.utf8_safe(str)
+        safe.frozen? ? safe : safe.dup.freeze
       end
 
       def typed_list?(list)

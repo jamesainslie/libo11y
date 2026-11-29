@@ -68,7 +68,7 @@ module Libo11y
           stripped = line.strip
           next if stripped.empty?
 
-          JSON.parse(stripped)
+          JSON.parse(stripped, max_nesting: false)
         end
       end
 
@@ -207,7 +207,7 @@ module Libo11y
         # The handle's policy knows the application registries' keys too.
         policy = @telemetry.policy
         surfaces.flat_map do |surface, attributes|
-          (attributes || {}).keys.select { |key| policy.lookup(key.to_s) == Spec::Sensitivity::SECRET }
+          (attributes || {}).keys.select { |key| policy.lookup(Internal::SensitivityPolicy.normalize_key(key)) == Spec::Sensitivity::SECRET }
                             .map { |key| "#{surface} carries secret-classified attribute #{key.to_s.inspect} in the clear" }
         end
       end

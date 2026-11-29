@@ -119,7 +119,7 @@ module Libo11y
           # OTLP sends attribute values as protobuf strings, which must be
           # valid UTF-8, and one invalid value fails the whole export batch.
           raw, safe = Internal::SqlText.sanitize(sql.to_s, @dialect)
-          sanitized = raw.dup.force_encoding(Encoding::UTF_8).scrub("�")
+          sanitized = Internal::SqlText.to_valid_utf8(raw)
           found_operation, found_collection = Internal::SqlText.summarize(sanitized, @dialect)
           if operation.nil?
             operation = found_operation

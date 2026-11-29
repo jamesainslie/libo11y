@@ -395,7 +395,13 @@ module Libo11y
       end
 
       def sanitize(raw)
-        sanitize_bytes(raw.to_s.encode(Encoding::UTF_8).b)
+        text = raw.to_s
+        bytes = begin
+          text.encode(Encoding::UTF_8).b
+        rescue EncodingError
+          text.b
+        end
+        sanitize_bytes(bytes)
       end
 
       def sanitize_bytes(raw)

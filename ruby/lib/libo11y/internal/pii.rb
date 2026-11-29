@@ -139,6 +139,8 @@ module Libo11y
         return str.b if [Encoding::UTF_8, Encoding::BINARY].include?(str.encoding)
 
         str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace).b
+      rescue EncodingError
+        str.b
       end
 
       def encode_ascii_byte(byte)
@@ -216,25 +218,20 @@ module Libo11y
         when nil then ""
         when Redact::Secret then Redact::REDACTED
         when Redact::Masked then value.to_s
-        when true then apply_floor("true", floor)
-        when false then apply_floor("false", floor)
-        when Float then apply_floor(canonical_float(value), floor)
-        when String
-          text = value.encoding == Encoding::BINARY ? [value].pack("m0") : value
-          apply_floor(text, floor)
-        when Redact::Fields
-          build_fields_node(value, depth, walk, floor)
-        when Hash
-          build_hash_node(value, depth, walk, floor)
-        when Array
-          build_array_node(value, depth, walk, floor)
+        when Redact::Fields then build_fields_node(value, depth, walk, floor)
+        when Hash then build_hash_node(value, depth, walk, floor)
+        when Array then build_array_node(value, depth, walk, floor)
         else
-          apply_floor(value.to_s, floor)
-        end
-      end
+          return Redact.mask_string(value) if floor == :mask
 
-      def apply_floor(text, floor)
-        floor == :mask ? Redact.mask_string(text) : text
+          case value
+          when true then "true"
+          when false then "false"
+          when Float then canonical_float(value)
+          when String then value.encoding == Encoding::BINARY ? [value].pack("m0") : value
+          else value.to_s
+          end
+        end
       end
 
       def build_fields_node(value, depth, walk, floor)

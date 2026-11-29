@@ -3,6 +3,7 @@
 require "opentelemetry"
 require "uri"
 require_relative "errors"
+require_relative "internal/pii"
 
 module Libo11y
   # Trace propagation for work that runs detached from the request that
@@ -12,6 +13,26 @@ module Libo11y
   module Detached
     # The longest text form of a carrier, in bytes.
     MAX_CARRIER_BYTES = 32 * 1024
+
+    # Trace context extraction and carrier text encoding shared by Carrier's
+    # class and instance methods.
+    module CarrierCodec
+      module_function
+
+      def extract_span_context(traceparent, tracestate)
+        headers = { "traceparent" => traceparent, "tracestate" => tracestate }.reject { |_, v| v.empty? }
+        context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator.extract(headers, context: OpenTelemetry::Context.empty)
+        OpenTelemetry::Trace.current_span(context).context
+      end
+
+      def encode_text(traceparent, tracestate, baggage)
+        return "" if traceparent.empty?
+
+        fields = { "baggage" => baggage, "traceparent" => traceparent, "tracestate" => tracestate }
+        fields.reject { |_, value| value.empty? }.map { |key, value| "#{key}=#{Query.escape(value)}" }.join("&")
+      end
+    end
+    private_constant :CarrierCodec
 
     # A captured span context and baggage. Its text form is the URL-encoded
     # query every libo11y implementation writes, so a carrier a Ruby service
@@ -33,7 +54,7 @@ module Libo11y
         end
 
         fields = Query.parse(text)
-        context = extract_span_context(fields["traceparent"].to_s, fields["tracestate"].to_s)
+        context = CarrierCodec.extract_span_context(fields["traceparent"].to_s, fields["tracestate"].to_s)
         raise InvalidCarrier, "o11y: invalid carrier: no valid traceparent" unless context.valid?
 
         from_span_context(context, Baggage.valid_members(fields["baggage"].to_s))
@@ -51,24 +72,10 @@ module Libo11y
         tp = headers["traceparent"].to_s
         ts = headers["tracestate"].to_s
         bag = baggage.to_s
-        ts = "" if encode_text(tp, ts, bag).bytesize > MAX_CARRIER_BYTES
-        bag = "" if encode_text(tp, ts, bag).bytesize > MAX_CARRIER_BYTES
+        ts = "" if CarrierCodec.encode_text(tp, ts, bag).bytesize > MAX_CARRIER_BYTES
+        bag = "" if CarrierCodec.encode_text(tp, ts, bag).bytesize > MAX_CARRIER_BYTES
         new(tp, ts, bag)
       end
-
-      def self.extract_span_context(traceparent, tracestate)
-        headers = { "traceparent" => traceparent, "tracestate" => tracestate }.reject { |_, v| v.empty? }
-        context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator.extract(headers, context: OpenTelemetry::Context.empty)
-        OpenTelemetry::Trace.current_span(context).context
-      end
-
-      def self.encode_text(traceparent, tracestate, baggage)
-        return "" if traceparent.empty?
-
-        fields = { "baggage" => baggage, "traceparent" => traceparent, "tracestate" => tracestate }
-        fields.reject { |_, value| value.empty? }.map { |key, value| "#{key}=#{Query.escape(value)}" }.join("&")
-      end
-      private_class_method :extract_span_context, :encode_text
 
       def initialize(traceparent, tracestate, baggage)
         @traceparent = traceparent.to_s.dup.freeze
@@ -89,12 +96,12 @@ module Libo11y
 
       # The captured span context. It is invalid for the zero carrier.
       def span_context
-        self.class.send(:extract_span_context, @traceparent, @tracestate)
+        CarrierCodec.extract_span_context(@traceparent, @tracestate)
       end
 
       # The text form: a URL-encoded query with its keys in order.
       def marshal_text
-        self.class.send(:encode_text, @traceparent, @tracestate, @baggage)
+        CarrierCodec.encode_text(@traceparent, @tracestate, @baggage)
       end
       alias to_s marshal_text
 
@@ -148,8 +155,9 @@ module Libo11y
       MAX_MEMBERS = 64
       KEY = /\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
       VALUE = /\A[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*\z/
+      VALUE_ESCAPE = /[^\x21\x23\x24\x26-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]/n
       BAD_PERCENT = /%(?![0-9A-Fa-f]{2})/
-      private_constant :KEY, :VALUE, :BAD_PERCENT
+      private_constant :KEY, :VALUE, :VALUE_ESCAPE, :BAD_PERCENT
 
       module_function
 
@@ -163,33 +171,95 @@ module Libo11y
         text.byteslice(start, stop - start)
       end
 
+      # Replaces each invalid UTF-8 byte individually with U+FFFD, matching
+      # Go's utf8.DecodeRuneInString loop in baggage.Parse.
+      def replace_invalid_utf8_bytes(str)
+        return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
+
+        bytes = str.b
+        len = bytes.bytesize
+        out = +"".b
+        idx = 0
+        while idx < len
+          byte = bytes.getbyte(idx)
+          if byte < 0x80
+            out << byte
+            idx += 1
+          else
+            width = Internal::PII.utf8_char_width(bytes, idx, len)
+            if width.zero?
+              out << "\xEF\xBF\xBD".b
+              idx += 1
+            else
+              out << bytes.byteslice(idx, width)
+              idx += width
+            end
+          end
+        end
+        out.force_encoding(Encoding::UTF_8)
+      end
+
+      def value_escape(str)
+        str.b.gsub(VALUE_ESCAPE) { |byte| format("%%%02X", byte.ord) }
+      end
+
       # The members of a baggage value that are valid on their own, in
       # order. A value over 8192 bytes is dropped whole, as the W3C baggage
-      # propagator drops it. A header whose members are all valid and within
-      # the 64-member and 8192-byte limits is returned unchanged, matching
-      # Go's validBaggage. When any member is invalid or the limits are
-      # exceeded, valid members are kept with the last of duplicate keys
-      # winning, up to 64 members and 8192 bytes.
+      # propagator drops it. Parsing scans left-to-right like Go's
+      # baggage.Parse, stopping before reading past 64 distinct keys or when
+      # the re-encoded members exceed 8192 bytes. A header whose members are
+      # all valid within those limits is returned unchanged; otherwise the
+      # first original segment matching each kept member is returned in order,
+      # matching Go's validBaggage.
       def valid_members(header)
         return "" if header.empty? || header.bytesize > MAX_BYTES
 
         segments = header.split(",", -1)
-        keys = segments.map { |raw| member_key(raw) }
-        return header if segments.length <= MAX_MEMBERS && keys.none?(&:nil?)
+        by_key = {}
+        sizes = {}
+        total_bytes = 0
+        had_error = false
 
-        members = segments.zip(keys).filter_map { |raw, key| key && [key, raw] }
-        last = {}
-        members.each_with_index { |(key, _), index| last[key] = index }
+        segments.each do |raw|
+          if by_key.size >= MAX_MEMBERS
+            had_error = true
+            break
+          end
 
+          parsed = parse_member(raw)
+          if parsed.nil?
+            had_error = true
+            next
+          end
+
+          key, canonical = parsed
+          member_bytes = canonical.bytesize
+          existing = by_key.key?(key)
+          member_bytes += 1 if !existing && !by_key.empty?
+          new_total = existing ? total_bytes - sizes[key] + member_bytes : total_bytes + member_bytes
+          if new_total > MAX_BYTES
+            had_error = true
+            break
+          end
+
+          by_key[key] = canonical
+          sizes[key] = member_bytes
+          total_bytes = new_total
+        end
+
+        return "" if by_key.empty?
+        return header unless had_error
+
+        seen = {}
         kept = []
-        bytes = 0
-        members.each_with_index do |(key, raw), index|
-          next unless last[key] == index
-          break if kept.length >= MAX_MEMBERS
+        segments.each do |raw|
+          parsed = parse_member(raw)
+          next if parsed.nil?
 
-          bytes += raw.bytesize + (kept.empty? ? 0 : 1)
-          break if bytes > MAX_BYTES
+          key, canonical = parsed
+          next if seen[key] || by_key[key] != canonical
 
+          seen[key] = true
           kept << raw
         end
         kept.join(",")
@@ -203,17 +273,49 @@ module Libo11y
 
         OpenTelemetry::Baggage.build(context: context) do |builder|
           normalized.split(",").each do |raw|
-            pair, meta = raw.split(";", 2)
+            pair, raw_meta = raw.split(";", 2)
             key, value = pair.to_s.split("=", 2)
             next if value.nil?
 
-            builder.set_value(trim_ows(key), URI.decode_uri_component(trim_ows(value)), metadata: meta)
+            meta = restore_metadata(raw_meta)
+            decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(trim_ows(value)))
+            builder.set_value(trim_ows(key), decoded, metadata: meta)
           end
         end
       end
 
-      # The key of one list member, or nil when the member is not W3C baggage.
-      def member_key(raw)
+      # Strips empty property segments while preserving raw non-empty segments,
+      # matching Go's otel/baggage normalizeMetadata for wire filtering and
+      # 8192-byte size checks.
+      def normalize_metadata(raw_meta)
+        return nil if raw_meta.nil? || raw_meta.empty?
+
+        cleaned = raw_meta.split(";", -1).reject(&:empty?).join(";")
+        cleaned.empty? ? nil : cleaned
+      end
+
+      # Normalizes property whitespace and percent-encoding for restored
+      # baggage metadata, matching Go's Property.String().
+      def restore_metadata(raw_meta)
+        return nil if raw_meta.nil? || raw_meta.empty?
+
+        cleaned = raw_meta.split(";", -1).filter_map do |segment|
+          next if segment.empty?
+
+          key, value = trim_ows(segment).split("=", 2)
+          if value.nil?
+            trim_ows(key)
+          else
+            decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(trim_ows(value)))
+            "#{trim_ows(key)}=#{value_escape(decoded)}"
+          end
+        end.join(";")
+        cleaned.empty? ? nil : cleaned
+      end
+
+      # Parses one list member into [key, canonical_encoded_string], or nil
+      # when the member is not valid W3C baggage.
+      def parse_member(raw)
         pair, *properties = raw.split(";", -1)
         key, value = pair.to_s.split("=", 2)
         return nil if value.nil?
@@ -221,17 +323,30 @@ module Libo11y
         key = trim_ows(key)
         value = trim_ows(value)
         return nil unless KEY.match?(key) && VALUE.match?(value) && !BAD_PERCENT.match?(value)
-        return nil unless properties.all? { |property| valid_property?(trim_ows(property)) }
+        return nil unless properties.all? { |property| valid_property?(property) }
 
-        key
+        decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(value))
+        canonical = "#{key}=#{value_escape(decoded)}"
+        meta = normalize_metadata(raw.split(";", 2)[1])
+        canonical = "#{canonical};#{meta}" if meta
+        [key, canonical]
       end
 
-      # A property is a key, or a key and a value.
+      # A property is literally empty (allowed and stripped by Go's
+      # baggage.Parse), a key, or a key and a value. A whitespace-only
+      # segment is rejected, matching Go's validateMetadata.
       def valid_property?(property)
-        key, value = property.split("=", 2)
-        return false if key.nil? || !KEY.match?(trim_ows(key))
+        return true if property.empty?
 
-        value.nil? || VALUE.match?(trim_ows(value))
+        trimmed = trim_ows(property)
+        return false if trimmed.empty?
+
+        key, value = trimmed.split("=", 2)
+        return false if key.nil? || !KEY.match?(trim_ows(key))
+        return true if value.nil?
+
+        trimmed_val = trim_ows(value)
+        VALUE.match?(trimmed_val) && !BAD_PERCENT.match?(trimmed_val)
       end
     end
     private_constant :Baggage

@@ -200,14 +200,17 @@ module Libo11y
         bucketed = @disabled ? [] : HistogramBuckets::DEFAULTS.keys | (@options.histogram_buckets || {}).to_h.keys.map(&:to_s)
         @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy, disabled: @disabled, bucketed: bucketed, views: @views || [],
                                                                          failures: @failures.fetch(:metrics), owner: @injected)
+        @built.delete_if { |item| item.equal?(raw) }
+        track(@meter_provider)
         unless @disabled
           reader = metric_reader(mode)
           if reader
             begin
               @meter_provider.add_metric_reader(reader)
-            rescue ArgumentError => e
-              # Already owned by a non-libo11y MeterProvider; leave it untouched on abandon.
-              @injected.hand_over(:metrics) if @options.metric_reader && e.message == Bridges::READER_OWNERSHIP_ERROR
+            rescue StandardError => e
+              # Owned by another provider, or already appended to @inner before raising.
+              owned_elsewhere = e.is_a?(ArgumentError) && e.message == Bridges::READER_OWNERSHIP_ERROR
+              @injected.hand_over(:metrics) if @options.metric_reader && (owned_elsewhere || @meter_provider.attached_reader?(reader))
               raise
             end
           end
@@ -246,7 +249,8 @@ module Libo11y
         buckets.each do |name, boundaries|
           next if views.any? { |view| HistogramBuckets.selected_by?(view, name) }
 
-          aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: Array(boundaries))
+          safe_bounds = Bridges.normalize_histogram_boundaries(boundaries, source: "histogram_buckets[#{name.inspect}]")
+          aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: safe_bounds)
           # Selected by its meter too, so a histogram of the same name in
           # the caller's own meter is not given these boundaries.
           scope = HistogramBuckets::SCOPES[name]
@@ -272,9 +276,12 @@ module Libo11y
       # while the resource was built included. It is on the raw provider,
       # because its own attributes are not subject to the policy.
       def count_violations(raw)
+        unit = "{violation}"
+        description = "Specification and sensitivity policy violations."
         counter = raw.meter("libo11y", version: Libo11y::VERSION).create_counter(
-          Spec::METRIC_SCHEMA_VIOLATIONS, unit: "{violation}", description: "Specification and sensitivity policy violations."
+          Spec::METRIC_SCHEMA_VIOLATIONS, unit: unit, description: description
         )
+        @meter_provider.track_internal_instrument(counter)
         @violations.attach(lambda do |signal, rule|
           counter.add(1, attributes: { Spec::ATTR_SIGNAL => signal.to_s, Spec::ATTR_RULE => rule.to_s })
         end)

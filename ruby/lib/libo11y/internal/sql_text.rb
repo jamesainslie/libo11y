@@ -5,7 +5,10 @@ module Libo11y
     # SQL statement text for telemetry: a lexer that removes every literal and
     # comment, and a summary of the statement's operation and table. It is a
     # port of go/o11ysql/internal/sqltext and works on bytes as that does, so
-    # both give the same text for the same statement.
+    # both give the same sanitized text for the same statement. In summary
+    # tokenization, Ruby also treats form feed (\f) as whitespace and compares
+    # qualified table names by unquoted component boundaries with optional
+    # whitespace around '.' (see docs/PARITY.md).
     module SqlText
       DIALECTS = %i[standard mysql sqlite].freeze
       MAX_COLLECTION_BYTES = 128
@@ -24,6 +27,16 @@ module Libo11y
         %w[
           WHERE JOIN INNER LEFT RIGHT FULL CROSS NATURAL OUTER ON USING GROUP ORDER HAVING LIMIT OFFSET FETCH FOR
           UNION INTERSECT EXCEPT SET VALUES SELECT RETURNING WINDOW INTO FROM TABLESAMPLE
+        ]
+      ).freeze
+      # Strictly reserved clause keywords across PostgreSQL, MySQL, and SQLite
+      # that cannot be unquoted table names after a spaced dot (such as
+      # malformed `FROM t1 . JOIN t1`), while preserving valid unquoted
+      # qualified names like `main . offset` or `db . full`.
+      SPACED_DOT_RESERVED_KEYWORDS = Set.new(
+        %w[
+          WHERE JOIN INNER LEFT RIGHT CROSS NATURAL OUTER ON USING GROUP ORDER HAVING
+          UNION INTERSECT EXCEPT SELECT FROM INTO
         ]
       ).freeze
 
@@ -161,7 +174,8 @@ module Libo11y
         return [operation, ""] if operation == "SHOW"
 
         subquery = [] # per open parenthesis: whether it holds a subquery
-        collection = ""
+        seen_join = false # top-level JOIN seen, so a later USING (col, ...) can be a join column list
+        collection_parts = nil
         last = toks.length
         k = -1
         while (k += 1) < last - 1
@@ -176,7 +190,10 @@ module Libo11y
           next if !subquery.empty? && !subquery.last # inside a call or a column list
 
           keyword = tok.upcase
-          next unless names_table?(operation, keyword, toks, k)
+          ctx = { op: operation, toks: toks, in_subquery: !subquery.empty?, seen_join: seen_join, sqlite: sqlite }
+          next unless names_table?(keyword, k, ctx)
+
+          seen_join = true if keyword == "JOIN" && subquery.empty?
 
           j = k + 1
           j = skip_if_exists(toks, j) if keyword == "TABLE"
@@ -189,15 +206,39 @@ module Libo11y
           # A list of tables, or a table function.
           return [operation, ""] if several
 
-          name = unquote_name(toks[j], sqlite)
-          return [operation, ""] if !collection.empty? && collection != name
+          parts = unquote_name_parts(toks[j], sqlite)
+          return [operation, ""] if !collection_parts.nil? && collection_parts != parts
 
-          collection = name
+          collection_parts = parts
           k = after - 1 if after > k
         end
-        return [operation, ""] if collection.bytesize > MAX_COLLECTION_BYTES
+        return [operation, ""] if collection_parts.nil?
 
-        [operation, String.new(collection, encoding: Encoding::UTF_8).scrub]
+        scrubbed = to_valid_utf8(collection_parts.join("."))
+        return [operation, ""] if scrubbed.bytesize > MAX_COLLECTION_BYTES
+
+        [operation, scrubbed]
+      end
+
+      # Matches Go's strings.ToValidUTF8(raw, "\uFFFD"): replaces each
+      # contiguous run of invalid UTF-8 bytes with one U+FFFD while preserving
+      # valid U+FFFD characters already present in the input.
+      def to_valid_utf8(raw)
+        str = raw.encoding == Encoding::UTF_8 ? raw : String.new(raw.b, encoding: Encoding::UTF_8)
+        return str.dup if str.valid_encoding?
+
+        out = +""
+        in_invalid = false
+        str.each_char do |ch|
+          if ch.valid_encoding?
+            out << ch
+            in_invalid = false
+          elsif !in_invalid
+            out << "\uFFFD"
+            in_invalid = true
+          end
+        end
+        out
       end
 
       # Looks past the table name at toks[j] for the comma of a list of
@@ -356,14 +397,45 @@ module Libo11y
         text.byteslice(0, cut)
       end
 
-      def names_table?(operation, keyword, toks, k)
+      def names_table?(keyword, k, ctx)
+        toks = ctx[:toks]
         prev = k.positive? ? toks[k - 1].upcase : ""
         case keyword
         when "JOIN", "INTO", "TABLE" then true
         when "FROM" then prev != "DISTINCT" # a IS DISTINCT FROM b compares values
         when "UPDATE" then !UPDATE_CLAUSE.include?(prev)
-        when "USING" then %w[DELETE MERGE].include?(operation) && k + 1 < toks.length && toks[k + 1] != "("
+        when "USING" then using_names_table?(k, ctx)
         else false
+        end
+      end
+
+      def using_names_table?(k, ctx)
+        return false if !%w[DELETE MERGE].include?(ctx[:op]) || ctx[:in_subquery]
+
+        toks = ctx[:toks]
+        return true unless k + 1 < toks.length && toks[k + 1] == "("
+
+        # A top-level USING (...) in DELETE or MERGE can only be a
+        # JOIN ... USING (col, ...) column list after a top-level JOIN and when
+        # the parenthesized group is a closed flat identifier list. Any other
+        # parenthesized USING source names a table source so summarize fails closed.
+        !ctx[:seen_join] || !flat_column_list?(toks, k + 1, ctx[:sqlite])
+      end
+
+      def flat_column_list?(toks, open_idx, sqlite)
+        last = toks.length
+        return false if open_idx >= last || toks[open_idx] != "("
+
+        idx = open_idx + 1
+        loop do
+          return false if idx >= last || !name?(toks[idx], sqlite)
+
+          idx += 1
+          return false if idx >= last
+          return true if toks[idx] == ")"
+          return false if toks[idx] != ","
+
+          idx += 1
         end
       end
 
@@ -378,28 +450,45 @@ module Libo11y
         last
       end
 
-      # Removes the quotes around each part of a name and turns a doubled
-      # quote inside them back into one. With sqlite, [brackets] go too.
-      def unquote_name(tok, sqlite)
-        return tok.dup unless tok.include?('"') || tok.include?("`") || tok.include?("[")
-
-        out = +"".b
+      # Splits a possibly qualified name into unquoted components, turning a
+      # doubled quote inside a quoted part back into one. Keeping component
+      # boundaries prevents `"a.b".c` and `a."b.c"` from comparing equal, and
+      # skipping unquoted whitespace around `.` handles `main . x`.
+      def unquote_name_parts(tok, sqlite)
+        parts = []
         i = 0
         n = tok.bytesize
         while i < n
+          i += 1 while i < n && space?(tok.getbyte(i))
+          break if i >= n
+
+          part, i = read_unquoted_part(tok, i, sqlite)
+          parts << part
+          i += 1 while i < n && space?(tok.getbyte(i))
+          i += 1 if i < n && tok.getbyte(i) == DOT
+        end
+        parts
+      end
+
+      def read_unquoted_part(tok, i, sqlite)
+        part = +"".b
+        n = tok.bytesize
+        while i < n
           q = tok.getbyte(i)
+          break if q == DOT || space?(q)
+
           bracket = q == LBRACKET && sqlite
           unless bracket || q == DQUOTE || q == BACKTICK
-            out << q.chr
+            part << q.chr
             i += 1
             next
           end
           finish, closed = bracket ? skip_quoted_name(tok, i) : skip_quoted(tok, i, q, false)
           inner = tok.byteslice(i + 1, (closed ? finish - 1 : finish) - (i + 1))
-          out << (bracket ? inner : inner.gsub(q.chr * 2, q.chr))
+          part << (bracket ? inner : inner.gsub(q.chr * 2, q.chr))
           i = finish
         end
-        out
+        [part, i]
       end
 
       def tokenize(s, sqlite)
@@ -408,7 +497,7 @@ module Libo11y
         n = s.bytesize
         while i < n
           c = s.getbyte(i)
-          if [SPACE, 9, 10, 13].include?(c)
+          if space?(c)
             i += 1
           elsif name_start?(c, sqlite)
             finish = skip_name(s, i, sqlite)
@@ -423,7 +512,7 @@ module Libo11y
       end
 
       # The end of a name that may be qualified and quoted, such as users,
-      # "Users", public."Users", or SQLite's [users].
+      # "Users", public."Users", main . x, or SQLite's [users].
       def skip_name(s, i, sqlite)
         n = s.bytesize
         loop do
@@ -433,9 +522,20 @@ module Libo11y
               else
                 skip_ident(s, i)
               end
-          return i unless i + 1 < n && s.getbyte(i) == DOT && name_start?(s.getbyte(i + 1), sqlite)
+          j = i
+          j += 1 while j < n && space?(s.getbyte(j))
+          return i unless j < n && s.getbyte(j) == DOT
 
-          i += 1
+          k = j + 1
+          k += 1 while k < n && space?(s.getbyte(k))
+          return i unless k < n && name_start?(s.getbyte(k), sqlite)
+
+          if (j > i || k > j + 1) && ident_start?(s.getbyte(k))
+            word = s.byteslice(k, skip_ident(s, k) - k).upcase
+            return i if SPACED_DOT_RESERVED_KEYWORDS.include?(word)
+          end
+
+          i = k
         end
       end
 

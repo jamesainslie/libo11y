@@ -216,7 +216,7 @@ module Libo11y
         severity_number, severity_text = SEVERITY_TO_OTEL.fetch(severity, [9, "INFO"])
         span_context = OpenTelemetry::Trace.current_span.context
 
-        attributes = attrs.to_h { |key, value| [key.to_s, value] }
+        attributes = attrs.each_with_object({}) { |(key, value), out| out[SensitivityPolicy.normalize_key(key)] = value }
         named = event_name && !event_name.empty?
         attributes.delete(Spec::EVENT_NAME_KEY) if named
         classified = @policy.classify_log_attributes(attributes, replacer: @attr_replacer, seen: seen || attrs, key_origins: key_origins)
@@ -259,7 +259,7 @@ module Libo11y
           safe_key = utf8_safe(key)
           payload[safe_key] = json_safe(value) unless %w[time level msg trace_id span_id].include?(safe_key)
         end
-        "#{JSON.generate(payload)}\n"
+        "#{JSON.generate(payload, max_nesting: false)}\n"
       end
 
       # JSON has no NaN and no infinity, so those floats are written as the
@@ -276,11 +276,7 @@ module Libo11y
       end
 
       def utf8_safe(str)
-        return str unless str.is_a?(String)
-        return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
-        return str.dup.force_encoding(Encoding::UTF_8).scrub if [Encoding::UTF_8, Encoding::BINARY].include?(str.encoding)
-
-        str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+        SensitivityPolicy.utf8_safe(str)
       end
 
       # Encodes and writes one line. A failure to encode or to write stays
@@ -331,9 +327,11 @@ module Libo11y
       def otel_list(list)
         members = list.map do |el|
           if el.is_a?(Hash) || el.is_a?(Array)
-            JSON.generate(json_safe(el))
+            JSON.generate(json_safe(el), max_nesting: false)
           elsif el.is_a?(String)
             utf8_safe(el)
+          elsif el.is_a?(Integer) && !el.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)
+            el.to_s
           else
             el
           end
@@ -354,7 +352,8 @@ module Libo11y
             out[full] = otel_list(v)
           elsif v.is_a?(String)
             out[full] = utf8_safe(v)
-          elsif v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(TrueClass) || v.is_a?(FalseClass)
+          elsif (v.is_a?(Integer) && v.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)) ||
+                v.is_a?(Float) || v.is_a?(TrueClass) || v.is_a?(FalseClass)
             out[full] = v
           elsif !v.nil?
             out[full] = utf8_safe(v.to_s)

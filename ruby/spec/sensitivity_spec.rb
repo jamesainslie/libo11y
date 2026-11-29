@@ -620,6 +620,362 @@ RSpec.describe "Sensitivity classification on every signal" do
       end
     end
   end
+
+  describe "round 12 sensitivity edge cases" do
+    it "normalizes non-UTF-8 attribute keys before classification across logs, spans, metrics, and resources" do
+      auth_u16 = "http.request.header.authorization".encode(Encoding::UTF_16LE)
+      pii_u16 = "device.id".encode(Encoding::UTF_16LE)
+      group_u16 = "http".encode(Encoding::UTF_16LE)
+      ok_u16 = "safe.key".encode(Encoding::UTF_16LE)
+
+      Libo11y::Testing.start_recorder(resource_attributes: { auth_u16 => "Bearer res", pii_u16 => "dev-res", ok_u16 => "res-ok" }) do |rec|
+        expect(rec.telemetry.resource.attributes).not_to have_key("http.request.header.authorization")
+        expect(rec.telemetry.resource.attributes).not_to have_key("device.id")
+        expect(rec.telemetry.resource.attributes["safe.key"]).to eq("res-ok")
+
+        nested_auth = { "request" => { "header" => { "authorization" => "Bearer nested" } } }
+        rec.telemetry.logger.info("log", { auth_u16 => "Bearer log", pii_u16 => "dev-log", group_u16 => nested_auth, ok_u16 => "log-ok" })
+        rec.telemetry.logger_provider.logger(name: "native").on_emit(
+          body: "native", attributes: { auth_u16 => "Bearer native", pii_u16 => "dev-native", ok_u16 => "native-ok" }
+        )
+        rec.telemetry.tracer("t").in_span("s", attributes: { auth_u16 => "Bearer span", pii_u16 => "dev-span", ok_u16 => "span-ok" }) { nil }
+        rec.telemetry.meter("m").create_counter("c").add(
+          1, attributes: { auth_u16 => "Bearer metric", pii_u16 => "dev-metric", ok_u16 => "metric-ok" }
+        )
+
+        expect(rec.console_records.last).not_to have_key("http.request.header.authorization")
+        expect(rec.console_records.last).not_to have_key("device.id")
+        expect(rec.console_records.last.to_s).not_to include("Bearer")
+        expect(rec.console_records.last["safe.key"]).to eq("log-ok")
+
+        rec.logs.each do |entry|
+          expect(entry.attributes).not_to have_key("http.request.header.authorization")
+          expect(entry.attributes).not_to have_key("device.id")
+          expect(entry.attributes.to_s).not_to include("Bearer")
+        end
+        expect(rec.logs.last.attributes["safe.key"]).to eq("native-ok")
+        expect(rec.spans.first.attributes).to eq("safe.key" => "span-ok")
+        metric_attrs = rec.metrics.find { |m| m.name == "c" }.data_points.first.attributes
+        expect(metric_attrs).to eq("safe.key" => "metric-ok")
+      end
+    end
+
+    it "prevents attr_replacer from mutating groups or smuggling UTF-16LE secret keys" do
+      replacer = lambda do |groups, key, value|
+        groups.shift unless groups.empty?
+        return ["http.request.header.authorization".encode(Encoding::UTF_16LE), value] if key == "alias"
+
+        [key, value]
+      end
+
+      Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
+        nested = { "request" => { "header" => { "authorization" => "Bearer nested" } } }
+        rec.telemetry.logger.info("x", { "http" => nested, "alias" => "Bearer renamed", "ok" => 1 })
+
+        expect(rec.console_records.last.to_s).not_to include("Bearer")
+        expect(rec.logs.last.attributes).to eq("ok" => 1)
+      end
+    end
+
+    it "keeps Redact::Secret as REDACTED under :mask and redacts :mask and Fields before attr_replacer" do
+      payload_cls = Struct.new(:masked_scalar, :masked_secret, :masked_hash, :masked_array, :id) do
+        include Libo11y::Redact::Fields
+
+        redact_field :masked_scalar, :mask
+        redact_field :masked_secret, :mask
+        redact_field :masked_hash, :mask
+        redact_field :masked_array, :mask
+        redact_field :id, :mask
+      end
+      payload = payload_cls.new(
+        "secret-val",
+        Libo11y::Redact::Secret.new("pw"),
+        { "inner" => Libo11y::Redact::Secret.new("pw2"), "note" => "abc" },
+        [Libo11y::Redact::Secret.new("pw3"), "xy"],
+        Libo11y::Redact::Secret.new("dev-123")
+      )
+
+      seen_by_replacer = []
+      replacer = lambda do |groups, key, value|
+        seen_by_replacer << [groups, key, value]
+        [key, value]
+      end
+
+      key = "k" * 32
+      Libo11y::Testing.start_recorder(pii_mode: Libo11y::PIIMode::HASH, pii_hash_key: key) do |rec|
+        rec.telemetry.logger.info("no-replacer", { "device" => payload })
+        attrs = rec.console_records.last["device"]
+        expect(attrs["masked_scalar"]).to eq("XXXXXXXXXX")
+        expect(attrs["masked_secret"]).to eq("REDACTED")
+        expect(attrs["masked_hash"]).to eq("inner" => "REDACTED", "note" => "XXX")
+        expect(attrs["masked_array"]).to eq(%w[REDACTED XX])
+        expect(attrs["id"]).to eq(Libo11y::Internal::PII.token(key, "REDACTED"))
+      end
+
+      Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
+        rec.telemetry.logger.info("with-replacer", { "p" => payload })
+        expect(seen_by_replacer.inspect).not_to include("secret-val", "pw", "pw2", "pw3", "abc", "dev-123")
+        attrs = rec.console_records.last["p"]
+        expect(attrs["masked_scalar"]).to eq("XXXXXXXXXX")
+        expect(attrs["masked_secret"]).to eq("REDACTED")
+        expect(attrs["masked_hash"]).to eq("inner" => "REDACTED", "note" => "XXX")
+        expect(attrs["masked_array"]).to eq(%w[REDACTED XX])
+        expect(attrs["id"]).to eq("REDACTED")
+      end
+    end
+
+    it "keeps attr_replacer capture bounded by the 2048-node budget and drops cyclic composites" do
+      calls = 0
+      huge_cls = Struct.new(*(1..2500).map { |i| :"f#{i}" }) do
+        include Libo11y::Redact::Fields
+
+        redact_field :f1, :mask
+      end
+      huge = huge_cls.new
+      huge_cls.members.each do |name|
+        huge.define_singleton_method(name) do
+          calls += 1
+          "v"
+        end
+      end
+      cyclic = {}
+      cyclic["self"] = cyclic
+
+      replacer = ->(_groups, key, value) { [key, value] }
+      Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
+        rec.telemetry.logger.info("bounded", { "ok" => 1, "cyc" => cyclic, "huge" => huge })
+        expect(calls).to be <= Libo11y::Internal::PII::MAX_COMPOSITE_NODES
+        expect(rec.console_records.last).not_to have_key("cyc")
+        expect(rec.console_records.last["ok"]).to eq(1)
+
+        rec.telemetry.logger.info("cyclic-only", { "cyc" => cyclic, "ok" => 1 })
+        expect(rec.logs.last.attributes).to eq("ok" => 1)
+      end
+    end
+
+    it "matches eager Redact.render tokens when PII.token masks non-string scalars inside Redact::Fields" do
+      key = "k" * 32
+      cls = Struct.new(:f1, :f2, :i, :bin, :bad_bin, :bool, :nested) do
+        include Libo11y::Redact::Fields
+
+        members.each { |m| redact_field m, :mask }
+      end
+      val = cls.new(1.0, 1_234_567.0, 42, "abc".b, "\xff\x00".b, true, { "a" => [1.0, "abc".b, true] })
+      expect(Libo11y::Internal::PII.token(key, val)).to eq(Libo11y::Internal::PII.token(key, Libo11y::Redact.render(val)))
+    end
+
+    it "serializes mixed Hash and Array nesting deeper than 100 without hitting JSON::NestingError" do
+      nested = "leaf"
+      9.times do |i|
+        arr = nested
+        12.times { arr = [arr] }
+        nested = { "h#{i}" => arr }
+      end
+
+      Libo11y::Testing.start_recorder do |rec|
+        rec.telemetry.logger.info("deep", { "root" => nested, "ok" => "yes" })
+
+        expect(rec.console_records.length).to eq(1)
+        expect(rec.console_records.first["ok"]).to eq("yes")
+        expect(rec.logs.length).to eq(1)
+        expect(rec.logs.first.attributes["ok"]).to eq("yes")
+      end
+    end
+
+    it "prevents attr_replacer from mutating returned parent keys or strings inside groups" do
+      saved = nil
+      replacer = lambda do |groups, key, value|
+        if groups.empty? && key == "http"
+          saved = +"http"
+          return [saved, value]
+        end
+        if groups == %w[http request header] && key == "authorization"
+          saved&.replace("changed")
+          groups[0].replace("changed")
+        end
+        [key, value]
+      end
+
+      Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
+        nested = { "request" => { "header" => { "authorization" => "Bearer top-secret" } } }
+        rec.telemetry.logger.info("check", { "http" => nested, "ok" => 1 })
+
+        expect(rec.console_records.last.to_s).not_to include("top-secret")
+        expect(rec.logs.last.attributes).to eq("ok" => 1)
+      end
+    end
+
+    it "does not quadratically spend capture_budget when an identity attr_replacer walks nested composites" do
+      policy = Libo11y::Internal::SensitivityPolicy.new
+      identity = ->(_groups, key, value) { [key, value] }
+
+      leaf = (0...300).to_h { |i| ["k#{i}", i] }
+      deep = leaf
+      7.times { |i| deep = { "d#{i}" => deep } }
+      deep_attrs = { "root" => deep }
+      expect(policy.classify_log_attributes(deep_attrs, replacer: identity)).to eq(policy.classify_log_attributes(deep_attrs))
+
+      wide_attrs = { "outer" => { "arr" => (1..1500).to_a, "sib" => { "a" => 1 } } }
+      expect(policy.classify_log_attributes(wide_attrs, replacer: identity)).to eq(policy.classify_log_attributes(wide_attrs))
+    end
+
+    it "handles non-convertible encodings such as UTF-7 and ISO-2022-JP-2 without raising" do
+      utf7_key = "safe.utf7".dup.force_encoding(Encoding::UTF_7)
+      iso_val = "safe-iso".dup.force_encoding(Encoding::ISO_2022_JP_2)
+
+      Libo11y::Testing.start_recorder do |rec|
+        record = Libo11y::Record.new
+        record.set(utf7_key, iso_val)
+        record.emit_event(rec.telemetry, "custom.encoding")
+        rec.telemetry.event("custom.evt", { utf7_key => iso_val })
+        rec.telemetry.logger.info("m", { utf7_key => iso_val })
+        rec.telemetry.logger_provider.logger(name: "native").on_emit(body: iso_val, attributes: { utf7_key => iso_val })
+        rec.telemetry.tracer("t").in_span("s", attributes: { utf7_key => iso_val }) { nil }
+        rec.telemetry.meter("m").create_counter("c").add(1, attributes: { utf7_key => iso_val })
+
+        expect(rec.console_records.length).to eq(3)
+        expect(rec.spans.first.attributes["safe.utf7"]).to eq("safe-iso")
+        expect(Libo11y::Internal::PII.token("k" * 32, iso_val)).to start_with("hmac-sha256:")
+      end
+    end
+
+    it "allows in-place edits in attr_replacer while re-capturing injected Secrets, bounding deep mutations, and isolating replacer errors" do
+      seen_child = nil
+      deep = { "leaf" => "ok" }
+      15_000.times { deep = { "n" => deep } }
+      dag = { "leaf" => "ok" }
+      22.times { dag = { "l" => dag, "r" => dag } }
+
+      replacer = lambda do |_groups, key, value|
+        if key == "req" && value.is_a?(Hash)
+          value.delete("token")
+          if value["child"].is_a?(Hash)
+            value["child"]["injected"] = Libo11y::Redact::Secret.new("pw")
+            value["child"]["deep"] = deep
+            value["child"]["dag"] = dag
+          end
+        elsif key == "child" && value.is_a?(Hash)
+          seen_child = value.dup
+        elsif key == "http.request.header.authorization"
+          Integer(value)
+        elsif key == "malformed"
+          return "not-a-pair"
+        end
+        [key, value]
+      end
+
+      errors = []
+      previous = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << [exception, message] }
+      begin
+        Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
+          req = { "token" => "abc", "path" => "/x", "child" => { "ok" => "1" } }
+          rec.telemetry.logger.info(
+            "edit",
+            {
+              "req" => req,
+              "http.request.header.authorization" => "Bearer dummy-secret",
+              "malformed" => "x",
+              "keep" => "yes"
+            }
+          )
+
+          expect(seen_child["ok"]).to eq("1")
+          expect(seen_child["injected"]).to eq("REDACTED")
+          expect(rec.logs.last.attributes).to include("req.path" => "/x", "req.child.ok" => "1", "req.child.injected" => "REDACTED", "keep" => "yes")
+          expect(rec.logs.last.attributes).not_to include("http.request.header.authorization", "malformed")
+          expect(errors.map(&:first)).to all(be_nil)
+          expect(errors.map(&:last)).to include(
+            "libo11y: attr_replacer raised ArgumentError",
+            "libo11y: attr_replacer returned String, expected [key, value] or nil"
+          )
+          expect(errors.to_s).not_to include("Bearer dummy-secret")
+        end
+      ensure
+        OpenTelemetry.error_handler = previous
+      end
+    end
+
+    it "snapshots mutable metric attributes, keeps mixed-type arrays distinct, and avoids clean-path allocations" do
+      Libo11y::Testing.start_recorder do |rec|
+        counter = rec.telemetry.meter("m").create_counter("c_nested")
+        reused_arr = ["x"]
+        reused_str = +"a"
+        counter.add(1, attributes: { "meta" => [1, "x"], "arr" => reused_arr, "str" => reused_str })
+        reused_arr[0] = "y"
+        reused_str.replace("b")
+        counter.add(2, attributes: { "meta" => %w[1 x], "arr" => ["y"], "str" => "b" })
+
+        metric = rec.metrics.find { |m| m.name == "c_nested" }
+        expect(metric.data_points.map { |dp| [dp.attributes["meta"], dp.attributes["arr"], dp.attributes["str"], dp.value] }).to contain_exactly(
+          [[1, "x"], ["x"], "a", 1],
+          [%w[1 x], ["y"], "b", 2]
+        )
+      end
+
+      clean = { "a" => [1, "x"] }
+      expect(Libo11y::Internal::SensitivityPolicy.otel_safe_flat_value(clean)).to equal(clean)
+      10.times { Libo11y::Internal::SensitivityPolicy.otel_safe_flat_value(clean) }
+      before = GC.stat(:total_allocated_objects)
+      1000.times { Libo11y::Internal::SensitivityPolicy.otel_safe_flat_value(clean) }
+      after = GC.stat(:total_allocated_objects)
+      expect(after - before).to be < 50
+    end
+
+    it "bounds DAG metric attributes, deep native log bodies, and aligns exemplar overflow normalization" do
+      dag = ["leaf"]
+      30.times { dag = [dag, dag] }
+      deep = "leaf"
+      5_000.times { deep = [deep] }
+
+      Libo11y::Testing.start_recorder do |rec|
+        counter = rec.telemetry.meter("m").create_counter("c_dag")
+        counter.add(1, attributes: { "d" => dag })
+        expect(rec.metrics.find { |m| m.name == "c_dag" }.data_points.first.value).to eq(1)
+
+        raw_logger = rec.telemetry.logger_provider.logger(name: "raw")
+        raw_logger.on_emit(body: deep)
+        raw_logger.on_emit(body: dag)
+        expect(rec.logs.length).to eq(2)
+      end
+
+      ex = OpenTelemetry::SDK::Metrics::Exemplar::Exemplar.new(
+        { "ids" => [1, 1 << 70], "mixed" => [1, "x"] }, 1, 123_456, "\x01" * 8, "\x02" * 16
+      )
+      sanitized = Libo11y::Internal::Bridges::Sanitize.sanitize_exemplars([ex]).first.first
+      expect(sanitized.filtered_attributes).to eq("ids" => ["1", (1 << 70).to_s], "mixed" => [1, "x"])
+
+      # Redact.render stays within MAX_NODES even at MAX_DEPTH.
+      wide_leaf = Array.new(5_000, "x")
+      nested_at_cutoff = wide_leaf
+      Libo11y::Redact::MAX_DEPTH.times { nested_at_cutoff = [nested_at_cutoff] }
+      rendered = Libo11y::Redact.render(nested_at_cutoff)
+      leaf = rendered
+      Libo11y::Redact::MAX_DEPTH.times { leaf = leaf.first }
+      expect(leaf.length).to be <= Libo11y::Redact::MAX_NODES
+
+      # OtelSafe shares one 2048-node budget across the whole 16x16x100 graph and cuts top-level cycles in attr_map.
+      shared_leaf = Array.new(100, "x")
+      layer1 = Array.new(16, shared_leaf)
+      fanout = Array.new(16, layer1)
+      scrubbed_fanout = Libo11y::Internal::OtelSafe.flat_value(fanout, snapshot: true)
+      total_leaves = scrubbed_fanout.flatten.length
+      expect(total_leaves).to be <= Libo11y::Internal::PII::MAX_COMPOSITE_NODES
+
+      cyclic_map = { "x" => 1 }
+      cyclic_map["self"] = cyclic_map
+      expect(Libo11y::Internal::OtelSafe.attr_map(cyclic_map)).to eq("x" => 1)
+
+      # Prefix nodes visited before switching to budgeted path count toward the 2048-node cap.
+      prefixed = (0...15).to_h { |i| ["p#{i}", Array.new(16, "a")] }
+      prefixed["big"] = Array.new(2_048, "b")
+      scrubbed_prefixed = Libo11y::Internal::OtelSafe.attr_map(prefixed)
+      expect(scrubbed_prefixed.values.sum(&:length)).to be <= Libo11y::Internal::PII::MAX_COMPOSITE_NODES
+
+      # Endpoint.sanitize handles ASCII-8BIT strings with high bytes without raising EncodingError.
+      expect(Libo11y::Internal::Endpoint.sanitize("http://user:pass@host/\xFF".b)).to eq("http://host/%FF")
+    end
+  end
 end
 
 RSpec.describe "Injected span processors" do

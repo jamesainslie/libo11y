@@ -134,7 +134,7 @@ RSpec.describe "Propagation beyond a request" do
     end
 
     it "drops a member whose value or properties are not W3C baggage" do
-      expect(with_baggage("a=1;ttl=5;secure,b=2;bad prop,c=3;=x,d=%zz,e=5")).to eq("a=1;ttl=5;secure,e=5")
+      expect(with_baggage("a=1;ttl=5;secure,b=2;bad prop,c=3;bad=a b,=x,d=%zz,e=5")).to eq("a=1;ttl=5;secure,e=5")
     end
   end
 
@@ -396,6 +396,61 @@ RSpec.describe "Propagation beyond a request" do
       expect do
         Libo11y::Detached::Carrier.new(traceparent, "", "k=#{"v" * 33_000}")
       end.to raise_error(Libo11y::InvalidCarrier, /32768 byte limit/)
+    end
+
+    it "matches Go baggage.Parse at the 64-member cap, rejects malformed property escapes, and scrubs invalid UTF-8 on restore" do
+      sixty_four = (1..64).map { |i| "k#{i}=v#{i}" }.join(",")
+      capped_header = "#{sixty_four},k1=late"
+      capped_carrier = Libo11y::Detached::Carrier.new(traceparent, "", capped_header)
+      capped_roundtrip = Libo11y::Detached::Carrier.unmarshal_text(capped_carrier.marshal_text)
+
+      expect(OpenTelemetry::Baggage.value("k1", context: Libo11y::Detached.restore_baggage(capped_carrier))).to eq("v1")
+      expect(OpenTelemetry::Baggage.value("k1", context: Libo11y::Detached.restore_baggage(capped_roundtrip))).to eq("v1")
+
+      bad_prop = Libo11y::Detached::Carrier.new(traceparent, "", "a=1;meta=%zz,b=2")
+      bad_prop_rt = Libo11y::Detached::Carrier.unmarshal_text(bad_prop.marshal_text)
+      expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(bad_prop))).to eq("b" => "2")
+      expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(bad_prop_rt))).to eq("b" => "2")
+
+      invalid_utf8 = Libo11y::Detached::Carrier.new(traceparent, "", "a=%FF")
+      invalid_utf8_rt = Libo11y::Detached::Carrier.unmarshal_text(invalid_utf8.marshal_text)
+      direct_val = OpenTelemetry::Baggage.value("a", context: Libo11y::Detached.restore_baggage(invalid_utf8))
+      rt_val = OpenTelemetry::Baggage.value("a", context: Libo11y::Detached.restore_baggage(invalid_utf8_rt))
+      expect(direct_val).to eq("\uFFFD")
+      expect(direct_val.valid_encoding?).to be(true)
+      expect(rt_val).to eq("\uFFFD")
+      expect(rt_val.valid_encoding?).to be(true)
+
+      dup_same = Libo11y::Detached::Carrier.new(traceparent, "", "a=1,b=2, a=1 ,bad entry")
+      dup_rt = Libo11y::Detached::Carrier.unmarshal_text(dup_same.marshal_text)
+      expect(dup_rt.baggage).to eq("a=1,b=2")
+
+      trunc = Libo11y::Detached::Carrier.new(traceparent, "", "a=%E2%82")
+      expect(OpenTelemetry::Baggage.value("a", context: Libo11y::Detached.restore_baggage(trunc))).to eq("\uFFFD\uFFFD")
+
+      expanding = Libo11y::Detached::Carrier.new(traceparent, "", "a=#{"%FF" * 1000},b=1")
+      expanding_rt = Libo11y::Detached::Carrier.unmarshal_text(expanding.marshal_text)
+      expect(expanding_rt.baggage).to eq("")
+      expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(expanding))).to eq({})
+
+      empty_prop = Libo11y::Detached::Carrier.new(traceparent, "", "a=1;;flag;,b=2")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(empty_prop.marshal_text).baggage).to eq("a=1;;flag;,b=2")
+      expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(empty_prop))).to eq("a" => "1", "b" => "2")
+
+      empty_prop_filtered = Libo11y::Detached::Carrier.new(traceparent, "", "k=v;;p,=bad")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(empty_prop_filtered.marshal_text).baggage).to eq("k=v;;p")
+
+      ws_prop = Libo11y::Detached::Carrier.new(traceparent, "", "a=1; ,k=v;\t,c=3; ;p,b=2; p = %41 ")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(ws_prop.marshal_text).baggage).to eq("b=2; p = %41 ")
+      restored_ws = Libo11y::Detached.restore_baggage(ws_prop)
+      expect(OpenTelemetry::Baggage.values(context: restored_ws)).to eq("b" => "2")
+      expect(OpenTelemetry::Baggage.raw_entries(context: restored_ws)["b"].metadata).to eq("p=A")
+
+      dup_ws = Libo11y::Detached::Carrier.new(traceparent, "", "a=1; p = x ,a=1;p=x,invalid")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(dup_ws.marshal_text).baggage).to eq("a=1;p=x")
+
+      padded_overflow = Libo11y::Detached::Carrier.new(traceparent, "", "keep=yes,x=#{"%FF" * 900};#{" " * 100}p=1")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(padded_overflow.marshal_text).baggage).to eq("keep=yes")
     end
 
     it "does not fail a request, an outbound call or the handle's own inject and extract" do

@@ -450,5 +450,530 @@ RSpec.describe "What reaches the wire and the SDK" do
         receiver.stop
       end
     end
+
+    it "snapshots injected BatchLogRecordProcessor records, drops UTF-16LE secret keys, and scrubs invalid UTF-8 on direct logs and spans" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      begin
+        log_exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(endpoint: "#{receiver.endpoint}/v1/logs")
+        batch_proc = OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor.new(log_exporter, schedule_delay: 60_000)
+        mutator = Class.new do
+          def on_emit(log_record, _context)
+            log_record.attributes["http.request.header.authorization"] = "Bearer injected"
+            log_record.attributes["tags"] << "mutated" if log_record.attributes["tags"].is_a?(Array)
+          end
+
+          def force_flush(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+        end.new
+
+        tel = Libo11y.init(
+          service_name: "wire-r12",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          log_processors: [batch_proc, mutator],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_METRICS_EXPORTER" => "none",
+            "OTEL_BSP_SCHEDULE_DELAY" => "60000"
+          }
+        )
+        begin
+          # Re-adding the same wrapped batch processor on the same provider stays idempotent.
+          tel.logger_provider.add_log_record_processor(batch_proc)
+
+          auth_u16 = "http.request.header.authorization".encode(Encoding::UTF_16LE)
+          tel.logger.info("from-logger", { auth_u16 => "Bearer logger", "tags" => ["clean"] })
+          tel.logger_provider.logger(name: "native").on_emit(
+            body: "bad\xffbody".b,
+            event_name: "ev\xff".b,
+            attributes: { auth_u16 => "Bearer native", "raw" => "a\xffb".b, "tags" => ["clean"] }
+          )
+          tel.logger_provider.logger(name: "native").on_emit(body: "healthy-sibling", attributes: { "ok" => "1" })
+
+          tel.tracer("wire").in_span("bad\xffspan".b, attributes: { auth_u16 => "Bearer span", "raw" => "x\xffy".b }) do |span|
+            span.add_event("ev\xff".b, attributes: { "note" => "e\xff".b })
+            span.status = OpenTelemetry::Trace::Status.error("err\xff".b)
+          end
+          tel.tracer("wire").in_span("healthy-span", attributes: { "ok" => "1" }) { nil }
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.length).to eq(3)
+        expect(log_records.map { |r| r.body.string_value }).to contain_exactly("from-logger", "bad\uFFFDbody", "healthy-sibling")
+        log_records.each do |rec|
+          attrs = rec.attributes.to_h do |kv|
+            val = kv.value.value == :array_value ? kv.value.array_value.values.map(&:string_value) : kv.value.string_value
+            [kv.key, val]
+          end
+          expect(attrs).not_to have_key("http.request.header.authorization")
+          expect(attrs["tags"]).to eq(["clean"]) if attrs.key?("tags")
+          expect(attrs["raw"]).to eq("a\uFFFDb") if attrs.key?("raw")
+        end
+
+        spans = receiver.trace_requests.flat_map(&:resource_spans).flat_map(&:scope_spans).flat_map(&:spans)
+        expect(spans.map(&:name)).to contain_exactly("bad\uFFFDspan", "healthy-span")
+        bad_span = spans.find { |s| s.name == "bad\uFFFDspan" }
+        expect(bad_span.status.message).to eq("err\uFFFD")
+        expect(bad_span.attributes.to_h { |kv| [kv.key, kv.value.string_value] }).to eq("raw" => "x\uFFFDy")
+      ensure
+        receiver.stop
+      end
+    end
+
+    it "supports BatchLogRecordProcessor subclasses, detaches trace/span IDs, and scrubs int64, cyclic body, severity_text, scopes, and metrics" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      begin
+        seen_bodies = []
+        subclass = Class.new(OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor) do
+          define_method(:on_emit) do |log_record, context|
+            seen_bodies << log_record.body
+            super(log_record, context)
+          end
+        end
+        log_exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(endpoint: "#{receiver.endpoint}/v1/logs")
+        batch_sub = subclass.new(log_exporter, schedule_delay: 60_000)
+
+        id_mutator = Class.new do
+          def on_emit(log_record, _context)
+            log_record.span_id.replace("\x00".b * 8) if log_record.span_id.is_a?(String)
+            log_record.trace_id.replace("\x00".b * 16) if log_record.trace_id.is_a?(String)
+          end
+
+          def force_flush(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+        end.new
+
+        tel = Libo11y.init(
+          service_name: "wire-r13",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          log_processors: [batch_sub, id_mutator],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_BSP_SCHEDULE_DELAY" => "60000",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
+        )
+        original_span_id = nil
+        after_span_id = nil
+        begin
+          tel.tracer("scope\xff".b, version: "1\xff".b).in_span("work", attributes: { "big" => 1 << 63 }) do |span|
+            original_span_id = span.context.span_id.dup
+            tel.logger.info("big-int", { "big" => 1 << 63, "arr" => [1, 1 << 63] })
+            after_span_id = span.context.span_id.dup
+          end
+
+          native = tel.logger_provider.logger(name: "log-sc\xff".b, version: "v\xff".b)
+          cyclic_body = { "ok" => "yes" }
+          cyclic_body["self"] = cyclic_body
+          native.on_emit(body: cyclic_body, severity_text: "INFO".encode(Encoding::UTF_16LE), attributes: { "big" => 1 << 63 })
+          native.on_emit(body: "bad-sev", severity_number: 9, severity_text: " \xff".dup.force_encoding(Encoding::UTF_8))
+          native.on_emit(body: "healthy")
+
+          meter = tel.meter("m-sc\xff".b, version: "v\xff".b)
+          meter.create_counter("c_bad", unit: "u\xff".b, description: "d\xff".b).add(1, attributes: { "k" => "v\xff".b, "big" => 1 << 63 })
+          meter.create_counter("c_good").add(2, attributes: { "ok" => "1" })
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(after_span_id).to eq(original_span_id)
+        expect(seen_bodies).to include("big-int", "bad-sev", "healthy")
+
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.length).to eq(4)
+        big_rec = log_records.find { |r| r.body.string_value == "big-int" }
+        expect(big_rec.span_id).to eq(original_span_id)
+        big_attrs = big_rec.attributes.to_h do |kv|
+          val = kv.value.value == :array_value ? kv.value.array_value.values.map(&:string_value) : kv.value.string_value
+          [kv.key, val]
+        end
+        expect(big_attrs).to eq("big" => (1 << 63).to_s, "arr" => ["1", (1 << 63).to_s])
+
+        spans = receiver.trace_requests.flat_map(&:resource_spans).flat_map(&:scope_spans).flat_map(&:spans)
+        expect(spans.map(&:name)).to eq(["work"])
+
+        metric_names = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).flat_map(&:metrics).map(&:name)
+        expect(metric_names).to include("c_bad", "c_good")
+      ensure
+        receiver.stop
+      end
+    end
+
+    it "preserves Time timestamps and copies scope in batch snapshots, homogenizes native log arrays, and exports overflowing/Hash metrics" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      errors = []
+      previous_handler = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      begin
+        seen_iso = []
+        subclass = Class.new(OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor) do
+          define_method(:on_emit) do |log_record, context|
+            seen_iso << log_record.timestamp.iso8601 if log_record.timestamp.respond_to?(:iso8601)
+            super(log_record, context)
+          end
+        end
+        log_exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(endpoint: "#{receiver.endpoint}/v1/logs")
+        batch_sub = subclass.new(log_exporter, schedule_delay: 60_000)
+
+        scope_mutator = Class.new do
+          def initialize = @count = 0
+
+          def on_emit(log_record, _context)
+            @count += 1
+            log_record.instrumentation_scope.name = "bad\xff".b if @count == 2 && log_record.instrumentation_scope
+          end
+
+          def force_flush(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+        end.new
+
+        acct_cls = Struct.new(:name, :big) { include Libo11y::Redact::Fields }
+
+        tel = Libo11y.init(
+          service_name: "wire-r14",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          log_processors: [batch_sub, scope_mutator],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_TRACES_EXPORTER" => "none",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
+        )
+        begin
+          native = tel.logger_provider.logger(name: +"shared-scope")
+          native.on_emit(timestamp: Time.at(1).utc, body: "first", attributes: { "arr" => [1, 1 << 63], "after" => "kept" })
+          native.on_emit(timestamp: Time.at(2).utc, body: "second")
+
+          meter = tel.meter("m")
+          sum_overflow = meter.create_counter("c_sum_overflow")
+          sum_overflow.add((1 << 63) - 1)
+          sum_overflow.add(1)
+          meter.create_counter("c_direct_overflow").add(1 << 64)
+          meter.create_observable_gauge("g_overflow", callback: -> { 1 << 64 })
+          meter.create_counter("c_fields").add(1, attributes: { "acct" => acct_cls.new("a\xff".b, 1 << 63), "meta" => { "big" => 1 << 63 } })
+          meter.create_counter("c_healthy").add(5, attributes: { "ok" => "1" })
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(errors).to be_empty
+        expect(seen_iso).to eq(["1970-01-01T00:00:01Z", "1970-01-01T00:00:02Z"])
+
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.map { |r| r.body.string_value }).to contain_exactly("first", "second")
+        first_attrs = log_records.find { |r| r.body.string_value == "first" }.attributes.to_h do |kv|
+          val = kv.value.value == :array_value ? kv.value.array_value.values.map(&:string_value) : kv.value.string_value
+          [kv.key, val]
+        end
+        expect(first_attrs).to eq("arr" => ["1", (1 << 63).to_s], "after" => "kept")
+
+        metrics = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).flat_map(&:metrics)
+        expect(metrics.map(&:name)).to include("c_sum_overflow", "c_direct_overflow", "g_overflow", "c_fields", "c_healthy")
+      ensure
+        OpenTelemetry.error_handler = previous_handler
+        receiver.stop
+      end
+    end
+
+    it "supports timestamp assignment in batch subclasses and sanitizes BigDecimal, Rational, and injected metric readers" do
+      require "bigdecimal"
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      errors = []
+      previous_handler = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      begin
+        subclass = Class.new(OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor) do
+          def on_emit(log_record, context)
+            log_record.timestamp = Time.at(5).utc if log_record.body == "rewrite-ts"
+            super
+          end
+        end
+        log_exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(endpoint: "#{receiver.endpoint}/v1/logs")
+        batch_sub = subclass.new(log_exporter, schedule_delay: 60_000)
+
+        metric_exporter = OpenTelemetry::Exporter::OTLP::Metrics::MetricsExporter.new(endpoint: "#{receiver.endpoint}/v1/metrics")
+        injected_reader = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(
+          exporter: metric_exporter, export_interval_millis: 60_000
+        )
+
+        tel = Libo11y.init(
+          service_name: "wire-r15",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          log_processors: [batch_sub],
+          metric_reader: injected_reader,
+          histogram_buckets: { "h_bd" => [BigDecimal("0.5"), Rational(3, 2)] },
+          env: { "OTEL_TRACES_EXPORTER" => "none" }
+        )
+        begin
+          native = tel.logger_provider.logger(name: "app")
+          native.on_emit(timestamp: Time.at(1).utc, body: "rewrite-ts")
+          native.on_emit(timestamp: Time.at(2).utc, body: "sibling")
+
+          meter = tel.meter("m")
+          meter.create_counter("c_inj_big").add(1 << 64)
+          meter.create_counter("c_bd").add(BigDecimal("1.5"))
+          meter.create_counter("c_rat").add(Rational(1, 2))
+          meter.create_histogram("h_bd").record(BigDecimal("2.5"))
+          meter.create_counter("c_ok").add(1)
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(errors).to be_empty
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.map { |r| [r.body.string_value, r.time_unix_nano] }).to contain_exactly(
+          ["rewrite-ts", 5_000_000_000],
+          ["sibling", 2_000_000_000]
+        )
+
+        metric_names = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).flat_map(&:metrics).map(&:name)
+        expect(metric_names).to include("c_inj_big", "c_bd", "c_rat", "h_bd", "c_ok")
+      ensure
+        OpenTelemetry.error_handler = previous_handler
+        receiver.stop
+      end
+    end
+
+    it "preserves OTLP instrumentation scope attributes, sanitizes exponential zero_threshold, and validates histogram bounds" do
+      require "bigdecimal"
+      expect do
+        Libo11y.init(
+          service_name: "bad-bounds", environment: Libo11y::Spec::Environment::TEST,
+          env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+          histogram_buckets: { "h" => [1 << 63, (1 << 63) + 1] }
+        )
+      end.to raise_error(ArgumentError, /strictly increasing as floats/)
+
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      errors = []
+      previous_handler = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      begin
+        exp_agg = OpenTelemetry::SDK::Metrics::Aggregation::ExponentialBucketHistogram.new(zero_threshold: BigDecimal("0.1"))
+        tel = Libo11y.init(
+          service_name: "wire-r17",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          views: [{ name: "exp_h", aggregation: exp_agg }],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_LOGS_EXPORTER" => "none",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
+        )
+        begin
+          tel.tracer("svc", version: "1.0", attributes: { "scope.id" => "a" }).in_span("op_a") { nil }
+          tel.tracer("svc", version: "1.0", attributes: { "scope.id" => "b" }).in_span("op_b") { nil }
+          tel.meter("svc", version: "1.0", attributes: { "scope.id" => "a" }).create_counter("hits").add(1)
+          tel.meter("svc", version: "1.0", attributes: { "scope.id" => "b" }).create_counter("hits").add(2)
+          tel.meter("svc").create_histogram("exp_h").record(1.5)
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(errors).to be_empty
+        span_scopes = receiver.trace_requests.flat_map(&:resource_spans).flat_map(&:scope_spans).map do |ss|
+          [ss.scope.name, ss.scope.attributes.to_h { |kv| [kv.key, kv.value.string_value] }]
+        end
+        expect(span_scopes).to include(["svc", { "scope.id" => "a" }], ["svc", { "scope.id" => "b" }])
+
+        metric_scopes = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).map do |sm|
+          [sm.scope.name, sm.scope.attributes.to_h { |kv| [kv.key, kv.value.string_value] }, sm.metrics.map(&:name)]
+        end
+        expect(metric_scopes).to include(
+          ["svc", { "scope.id" => "a" }, ["hits"]],
+          ["svc", { "scope.id" => "b" }, ["hits"]],
+          ["svc", {}, ["exp_h"]]
+        )
+      ensure
+        OpenTelemetry.error_handler = previous_handler
+        receiver.stop
+      end
+    end
+
+    it "exports deep native log bodies and metric hashes within protobuf limits, aligns float view bounds, and keeps mixed-type scopes distinct" do
+      require "bigdecimal"
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      errors = []
+      previous_handler = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      begin
+        boundary = (2**53) + 3
+        explicit_agg = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [boundary])
+        exp_agg = OpenTelemetry::SDK::Metrics::Aggregation::ExponentialBucketHistogram.new(zero_threshold: BigDecimal(boundary.to_s))
+
+        tel = Libo11y.init(
+          service_name: "wire-r18",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          histogram_buckets: { "unsorted_h" => [10, 1, 5] },
+          views: [
+            { name: "explicit_view_h", aggregation: explicit_agg },
+            { name: "exp_view_h", aggregation: exp_agg }
+          ],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
+        )
+        begin
+          # Deep 50-level array log body and 32-level hash metric attribute must not drop OTLP batches.
+          deep_arr = "leaf"
+          50.times { deep_arr = [deep_arr] }
+          deep_hash = "leaf"
+          32.times { deep_hash = { "k" => deep_hash } }
+
+          raw_logger = tel.logger_provider.logger(name: "raw")
+          raw_logger.on_emit(body: "ordinary")
+          raw_logger.on_emit(body: deep_arr)
+          raw_logger.on_emit(body: deep_hash)
+
+          tel.meter("m").create_counter("c_deep_hash").add(1, attributes: { "h" => deep_hash })
+          tel.meter("m").create_histogram("explicit_view_h").record((2**53) + 4)
+          tel.meter("m").create_histogram("exp_view_h").record((2**53) + 4)
+          tel.meter("m").create_histogram("unsorted_h").record(3)
+
+          # Invalid advisory boundaries on create_histogram do not raise into app code.
+          expect { tel.meter("m").create_histogram("bad_adv", explicit_bucket_boundaries: [10, 1, Float::INFINITY]) }.not_to raise_error
+
+          # Mixed-type scope attribute arrays stay distinct from all-string arrays.
+          tel.tracer("mix", version: "1.0", attributes: { "tag" => [1, "1"] }).in_span("s1") { nil }
+          tel.tracer("mix", version: "1.0", attributes: { "tag" => %w[1 1] }).in_span("s2") { nil }
+          tel.meter("mix", version: "1.0", attributes: { "tag" => [1, "1"] }).create_counter("mc").add(1)
+          tel.meter("mix", version: "1.0", attributes: { "tag" => %w[1 1] }).create_counter("mc").add(2)
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(errors.select { |msg| msg.include?("Exceeded maximum depth") }).to be_empty
+        expect(errors.any? { |msg| msg.include?("ignoring invalid explicit_bucket_boundaries") }).to be(true)
+
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.length).to eq(3)
+
+        mix_span_scopes = receiver.trace_requests.flat_map(&:resource_spans).flat_map(&:scope_spans).select { |ss| ss.scope.name == "mix" }
+        expect(mix_span_scopes.length).to eq(2)
+
+        metrics = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).flat_map(&:metrics)
+        expect(metrics.map(&:name)).to include("c_deep_hash", "explicit_view_h", "exp_view_h", "unsorted_h")
+
+        explicit_dp = metrics.find { |m| m.name == "explicit_view_h" }.histogram.data_points.first
+        expect(explicit_dp.bucket_counts.to_a).to eq([1, 0])
+
+        exp_dp = metrics.find { |m| m.name == "exp_view_h" }.exponential_histogram.data_points.first
+        expect(exp_dp.zero_count).to eq(1)
+
+        unsorted_dp = metrics.find { |m| m.name == "unsorted_h" }.histogram.data_points.first
+        expect(unsorted_dp.explicit_bounds.to_a).to eq([1.0, 5.0, 10.0])
+
+        mix_metric_scopes = receiver.metric_requests.first.resource_metrics.flat_map(&:scope_metrics)
+                                    .select { |sm| sm.scope.name == "mix" }
+        expect(mix_metric_scopes.length).to eq(2)
+        expect(mix_metric_scopes.map { |sm| sm.metrics.first.sum.data_points.first.as_int }).to contain_exactly(1, 2)
+
+        # Collapsed float bounds fold the collapsed interval into the inclusive lower bucket,
+        # including int64 integers that lose precision in IEEE 754 double (2**53 vs 2**53 + 1).
+        [[2**63, (2**63) + 1], [2**53, (2**53) + 1]].each do |pair|
+          collapsed_dp = OpenTelemetry::SDK::Metrics::Aggregation::HistogramDataPoint.new(
+            {}, 0, 1, 6, 30, [1, 2, 3], pair, 0, [], 1, 10
+          )
+          sanitized_dp = Libo11y::Internal::Bridges::Sanitize.sanitize_data_point(collapsed_dp)
+          expect(sanitized_dp.explicit_bounds).to eq([pair.first.to_f])
+          expect(sanitized_dp.bucket_counts).to eq([3, 3])
+        end
+
+        # Invalid ExponentialBucketHistogram zero_threshold values are rejected across Float and non-Numeric inputs.
+        [-1.0, Float::NAN, Float::INFINITY, nil, "bad"].each do |bad_zt|
+          bad_agg = OpenTelemetry::SDK::Metrics::Aggregation::ExponentialBucketHistogram.new(zero_threshold: bad_zt)
+          expect do
+            Libo11y.init(
+              service_name: "bad-zt", environment: Libo11y::Spec::Environment::TEST,
+              env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+              views: [{ name: "h", aggregation: bad_agg }]
+            )
+          end.to raise_error(ArgumentError, /zero_threshold/)
+        end
+
+        # Non-Array histogram_buckets entries are rejected instead of being coerced by Array().
+        [nil, 42].each do |bad_bounds|
+          expect do
+            Libo11y.init(
+              service_name: "bad-hb", environment: Libo11y::Spec::Environment::TEST,
+              env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+              histogram_buckets: { "h" => bad_bounds }
+            )
+          end.to raise_error(ArgumentError, /must be an Array/)
+        end
+
+        # Mutating caller-owned resource strings/array elements or tracer/meter scope names cannot break OTLP export.
+        label = +"release-a"
+        tracer_name = +"mutable-tracer"
+        meter_name = +"mutable-meter"
+        mut_tel = Libo11y.init(
+          service_name: "wire-mut", version: "1.0.0", environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false, runtime_metrics: false,
+          resource_attributes: { "release.labels" => [label] },
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
+        )
+        begin
+          mut_tr = mut_tel.tracer(tracer_name)
+          mut_cnt = mut_tel.meter(meter_name).create_counter("c_mut")
+          mut_tr.in_span("before") { mut_tel.logger.info("before") }
+          mut_cnt.add(1)
+          expect(mut_tel.force_flush(timeout: 5)).to be(true)
+
+          label.setbyte(0, 0xff)
+          tracer_name.setbyte(0, 0xff)
+          meter_name.setbyte(0, 0xff)
+
+          mut_tr.in_span("after") { mut_tel.logger.info("after") }
+          mut_cnt.add(2)
+          expect(mut_tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          mut_tel.shutdown(timeout: 5)
+        end
+      ensure
+        OpenTelemetry.error_handler = previous_handler
+        receiver.stop
+      end
+    end
   end
 end

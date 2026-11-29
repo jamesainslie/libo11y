@@ -121,14 +121,146 @@ RSpec.describe "Libo11y core" do
       expect(span_exp.finished_spans).to be_empty
     end
 
-    it "rejects unsupported exporters like prometheus" do
+    it "rejects unsupported exporters like prometheus and comma-separated exporter lists" do
+      ["prometheus", "otlp,prometheus", "otlp,console", "none,otlp", "otlp,"].each do |val|
+        expect do
+          Libo11y.init(
+            service_name: "checkout",
+            environment: "production",
+            env: { "OTEL_METRICS_EXPORTER" => val }
+          )
+        end.to raise_error(Libo11y::UnsupportedProtocol), val
+      end
+    end
+
+    it "treats non-String identity resource attributes as missing, matching Go" do
+      expect do
+        Libo11y.init(
+          environment: "test",
+          env: Libo11y::HERMETIC,
+          resource_attributes: { "service.name" => 42 }
+        )
+      end.to raise_error(Libo11y::NoServiceName)
+
+      expect do
+        Libo11y.init(
+          service_name: "\u00A0",
+          environment: "test",
+          env: Libo11y::HERMETIC
+        )
+      end.to raise_error(Libo11y::NoServiceName)
+
       expect do
         Libo11y.init(
           service_name: "checkout",
-          environment: "production",
-          env: { "OTEL_METRICS_EXPORTER" => "prometheus" }
+          env: Libo11y::HERMETIC,
+          resource_attributes: { "deployment.environment.name" => " production " }
         )
-      end.to raise_error(Libo11y::UnsupportedProtocol)
+      end.to raise_error(Libo11y::InvalidEnvironment)
+
+      tel = Libo11y.init(
+        service_name: "checkout",
+        environment: "test",
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "service.version" => 42, "service.instance.id" => 99 }
+      )
+      begin
+        expect(tel.resource.attributes["service.version"]).to eq("0.0.0-unknown")
+        expect(tel.resource.attributes["service.instance.id"]).to be_a(String)
+        expect(tel.resource.attributes["service.instance.id"]).not_to be_empty
+      ensure
+        tel.shutdown(timeout: 2)
+      end
+
+      relaxed = Libo11y.init(
+        service_name: "checkout",
+        strict_identity: false,
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "deployment.environment.name" => 7 }
+      )
+      begin
+        expect(relaxed.resource.attributes["deployment.environment.name"]).to eq(7)
+      ensure
+        relaxed.shutdown(timeout: 2)
+      end
+
+      # Non-UTF-8 and invalid UTF-8 deployment.environment.name values are UTF-8 normalized.
+      ["\xFF".dup.force_encoding(Encoding::UTF_8), "bogus".encode(Encoding::UTF_16LE)].each do |bad_env|
+        expect do
+          Libo11y.init(
+            service_name: "checkout",
+            env: Libo11y::HERMETIC,
+            resource_attributes: { "deployment.environment.name" => bad_env }
+          )
+        end.to raise_error(Libo11y::InvalidEnvironment)
+      end
+      utf16_tel = Libo11y.init(
+        service_name: "checkout",
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "deployment.environment.name" => "production".encode(Encoding::UTF_16LE) }
+      )
+      begin
+        expect(utf16_tel.resource.attributes["deployment.environment.name"]).to eq("production")
+      ensure
+        utf16_tel.shutdown(timeout: 2)
+      end
+
+      # Explicit resource_attributes identity values preserve raw spacing, empty env, and non-string service.name under strict_identity: false.
+      padded = Libo11y.init(
+        strict_identity: false,
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "service.name" => "  checkout  ", "service.version" => "  v1  ", "deployment.environment.name" => "" }
+      )
+      begin
+        expect(padded.resource.attributes["service.name"]).to eq("  checkout  ")
+        expect(padded.resource.attributes["service.version"]).to eq("  v1  ")
+        expect(padded.resource.attributes["deployment.environment.name"]).to eq("")
+      ensure
+        padded.shutdown(timeout: 2)
+      end
+
+      numeric_name = Libo11y.init(
+        strict_identity: false,
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "service.name" => 42 }
+      )
+      begin
+        expect(numeric_name.resource.attributes["service.name"]).to eq(42)
+      ensure
+        numeric_name.shutdown(timeout: 2)
+      end
+
+      # Invalid UTF-8 and UTF-16LE strings in build_info and env hashes normalize cleanly without raising.
+      bad_utf8 = "\xFF".dup.force_encoding(Encoding::UTF_8)
+      safe_env_tel = Libo11y.init(
+        service_name: "checkout",
+        environment: "test",
+        env: {
+          "OTEL_TRACES_EXPORTER" => "none",
+          "OTEL_METRICS_EXPORTER" => "none",
+          "OTEL_LOGS_EXPORTER" => "none",
+          "OTEL_SERVICE_NAME" => bad_utf8
+        },
+        build_info: { "version" => bad_utf8, "build_modified" => "true".encode(Encoding::UTF_16LE) },
+        console_enabled: false,
+        runtime_metrics: false
+      )
+      begin
+        expect(safe_env_tel.resource.attributes["service.version"]).to eq("\uFFFD")
+        expect(safe_env_tel.resource.attributes[Libo11y::Spec::ATTR_BUILD_MODIFIED]).to be(true)
+      ensure
+        safe_env_tel.shutdown(timeout: 2)
+      end
     end
   end
 

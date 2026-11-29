@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "internal/policy"
+
 module Libo11y
   # Wide event accumulator attached to the current Fiber/execution context.
   class Record
@@ -10,7 +12,7 @@ module Libo11y
     end
 
     def set(key, value)
-      sk = key.to_s
+      sk = Internal::SensitivityPolicy.normalize_key(key)
       @mutex.synchronize do
         @attrs[sk] = value
         @origin_of.delete(sk)
@@ -24,7 +26,7 @@ module Libo11y
       origin = hash.is_a?(Hash) ? hash : nil
       @mutex.synchronize do
         hash.each do |k, v|
-          sk = k.to_s
+          sk = Internal::SensitivityPolicy.normalize_key(k)
           @attrs[sk] = v
           if origin
             @origin_of[sk] = origin
@@ -37,7 +39,7 @@ module Libo11y
     end
 
     def add(key, delta = 1)
-      k = key.to_s
+      k = Internal::SensitivityPolicy.normalize_key(key)
       @mutex.synchronize do
         cur = @attrs[k]
         @attrs[k] = (cur.is_a?(Numeric) ? cur : 0) + delta
@@ -60,7 +62,7 @@ module Libo11y
       candidate = value.to_f
       return self if candidate.nan?
 
-      k = key.to_s
+      k = Internal::SensitivityPolicy.normalize_key(key)
       @mutex.synchronize do
         current = @attrs[k]
         unless current.is_a?(Float) && current >= candidate
@@ -80,7 +82,7 @@ module Libo11y
       if extra
         extra_origin = extra.is_a?(Hash) ? extra : nil
         extra.each do |k, v|
-          sk = k.to_s
+          sk = Internal::SensitivityPolicy.normalize_key(k)
           merged[sk] = v
           if extra_origin
             origins[sk] = extra_origin
@@ -89,7 +91,8 @@ module Libo11y
           end
         end
       end
-      telemetry.send(:emit_event_with_origins, name, merged, origins)
+      event_name = name.to_s
+      telemetry.logger.log_with_attrs(::Logger::INFO, event_name, merged, event_name: event_name, force: true, key_origins: origins)
     end
   end
 

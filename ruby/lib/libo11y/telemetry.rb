@@ -100,7 +100,7 @@ module Libo11y
     # Emit a registered (or custom) event, always force-emitted past level gates.
     def event(name, attributes = {}, body: nil)
       attrs = {}
-      attributes&.each { |k, v| attrs[k.to_s] = v }
+      attributes&.each { |k, v| attrs[Internal::SensitivityPolicy.normalize_key(k)] = v }
       @logger.log_with_attrs(::Logger::INFO, body || name.to_s, attrs, event_name: name.to_s, force: true, seen: attributes)
     end
 
@@ -178,7 +178,8 @@ module Libo11y
     # @raise [ArgumentError] when timeout is not a number
     def force_flush(timeout: nil)
       secs = resolve_timeout(timeout)
-      each_signal("flush", secs, monotonic + secs) { |provider| provider.force_flush(timeout: secs) }.empty?
+      deadline = monotonic + secs
+      each_signal("flush", secs, deadline) { |provider| provider.force_flush(timeout: [deadline - monotonic, 0.001].max) }.empty?
     end
 
     def inspect
@@ -221,16 +222,29 @@ module Libo11y
       left = -> { [deadline - reserve - monotonic, 0.001].max }
       errors = each_signal("shutdown", secs, deadline - reserve) do |provider, signal|
         steps = []
-        # The SDK's periodic reader makes its last collection only if its
-        # worker is already waiting, so the last collection is made here.
-        steps << -> { provider.force_flush(timeout: budget) } if signal == :metrics
-        steps << -> { provider.shutdown(timeout: left.call) }
+        if signal == :metrics && provider.respond_to?(:flush_and_shutdown)
+          # Flushes and shuts down each metric reader concurrently under one
+          # deadline so a reader blocked in force_flush or shutdown does not
+          # keep healthy periodic readers alive.
+          steps << -> { provider.flush_and_shutdown(timeout: left.call) }
+        else
+          # The SDK's periodic reader makes its last collection only if its
+          # worker is already waiting, so the last collection is made here.
+          steps << -> { provider.force_flush(timeout: budget) } if signal == :metrics
+          steps << -> { provider.shutdown(timeout: left.call) }
+        end
         # What the options injected and no provider took, as under OTEL_SDK_DISABLED.
         steps << -> { @injected.stop_unused(signal, timeout: left.call) }
-        every(steps)
+        status = nil
+        begin
+          status = every(steps)
+        ensure
+          in_flight = (provider.respond_to?(:shutdown_in_flight?) && provider.shutdown_in_flight?) ||
+                      @injected.unused_in_flight?(signal)
+          @injected.release_signal(signal) unless status == OpenTelemetry::SDK::Trace::Export::TIMEOUT || in_flight
+        end
       end
       report_dropped(errors, deadline)
-      @injected.release_all!
       @on_global_shutdown&.call if @is_global
       ShutdownReport.new(traces_error: errors[:traces], metrics_error: errors[:metrics], logs_error: errors[:logs])
     end
@@ -273,7 +287,7 @@ module Libo11y
     def every(steps)
       first = nil
       statuses = steps.map do |step|
-        step.call
+        Internal::Bridges.normalize_lifecycle_status(step.call)
       rescue StandardError => e
         first ||= e
         nil
@@ -298,15 +312,23 @@ module Libo11y
       lock = Mutex.new
       threads = SIGNALS.to_h do |signal|
         thread = Thread.new do
+          Thread.current[Internal::Bridges::DEADLINE_KEY] = deadline
           status, failed = @failures.fetch(signal).during { yield providers.fetch(signal), signal }
           original = failed.first
-          # The SDK's code for a part that ran out of time.
-          original ||= Timeout::Error.new("the provider answered with a timeout") if status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+          # The SDK's code for a part that ran out of time. Prefer a Timeout::Error
+          # over an earlier non-timeout export failure so an expired deadline is
+          # never masked by a prior export rejection.
+          if status.is_a?(Integer) && status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+            msg = monotonic >= deadline ? "timed out after #{secs}s" : "the provider answered with a timeout"
+            original = failed.find { |err| err.is_a?(Timeout::Error) } || Timeout::Error.new(msg)
+          end
           cause = original&.message
           cause ||= "the provider answered #{status}" if status.is_a?(Integer) && !status.zero?
           lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{cause}", original) } if cause
         rescue StandardError => e
           lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{e.message}", e) }
+        ensure
+          Thread.current[Internal::Bridges::DEADLINE_KEY] = nil
         end
         [signal, thread]
       end
@@ -340,13 +362,6 @@ module Libo11y
                              event_name: Spec::EVENT_TELEMETRY_DROPPED, force: true, deadline: deadline, otel: false)
     rescue StandardError
       nil
-    end
-
-    def emit_event_with_origins(name, attributes, key_origins, body: nil)
-      @logger.log_with_attrs(
-        ::Logger::INFO, body || name.to_s, attributes,
-        event_name: name.to_s, force: true, key_origins: key_origins
-      )
     end
   end
 
@@ -394,7 +409,14 @@ module Libo11y
       # must not hold up the error the caller is about to get. Then it
       # frees the global claim.
       def abandon(built, injected, is_global)
-        stops = built.map { |provider| -> { provider.shutdown(timeout: 1.0) } }
+        stops = built.map do |provider|
+          lambda do
+            status = provider.shutdown(timeout: 1.0)
+          ensure
+            in_flight = provider.respond_to?(:shutdown_in_flight?) && provider.shutdown_in_flight?
+            release_provider_signal(provider, injected) unless status == OpenTelemetry::SDK::Trace::Export::TIMEOUT || in_flight
+          end
+        end
         stops.concat(injected.discards)
         threads = stops.map do |stop|
           Thread.new do
@@ -404,9 +426,18 @@ module Libo11y
           end
         end
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + FAILED_START_CLEANUP
-        threads.each { |thread| thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }
-        injected.release_all!
+        all_done = threads.map { |thread| thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }.all?
+        injected.release_all! if all_done && built.empty?
         reset_global! if is_global
+      end
+
+      def release_provider_signal(provider, injected)
+        signal = case provider
+                 when Internal::Bridges::PolicyTracerProvider, Internal::Bridges::NoopTracerProvider then :traces
+                 when Internal::Bridges::PolicyMeterProvider, OpenTelemetry::SDK::Metrics::MeterProvider then :metrics
+                 when Internal::Bridges::QuietLoggerProvider then :logs
+                 end
+        injected.release_signal(signal) if signal && injected.handed?(signal)
       end
 
       def reset_global!

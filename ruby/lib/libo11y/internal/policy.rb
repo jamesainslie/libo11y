@@ -42,8 +42,22 @@ module Libo11y
     class SensitivityPolicy
       RULE_SECRET = "secret_attribute"
       RULE_PII = "pii_attribute"
+      INT64_MIN = -(1 << 63)
+      INT64_MAX = (1 << 63) - 1
 
       attr_reader :pii_mode
+
+      def self.utf8_safe(str)
+        LogCapture.utf8_safe(str)
+      end
+
+      def self.normalize_key(raw_key)
+        LogCapture.utf8_safe(raw_key.to_s)
+      end
+
+      def self.otel_safe_flat_value(value, snapshot: false)
+        LogCapture.otel_safe_flat_value(value, snapshot: snapshot)
+      end
 
       # Loads the registries of the app_registries option and returns the
       # sensitivity class of each key they declare. A source is a compiled
@@ -164,7 +178,8 @@ module Libo11y
         changed = false
         out = {}
         attrs.each do |raw_k, raw_v|
-          k = raw_k.to_s
+          k = self.class.normalize_key(raw_k)
+          changed = true unless k.equal?(raw_k)
           act = decide(signal, k)
           if act == :drop
             changed = true
@@ -186,10 +201,10 @@ module Libo11y
 
         out = {}
         attrs.each do |raw_k, raw_v|
-          k = raw_k.to_s
+          k = self.class.normalize_key(raw_k)
           next unless metric_keep?(k)
 
-          out[k] = render(raw_v)
+          out[k] = self.class.otel_safe_flat_value(render(raw_v), snapshot: true)
         end
         out
       end
@@ -215,22 +230,13 @@ module Libo11y
         elsif !seen.nil?
           active[seen] = true
         end
-        walk = LogWalk.new(PII::MAX_COMPOSITE_NODES, active, replacer, key_origins)
+        walk = LogCapture::Walk.new(
+          PII::MAX_COMPOSITE_NODES, active, replacer, key_origins, PII::MAX_COMPOSITE_NODES, {}.compare_by_identity
+        )
         walk_hash(attrs, [], walk, :passthrough).first
       end
 
       private
-
-      LogWalk = Struct.new(:budget, :active, :replacer, :key_origins) do
-        # Takes one node from the budget and reports whether any remained.
-        def spend?
-          return false if budget <= 0
-
-          self.budget -= 1
-          true
-        end
-      end
-      private_constant :LogWalk
 
       # Renders a Secret, Masked or Fields value, also inside a Hash or Array.
       def render(value)
@@ -249,7 +255,7 @@ module Libo11y
         mapping.each do |raw_k, raw_v|
           return [out, true] unless walk.spend? # the budget is spent: drop the remaining members
 
-          k = raw_k.to_s
+          k = self.class.normalize_key(raw_k)
           origin = groups.empty? ? walk.key_origins&.[](k) : nil
           changed = walk_member(out, groups, walk, key: k, raw_v: raw_v, floor: floor, origin: origin) || changed
         end
@@ -265,36 +271,33 @@ module Libo11y
           return [out, true] unless walk.spend?
 
           raw = next_floor == :redact ? Redact::REDACTED : Redact.read_field(fields, name)
-          changed = walk_member(out, groups, walk, key: name.to_s, raw_v: raw, floor: next_floor, origin: nil) || changed
+          changed = walk_member(out, groups, walk, key: self.class.normalize_key(name), raw_v: raw, floor: next_floor, origin: nil) || changed
         end
         [out, changed]
       end
 
       def walk_member(out, groups, walk, key:, raw_v:, floor:, origin:)
         with_origin(walk.active, origin) do
-          # Capture-time redaction for O(1) leaf wrappers first so a replacer
-          # never sees a raw Secret or Masked, without eagerly traversing Fields.
-          val = case raw_v
-                when Redact::Secret then Redact::REDACTED
-                when Redact::Masked then raw_v.to_s
-                else raw_v
-                end
+          val, effective_floor = LogCapture.capture_member(raw_v, floor, walk, groups.length + 1)
+          return true if val.equal?(LogCapture::DROPPED)
 
           if walk.replacer
-            replaced = walk.replacer.call(groups, key, val)
+            replaced = LogCapture.apply_replacer(walk.replacer, groups, key, val)
+            return true if replaced.nil?
+
             key, val = replaced
-            key = key.to_s
-            return true if replaced.nil? || key.empty?
+            return true if key.empty?
           end
+          key = key.dup.freeze unless key.frozen?
 
           case decide(Spec::Signal::LOGS, (groups + [key]).join("."))
           when :drop
             true
           when :rewrite
-            out[key] = tokenize(val, floor: floor)
+            out[key] = tokenize(val, floor: effective_floor)
             false
           else
-            member, keep, member_changed = walk_value(val, groups + [key], 0, walk, floor)
+            member, keep, member_changed = walk_value(val, groups + [key], 0, walk, effective_floor)
             out[key] = member if keep
             member_changed
           end
@@ -361,6 +364,439 @@ module Libo11y
           kept << member if keep
         end
         [kept, changed]
+      end
+    end
+
+    # Capture-time redaction helpers used by SensitivityPolicy before
+    # attr_replacer runs on log attributes.
+    module LogCapture
+      DROPPED = Object.new.freeze
+      Walk = Struct.new(:budget, :active, :replacer, :key_origins, :capture_budget, :captured) do
+        def spend?
+          return false if budget <= 0
+
+          self.budget -= 1
+          true
+        end
+
+        def spend_capture?
+          return false if capture_budget <= 0
+
+          self.capture_budget -= 1
+          true
+        end
+      end
+
+      module_function
+
+      # Invokes attr_replacer with independent copies of the group path and key,
+      # normalizing the returned key and failing closed on any exception or
+      # malformed return value without exposing raw exception messages.
+      def apply_replacer(replacer, groups, key, value)
+        replaced = replacer.call(groups.map(&:dup), key.dup, value)
+        return nil if replaced.nil?
+
+        unless replaced.is_a?(Array) && replaced.length == 2
+          OpenTelemetry.handle_error(message: "libo11y: attr_replacer returned #{replaced.class}, expected [key, value] or nil")
+          return nil
+        end
+
+        new_key, new_val = replaced
+        [utf8_safe(new_key.to_s), new_val]
+      rescue StandardError => e
+        OpenTelemetry.handle_error(message: "libo11y: attr_replacer raised #{e.class}")
+        nil
+      end
+
+      # Normalizes any String to valid UTF-8 so encoding differences (such as
+      # UTF-16LE, UTF-7, or BINARY) match the UTF-8 registry tables and never
+      # break console JSON or OTLP protobuf encoding. Returns str unchanged
+      # when it is already valid UTF-8.
+      def utf8_safe(str)
+        return str unless str.is_a?(String)
+        return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
+        return str.dup.force_encoding(Encoding::UTF_8).scrub if [Encoding::UTF_8, Encoding::BINARY].include?(str.encoding)
+
+        str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      rescue EncodingError
+        str.b.force_encoding(Encoding::UTF_8).scrub
+      end
+
+      def otel_safe_attr_map(attrs, snapshot: false)
+        OtelSafe.attr_map(attrs, snapshot: snapshot)
+      end
+
+      def otel_safe_flat_value(value, snapshot: false)
+        OtelSafe.flat_value(value, snapshot: snapshot)
+      end
+
+      # Applies capture-time redaction before attr_replacer runs, while keeping
+      # traversal lazy when no replacer is configured. Whenever capture
+      # redaction already resolved the value, the returned floor resets to
+      # :passthrough so a Secret under :mask is never double-masked.
+      def capture_member(raw_v, floor, walk, next_path_len)
+        return [Redact::REDACTED, :passthrough] if floor == :redact || raw_v.is_a?(Redact::Secret)
+        return [raw_v.to_s, :passthrough] if raw_v.is_a?(Redact::Masked)
+        return [nil, :passthrough] if raw_v.nil?
+
+        unless raw_v.is_a?(Hash) || raw_v.is_a?(Array) || raw_v.is_a?(Redact::Fields)
+          return [floor == :mask ? Redact.mask_string(raw_v) : raw_v, :passthrough]
+        end
+        return [raw_v, floor] unless walk.replacer
+        if floor == :passthrough && walk.captured.key?(raw_v) &&
+           !dirty_composite?(raw_v, walk_active: walk.active, path_len: next_path_len)
+          return [raw_v, :passthrough]
+        end
+
+        captured, keep = capture_composite(raw_v, floor: floor, path_len: next_path_len, depth: 0, walk: walk, seen: {}.compare_by_identity)
+        keep ? [captured, :passthrough] : [DROPPED, :passthrough]
+      end
+
+      # Read-only bounded check (spending zero capture budget) for whether a
+      # parent attr_replacer mutated a captured composite in place to insert a
+      # Redact wrapper, a cycle, or a structure past the composite limits.
+      def dirty_composite?(value, walk_active:, path_len:, depth: 0, budget: [PII::MAX_COMPOSITE_NODES], seen: {}.compare_by_identity)
+        return true if depth >= PII::MAX_COMPOSITE_DEPTH || path_len > PII::MAX_COMPOSITE_DEPTH
+        return true if walk_active.key?(value) || seen.key?(value)
+
+        budget[0] -= 1
+        return true if budget[0].negative?
+
+        seen[value] = true
+        begin
+          dirty_children?(value, walk_active: walk_active, path_len: path_len, depth: depth, budget: budget, seen: seen)
+        ensure
+          seen.delete(value)
+        end
+      end
+
+      def dirty_children?(value, walk_active:, path_len:, depth:, budget:, seen:)
+        if value.is_a?(Hash)
+          next_path = path_len + 1
+          value.each_value do |child|
+            budget[0] -= 1
+            return true if budget[0].negative? || Redact.redactable?(child)
+            next unless child.is_a?(Hash) || child.is_a?(Array)
+            return true if dirty_composite?(child, walk_active: walk_active, path_len: next_path, depth: 0, budget: budget, seen: seen)
+          end
+        else
+          next_depth = depth + 1
+          value.each do |child|
+            budget[0] -= 1
+            return true if budget[0].negative? || Redact.redactable?(child)
+            next unless child.is_a?(Hash) || child.is_a?(Array)
+            return true if dirty_composite?(child, walk_active: walk_active, path_len: path_len, depth: next_depth, budget: budget, seen: seen)
+          end
+        end
+        false
+      end
+
+      # Produces a bounded, cycle-safe capture-redacted copy of a composite
+      # before handing it to attr_replacer so the replacer cannot see raw
+      # Secret, Masked, or tagged Redact::Fields values.
+      def capture_composite(value, floor:, path_len:, depth:, walk:, seen:)
+        return [Redact::REDACTED, true] if floor == :redact
+
+        case value
+        when nil then return [nil, true]
+        when Redact::Secret then return [Redact::REDACTED, true]
+        when Redact::Masked then return [value.to_s, true]
+        when Hash, Array, Redact::Fields then nil
+        else
+          return [floor == :mask ? Redact.mask_string(value) : value, true]
+        end
+
+        if depth >= PII::MAX_COMPOSITE_DEPTH || path_len > PII::MAX_COMPOSITE_DEPTH ||
+           !walk.spend_capture? || walk.active.key?(value) || seen.key?(value)
+          return [nil, false]
+        end
+
+        seen[value] = true
+        begin
+          out, changed = case value
+                         when Hash then capture_hash(value, floor: floor, path_len: path_len, walk: walk, seen: seen)
+                         when Redact::Fields then capture_fields(value, floor: floor, path_len: path_len, walk: walk, seen: seen)
+                         else capture_array(value, floor: floor, path_len: path_len, depth: depth, walk: walk, seen: seen)
+                         end
+          keep = !out.empty? || !changed
+          walk.captured[out] = true if keep
+          [out, keep]
+        ensure
+          seen.delete(value)
+        end
+      end
+
+      def capture_hash(mapping, floor:, path_len:, walk:, seen:)
+        out = {}
+        changed = false
+        mapping.each do |raw_k, raw_v|
+          return [out, true] unless walk.spend_capture?
+
+          member, keep = capture_composite(raw_v, floor: floor, path_len: path_len + 1, depth: 0, walk: walk, seen: seen)
+          if keep
+            out[SensitivityPolicy.normalize_key(raw_k)] = member
+          else
+            changed = true
+          end
+        end
+        [out, changed]
+      end
+
+      def capture_fields(fields, floor:, path_len:, walk:, seen:)
+        out = {}
+        changed = false
+        Redact.field_specs(fields, floor).each do |name, next_floor|
+          return [out, true] unless walk.spend_capture?
+
+          raw = next_floor == :redact ? Redact::REDACTED : Redact.read_field(fields, name)
+          member, keep = capture_composite(raw, floor: next_floor, path_len: path_len + 1, depth: 0, walk: walk, seen: seen)
+          if keep
+            out[SensitivityPolicy.normalize_key(name)] = member
+          else
+            changed = true
+          end
+        end
+        [out, changed]
+      end
+
+      def capture_array(list, floor:, path_len:, depth:, walk:, seen:)
+        kept = []
+        changed = false
+        list.each do |el|
+          unless walk.spend_capture?
+            changed = true
+            break
+          end
+          member, keep = capture_composite(el, floor: floor, path_len: path_len, depth: depth + 1, walk: walk, seen: seen)
+          if keep
+            kept << member
+          else
+            changed = true
+          end
+        end
+        [kept, changed]
+      end
+    end
+
+    # Bounded, cycle-safe OTLP attribute value scrubber with zero allocations
+    # on clean shallow inputs and deep snapshotting when snapshot: true.
+    module OtelSafe
+      MAX_DEPTH = PII::MAX_COMPOSITE_DEPTH
+      private_constant :MAX_DEPTH
+
+      module_function
+
+      def attr_map(attrs, snapshot: false)
+        return attrs unless attrs.is_a?(Hash)
+
+        budget = attrs.size > 16 ? [PII::MAX_COMPOSITE_NODES] : nil
+        prefix_nodes = 0
+        out = nil
+        attrs.each do |k, v|
+          if budget && !spend_budget?(budget)
+            out ||= copy_hash_prefix(attrs, k)
+            break
+          end
+          if cycle?(v, attrs, nil, nil)
+            out ||= copy_hash_prefix(attrs, k)
+            next
+          end
+          budget = start_budget(prefix_nodes) if budget.nil? && needs_budget?(v)
+          nk = k.is_a?(String) ? safe_string(k, snapshot: snapshot) : k
+          nv = flat_value(v, nil, attrs, top_level: true, snapshot: snapshot, depth: 0, budget: budget)
+          out = update_hash(out, attrs, k, nk, nv) if out || !nk.equal?(k) || !nv.equal?(v)
+          prefix_nodes += shallow_weight(v) if budget.nil?
+        end
+        finalize(out, attrs, snapshot)
+      end
+
+      def flat_value(value, active = nil, root = nil, top_level: true, snapshot: false, depth: 0, budget: nil)
+        case value
+        when String then safe_string(value, snapshot: snapshot)
+        when Integer then safe_integer(value, snapshot: snapshot)
+        when Hash then scrub_hash(value, active, root, snapshot: snapshot, depth: depth, budget: budget)
+        when Array then scrub_array(value, active, root, top_level: top_level, snapshot: snapshot, depth: depth, budget: budget)
+        else value
+        end
+      end
+
+      def safe_string(str, snapshot:)
+        safe = LogCapture.utf8_safe(str)
+        return safe unless snapshot && !safe.frozen?
+
+        safe.dup.freeze
+      end
+
+      def safe_integer(value, snapshot:)
+        return value if value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)
+
+        str = value.to_s
+        snapshot ? str.freeze : str
+      end
+
+      def cycle?(node, parent, active, root)
+        (node.is_a?(Hash) || node.is_a?(Array)) && (node.equal?(parent) || node.equal?(root) || (!active.nil? && active.key?(node)))
+      end
+
+      # Returns true without allocating when child is large or contains a
+      # nested Hash/Array so the top-level caller allocates one shared budget
+      # across the entire walk instead of per-subtree budgets.
+      def needs_budget?(child)
+        if child.is_a?(Array)
+          len = child.length
+          return true if len > 16
+
+          idx = 0
+          while idx < len
+            item = child[idx]
+            return true if item.is_a?(Hash) || item.is_a?(Array)
+
+            idx += 1
+          end
+        elsif child.is_a?(Hash)
+          return true if child.size > 16
+
+          child.each_value { |item| return true if item.is_a?(Hash) || item.is_a?(Array) }
+        end
+        false
+      end
+
+      def start_budget(prefix_nodes)
+        [PII::MAX_COMPOSITE_NODES - prefix_nodes]
+      end
+
+      def shallow_weight(value)
+        if value.is_a?(Array)
+          1 + value.length
+        elsif value.is_a?(Hash)
+          1 + value.size
+        else
+          1
+        end
+      end
+
+      def spend_budget?(budget)
+        return true if budget.nil?
+
+        budget[0] -= 1
+        !budget[0].negative?
+      end
+
+      def finalize(copy, original, snapshot)
+        return copy.freeze if copy && snapshot
+        return copy if copy
+        return original.dup.freeze if snapshot && !original.frozen?
+
+        original
+      end
+
+      def update_hash(out, hash, orig_key, new_key, new_val)
+        out ||= copy_hash_prefix(hash, orig_key)
+        out[new_key] = new_val
+        out
+      end
+
+      def scrub_child(child, parent, active, root, snapshot:, depth:, budget:)
+        next_depth = depth + 1
+        unless child.is_a?(Hash) || child.is_a?(Array)
+          return flat_value(child, active, root, top_level: false, snapshot: snapshot, depth: next_depth, budget: budget)
+        end
+        return flat_value(child, nil, parent, top_level: false, snapshot: snapshot, depth: next_depth, budget: budget) if active.nil? && root.nil?
+
+        if active.nil?
+          next_active = {}.compare_by_identity
+          next_active[root] = true
+          next_active[parent] = true
+          return flat_value(child, next_active, root, top_level: false, snapshot: snapshot, depth: next_depth, budget: budget)
+        end
+
+        active[parent] = true
+        begin
+          flat_value(child, active, root, top_level: false, snapshot: snapshot, depth: next_depth, budget: budget)
+        ensure
+          active.delete(parent)
+        end
+      end
+
+      def copy_hash_prefix(hash, stop_key)
+        copy = {}
+        hash.each do |hk, hv|
+          break if hk.equal?(stop_key)
+
+          copy[hk] = hv
+        end
+        copy
+      end
+
+      def scrub_hash(hash, active, root, snapshot: false, depth: 0, budget: nil)
+        return snapshot ? {}.freeze : {} if depth >= MAX_DEPTH
+
+        budget ||= [PII::MAX_COMPOSITE_NODES] if depth >= 2 || hash.size > 16
+        return snapshot ? {}.freeze : {} unless spend_budget?(budget)
+
+        prefix_nodes = 1
+        out = nil
+        hash.each do |k, v|
+          unless spend_budget?(budget)
+            out ||= copy_hash_prefix(hash, k)
+            break
+          end
+          if cycle?(v, hash, active, root)
+            out ||= copy_hash_prefix(hash, k)
+            next
+          end
+          budget = start_budget(prefix_nodes) if budget.nil? && needs_budget?(v)
+          nk = k.is_a?(String) ? safe_string(k, snapshot: snapshot) : k
+          nv = scrub_child(v, hash, active, root, snapshot: snapshot, depth: depth, budget: budget)
+          out = update_hash(out, hash, k, nk, nv) if out || !nk.equal?(k) || !nv.equal?(v)
+          prefix_nodes += shallow_weight(v) if budget.nil?
+        end
+        finalize(out, hash, snapshot)
+      end
+
+      def scrub_array(list, active, root, top_level:, snapshot: false, depth: 0, budget: nil)
+        return snapshot ? [].freeze : [] if depth >= MAX_DEPTH
+
+        budget ||= [PII::MAX_COMPOSITE_NODES] if depth >= 2 || list.length > 16
+        return snapshot ? [].freeze : [] unless spend_budget?(budget)
+
+        mapped = scan_array(list, active, root, top_level: top_level, snapshot: snapshot, depth: depth, budget: budget)
+        finalize(mapped, list, snapshot)
+      end
+
+      def scan_array(list, active, root, top_level:, snapshot:, depth:, budget:)
+        mapped = nil
+        int_coerced = false
+        prefix_nodes = 1
+        idx = 0
+        len = list.length
+        while idx < len
+          unless spend_budget?(budget)
+            mapped ||= list[0, idx]
+            break
+          end
+          elem = list[idx]
+          if cycle?(elem, list, active, root)
+            mapped ||= list[0, idx]
+          else
+            budget = start_budget(prefix_nodes) if budget.nil? && needs_budget?(elem)
+            next_elem = scrub_child(elem, list, active, root, snapshot: snapshot, depth: depth, budget: budget)
+            int_coerced = true if elem.is_a?(Integer) && next_elem.is_a?(String)
+            mapped = append_item(mapped, list, idx, next_elem) if mapped || !next_elem.equal?(elem)
+            prefix_nodes += shallow_weight(elem) if budget.nil?
+          end
+          idx += 1
+        end
+        if top_level && int_coerced && mapped.any?(String) && !mapped.all?(String)
+          mapped = mapped.map { |item| safe_string(item.to_s, snapshot: snapshot) }
+        end
+        mapped
+      end
+
+      def append_item(mapped, list, idx, next_elem)
+        mapped ||= list[0, idx]
+        mapped << next_elem
+        mapped
       end
     end
   end

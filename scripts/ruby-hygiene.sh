@@ -4,10 +4,10 @@
 # Usage: ruby-hygiene.sh [DIR]   (DIR defaults to ruby/lib)
 #
 # It reads every .rb file under DIR, outside generated/ directories, with
-# Ruby's own lexer, so a word in a comment, a string, a symbol or a heredoc
+# Ruby's own parser, so a word in a comment, a string, a symbol or a heredoc
 # is never a finding. Findings, one line each on stderr as
 # FILE:LINE: WHAT in library code:
-#   puts, print, pp        a write to standard output, on any receiver
+#   puts, print, printf, putc, pp  a write to standard output, on any receiver
 #   p                      as a call, also Kernel.p. A local variable or a
 #                          parameter named p, and a method p of another object,
 #                          are not findings
@@ -26,72 +26,171 @@ fi
 
 ruby -rripper - "$root" <<'RUBY'
 root = ARGV.fetch(0)
-CALLS = %w[puts print pp debugger byebug].freeze
+CALLS = %w[puts print printf putc pp debugger byebug].freeze
 BREAKPOINTS = %w[pry irb break b].freeze
-BLANK = %i[on_sp on_ignored_nl on_comment].freeze
 
-# The findings of one file's tokens, as [line, what] pairs.
-def findings(tokens)
-  code = tokens.reject { |token| BLANK.include?(token[1]) }
-  found = []
-  code.each_with_index do |(position, type, text), index|
-    previous = index.zero? ? nil : code[index - 1]
-    following = code[index + 1]
-    if type == :on_ident && CALLS.include?(text)
-      # Not a call: the name of a method being defined, or a symbol.
-      named = previous && ((previous[1] == :on_kw && previous[2] == "def") || previous[1] == :on_symbeg)
-      # def self.print: the name of a singleton method being defined.
-      owner = index >= 3 ? code[index - 3] : nil
-      named ||= previous && previous[1] == :on_period && owner && owner[1] == :on_kw && owner[2] == "def"
-      found << [position[0], text] unless named
-    elsif type == :on_ident && text == "binding" && following && following[1] == :on_period
-      debugger = code[index + 2]
-      found << [position[0], "binding.#{debugger[2]}"] if debugger && BREAKPOINTS.include?(debugger[2])
-    elsif type == :on_kw && text == "rescue"
-      found << [position[0], "rescue Exception"] if rescues_exception?(code, index + 1)
-    end
-  end
-  found
-end
-
-# The lines on which p is called as Kernel#p. The lexer cannot tell that
-# call from a local variable named p, and the parser can: a call with
-# arguments is a :command or an :fcall, a bare one a :vcall, and a variable
-# a :var_ref.
-def p_calls(tree, found = [])
+# AST-based findings for forbidden calls, breakpoints, and `rescue Exception`.
+# Using the parser AST distinguishes local variables and parameters (such as
+# print = 1 or p = 1) from method calls, catches both dot (.) and
+# safe-navigation (&.) calls, and distinguishes rescue clauses from inline
+# modifier `expr rescue Exception.new(...)` fallbacks.
+def ast_findings(tree, found = [])
   return found unless tree.is_a?(Array)
 
-  if %i[command fcall vcall].include?(tree[0]) && tree[1].is_a?(Array) && tree[1][0] == :@ident && tree[1][1] == "p"
-    found << tree[1][2][0]
-  elsif %i[command_call call].include?(tree[0]) && kernel?(tree[1]) && tree[3].is_a?(Array) && tree[3][0] == :@ident && tree[3][1] == "p"
-    # Kernel.p value, with or without parentheses.
-    found << tree[3][2][0]
+  if tree[0] == :rescue
+    line = exception_const_line(tree[1])
+    found << [line, "rescue Exception"] if line
+  elsif %i[command fcall vcall].include?(tree[0]) && ident_node?(tree[1])
+    name = tree[1][1]
+    found << [tree[1][2][0], name] if CALLS.include?(name) || name == "p"
+  elsif %i[command_call call].include?(tree[0]) && ident_node?(tree[3])
+    name = tree[3][1]
+    line = tree[3][2][0]
+    if CALLS.include?(name)
+      found << [line, name]
+    elsif name == "p" && (kernel?(tree[1]) || self_receiver?(tree[1]))
+      found << [line, "p"]
+    elsif BREAKPOINTS.include?(name) && binding_call?(tree[1])
+      found << [line, "binding.#{name}"]
+    end
   end
-  tree.each { |node| p_calls(node, found) }
+  tree.each { |node| ast_findings(node, found) }
   found
 end
 
-# Whether a receiver node is the constant Kernel or ::Kernel.
-def kernel?(node)
-  node.is_a?(Array) && %i[var_ref top_const_ref].include?(node[0]) && node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Kernel"
+def object_const?(node)
+  return false unless node.is_a?(Array)
+
+  %i[var_ref top_const_ref].include?(node[0]) &&
+    node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Object"
 end
 
-# Whether the rescue clause that starts at index lists ::Exception itself.
-# Timeout::Exception is another class.
-def rescues_exception?(code, index)
-  while (token = code[index])
-    _, type, text = token
-    return false if %i[on_nl on_semicolon].include?(type) || (type == :on_op && text == "=>") || (type == :on_kw && text == "then")
+# Returns the source line of ::Exception or Object::Exception inside a rescue
+# exception-class list, or nil. Only traverses exception-list containers so
+# namespaced classes (Foo::Exception) and call arguments (choose(Exception))
+# are never misclassified.
+def exception_const_line(node)
+  return nil unless node.is_a?(Array)
 
-    if type == :on_const && text == "Exception"
-      scope = code[index - 1]
-      owner = code[index - 2]
-      namespaced = scope && scope[1] == :on_op && scope[2] == "::" && owner && owner[1] == :on_const
-      return true unless namespaced
+  case node[0]
+  when :var_ref, :top_const_ref
+    node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Exception" ? node[1][2][0] : nil
+  when :const_path_ref
+    if object_const?(node[1]) && node[2].is_a?(Array) && node[2][0] == :@const && node[2][1] == "Exception"
+      node[2][2][0]
     end
-    index += 1
+  when :mrhs_new_from_args, :mrhs_add, :mrhs_add_star, :array, :paren
+    node[1..].each do |child|
+      line = exception_const_line(child)
+      return line if line
+    end
+    nil
+  when Symbol
+    nil
+  else
+    node.each do |child|
+      line = exception_const_line(child)
+      return line if line
+    end
+    nil
   end
-  false
+end
+
+def ident_node?(node)
+  node.is_a?(Array) && node[0] == :@ident
+end
+
+# Returns all possible tail expression nodes of a receiver, unwrapping
+# parentheses, begin/rescue/else blocks, if/unless/modifier/ternary,
+# rescue_mod, boolean ||/&&/or/and, and case expressions so receivers from
+# any branch are inspected.
+def receiver_tails(node, out = [])
+  return out unless node.is_a?(Array)
+
+  case node[0]
+  when :paren
+    receiver_tails(node[1].last, out) if node[1].is_a?(Array) && !node[1].empty?
+  when :begin
+    if node[1].is_a?(Array) && node[1][0] == :bodystmt
+      body, rescue_clause, else_clause = node[1][1], node[1][2], node[1][3]
+      receiver_tails(body.last, out) if body.is_a?(Array) && !body.empty?
+      while rescue_clause.is_a?(Array) && rescue_clause[0] == :rescue
+        rbody = rescue_clause[3]
+        receiver_tails(rbody.last, out) if rbody.is_a?(Array) && !rbody.empty?
+        rescue_clause = rescue_clause[4]
+      end
+      if else_clause.is_a?(Array)
+        else_stmts = else_clause[0] == :else ? else_clause[1] : else_clause
+        receiver_tails(else_stmts.last, out) if else_stmts.is_a?(Array) && !else_stmts.empty?
+      end
+    else
+      out << node
+    end
+  when :if, :unless, :elsif
+    body, rest = node[2], node[3]
+    receiver_tails(body.last, out) if body.is_a?(Array) && !body.empty?
+    receiver_tails(rest, out) if rest.is_a?(Array)
+  when :if_mod, :unless_mod
+    receiver_tails(node[2], out)
+  when :rescue_mod
+    receiver_tails(node[1], out)
+    receiver_tails(node[2], out)
+  when :binary
+    if %i[|| && or and].include?(node[2])
+      receiver_tails(node[1], out)
+      receiver_tails(node[3], out)
+    else
+      out << node
+    end
+  when :case
+    receiver_tails(node[2], out) if node[2].is_a?(Array)
+  when :when, :in
+    body, rest = node[2], node[3]
+    receiver_tails(body.last, out) if body.is_a?(Array) && !body.empty?
+    receiver_tails(rest, out) if rest.is_a?(Array)
+  when :else
+    receiver_tails(node[1].last, out) if node[1].is_a?(Array) && !node[1].empty?
+  when :ifop
+    receiver_tails(node[2], out)
+    receiver_tails(node[3], out)
+  else
+    out << node
+  end
+  out
+end
+
+# Whether a receiver node is Kernel, ::Kernel, Object::Kernel, or ::Object::Kernel.
+def kernel?(node)
+  receiver_tails(node).any? do |tail|
+    case tail[0]
+    when :var_ref, :top_const_ref
+      tail[1].is_a?(Array) && tail[1][0] == :@const && tail[1][1] == "Kernel"
+    when :const_path_ref
+      object_const?(tail[1]) && tail[2].is_a?(Array) && tail[2][0] == :@const && tail[2][1] == "Kernel"
+    end
+  end
+end
+
+def self_receiver?(node)
+  receiver_tails(node).any? do |tail|
+    tail[0] == :var_ref && tail[1].is_a?(Array) && tail[1][0] == :@kw && tail[1][1] == "self"
+  end
+end
+
+# Whether a receiver node is a call to binding (bare, with parens, or on Kernel).
+def binding_call?(node)
+  receiver_tails(node).any? do |tail|
+    case tail[0]
+    when :vcall, :fcall
+      ident_node?(tail[1]) && tail[1][1] == "binding"
+    when :method_add_arg
+      binding_call?(tail[1])
+    when :call
+      ident_node?(tail[3]) && tail[3][1] == "binding" && (kernel?(tail[1]) || self_receiver?(tail[1]))
+    else
+      false
+    end
+  end
 end
 
 failed = false
@@ -104,7 +203,7 @@ files.each do |path|
     failed = true
     next
   end
-  (findings(Ripper.lex(source)) + p_calls(tree).map { |line| [line, "p"] }).sort.each do |line, what|
+  ast_findings(tree).uniq.sort.each do |line, what|
     warn "ruby-hygiene: #{path}:#{line}: #{what} in library code"
     failed = true
   end
