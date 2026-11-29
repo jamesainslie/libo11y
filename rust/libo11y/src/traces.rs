@@ -5,9 +5,7 @@
 use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use opentelemetry::{Context, KeyValue};
@@ -23,6 +21,7 @@ use libo11y_spec::{Signal, go_quote};
 use crate::diagnostics::TelemetryError;
 use crate::env::EnvLookup;
 use crate::export::failures::{ExportFailures, ObservedSpanExporter};
+use crate::lifecycle::{Busy, STILL_RUNNING_MARKER};
 use crate::violations::ViolationRecorder;
 use crate::{Decision, Policy, Violations};
 
@@ -155,36 +154,209 @@ impl SpanProcessor for RedactingSpanProcessor {
 /// `on_start`/`on_end` in registration order) and [`TracePipeline`] (which
 /// shuts down and flushes each processor independently).
 ///
-/// Shutdown is claimed atomically so the underlying processor's
-/// `shutdown_with_timeout` executes at most once across explicit shutdown,
-/// abandonment, direct `SdkTracerProvider::shutdown`, and provider drop.
+/// Tracks both an active per-processor flush/shutdown `Busy` gate (so a
+/// timed-out flush never allows unbounded thread growth or concurrent
+/// shutdown on the same processor) and a shared one-time shutdown state (so
+/// concurrent callers, including direct `SdkTracerProvider::shutdown`, observe
+/// completion, result, or timeout without double-running shutdown).
 #[derive(Clone, Debug)]
 pub(crate) struct SharedSpanProcessor(Arc<OnceSpanProcessor>);
 
 #[derive(Debug)]
 struct OnceSpanProcessor {
     inner: Box<dyn SpanProcessor>,
-    shutdown_claimed: AtomicBool,
+    busy: Busy,
+    shutdown: Mutex<ProcessorShutdownState>,
+    shutdown_done: Condvar,
+}
+
+#[derive(Debug, Default)]
+enum ProcessorShutdownState {
+    #[default]
+    Idle,
+    Running,
+    Done(StoredShutdownOutcome),
+}
+
+#[derive(Debug, Clone)]
+enum StoredShutdownOutcome {
+    Ok,
+    Err(String),
+    Timeout(Duration),
+    Panicked,
+}
+
+impl StoredShutdownOutcome {
+    fn from_result(result: &OTelSdkResult) -> Self {
+        match result {
+            Ok(()) => Self::Ok,
+            Err(OTelSdkError::Timeout(after)) => Self::Timeout(*after),
+            Err(err) => Self::Err(err.to_string()),
+        }
+    }
+
+    fn into_sdk_result(self) -> OTelSdkResult {
+        match self {
+            Self::Ok => Ok(()),
+            Self::Timeout(after) => Err(OTelSdkError::Timeout(after)),
+            Self::Err(msg) => Err(OTelSdkError::InternalFailure(msg)),
+            Self::Panicked => Err(OTelSdkError::InternalFailure(
+                "the provider panicked".to_owned(),
+            )),
+        }
+    }
+
+    fn into_processor_outcome(self) -> ProcessorOutcome {
+        match self {
+            Self::Ok => ProcessorOutcome::Result(Ok(())),
+            Self::Timeout(after) => ProcessorOutcome::Result(Err(OTelSdkError::Timeout(after))),
+            Self::Err(msg) => ProcessorOutcome::Result(Err(OTelSdkError::InternalFailure(msg))),
+            Self::Panicked => ProcessorOutcome::Panicked(Box::new("the provider panicked")),
+        }
+    }
+}
+
+enum ShutdownClaim {
+    Run,
+    Wait,
+}
+
+/// Releases a processor's [`Busy`] gate on drop, including when unwinding.
+struct BusyGuard<'a>(&'a Busy);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Marks shutdown finished as panicked if a direct caller unwinds unexpectedly.
+struct UnwindFinishGuard<'a>(Option<&'a SharedSpanProcessor>);
+
+impl Drop for UnwindFinishGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(proc_handle) = self.0 {
+            proc_handle.finish_shutdown(StoredShutdownOutcome::Panicked);
+        }
+    }
 }
 
 impl SharedSpanProcessor {
     fn new<P: SpanProcessor + 'static>(processor: P) -> Self {
         Self(Arc::new(OnceSpanProcessor {
             inner: Box::new(processor),
-            shutdown_claimed: AtomicBool::new(false),
+            busy: Busy::default(),
+            shutdown: Mutex::new(ProcessorShutdownState::Idle),
+            shutdown_done: Condvar::new(),
         }))
     }
 
-    /// Claims the one-time shutdown for this processor, returning `true` only
-    /// for the first caller.
-    fn try_claim_shutdown(&self) -> bool {
-        !self.0.shutdown_claimed.swap(true, Ordering::AcqRel)
+    /// Transitions shutdown from `Idle` to `Running` for the first caller, or
+    /// returns [`ShutdownClaim::Wait`] when another caller already claimed it.
+    fn begin_shutdown(&self) -> ShutdownClaim {
+        let mut state = self
+            .0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, ProcessorShutdownState::Idle) {
+            *state = ProcessorShutdownState::Running;
+            ShutdownClaim::Run
+        } else {
+            ShutdownClaim::Wait
+        }
     }
 
-    /// Runs the inner processor's `shutdown_with_timeout` after
-    /// [`Self::try_claim_shutdown`] succeeded.
-    fn run_claimed_shutdown(&self, timeout: Duration) -> OTelSdkResult {
-        self.0.inner.shutdown_with_timeout(timeout)
+    /// Returns whether shutdown has already been claimed or completed.
+    fn is_shutdown_started(&self) -> bool {
+        let state = self
+            .0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !matches!(*state, ProcessorShutdownState::Idle)
+    }
+
+    /// Records the final shutdown outcome and wakes every waiting caller.
+    fn finish_shutdown(&self, outcome: StoredShutdownOutcome) {
+        *self
+            .0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ProcessorShutdownState::Done(outcome);
+        self.0.shutdown_done.notify_all();
+    }
+
+    /// Runs the inner processor's shutdown after [`Self::begin_shutdown`]
+    /// returned [`ShutdownClaim::Run`], serializing behind any active flush on
+    /// this processor and recording the shared outcome.
+    fn run_claimed_shutdown(
+        &self,
+        deadline: Option<Instant>,
+        timeout: Duration,
+    ) -> ProcessorOutcome {
+        self.0.busy.claim();
+        let _busy_guard = BusyGuard(&self.0.busy);
+        let mut unwind = UnwindFinishGuard(Some(self));
+        let left = deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
+        let outcome = match catch_unwind(AssertUnwindSafe(|| {
+            self.0.inner.shutdown_with_timeout(left)
+        })) {
+            Ok(result) => {
+                self.finish_shutdown(StoredShutdownOutcome::from_result(&result));
+                ProcessorOutcome::Result(result)
+            }
+            Err(payload) => {
+                self.finish_shutdown(StoredShutdownOutcome::Panicked);
+                ProcessorOutcome::Panicked(payload)
+            }
+        };
+        unwind.0 = None;
+        outcome
+    }
+
+    /// Waits up to `deadline` for an in-flight shutdown started by another
+    /// caller, returning its recorded outcome or [`ProcessorOutcome::TimedOut`].
+    fn wait_shutdown(&self, deadline: Option<Instant>, timeout: Duration) -> ProcessorOutcome {
+        let state = self
+            .0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let ProcessorShutdownState::Done(outcome) = &*state {
+            return outcome.clone().into_processor_outcome();
+        }
+        let state = match deadline {
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    state
+                } else {
+                    let (state, _) = self
+                        .0
+                        .shutdown_done
+                        .wait_timeout_while(state, left, |s| {
+                            matches!(s, ProcessorShutdownState::Running)
+                        })
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state
+                }
+            }
+            None => self
+                .0
+                .shutdown_done
+                .wait_while(state, |s| matches!(s, ProcessorShutdownState::Running))
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+        match &*state {
+            ProcessorShutdownState::Done(outcome) => outcome.clone().into_processor_outcome(),
+            ProcessorShutdownState::Running => ProcessorOutcome::TimedOut(timeout),
+            ProcessorShutdownState::Idle => ProcessorOutcome::Result(Ok(())),
+        }
+    }
+
+    fn inner_force_flush(&self) -> OTelSdkResult {
+        self.0.inner.force_flush()
     }
 }
 
@@ -198,14 +370,31 @@ impl SpanProcessor for SharedSpanProcessor {
     }
 
     fn force_flush(&self) -> OTelSdkResult {
+        if self.is_shutdown_started() {
+            return Ok(());
+        }
         self.0.inner.force_flush()
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        if self.try_claim_shutdown() {
-            self.run_claimed_shutdown(timeout)
-        } else {
-            Ok(())
+        let deadline = Instant::now().checked_add(timeout);
+        match self.begin_shutdown() {
+            ShutdownClaim::Run => match self.run_claimed_shutdown(deadline, timeout) {
+                ProcessorOutcome::Result(res) => res,
+                ProcessorOutcome::TimedOut(after) => Err(OTelSdkError::Timeout(after)),
+                ProcessorOutcome::StillRunning => Err(OTelSdkError::InternalFailure(
+                    STILL_RUNNING_MARKER.to_owned(),
+                )),
+                ProcessorOutcome::Panicked(payload) => std::panic::resume_unwind(payload),
+            },
+            ShutdownClaim::Wait => match self.wait_shutdown(deadline, timeout) {
+                ProcessorOutcome::Result(res) => res,
+                ProcessorOutcome::TimedOut(after) => Err(OTelSdkError::Timeout(after)),
+                ProcessorOutcome::StillRunning => Err(OTelSdkError::InternalFailure(
+                    STILL_RUNNING_MARKER.to_owned(),
+                )),
+                ProcessorOutcome::Panicked(_) => StoredShutdownOutcome::Panicked.into_sdk_result(),
+            },
         }
     }
 
@@ -228,6 +417,7 @@ pub(crate) struct TracePipeline {
 enum ProcessorOutcome {
     Result(OTelSdkResult),
     TimedOut(Duration),
+    StillRunning,
     Panicked(Box<dyn Any + Send>),
 }
 
@@ -245,33 +435,152 @@ impl TracePipeline {
     }
 
     /// Shuts down every registered span processor independently under one
-    /// shared `timeout`, then marks the provider shut down.
+    /// shared `timeout`, waiting for any in-flight flush on each processor and
+    /// observing any shutdown already started directly on `SdkTracerProvider`.
+    ///
+    /// If spawning a worker thread fails for a newly claimed processor, its
+    /// shutdown state is recorded as an `InternalFailure` without executing
+    /// inline, matching [`crate::lifecycle::discard_all`]'s bounded policy.
     pub(crate) fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        if self.processors.len() <= 1 {
+        if self.processors.is_empty() {
             return self.provider.shutdown_with_timeout(timeout);
         }
-        let mut claimed = Vec::with_capacity(self.processors.len());
-        for processor in &self.processors {
-            if processor.try_claim_shutdown() {
-                claimed.push(processor.clone());
+        let deadline = Instant::now().checked_add(timeout);
+        let (tx, rx) = mpsc::channel::<(usize, ProcessorOutcome)>();
+        let mut outcomes: Vec<Option<ProcessorOutcome>> =
+            (0..self.processors.len()).map(|_| None).collect();
+        let mut to_run = Vec::with_capacity(self.processors.len());
+        let mut to_wait = Vec::new();
+        for (i, processor) in self.processors.iter().enumerate() {
+            match processor.begin_shutdown() {
+                ShutdownClaim::Run => to_run.push((i, processor.clone())),
+                ShutdownClaim::Wait => to_wait.push((i, processor.clone())),
             }
         }
         // Mark `SdkTracerProvider` shut down immediately; every processor is
-        // already claimed so upstream's loop is an instantaneous no-op.
+        // already claimed so upstream's loop returns without re-running any
+        // processor inline.
         let _ = self.provider.shutdown_with_timeout(Duration::ZERO);
-        if claimed.is_empty() {
-            return Ok(());
+
+        let mut pending = 0usize;
+        for (i, processor) in to_run {
+            let tx = tx.clone();
+            let proc_for_worker = processor.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("libo11y-traces-shutdown-{i}"))
+                .spawn(move || {
+                    let outcome = proc_for_worker.run_claimed_shutdown(deadline, timeout);
+                    let _ = tx.send((i, outcome));
+                });
+            match spawned {
+                Ok(_) => {
+                    outcomes[i] = Some(ProcessorOutcome::TimedOut(timeout));
+                    pending += 1;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    processor.finish_shutdown(StoredShutdownOutcome::Err(msg.clone()));
+                    outcomes[i] = Some(ProcessorOutcome::Result(Err(
+                        OTelSdkError::InternalFailure(msg),
+                    )));
+                }
+            }
         }
-        run_processors_bounded(claimed, timeout, true)
+        drop(tx);
+
+        while pending > 0 {
+            let received = match deadline {
+                Some(d) => rx
+                    .recv_timeout(d.saturating_duration_since(Instant::now()))
+                    .ok(),
+                None => rx.recv().ok(),
+            };
+            let Some((i, outcome)) = received else {
+                break;
+            };
+            outcomes[i] = Some(outcome);
+            pending -= 1;
+        }
+
+        for (i, processor) in to_wait {
+            outcomes[i] = Some(processor.wait_shutdown(deadline, timeout));
+        }
+
+        aggregate_processor_outcomes(outcomes)
     }
 
     /// Flushes every registered span processor independently under one shared
-    /// `timeout`.
+    /// `timeout`, keeping each processor's [`Busy`] gate claimed until its
+    /// flush finishes so repeated flushes never pile up threads and a later
+    /// shutdown waits for an active flush on the same processor.
     pub(crate) fn force_flush(&self, timeout: Duration) -> OTelSdkResult {
-        if self.processors.len() <= 1 {
+        if self.processors.is_empty()
+            || self
+                .processors
+                .iter()
+                .all(SharedSpanProcessor::is_shutdown_started)
+        {
             return self.provider.force_flush();
         }
-        run_processors_bounded(self.processors.clone(), timeout, false)
+        let deadline = Instant::now().checked_add(timeout);
+        let (tx, rx) = mpsc::channel::<(usize, ProcessorOutcome)>();
+        let mut outcomes: Vec<Option<ProcessorOutcome>> =
+            (0..self.processors.len()).map(|_| None).collect();
+        let mut pending = 0usize;
+
+        for (i, processor) in self.processors.iter().enumerate() {
+            if processor.is_shutdown_started() {
+                outcomes[i] = Some(ProcessorOutcome::Result(Ok(())));
+                continue;
+            }
+            if !processor.0.busy.try_claim() {
+                outcomes[i] = Some(ProcessorOutcome::StillRunning);
+                continue;
+            }
+            let tx = tx.clone();
+            let proc_for_worker = processor.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("libo11y-traces-flush-{i}"))
+                .spawn(move || {
+                    let _busy_guard = BusyGuard(&proc_for_worker.0.busy);
+                    let outcome = match catch_unwind(AssertUnwindSafe(|| {
+                        proc_for_worker.inner_force_flush()
+                    })) {
+                        Ok(res) => ProcessorOutcome::Result(res),
+                        Err(payload) => ProcessorOutcome::Panicked(payload),
+                    };
+                    let _ = tx.send((i, outcome));
+                });
+            match spawned {
+                Ok(_) => {
+                    outcomes[i] = Some(ProcessorOutcome::TimedOut(timeout));
+                    pending += 1;
+                }
+                Err(err) => {
+                    processor.0.busy.release();
+                    outcomes[i] = Some(ProcessorOutcome::Result(Err(
+                        OTelSdkError::InternalFailure(err.to_string()),
+                    )));
+                }
+            }
+        }
+        drop(tx);
+
+        while pending > 0 {
+            let received = match deadline {
+                Some(d) => rx
+                    .recv_timeout(d.saturating_duration_since(Instant::now()))
+                    .ok(),
+                None => rx.recv().ok(),
+            };
+            let Some((i, outcome)) = received else {
+                break;
+            };
+            outcomes[i] = Some(outcome);
+            pending -= 1;
+        }
+
+        aggregate_processor_outcomes(outcomes)
     }
 
     /// Claims one-time shutdown on every processor, marks the provider shut
@@ -286,10 +595,13 @@ impl TracePipeline {
         }
         let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(self.processors.len());
         for processor in &self.processors {
-            if processor.try_claim_shutdown() {
+            if matches!(processor.begin_shutdown(), ShutdownClaim::Run) {
                 let proc_handle = processor.clone();
                 stops.push(Box::new(move || {
-                    let _ = proc_handle.run_claimed_shutdown(Duration::ZERO);
+                    let _ = proc_handle.run_claimed_shutdown(
+                        Instant::now().checked_add(Duration::ZERO),
+                        Duration::ZERO,
+                    );
                 }));
             }
         }
@@ -301,74 +613,11 @@ impl TracePipeline {
     }
 }
 
-/// Runs shutdown or flush across multiple [`SharedSpanProcessor`] handles in
-/// parallel under a single `timeout` deadline so a panicking or hung processor
-/// never starves its sibling.
-fn run_processors_bounded(
-    processors: Vec<SharedSpanProcessor>,
-    timeout: Duration,
-    is_shutdown: bool,
-) -> OTelSdkResult {
-    let deadline = Instant::now().checked_add(timeout);
-    let (tx, rx) = mpsc::channel::<(usize, ProcessorOutcome)>();
-    let mut outcomes: Vec<Option<ProcessorOutcome>> = (0..processors.len()).map(|_| None).collect();
-    let mut pending = 0usize;
-    let op_name = if is_shutdown { "shutdown" } else { "flush" };
-
-    for (i, processor) in processors.into_iter().enumerate() {
-        let tx = tx.clone();
-        let spawned = std::thread::Builder::new()
-            .name(format!("libo11y-traces-{op_name}-{i}"))
-            .spawn(move || {
-                let left =
-                    deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
-                let outcome = match catch_unwind(AssertUnwindSafe(|| {
-                    if is_shutdown {
-                        processor.run_claimed_shutdown(left)
-                    } else {
-                        processor.force_flush()
-                    }
-                })) {
-                    Ok(res) => ProcessorOutcome::Result(res),
-                    Err(payload) => ProcessorOutcome::Panicked(payload),
-                };
-                let _ = tx.send((i, outcome));
-            });
-        match spawned {
-            Ok(_) => {
-                outcomes[i] = Some(ProcessorOutcome::TimedOut(timeout));
-                pending += 1;
-            }
-            Err(err) => {
-                outcomes[i] = Some(ProcessorOutcome::Result(Err(
-                    OTelSdkError::InternalFailure(err.to_string()),
-                )));
-            }
-        }
-    }
-    drop(tx);
-
-    while pending > 0 {
-        let received = match deadline {
-            Some(d) => rx
-                .recv_timeout(d.saturating_duration_since(Instant::now()))
-                .ok(),
-            None => rx.recv().ok(),
-        };
-        let Some((i, outcome)) = received else {
-            break;
-        };
-        outcomes[i] = Some(outcome);
-        pending -= 1;
-    }
-
-    aggregate_processor_outcomes(outcomes)
-}
-
 fn aggregate_processor_outcomes(outcomes: Vec<Option<ProcessorOutcome>>) -> OTelSdkResult {
     let mut panic_payload: Option<Box<dyn Any + Send>> = None;
     let mut non_timeout_errors: Vec<String> = Vec::new();
     let mut longest_timeout: Option<Duration> = None;
+    let mut still_running = false;
 
     for outcome in outcomes.into_iter().flatten() {
         match outcome {
@@ -376,6 +625,9 @@ fn aggregate_processor_outcomes(outcomes: Vec<Option<ProcessorOutcome>>) -> OTel
             ProcessorOutcome::Result(Err(OTelSdkError::Timeout(after)))
             | ProcessorOutcome::TimedOut(after) => {
                 longest_timeout = Some(longest_timeout.map_or(after, |cur| cur.max(after)));
+            }
+            ProcessorOutcome::StillRunning => {
+                still_running = true;
             }
             ProcessorOutcome::Result(Err(err)) => {
                 non_timeout_errors.push(err.to_string());
@@ -391,6 +643,8 @@ fn aggregate_processor_outcomes(outcomes: Vec<Option<ProcessorOutcome>>) -> OTel
     if !non_timeout_errors.is_empty() {
         if let Some(after) = longest_timeout {
             non_timeout_errors.push(format!("Timeout({after:?})"));
+        } else if still_running {
+            non_timeout_errors.push(STILL_RUNNING_MARKER.to_owned());
         }
         if panic_payload.is_some() {
             non_timeout_errors.push("span processor panicked".to_owned());
@@ -402,6 +656,11 @@ fn aggregate_processor_outcomes(outcomes: Vec<Option<ProcessorOutcome>>) -> OTel
     }
     if let Some(after) = longest_timeout {
         return Err(OTelSdkError::Timeout(after));
+    }
+    if still_running {
+        return Err(OTelSdkError::InternalFailure(
+            STILL_RUNNING_MARKER.to_owned(),
+        ));
     }
     Ok(())
 }
@@ -622,9 +881,12 @@ impl Drop for GuardedProcessors {
     fn drop(&mut self) {
         let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(self.0.len());
         for processor in std::mem::take(&mut self.0) {
-            if processor.try_claim_shutdown() {
+            if matches!(processor.begin_shutdown(), ShutdownClaim::Run) {
                 stops.push(Box::new(move || {
-                    let _ = processor.run_claimed_shutdown(Duration::ZERO);
+                    let _ = processor.run_claimed_shutdown(
+                        Instant::now().checked_add(Duration::ZERO),
+                        Duration::ZERO,
+                    );
                 }));
             }
         }

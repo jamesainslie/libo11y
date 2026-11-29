@@ -193,11 +193,13 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   each teardown hook independently with panic recovery and a bounded wait
   (leaking rather than running inline any hook whose worker thread cannot be
   spawned); isolate injected and batch span processors independently during
-  both explicit SDK shutdown/flush and `Sdk::abandon` so a panicking or blocked
-  custom span processor cannot prevent buffered spans from flushing and the
-  batch exporter from shutting down; and memoize per-instrument user metric
-  view matches so the catch-all cardinality view invokes user `with_view`
-  closures once per instrument.
+  both explicit SDK shutdown/flush and `Sdk::abandon` with per-processor busy
+  serialization, shared shutdown completion/result tracking, and combined
+  panic-plus-export-error reporting so a panicking or blocked custom span
+  processor cannot prevent buffered spans from flushing, drop batch export
+  errors, pile up flush threads, or race shutdown against an active flush; and
+  rely on OpenTelemetry SDK's built-in 2,000-series default cardinality limit
+  so user `with_view` closures are evaluated once per instrument per reader.
 - `libo11y-cli` and `libo11y`: handle non-UTF-8 OS arguments without panicking
   and preserve raw OS path bytes on Unix, normalize uncommon OS read errors,
   verify all 46 `conformance/appregistry` `.want` outputs (including exact

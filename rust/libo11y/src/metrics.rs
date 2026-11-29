@@ -7,9 +7,8 @@ pub(crate) mod process;
 pub(crate) mod provider;
 pub(crate) mod sink;
 
-use std::collections::HashSet;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use opentelemetry_sdk::Resource;
@@ -30,13 +29,13 @@ pub use provider::Libo11yMeterProvider;
 pub(crate) use sink::MetricRetryDrain;
 pub use sink::{MemoryMetricSink, MetricSink};
 
-use exemplar::{ExemplarRegistry, ScopeKey};
+use exemplar::ExemplarRegistry;
 use exporter::{ExemplarMetricExporter, RenamedStreams, stream_custom_name};
 use provider::{HistogramBucketRule, wildcard_match};
 use sink::{ConsoleMetricSink, temporality_preference};
 
 /// The periodic reader's default interval.
-const DEFAULT_EXPORT_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_EXPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The per-stream cardinality limit pinned in code (matching Go and
 /// OpenTelemetry SDK defaults).
@@ -218,31 +217,13 @@ pub(crate) struct MeterParts {
     pub(crate) disabled: bool,
 }
 
-/// Identifies an instrument across view callbacks within one meter provider so
-/// the catch-all cardinality view can tell whether a user view already matched
-/// it without invoking user view closures a second time.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ViewInstrumentKey {
-    scope: ScopeKey,
-    name: String,
-    unit: String,
-    kind: String,
-}
-
-impl ViewInstrumentKey {
-    fn from_instrument(inst: &Instrument) -> Self {
-        Self {
-            scope: ScopeKey::from_scope(inst.scope()),
-            name: inst.name().to_owned(),
-            unit: inst.unit().to_owned(),
-            kind: format!("{:?}", inst.kind()),
-        }
-    }
-}
-
-/// Registers histogram bucket rules, user views (recording stream renames and
-/// memoizing matches), and the default cardinality-limit catch-all view on
-/// `builder`.
+/// Registers histogram bucket rules and user views (recording stream renames)
+/// on `builder`.
+///
+/// `opentelemetry_sdk` 0.33.1 already defaults every stream without an
+/// explicit `cardinality_limit` to [`DEFAULT_CARDINALITY_LIMIT`] (2000), so no
+/// synthetic catch-all view is needed and user `with_view` closures are
+/// evaluated once per instrument per reader.
 fn register_views(
     mut builder: MeterProviderBuilder,
     histogram_rules: &[HistogramBucketRule],
@@ -273,20 +254,12 @@ fn register_views(
     }
 
     // Register user views, recording any stream renames so exemplars from an
-    // original instrument are never attached to an unrelated renamed stream,
-    // and memoizing matches so the catch-all cardinality view never calls user
-    // view closures a second time per instrument.
-    let matched_by_user: Arc<Mutex<HashSet<ViewInstrumentKey>>> = Arc::default();
+    // original instrument are never attached to an unrelated renamed stream.
     for view in views {
         let view = Arc::clone(view);
         let renamed = Arc::clone(renamed);
-        let matched = Arc::clone(&matched_by_user);
         builder = builder.with_view(move |inst: &Instrument| {
             let stream = view(inst)?;
-            matched
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(ViewInstrumentKey::from_instrument(inst));
             if let Some(new_name) = stream_custom_name(&stream) {
                 renamed.record_rename(inst.scope(), inst.name(), &new_name);
             }
@@ -294,27 +267,7 @@ fn register_views(
         });
     }
 
-    // Catch-all view pinning the default cardinality limit (2000) for any
-    // instrument that neither a histogram-buckets rule nor a user view matched,
-    // without clobbering user views or instrument advisory boundaries.
-    let catchall_hist: Vec<String> = histogram_rules.iter().map(|r| r.pattern.clone()).collect();
-    builder.with_view(move |inst: &Instrument| {
-        let hist_matched = inst.kind() == InstrumentKind::Histogram
-            && catchall_hist
-                .iter()
-                .any(|pattern| wildcard_match(pattern, inst.name()));
-        let user_matched = matched_by_user
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&ViewInstrumentKey::from_instrument(inst));
-        if hist_matched || user_matched {
-            return None;
-        }
-        Stream::builder()
-            .with_cardinality_limit(DEFAULT_CARDINALITY_LIMIT)
-            .build()
-            .ok()
-    })
+    builder
 }
 
 /// Builds the classifying, exemplar-aware [`Libo11yMeterProvider`].
@@ -394,12 +347,14 @@ mod tests {
     }
 
     #[test]
-    fn user_view_closure_is_called_once_per_instrument() {
+    fn default_cardinality_limit_applies_to_two_readers_and_calls_view_once_per_reader() {
         use std::collections::HashMap;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        use opentelemetry::KeyValue;
         use opentelemetry::metrics::MeterProvider as _;
         use opentelemetry_sdk::metrics::InMemoryMetricExporter;
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_view = Arc::clone(&calls);
@@ -413,7 +368,8 @@ mod tests {
             }
             None
         });
-        let exporter = InMemoryMetricExporter::default();
+        let primary = InMemoryMetricExporter::default();
+        let extra = MemoryMetricSink::default();
         let provider = build_meter_provider(MeterParts {
             resource: Resource::builder_empty().build(),
             policy: Policy::new(crate::PiiMode::Drop, &[], HashMap::new()).expect("policy"),
@@ -421,21 +377,55 @@ mod tests {
             export_interval: Duration::from_secs(60),
             histogram_rules: Vec::new(),
             views: vec![view],
-            exporter: Some(Box::new(PendingMetric(exporter))),
-            extra_sinks: Vec::new(),
+            exporter: Some(Box::new(PendingMetric(primary.clone()))),
+            extra_sinks: vec![Box::new(PendingSink(extra.clone()))],
             failures: ExportFailures::default(),
             disabled: false,
         });
-        provider
-            .meter("view-once")
+        let counter = provider
+            .meter("two-readers")
             .u64_counter("custom.counter")
-            .build()
-            .add(1, &[]);
+            .build();
+        for i in 0..=DEFAULT_CARDINALITY_LIMIT + 5 {
+            counter.add(1, &[KeyValue::new("k", i.to_string())]);
+        }
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            1,
-            "catch-all cardinality view must not invoke user with_view closure a second time"
+            2,
+            "user with_view closure should be invoked once per reader"
         );
-        let _ = provider.shutdown_with_timeout(Duration::from_secs(1));
+        provider
+            .shutdown_with_timeout(Duration::from_secs(5))
+            .expect("shutdown");
+
+        let primary_points: usize = primary
+            .get_finished_metrics()
+            .expect("primary metrics")
+            .iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|m| m.name() == "custom.counter.renamed")
+            .map(|m| match m.data() {
+                AggregatedMetrics::U64(MetricData::Sum(sum)) => sum.data_points().count(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(primary_points, DEFAULT_CARDINALITY_LIMIT + 1);
+
+        let extra_points: usize = extra
+            .requests()
+            .iter()
+            .flat_map(|req| &req.resource_metrics)
+            .flat_map(|rm| &rm.scope_metrics)
+            .flat_map(|sm| &sm.metrics)
+            .filter(|m| m.name == "custom.counter.renamed")
+            .map(|m| match &m.data {
+                Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) => {
+                    sum.data_points.len()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(extra_points, DEFAULT_CARDINALITY_LIMIT + 1);
     }
 }
