@@ -288,3 +288,62 @@ impl opentelemetry_sdk::logs::LogExporter for ShutdownCounter {
         Ok(())
     }
 }
+
+/// An exporter or processor whose `shutdown_with_timeout` blocks until `Gate`
+/// opens, ignoring its `Duration` argument.
+#[derive(Debug, Clone)]
+pub struct BlockingShutdown(pub Gate);
+
+impl SpanExporter for BlockingShutdown {
+    async fn export(&self, _: Vec<SpanData>) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        self.0.wait();
+        Ok(())
+    }
+}
+
+impl SpanProcessor for BlockingShutdown {
+    fn on_start(&self, _: &mut Span, _: &Context) {}
+
+    fn on_end(&self, _: SpanData) {}
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        self.0.wait();
+        Ok(())
+    }
+}
+
+/// An exporter or processor whose `shutdown_with_timeout` always panics.
+#[derive(Debug, Clone, Default)]
+pub struct PanickingShutdown;
+
+impl SpanExporter for PanickingShutdown {
+    async fn export(&self, _: Vec<SpanData>) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        panic!("injected span exporter shutdown panic")
+    }
+}
+
+impl SpanProcessor for PanickingShutdown {
+    fn on_start(&self, _: &mut Span, _: &Context) {}
+
+    fn on_end(&self, _: SpanData) {}
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        panic!("injected span processor shutdown panic")
+    }
+}

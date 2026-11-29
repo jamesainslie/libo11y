@@ -24,7 +24,7 @@ use crate::diagnostics::{ErrorHandler, TelemetryError, default_handler};
 use crate::export::failures::ExportFailures;
 use crate::export::{Route, Selection, SelectionInputs, SignalExport};
 use crate::layer::Parts;
-use crate::lifecycle::ShutdownCell;
+use crate::lifecycle::{ShutdownCell, discard_all, discard_one};
 use crate::log_layer::{AttrReplacer, LevelHandle, LogPipeline, LogSink};
 use crate::logs::{PendingLog, PendingLogExporter, build_logger_provider};
 use crate::metrics::provider::HistogramBucketRule;
@@ -154,21 +154,25 @@ impl Settings {
     /// unused, matching Go's ownership contract so background workers are never
     /// abandoned without running their shutdown hooks.
     fn discard_injected(&mut self) {
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         if let Some(exporter) = self.span_exporter.take() {
-            exporter.discard();
+            stops.push(Box::new(move || exporter.discard()));
         }
         if let Some(processor) = self.span_processor.take() {
-            let _ = processor.shutdown_with_timeout(Duration::ZERO);
+            stops.push(Box::new(move || {
+                let _ = processor.shutdown_with_timeout(Duration::ZERO);
+            }));
         }
         if let Some(exporter) = self.metric_exporter.take() {
-            exporter.discard();
+            stops.push(Box::new(move || exporter.discard()));
         }
         for extra in std::mem::take(&mut self.extra_metric_sinks) {
-            extra.discard();
+            stops.push(Box::new(move || extra.discard()));
         }
         if let Some(exporter) = self.log_exporter.take() {
-            exporter.discard();
+            stops.push(Box::new(move || exporter.discard()));
         }
+        discard_all(stops);
     }
 }
 
@@ -354,7 +358,7 @@ impl Builder {
             .span_exporter
             .replace(Box::new(Pending(exporter)))
         {
-            old.discard();
+            discard_one(Box::new(move || old.discard()));
         }
         self
     }
@@ -370,7 +374,9 @@ impl Builder {
     /// nothing and is shut down when the SDK is built.
     pub fn with_span_processor<P: SpanProcessor + 'static>(mut self, processor: P) -> Self {
         if let Some(old) = self.settings.span_processor.replace(Box::new(processor)) {
-            let _ = old.shutdown_with_timeout(Duration::ZERO);
+            discard_one(Box::new(move || {
+                let _ = old.shutdown_with_timeout(Duration::ZERO);
+            }));
         }
         self
     }
@@ -388,7 +394,7 @@ impl Builder {
             .metric_exporter
             .replace(Box::new(PendingMetric(exporter)))
         {
-            old.discard();
+            discard_one(Box::new(move || old.discard()));
         }
         self
     }
@@ -406,7 +412,7 @@ impl Builder {
             .metric_exporter
             .replace(Box::new(PendingSink(sink)))
         {
-            old.discard();
+            discard_one(Box::new(move || old.discard()));
         }
         self
     }
@@ -522,7 +528,7 @@ impl Builder {
             .log_exporter
             .replace(Box::new(PendingLog(exporter)))
         {
-            old.discard();
+            discard_one(Box::new(move || old.discard()));
         }
         self.settings.log_export = true;
         self
@@ -892,15 +898,28 @@ struct Exporters {
 
 impl Drop for Exporters {
     fn drop(&mut self) {
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         if let Some(exporter) = self.metrics.take() {
-            exporter.discard();
+            stops.push(Box::new(move || exporter.discard()));
         }
         if let Some(exporter) = self.spans.take() {
-            exporter.discard();
+            stops.push(Box::new(move || exporter.discard()));
         }
         if let Some(exporter) = self.logs.take() {
-            exporter.discard();
+            stops.push(Box::new(move || exporter.discard()));
         }
+        discard_all(stops);
+    }
+}
+
+/// Runs queued discard hooks when dropped, covering normal return, error
+/// return, and unwinding.
+#[derive(Default)]
+struct PendingDiscards(Vec<Box<dyn FnOnce() + Send>>);
+
+impl Drop for PendingDiscards {
+    fn drop(&mut self) {
+        discard_all(std::mem::take(&mut self.0));
     }
 }
 
@@ -916,12 +935,13 @@ fn exporters(
     handler: &ErrorHandler,
     metric_retry_drain: &MetricRetryDrain,
 ) -> Result<Exporters, Error> {
+    let mut unused = PendingDiscards::default();
     let mut out = Exporters::default();
     out.metrics = match selection.metrics.route {
         Route::Injected => settings.metric_exporter.take(),
         route => {
-            if let Some(unused) = settings.metric_exporter.take() {
-                unused.discard();
+            if let Some(exporter) = settings.metric_exporter.take() {
+                unused.0.push(Box::new(move || exporter.discard()));
             }
             metric_exporter_for(route, &selection.metrics, env, handler, metric_retry_drain)?
         }
@@ -929,8 +949,8 @@ fn exporters(
     out.spans = match selection.traces.route {
         Route::Injected => settings.span_exporter.take(),
         route => {
-            if let Some(unused) = settings.span_exporter.take() {
-                unused.discard();
+            if let Some(exporter) = settings.span_exporter.take() {
+                unused.0.push(Box::new(move || exporter.discard()));
             }
             span_exporter_for(route, &selection.traces, env)?
         }
@@ -938,8 +958,8 @@ fn exporters(
     out.logs = match selection.logs.route {
         Route::Injected => settings.log_exporter.take(),
         route => {
-            if let Some(unused) = settings.log_exporter.take() {
-                unused.discard();
+            if let Some(exporter) = settings.log_exporter.take() {
+                unused.0.push(Box::new(move || exporter.discard()));
             }
             log_exporter_for(route, &selection.logs, env)?
         }
