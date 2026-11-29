@@ -248,10 +248,14 @@ impl Sdk {
             // Open every failure window before waking sleeping metric retries,
             // so an export interrupted by shutdown cannot fail before the
             // metric window starts recording.
-            let failures =
-                run_steps_after_open(Op::Shutdown, self.steps(Op::Shutdown), timeout, || {
+            let failures = run_steps_after_open(
+                Op::Shutdown,
+                self.steps(Op::Shutdown, timeout),
+                timeout,
+                || {
                     self.0.metric_retry_drain.trigger();
-                });
+                },
+            );
             self.report_dropped(&failures, deadline);
             ShutdownError::from_failures(failures).map_or(Ok(()), Err)
         })
@@ -275,20 +279,24 @@ impl Sdk {
     /// The signals whose flush failed, or whose exports failed while the
     /// call ran, or that were still flushing at the deadline.
     pub fn force_flush_with_timeout(&self, timeout: Duration) -> Result<(), FlushError> {
-        FlushError::from_failures(run_steps(Op::Flush, self.steps(Op::Flush), timeout))
-            .map_or(Ok(()), Err)
+        FlushError::from_failures(run_steps(
+            Op::Flush,
+            self.steps(Op::Flush, timeout),
+            timeout,
+        ))
+        .map_or(Ok(()), Err)
     }
 
     /// The steps of a shutdown or a flush, in Go's order: logs (when they
     /// are exported), metrics, traces.
-    fn steps(&self, op: Op) -> Vec<Step> {
+    fn steps(&self, op: Op, requested_timeout: Duration) -> Vec<Step> {
         let busy = &self.0.busy;
         let mut steps = Vec::with_capacity(3);
         if let Some(provider) = self.0.logger_provider.clone() {
             let failures = self.0.log_failures.clone();
             steps.push(Step {
                 signal: Signal::Logs,
-                busy: Arc::clone(&busy[0]),
+                busy: Some(Arc::clone(&busy[0])),
                 failures: Some(failures),
                 run: Box::new(move |timeout| match op {
                     Op::Shutdown => provider.shutdown_with_timeout(timeout),
@@ -300,7 +308,7 @@ impl Sdk {
         let failures = self.0.metric_failures.clone();
         steps.push(Step {
             signal: Signal::Metrics,
-            busy: Arc::clone(&busy[1]),
+            busy: Some(Arc::clone(&busy[1])),
             failures: Some(failures),
             run: Box::new(move |timeout| match op {
                 Op::Shutdown => meters.shutdown_with_timeout(timeout),
@@ -309,13 +317,18 @@ impl Sdk {
         });
         let tracers = self.0.tracer_provider.clone();
         let failures = self.0.span_failures.clone();
+        // When `TracePipeline` has registered processors it enforces
+        // per-processor `Busy` serialization itself, so omit the trace-wide
+        // gate and let overlapping shutdown/flush reach healthy processors
+        // even while another processor is blocked in an earlier flush.
+        let trace_busy = (!tracers.has_processors()).then(|| Arc::clone(&busy[2]));
         steps.push(Step {
             signal: Signal::Traces,
-            busy: Arc::clone(&busy[2]),
+            busy: trace_busy,
             failures: Some(failures),
-            run: Box::new(move |timeout| match op {
-                Op::Shutdown => tracers.shutdown_with_timeout(timeout),
-                Op::Flush => tracers.force_flush(timeout),
+            run: Box::new(move |left| match op {
+                Op::Shutdown => tracers.shutdown_with_timeout(left, requested_timeout),
+                Op::Flush => tracers.force_flush(left, requested_timeout),
             }),
         });
         steps
