@@ -321,3 +321,64 @@ func TestMatchedServerSpanUsesRequestMethodAndRoute(t *testing.T) {
 		})
 	}
 }
+
+// A panicking handler on a matched ServeMux route must still rename the
+// server span with the configured formatter (default or custom) before
+// re-panicking, because otelhttp skips its post-handler rename on panic.
+func TestPanickingMatchedServerSpanUsesRouteAwareName(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		opts     []o11yhttp.Option
+		wantName string
+	}{
+		"default formatter": {
+			wantName: "HEAD /users/{id}",
+		},
+		"canonical line": {
+			opts:     []o11yhttp.Option{o11yhttp.WithCanonicalLine()},
+			wantName: "HEAD /users/{id}",
+		},
+		"custom formatter": {
+			opts: []o11yhttp.Option{
+				o11yhttp.WithSpanNameFormatter(func(op string, r *http.Request) string {
+					return op + ":" + r.Pattern
+				}),
+			},
+			wantName: "api:GET /users/{id}",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			env := newCanonicalEnv(t)
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /users/{id}", func(http.ResponseWriter, *http.Request) {
+				panic("handler boom")
+			})
+			opts := append([]o11yhttp.Option{o11yhttp.WithSDK(env.sdk)}, tc.opts...)
+			h := o11yhttp.NewHandler(mux, "api", opts...)
+			req := httptest.NewRequest(http.MethodHead, "/users/42", nil)
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				h.ServeHTTP(httptest.NewRecorder(), req)
+			}()
+			if panicked != "handler boom" {
+				t.Fatalf("recover() = %v, want %q", panicked, "handler boom")
+			}
+			spans := env.spans.Ended()
+			if len(spans) != 1 {
+				t.Fatalf("got %d spans, want 1", len(spans))
+			}
+			if got := spans[0].Name(); got != tc.wantName {
+				t.Errorf("span name = %q, want %q", got, tc.wantName)
+			}
+			if got, _ := attrValue(spans[0].Attributes(), "http.route"); got != "/users/{id}" {
+				t.Errorf("http.route = %q, want /users/{id}", got)
+			}
+			if got := spans[0].Status().Code; got != codes.Error {
+				t.Errorf("span status = %v, want %v", got, codes.Error)
+			}
+		})
+	}
+}

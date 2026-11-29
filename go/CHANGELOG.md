@@ -114,6 +114,12 @@ adhere to [Semantic Versioning](https://semver.org/).
   span name.
 - `o11ysql`: SQLite collection inference now skips `INDEXED BY <index>`
   and `NOT INDEXED` hints before checking for a table-list comma.
+- `o11yhttp`: a panicking handler on a matched ServeMux route now still
+  renames the server span with the configured span name formatter before
+  re-panicking, matching normal completion.
+- `o11ysql`: SQLite collection inference now accepts `?` as a sanitized
+  double-quoted table alias before `INDEXED BY` / `NOT INDEXED` hints and
+  table-list commas.
 
 ## [0.4.0] - 2026-11-27
 

@@ -292,13 +292,19 @@ func checkTableFollower(keyword string, toks []string, j int, sqlite bool) (int,
 			return after, after < len(toks) && toks[after] == ","
 		}
 	}
+	// Under DialectSQLite, Sanitize replaces double-quoted tokens (including
+	// double-quoted table aliases) with ?, and a bind parameter cannot follow a
+	// table name in FROM/JOIN/UPDATE.
+	isAlias := func(tok string) bool {
+		return isName(tok, sqlite) || (sqlite && tok == "?")
+	}
 	switch {
 	case strings.EqualFold(toks[nextIdx], "AS"):
-		if nextIdx+1 >= len(toks) || !isName(toks[nextIdx+1], sqlite) {
+		if nextIdx+1 >= len(toks) || !isAlias(toks[nextIdx+1]) {
 			return nextIdx, false
 		}
 		nextIdx += 2
-	case isName(toks[nextIdx], sqlite) && !clauseKeywords[strings.ToUpper(toks[nextIdx])]:
+	case isAlias(toks[nextIdx]) && !clauseKeywords[strings.ToUpper(toks[nextIdx])]:
 		nextIdx++
 	default:
 		return nextIdx, false
