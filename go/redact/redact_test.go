@@ -934,3 +934,45 @@ func TestStructMapNaNKeyPreservesValue(t *testing.T) {
 		t.Errorf("Masked NaN entry did not mask its value: %s", out)
 	}
 }
+
+func TestStructTiedMapKeysAreDeterministic(t *testing.T) {
+	type secretKey struct {
+		ID  int
+		Tok string `o11y:"redact"`
+	}
+	redactedMap := map[secretKey]string{
+		{ID: 1, Tok: "s1"}: "alpha",
+		{ID: 2, Tok: "s2"}: "beta",
+	}
+	twoNaN := map[float64]string{}
+	twoNaN[math.NaN()] = "alpha"
+	twoNaN[math.NaN()] = "beta"
+	type emptyWrapper struct {
+		Inner struct{}
+	}
+	emptyGroups := map[float64]any{}
+	emptyGroups[math.NaN()] = struct{}{}
+	emptyGroups[math.NaN()] = emptyWrapper{}
+
+	for name, payload := range map[string]any{
+		"redacted keys":      redactedMap,
+		"two NaN keys":       twoNaN,
+		"empty group values": emptyGroups,
+	} {
+		t.Run(name, func(t *testing.T) {
+			first, err := json.Marshal(redact.Struct(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 30 {
+				got, err := json.Marshal(redact.Struct(payload))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != string(first) {
+					t.Fatalf("tied map key ordering is not deterministic:\n%s\n%s", first, got)
+				}
+			}
+		})
+	}
+}

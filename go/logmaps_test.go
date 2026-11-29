@@ -18,6 +18,7 @@ import (
 
 	o11y "github.com/libo11y/libo11y/go"
 	"github.com/libo11y/libo11y/go/internal/spectables"
+	"github.com/libo11y/libo11y/go/redact"
 )
 
 // flatJSON flattens a decoded JSON value to dotted keys. Array elements share
@@ -697,6 +698,112 @@ func TestSlogCollidingNaNMapKeysProduceStableToken(t *testing.T) {
 			const runs = 30
 			for range runs {
 				sdk.Logger().Info("collide", slog.Any("host.ip", payload))
+			}
+			if err := sdk.ForceFlush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			recs := exp.snapshot()
+			if len(recs) != runs {
+				t.Fatalf("got %d records, want %d", len(recs), runs)
+			}
+			first := logAttrs(recs[0])["host.ip"]
+			if !strings.HasPrefix(first, "hmac-sha256:") {
+				t.Fatalf("first token = %q, want hmac-sha256 prefix", first)
+			}
+			for i, rec := range recs[1:] {
+				if got := logAttrs(rec)["host.ip"]; got != first {
+					t.Fatalf("run %d token %q != first token %q", i+1, got, first)
+				}
+			}
+		})
+	}
+}
+
+// Rebuilding an unclassified map with colliding rendered keys (such as two
+// math.NaN() keys with distinct values, or distinct Go types with equal
+// canonical text) must pick one deterministic surviving value across runs and
+// across console and OTLP sinks.
+func TestSlogUnclassifiedCollidingNaNMapKeysAreDeterministic(t *testing.T) {
+	t.Parallel()
+	twoNaN := map[float64]string{}
+	twoNaN[math.NaN()] = "alpha"
+	twoNaN[math.NaN()] = "beta"
+	sameCanonDiffType := map[any]any{int(1): 1, int64(1): "1"}
+
+	cases := map[string]struct {
+		payload   any
+		key       string
+		wantValue string
+	}{
+		"two NaN keys":               {twoNaN, "NaN", "alpha"},
+		"equal canonical diff types": {sameCanonDiffType, "1", "1"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			exp := &memLogExporter{}
+			sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp))
+			const runs = 30
+			for range runs {
+				sdk.Logger().Info("collide", slog.Any("data", tc.payload))
+			}
+			if err := sdk.ForceFlush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			consoleRecs := consoleRecords(t, console)
+			otlpRecs := exp.snapshot()
+			if len(consoleRecs) != runs || len(otlpRecs) != runs {
+				t.Fatalf("console=%d otlp=%d, want %d", len(consoleRecs), len(otlpRecs), runs)
+			}
+			wantConsole := consoleRecs[0]["data"].(map[string]any)[tc.key]
+			wantOTLP := exportedAttrs(otlpRecs[0])["data"].String()
+			if fmt.Sprint(wantConsole) != tc.wantValue {
+				t.Fatalf("console winner = %v (%T), want %s", wantConsole, wantConsole, tc.wantValue)
+			}
+			if !strings.Contains(wantOTLP, fmt.Sprintf("%q", tc.key)) || !strings.Contains(wantOTLP, tc.wantValue) {
+				t.Fatalf("OTLP winner = %s, want key %q with %s", wantOTLP, tc.key, tc.wantValue)
+			}
+			for i := range runs {
+				if got := consoleRecs[i]["data"].(map[string]any)[tc.key]; got != wantConsole || fmt.Sprintf("%T", got) != fmt.Sprintf("%T", wantConsole) {
+					t.Fatalf("console run %d %s=%v (%T) != %v (%T)", i, tc.key, got, got, wantConsole, wantConsole)
+				}
+				if got := exportedAttrs(otlpRecs[i])["data"].String(); got != wantOTLP {
+					t.Fatalf("otlp run %d data=%s != %s", i, got, wantOTLP)
+				}
+			}
+		})
+	}
+}
+
+// redact.Struct on maps whose keys tie on both text and dynamic type (such as
+// REDACTED keys or two math.NaN() keys) must produce a single deterministic
+// PIIHash token across runs.
+func TestSlogRedactStructTiedMapKeysProduceStablePIIToken(t *testing.T) {
+	t.Parallel()
+	type secretKey struct {
+		ID  int
+		Tok string `o11y:"redact"`
+	}
+	redactedKeys := map[secretKey]string{
+		{ID: 1, Tok: "s1"}: "alpha",
+		{ID: 2, Tok: "s2"}: "beta",
+	}
+	twoNaN := map[float64]string{}
+	twoNaN[math.NaN()] = "alpha"
+	twoNaN[math.NaN()] = "beta"
+
+	for name, payload := range map[string]any{
+		"redacted keys": redactedKeys,
+		"two NaN keys":  twoNaN,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			exp := &memLogExporter{}
+			sdk, _, _, _ := newHermetic(t, o11y.WithLogExporter(exp),
+				o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+			const runs = 30
+			for range runs {
+				sdk.Logger().Info("redact-collide", slog.Any("host.ip", redact.Struct(payload)))
 			}
 			if err := sdk.ForceFlush(context.Background()); err != nil {
 				t.Fatal(err)
