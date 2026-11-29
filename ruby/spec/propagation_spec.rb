@@ -420,6 +420,18 @@ RSpec.describe "Propagation beyond a request" do
       expect(direct_val.valid_encoding?).to be(true)
       expect(rt_val).to eq("\uFFFD")
       expect(rt_val.valid_encoding?).to be(true)
+
+      dup_same = Libo11y::Detached::Carrier.new(traceparent, "", "a=1,b=2, a=1 ,bad entry")
+      dup_rt = Libo11y::Detached::Carrier.unmarshal_text(dup_same.marshal_text)
+      expect(dup_rt.baggage).to eq("a=1,b=2")
+
+      trunc = Libo11y::Detached::Carrier.new(traceparent, "", "a=%E2%82")
+      expect(OpenTelemetry::Baggage.value("a", context: Libo11y::Detached.restore_baggage(trunc))).to eq("\uFFFD\uFFFD")
+
+      expanding = Libo11y::Detached::Carrier.new(traceparent, "", "a=#{"%FF" * 1000},b=1")
+      expanding_rt = Libo11y::Detached::Carrier.unmarshal_text(expanding.marshal_text)
+      expect(expanding_rt.baggage).to eq("")
+      expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(expanding))).to eq({})
     end
 
     it "does not fail a request, an outbound call or the handle's own inject and extract" do

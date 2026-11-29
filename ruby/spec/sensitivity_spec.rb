@@ -781,6 +781,63 @@ RSpec.describe "Sensitivity classification on every signal" do
         expect(rec.logs.first.attributes["ok"]).to eq("yes")
       end
     end
+
+    it "prevents attr_replacer from mutating returned parent keys or strings inside groups" do
+      saved = nil
+      replacer = lambda do |groups, key, value|
+        if groups.empty? && key == "http"
+          saved = +"http"
+          return [saved, value]
+        end
+        if groups == %w[http request header] && key == "authorization"
+          saved&.replace("changed")
+          groups[0].replace("changed")
+        end
+        [key, value]
+      end
+
+      Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
+        nested = { "request" => { "header" => { "authorization" => "Bearer top-secret" } } }
+        rec.telemetry.logger.info("check", { "http" => nested, "ok" => 1 })
+
+        expect(rec.console_records.last.to_s).not_to include("top-secret")
+        expect(rec.logs.last.attributes).to eq("ok" => 1)
+      end
+    end
+
+    it "does not quadratically spend capture_budget when an identity attr_replacer walks nested composites" do
+      policy = Libo11y::Internal::SensitivityPolicy.new
+      identity = ->(_groups, key, value) { [key, value] }
+
+      leaf = (0...300).to_h { |i| ["k#{i}", i] }
+      deep = leaf
+      7.times { |i| deep = { "d#{i}" => deep } }
+      deep_attrs = { "root" => deep }
+      expect(policy.classify_log_attributes(deep_attrs, replacer: identity)).to eq(policy.classify_log_attributes(deep_attrs))
+
+      wide_attrs = { "outer" => { "arr" => (1..1500).to_a, "sib" => { "a" => 1 } } }
+      expect(policy.classify_log_attributes(wide_attrs, replacer: identity)).to eq(policy.classify_log_attributes(wide_attrs))
+    end
+
+    it "handles non-convertible encodings such as UTF-7 and ISO-2022-JP-2 without raising" do
+      utf7_key = "safe.utf7".dup.force_encoding(Encoding::UTF_7)
+      iso_val = "safe-iso".dup.force_encoding(Encoding::ISO_2022_JP_2)
+
+      Libo11y::Testing.start_recorder do |rec|
+        record = Libo11y::Record.new
+        record.set(utf7_key, iso_val)
+        record.emit_event(rec.telemetry, "custom.encoding")
+        rec.telemetry.event("custom.evt", { utf7_key => iso_val })
+        rec.telemetry.logger.info("m", { utf7_key => iso_val })
+        rec.telemetry.logger_provider.logger(name: "native").on_emit(body: iso_val, attributes: { utf7_key => iso_val })
+        rec.telemetry.tracer("t").in_span("s", attributes: { utf7_key => iso_val }) { nil }
+        rec.telemetry.meter("m").create_counter("c").add(1, attributes: { utf7_key => iso_val })
+
+        expect(rec.console_records.length).to eq(3)
+        expect(rec.spans.first.attributes["safe.utf7"]).to eq("safe-iso")
+        expect(Libo11y::Internal::PII.token("k" * 32, iso_val)).to start_with("hmac-sha256:")
+      end
+    end
   end
 end
 

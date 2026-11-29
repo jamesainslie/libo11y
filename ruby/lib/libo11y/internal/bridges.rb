@@ -124,7 +124,7 @@ module Libo11y
           new_status, status_changed = redact_status(sd.status)
 
           attrs, attrs_changed = policy.classify_flat(Spec::Signal::TRACES, sd.attributes)
-          scrubbed_attrs = Bridges.scrub_utf8(attrs)
+          scrubbed_attrs = Bridges.scrub_otel_value(attrs, homogeneous_arrays: true)
           attrs_changed ||= !scrubbed_attrs.equal?(attrs)
 
           new_events, events_changed = redact_events(sd.events, policy)
@@ -159,7 +159,7 @@ module Libo11y
           updated = events.map do |ev|
             ev_name = Bridges.scrub_utf8(ev.name)
             ev_attrs, attr_changed = policy.classify_flat(Spec::Signal::TRACES, ev.attributes)
-            scrubbed = Bridges.scrub_utf8(ev_attrs)
+            scrubbed = Bridges.scrub_otel_value(ev_attrs, homogeneous_arrays: true)
             if attr_changed || !ev_name.equal?(ev.name) || !scrubbed.equal?(ev_attrs)
               changed = true
               OpenTelemetry::SDK::Trace::Event.new(ev_name, scrubbed, ev.timestamp)
@@ -176,7 +176,7 @@ module Libo11y
           changed = false
           updated = links.map do |lk|
             lk_attrs, attr_changed = policy.classify_flat(Spec::Signal::TRACES, lk.attributes)
-            scrubbed = Bridges.scrub_utf8(lk_attrs)
+            scrubbed = Bridges.scrub_otel_value(lk_attrs, homogeneous_arrays: true)
             if attr_changed || !scrubbed.equal?(lk_attrs)
               changed = true
               OpenTelemetry::Trace::Link.new(lk.span_context, scrubbed)
@@ -300,8 +300,13 @@ module Libo11y
       class SnapshotLogRecordProcessor
         include QuietInspect
 
-        Snapshot = Struct.new(:data) do
-          def to_log_record_data = data
+        # Delegates LogRecordData readers (body, attributes, severity_text,
+        # trace_id, span_id, etc.) so BatchLogRecordProcessor subclasses that
+        # inspect the record before calling super work unchanged.
+        class Snapshot < SimpleDelegator
+          def to_log_record_data
+            __getobj__
+          end
         end
         private_constant :Snapshot
 
@@ -319,6 +324,8 @@ module Libo11y
           detached.body = deep_copy(detached.body)
           detached.attributes = deep_copy(detached.attributes)
           detached.event_name = deep_copy(detached.event_name)
+          detached.trace_id = copy_binary_id(detached.trace_id)
+          detached.span_id = copy_binary_id(detached.span_id)
           @inner.on_emit(Snapshot.new(detached), context)
         end
 
@@ -335,33 +342,47 @@ module Libo11y
         def deep_copy(value, active = {}.compare_by_identity)
           case value
           when Hash
-            return active[value] if active.key?(value)
-
-            copy = {}
-            active[value] = copy
-            begin
-              value.each do |k, v|
-                safe_key = k.is_a?(String) ? copy_string(k) : k
-                copy[safe_key] = deep_copy(v, active)
-              end
-            ensure
-              active.delete(value)
-            end
-            copy
+            copy_hash(value, active)
           when Array
-            return active[value] if active.key?(value)
-
-            copy = []
-            active[value] = copy
-            begin
-              value.each { |el| copy << deep_copy(el, active) }
-            ensure
-              active.delete(value)
-            end
-            copy
-          when String then copy_string(value)
-          else value
+            copy_array(value, active)
+          when String
+            copy_string(value)
+          when Integer
+            value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? value : value.to_s
+          else
+            value
           end
+        end
+
+        def copy_hash(hash, active)
+          copy = {}
+          active[hash] = true
+          begin
+            hash.each do |k, v|
+              next if (v.is_a?(Hash) || v.is_a?(Array)) && active.key?(v)
+
+              safe_key = k.is_a?(String) ? copy_string(k) : k
+              copy[safe_key] = deep_copy(v, active)
+            end
+          ensure
+            active.delete(hash)
+          end
+          copy
+        end
+
+        def copy_array(list, active)
+          copy = []
+          active[list] = true
+          begin
+            list.each do |el|
+              next if (el.is_a?(Hash) || el.is_a?(Array)) && active.key?(el)
+
+              copy << deep_copy(el, active)
+            end
+          ensure
+            active.delete(list)
+          end
+          copy
         end
 
         def copy_string(str)
@@ -369,6 +390,12 @@ module Libo11y
           return safe if safe.frozen? || !safe.equal?(str)
 
           safe.dup
+        end
+
+        def copy_binary_id(raw_id)
+          return raw_id unless raw_id.is_a?(String) && !raw_id.frozen?
+
+          raw_id.dup
         end
       end
 
@@ -507,20 +534,22 @@ module Libo11y
           classified = self.class.take_classified?
           seen = self.class.take_original_attrs
           take_identity_from(log_record, context)
+          unless classified
+            scrubbed_severity = Bridges.scrub_utf8(log_record.severity_text)
+            log_record.severity_text = scrubbed_severity unless scrubbed_severity.equal?(log_record.severity_text)
+          end
           fill_required_fields(log_record)
           return if classified
 
           attrs = log_record.attributes
           classified_attrs = attrs.nil? || attrs.empty? ? attrs : @policy.classify_log_attributes(attrs, seen: seen)
-          scrubbed_body = Bridges.scrub_utf8(log_record.body)
+          scrubbed_body = Bridges.scrub_otel_value(log_record.body)
           log_record.body = scrubbed_body unless scrubbed_body.equal?(log_record.body)
-          scrubbed_severity = Bridges.scrub_utf8(log_record.severity_text)
-          log_record.severity_text = scrubbed_severity unless scrubbed_severity.equal?(log_record.severity_text)
           scrubbed_event = Bridges.scrub_utf8(log_record.event_name)
           log_record.event_name = scrubbed_event unless scrubbed_event.equal?(log_record.event_name)
           return if classified_attrs.nil?
 
-          scrubbed_attrs = Bridges.scrub_utf8(classified_attrs)
+          scrubbed_attrs = Bridges.scrub_otel_value(classified_attrs)
           log_record.attributes = scrubbed_attrs unless scrubbed_attrs.equal?(attrs)
         end
 
@@ -586,9 +615,13 @@ module Libo11y
         def take_identity_from(log_record, context)
           span_context = OpenTelemetry::Trace.current_span(context || OpenTelemetry::Context.current).context
           valid = span_context.valid?
-          log_record.trace_id = valid ? span_context.trace_id : nil
-          log_record.span_id = valid ? span_context.span_id : nil
+          log_record.trace_id = valid ? copy_id(span_context.trace_id) : nil
+          log_record.span_id = valid ? copy_id(span_context.span_id) : nil
           log_record.trace_flags = valid ? span_context.trace_flags : nil
+        end
+
+        def copy_id(raw_id)
+          raw_id.is_a?(String) && !raw_id.frozen? ? raw_id.dup : raw_id
         end
       end
 
@@ -649,6 +682,16 @@ module Libo11y
           @owned_processors = []
         end
 
+        def tracer(deprecated_name = nil, deprecated_version = nil, name: nil, version: nil, attributes: nil)
+          super(
+            Bridges.scrub_utf8(deprecated_name),
+            Bridges.scrub_utf8(deprecated_version),
+            name: Bridges.scrub_utf8(name),
+            version: Bridges.scrub_utf8(version),
+            attributes: Bridges.scrub_otel_value(attributes, homogeneous_arrays: true)
+          )
+        end
+
         # Registers a processor of libo11y's own, which classifies for itself.
         #
         # @api private
@@ -707,6 +750,10 @@ module Libo11y
           @closed = false
           @group_lock = Mutex.new
           @owned_processors = []
+        end
+
+        def logger(name:, version: nil)
+          super(name: Bridges.scrub_utf8(name), version: Bridges.scrub_utf8(version))
         end
 
         # Registers a processor of libo11y's own, outside the group.
@@ -798,9 +845,12 @@ module Libo11y
         end
 
         def meter(name, version: nil, attributes: nil)
-          key = [name, version, attributes]
+          safe_name = Bridges.scrub_utf8(name)
+          safe_version = Bridges.scrub_utf8(version)
+          safe_attributes = Bridges.scrub_otel_value(attributes, homogeneous_arrays: true)
+          key = [safe_name, safe_version, safe_attributes]
           @mutex.synchronize do
-            @meters[key] ||= PolicyMeter.new(@inner.meter(name, version: version, attributes: attributes), @policy)
+            @meters[key] ||= PolicyMeter.new(@inner.meter(safe_name, version: safe_version, attributes: safe_attributes), @policy)
           end
         end
 
@@ -815,16 +865,27 @@ module Libo11y
             end
             return nil if @readers[raw]
 
+            isolated = Ownership.reader_for_provider(raw, @failures)
             Ownership.claim_reader(raw, self, part_owner: @owner, sdk_provider: @inner)
             begin
-              @inner.add_metric_reader(Ownership.reader_for_provider(raw, @failures))
+              @inner.add_metric_reader(isolated)
             rescue StandardError
-              Ownership.release_reader(raw, self, sdk_provider: @inner)
+              if @inner.metric_readers.any? { |known| known.equal?(isolated) }
+                @readers[raw] = true
+              else
+                Ownership.release_reader(raw, self, sdk_provider: @inner)
+              end
               raise
             end
             @readers[raw] = true
           end
           nil
+        end
+
+        # @api private
+        def attached_reader?(reader)
+          raw = Ownership.unwrap_reader(reader)
+          @mutex.synchronize { @readers.key?(raw) }
         end
 
         # Adds a view, under the rules of the views option. The SDK adds a
@@ -891,22 +952,28 @@ module Libo11y
         # exemplar_reservoir and advisory.
         %i[create_counter create_up_down_counter create_gauge].each do |factory|
           define_method(factory) do |name, **options|
-            PolicySyncInstrument.new(@inner.public_send(factory, name, **options), @policy)
+            PolicySyncInstrument.new(
+              @inner.public_send(factory, Bridges.scrub_utf8(name), **scrub_instrument_options(options)),
+              @policy
+            )
           end
         end
 
         # explicit_bucket_boundaries is shorthand for the advisory of that name.
         # Public on the SDK's meter, though not part of the OpenTelemetry
         # API. What it returns is wrapped as a factory's result is.
-        def create_instrument(kind, ...)
-          instrument = @inner.create_instrument(kind, ...)
+        def create_instrument(kind, name, unit, description, *rest)
+          instrument = @inner.create_instrument(
+            kind, Bridges.scrub_utf8(name), Bridges.scrub_utf8(unit), Bridges.scrub_utf8(description), *rest
+          )
           wrapper = kind.to_s.start_with?("observable") ? PolicyAsyncInstrument : PolicySyncInstrument
           wrapper.new(instrument, @policy)
         end
 
         def create_histogram(name, explicit_bucket_boundaries: nil, **options)
+          options = scrub_instrument_options(options)
           options[:advisory] = (options[:advisory] || {}).merge(explicit_bucket_boundaries: explicit_bucket_boundaries) if explicit_bucket_boundaries
-          PolicySyncInstrument.new(@inner.create_histogram(name, **options), @policy)
+          PolicySyncInstrument.new(@inner.create_histogram(Bridges.scrub_utf8(name), **options), @policy)
         end
 
         # An observable instrument's callbacks take no argument and return a
@@ -914,7 +981,10 @@ module Libo11y
         # observe, which the wrapper classifies.
         %i[create_observable_counter create_observable_up_down_counter create_observable_gauge].each do |factory|
           define_method(factory) do |name, **options|
-            PolicyAsyncInstrument.new(@inner.public_send(factory, name, **options), @policy)
+            PolicyAsyncInstrument.new(
+              @inner.public_send(factory, Bridges.scrub_utf8(name), **scrub_instrument_options(options)),
+              @policy
+            )
           end
         end
 
@@ -924,6 +994,17 @@ module Libo11y
 
         def respond_to_missing?(name, include_private = false)
           @inner.respond_to?(name, include_private)
+        end
+
+        private
+
+        def scrub_instrument_options(options)
+          return options unless options.key?(:unit) || options.key?(:description)
+
+          out = options.dup
+          out[:unit] = Bridges.scrub_utf8(out[:unit]) if out.key?(:unit)
+          out[:description] = Bridges.scrub_utf8(out[:description]) if out.key?(:description)
+          out
         end
       end
 
@@ -979,48 +1060,79 @@ module Libo11y
         end
       end
 
+      # Cycle-safe UTF-8 and OTLP int64 value scrubbing helpers.
+      module Sanitize
+        module_function
+
+        def scrub_otel_value(value, active: {}.compare_by_identity, homogeneous_arrays: false)
+          case value
+          when String
+            SensitivityPolicy.utf8_safe(value)
+          when Integer
+            value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? value : value.to_s
+          when Hash
+            scrub_hash(value, active: active, homogeneous_arrays: homogeneous_arrays)
+          when Array
+            scrub_array(value, active: active, homogeneous_arrays: homogeneous_arrays)
+          else
+            value
+          end
+        end
+
+        def scrub_hash(hash, active:, homogeneous_arrays:)
+          changed = false
+          active[hash] = true
+          begin
+            out = {}
+            hash.each do |k, v|
+              if (v.is_a?(Hash) || v.is_a?(Array)) && active.key?(v)
+                changed = true
+                next
+              end
+              nk = k.is_a?(String) ? SensitivityPolicy.utf8_safe(k) : k
+              nv = scrub_otel_value(v, active: active, homogeneous_arrays: homogeneous_arrays)
+              changed = true unless nk.equal?(k) && nv.equal?(v)
+              out[nk] = nv
+            end
+            changed ? out : hash
+          ensure
+            active.delete(hash)
+          end
+        end
+
+        def scrub_array(list, active:, homogeneous_arrays:)
+          changed = false
+          active[list] = true
+          begin
+            out = []
+            list.each do |el|
+              if (el.is_a?(Hash) || el.is_a?(Array)) && active.key?(el)
+                changed = true
+                next
+              end
+              nel = scrub_otel_value(el, active: active, homogeneous_arrays: homogeneous_arrays)
+              changed = true unless nel.equal?(el)
+              out << nel
+            end
+            if homogeneous_arrays && out.any?(String) && !out.all?(String)
+              changed = true
+              out = out.map { |el| SensitivityPolicy.utf8_safe(el.to_s) }
+            end
+            changed ? out : list
+          ensure
+            active.delete(list)
+          end
+        end
+      end
+
       module_function
 
-      # Scrubs strings (and strings inside Hashes or Arrays) to valid UTF-8,
-      # returning value unchanged when nothing needed scrubbing.
-      def scrub_utf8(value, active = {}.compare_by_identity)
-        case value
-        when String
-          SensitivityPolicy.utf8_safe(value)
-        when Hash
-          return value if active.key?(value)
+      def scrub_utf8(value)
+        value.is_a?(String) ? SensitivityPolicy.utf8_safe(value) : Sanitize.scrub_otel_value(value)
+      end
 
-          changed = false
-          active[value] = true
-          begin
-            out = value.each_with_object({}) do |(k, v), acc|
-              nk = k.is_a?(String) ? SensitivityPolicy.utf8_safe(k) : k
-              nv = scrub_utf8(v, active)
-              changed = true unless nk.equal?(k) && nv.equal?(v)
-              acc[nk] = nv
-            end
-            changed ? out : value
-          ensure
-            active.delete(value)
-          end
-        when Array
-          return value if active.key?(value)
-
-          changed = false
-          active[value] = true
-          begin
-            out = value.map do |el|
-              nel = scrub_utf8(el, active)
-              changed = true unless nel.equal?(el)
-              nel
-            end
-            changed ? out : value
-          ensure
-            active.delete(value)
-          end
-        else
-          value
-        end
+      def scrub_otel_value(value, homogeneous_arrays: false)
+        Sanitize.scrub_otel_value(value, homogeneous_arrays: homogeneous_arrays)
       end
 
       # A view's options, checked, with its attribute_keys classified as

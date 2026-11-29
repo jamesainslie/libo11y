@@ -3,6 +3,7 @@
 require "opentelemetry"
 require "uri"
 require_relative "errors"
+require_relative "internal/pii"
 
 module Libo11y
   # Trace propagation for work that runs detached from the request that
@@ -154,8 +155,9 @@ module Libo11y
       MAX_MEMBERS = 64
       KEY = /\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
       VALUE = /\A[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*\z/
+      VALUE_ESCAPE = /[^\x21\x23\x24\x26-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]/n
       BAD_PERCENT = /%(?![0-9A-Fa-f]{2})/
-      private_constant :KEY, :VALUE, :BAD_PERCENT
+      private_constant :KEY, :VALUE, :VALUE_ESCAPE, :BAD_PERCENT
 
       module_function
 
@@ -169,45 +171,78 @@ module Libo11y
         text.byteslice(start, stop - start)
       end
 
+      # Replaces each invalid UTF-8 byte individually with U+FFFD, matching
+      # Go's utf8.DecodeRuneInString loop in baggage.Parse.
+      def replace_invalid_utf8_bytes(str)
+        return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
+
+        bytes = str.b
+        len = bytes.bytesize
+        out = +"".b
+        idx = 0
+        while idx < len
+          byte = bytes.getbyte(idx)
+          if byte < 0x80
+            out << byte
+            idx += 1
+          else
+            width = Internal::PII.utf8_char_width(bytes, idx, len)
+            if width.zero?
+              out << "\xEF\xBF\xBD".b
+              idx += 1
+            else
+              out << bytes.byteslice(idx, width)
+              idx += width
+            end
+          end
+        end
+        out.force_encoding(Encoding::UTF_8)
+      end
+
+      def value_escape(str)
+        str.b.gsub(VALUE_ESCAPE) { |byte| format("%%%02X", byte.ord) }
+      end
+
       # The members of a baggage value that are valid on their own, in
       # order. A value over 8192 bytes is dropped whole, as the W3C baggage
       # propagator drops it. Parsing scans left-to-right like Go's
-      # baggage.Parse, stopping before reading past 64 distinct keys or 8192
-      # bytes. A header whose members are all valid within those limits is
-      # returned unchanged; otherwise the kept members are returned in order
-      # with the last duplicate seen before the limit winning.
+      # baggage.Parse, stopping before reading past 64 distinct keys or when
+      # the re-encoded members exceed 8192 bytes. A header whose members are
+      # all valid within those limits is returned unchanged; otherwise the
+      # first original segment matching each kept member is returned in order,
+      # matching Go's validBaggage.
       def valid_members(header)
         return "" if header.empty? || header.bytesize > MAX_BYTES
 
+        segments = header.split(",", -1)
         by_key = {}
         sizes = {}
         total_bytes = 0
         had_error = false
 
-        header.split(",", -1).each_with_index do |raw, index|
+        segments.each do |raw|
           if by_key.size >= MAX_MEMBERS
             had_error = true
             break
           end
 
-          key = member_key(raw)
-          if key.nil?
+          parsed = parse_member(raw)
+          if parsed.nil?
             had_error = true
             next
           end
 
-          member_bytes = raw.bytesize
-          new_total = if by_key.key?(key)
-                        total_bytes - sizes[key] + member_bytes
-                      else
-                        total_bytes + (by_key.empty? ? 0 : 1) + member_bytes
-                      end
+          key, canonical = parsed
+          member_bytes = canonical.bytesize
+          existing = by_key.key?(key)
+          member_bytes += 1 if !existing && !by_key.empty?
+          new_total = existing ? total_bytes - sizes[key] + member_bytes : total_bytes + member_bytes
           if new_total > MAX_BYTES
             had_error = true
             break
           end
 
-          by_key[key] = [index, raw]
+          by_key[key] = canonical
           sizes[key] = member_bytes
           total_bytes = new_total
         end
@@ -215,7 +250,19 @@ module Libo11y
         return "" if by_key.empty?
         return header unless had_error
 
-        by_key.values.sort_by(&:first).map(&:last).join(",")
+        seen = {}
+        kept = []
+        segments.each do |raw|
+          parsed = parse_member(raw)
+          next if parsed.nil?
+
+          key, canonical = parsed
+          next if seen[key] || by_key[key] != canonical
+
+          seen[key] = true
+          kept << raw
+        end
+        kept.join(",")
       end
 
       # Restores valid baggage members into context under the same W3C limits
@@ -230,14 +277,15 @@ module Libo11y
             key, value = pair.to_s.split("=", 2)
             next if value.nil?
 
-            decoded = URI.decode_uri_component(trim_ows(value)).dup.force_encoding(Encoding::UTF_8).scrub
+            decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(trim_ows(value)))
             builder.set_value(trim_ows(key), decoded, metadata: meta)
           end
         end
       end
 
-      # The key of one list member, or nil when the member is not W3C baggage.
-      def member_key(raw)
+      # Parses one list member into [key, canonical_encoded_string], or nil
+      # when the member is not valid W3C baggage.
+      def parse_member(raw)
         pair, *properties = raw.split(";", -1)
         key, value = pair.to_s.split("=", 2)
         return nil if value.nil?
@@ -247,7 +295,11 @@ module Libo11y
         return nil unless KEY.match?(key) && VALUE.match?(value) && !BAD_PERCENT.match?(value)
         return nil unless properties.all? { |property| valid_property?(trim_ows(property)) }
 
-        key
+        decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(value))
+        canonical = "#{key}=#{value_escape(decoded)}"
+        meta = raw.split(";", 2)[1]
+        canonical = "#{canonical};#{meta}" if meta && !meta.empty?
+        [key, canonical]
       end
 
       # A property is a key, or a key and a value.

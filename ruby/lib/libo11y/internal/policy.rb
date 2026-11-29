@@ -42,24 +42,21 @@ module Libo11y
     class SensitivityPolicy
       RULE_SECRET = "secret_attribute"
       RULE_PII = "pii_attribute"
+      INT64_MIN = -(1 << 63)
+      INT64_MAX = (1 << 63) - 1
 
       attr_reader :pii_mode
 
-      # Normalizes any String to valid UTF-8 so encoding differences (such as
-      # UTF-16LE or BINARY) match the UTF-8 registry tables and never break
-      # console JSON or OTLP protobuf encoding. Returns str unchanged when it
-      # is already valid UTF-8.
       def self.utf8_safe(str)
-        return str unless str.is_a?(String)
-        return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
-        return str.dup.force_encoding(Encoding::UTF_8).scrub if [Encoding::UTF_8, Encoding::BINARY].include?(str.encoding)
-
-        str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+        LogCapture.utf8_safe(str)
       end
 
-      # Converts an attribute key to a valid UTF-8 String before policy lookup.
       def self.normalize_key(raw_key)
-        utf8_safe(raw_key.to_s)
+        LogCapture.utf8_safe(raw_key.to_s)
+      end
+
+      def self.otel_safe_flat_value(value)
+        LogCapture.otel_safe_flat_value(value)
       end
 
       # Loads the registries of the app_registries option and returns the
@@ -207,7 +204,7 @@ module Libo11y
           k = self.class.normalize_key(raw_k)
           next unless metric_keep?(k)
 
-          out[k] = render(raw_v)
+          out[k] = self.class.otel_safe_flat_value(render(raw_v))
         end
         out
       end
@@ -233,7 +230,9 @@ module Libo11y
         elsif !seen.nil?
           active[seen] = true
         end
-        walk = LogCapture::Walk.new(PII::MAX_COMPOSITE_NODES, active, replacer, key_origins, PII::MAX_COMPOSITE_NODES)
+        walk = LogCapture::Walk.new(
+          PII::MAX_COMPOSITE_NODES, active, replacer, key_origins, PII::MAX_COMPOSITE_NODES, {}.compare_by_identity
+        )
         walk_hash(attrs, [], walk, :passthrough).first
       end
 
@@ -283,13 +282,14 @@ module Libo11y
           return true if val.equal?(LogCapture::DROPPED)
 
           if walk.replacer
-            replaced = walk.replacer.call(groups.dup, key, val)
+            replaced = walk.replacer.call(groups.map(&:dup), key.dup, val)
             return true if replaced.nil?
 
             key, val = replaced
             key = self.class.normalize_key(key)
             return true if key.empty?
           end
+          key = key.dup.freeze unless key.frozen?
 
           case decide(Spec::Signal::LOGS, (groups + [key]).join("."))
           when :drop
@@ -372,7 +372,7 @@ module Libo11y
     # attr_replacer runs on log attributes.
     module LogCapture
       DROPPED = Object.new.freeze
-      Walk = Struct.new(:budget, :active, :replacer, :key_origins, :capture_budget) do
+      Walk = Struct.new(:budget, :active, :replacer, :key_origins, :capture_budget, :captured) do
         def spend?
           return false if budget <= 0
 
@@ -390,6 +390,33 @@ module Libo11y
 
       module_function
 
+      # Normalizes any String to valid UTF-8 so encoding differences (such as
+      # UTF-16LE, UTF-7, or BINARY) match the UTF-8 registry tables and never
+      # break console JSON or OTLP protobuf encoding. Returns str unchanged
+      # when it is already valid UTF-8.
+      def utf8_safe(str)
+        return str unless str.is_a?(String)
+        return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
+        return str.dup.force_encoding(Encoding::UTF_8).scrub if [Encoding::UTF_8, Encoding::BINARY].include?(str.encoding)
+
+        str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      rescue EncodingError
+        str.b.force_encoding(Encoding::UTF_8).scrub
+      end
+
+      # Scrubs a scalar or flat attribute array for OTLP encoding: strings
+      # become valid UTF-8 and integers outside signed int64 become strings.
+      def otel_safe_flat_value(value)
+        case value
+        when String then utf8_safe(value)
+        when Integer then value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? value : value.to_s
+        when Array
+          mapped = value.map { |el| otel_safe_flat_value(el) }
+          mapped.any?(String) && !mapped.all?(String) ? mapped.map { |el| utf8_safe(el.to_s) } : mapped
+        else value
+        end
+      end
+
       # Applies capture-time redaction before attr_replacer runs, while keeping
       # traversal lazy when no replacer is configured. Whenever capture
       # redaction already resolved the value, the returned floor resets to
@@ -403,6 +430,7 @@ module Libo11y
           return [floor == :mask ? Redact.mask_string(raw_v) : raw_v, :passthrough]
         end
         return [raw_v, floor] unless walk.replacer
+        return [raw_v, :passthrough] if floor == :passthrough && walk.captured.key?(raw_v)
 
         captured, keep = capture_composite(raw_v, floor: floor, path_len: next_path_len, depth: 0, walk: walk, seen: {}.compare_by_identity)
         keep ? [captured, :passthrough] : [DROPPED, :passthrough]
@@ -435,7 +463,9 @@ module Libo11y
                          when Redact::Fields then capture_fields(value, floor: floor, path_len: path_len, walk: walk, seen: seen)
                          else capture_array(value, floor: floor, path_len: path_len, depth: depth, walk: walk, seen: seen)
                          end
-          [out, !out.empty? || !changed]
+          keep = !out.empty? || !changed
+          walk.captured[out] = true if keep
+          [out, keep]
         ensure
           seen.delete(value)
         end

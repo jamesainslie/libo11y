@@ -139,6 +139,8 @@ module Libo11y
         return str.b if [Encoding::UTF_8, Encoding::BINARY].include?(str.encoding)
 
         str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace).b
+      rescue EncodingError
+        str.b
       end
 
       def encode_ascii_byte(byte)

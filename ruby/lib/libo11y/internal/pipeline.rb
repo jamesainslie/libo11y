@@ -205,9 +205,10 @@ module Libo11y
           if reader
             begin
               @meter_provider.add_metric_reader(reader)
-            rescue ArgumentError => e
-              # Already owned by a non-libo11y MeterProvider; leave it untouched on abandon.
-              @injected.hand_over(:metrics) if @options.metric_reader && e.message == Bridges::READER_OWNERSHIP_ERROR
+            rescue StandardError => e
+              # Owned by another provider, or already appended to @inner before raising.
+              owned_elsewhere = e.is_a?(ArgumentError) && e.message == Bridges::READER_OWNERSHIP_ERROR
+              @injected.hand_over(:metrics) if @options.metric_reader && (owned_elsewhere || @meter_provider.attached_reader?(reader))
               raise
             end
           end

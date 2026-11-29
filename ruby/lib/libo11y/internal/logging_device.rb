@@ -330,6 +330,8 @@ module Libo11y
             JSON.generate(json_safe(el), max_nesting: false)
           elsif el.is_a?(String)
             utf8_safe(el)
+          elsif el.is_a?(Integer) && !el.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)
+            el.to_s
           else
             el
           end
@@ -350,7 +352,8 @@ module Libo11y
             out[full] = otel_list(v)
           elsif v.is_a?(String)
             out[full] = utf8_safe(v)
-          elsif v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(TrueClass) || v.is_a?(FalseClass)
+          elsif (v.is_a?(Integer) && v.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)) ||
+                v.is_a?(Float) || v.is_a?(TrueClass) || v.is_a?(FalseClass)
             out[full] = v
           elsif !v.nil?
             out[full] = utf8_safe(v.to_s)

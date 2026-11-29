@@ -526,5 +526,90 @@ RSpec.describe "What reaches the wire and the SDK" do
         receiver.stop
       end
     end
+
+    it "supports BatchLogRecordProcessor subclasses, detaches trace/span IDs, and scrubs int64, cyclic body, severity_text, scopes, and metrics" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      begin
+        seen_bodies = []
+        subclass = Class.new(OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor) do
+          define_method(:on_emit) do |log_record, context|
+            seen_bodies << log_record.body
+            super(log_record, context)
+          end
+        end
+        log_exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(endpoint: "#{receiver.endpoint}/v1/logs")
+        batch_sub = subclass.new(log_exporter, schedule_delay: 60_000)
+
+        id_mutator = Class.new do
+          def on_emit(log_record, _context)
+            log_record.span_id.replace("\x00".b * 8) if log_record.span_id.is_a?(String)
+            log_record.trace_id.replace("\x00".b * 16) if log_record.trace_id.is_a?(String)
+          end
+
+          def force_flush(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+        end.new
+
+        tel = Libo11y.init(
+          service_name: "wire-r13",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          log_processors: [batch_sub, id_mutator],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_BSP_SCHEDULE_DELAY" => "60000",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
+        )
+        original_span_id = nil
+        after_span_id = nil
+        begin
+          tel.tracer("scope\xff".b, version: "1\xff".b).in_span("work", attributes: { "big" => 1 << 63 }) do |span|
+            original_span_id = span.context.span_id.dup
+            tel.logger.info("big-int", { "big" => 1 << 63, "arr" => [1, 1 << 63] })
+            after_span_id = span.context.span_id.dup
+          end
+
+          native = tel.logger_provider.logger(name: "log-sc\xff".b, version: "v\xff".b)
+          cyclic_body = { "ok" => "yes" }
+          cyclic_body["self"] = cyclic_body
+          native.on_emit(body: cyclic_body, severity_text: "INFO".encode(Encoding::UTF_16LE), attributes: { "big" => 1 << 63 })
+          native.on_emit(body: "bad-sev", severity_number: 9, severity_text: " \xff".dup.force_encoding(Encoding::UTF_8))
+          native.on_emit(body: "healthy")
+
+          meter = tel.meter("m-sc\xff".b, version: "v\xff".b)
+          meter.create_counter("c_bad", unit: "u\xff".b, description: "d\xff".b).add(1, attributes: { "k" => "v\xff".b, "big" => 1 << 63 })
+          meter.create_counter("c_good").add(2, attributes: { "ok" => "1" })
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(after_span_id).to eq(original_span_id)
+        expect(seen_bodies).to include("big-int", "bad-sev", "healthy")
+
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.length).to eq(4)
+        big_rec = log_records.find { |r| r.body.string_value == "big-int" }
+        expect(big_rec.span_id).to eq(original_span_id)
+        big_attrs = big_rec.attributes.to_h do |kv|
+          val = kv.value.value == :array_value ? kv.value.array_value.values.map(&:string_value) : kv.value.string_value
+          [kv.key, val]
+        end
+        expect(big_attrs).to eq("big" => (1 << 63).to_s, "arr" => ["1", (1 << 63).to_s])
+
+        spans = receiver.trace_requests.flat_map(&:resource_spans).flat_map(&:scope_spans).flat_map(&:spans)
+        expect(spans.map(&:name)).to eq(["work"])
+
+        metric_names = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).flat_map(&:metrics).map(&:name)
+        expect(metric_names).to include("c_bad", "c_good")
+      ensure
+        receiver.stop
+      end
+    end
   end
 end

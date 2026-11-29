@@ -264,9 +264,11 @@ module Libo11y
       def normalize_otel_value(v)
         case v
         when String then SensitivityPolicy.utf8_safe(v)
-        when Integer, Float, TrueClass, FalseClass then v
+        when Integer then v.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? v : v.to_s
+        when Float, TrueClass, FalseClass then v
         when Array
-          items = typed_list?(v) ? v : v.map(&:to_s)
+          items = v.map { |el| el.is_a?(Integer) && !el.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? el.to_s : el }
+          items = items.map(&:to_s) unless typed_list?(items)
           items.map { |el| el.is_a?(String) ? SensitivityPolicy.utf8_safe(el) : el }
         else SensitivityPolicy.utf8_safe(v.to_s)
         end
