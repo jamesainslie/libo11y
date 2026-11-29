@@ -51,8 +51,14 @@ from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SpanExporter, Sp
 
 from libo11y._internal.env import EnvView, parse_otlp_headers
 from libo11y.errors import ExporterError, ExportFailed, UnsupportedProtocol
+from libo11y.spec._goquote import go_quote
 
 _ALLOWED_EXPORTERS = frozenset({"otlp", "console", "none"})
+_EXPORTER_SIGNAL_NAMES: Final[Mapping[str, str]] = {
+    "TRACES": "span",
+    "METRICS": "metric",
+    "LOGS": "log",
+}
 _DEFAULT_HTTP_ENDPOINT = "http://localhost:4318"
 _DEFAULT_GRPC_ENDPOINT = "http://localhost:4317"
 _DEFAULT_TIMEOUT = 10.0
@@ -71,10 +77,8 @@ def select_exporter_kind(env: EnvView, signal_upper: str) -> str:
         return "none"
     raw = env.get(f"OTEL_{signal_upper}_EXPORTER", "otlp").lower()
     if raw not in _ALLOWED_EXPORTERS:
-        raise UnsupportedProtocol(
-            f"o11y: unsupported exporter {raw!r} for OTEL_{signal_upper}_EXPORTER "
-            f"(supported: otlp, console, none)"
-        )
+        sig = _EXPORTER_SIGNAL_NAMES.get(signal_upper, signal_upper.lower())
+        raise ExporterError(f"o11y: building {sig} exporter: unsupported exporter {go_quote(raw)}")
     return raw
 
 
@@ -595,12 +599,23 @@ class ObservedSpanExporter(SpanExporter):
 class ObservedMetricExporter(MetricExporter):
     """Reports every failed metric export to an ExportFailures, changing nothing else."""
 
-    def __init__(self, built: BuiltMetricExporter, failures: ExportFailures) -> None:
-        super().__init__(
-            preferred_temporality=built.temporality,
-            preferred_aggregation=built.aggregation,
-        )
-        self._inner = built.exporter
+    def __init__(
+        self,
+        built: BuiltMetricExporter | MetricExporter,
+        failures: ExportFailures,
+    ) -> None:
+        if isinstance(built, BuiltMetricExporter):
+            super().__init__(
+                preferred_temporality=built.temporality,
+                preferred_aggregation=built.aggregation,
+            )
+            self._inner = built.exporter
+        else:
+            super().__init__(
+                preferred_temporality=getattr(built, "_preferred_temporality", None),
+                preferred_aggregation=getattr(built, "_preferred_aggregation", None),
+            )
+            self._inner = built
         self._failures = failures
 
     def export(
