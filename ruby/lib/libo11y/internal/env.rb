@@ -128,7 +128,9 @@ module Libo11y
         return "http://localhost:4318#{path_suffix}" if base.nil?
 
         uri = checked_endpoint(base, "OTEL_EXPORTER_OTLP_ENDPOINT")
-        uri.path = "#{uri.path.sub(%r{/+\z}, "")}#{path_suffix}"
+        stop = uri.path.bytesize
+        stop -= 1 while stop.positive? && uri.path.getbyte(stop - 1) == 47
+        uri.path = "#{uri.path.byteslice(0, stop)}#{path_suffix}"
         uri.to_s
       end
 

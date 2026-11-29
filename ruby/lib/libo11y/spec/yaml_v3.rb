@@ -291,7 +291,20 @@ module Libo11y
         stand = Stand.new(format("\\u%04X", code), code.chr(Encoding::UTF_8))
         # Only a backslash that follows an even number of backslashes: after
         # an odd number it is itself escaped, and libyaml takes \\' as it is.
-        [text.gsub(/(?<!\\)((?:\\\\)*)\\'/) { "#{Regexp.last_match(1)}#{stand.escape}'" }, stand]
+        out = String.new(encoding: text.encoding)
+        pos = 0
+        while (hit = text.byteindex("\\'", pos))
+          run_start = hit
+          run_start -= 1 while run_start.positive? && text.getbyte(run_start - 1) == 92
+          if (hit + 1 - run_start).odd?
+            out << text.byteslice(pos, hit - pos) << stand.escape << "'"
+          else
+            out << text.byteslice(pos, hit + 2 - pos)
+          end
+          pos = hit + 2
+        end
+        out << text.byteslice(pos, text.bytesize - pos)
+        [out, stand]
       end
 
       # The index of the first character of each line.
