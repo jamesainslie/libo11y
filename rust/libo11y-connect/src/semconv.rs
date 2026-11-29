@@ -193,6 +193,27 @@ pub(crate) fn normalize_http_method(method: &str) -> &'static str {
         .unwrap_or("_OTHER")
 }
 
+/// Trims leading and trailing HTTP optional whitespace (SP and HTAB, RFC 9110),
+/// preserving control bytes such as form feed (`0x0c`) and CR so they fail
+/// [`visible_ascii`] validation just like HTTP headers.
+fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if matches!(first, b' ' | b'\t') {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if matches!(last, b' ' | b'\t') {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Decodes an HTTP header value when every byte is visible ASCII or HTAB,
 /// matching `http::HeaderValue::to_str` and the gRPC ASCII `grpc-message` spec.
 fn visible_ascii(raw: &[u8]) -> Option<&str> {
@@ -212,7 +233,7 @@ fn visible_ascii(raw: &[u8]) -> Option<&str> {
 /// `"invalid grpc-status"`).
 fn parse_grpc_status_raw(raw_status: &str, raw_message: Option<&str>) -> RpcStatusOutcome {
     let message = raw_message.map(percent_decode);
-    let trimmed = raw_status.trim_ascii();
+    let trimmed = raw_status.trim_matches([' ', '\t']);
     let numeric = if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
         trimmed.parse::<u32>().ok()
     } else {
@@ -299,8 +320,8 @@ pub(crate) fn parse_grpc_web_trailer_payload(payload: &[u8]) -> Option<RpcStatus
         let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
-        let key = line[..colon].trim_ascii();
-        let val = line[colon + 1..].trim_ascii();
+        let key = trim_ows(&line[..colon]);
+        let val = trim_ows(&line[colon + 1..]);
         if key.eq_ignore_ascii_case(GRPC_STATUS_HEADER.as_bytes()) {
             if status.is_none() {
                 status = Some(val);
@@ -1059,6 +1080,38 @@ mod tests {
             parse_grpc_web_trailer_payload(b"grpc-status: 13\r\ngrpc-message: caf%C3%A9\r\n"),
             Some(Err((ErrorCode::Internal, Some("café".to_owned()))))
         );
+    }
+
+    #[test]
+    fn grpc_web_trailer_trims_only_http_ows() {
+        // Only HTTP OWS (SP and HTAB) is trimmed in `0x80` trailer lines; a
+        // control byte such as form feed (`0x0c`) makes `grpc-status` malformed
+        // (`UNKNOWN`) and discards `grpc-message` (`None`).
+        assert_eq!(
+            parse_grpc_web_trailer_payload(b"grpc-status: \t0 \r\n"),
+            Some(Ok(()))
+        );
+        for bad_status in [
+            b"grpc-status: \x0c0\r\n".as_slice(),
+            b"grpc-status: 0\x0c\r\n",
+        ] {
+            assert_eq!(
+                parse_grpc_web_trailer_payload(bad_status),
+                Some(Err((
+                    ErrorCode::Unknown,
+                    Some("invalid grpc-status".to_owned())
+                )))
+            );
+        }
+        for bad_msg in [
+            b"grpc-status: 13\r\ngrpc-message: \x0cboom\r\n".as_slice(),
+            b"grpc-status: 13\r\ngrpc-message: boom\x0c\r\n",
+        ] {
+            assert_eq!(
+                parse_grpc_web_trailer_payload(bad_msg),
+                Some(Err((ErrorCode::Internal, None)))
+            );
+        }
     }
 
     #[test]

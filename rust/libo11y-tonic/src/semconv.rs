@@ -126,7 +126,7 @@ impl GrpcStatus {
     /// `CODE(n)` metric label per integer it sends.
     pub(crate) fn from_raw(raw_status: &str, raw_message: Option<&str>) -> Self {
         let message = raw_message.map(percent_decode);
-        let trimmed = raw_status.trim_ascii();
+        let trimmed = raw_status.trim_matches([' ', '\t']);
         let numeric = if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
             trimmed.parse::<u32>().ok()
         } else {
