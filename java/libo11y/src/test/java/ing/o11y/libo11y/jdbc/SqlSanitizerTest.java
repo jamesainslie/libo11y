@@ -487,6 +487,17 @@ class SqlSanitizerTest {
                         "",
                         Dialect.STANDARD),
                 arguments("DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)", "DELETE", "t", Dialect.STANDARD),
+                arguments(
+                        "DELETE FROM t USING t AS a JOIN t AS b USING (values) WHERE t.values = a.values",
+                        "DELETE",
+                        "t",
+                        Dialect.STANDARD),
+                arguments(
+                        "MERGE INTO t USING t AS a JOIN t AS b USING (values) ON t.values = a.values WHEN MATCHED THEN DELETE",
+                        "MERGE",
+                        "t",
+                        Dialect.STANDARD),
+                arguments("DELETE t FROM t JOIN t AS b USING (VALUES (?))", "DELETE", "", Dialect.STANDARD),
                 arguments("SELECT * FROM t1 USE INDEX (), t2", "SELECT", "", Dialect.MYSQL),
                 arguments("DELETE FROM unnest USING unnest(?)", "DELETE", "", Dialect.STANDARD));
     }

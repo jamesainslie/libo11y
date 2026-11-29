@@ -4886,7 +4886,7 @@ or Spring Boot shape a deliberately different form or leave a gap.
 |---|---|---|
 | Micrometer bridge | idiom | `O11yMeterRegistry` exports every Micrometer meter through the one OpenTelemetry meter provider: counters as monotonic sums, gauges as gauges, `Timer` and `DistributionSummary` as explicit-bucket histograms (service level objectives or percentile histogram buckets, else the semantic-convention seconds buckets), `FunctionTimer` and `LongTaskTimer` as sums, and any other meter as one instrument per measurement. Client-side percentiles are not exported |
 | Spring's own HTTP observations | idiom | the starter extends Spring Boot 4.2+'s HTTP server and client observations directly via global `ObservationConvention`s, `O11yTracingObservationHandlers`, `O11yIgnorePathsPredicate`, `O11yRequestSummaryHandler`, `O11yErrorDispatchFilter`, and `O11yServerTimingFilter`, so Actuator, Prometheus, Spring Security, `RestClient`, `RestTemplate`, `WebClient`, and `@ImportHttpServices` all share one pipeline. `libo11y.http.enabled=false` or `libo11y.http.client-enabled=false` turns off libo11y's conventions/filters for that side |
-| Starter without process globals | idiom | the starter requires Spring Boot 4.2+, builds on `spring-boot-starter-opentelemetry`, and attaches via `O11y.attach(...)` to Boot's SDK providers without ever installing process globals, so several application contexts can run in one JVM (as a cached Spring test suite does) while Boot's `management.tracing.*`, `management.opentelemetry.*`, and `OTEL_*` mapping work natively. `libo11y.metrics-route` (`libo11y` default, or `boot-otlp`) prevents duplicate OTLP metrics export while allowing `O11yMeterRegistry` and `PrometheusMeterRegistry` to coexist in `CompositeMeterRegistry` |
+| Starter without process globals | idiom | the starter requires Spring Boot 4.2+, builds on `spring-boot-starter-opentelemetry`, and attaches via `O11y.attach(...)` to Boot's SDK providers without ever installing process globals, so several application contexts can run in one JVM while Boot's `management.tracing.*`, `management.opentelemetry.*`, and `OTEL_*` mapping work natively. In `@SpringBootTest` suites, `O11yTestLoggingContextCustomizerFactory` defaults `libo11y.install-logback-appender=false` so cached contexts do not collide on the shared default Logback `LoggerContext`; overlapping non-test contexts provide an isolated `LoggerContext` bean or disable appender installation on secondary contexts. `libo11y.metrics-route` (`libo11y` default, or `boot-otlp`) prevents duplicate OTLP metrics export while allowing `O11yMeterRegistry` and `PrometheusMeterRegistry` to coexist in `CompositeMeterRegistry` |
 | Global that cannot be unset | idiom | `GlobalOpenTelemetry` has no supported way to unset it. The first successful `setup` registers a libo11y instance that delegates to the active handle, and after shutdown it keeps pointing at the shut-down handle until the next `setup`. Because a `GlobalOpenTelemetry.get()` call before setup installs a no-op global, `setup` then fails with `ALREADY_SETUP` |
 | Own environment parser | idiom | standalone core Java (`O11y.setup`/`O11y.init`) parses `OTEL_*` itself rather than using `opentelemetry-sdk-extension-autoconfigure`, so hermetic mode and explicit `env` maps stay isolated from system properties and `System.getenv()`. In Spring Boot 4.2+, Boot's `OpenTelemetryEnvironmentVariableEnvironmentPostProcessor` maps `OTEL_*` into the Spring `Environment` unless `libo11y.hermetic=true` turns that mapping off |
 | Logback console appenders | idiom | each `LoggerContext` has at most one active `O11yLogbackAppender` owner (`O11yLogbackAppender.install(telemetry, loggerContext)` supports isolated contexts; a second installation on the same `LoggerContext` fails fast with `ALREADY_SETUP`). While libo11y's console output is on, the installation detaches that context's root `ConsoleAppender`s and restores them when it closes. The starter turns libo11y's console output off by default when it installs the appender |
@@ -8281,8 +8281,13 @@ event per request. `libo11y.http.server-timing=true` adds a
   defaults `management.tracing.sampling.probability` to `1.0` at lowest
   precedence and enforces its single policy-enforcing processor front on spans,
   logs, metrics, and propagators. The starter never installs process globals, so
-  multiple application contexts (such as cached `@SpringBootTest` contexts) can
-  run safely in one JVM.
+  multiple application contexts can run safely in one JVM: in `@SpringBootTest`
+  suites `libo11y-test`'s `O11yTestLoggingContextCustomizerFactory` defaults
+  `libo11y.install-logback-appender=false` at lowest precedence so cached test
+  contexts never collide on the shared default Logback `LoggerContext`, while
+  overlapping non-test contexts either provide an isolated `LoggerContext` bean
+  per context or set `libo11y.install-logback-appender=false` on secondary
+  contexts.
 - **Spring HTTP observations extended, not replaced**: libo11y contributes
   global `ObservationConvention`s (`O11yServerRequestObservationConvention`,
   `O11yClientRequestObservationConvention`,
@@ -8334,7 +8339,7 @@ event per request. `libo11y.http.server-timing=true` adds a
 | `libo11y.pii-hash-key` | unset | the `HASH` key as raw UTF-8 text, or `base64:` or `hex:` followed by the encoded key |
 | `libo11y.metrics-route` | `libo11y` | OTLP metrics pipeline: `libo11y` (policy-enforced `SdkMeterProvider`, Boot's `OtlpMeterRegistry` off) or `boot-otlp` |
 | `libo11y.hermetic` | `false` | disables Boot's `OTEL_*` environment variable mapping and defaults OTLP exporters off |
-| `libo11y.install-logback-appender` | `true` | routes SLF4J/Logback through libo11y with an appender on the root logger |
+| `libo11y.install-logback-appender` | `true` (`false` in `@SpringBootTest` via `libo11y-test`) | routes SLF4J/Logback through libo11y on the context's Logback `LoggerContext` bean (or the default root `LoggerContext`). At most one live owner per `LoggerContext`; a second context sharing the same `LoggerContext` fails fast with `ALREADY_SETUP` unless it provides an isolated `LoggerContext` bean or sets this property to `false` |
 | `libo11y.console-enabled` | off with the Logback appender, on without it | writes libo11y's own JSON log lines |
 | `libo11y.log-level` | `INFO` | minimum severity of libo11y's structured logger |
 | `libo11y.shutdown-timeout` | `5s` | deadline for flushing all signals at shutdown |
@@ -8643,12 +8648,16 @@ it, so the key is not exported with an empty value as it is in Go.
   (`Value.empty()`).
 - Attributes that an injected log processor sets are classified on every
   record before they are exported.
-- `O11yLogbackAppender.install(telemetry)` returns an `AutoCloseable` that
-  removes only its own appender. While libo11y's console output is on, the
-  installation detaches the root logger's `ConsoleAppender`s, and the last
-  installation to close restores them. Message arguments are scrubbed before
-  the message is formatted. An ERROR record with a throwable carries
-  `error.type` and `exception.stacktrace`.
+- `O11yLogbackAppender.install(telemetry)` attaches one appender to the default
+  Logback `LoggerContext`, and `O11yLogbackAppender.install(telemetry, loggerContext)`
+  targets an isolated `LoggerContext` so separate contexts keep collectors and
+  sensitivity policies apart. Each `LoggerContext` allows at most one active
+  installation (a second install on the same `LoggerContext` throws
+  `O11yException(ALREADY_SETUP)`). The returned `AutoCloseable` detaches the
+  appender; while libo11y's console output is on, the installation detaches that
+  context's root `ConsoleAppender`s and restores them when closed. Message
+  arguments are scrubbed before the message is formatted. An ERROR record with a
+  throwable carries `error.type` and `exception.stacktrace`.
 - Events from the `io.opentelemetry` logger namespace, the SDK's own
   diagnostics, reach the console and the extra sinks but stay off the OTLP
   log leg. An export failure the SDK logs would otherwise be queued for

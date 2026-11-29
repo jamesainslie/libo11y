@@ -87,8 +87,8 @@ public final class O11yRequestSummaryHandler implements ObservationHandler<Serve
                 record.set(Spec.Attributes.DURATION, seconds);
             }
             Throwable error = context.getError();
-            boolean isNonErrorStatus = status >= 100 && status < 500;
-            if (error != null && !isNonErrorStatus) {
+            boolean isClientErrorStatus = status >= 400 && status < 500;
+            if (error != null && !isClientErrorStatus) {
                 record.recordError(O11yServerRequestObservationConvention.unwrapServletException(error));
             } else {
                 record.setOutcome(status >= 500 ? Spec.Outcome.FAILURE : Spec.Outcome.SUCCESS);

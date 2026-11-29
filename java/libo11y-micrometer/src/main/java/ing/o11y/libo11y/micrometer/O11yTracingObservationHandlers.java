@@ -281,10 +281,12 @@ public final class O11yTracingObservationHandlers {
             }
             SemconvAttributeTypes.tagSpanTyped(span, key, value);
         }
-        // Server-side 1xx-4xx responses are client outcomes, not server failures; even when a
+        // Server-side 4xx responses are client outcomes, not server failures; even when a
         // framework attaches a handled 4xx exception to the observation, keep span status UNSET.
-        boolean isServerNonErrorHttpStatus = isReceiver && httpStatus >= 100 && httpStatus < 500;
-        if (!hasErrorType && !isServerNonErrorHttpStatus && context.getError() != null) {
+        // Failures after a committed 1xx-3xx response (for example streaming a 200 and then
+        // throwing) still record error.type and StatusCode.ERROR.
+        boolean isServerClientErrorHttpStatus = isReceiver && httpStatus >= 400 && httpStatus < 500;
+        if (!hasErrorType && !isServerClientErrorHttpStatus && context.getError() != null) {
             span.tag(ERROR_TYPE, context.getError().getClass().getName());
             hasErrorType = true;
         }

@@ -127,7 +127,7 @@ public class O11yTracingHandlersAutoConfiguration {
     }
 
     /** Matches HTTP server receiver observations without hard-depending on {@code spring-web}. */
-    private static final class HttpServerReceiverMatcher {
+    static final class HttpServerReceiverMatcher {
         private static final boolean SERVLET_OBSERVATION_PRESENT = ClassUtils.isPresent(
                 "org.springframework.http.server.observation.ServerRequestObservationContext",
                 O11yTracingHandlersAutoConfiguration.class.getClassLoader());

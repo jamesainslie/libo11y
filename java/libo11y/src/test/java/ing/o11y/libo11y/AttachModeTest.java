@@ -427,6 +427,179 @@ class AttachModeTest {
         try {
             assertNotNull(telemetry.openTelemetry().getMeterProvider());
             assertTrue(recorded.isEmpty());
+            assertEquals("false", telemetry.effectiveConfig().get("o11y.config.runtime_metrics"));
+        } finally {
+            telemetry.shutdown(Duration.ofSeconds(2));
+        }
+    }
+
+    @Test
+    void providerProcessorTextFallbackMatchesSdk168AndRejectsSpoofingAndMultiProcessor() {
+        O11yOptions opts = O11yOptions.builder()
+                .serviceName("fallback-check")
+                .environment("test")
+                .hermetic()
+                .consoleEnabled(false)
+                .build();
+        O11yPolicy policy = O11y.createPolicy(opts);
+        Resource resource = policy.composeResource(opts, null, null, null);
+        SpanProcessor spanFront = policy.wrapSpanProcessors(List.of());
+        LogRecordProcessor logFront = policy.wrapLogRecordProcessors(List.of(), LogLimits.getDefault());
+
+        SdkTracerProvider validTp = SdkTracerProvider.builder()
+                .setResource(resource)
+                .addSpanProcessor(spanFront)
+                .build();
+        SdkLoggerProvider validLp = SdkLoggerProvider.builder()
+                .setResource(resource)
+                .addLogRecordProcessor(logFront)
+                .build();
+        SdkTracerProvider multiTp = SdkTracerProvider.builder()
+                .setResource(resource)
+                .addSpanProcessor(spanFront)
+                .addSpanProcessor(new TestParts.StoppableSpanProcessor())
+                .build();
+        Resource spoofedResource = resource.merge(Resource.create(
+                Attributes.of(AttributeKey.stringKey("app.note"), ", spanProcessor=" + spanFront + ", x=1")));
+        SdkTracerProvider spoofedTp = SdkTracerProvider.builder()
+                .setResource(spoofedResource)
+                .addSpanProcessor(new TestParts.StoppableSpanProcessor())
+                .build();
+        try {
+            assertTrue(
+                    O11y.matchesProviderProcessorText(validTp.toString(), "spanProcessor", spanFront),
+                    "OTel SDK 1.68 SdkTracerProvider.toString() must match fallback boundary");
+            assertTrue(
+                    O11y.matchesProviderProcessorText(validLp.toString(), "logRecordProcessor", logFront),
+                    "OTel SDK 1.68 SdkLoggerProvider.toString() must match fallback boundary");
+            assertFalse(
+                    O11y.matchesProviderProcessorText(multiTp.toString(), "spanProcessor", spanFront),
+                    "MultiSpanProcessor wrapping front + extra must fail fallback");
+            assertFalse(
+                    O11y.matchesProviderProcessorText(spoofedTp.toString(), "spanProcessor", spanFront),
+                    "Resource attribute containing spoofed processor text must fail fallback");
+        } finally {
+            validTp.shutdown();
+            validLp.shutdown();
+            multiTp.shutdown();
+            spoofedTp.shutdown();
+        }
+    }
+
+    @Test
+    void disabledAttachSuppressesEmissionsToHostSuppliedProvidersWhilePreservingLocalConsoleAndPropagation() {
+        java.io.ByteArrayOutputStream consoleBuf = new java.io.ByteArrayOutputStream();
+        O11yOptions opts = O11yOptions.builder()
+                .serviceName("disabled-host-attach")
+                .environment("test")
+                .hermetic()
+                .consoleEnabled(true)
+                .consoleOutput(consoleBuf)
+                .build();
+        O11yPolicy policy = O11y.createPolicy(opts);
+        Resource resource = policy.composeResource(opts, null, null, null);
+        java.util.concurrent.atomic.AtomicInteger hostSpans = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger hostLogs = new java.util.concurrent.atomic.AtomicInteger();
+        SdkTracerProvider hostTp = SdkTracerProvider.builder()
+                .setResource(resource)
+                .addSpanProcessor(new SpanProcessor() {
+                    @Override
+                    public void onStart(
+                            io.opentelemetry.context.Context parentContext,
+                            io.opentelemetry.sdk.trace.ReadWriteSpan span) {
+                        hostSpans.incrementAndGet();
+                    }
+
+                    @Override
+                    public boolean isStartRequired() {
+                        return true;
+                    }
+
+                    @Override
+                    public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan span) {}
+
+                    @Override
+                    public boolean isEndRequired() {
+                        return false;
+                    }
+                })
+                .build();
+        SdkLoggerProvider hostLp = SdkLoggerProvider.builder()
+                .setResource(resource)
+                .addLogRecordProcessor((context, logRecord) -> hostLogs.incrementAndGet())
+                .build();
+        AtomicReference<io.opentelemetry.sdk.metrics.export.CollectionRegistration> hostReg = new AtomicReference<>();
+        io.opentelemetry.sdk.metrics.export.MetricReader hostReader =
+                new io.opentelemetry.sdk.metrics.export.MetricReader() {
+                    @Override
+                    public void register(io.opentelemetry.sdk.metrics.export.CollectionRegistration registration) {
+                        hostReg.set(registration);
+                    }
+
+                    @Override
+                    public io.opentelemetry.sdk.metrics.data.AggregationTemporality getAggregationTemporality(
+                            io.opentelemetry.sdk.metrics.InstrumentType instrumentType) {
+                        return io.opentelemetry.sdk.metrics.data.AggregationTemporality.CUMULATIVE;
+                    }
+
+                    @Override
+                    public io.opentelemetry.sdk.common.CompletableResultCode forceFlush() {
+                        return io.opentelemetry.sdk.common.CompletableResultCode.ofSuccess();
+                    }
+
+                    @Override
+                    public io.opentelemetry.sdk.common.CompletableResultCode shutdown() {
+                        return io.opentelemetry.sdk.common.CompletableResultCode.ofSuccess();
+                    }
+                };
+        SdkMeterProvider hostMp = SdkMeterProvider.builder()
+                .setResource(resource)
+                .registerMetricReader(hostReader)
+                .build();
+        Telemetry telemetry = O11y.attach(
+                O11y.Attachment.builder()
+                        .sdkTracerProvider(hostTp)
+                        .sdkMeterProvider(hostMp)
+                        .sdkLoggerProvider(hostLp)
+                        .propagators(ContextPropagators.create(
+                                io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator.getInstance()))
+                        .resource(resource)
+                        .policy(policy)
+                        .disabled(true)
+                        .runCanary(true)
+                        .build(),
+                opts);
+        try {
+            telemetry
+                    .openTelemetry()
+                    .getTracer("test")
+                    .spanBuilder("noop")
+                    .startSpan()
+                    .end();
+            telemetry
+                    .openTelemetry()
+                    .getMeter("test")
+                    .counterBuilder("host.counter")
+                    .build()
+                    .add(1);
+            telemetry
+                    .openTelemetry()
+                    .getLogsBridge()
+                    .get("test")
+                    .logRecordBuilder()
+                    .setBody("raw")
+                    .emit();
+            telemetry.logger().info("local.still.works", Map.of());
+
+            assertEquals(0, hostSpans.get(), "disabled attach must not emit spans to host provider");
+            assertEquals(0, hostLogs.get(), "disabled attach must not emit logs to host provider");
+            assertTrue(
+                    hostReg.get().collectAllMetrics().isEmpty(),
+                    "disabled attach must not record metrics on host provider");
+            assertTrue(
+                    consoleBuf.toString(java.nio.charset.StandardCharsets.UTF_8).contains("local.still.works"),
+                    "local console structured logging must stay active when SDK is disabled");
+            assertNotNull(telemetry.openTelemetry().getPropagators().getTextMapPropagator());
         } finally {
             telemetry.shutdown(Duration.ofSeconds(2));
         }

@@ -107,6 +107,22 @@ class StarterLifecycleTest {
     }
 
     @Test
+    void twoTestContextsWithDefaultPropertiesCoexistViaTestLoggingContextCustomizer() {
+        var customizer = new ing.o11y.libo11y.test.O11yTestLoggingContextCustomizerFactory()
+                .createContextCustomizer(StarterLifecycleTest.class, java.util.List.of());
+        assertNotNull(customizer);
+        ApplicationContextRunner testRunner = runner.withInitializer(ctx -> customizer.customizeContext(ctx, null));
+        testRunner.run(first -> {
+            assertNull(first.getStartupFailure());
+            testRunner.run(second -> {
+                assertNull(second.getStartupFailure());
+                assertFalse(first.getBean(Telemetry.class) == second.getBean(Telemetry.class));
+                assertEquals(0, libo11yAppenders());
+            });
+        });
+    }
+
+    @Test
     void twoContextsWithIsolatedLoggerContextsKeepCollectorsAndPoliciesSeparate() {
         LoggerContext ctxA = new LoggerContext();
         LoggerContext ctxB = new LoggerContext();

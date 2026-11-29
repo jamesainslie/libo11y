@@ -152,38 +152,65 @@ fi
 EOF
 chmod +x "$sign_bin/gpg"
 
-# 9. Signing loop signs and verifies staged artifacts and skips checksum/asc files.
-mkdir -p "$tmp/sign-ok/ing/o11y/libo11y/0.2.0"
+# 9. Signing loop signs and verifies staged artifacts, skips checksum/asc files, and cleans TMPDIR.
+mkdir -p "$tmp/sign-ok/ing/o11y/libo11y/0.2.0" "$tmp/isolated-tmp"
 printf 'jar-bytes' >"$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar"
 printf 'md5-bytes' >"$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar.md5"
-MAVEN_GPG_PRIVATE_KEY="FAKE-KEY" PATH="$sign_bin:$PATH" \
+TMPDIR="$tmp/isolated-tmp" MAVEN_GPG_PRIVATE_KEY="FAKE-KEY" PATH="$sign_bin:$PATH" \
 	"$script" --sign-staged-only "$tmp/sign-ok" >/dev/null ||
 	fail_test "signing loop should succeed on valid staged artifacts"
 [[ -f "$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar.asc" ]] ||
 	fail_test "signing loop did not write .asc file"
 [[ ! -f "$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar.md5.asc" ]] ||
 	fail_test "signing loop should not sign .md5 files"
+if [[ -n "$(ls -A "$tmp/isolated-tmp")" ]]; then
+	fail_test "signing loop leaked temp files in TMPDIR: $(ls -A "$tmp/isolated-tmp")"
+fi
 pass=$((pass + 1))
 
-# 10. Signing loop fails closed when find exits non-zero after partial output.
+# 10. Signing loop fails closed when find exits non-zero after partial output and cleans TMPDIR.
 err_file="$tmp/sign-partial.err"
 status=0
-FAKE_FIND_FILE="$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar" \
+TMPDIR="$tmp/isolated-tmp" FAKE_FIND_FILE="$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar" \
 	MAVEN_GPG_PRIVATE_KEY="FAKE-KEY" PATH="$partial_bin:$sign_bin:$PATH" \
 	"$script" --sign-staged-only "$tmp/sign-ok" >/dev/null 2>"$err_file" || status=$?
 if [[ "$status" -ne 1 ]] || ! grep -q "failed to scan staged artifacts for signing" "$err_file"; then
 	fail_test "partial find in signing loop exited $status (stderr: $(cat "$err_file"))"
 fi
+if [[ -n "$(ls -A "$tmp/isolated-tmp")" ]]; then
+	fail_test "failing signing loop leaked temp files in TMPDIR: $(ls -A "$tmp/isolated-tmp")"
+fi
 pass=$((pass + 1))
 
-# 11. Signing loop fails closed when no artifacts are signed (signed == 0).
+# 11. Signing loop fails closed when no artifacts are signed (signed == 0) and cleans TMPDIR.
 mkdir -p "$tmp/sign-empty"
 err_file="$tmp/sign-empty.err"
 status=0
-MAVEN_GPG_PRIVATE_KEY="FAKE-KEY" PATH="$sign_bin:$PATH" \
+TMPDIR="$tmp/isolated-tmp" MAVEN_GPG_PRIVATE_KEY="FAKE-KEY" PATH="$sign_bin:$PATH" \
 	"$script" --sign-staged-only "$tmp/sign-empty" >/dev/null 2>"$err_file" || status=$?
 if [[ "$status" -ne 1 ]] || ! grep -q "found no staged artifacts to sign" "$err_file"; then
 	fail_test "empty signing stage exited $status (stderr: $(cat "$err_file"))"
+fi
+if [[ -n "$(ls -A "$tmp/isolated-tmp")" ]]; then
+	fail_test "empty signing stage leaked temp files in TMPDIR: $(ls -A "$tmp/isolated-tmp")"
+fi
+pass=$((pass + 1))
+
+# 12. Verify-staged-only cleans TMPDIR on both success and failure.
+make_fixture "$tmp/clean-verify" "same-bytes" "same-bytes" "libo11y-0.1.0.jar>libo11y-stage="
+TMPDIR="$tmp/isolated-tmp" "$script" --verify-staged-only "$tmp/clean-verify/consumer" "$tmp/clean-verify/stage" >/dev/null ||
+	fail_test "verify-staged-only should succeed"
+if [[ -n "$(ls -A "$tmp/isolated-tmp")" ]]; then
+	fail_test "verify-staged-only success leaked temp files in TMPDIR: $(ls -A "$tmp/isolated-tmp")"
+fi
+rm -f "$tmp/clean-verify/stage/ing/o11y/libo11y/0.1.0/libo11y-0.1.0.jar"
+status=0
+TMPDIR="$tmp/isolated-tmp" "$script" --verify-staged-only "$tmp/clean-verify/consumer" "$tmp/clean-verify/stage" >/dev/null 2>&1 || status=$?
+if [[ "$status" -ne 1 ]]; then
+	fail_test "verify-staged-only missing artifact exited $status, want 1"
+fi
+if [[ -n "$(ls -A "$tmp/isolated-tmp")" ]]; then
+	fail_test "verify-staged-only failure leaked temp files in TMPDIR: $(ls -A "$tmp/isolated-tmp")"
 fi
 pass=$((pass + 1))
 

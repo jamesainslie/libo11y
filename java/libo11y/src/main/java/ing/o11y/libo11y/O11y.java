@@ -577,9 +577,10 @@ public final class O11y {
             verifyLogFront(attachment.sdkLoggerProvider, attachment.logFront, policy);
         }
 
-        MeterProvider policyMeterProvider = new PolicyBridges.PolicyMeterProvider(attachment.sdkMeterProvider, policy);
-        LongCounter violationCounter = attachment
-                .sdkMeterProvider
+        MeterProvider policyMeterProvider = attachment.disabled
+                ? MeterProvider.noop()
+                : new PolicyBridges.PolicyMeterProvider(attachment.sdkMeterProvider, policy);
+        LongCounter violationCounter = (attachment.disabled ? MeterProvider.noop() : attachment.sdkMeterProvider)
                 .get("libo11y")
                 .counterBuilder(Spec.Metrics.SCHEMA_VIOLATIONS)
                 .setDescription("Telemetry records that violated the libo11y specification.")
@@ -595,7 +596,7 @@ public final class O11y {
 
         OutputStream consoleOut = opts.consoleOutput() != null ? opts.consoleOutput() : System.err;
         StructuredLogger structuredLogger = new StructuredLogger(
-                attachment.sdkLoggerProvider.get("libo11y"),
+                (attachment.disabled ? LoggerProvider.noop() : attachment.sdkLoggerProvider).get("libo11y"),
                 policy,
                 opts.logLevel(),
                 opts.consoleEnabled(),
@@ -633,6 +634,7 @@ public final class O11y {
                 cfgPrefix + "pii_mode", policy.piiMode().name().toLowerCase(java.util.Locale.ROOT));
         effectiveConfig.putIfAbsent(
                 cfgPrefix + "propagators", propagatorFields(List.of(attachment.propagators.getTextMapPropagator())));
+        effectiveConfig.putIfAbsent(cfgPrefix + "runtime_metrics", "false");
 
         Map<Spec.Signal, List<PolicyBridges.GuardedStop>> attachedGuarded = new LinkedHashMap<>();
         if (attachment.spanFront instanceof PolicyBridges.PolicySpanProcessor sp
@@ -706,9 +708,7 @@ public final class O11y {
         if (installed != UNREADABLE_PROCESSOR) {
             exact = installed == spanFront;
         } else {
-            String text = provider.toString();
-            String suffix = ", spanProcessor=" + spanFront + "}";
-            exact = text.endsWith(suffix);
+            exact = matchesProviderProcessorText(provider.toString(), "spanProcessor", spanFront);
         }
         if (!exact) {
             throw new O11yException(
@@ -740,9 +740,7 @@ public final class O11y {
         if (installed != UNREADABLE_PROCESSOR) {
             exact = installed == logFront;
         } else {
-            String text = provider.toString();
-            String suffix = ", logRecordProcessor=" + logFront + "}";
-            exact = text.endsWith(suffix);
+            exact = matchesProviderProcessorText(provider.toString(), "logRecordProcessor", logFront);
         }
         if (!exact) {
             throw new O11yException(
@@ -752,6 +750,29 @@ public final class O11y {
                             + "); register LogRecordProcessor beans instead of adding them directly in a"
                             + " SdkLoggerProviderBuilderCustomizer");
         }
+    }
+
+    /**
+     * Fallback verification when reflective access to {@code sharedState} is unavailable. Matches
+     * the final {@code ", <fieldName>="} segment (which comes after {@code resource=} in OTel SDK
+     * {@code toString()} output) and requires the exact processor representation bounded by
+     * {@code ','} (before {@code tracerConfigurator}/{@code loggerConfigurator} in SDK 1.68+) or
+     * {@code '}'}.
+     */
+    static boolean matchesProviderProcessorText(String providerText, String fieldName, Object front) {
+        String key = ", " + fieldName + "=";
+        int keyIdx = providerText.lastIndexOf(key);
+        if (keyIdx < 0) {
+            return false;
+        }
+        String expected = front.toString();
+        int valueStart = keyIdx + key.length();
+        int valueEnd = valueStart + expected.length();
+        if (valueEnd >= providerText.length() || !providerText.startsWith(expected, valueStart)) {
+            return false;
+        }
+        char boundary = providerText.charAt(valueEnd);
+        return boundary == ',' || boundary == '}';
     }
 
     private static final Object UNREADABLE_PROCESSOR = new Object();

@@ -127,7 +127,7 @@ public final class O11yServerRequestObservationConvention
     }
 
     static @Nullable String resolveErrorType(ServerRequestObservationContext context, int status) {
-        if (status >= 100 && status < 500) {
+        if (status >= 400 && status < 500) {
             return null;
         }
         Throwable error = context.getError();

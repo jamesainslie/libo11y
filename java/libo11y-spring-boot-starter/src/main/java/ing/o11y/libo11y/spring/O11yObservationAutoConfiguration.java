@@ -106,13 +106,14 @@ public class O11yObservationAutoConfiguration {
     @ConditionalOnMissingBean(TracingObservationHandler.class)
     public ObservationHandler.FirstMatchingCompositeObservationHandler libo11yFallbackTracingObservationHandler(
             Tracer tracer, Propagator propagator, Telemetry telemetry, O11yProperties props) {
+        java.util.function.Predicate<io.micrometer.observation.transport.ReceiverContext<?>> publicEndpointPredicate =
+                props.getHttp().isPublicEndpoint()
+                        ? O11yTracingHandlersAutoConfiguration.HttpServerReceiverMatcher.predicate()
+                        : ctx -> false;
         return new ObservationHandler.FirstMatchingCompositeObservationHandler(
                 O11yTracingObservationHandlers.sender(tracer, propagator),
                 O11yTracingObservationHandlers.receiver(
-                        tracer,
-                        propagator,
-                        telemetry.propagators(),
-                        props.getHttp().isPublicEndpoint()),
+                        tracer, propagator, telemetry.propagators(), publicEndpointPredicate),
                 O11yTracingObservationHandlers.defaultHandler(tracer));
     }
 
