@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequenc
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from opentelemetry import metrics, trace
@@ -512,6 +512,13 @@ def required_http_port(scheme: str, port: int | None) -> int | None:
     return port
 
 
+def resolved_http_port(scheme: str, port: int | None) -> int | None:
+    """Return the effective HTTP port for client telemetry, filling scheme defaults (80/443)."""
+    if port is not None:
+        return port if 1 <= port <= 65535 else None
+    return _DEFAULT_PORTS.get(scheme.lower())
+
+
 def split_host_port(hostport: str) -> tuple[str | None, int | None]:
     """Split a Host or :authority header value into (host, port).
 
@@ -811,6 +818,22 @@ def should_propagate[T](propagate_fn: Callable[[T], bool] | None, destination: T
         return False
 
 
+type HeaderSnapshot = dict[str, list[tuple[str, str]]]
+
+
+def _snapshot_headers(headers: Mapping[str, str]) -> HeaderSnapshot:
+    """Capture all header (name, value) pairs per lowercased name, preserving repeated lines."""
+    snap: HeaderSnapshot = {}
+    multi_fn: object = getattr(headers, "multi_items", None)
+    if callable(multi_fn):
+        for k, v in cast(Iterable[tuple[str, str]], multi_fn()):
+            snap.setdefault(k.lower(), []).append((k, v))
+    else:
+        for k, v in headers.items():
+            snap.setdefault(k.lower(), []).append((k, v))
+    return snap
+
+
 class _RecordingHeaderSetter(Setter[MutableMapping[str, str]]):
     """OTel Setter that writes to headers and records every lowercased header name written."""
 
@@ -825,16 +848,32 @@ class _RecordingHeaderSetter(Setter[MutableMapping[str, str]]):
 
 
 def restore_injected_headers(
-    prior: Mapping[str, tuple[str, str] | None],
+    prior: Mapping[str, list[tuple[str, str]]],
     headers: MutableMapping[str, str],
 ) -> None:
-    """Undo only the header writes libo11y performed, preserving caller-set headers."""
-    for low_key, orig in prior.items():
+    """Undo only the header writes libo11y performed, preserving repeated caller-set headers."""
+    for low_key, orig_pairs in prior.items():
         for k in [k for k in headers if k.lower() == low_key]:
             headers.pop(k, None)
-        if orig is not None:
-            orig_key, orig_val = orig
+        if not orig_pairs:
+            continue
+        if len(orig_pairs) == 1:
+            orig_key, orig_val = orig_pairs[0]
             headers[orig_key] = orig_val
+            continue
+        raw_list: object = getattr(headers, "_list", None)
+        if isinstance(raw_list, list):
+            enc_obj: object = (
+                getattr(headers, "_encoding", None) or getattr(headers, "encoding", None) or "utf-8"
+            )
+            enc = enc_obj if isinstance(enc_obj, str) else "utf-8"
+            raw_items = cast(list[tuple[bytes, bytes, bytes]], raw_list)
+            for orig_key, orig_val in orig_pairs:
+                set_key = orig_key.encode(enc)
+                raw_items.append((set_key, set_key.lower(), orig_val.encode(enc)))
+        else:
+            for orig_key, orig_val in orig_pairs:
+                headers[orig_key] = orig_val
 
 
 class ClientExchange:
@@ -873,7 +912,7 @@ class ClientExchange:
         self._instruments = instruments
         method, exact = normalize_method(method_raw)
         resolved_scheme = scheme.lower() if scheme else urlsplit(url_full).scheme.lower()
-        effective_port = required_http_port(resolved_scheme, port)
+        effective_port = resolved_http_port(resolved_scheme, port) if host else None
         attrs: dict[str, AttributeValue] = {"http.request.method": method, "url.full": url_full}
         metric_attrs: dict[str, AttributeValue] = {"http.request.method": method}
         if not exact:
@@ -893,17 +932,17 @@ class ClientExchange:
         self.context: Context = trace.set_span_in_context(self.span)
         self._start_ns = time.perf_counter_ns()
 
-    def inject(self, headers: MutableMapping[str, str]) -> dict[str, tuple[str, str] | None]:
+    def inject(self, headers: MutableMapping[str, str]) -> HeaderSnapshot:
         """Inject the client span's trace context and baggage into headers.
 
         Errors from the propagator or a user predicate are reported by class
         only and never abort the outbound request. Returns a snapshot mapping
         each header written or mutated during injection (lowercased) to its
-        prior ``(key, value)`` pair (or ``None`` if absent) so redirect
-        responses can undo only libo11y's mutations without clobbering
-        caller-set headers.
+        prior list of ``(key, value)`` pairs (empty if absent) so callers can
+        restore headers after the send completes without clobbering caller-set
+        or repeated headers.
         """
-        before: dict[str, tuple[str, str]] = {k.lower(): (k, v) for k, v in headers.items()}
+        before = _snapshot_headers(headers)
         setter = _RecordingHeaderSetter()
         try:
             self._instruments.propagator.inject(headers, context=self.context, setter=setter)
@@ -914,13 +953,11 @@ class ClientExchange:
                     "trace context may be incomplete"
                 )
             )
-        after: dict[str, str] = {k.lower(): v for k, v in headers.items()}
+        after = _snapshot_headers(headers)
         changed = setter.written | {
-            low
-            for low in before.keys() | after.keys()
-            if low not in before or low not in after or before[low][1] != after[low]
+            low for low in before.keys() | after.keys() if before.get(low) != after.get(low)
         }
-        return {low: before.get(low) for low in changed}
+        return {low: before.get(low, []) for low in changed}
 
     def strip(self, headers: MutableMapping[str, str]) -> None:
         """Remove every header the propagator injects, such as traceparent and baggage."""

@@ -6,8 +6,6 @@ exporter's own sessions are never instrumented.
 
 from __future__ import annotations
 
-import threading
-from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import urlsplit
@@ -21,7 +19,6 @@ from libo11y._internal.http_common import (
     InstrumentResolver,
     Origin,
     origin_of,
-    required_http_port,
     restore_injected_headers,
     sanitize_url_full,
     should_propagate,
@@ -34,56 +31,40 @@ type RequestsFilter = Callable[[requests.PreparedRequest], bool]
 type RequestsPropagateFn = Callable[[str], bool]
 
 _SCOPE_NAME: Final[str] = "libo11y.requests"
-# Redirect responses whose follow-up hop has not arrived yet. A session that
-# does not follow redirects leaves its entries behind, so the table is bounded.
-_MAX_PENDING_REDIRECTS: Final[int] = 1024
 # urllib3 reports the response's HTTP version as an int.
 _HTTP_VERSIONS: Final[Mapping[int, str]] = {9: "0.9", 10: "1.0", 11: "1.1", 20: "2", 30: "3"}
 
 
-class _PendingRedirects:
-    """Remembers the first hop's origin across redirect hops.
+class _TrackedHooks(dict[str, Any]):
+    """dict subclass carrying first-hop redirect origin provenance on PreparedRequest.hooks.
 
-    Shared across all instrumented :class:`HTTPAdapter` instances so redirects
-    that switch adapters (for example ``http://`` to ``https://``) keep their
-    first-hop origin provenance.
-
-    ``requests.Session.resolve_redirects`` creates each follow-up hop with
-    ``req.copy()``, which preserves the exact ``req.hooks`` dict object across
-    every hop in the chain. Keeping a bounded strong reference to ``hooks``
-    prevents ``id(hooks)`` reuse while an entry is live.
+    ``requests.Session.resolve_redirects`` builds each follow-up hop via
+    ``req.copy()``, which preserves the exact ``req.hooks`` object across
+    every hop, across separate mounted adapters, and on saved ``response.next``
+    copies without any global cache, eviction bound, or lock.
     """
 
-    __slots__ = ("_entries", "_lock")
+    __slots__ = ("_o11y_first_origin",)
+    _o11y_first_origin: Origin
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._entries: OrderedDict[int, tuple[object, Origin]] = OrderedDict()
-
-    def remember(self, hooks: object, first_origin: Origin) -> None:
-        if hooks is None:
-            return
-        key = id(hooks)
-        with self._lock:
-            self._entries[key] = (hooks, first_origin)
-            self._entries.move_to_end(key)
-            while len(self._entries) > _MAX_PENDING_REDIRECTS:
-                self._entries.popitem(last=False)
-
-    def get(self, hooks: object) -> Origin | None:
-        """Peek at provenance without consuming it so copied or retried hops still know origin."""
-        if hooks is None:
-            return None
-        key = id(hooks)
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is not None and entry[0] is hooks:
-                self._entries.move_to_end(key)
-                return entry[1]
-            return None
+    def __init__(self, hooks: Mapping[str, Any], first_origin: Origin) -> None:
+        super().__init__(hooks)
+        self._o11y_first_origin = first_origin
 
 
-_PENDING_REDIRECTS: Final[_PendingRedirects] = _PendingRedirects()
+def _first_redirect_origin(request: requests.PreparedRequest) -> Origin | None:
+    hooks: object = request.hooks
+    if isinstance(hooks, _TrackedHooks):
+        return hooks._o11y_first_origin  # pyright: ignore[reportPrivateUsage]
+    return None
+
+
+def _remember_redirect_origin(request: requests.PreparedRequest, first_origin: Origin) -> None:
+    hooks: object = request.hooks
+    if isinstance(hooks, _TrackedHooks):
+        return
+    base: Mapping[str, Any] = cast(Mapping[str, Any], hooks) if isinstance(hooks, Mapping) else {}
+    request.hooks = _TrackedHooks(base, first_origin)
 
 
 def _has_buffered_decoded_data(raw: Any) -> bool:
@@ -521,7 +502,7 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         raw_url = request.url or ""
         parsed = urlsplit(raw_url)
         origin = origin_of(parsed.scheme, parsed.hostname or "", parsed.port)
-        first_origin = _PENDING_REDIRECTS.get(request.hooks)
+        first_origin = _first_redirect_origin(request)
         redirected = first_origin is not None
         chain_origin = first_origin if first_origin is not None else origin
 
@@ -533,7 +514,7 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
                 request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies
             )
             if response.is_redirect:
-                _PENDING_REDIRECTS.remember(request.hooks, chain_origin)
+                _remember_redirect_origin(request, chain_origin)
             return response
 
         exchange = ClientExchange(
@@ -541,25 +522,26 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             method_raw=request.method or "",
             url_full=sanitize_url_full(raw_url),
             host=parsed.hostname or "",
-            port=required_http_port(parsed.scheme, parsed.port),
+            port=parsed.port,
             peer_service=self._peer_service,
             scheme=parsed.scheme,
         )
         with exchange.observe():
             prior = exchange.inject(request.headers) if allow_prop else {}
-
-            response = super().send(
-                request,
-                stream=stream,
-                timeout=timeout,
-                verify=verify,
-                cert=cert,
-                proxies=proxies,
-            )
-            if response.is_redirect:
+            try:
+                response = super().send(
+                    request,
+                    stream=stream,
+                    timeout=timeout,
+                    verify=verify,
+                    cert=cert,
+                    proxies=proxies,
+                )
+            finally:
                 if prior:
                     restore_injected_headers(prior, request.headers)
-                _PENDING_REDIRECTS.remember(request.hooks, chain_origin)
+            if response.is_redirect:
+                _remember_redirect_origin(request, chain_origin)
             _observe_response(exchange, response)
             return response
 

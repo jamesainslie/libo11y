@@ -1206,3 +1206,236 @@ def test_connect_client_stream_closes_distinct_iterator_on_early_close() -> None
             ("iter", True),
         ]
         assert len([s for s in rec.spans() if s.kind is SpanKind.CLIENT]) == 4
+
+
+def test_connect_async_orphan_exports_when_task_created_before_loop_close() -> None:
+    import gc
+    import time
+
+    from connectrpc.request import Headers as ConnectHeaders
+
+    async def _handler(_req: StringValue, _ctx: RPCContext) -> AsyncIterator[StringValue]:
+        yield StringValue(value="one")
+        yield StringValue(value="two")
+
+    with start_recorder(service_name="connect-async-task-before-close") as rec:
+        ic = instrument.server_interceptor(telemetry=rec.telemetry)
+        ctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        loop = asyncio.new_event_loop()
+        stream: AsyncIterator[StringValue] | None = None
+
+        async def _pull_one() -> None:
+            nonlocal stream
+            stream = ic.intercept_server_stream(_handler, StringValue(value="x"), ctx)
+            assert await anext(stream) == StringValue(value="one")
+            # Drop the stream and immediately stop the loop on the same turn so
+            # _schedule_async_orphan creates the task, then loop.close() runs before
+            # the task executes its first step.
+            stream = None
+            gc.collect()
+            loop.call_soon(loop.stop)
+
+        try:
+            task = loop.create_task(_pull_one())
+            loop.run_forever()
+            assert task.done()
+        finally:
+            loop.close()
+        gc.collect()
+
+        deadline = time.monotonic() + 2.0
+        while (
+            len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) < 1
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+        spans = [s for s in rec.spans() if s.kind is SpanKind.SERVER]
+        assert len(spans) == 1
+        assert (spans[0].attributes or {}).get("rpc.response.status_code") == "OK"
+        pts = rec.metric_points("rpc.server.call.duration")
+        assert sum(p["count"] for p in pts) == 1
+
+
+def test_connect_orphan_worker_no_gc_self_deadlock(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gc
+    import threading
+    import time
+
+    from connectrpc.request import Headers as ConnectHeaders
+
+    with start_recorder(service_name="connect-orphan-gc-reentry") as rec:
+        ic = instrument.server_interceptor(telemetry=rec.telemetry)
+        ctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        call = ic._start_call(ctx)  # pyright: ignore[reportPrivateUsage]
+        pending = instrument._PendingAsyncOrphan(call, None, None)  # pyright: ignore[reportPrivateUsage]
+        # Build a reference cycle so cyclic gc.collect() collects pending during Thread().
+        cycle: list[Any] = [pending]
+        cycle.append(cycle)
+        del pending, cycle
+
+        orig_thread = threading.Thread
+        gc_triggered = False
+
+        def _gc_thread(*args: Any, **kwargs: Any) -> threading.Thread:
+            nonlocal gc_triggered
+            if not gc_triggered:
+                gc_triggered = True
+                gc.collect()
+            return orig_thread(*args, **kwargs)
+
+        monkeypatch.setattr(instrument.threading, "Thread", _gc_thread)
+        instrument._reset_orphan_worker_after_fork()  # pyright: ignore[reportPrivateUsage]
+        # Must not deadlock even when cyclic GC re-enters _enqueue_sync_orphan while starting.
+        done = threading.Event()
+
+        def _start() -> None:
+            instrument._ensure_orphan_worker()  # pyright: ignore[reportPrivateUsage]
+            done.set()
+
+        t = orig_thread(target=_start, daemon=True)
+        t.start()
+        assert done.wait(timeout=2.0), "_ensure_orphan_worker deadlocked on cyclic GC re-entry"
+        t.join(timeout=1.0)
+
+        deadline = time.monotonic() + 2.0
+        while (
+            len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) < 1
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 1
+
+
+def test_connect_server_stream_closes_distinct_iter_on_error_and_worker_releases_item() -> None:
+    import gc
+    import time
+    import weakref
+
+    from connectrpc.request import Headers as ConnectHeaders
+
+    closed: list[str] = []
+
+    class _SyncIter:
+        def __init__(self) -> None:
+            self._n = 0
+
+        def __iter__(self) -> _SyncIter:
+            return self
+
+        def __next__(self) -> StringValue:
+            self._n += 1
+            if self._n > 2:
+                raise StopIteration
+            return StringValue(value=f"s{self._n}")
+
+        def close(self) -> None:
+            closed.append("sync-iter")
+
+    class _RaisingSyncIterable:
+        def __iter__(self) -> _SyncIter:
+            return _SyncIter()
+
+        def close(self) -> None:
+            closed.append("sync-iterable")
+            raise RuntimeError("responses close boom")
+
+    class _AsyncIter:
+        def __init__(self) -> None:
+            self._n = 0
+
+        def __aiter__(self) -> _AsyncIter:
+            return self
+
+        async def __anext__(self) -> StringValue:
+            self._n += 1
+            if self._n > 2:
+                raise StopAsyncIteration
+            return StringValue(value=f"a{self._n}")
+
+        async def aclose(self) -> None:
+            closed.append("async-iter")
+
+    class _RaisingAsyncIterable:
+        def __aiter__(self) -> _AsyncIter:
+            return _AsyncIter()
+
+        async def aclose(self) -> None:
+            closed.append("async-iterable")
+            raise RuntimeError("async responses close boom")
+
+    class _WeakTrackableSyncStream:
+        def __init__(self) -> None:
+            self._n = 0
+
+        def __iter__(self) -> _WeakTrackableSyncStream:
+            return self
+
+        def __next__(self) -> StringValue:
+            self._n += 1
+            if self._n > 2:
+                raise StopIteration
+            return StringValue(value="w")
+
+        def close(self) -> None:
+            pass
+
+    def _sync_next(_req: StringValue, _ctx: RPCContext) -> Iterator[StringValue]:
+        return cast(Iterator[StringValue], _RaisingSyncIterable())
+
+    def _async_next(_req: StringValue, _ctx: RPCContext) -> AsyncIterator[StringValue]:
+        return cast(AsyncIterator[StringValue], _RaisingAsyncIterable())
+
+    with start_recorder(service_name="connect-server-distinct-iter") as rec:
+        sync_ic = instrument.sync_server_interceptor(telemetry=rec.telemetry)
+        async_ic = instrument.server_interceptor(telemetry=rec.telemetry)
+
+        sctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        sstream = sync_ic.intercept_server_stream_sync(_sync_next, StringValue(value="x"), sctx)
+        assert next(sstream) == StringValue(value="s1")
+        with pytest.raises(ConnectError) as s_exc:
+            getattr(sstream, "close")()  # noqa: B009
+        assert isinstance(s_exc.value.__cause__, RuntimeError)
+
+        async def _run_async() -> None:
+            actx: RPCContext = RequestContext(
+                method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+            )
+            astream = async_ic.intercept_server_stream(_async_next, StringValue(value="x"), actx)
+            assert await anext(astream) == StringValue(value="a1")
+            with pytest.raises(ConnectError) as a_exc:
+                await getattr(astream, "aclose")()  # noqa: B009
+            assert isinstance(a_exc.value.__cause__, RuntimeError)
+
+        asyncio.run(_run_async())
+
+        assert closed == ["sync-iterable", "sync-iter", "async-iterable", "async-iter"]
+
+        # Verify sync orphan worker releases processed response before blocking on q.get().
+        weak_ref: weakref.ReferenceType[_WeakTrackableSyncStream] | None = None
+
+        def _weak_next(_req: StringValue, _ctx: RPCContext) -> Iterator[StringValue]:
+            nonlocal weak_ref
+            obj = _WeakTrackableSyncStream()
+            weak_ref = weakref.ref(obj)
+            return obj
+
+        wctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        wstream = sync_ic.intercept_server_stream_sync(_weak_next, StringValue(value="w"), wctx)
+        assert next(wstream) == StringValue(value="w")
+        del wstream
+        gc.collect()
+
+        deadline = time.monotonic() + 2.0
+        while weak_ref is not None and weak_ref() is not None and time.monotonic() < deadline:
+            gc.collect()
+            time.sleep(0.01)
+        assert weak_ref is not None and weak_ref() is None

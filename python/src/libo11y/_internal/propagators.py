@@ -124,6 +124,13 @@ class BaggageEgressFilterPropagator(TextMapPropagator):
         return set(self._inner.fields)
 
 
+def egress_cleared_fields(prop: TextMapPropagator) -> frozenset[str]:
+    """Return lowercased carrier fields that BaggageEgressFilterPropagator clears on inject."""
+    if isinstance(prop, BaggageEgressFilterPropagator):
+        return prop._baggage_fields  # pyright: ignore[reportPrivateUsage]
+    return frozenset()
+
+
 @dataclass(frozen=True, slots=True)
 class BuiltPropagator:
     """The propagator the configuration selects and what the effective configuration says of it."""
