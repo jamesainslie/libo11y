@@ -254,12 +254,15 @@ class _Decoder:
         merged: set[str] | None = None,
     ) -> None:
         # Process mapping and nested merge chains iteratively so deeply nested
-        # merges accepted by the scanner cannot overflow Python's call stack.
-        stack: list[tuple[bool, YamlNode | int, set[str] | None]] = [(True, raw, merged)]
+        # merges accepted by the scanner cannot overflow Python's call stack,
+        # while validating each merge member lazily in yaml.v3 order.
+        stack: list[tuple[bool, YamlNode | int, set[str] | None, bool]] = [
+            (True, raw, merged, False)
+        ]
         open_aliases: list[int] = []
         try:
             while stack:
-                is_enter, payload, cur_merged = stack.pop()
+                is_enter, payload, cur_merged, require_map = stack.pop()
                 if not is_enter:
                     aid = int(payload)  # type: ignore[arg-type]
                     self._alias_depth -= 1
@@ -270,6 +273,8 @@ class _Decoder:
 
                 cur_node = payload
                 assert not isinstance(cur_node, int)
+                if require_map and not self._is_map_node(cur_node):
+                    raise YamlSyntaxError("map merge requires map or sequence of maps as the value")
                 self.count()
                 if isinstance(cur_node, AliasNode):
                     aid = id(cur_node)
@@ -278,8 +283,8 @@ class _Decoder:
                     self._expanding.add(aid)
                     self._alias_depth += 1
                     open_aliases.append(aid)
-                    stack.append((False, aid, None))
-                    stack.append((True, self._aliases[aid], cur_merged))
+                    stack.append((False, aid, None, False))
+                    stack.append((True, self._aliases[aid], cur_merged, False))
                     continue
 
                 if self._null_or_wrong_scalar(cur_node):
@@ -311,19 +316,10 @@ class _Decoder:
                     if cur_merged is None:
                         self._collect_string_keys(cur_node, keys)
                     if isinstance(merge_node, SequenceNode):
-                        for item in merge_node.items:
-                            if not self._is_map_node(item):
-                                raise YamlSyntaxError(
-                                    "map merge requires map or sequence of maps as the value"
-                                )
                         for item in reversed(merge_node.items):
-                            stack.append((True, item, keys))
+                            stack.append((True, item, keys, True))
                     else:
-                        if not self._is_map_node(merge_node):
-                            raise YamlSyntaxError(
-                                "map merge requires map or sequence of maps as the value"
-                            )
-                        stack.append((True, merge_node, keys))
+                        stack.append((True, merge_node, keys, True))
         finally:
             while open_aliases:
                 aid = open_aliases.pop()

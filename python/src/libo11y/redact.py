@@ -6,6 +6,7 @@ import builtins
 import dataclasses
 import inspect
 import sys
+import typing
 from collections.abc import Mapping, Sequence
 from enum import IntEnum
 from typing import (
@@ -223,40 +224,75 @@ def _is_unresolved(value: object) -> bool:
     )
 
 
-def _unwrap_type_alias(field_name: str, annotation: object, seen: set[int]) -> object:
-    """Resolve PEP 695 TypeAliasType (including parameterized aliases) with cycle detection."""
-    ann = annotation
-    while True:
-        alias: TypeAliasType | None = None
-        if isinstance(ann, TypeAliasType):
-            alias = ann
-        else:
-            origin: object = get_origin(ann)
-            if isinstance(origin, TypeAliasType):
-                alias = origin
-        if alias is None:
-            return ann
+_NO_DEFAULT: Final[object] = getattr(typing, "NoDefault", object())
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _BoundAnnotation:
+    """Annotation paired with the TypeVar bindings in scope where it appeared."""
+
+    annotation: object
+    env: Mapping[object, _BoundAnnotation]
+
+
+def _extract_field_protection(
+    field_name: str,
+    annotation: object,
+    _env: Mapping[object, _BoundAnnotation] | None = None,
+    _seen: frozenset[int] = frozenset(),
+) -> _Protection:
+    env: Mapping[object, _BoundAnnotation] = {} if _env is None else _env
+
+    # Resolve TypeVar bindings carried from parameterized PEP 695 TypeAliasType applications.
+    if annotation in env:
+        bound = env[annotation]
+        return _extract_field_protection(field_name, bound.annotation, bound.env, _seen)
+
+    # Unwrap PEP 695 TypeAliasType (plain or parameterized) with TypeVar substitution and
+    # per-path cycle detection (so sibling uses of the same alias never false-positive).
+    alias: TypeAliasType | None = None
+    alias_args: tuple[object, ...] = ()
+    if isinstance(annotation, TypeAliasType):
+        alias = annotation
+    else:
+        origin: object = get_origin(annotation)
+        if isinstance(origin, TypeAliasType):
+            alias = origin
+            alias_args = get_args(annotation)
+
+    if alias is not None:
         alias_id = id(alias)
-        if alias_id in seen:
+        if alias_id in _seen:
             raise TypeError(
                 f"cyclic type alias {alias.__name__!r} on field {field_name!r} "
                 "cannot be resolved for redaction tags"
             )
-        seen.add(alias_id)
+        next_seen = _seen | {alias_id}
+        type_params = alias.__type_params__
+        child_env: dict[object, _BoundAnnotation] = {}
+        for idx, tp in enumerate(type_params):
+            if idx < len(alias_args):
+                child_env[tp] = _BoundAnnotation(alias_args[idx], env)
+            else:
+                default: object = getattr(tp, "__default__", _NO_DEFAULT)
+                if default is not _NO_DEFAULT:
+                    child_env[tp] = _BoundAnnotation(default, env)
         try:
-            ann = alias.__value__
+            value = alias.__value__
         except Exception as exc:
             raise TypeError(
                 f"cannot resolve type alias {alias.__name__!r} on field {field_name!r} "
                 "to read its redaction tags"
             ) from exc
+        level = _extract_field_protection(field_name, value, child_env, next_seen)
+        # Validate any extra/unused type arguments so typos or protection tags in them
+        # are never silently discarded.
+        for arg in alias_args:
+            arg_level = _extract_field_protection(field_name, arg, env, next_seen)
+            if arg_level > level:
+                level = arg_level
+        return level
 
-
-def _extract_field_protection(
-    field_name: str, annotation: object, _seen: set[int] | None = None
-) -> _Protection:
-    seen = set[int]() if _seen is None else _seen
-    annotation = _unwrap_type_alias(field_name, annotation, seen)
     if isinstance(annotation, _UnresolvedAlias):
         # An undefined generic: it may be Annotated under another name, so a
         # string argument could be a tag that would otherwise be ignored.
@@ -265,31 +301,52 @@ def _extract_field_protection(
                 f"cannot resolve {annotation.origin.__name__!r} in the annotation of field "
                 f"{field_name!r} to read its redaction tags"
             )
-        return _Protection.PASSTHROUGH
-    if get_origin(annotation) is not Annotated:
-        return _Protection.PASSTHROUGH
-    args = get_args(annotation)
-    level = _Protection.PASSTHROUGH
-    if args:
-        inner_level = _extract_field_protection(field_name, args[0], seen)
-        if inner_level > level:
-            level = inner_level
-    for meta in args[1:]:
-        if _is_unresolved(meta):
-            raise TypeError(
-                f"redaction metadata {meta!r} on field {field_name!r} names something "
-                "that is not defined when the class is defined"
-            )
-        if isinstance(meta, str):
-            mapped = _TAG_MAP.get(meta)
-            if mapped is None:
+        level = _Protection.PASSTHROUGH
+        for arg in annotation.args:
+            arg_level = _extract_field_protection(field_name, arg, env, _seen)
+            if arg_level > level:
+                level = arg_level
+        return level
+
+    origin_val: object = get_origin(annotation)
+    if origin_val is Annotated:
+        args = get_args(annotation)
+        level = _Protection.PASSTHROUGH
+        if args:
+            inner_level = _extract_field_protection(field_name, args[0], env, _seen)
+            if inner_level > level:
+                level = inner_level
+        for meta in args[1:]:
+            if _is_unresolved(meta):
                 raise TypeError(
-                    f"unknown redaction tag {meta!r} on field {field_name!r}; "
-                    f"expected one of: {', '.join(sorted(_TAG_MAP))}"
+                    f"redaction metadata {meta!r} on field {field_name!r} names something "
+                    "that is not defined when the class is defined"
                 )
-            if mapped > level:
-                level = mapped
-    return level
+            if isinstance(meta, str):
+                mapped = _TAG_MAP.get(meta)
+                if mapped is None:
+                    raise TypeError(
+                        f"unknown redaction tag {meta!r} on field {field_name!r}; "
+                        f"expected one of: {', '.join(sorted(_TAG_MAP))}"
+                    )
+                if mapped > level:
+                    level = mapped
+        return level
+
+    # Inspect Union / Optional members and generic container arguments so tags and
+    # typos inside `Annotated[str, SECRET] | None`, `Optional[Tok]`, or
+    # `list[Annotated[str, SECRET]]` are always enforced (strictest wins) and
+    # validated at class definition time rather than silently ignored.
+    generic_args = get_args(annotation)
+    if generic_args:
+        level = _Protection.PASSTHROUGH
+        for arg in generic_args:
+            arg_level = _extract_field_protection(field_name, arg, env, _seen)
+            if arg_level > level:
+                level = arg_level
+        return level
+
+    return _Protection.PASSTHROUGH
 
 
 def _protect(value: object, floor: _Protection, depth: int, active: set[int]) -> object:

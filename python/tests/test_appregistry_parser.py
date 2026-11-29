@@ -178,3 +178,20 @@ def test_deeply_nested_merge_chain_decodes_without_recursion_error() -> None:
     reg = parse_app_registry(doc)
     assert reg.namespace == "shop"
     assert reg.attributes["shop.order.id"].type == "string"
+
+
+def test_merge_sequence_preserves_yaml_v3_diagnostic_order() -> None:
+    # Self-referencing map followed by non-mapping scalar: yaml.v3 decodes each
+    # member in order and hits the self-reference first.
+    self_ref_first = "attributes: &a\n  <<: [*a, scalar]\n"
+    with pytest.raises(AppRegistryParseError) as exc1:
+        parse_app_registry(self_ref_first)
+    assert exc1.value.kind == "syntax"
+    assert "contains itself" in str(exc1.value)
+
+    # Non-mapping scalar followed by self-referencing map: non-mapping error comes first.
+    scalar_first = "attributes: &a\n  <<: [scalar, *a]\n"
+    with pytest.raises(AppRegistryParseError) as exc2:
+        parse_app_registry(scalar_first)
+    assert exc2.value.kind == "syntax"
+    assert "map merge requires" in str(exc2.value)

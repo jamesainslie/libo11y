@@ -19,7 +19,6 @@ Use `with libo11y.setup(service_name=..., environment=Environment.PRODUCTION):` 
 with libo11y.init(
     service_name="checkout",
     environment=Environment.PRODUCTION,
-    env=libo11y.HERMETIC,
     console_enabled=False,
     runtime_metrics=False,
 ) as tel:
@@ -29,10 +28,14 @@ with libo11y.init(
         unit="{order}",
     )
     logger = logging.getLogger("checkout.example")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
     handler = tel.logging_handler()
     logger.addHandler(handler)
     try:
-        with tracer.start_as_current_span("checkout.place", attributes={"order.id": "ord-42"}):
+        with tracer.start_as_current_span(
+            "checkout.place", attributes={"order.id": "ord-42"}
+        ):
             logger.info("order placed", extra={"order.id": "ord-42"})
             orders.add(1, {"payment.method": "card"})
     finally:
@@ -67,5 +70,8 @@ with start_recorder(service_name="checkout") as rec:
 
     rec.assert_conforms()
     rec.assert_correlated()
+    assert [s.name for s in rec.spans()] == ["checkout.place"]
+    assert [r.log_record.body for r in rec.otel_logs()] == ["order placed"]
+    assert sum(p["value"] for p in rec.metric_points("checkout.orders")) == 1
 ```
 <!-- generated:end example:python-test -->
