@@ -434,17 +434,14 @@ public static class O11y
         // 3. LoggerProvider + ILoggerFactory
         LoggerProvider? otelLoggerProvider = null;
         ILogger? otelBridgeLogger = null;
-        Action<int>? logsForceFlush = null;
-        Func<int, bool>? logsShutdown = null;
+        ServiceProvider? logServiceProvider = null;
 
         if (!sdkDisabled)
         {
             var processors = new List<BaseProcessor<LogRecord>> { new PolicyLogRecordProcessor(policy) };
-            SimpleLogRecordExportProcessor? injectedProc = null;
             if (options.LogExporter is not null)
             {
-                injectedProc = new SimpleLogRecordExportProcessor(options.LogExporter);
-                processors.Add(injectedProc);
+                processors.Add(new SimpleLogRecordExportProcessor(options.LogExporter));
             }
 
             Uri? otlpEndpoint = null;
@@ -470,9 +467,10 @@ public static class O11y
                 processors.Add(lp);
             }
 
-            var bridgeFactory = Microsoft.Extensions.Logging.LoggerFactory.Create(builder =>
+            var logServices = new ServiceCollection();
+            ConfigureSdkEnvironment(logServices);
+            logServices.AddLogging(builder =>
             {
-                ConfigureSdkEnvironment(builder.Services);
                 builder.SetMinimumLevel(LogLevel.Trace);
                 builder.AddOpenTelemetry(o =>
                 {
@@ -508,17 +506,10 @@ public static class O11y
                     }
                 });
             });
-            Own(bridgeFactory);
-            otelBridgeLogger = bridgeFactory.CreateLogger("libo11y");
-            logsForceFlush = ms =>
-            {
-                foreach (var p in processors) p.ForceFlush(ms);
-            };
-            logsShutdown = ms =>
-            {
-                bridgeFactory.Dispose();
-                return true;
-            };
+            logServiceProvider = logServices.BuildServiceProvider();
+            rollback.Push(logServiceProvider);
+            otelLoggerProvider = logServiceProvider.GetRequiredService<LoggerProvider>();
+            otelBridgeLogger = logServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("libo11y");
         }
 
         var router = new O11yLogRouter(
@@ -569,8 +560,7 @@ public static class O11y
             tracerProvider: tracerProvider,
             meterProvider: meterProvider,
             loggerProvider: otelLoggerProvider,
-            logsForceFlush: logsForceFlush,
-            logsShutdown: logsShutdown,
+            logServices: logServiceProvider,
             loggerFactory: loggerFactory,
             logRouter: router,
             propagator: propagator,

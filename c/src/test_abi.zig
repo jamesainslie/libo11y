@@ -28,6 +28,7 @@ extern "c" fn o11y__runtime_release_net_signals() void;
 extern "c" fn o11y__detach_observables(provider: ?*const anyopaque) ?*anyopaque;
 extern "c" fn o11y__free_observables(list: ?*anyopaque) void;
 extern "c" fn o11y__process_instance_id(out_buf: ?*[o11y.identity.uuid_text_len]u8) void;
+extern "c" fn o11y__replacer_ctx() ?*anyopaque;
 
 // =========================================================================
 // Internal Handle Wrappers
@@ -132,7 +133,7 @@ fn startRecorder(opts: c.TestOptions, diag_out: ?*c.Diagnostic) (o11y.SetupError
 
     const attr_replacer: ?o11y.AttrReplacer = if (opts.attr_replacer_fn) |f| blk: {
         const tr = try arena.create(abi.AttrReplacerTrampoline);
-        tr.* = .{ .func = f, .userdata = opts.attr_replacer_userdata };
+        tr.* = .{ .func = f, .userdata = opts.attr_replacer_userdata, .get_ctx = o11y__replacer_ctx };
         break :blk .{ .ptr = tr, .replace = abi.AttrReplacerTrampoline.replace };
     } else null;
 

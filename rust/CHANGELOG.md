@@ -176,8 +176,10 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   and normalize canonical `http.request.method` values.
 - `libo11y-sqlx`: port Go #173 fail-closed SQL sanitization (omitting
   `db.query.text` on ambiguous backslash quotes and MySQL/MariaDB versioned
-  comments), alias-before-comma multi-table detection, and SQLite `[bracket]`
-  identifiers; record canceled and panicking query futures and panicking result
+  comments), alias-before-comma multi-table detection, SQLite `[bracket]`
+  identifiers, multi-table/derived-source/table-function `DELETE`/`MERGE USING`,
+  MySQL/SQLite index hints, `TABLESAMPLE`, and SQLite sanitized double-quoted
+  aliases; record canceled and panicking query futures and panicking result
   streams as failed spans/metrics, fall back to `db.system.name` when both
   operation and collection are empty (matching Go), handle `Dialect::Other` in
   `collapse_in_lists`, and document SQL sanitizer limits, SQLx statement
@@ -186,10 +188,16 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   local `Builder::build()` SDK never clears an active global SDK's guard; shut
   down injected exporters, metric sinks, and span processors exactly once when
   `Builder::build()` or `Builder::setup()` fails early, replaces a component,
-  or drops an unused builder, running each teardown hook independently with
-  panic recovery and a bounded wait; and shut down each signal independently in
-  `Sdk::abandon` when setup fails after construction (such as a rejected
-  startup canary).
+  drops an unused builder, or unwinds from a panicking user callback (error
+  handler, metric view, `EnvLookup`, or `SpanProcessor::set_resource`), running
+  each teardown hook independently with panic recovery and a bounded wait
+  (leaking rather than running inline any hook whose worker thread cannot be
+  spawned); isolate injected and batch span processors independently during
+  both explicit SDK shutdown/flush and `Sdk::abandon` so a panicking or blocked
+  custom span processor cannot prevent buffered spans from flushing and the
+  batch exporter from shutting down; and memoize per-instrument user metric
+  view matches so the catch-all cardinality view invokes user `with_view`
+  closures once per instrument.
 - `libo11y-cli` and `libo11y`: handle non-UTF-8 OS arguments without panicking
   and preserve raw OS path bytes on Unix, normalize uncommon OS read errors,
   verify all 46 `conformance/appregistry` `.want` outputs (including exact

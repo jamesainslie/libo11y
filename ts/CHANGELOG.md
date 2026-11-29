@@ -44,10 +44,17 @@ adhere to [Semantic Versioning](https://semver.org/).
   including web `./internal` and `./portable`, webext `./internal`,
   rum `./core` and `./internal`, react-native `./env` and `./internal`,
   and rum-react-native `./internal`.
+- `@libo11y/core` exports `baselineOf`, `sinceBaseline` and
+  `MetricBaseline`, the cumulative consent boundary that `@libo11y/web`
+  and gated injected metric readers share, and adds `ExemplarStore.clear()`
+  to clear buffered exemplars on consent revocation.
 - `@libo11y/web` exports the `OtlpSignal` type used by the web extension
-  messaging protocol. `@libo11y/core/testing` exports the types used by its
-  test platform and exemplar store, and `@libo11y/react-native/expo`
-  exports its referenced option types.
+  messaging protocol, and `PersistentQueue.claim()` adds an optional
+  `match` predicate applied atomically inside the claim transaction.
+  `@libo11y/rum` `RetentionBuffer.flush()` adds an optional `allowed`
+  guard. `@libo11y/core/testing` exports the types used by its test
+  platform and exemplar store, and `@libo11y/react-native/expo` exports
+  its referenced option types.
 
 ### Changed
 
@@ -285,16 +292,38 @@ adhere to [Semantic Versioning](https://semver.org/).
 - `@libo11y/rum` and `@libo11y/rum-replay`: holding exporters invalidate
   all queued direct and promotion jobs on revoke/close and stay serialized
   across export timeouts; historical `remote.find()` lookups stay separate
-  from live config and ETag and cache saves merge cross-tab pinned
-  documents; `@libo11y/rum/webext` passes the consent gate to
-  `createExporterSet`; retention flushes release unmatched leases before
-  network sends so overlapping session promotions deliver their own
-  batches; view summaries pin their originating session's config version;
-  replay erases `libo11y.rum.replay.seq` via `RumCollector.clear()` on
-  denied start, pending-to-revoke and `OTEL_SDK_DISABLED=true`, checks
-  uploader generation and session eligibility inside the Web Lock before
-  writing storage, and enforces one unified `maxQueue` cap across waiting,
-  compressing, pending and active segments.
+  from live config and ETag, `pin()` writes only the shared pin list
+  without overwriting a newer cached document or ETag, and refreshes keep
+  shared pin order verbatim; a resumed session whose recorded
+  `configVersion` is unavailable falls back to the newest available cached
+  document until its own arrives (keeping code defaults for unversioned
+  sessions and keeping replay off until the exact document resolves);
+  `@libo11y/rum/webext` passes the consent gate to `createExporterSet` and
+  memoizes `setupRumExtension` `shutdown()`; retention flushes are fenced
+  to their starting grant generation and `clear()` epoch and pass the
+  eligibility filter directly into atomic `PersistentQueue.claim()` so
+  concurrent session promotions never starve each other; view summaries
+  pin their originating session's config version; replay erases
+  `libo11y.rum.replay.seq` via `RumCollector.clear()` on denied start,
+  pending-to-revoke and `OTEL_SDK_DISABLED=true` without touching host
+  page `localStorage` in extension content scripts, checks uploader
+  generation and session eligibility inside the Web Lock before writing
+  storage and before every upload attempt (including retries), and
+  enforces one unified `maxQueue` cap across waiting, compressing, pending
+  and active segments.
+- `@libo11y/core`, `@libo11y/server` and `@libo11y/webext`: `ExemplarStore`
+  clears buffered exemplar samples whenever `platform.gate` closes on
+  consent revocation; `RedactingLogRecordProcessor.onEmit` defaults
+  omitted `record.body` to `""` on direct `LoggerProvider` emissions,
+  matching Go; `buildResource` trims `service.version` and
+  `service.instance.id` and triggers fallback when `resourceAttributes`
+  overrides `service.version` to blank, matching Go's `resource.go`;
+  `instrumentServe` `routeOnly` returns `undefined` for slashless route
+  templates so spans are named by normalized method alone without
+  `http.route`, matching Go's `o11yhttp`; and the `@libo11y/webext` worker
+  captures `grantEpoch` before awaiting `refreshConsent()` so forwarded
+  batches paused during consent refresh cannot survive a revoke and queue
+  under a later grant.
 
 ## [0.4.0] - 2026-11-27
 

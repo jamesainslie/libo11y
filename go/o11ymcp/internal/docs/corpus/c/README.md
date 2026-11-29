@@ -15,7 +15,9 @@ CA and mutual TLS). They depend on libc and pthreads and on nothing else.
 ## Requirements
 
 - To use a prebuilt release: a C11 compiler (`gcc` or `clang`) and a POSIX
-  libc. On Linux, link `-lpthread -lm`.
+  libc. The prebuilt `linux-x86_64` archive targets the baseline `x86_64` CPU
+  (SSE2, no AVX required) and glibc `2.28` or newer. On Linux, link
+  `-lpthread -lm`.
 - To build from source: Zig `0.17.1`.
 
 ## Building and installing
@@ -164,7 +166,8 @@ The variables honoured are `OTEL_SDK_DISABLED`, `OTEL_PROPAGATORS`,
 `OTEL_{TRACES,METRICS,LOGS}_EXPORTER`, `OTEL_EXPORTER_OTLP_*` (protocol,
 endpoint, headers, timeout, compression, the TLS certificate variables and
 metrics temporality, each with its per-signal form), `OTEL_TRACES_SAMPLER`
-with `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_*`,
+with `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`,
+`OTEL_ATTRIBUTE_*`, `OTEL_SPAN_*`, `OTEL_LOGRECORD_*`, `OTEL_BSP_*`,
 `OTEL_BLRP_*` and `OTEL_METRIC_EXPORT_*`. An exporter other than `otlp` or
 `none`, such as `prometheus`, fails setup with `O11Y_ERR_EXPORTER`, an
 unknown protocol fails with `O11Y_ERR_UNSUPPORTED_PROTOCOL`, and an unknown

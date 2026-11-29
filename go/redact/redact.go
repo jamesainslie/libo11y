@@ -42,6 +42,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -499,12 +500,71 @@ type mapEntry struct {
 	valOrder string
 }
 
-// protectedOrderKey renders an already-protected slog.Value using appendJSON
-// (preserving empty groups, matching MarshalJSON) so map entries that tie on
-// key text and type name sort identically across runs without consulting raw
-// secret fields.
+// protectedOrderKey builds a recursive, type-aware ordering key from an
+// already-protected slog.Value so map entries that tie on key text, key type,
+// and even JSON encoding (such as int(1000000) and float64(1000000), which
+// hash differently under PIIHash) sort identically across runs without
+// consulting raw secret fields.
 func protectedOrderKey(v slog.Value) string {
-	return string(appendJSON(nil, v))
+	var b strings.Builder
+	writeProtectedOrderKey(&b, v)
+	return b.String()
+}
+
+func writeProtectedOrderKey(b *strings.Builder, v slog.Value) {
+	v = v.Resolve()
+	b.WriteString(v.Kind().String())
+	b.WriteByte(':')
+	switch v.Kind() {
+	case slog.KindGroup:
+		b.WriteByte('{')
+		for i, a := range v.Group() {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Quote(a.Key))
+			b.WriteByte('=')
+			writeProtectedOrderKey(b, a.Value)
+		}
+		b.WriteByte('}')
+	case slog.KindString:
+		b.WriteString(strconv.Quote(v.String()))
+	case slog.KindInt64:
+		b.WriteString(strconv.FormatInt(v.Int64(), 10))
+	case slog.KindUint64:
+		b.WriteString(strconv.FormatUint(v.Uint64(), 10))
+	case slog.KindFloat64:
+		f := v.Float64()
+		if math.IsNaN(f) {
+			b.WriteString("NaN")
+		} else {
+			b.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+			b.WriteByte('/')
+			b.WriteString(strconv.FormatUint(math.Float64bits(f), 16))
+		}
+	case slog.KindBool:
+		b.WriteString(strconv.FormatBool(v.Bool()))
+	case slog.KindDuration:
+		b.WriteString(strconv.FormatInt(v.Duration().Nanoseconds(), 10))
+	case slog.KindTime:
+		t := v.Time()
+		_, offset := t.Zone()
+		b.WriteString(strconv.FormatInt(t.Unix(), 10))
+		b.WriteByte('.')
+		b.WriteString(strconv.Itoa(t.Nanosecond()))
+		b.WriteByte('/')
+		b.WriteString(strconv.Itoa(offset))
+		b.WriteByte('/')
+		b.WriteString(strconv.Quote(t.Location().String()))
+	case slog.KindAny:
+		b.WriteString(strconv.Quote(fmt.Sprintf("%T", v.Any())))
+		b.WriteByte('=')
+		b.Write(appendJSON(nil, v))
+		b.WriteByte('/')
+		b.WriteString(strconv.Quote(v.String()))
+	default:
+		b.Write(appendJSON(nil, v))
+	}
 }
 
 // renderMapKey renders a map key safely. A key whose dynamic type may carry

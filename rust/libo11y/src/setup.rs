@@ -98,7 +98,7 @@ pub(crate) fn setup(settings: Settings) -> Result<Sdk, Error> {
             follow_tracing_default(std::sync::Arc::clone(&sdk.0.parts));
         }
         sdk.0.global.store(true, Ordering::Release);
-        opentelemetry::global::set_tracer_provider(sdk.0.tracer_provider.clone());
+        opentelemetry::global::set_tracer_provider(sdk.0.tracer_provider.provider().clone());
         opentelemetry::global::set_meter_provider(sdk.0.meter_provider.clone());
         opentelemetry::global::set_text_map_propagator(sdk.0.propagator.clone());
         guard.keep = true;

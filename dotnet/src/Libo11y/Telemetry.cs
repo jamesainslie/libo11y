@@ -19,8 +19,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     private readonly TracerProvider? _tracerProvider;
     private readonly MeterProvider? _meterProvider;
     private readonly LoggerProvider? _loggerProvider;
-    private readonly Action<int>? _logsForceFlush;
-    private readonly Func<int, bool>? _logsShutdown;
+    private readonly IDisposable? _logServices;
     private readonly ILoggerFactory _loggerFactory;
     private readonly O11yLogRouter _logRouter;
     private readonly Dictionary<string, string> _effectiveConfig;
@@ -44,8 +43,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         TracerProvider? tracerProvider,
         MeterProvider? meterProvider,
         LoggerProvider? loggerProvider,
-        Action<int>? logsForceFlush,
-        Func<int, bool>? logsShutdown,
+        IDisposable? logServices,
         ILoggerFactory loggerFactory,
         O11yLogRouter logRouter,
         TextMapPropagator propagator,
@@ -60,8 +58,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         _tracerProvider = tracerProvider;
         _meterProvider = meterProvider;
         _loggerProvider = loggerProvider;
-        _logsForceFlush = logsForceFlush;
-        _logsShutdown = logsShutdown;
+        _logServices = logServices;
         _loggerFactory = loggerFactory;
         _logRouter = logRouter;
         Propagator = propagator;
@@ -113,13 +110,23 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
 
     public bool ForceFlush(TimeSpan? timeout = null)
     {
-        int ms = (int)(timeout ?? ShutdownTimeout).TotalMilliseconds;
-        bool ok = true;
-        if (_loggerProvider is not null) ok &= _loggerProvider.ForceFlush(ms);
-        else _logsForceFlush?.Invoke(ms);
-        if (_meterProvider is not null) ok &= _meterProvider.ForceFlush(ms);
-        if (_tracerProvider is not null) ok &= _tracerProvider.ForceFlush(ms);
-        return ok;
+        var budget = NormalizeShutdownTimeout(timeout ?? ShutdownTimeout);
+        long started = Stopwatch.GetTimestamp();
+        Task<bool> FlushSignal(Func<int, bool>? flush)
+        {
+            if (flush is null) return Task.FromResult(true);
+            return RunSignal(() =>
+            {
+                try { return flush(RemainingSdkMilliseconds(budget, started)); }
+                catch { return false; }
+            });
+        }
+
+        var traces = FlushSignal(_tracerProvider is null ? null : _tracerProvider.ForceFlush);
+        var metrics = FlushSignal(_meterProvider is null ? null : _meterProvider.ForceFlush);
+        var logs = FlushSignal(_loggerProvider is null ? null : _loggerProvider.ForceFlush);
+        var results = Task.WhenAll(traces, metrics, logs);
+        return results.Wait(RemainingShutdownBudget(budget, started)) && results.Result.All(success => success);
     }
 
     /// <summary>
@@ -157,6 +164,16 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
     }
 
+    private static int RemainingSdkMilliseconds(TimeSpan timeout, long started)
+    {
+        var remaining = RemainingShutdownBudget(timeout, started);
+        return remaining == Timeout.InfiniteTimeSpan ? Timeout.Infinite : (int)Math.Ceiling(remaining.TotalMilliseconds);
+    }
+
+    // SDK flush and shutdown are synchronous and may call a blocking exporter.
+    private static Task<T> RunSignal<T>(Func<T> operation) => Task.Factory.StartNew(operation, CancellationToken.None,
+        TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+
     private async Task<ShutdownReport> RunShutdownAsync(TimeSpan timeout, IDisposable[] disposables)
     {
         long started = Stopwatch.GetTimestamp();
@@ -166,16 +183,11 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
             if (action is null && provider is null && loggerFactory is null)
                 return Task.FromResult<Exception?>(null);
 
-            // Exporter shutdown is synchronous and user code may block.
-            return Task.Factory.StartNew<Exception?>(() =>
+            return RunSignal<Exception?>(() =>
             {
                 try
                 {
-                    var remaining = RemainingShutdownBudget(timeout, started);
-                    int ms = remaining == Timeout.InfiniteTimeSpan
-                        ? Timeout.Infinite
-                        : (int)Math.Ceiling(remaining.TotalMilliseconds);
-                    return action?.Invoke(ms) == false
+                    return action?.Invoke(RemainingSdkMilliseconds(timeout, started)) == false
                         ? new ExporterException($"o11y: {name} shutdown timed out or failed")
                         : null;
                 }
@@ -188,11 +200,11 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
                     DisposeQuietly(loggerFactory);
                     DisposeQuietly(provider);
                 }
-            }, CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+            });
         }
 
-        var logsTask = ShutdownSignal("logs", _loggerProvider is not null ? _loggerProvider.Shutdown : _logsShutdown,
-            _loggerProvider, _loggerFactory);
+        var logsTask = ShutdownSignal("logs", _loggerProvider is null ? null : _loggerProvider.Shutdown,
+            _logServices, _loggerFactory);
         var metricsTask = ShutdownSignal("metrics", _meterProvider is null ? null : _meterProvider.Shutdown, _meterProvider);
         var tracesTask = ShutdownSignal("traces", _tracerProvider is null ? null : _tracerProvider.Shutdown, _tracerProvider);
 

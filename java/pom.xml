@@ -7,7 +7,7 @@
 
     <groupId>ing.o11y</groupId>
     <artifactId>libo11y-parent</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
     <packaging>pom</packaging>
 
     <name>libo11y Java</name>
@@ -49,7 +49,7 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <!-- Reproducible archives: every jar entry carries this timestamp.
              It moves to the release date in a release commit. -->
-        <project.build.outputTimestamp>2026-11-28T00:00:00Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2026-11-29T00:00:00Z</project.build.outputTimestamp>
         <maven.compiler.release>21</maven.compiler.release>
         <spring-boot.version>4.2.0</spring-boot.version>
         <!-- The OpenTelemetry, Micrometer and Micrometer Tracing lines libo11y is built and

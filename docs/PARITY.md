@@ -49,7 +49,7 @@ OpenTelemetry Ruby (`opentelemetry-sdk`, `opentelemetry-metrics-sdk`,
 by row. .NET (`dotnet/`, `dotnet/v0.1.0`)
 targets .NET 10 over `OpenTelemetry` 1.21.0 (`Activity`, `Meter`, `ILogger`),
 shipping `Libo11y.Spec`, `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db`,
-`Libo11y.Testing`, and `Libo11y.Cli`. Java (`java/`, `java/v0.1.0`) targets
+`Libo11y.Testing`, and `Libo11y.Cli`. Java (`java/`, `java/v0.2.0`) targets
 Java 21+ over OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer
 Tracing 1.8.0 and Spring Boot 4.2.0, shipping `libo11y-bom`, `libo11y-spec`,
 `libo11y`, `libo11y-micrometer`, `libo11y-spring-boot-starter`,
@@ -287,7 +287,7 @@ a deliberately different form or leave a gap.
 
 ## Java status
 
-The Java columns describe the `libo11y-*` Maven artifacts (`java/v0.1.0`) on
+The Java columns describe the `libo11y-*` Maven artifacts (`java/v0.2.0`) on
 Java 21 and later, built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0,
 Micrometer Tracing 1.8.0 and Spring Boot 4.2.0. The rows are the capabilities
 of the matrix above, in the same order.
@@ -377,37 +377,63 @@ or Spring Boot shape a deliberately different form or leave a gap.
 These are places where a release breaks a rule of the design contract.
 Each one is a defect to fix, not a decision.
 
-`ts/v0.4.0` has these known defects in its released packages (`core`,
-`server`, `web`, `webext`, `spec` and `test`). The TypeScript council
-reviews found them on 2026-11-28, and the next TypeScript release
-(`ts/v0.5.0`) fixes them; [`ts/CHANGELOG.md`](../ts/CHANGELOG.md)
-describes each fix under `Unreleased`.
+`ts/v0.4.0` has these known defects across its thirteen released packages
+(`spec`, `core`, `server`, `test`, `web`, `webext`, `rum`, `rum-react`,
+`rum-tanstack-router`, `rum-connect`, `rum-replay`, `react-native` and
+`sourcemaps`). The TypeScript council reviews found them on 2026-11-28 and
+2026-11-29, and the next TypeScript release (`ts/v0.5.0`) fixes them;
+[`ts/CHANGELOG.md`](../ts/CHANGELOG.md) describes each fix under
+`Unreleased`.
 
 - Consent revocation did not invalidate the active grant epoch on spans,
-  in-flight fetch/XHR duration metrics, injected span/log exporters,
-  cumulative metrics or in-flight delivery retries; a denied start did not
-  clear an existing offline queue, and `delivery.clear()` waited on
-  in-flight network sends before clearing durable storage.
+  in-flight fetch/XHR duration metrics and propagation headers (browser
+  and React Native), injected span/log exporters and metric readers,
+  buffered exemplars, cumulative metrics, in-flight delivery retries or
+  extension worker batch acceptance; a denied start did not clear an
+  existing offline queue, and `delivery.clear()` waited on in-flight
+  network sends before clearing durable storage.
 - `OTEL_SDK_DISABLED=true` did not install a no-op tracer provider, did
   not shut down discarded injected exporters/processors, and still allowed
   platform retry-queue drains and webext worker batch acceptance.
-- `shutdown({ timeoutMillis })` did not bound web/webext delivery drains
-  or lease rescheduling by the caller's deadline, and a failed `setupWith`
-  could flush buffered records or wait on hung exporters.
+- `shutdown({ timeoutMillis })` did not bound web/webext/React Native
+  delivery drains or lease rescheduling by the caller's deadline, and a
+  failed `setupWith` could flush buffered records or wait on hung
+  exporters.
 - Log sensitivity could expand an `Error` under a classified key into
-  `exception.*`, `attrReplacer` could add top-level `trace_id`/`span_id`,
-  an injected `logProcessor` disabled the platform OTLP log exporter,
+  `exception.*`, `attrReplacer` could add top-level `trace_id`/`span_id`
+  or drop `event.name`, direct `LoggerProvider` records omitted default
+  `severityNumber`, `severityText` and empty-string `body`, an injected
+  `logProcessor` disabled the platform OTLP log exporter,
   `WideRecord.max(NaN)` overwrote finite maxima, and `assertCorrelated`
   did not check `span_id`.
 - `instrumentServe` sent an all-zero `Server-Timing` traceparent on
-  invalid span contexts, server `instrumentFetch` did not redact
-  presigned-URL signature query keys, browser fetch/XHR instrumentation
-  could fail requests on telemetry errors, and `@libo11y/webext` did not
-  remove traced `onMessage` listeners on shutdown.
-- Compiled app registries were not validated at setup, exemplar series did
-  not preserve attribute value types or renamed metric views, integer
+  invalid span contexts and did not normalize method prefixes or slashless
+  route templates to match Go's `o11yhttp`; server `instrumentFetch` did
+  not redact presigned-URL signature query keys; browser fetch/XHR
+  instrumentation could fail requests on telemetry errors; and
+  `@libo11y/webext` did not remove traced `onMessage` listeners on
+  shutdown.
+- Compiled app registries were not validated at setup, `buildResource` did
+  not fall back on blank `service.version` overrides or whitespace-only
+  `service.version`/`service.instance.id`, exemplar series did not
+  preserve attribute value types or renamed metric views, integer
   `OTEL_*` variables accepted trailing junk, and OTLP endpoint/protocol
   precedence and strict `http/json` validation diverged from the contract.
+- `@libo11y/rum`: holding exporters could export pre-revoke batches under
+  a later grant or overlap across timeouts; retention flushes could hand
+  pre-revoke batches to delivery after revoke+regrant or starve concurrent
+  sessions' flushes; `@libo11y/rum/webext` metrics ignored the consent
+  gate and `setupRumExtension` did not memoize `shutdown()`; remote config
+  lookups could mutate live state on misses, overwrite shared docs/pin
+  order across tabs, or fall back to code defaults instead of the newest
+  cached document when a resumed session's version was missing.
+- `@libo11y/rum-replay`: segment numbers could be allocated after a revoke
+  or fail to clear across tabs, retries did not re-check session
+  eligibility, `maxQueue` was not unified across pre-compression and
+  compressed segments, and `replay().clear()` touched host-page storage in
+  extension content scripts.
+- `@libo11y/sourcemaps`: `--delete` could delete a symlink-shared source
+  map whose upload for another script had failed.
 
 `dotnet/v0.1.0` has these known defects. The first council review found
 them on 2026-11-28, and the next .NET release fixes them.
@@ -437,14 +463,9 @@ them on 2026-11-28, and the next .NET release fixes them.
   from libo11y's own instrumentation.
 - The `o11y.config.*` keys differ from the registered ones.
 
-`java/v0.1.0` has this known defect. It is tracked in
-[#184](https://github.com/libo11y/libo11y/issues/184) and is being fixed
-for the next Java release.
-
-- The container detector reads the container ID from `/proc/self/cgroup`
-  only. On a cgroup v2 host it reports no `container.id`, and on a host that
-  is not a container it can report a short wrong value, such as `3` taken from
-  a systemd session scope name.
+`java/v0.1.0` had several, including cgroup v2 container ID detection
+([#184](https://github.com/libo11y/libo11y/issues/184)), which `java/v0.2.0`
+fixed. [`java/CHANGELOG.md`](../java/CHANGELOG.md) lists them.
 
 `ruby/v0.1.0` had several, which the first review of the Ruby implementation
 found and `ruby/v0.2.0` fixed. [`ruby/CHANGELOG.md`](../ruby/CHANGELOG.md)

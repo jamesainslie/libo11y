@@ -52,9 +52,7 @@ const durationFromTimeoutMs = abi.durationFromTimeoutMs;
 const WalkState = abi.WalkState;
 const composite_walk_budget = abi.composite_walk_budget;
 const convertLogValueStrict = abi.convertLogValueStrict;
-const convertLogAttrs = abi.convertLogAttrs;
 const captureRecordValue = abi.captureRecordValue;
-const recordEntriesToLogAttrs = abi.recordEntriesToLogAttrs;
 const piiKeyLessThan = abi.piiKeyLessThan;
 const ConsoleWriterTrampoline = abi.ConsoleWriterTrampoline;
 const AttrReplacerTrampoline = abi.AttrReplacerTrampoline;
@@ -156,6 +154,10 @@ export fn o11y__process_instance_id(out_buf: ?*[o11y.identity.uuid_text_len]u8) 
 export fn o11y__free_observables(list: ?*anyopaque) void {
     const head: ?*ObsTrampoline = if (list) |p| @ptrCast(@alignCast(p)) else null;
     freeObservableCallbacks(head);
+}
+
+export fn o11y__replacer_ctx() ?*anyopaque {
+    return abi.getLocalReplacerCtx();
 }
 
 // =========================================================================
@@ -1193,7 +1195,15 @@ export fn o11y_log(
     const h = sdk orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const converted = convertLogAttrs(arena_state.allocator(), &h.telemetry.policy, attrs, attrs_len) catch return;
+    const arena = arena_state.allocator();
+    const track_replacer = h.telemetry.log_pipeline.attr_replacer != null and h.telemetry.policy.pii_mode == .hash;
+    var rctx: abi.ReplacerContext = .{ .policy = &h.telemetry.policy, .arena = arena, .dedupe_top_level = false };
+    const rctx_ptr: ?*abi.ReplacerContext = if (track_replacer) &rctx else null;
+    const converted = abi.convertLogAttrsWithReplacer(arena, &h.telemetry.policy, attrs, attrs_len, rctx_ptr) catch return;
+    const prev_rctx = if (track_replacer) abi.swapLocalReplacerCtx(&rctx) else null;
+    defer if (track_replacer) {
+        _ = abi.swapLocalReplacerCtx(prev_rctx);
+    };
     h.telemetry.log_pipeline.emit(toZigLevel(level), unwrapCtx(ctx), rt.cStrOrEmpty(message), converted);
 }
 
@@ -1207,7 +1217,15 @@ export fn o11y_event(
     const h = sdk orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const converted = convertLogAttrs(arena_state.allocator(), &h.telemetry.policy, attrs, attrs_len) catch return;
+    const arena = arena_state.allocator();
+    const track_replacer = h.telemetry.log_pipeline.attr_replacer != null and h.telemetry.policy.pii_mode == .hash;
+    var rctx: abi.ReplacerContext = .{ .policy = &h.telemetry.policy, .arena = arena, .dedupe_top_level = true };
+    const rctx_ptr: ?*abi.ReplacerContext = if (track_replacer) &rctx else null;
+    const converted = abi.convertLogAttrsWithReplacer(arena, &h.telemetry.policy, attrs, attrs_len, rctx_ptr) catch return;
+    const prev_rctx = if (track_replacer) abi.swapLocalReplacerCtx(&rctx) else null;
+    defer if (track_replacer) {
+        _ = abi.swapLocalReplacerCtx(prev_rctx);
+    };
     h.telemetry.event(unwrapCtx(ctx), rt.cStrOrEmpty(event_name), @as([]const o11y.LogAttribute, converted));
 }
 
@@ -1254,8 +1272,10 @@ export fn o11y_record_set_attrs(rec: ?*RecordHandle, attrs: ?[*]const c.LogAttr,
     for (ptr[0..attrs_len]) |src| {
         const key = rt.cStrOrEmpty(src.key);
         if (key.len == 0) continue;
-        var walk: WalkState = .{ .remaining = 2 * o11y.pii.walk_budget };
-        const val = (captureRecordValue(arena, src.value, 0, &walk) catch continue) orelse continue;
+        var total_remaining: usize = abi.record_capture_total_budget;
+        var branch_remaining: usize = abi.record_capture_branch_budget;
+        var walk: WalkState = .{ .remaining = 0 };
+        const val = captureRecordValue(arena, src.value, 0, &total_remaining, &branch_remaining, &walk) catch continue;
         recordSetLocked(h, key, val);
     }
 }
@@ -1323,20 +1343,32 @@ export fn o11y_record_emit_event(
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const extra = convertLogAttrs(arena, &sh.telemetry.policy, extra_attrs, extra_attrs_len) catch return;
+    const track_replacer = sh.telemetry.log_pipeline.attr_replacer != null and sh.telemetry.policy.pii_mode == .hash;
+    var rctx: abi.ReplacerContext = .{ .policy = &sh.telemetry.policy, .arena = arena, .dedupe_top_level = true };
+    const rctx_ptr: ?*abi.ReplacerContext = if (track_replacer) &rctx else null;
     const zctx = unwrapCtx(ctx);
     const name = rt.cStrOrEmpty(event_name);
     if (rec) |h| {
         const snap = blk: {
             h.mutex.lock();
             defer h.mutex.unlock();
-            break :blk recordEntriesToLogAttrs(arena, &sh.telemetry.policy, h.entries.items) catch return;
+            break :blk abi.recordEntriesToLogAttrsWithReplacer(arena, &sh.telemetry.policy, h.entries.items, rctx_ptr) catch return;
         };
+        const extra = abi.convertLogAttrsWithReplacer(arena, &sh.telemetry.policy, extra_attrs, extra_attrs_len, rctx_ptr) catch return;
         const combined = arena.alloc(o11y.LogAttribute, snap.len + extra.len) catch return;
         @memcpy(combined[0..snap.len], snap);
         @memcpy(combined[snap.len..], extra);
+        const prev_rctx = if (track_replacer) abi.swapLocalReplacerCtx(&rctx) else null;
+        defer if (track_replacer) {
+            _ = abi.swapLocalReplacerCtx(prev_rctx);
+        };
         sh.telemetry.event(zctx, name, @as([]const o11y.LogAttribute, combined));
     } else {
+        const extra = abi.convertLogAttrsWithReplacer(arena, &sh.telemetry.policy, extra_attrs, extra_attrs_len, rctx_ptr) catch return;
+        const prev_rctx = if (track_replacer) abi.swapLocalReplacerCtx(&rctx) else null;
+        defer if (track_replacer) {
+            _ = abi.swapLocalReplacerCtx(prev_rctx);
+        };
         sh.telemetry.event(zctx, name, @as([]const o11y.LogAttribute, extra));
     }
 }

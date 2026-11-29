@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-11-28
+## [0.2.0] - 2026-11-29
 
 ### Added
 
@@ -13,7 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `O11Y_VERSION`, `O11Y_VERSION_MAJOR`, `O11Y_VERSION_MINOR`, and `O11Y_VERSION_PATCH` version macros in `o11y/o11y.h`, checked against `c/build.zig.zon`.
 - `o11y_options_t.propagators` and `o11y_test_options_t.propagators` (`o11y_propagator_t`, `O11Y_PROPAGATOR_TRACE_CONTEXT`, `O11Y_PROPAGATOR_BAGGAGE`, and `O11Y_PROPAGATOR_CUSTOM`), `OTEL_PROPAGATORS` parsing, `O11Y_ERR_UNSUPPORTED_PROPAGATOR`, and per-SDK `baggage_egress_allow_userdata`.
 - `o11y_attr_replacement_t` with `o11y_attr_replacement_set_key` and `o11y_attr_replacement_set_value` for safe deep-copied key and typed-value replacement inside `o11y_attr_replacer_fn`.
-- Pre-1.0 minor-versioned shared library SONAME/install_name (`libo11y.so.0.Y` / `@rpath/libo11y.0.Y.dylib`) with ELF version script and `-Wl,-z,nodelete` restricting exports to `o11y_*`, Darwin `nm -gU` export verification, non-executable `GNU_STACK`, relative symlinks, relocatable `pkg-config`, and cache-free CMake targets `libo11y::o11y`, `libo11y::o11y_shared`, `libo11y::o11y_static`, `libo11y::o11ytest`, and `libo11y::o11ytest_static` with pointer-width checking.
+- Pre-1.0 minor-versioned shared library SONAME/install_name (`libo11y.so.0.Y` / `@rpath/libo11y.0.Y.dylib`) with ELF version script and `-Wl,-z,nodelete` restricting exports to `o11y_*`, Darwin `nm -gU` export verification, non-executable `GNU_STACK`, relative symlinks, portable `linux-x86_64` release archive targeting baseline `x86_64` (SSE2, no AVX) and glibc `2.28+`, relocatable `pkg-config`, and cache-free CMake targets `libo11y::o11y`, `libo11y::o11y_shared`, `libo11y::o11y_static`, `libo11y::o11ytest`, and `libo11y::o11ytest_static` with pointer-width checking.
 - ABI layout test (`c/src/abi_layout_test.zig`), including C11/C++11 static enum size assertions in `o11y/o11y.h`, verifying `c/src/c_types.zig` structs, unions, and enums against the C11 headers, plus Zig `abi-unit` trampoline OOM tests.
 - Multi-threaded C11 concurrency suite (`c/tests/test_concurrency.c`) and ASan/UBSan test runner (`c/tests/run_sanitized.sh`, `make c-sanitize`, wired into `make c-check`).
 

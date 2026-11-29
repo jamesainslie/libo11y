@@ -111,6 +111,11 @@ impl Gate {
         cv.notify_all();
     }
 
+    pub fn is_open(&self) -> bool {
+        let (open, _) = &*self.0;
+        *open.lock().expect("gate")
+    }
+
     /// Opens the gate after `delay` on a background thread so a blocking hook
     /// regression fails an elapsed-time bound instead of hanging the test.
     pub fn open_after(&self, delay: Duration) {
@@ -383,5 +388,29 @@ impl PushMetricExporter for PanickingShutdown {
 
     fn temporality(&self) -> opentelemetry_sdk::metrics::Temporality {
         opentelemetry_sdk::metrics::Temporality::Cumulative
+    }
+}
+
+/// A span processor whose `set_resource` panics and whose
+/// `shutdown_with_timeout` increments its counter.
+#[derive(Debug, Clone)]
+pub struct PanickingSetResourceProcessor(pub ShutdownCounter);
+
+impl SpanProcessor for PanickingSetResourceProcessor {
+    fn on_start(&self, _: &mut Span, _: &Context) {}
+
+    fn on_end(&self, _: SpanData) {}
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        self.0.bump();
+        Ok(())
+    }
+
+    fn set_resource(&mut self, _: &Resource) {
+        panic!("injected span processor set_resource panic")
     }
 }

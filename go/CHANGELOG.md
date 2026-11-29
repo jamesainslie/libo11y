@@ -18,9 +18,11 @@ adhere to [Semantic Versioning](https://semver.org/).
   member visits and `LogValuer` resolutions during flattening so repeated
   references to wide inline groups stay within the 2,048-node budget.
 - Rebuilt maps with colliding rendered keys (such as multiple `math.NaN()`
-  keys) now resolve deterministically across log sinks, and `redact.Struct`
-  breaks equal key-text and type-name ties by the rendered protected value
-  so both output and `PIIHash` tokens are deterministic.
+  keys) now resolve deterministically across log sinks (omitting keys whose
+  bounded comparison ties on truncated or non-equivalent values), and
+  `redact.Struct` breaks equal key-text and type-name ties with a recursive
+  type-aware ordering key over the protected value so both output and
+  `PIIHash` tokens are deterministic.
 - Metric view evaluation is now memoized per instrument across wrapped user
   views and the catch-all default view so a stateful custom view cannot cause
   the SDK to install an unprotected implicit default stream.
@@ -61,10 +63,10 @@ adhere to [Semantic Versioning](https://semver.org/).
   back to the original `*http.Request` on return or panic so `net/http` can
   clean up spilled temporary upload files.
 - `o11ysql`: collection inference now recognizes `DELETE ... USING` and
-  `MERGE ... USING` table clauses (including parenthesized `VALUES`,
-  `SELECT`, and `WITH` derived sources while ignoring `JOIN ... USING (col)`
-  column lists), MySQL `{USE|FORCE|IGNORE} {INDEX|KEY}` hints, and
-  `TABLESAMPLE` clauses before table-list commas.
+  `MERGE ... USING` table clauses (including parenthesized table, join,
+  `VALUES`, `SELECT`, `WITH`, and `TABLE` sources while still ignoring
+  `JOIN ... USING (col)` column lists), MySQL `{USE|FORCE|IGNORE} {INDEX|KEY}`
+  hints, and `TABLESAMPLE` clauses before table-list commas.
 
 ## [0.5.0] - 2026-11-29
 

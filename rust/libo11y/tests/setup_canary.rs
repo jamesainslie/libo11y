@@ -78,16 +78,21 @@ fn assert_rejected_canary_isolates_blocking_and_panicking_processors() {
     const WAIT_BOUND: Duration = Duration::from_secs(2);
 
     // A blocking span processor during a rejected startup canary must not
-    // stall setup() or starve meter and log provider shutdown.
+    // stall setup() or starve the batch span exporter, meter, or log provider.
     let gate = Gate::default();
     let _release = Release(gate.clone());
     gate.open_after(GATE_DELAY);
-    let (metric_exp, log_exp) = (ShutdownCounter::default(), ShutdownCounter::default());
+    let (span_exp, metric_exp, log_exp) = (
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+    );
     let start = Instant::now();
     let err = hermetic("canary-blocking-proc")
         .without_console_log()
         .with_extra_log_sink(FailingSink)
-        .with_span_processor(BlockingShutdown(gate))
+        .with_span_processor(BlockingShutdown(gate.clone()))
+        .with_span_exporter(span_exp.clone())
         .with_metric_exporter(metric_exp.clone())
         .with_log_exporter(log_exp.clone())
         .setup()
@@ -98,21 +103,41 @@ fn assert_rejected_canary_isolates_blocking_and_panicking_processors() {
         "setup waited {:?}, expected < {DISCARD_BOUND:?}",
         start.elapsed()
     );
+    span_exp.wait_for(
+        1,
+        WAIT_BOUND,
+        "batch span exporter shut down despite blocking span proc",
+    );
+    assert!(
+        !gate.is_open(),
+        "batch span exporter must shut down while blocking processor gate is still closed"
+    );
     metric_exp.wait_for(1, WAIT_BOUND, "meter shut down despite blocking span proc");
     log_exp.wait_for(1, WAIT_BOUND, "logger shut down despite blocking span proc");
 
     // A panicking span processor during a rejected startup canary must not
-    // suppress StartupCanary or prevent sibling signals from shutting down.
-    let (metric_exp, log_exp) = (ShutdownCounter::default(), ShutdownCounter::default());
+    // suppress StartupCanary or prevent the batch span exporter or sibling
+    // signals from shutting down.
+    let (span_exp, metric_exp, log_exp) = (
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+    );
     let err = hermetic("canary-panicking-proc")
         .without_console_log()
         .with_extra_log_sink(FailingSink)
         .with_span_processor(PanickingShutdown)
+        .with_span_exporter(span_exp.clone())
         .with_metric_exporter(metric_exp.clone())
         .with_log_exporter(log_exp.clone())
         .setup()
         .expect_err("canary rejected with panicking processor");
     assert!(matches!(err, Error::StartupCanary(_)), "{err}");
+    span_exp.wait_for(
+        1,
+        WAIT_BOUND,
+        "batch span exporter shut down despite panicking span proc",
+    );
     metric_exp.wait_for(1, WAIT_BOUND, "meter shut down despite panicking span proc");
     log_exp.wait_for(
         1,

@@ -268,7 +268,7 @@ func canonicalSlog(v slog.Value) string {
 // and a bridge that keeps it renders an empty object in its place.
 func groupNode(v slog.Value, depth int, w *compositeWalk) any {
 	if depth > maxCompositeDepth || !w.spend() {
-		return canonicalTruncated
+		return w.truncate()
 	}
 	seen := 0
 	members, truncated := inlineGroups(v.Group(), depth, w, &seen)
@@ -282,14 +282,14 @@ func groupNode(v slog.Value, depth int, w *compositeWalk) any {
 			obj[m.Key] = anyNode(m.Value.Any(), depth+1, w)
 		default:
 			if depth+1 > maxCompositeDepth || !w.spend() {
-				obj[m.Key] = canonicalTruncated
+				obj[m.Key] = w.truncate()
 				continue
 			}
 			obj[m.Key] = slogNode(m.Value)
 		}
 	}
 	if truncated {
-		obj[""] = canonicalTruncated
+		obj[""] = w.truncate()
 	}
 	return obj
 }
@@ -334,12 +334,19 @@ func inlineGroups(members []slog.Attr, depth int, w *compositeWalk, seen *int) (
 // canonicalAny renders an arbitrary slog payload in the canonical form.
 func canonicalAny(x any) string { return renderCanonical(anyNode(x, 0, newCompositeWalk())) }
 
-// canonicalOrderKey returns a deterministic JSON encoding of x's canonical
-// node under budget for breaking ties between colliding rendered map keys.
-func canonicalOrderKey(x any, budget int) string {
+// canonicalOrderKey returns a deterministic ordering key for x's canonical
+// node under budget, along with whether any depth, budget, or cycle bound
+// truncated the walk. Scalar strings use strconv.Quote rather than
+// json.Marshal so distinct invalid UTF-8 byte sequences (which renderCanonical
+// keeps raw for scalar strings) do not collapse to U+FFFD.
+func canonicalOrderKey(x any, budget int) (string, bool) {
 	w := compositeWalk{budget: max(budget, 1)}
-	raw, _ := json.Marshal(anyNode(x, 0, &w))
-	return string(raw)
+	n := anyNode(x, 0, &w)
+	if s, ok := n.(string); ok {
+		return "s:" + strconv.Quote(s), w.truncated
+	}
+	raw, _ := json.Marshal(n)
+	return "c:" + string(raw), w.truncated
 }
 
 // A canonical node is a string (a scalar's canonical text), a []any (an
@@ -368,7 +375,7 @@ func renderCanonical(n any) string {
 // cannot refer to itself, so no cycle check is needed.
 func attrNode(v attribute.Value, depth int, w *compositeWalk) any {
 	if depth > maxCompositeDepth || !w.spend() {
-		return canonicalTruncated
+		return w.truncate()
 	}
 	switch v.Type() {
 	case attribute.BOOL:
@@ -473,7 +480,7 @@ func anyNode(x any, depth int, w *compositeWalk) any {
 		}
 	}
 	if depth > maxCompositeDepth || !w.spend() {
-		return canonicalTruncated
+		return w.truncate()
 	}
 	switch val := x.(type) {
 	case []byte:
@@ -511,7 +518,7 @@ func anyNode(x any, depth int, w *compositeWalk) any {
 			break
 		}
 		if !w.enter(rv) {
-			return canonicalTruncated
+			return w.truncate()
 		}
 		defer w.leave()
 	}
@@ -560,6 +567,7 @@ func anyNode(x any, depth int, w *compositeWalk) any {
 					sub := compositeWalk{onPath: basePath, budget: perCand}
 					cand := anyNode(pairs[k].val, depth+1, &sub)
 					spent += perCand - max(sub.budget, 0)
+					w.truncated = w.truncated || sub.truncated
 					raw, _ := json.Marshal(cand)
 					text := string(raw)
 					if k == i || text < bestText {
@@ -588,7 +596,7 @@ func complexNode(z complex128, depth int, w *compositeWalk) map[string]any {
 		val float64
 	}{{"i", imag(z)}, {"r", real(z)}} {
 		if depth+1 > maxCompositeDepth || !w.spend() {
-			obj[part.key] = canonicalTruncated
+			obj[part.key] = w.truncate()
 			continue
 		}
 		obj[part.key] = canonicalFloat(part.val)
@@ -632,7 +640,7 @@ func boundedArray[T any](elems []T, depth int, w *compositeWalk, node func(T) an
 	arr := make([]any, len(elems))
 	for i, e := range elems {
 		if depth+1 > maxCompositeDepth || !w.spend() {
-			arr[i] = canonicalTruncated
+			arr[i] = w.truncate()
 			continue
 		}
 		arr[i] = node(e)
