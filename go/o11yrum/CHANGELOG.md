@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-29
+
 ### Fixed
 
 - Source map cache lookups started after an upload invalidation now fence
@@ -263,7 +265,8 @@ v0.4.0 or later.
   store is configured, published by the release
   workflow with attested build provenance.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.1...HEAD
+[0.5.1]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.0...go/o11yrum/v0.5.1
 [0.5.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.4.0...go/o11yrum/v0.5.0
 [0.4.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.3.0...go/o11yrum/v0.4.0
 [0.3.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.2.0...go/o11yrum/v0.3.0

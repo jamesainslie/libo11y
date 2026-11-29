@@ -217,7 +217,7 @@ JAVA_RELEASE_VERSION ?= v0.1.0
 # o11yrum-release-check.sh validates and the release workflow requires to
 # match the tag. Moves only in a release commit, together with the
 # script's default and a dated go/o11yrum/CHANGELOG.md section.
-O11YRUM_RELEASE_VERSION ?= v0.5.0
+O11YRUM_RELEASE_VERSION ?= v0.5.1
 
 # The o11ymcp MCP server module's own version line (go/o11ymcp/vX.Y.Z),
 # which o11ymcp-release-check.sh validates and the release workflow
