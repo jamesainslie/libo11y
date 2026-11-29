@@ -1181,6 +1181,295 @@ static void test_replacer_key_ptr_isolation_and_edge_cases(void) {
     o11y_test_destroy(rec2_allow);
 }
 
+static bool rename_parent_alias_to_host_cb(
+    void *userdata,
+    const char *const *groups,
+    size_t groups_len,
+    const char *key,
+    const o11y_log_value_t *value,
+    o11y_attr_replacement_t *out_replacement) {
+    (void)userdata;
+    (void)groups;
+    (void)value;
+    if (groups_len == 0 && strcmp(key, "alias") == 0) {
+        (void)o11y_attr_replacement_set_key(out_replacement, "host");
+    }
+    return true;
+}
+
+typedef struct {
+    bool saw_cyc_placeholder;
+    bool saw_real_empty;
+} placeholder_probe_t;
+
+static bool assert_placeholder_cb(
+    void *userdata,
+    const char *const *groups,
+    size_t groups_len,
+    const char *key,
+    const o11y_log_value_t *value,
+    o11y_attr_replacement_t *out_replacement) {
+    (void)groups;
+    (void)groups_len;
+    (void)out_replacement;
+    placeholder_probe_t *p = (placeholder_probe_t *)userdata;
+    if (strcmp(key, "cyc_arr") == 0) {
+        if (value && value->kind == O11Y_LOG_VAL_ARRAY && value->value.array_val.len == 0) {
+            p->saw_cyc_placeholder = true;
+        }
+    } else if (strcmp(key, "real_empty") == 0) {
+        if (value && value->kind == O11Y_LOG_VAL_ARRAY && value->value.array_val.len == 0) {
+            p->saw_real_empty = true;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    o11y_sdk_t *no_replacer_sdk;
+    bool nested_logged;
+} nested_no_replacer_ctx_t;
+
+static bool outer_calls_no_replacer_cb(
+    void *userdata,
+    const char *const *groups,
+    size_t groups_len,
+    const char *key,
+    const o11y_log_value_t *value,
+    o11y_attr_replacement_t *out_replacement) {
+    (void)groups;
+    (void)groups_len;
+    (void)value;
+    nested_no_replacer_ctx_t *nc = (nested_no_replacer_ctx_t *)userdata;
+    if (strcmp(key, "trigger") == 0 && !nc->nested_logged) {
+        nc->nested_logged = true;
+        o11y_log_attr_t inner[] = { o11y_log_kv_str("inner.k", "no-rep-ok") };
+        o11y_log_info(nc->no_replacer_sdk, NULL, "nested-no-replacer", inner, 1);
+    } else if (strcmp(key, "alias") == 0) {
+        (void)o11y_attr_replacement_set_key(out_replacement, "host.ip");
+    }
+    return true;
+}
+
+static void test_r10_parent_rename_empty_map_override_and_reclaim(void) {
+    const uint8_t key32[32] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    };
+
+    o11y_log_value_t empty_map = o11y_log_val_map(NULL, 0);
+    o11y_log_value_t arr_empty_map_items[1] = { empty_map };
+    o11y_log_value_t arr_empty_map = o11y_log_val_array(arr_empty_map_items, 1);
+    o11y_log_value_t arr_42_items[1] = { o11y_log_val_int(42) };
+    o11y_log_value_t arr_42 = o11y_log_val_array(arr_42_items, 1);
+    o11y_log_value_t pure_cyc[1];
+    pure_cyc[0] = o11y_log_val_array(pure_cyc, 1);
+    o11y_log_value_t pure_cyc_val = o11y_log_val_array(pure_cyc, 1);
+
+    char tok_arr_empty[45] = {0}, tok_arr_42[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&arr_empty_map, key32, sizeof(key32), NULL, tok_arr_empty));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&arr_42, key32, sizeof(key32), NULL, tok_arr_42));
+
+    /* 1. Renaming parent array alias -> host must hash newly classified child ip:[{}]
+     * across direct logs, events, and stored record values even when ip itself is not renamed. */
+    o11y_test_options_t popts = o11y_test_options_default();
+    popts.pii_mode = O11Y_PII_HASH;
+    popts.pii_hash_key = key32;
+    popts.pii_hash_key_len = sizeof(key32);
+    popts.attr_replacer_fn = rename_parent_alias_to_host_cb;
+    o11y_test_recorder_t *prec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&popts, &prec, NULL));
+    o11y_sdk_t *psdk = o11y_test_sdk(prec);
+
+    o11y_log_attr_t child_ip[1] = { { .key = "ip", .value = arr_empty_map } };
+    o11y_log_value_t parent_items[1] = { o11y_log_val_map(child_ip, 1) };
+    o11y_log_attr_t parent_attr[1] = { { .key = "alias", .value = o11y_log_val_array(parent_items, 1) } };
+
+    o11y_log_info(psdk, NULL, "parent-rename-log", parent_attr, 1);
+    o11y_event(psdk, NULL, "parent.rename.event", parent_attr, 1);
+    o11y_record_t *wrec = o11y_record_create();
+    ASSERT_NOT_NULL(wrec);
+    o11y_record_set(wrec, parent_attr[0]);
+    o11y_record_emit_event(wrec, NULL, psdk, "parent.rename.record", NULL, 0);
+    o11y_record_destroy(wrec);
+
+    const char *pcon = o11y_test_console_output(prec, NULL);
+    ASSERT_NOT_NULL(pcon);
+    char *pcopy = (char *)malloc(strlen(pcon) + 1);
+    ASSERT_NOT_NULL(pcopy);
+    strcpy(pcopy, pcon);
+    bool saw_plog = false, saw_pevt = false, saw_prec = false;
+    char *pline = pcopy;
+    while (pline && *pline) {
+        char *nl = strchr(pline, '\n');
+        if (nl) *nl = '\0';
+        if (strstr(pline, "\"parent-rename-log\"")) {
+            ASSERT_STR_CONTAINS(pline, tok_arr_empty);
+            saw_plog = true;
+        } else if (strstr(pline, "\"parent.rename.event\"")) {
+            ASSERT_STR_CONTAINS(pline, tok_arr_empty);
+            saw_pevt = true;
+        } else if (strstr(pline, "\"parent.rename.record\"")) {
+            ASSERT_STR_CONTAINS(pline, tok_arr_empty);
+            saw_prec = true;
+        }
+        pline = nl ? (nl + 1) : NULL;
+    }
+    free(pcopy);
+    ASSERT_TRUE(saw_plog && saw_pevt && saw_prec);
+    o11y_test_destroy(prec);
+
+    /* 2. Valid empty map overrides accumulated record values and earlier event attrs,
+     * while malformed unknown value kinds still leave the earlier value intact. */
+    o11y_test_options_t eopts = o11y_test_options_default();
+    o11y_test_recorder_t *erec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&eopts, &erec, NULL));
+    o11y_sdk_t *esdk = o11y_test_sdk(erec);
+
+    o11y_record_t *ovrec = o11y_record_create();
+    ASSERT_NOT_NULL(ovrec);
+    o11y_record_set(ovrec, o11y_log_kv_str("acme.result", "old"));
+    o11y_log_attr_t empty_override[1] = { o11y_log_kv_map("acme.result", NULL, 0) };
+    o11y_record_emit_event(ovrec, NULL, esdk, "record.empty.override", empty_override, 1);
+    const o11y_test_log_t *e_ov = o11y_test_find_event(erec, "record.empty.override");
+    ASSERT_NOT_NULL(e_ov);
+    ASSERT_TRUE(o11y_test_log_attr_str(e_ov, "acme.result") == NULL);
+
+    o11y_log_value_t invalid_val;
+    memset(&invalid_val, 0, sizeof(invalid_val));
+    invalid_val.kind = (o11y_log_value_kind_t)99;
+    o11y_log_attr_t invalid_extra[1] = { { .key = "acme.result", .value = invalid_val } };
+    o11y_record_emit_event(ovrec, NULL, esdk, "record.invalid.keep", invalid_extra, 1);
+    const o11y_test_log_t *e_keep = o11y_test_find_event(erec, "record.invalid.keep");
+    ASSERT_NOT_NULL(e_keep);
+    ASSERT_EQ_STR("old", o11y_test_log_attr_str(e_keep, "acme.result"));
+    o11y_record_destroy(ovrec);
+
+    o11y_log_attr_t evt_empty_override[2] = {
+        o11y_log_kv_str("acme.result", "old"),
+        o11y_log_kv_map("acme.result", NULL, 0),
+    };
+    o11y_event(esdk, NULL, "event.empty.override", evt_empty_override, 2);
+    const o11y_test_log_t *e_ev_ov = o11y_test_find_event(erec, "event.empty.override");
+    ASSERT_NOT_NULL(e_ev_ov);
+    ASSERT_TRUE(o11y_test_log_attr_str(e_ev_ov, "acme.result") == NULL);
+    o11y_test_destroy(erec);
+
+    /* 3. Key shared between a record snapshot (alias:[cyc]) and extra_attrs (alias:[42])
+     * with rename_alias_to_pii_cb must hash [42] from the winning extra attr. */
+    o11y_test_options_t sopts = o11y_test_options_default();
+    sopts.pii_mode = O11Y_PII_HASH;
+    sopts.pii_hash_key = key32;
+    sopts.pii_hash_key_len = sizeof(key32);
+    sopts.attr_replacer_fn = rename_alias_to_pii_cb;
+    o11y_test_recorder_t *srec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&sopts, &srec, NULL));
+    o11y_sdk_t *ssdk = o11y_test_sdk(srec);
+
+    o11y_record_t *shrec = o11y_record_create();
+    ASSERT_NOT_NULL(shrec);
+    o11y_record_set(shrec, (o11y_log_attr_t){ .key = "alias", .value = pure_cyc_val });
+    o11y_log_attr_t extra_42[1] = { { .key = "alias", .value = arr_42 } };
+    o11y_record_emit_event(shrec, NULL, ssdk, "record.extra.shared.key", extra_42, 1);
+    const o11y_test_log_t *e_sh = o11y_test_find_event(srec, "record.extra.shared.key");
+    ASSERT_NOT_NULL(e_sh);
+    ASSERT_EQ_STR(tok_arr_42, o11y_test_log_attr_str(e_sh, "host.ip"));
+    o11y_record_destroy(shrec);
+    o11y_test_destroy(srec);
+
+    /* 4. Assert placeholder shape directly across DROP, HASH, and ALLOW modes. */
+    const o11y_pii_mode_t modes[3] = { O11Y_PII_DROP, O11Y_PII_HASH, O11Y_PII_ALLOW };
+    for (size_t i = 0; i < 3; i++) {
+        placeholder_probe_t probe = { .saw_cyc_placeholder = false, .saw_real_empty = false };
+        o11y_test_options_t mopts = o11y_test_options_default();
+        mopts.pii_mode = modes[i];
+        if (modes[i] == O11Y_PII_HASH) {
+            mopts.pii_hash_key = key32;
+            mopts.pii_hash_key_len = sizeof(key32);
+        }
+        mopts.attr_replacer_fn = assert_placeholder_cb;
+        mopts.attr_replacer_userdata = &probe;
+        o11y_test_recorder_t *mrec = NULL;
+        ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&mopts, &mrec, NULL));
+        o11y_log_attr_t pattrs[2] = {
+            { .key = "cyc_arr", .value = pure_cyc_val },
+            { .key = "real_empty", .value = o11y_log_val_array(NULL, 0) },
+        };
+        o11y_log_info(o11y_test_sdk(mrec), NULL, "placeholder-mode-check", pattrs, 2);
+        ASSERT_TRUE(probe.saw_cyc_placeholder);
+        ASSERT_TRUE(probe.saw_real_empty);
+        const char *mcon = o11y_test_console_output(mrec, NULL);
+        ASSERT_NOT_NULL(mcon);
+        ASSERT_TRUE(strstr(mcon, "\"cyc_arr\"") == NULL);
+        ASSERT_STR_CONTAINS(mcon, "\"real_empty\":[]");
+        o11y_test_destroy(mrec);
+    }
+
+    /* 5. TLS restoration through a nested SDK that has NO attr_replacer_fn. */
+    o11y_test_options_t norep_opts = o11y_test_options_default();
+    o11y_test_recorder_t *norep_rec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&norep_opts, &norep_rec, NULL));
+
+    nested_no_replacer_ctx_t nctx = { .no_replacer_sdk = o11y_test_sdk(norep_rec), .nested_logged = false };
+    o11y_test_options_t out_opts = o11y_test_options_default();
+    out_opts.pii_mode = O11Y_PII_HASH;
+    out_opts.pii_hash_key = key32;
+    out_opts.pii_hash_key_len = sizeof(key32);
+    out_opts.attr_replacer_fn = outer_calls_no_replacer_cb;
+    out_opts.attr_replacer_userdata = &nctx;
+    o11y_test_recorder_t *out_rec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&out_opts, &out_rec, NULL));
+
+    o11y_log_attr_t tls_attrs[2] = {
+        o11y_log_kv_str("trigger", "go"),
+        { .key = "alias", .value = arr_empty_map },
+    };
+    o11y_log_info(o11y_test_sdk(out_rec), NULL, "outer-tls-restore", tls_attrs, 2);
+    ASSERT_TRUE(nctx.nested_logged);
+    const o11y_test_log_t *l_out = o11y_test_find_log(out_rec, "outer-tls-restore");
+    ASSERT_NOT_NULL(l_out);
+    ASSERT_EQ_STR(tok_arr_empty, o11y_test_log_attr_str(l_out, "host.ip"));
+    const o11y_test_log_t *l_in = o11y_test_find_log(norep_rec, "nested-no-replacer");
+    ASSERT_NOT_NULL(l_in);
+    ASSERT_EQ_STR("no-rep-ok", o11y_test_log_attr_str(l_in, "inner.k"));
+    o11y_test_destroy(out_rec);
+    o11y_test_destroy(norep_rec);
+
+    /* 6. Record overwrites reclaim previous payloads cleanly across strings, composites, add, and max. */
+    o11y_test_options_t ro_opts = o11y_test_options_default();
+    o11y_test_recorder_t *ro_rec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&ro_opts, &ro_rec, NULL));
+    o11y_record_t *bigrec = o11y_record_create();
+    ASSERT_NOT_NULL(bigrec);
+    char *buf = (char *)malloc(65536);
+    ASSERT_NOT_NULL(buf);
+    for (int i = 0; i < 16; i++) {
+        memset(buf, 'a' + (i % 26), 65535);
+        buf[65535] = '\0';
+        o11y_record_set(bigrec, o11y_log_kv_str("acme.big", buf));
+    }
+    free(buf);
+    o11y_record_set(bigrec, o11y_log_kv_str("acme.big", "final-val"));
+    o11y_record_set(bigrec, (o11y_log_attr_t){ .key = "acme.num", .value = arr_42 });
+    o11y_record_add(bigrec, "acme.num", 7);
+    o11y_record_set(bigrec, (o11y_log_attr_t){ .key = "acme.hi", .value = arr_42 });
+    o11y_record_max(bigrec, "acme.hi", 9.5);
+    o11y_record_emit_event(bigrec, NULL, o11y_test_sdk(ro_rec), "record.overwrite.reclaim", NULL, 0);
+    const o11y_test_log_t *e_big = o11y_test_find_event(ro_rec, "record.overwrite.reclaim");
+    ASSERT_NOT_NULL(e_big);
+    ASSERT_EQ_STR("final-val", o11y_test_log_attr_str(e_big, "acme.big"));
+    int64_t num_out = -1;
+    ASSERT_TRUE(o11y_test_log_attr_int(e_big, "acme.num", &num_out));
+    ASSERT_TRUE(num_out == 7);
+    double hi_out = 0.0;
+    ASSERT_TRUE(o11y_test_log_attr_double(e_big, "acme.hi", &hi_out));
+    ASSERT_TRUE(hi_out == 9.5);
+    o11y_record_destroy(bigrec);
+    o11y_test_destroy(ro_rec);
+}
+
 int main(void) {
     RUN_TEST(test_spec_lookup_tables);
     RUN_TEST(test_secret_and_pii_drop_across_signals);
@@ -1189,5 +1478,6 @@ int main(void) {
     RUN_TEST(test_out_params_zeroed_nested_bounds_and_violations_signal);
     RUN_TEST(test_record_sibling_budget_invalid_kind_and_key_only_replacer);
     RUN_TEST(test_replacer_key_ptr_isolation_and_edge_cases);
+    RUN_TEST(test_r10_parent_rename_empty_map_override_and_reclaim);
     TEST_SUMMARY("test_sensitivity");
 }

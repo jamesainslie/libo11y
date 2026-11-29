@@ -1196,13 +1196,15 @@ export fn o11y_log(
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const replacer_owner: ?*const anyopaque = if (h.telemetry.log_pipeline.attr_replacer) |rep| rep.ptr else null;
-    var rctx: abi.ReplacerContext = .{
-        .owner_trampoline = replacer_owner orelse @ptrCast(h),
-        .policy = &h.telemetry.policy,
-        .arena = arena,
-    };
-    const rctx_ptr: ?*abi.ReplacerContext = if (replacer_owner != null) &rctx else null;
+    var rctx: ?abi.ReplacerContext = if (h.telemetry.log_pipeline.attr_replacer) |rep|
+        if (rep.ptr) |owner| .{
+            .owner_trampoline = owner,
+            .policy = &h.telemetry.policy,
+            .arena = arena,
+        } else null
+    else
+        null;
+    const rctx_ptr: ?*abi.ReplacerContext = if (rctx != null) &rctx.? else null;
     const converted = abi.convertLogAttrsWithReplacer(arena, &h.telemetry.policy, attrs, attrs_len, rctx_ptr) catch return;
     const prev_rctx = abi.swapLocalReplacerCtx(rctx_ptr);
     defer _ = abi.swapLocalReplacerCtx(prev_rctx);
@@ -1220,13 +1222,15 @@ export fn o11y_event(
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const replacer_owner: ?*const anyopaque = if (h.telemetry.log_pipeline.attr_replacer) |rep| rep.ptr else null;
-    var rctx: abi.ReplacerContext = .{
-        .owner_trampoline = replacer_owner orelse @ptrCast(h),
-        .policy = &h.telemetry.policy,
-        .arena = arena,
-    };
-    const rctx_ptr: ?*abi.ReplacerContext = if (replacer_owner != null) &rctx else null;
+    var rctx: ?abi.ReplacerContext = if (h.telemetry.log_pipeline.attr_replacer) |rep|
+        if (rep.ptr) |owner| .{
+            .owner_trampoline = owner,
+            .policy = &h.telemetry.policy,
+            .arena = arena,
+        } else null
+    else
+        null;
+    const rctx_ptr: ?*abi.ReplacerContext = if (rctx != null) &rctx.? else null;
     const converted = abi.convertLogAttrsWithReplacer(arena, &h.telemetry.policy, attrs, attrs_len, rctx_ptr) catch return;
     const prev_rctx = abi.swapLocalReplacerCtx(rctx_ptr);
     defer _ = abi.swapLocalReplacerCtx(prev_rctx);
@@ -1242,26 +1246,37 @@ fn recordFindIndexLocked(h: *const RecordHandle, key: []const u8) ?usize {
 
 fn recordSetLocked(h: *RecordHandle, key: []const u8, val: abi.RecordValue) void {
     if (recordFindIndexLocked(h, key)) |idx| {
+        const old = h.entries.items[idx].value;
         h.entries.items[idx].value = val;
+        abi.freeRecordValue(gpa, old);
         return;
     }
-    const key_copy = h.arena.allocator().dupe(u8, key) catch return;
-    h.entries.append(gpa, .{ .key = key_copy, .value = val }) catch return;
+    const key_copy = gpa.dupe(u8, key) catch {
+        abi.freeRecordValue(gpa, val);
+        return;
+    };
+    h.entries.append(gpa, .{ .key = key_copy, .value = val }) catch {
+        gpa.free(key_copy);
+        abi.freeRecordValue(gpa, val);
+        return;
+    };
 }
 
 export fn o11y_record_create() ?*RecordHandle {
     const h = gpa.create(RecordHandle) catch return null;
     h.* = .{
         .rec = o11y.Record.init(gpa, rt.syncIo()),
-        .arena = .init(gpa),
     };
     return h;
 }
 
 export fn o11y_record_destroy(rec: ?*RecordHandle) void {
     const h = rec orelse return;
+    for (h.entries.items) |e| {
+        gpa.free(e.key);
+        abi.freeRecordValue(gpa, e.value);
+    }
     h.entries.deinit(gpa);
-    h.arena.deinit();
     h.rec.deinit();
     gpa.destroy(h);
 }
@@ -1272,14 +1287,13 @@ export fn o11y_record_set_attrs(rec: ?*RecordHandle, attrs: ?[*]const c.LogAttr,
     const ptr = attrs orelse return;
     h.mutex.lock();
     defer h.mutex.unlock();
-    const arena = h.arena.allocator();
     for (ptr[0..attrs_len]) |src| {
         const key = rt.cStrOrEmpty(src.key);
         if (key.len == 0) continue;
         var total_remaining: usize = abi.record_capture_total_budget;
         var branch_remaining: usize = abi.record_capture_branch_budget;
         var walk: WalkState = .{ .remaining = 0 };
-        const val = captureRecordValue(arena, src.value, 0, &total_remaining, &branch_remaining, &walk) catch continue;
+        const val = captureRecordValue(gpa, src.value, 0, &total_remaining, &branch_remaining, &walk) catch continue;
         recordSetLocked(h, key, val);
     }
 }
@@ -1295,11 +1309,13 @@ export fn o11y_record_add(rec: ?*RecordHandle, key: ?[*:0]const u8, delta: i64) 
     h.mutex.lock();
     defer h.mutex.unlock();
     if (recordFindIndexLocked(h, k)) |idx| {
-        const current: i64 = switch (h.entries.items[idx].value) {
+        const old = h.entries.items[idx].value;
+        const current: i64 = switch (old) {
             .int => |v| v,
             else => 0,
         };
         h.entries.items[idx].value = .{ .int = current +| delta };
+        abi.freeRecordValue(gpa, old);
         return;
     }
     recordSetLocked(h, k, .{ .int = delta });
@@ -1313,13 +1329,15 @@ export fn o11y_record_max(rec: ?*RecordHandle, key: ?[*:0]const u8, value: f64) 
     h.mutex.lock();
     defer h.mutex.unlock();
     if (recordFindIndexLocked(h, k)) |idx| {
-        switch (h.entries.items[idx].value) {
+        const old = h.entries.items[idx].value;
+        switch (old) {
             .double => |existing| {
                 if (existing >= value) return;
             },
             else => {},
         }
         h.entries.items[idx].value = .{ .double = value };
+        abi.freeRecordValue(gpa, old);
         return;
     }
     recordSetLocked(h, k, .{ .double = value });
@@ -1330,9 +1348,13 @@ export fn o11y_record_set_error(rec: ?*RecordHandle, error_type: ?[*:0]const u8)
     h.mutex.lock();
     defer h.mutex.unlock();
     const err_text = rt.cStrOpt(error_type) orelse "error";
-    const err_copy = h.arena.allocator().dupe(u8, err_text) catch return;
+    const err_copy: []const u8 = if (err_text.len > 0) (gpa.dupe(u8, err_text) catch return) else "";
+    const outcome_copy = gpa.dupe(u8, o11y.spec.Outcome.failure.asStr()) catch {
+        if (err_copy.len > 0) gpa.free(err_copy);
+        return;
+    };
     recordSetLocked(h, "error.type", .{ .string = err_copy });
-    recordSetLocked(h, o11y.spec.Outcome.key, .{ .string = o11y.spec.Outcome.failure.asStr() });
+    recordSetLocked(h, o11y.spec.Outcome.key, .{ .string = outcome_copy });
 }
 
 export fn o11y_record_emit_event(
@@ -1347,13 +1369,15 @@ export fn o11y_record_emit_event(
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const replacer_owner: ?*const anyopaque = if (sh.telemetry.log_pipeline.attr_replacer) |rep| rep.ptr else null;
-    var rctx: abi.ReplacerContext = .{
-        .owner_trampoline = replacer_owner orelse @ptrCast(sh),
-        .policy = &sh.telemetry.policy,
-        .arena = arena,
-    };
-    const rctx_ptr: ?*abi.ReplacerContext = if (replacer_owner != null) &rctx else null;
+    var rctx: ?abi.ReplacerContext = if (sh.telemetry.log_pipeline.attr_replacer) |rep|
+        if (rep.ptr) |owner| .{
+            .owner_trampoline = owner,
+            .policy = &sh.telemetry.policy,
+            .arena = arena,
+        } else null
+    else
+        null;
+    const rctx_ptr: ?*abi.ReplacerContext = if (rctx != null) &rctx.? else null;
     const zctx = unwrapCtx(ctx);
     const name = rt.cStrOrEmpty(event_name);
     if (rec) |h| {
