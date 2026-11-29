@@ -372,9 +372,7 @@ on Linux and macOS.
   `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect` and
   `@libo11y/sourcemaps` first ship in `ts/v0.3.0`, which implements spec
   1.3.0, and `@libo11y/rum-replay` and `@libo11y/react-native` in
-  `ts/v0.4.0`. They are new to npm, so they install from the tarballs
-  attached to the latest `ts/` GitHub Release until their first npm
-  publish. Every package keeps
+  `ts/v0.4.0`; all seven join npm at `0.4.0`. Every package keeps
   `"private": true` in the source tree, and `release.ts pack` drops it
   from each packed `package.json`, so only packed tarballs publish.
   `make release-check` also runs `scripts/ts-release-check.sh` for
