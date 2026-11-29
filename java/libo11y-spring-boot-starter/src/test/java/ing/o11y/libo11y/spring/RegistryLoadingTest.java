@@ -11,6 +11,10 @@ import ing.o11y.libo11y.O11y;
 import ing.o11y.libo11y.O11yEnv;
 import ing.o11y.libo11y.O11yException;
 import ing.o11y.libo11y.O11yOptions;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
+import io.micrometer.tracing.Tracer;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,6 +30,7 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.diagnostics.FailureAnalysis;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.core.io.AbstractResource;
 import org.springframework.core.io.ByteArrayResource;
 
 /** The starter reads application registries as strictly as the CLI and closes what it opens. */
@@ -139,5 +144,81 @@ class RegistryLoadingTest {
         assertTrue(action.contains("OTEL_EXPORTER_OTLP_ENDPOINT"), action);
         assertTrue(action.contains("TLS"), action);
         assertTrue(action.contains("OTEL_EXPORTER_OTLP_CERTIFICATE"), action);
+    }
+
+    private static O11yException unwrapO11yException(Throwable failure) {
+        assertNotNull(failure, "expected startup failure");
+        Throwable cause = failure;
+        while (cause != null && !(cause instanceof O11yException)) {
+            cause = cause.getCause();
+        }
+        return assertInstanceOf(O11yException.class, cause, String.valueOf(failure));
+    }
+
+    @Test
+    void missingClasspathRegistryFailsWithTypedAppRegistryException() {
+        runner.withPropertyValues("libo11y.app-registries=classpath:does-not-exist-registry.yaml")
+                .run(context -> {
+                    O11yException got = unwrapO11yException(context.getStartupFailure());
+                    assertEquals(O11yException.ErrorCode.INVALID_APP_REGISTRY, got.code());
+                    FailureAnalysis analysis = new O11yFailureAnalyzer().analyze(context.getStartupFailure());
+                    assertNotNull(analysis);
+                    assertTrue(analysis.getAction().contains("libo11y registry check"), analysis.getAction());
+                });
+    }
+
+    @Test
+    void unreadableRegistryResourceFailsWithTypedAppRegistryException() {
+        AbstractResource unreadable = new AbstractResource() {
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public String getDescription() {
+                return "unreadable registry";
+            }
+
+            @Override
+            public InputStream getInputStream() throws IOException {
+                throw new IOException("permission denied");
+            }
+        };
+        runner.withInitializer(ctx -> ((GenericApplicationContext) ctx)
+                        .addProtocolResolver((location, loader) -> location.startsWith("broken:") ? unreadable : null))
+                .withPropertyValues("libo11y.app-registries=broken:registry.yaml")
+                .run(context -> {
+                    O11yException got = unwrapO11yException(context.getStartupFailure());
+                    assertEquals(O11yException.ErrorCode.INVALID_APP_REGISTRY, got.code());
+                    assertInstanceOf(IOException.class, got.getCause());
+                });
+    }
+
+    @Test
+    void invalidRegistryPathSyntaxFailsWithTypedAppRegistryException() {
+        runner.withPropertyValues("libo11y.app-registries=bad\0path.yaml").run(context -> {
+            O11yException got = unwrapO11yException(context.getStartupFailure());
+            assertEquals(O11yException.ErrorCode.INVALID_APP_REGISTRY, got.code());
+        });
+    }
+
+    @Test
+    void noopMicrometerTracerBeanDoesNotBreakObservationStop() {
+        runner.withConfiguration(AutoConfigurations.of(O11yObservationAutoConfiguration.class))
+                .withBean(Tracer.class, () -> Tracer.NOOP)
+                .withPropertyValues(
+                        "libo11y.install-logback-appender=false",
+                        "libo11y.console-enabled=false",
+                        "libo11y.emit-observation-events=true")
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    ObservationRegistry observations = context.getBean(ObservationRegistry.class);
+                    MeterRegistry meters = context.getBean(MeterRegistry.class);
+                    Observation.createNotStarted("spring.noop.tracer", observations)
+                            .lowCardinalityKeyValue("k", "v")
+                            .observe(() -> {});
+                    assertEquals(1, meters.get("spring.noop.tracer").timer().count());
+                });
     }
 }

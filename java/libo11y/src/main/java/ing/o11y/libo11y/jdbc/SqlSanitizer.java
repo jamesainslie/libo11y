@@ -385,9 +385,10 @@ public final class SqlSanitizer {
 
     /**
      * Inspects the tokens after the table name at {@code toks[j]} for a table-list comma (directly or
-     * after an optional alias and column alias list) or a table-function call. It returns the index
-     * past any skipped alias tokens, so {@link #summarize} stays linear, or -1 when the table belongs
-     * to a multi-table list or is a table function.
+     * after an optional alias, column alias list, and, under SQLite, {@code INDEXED BY} or {@code NOT
+     * INDEXED} hint) or a table-function call. It returns the index past any skipped tokens, so
+     * {@link #summarize} stays linear, or -1 when the table belongs to a multi-table list or is a
+     * table function.
      */
     private static int checkTableFollower(String keyword, List<String> toks, int j, boolean sqlite) {
         int len = toks.size();
@@ -406,12 +407,18 @@ public final class SqlSanitizer {
         if (!fromOrJoin && !keyword.equals("UPDATE")) {
             return next;
         }
+        if (sqlite) {
+            int after = skipSqliteIndexHint(toks, next);
+            if (after != next) {
+                return after < len && toks.get(after).equals(",") ? -1 : after;
+            }
+        }
         if (tok.equalsIgnoreCase("AS")) {
-            if (next + 1 >= len || !isName(toks.get(next + 1), sqlite)) {
+            if (next + 1 >= len || !isAlias(toks.get(next + 1), sqlite)) {
                 return next;
             }
             next += 2;
-        } else if (isName(tok, sqlite) && !CLAUSE_KEYWORDS.contains(tok.toUpperCase(Locale.ROOT))) {
+        } else if (isAlias(tok, sqlite) && !CLAUSE_KEYWORDS.contains(tok.toUpperCase(Locale.ROOT))) {
             next++;
         } else {
             return next;
@@ -428,7 +435,42 @@ public final class SqlSanitizer {
                 next = close + 1;
             }
         }
+        if (sqlite) {
+            next = skipSqliteIndexHint(toks, next);
+        }
         return next < len && toks.get(next).equals(",") ? -1 : next;
+    }
+
+    /**
+     * Reports whether {@code tok} can serve as a table alias after a table name in {@code FROM},
+     * {@code JOIN}, or {@code UPDATE}. Under {@link Dialect#SQLITE}, {@link #sanitizeText} replaces
+     * double-quoted tokens (including double-quoted aliases) with {@code ?}, and a bind parameter
+     * cannot follow a table name there.
+     */
+    private static boolean isAlias(String tok, boolean sqlite) {
+        return isName(tok, sqlite) || (sqlite && tok.equals("?"));
+    }
+
+    /**
+     * Advances past a SQLite {@code INDEXED BY <name>} or {@code NOT INDEXED} clause at {@code
+     * toks[i]}, returning {@code i} unchanged when neither is present. Under {@link Dialect#SQLITE},
+     * {@link #sanitizeText} replaces double-quoted tokens with {@code ?}, so a sanitized
+     * double-quoted index name arrives as {@code ?}.
+     */
+    private static int skipSqliteIndexHint(List<String> toks, int i) {
+        int len = toks.size();
+        if (i + 2 < len
+                && toks.get(i).equalsIgnoreCase("INDEXED")
+                && toks.get(i + 1).equalsIgnoreCase("BY")
+                && (isName(toks.get(i + 2), true) || toks.get(i + 2).equals("?"))) {
+            return i + 3;
+        }
+        if (i + 1 < len
+                && toks.get(i).equalsIgnoreCase("NOT")
+                && toks.get(i + 1).equalsIgnoreCase("INDEXED")) {
+            return i + 2;
+        }
+        return i;
     }
 
     /** Reports whether {@code keyword}, the upper-cased {@code toks[k]}, is followed by a table name. */

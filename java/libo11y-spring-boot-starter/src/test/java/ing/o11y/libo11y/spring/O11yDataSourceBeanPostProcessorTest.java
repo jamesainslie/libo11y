@@ -3,6 +3,7 @@ package ing.o11y.libo11y.spring;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -66,9 +67,13 @@ class O11yDataSourceBeanPostProcessorTest {
     /** A concrete pool type, as an application would inject it; it counts every connection it opens. */
     static class CountingDataSource extends AbstractDataSource {
         private final AtomicInteger connections = new AtomicInteger();
-        private final String url;
+        private volatile String url;
 
         CountingDataSource(String url) {
+            this.url = url;
+        }
+
+        void routeTo(String url) {
             this.url = url;
         }
 
@@ -291,5 +296,29 @@ class O11yDataSourceBeanPostProcessorTest {
         assertFalse(
                 output.getAll().contains("not eligible for getting processed by all BeanPostProcessors"),
                 output.getAll());
+    }
+
+    @Test
+    void routedDataSourceRedetectsSystemAndDialectPerConnection() {
+        runner.withUserConfiguration(PoolConfig.class).run(ctx -> {
+            CountingDataSource pool = ctx.getBean(CountingDataSource.class);
+            Telemetry telemetry = ctx.getBean(Telemetry.class);
+
+            SpanData pg = execute(telemetry, pool, "SELECT \"col\" FROM t WHERE a = 'secret'");
+            assertEquals("postgresql", pg.getAttributes().get(SYSTEM));
+            assertEquals("SELECT \"col\" FROM t WHERE a = ?", pg.getAttributes().get(QUERY_TEXT));
+
+            spans.reset();
+            pool.routeTo("jdbc:mysql://mysql/app");
+            SpanData mysql = execute(telemetry, pool, "SELECT * FROM t WHERE a = \"secret\"");
+            assertEquals("mysql", mysql.getAttributes().get(SYSTEM));
+            assertEquals("SELECT * FROM t WHERE a = ?", mysql.getAttributes().get(QUERY_TEXT));
+
+            spans.reset();
+            pool.routeTo("jdbc:h2:mem:app");
+            SpanData h2 = execute(telemetry, pool, "SELECT * FROM t WHERE a = 'secret'");
+            assertEquals("h2database", h2.getAttributes().get(SYSTEM));
+            assertNull(h2.getAttributes().get(QUERY_TEXT));
+        });
     }
 }

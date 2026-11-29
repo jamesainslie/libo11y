@@ -90,8 +90,8 @@ public final class O11yDataSource implements DataSource {
     private final @Nullable String dbNamespace;
     private final Tracer tracer;
     private final DoubleHistogram durationHistogram;
-    /** The database system, or {@code null} until it is read from the first connection's URL. */
-    private volatile @Nullable DbSystem system;
+    /** The fixed database system, or {@code null} to read it from each connection's URL. */
+    private final @Nullable DbSystem configuredSystem;
 
     /** A {@code db.system.name} value and its lexer, which is {@code null} when no lexer is known. */
     private record DbSystem(String name, SqlSanitizer.@Nullable Dialect dialect) {
@@ -129,10 +129,13 @@ public final class O11yDataSource implements DataSource {
     }
 
     private O11yDataSource(
-            DataSource delegate, Telemetry telemetry, @Nullable DbSystem system, @Nullable String dbNamespace) {
+            DataSource delegate,
+            Telemetry telemetry,
+            @Nullable DbSystem configuredSystem,
+            @Nullable String dbNamespace) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         Objects.requireNonNull(telemetry, "telemetry");
-        this.system = system;
+        this.configuredSystem = configuredSystem;
         this.dbNamespace = dbNamespace == null || dbNamespace.isEmpty() ? null : dbNamespace;
         this.tracer = telemetry.tracer("libo11y.jdbc");
         this.durationHistogram = telemetry
@@ -145,10 +148,11 @@ public final class O11yDataSource implements DataSource {
     }
 
     /**
-     * Wraps {@code delegate} and reads {@code db.system.name} from the JDBC URL of the first
-     * connection the application borrows, so creating the wrapper never connects to the database. A
-     * URL that names no known system, or a connection whose metadata cannot be read, is described as
-     * {@code other_sql}, which records no {@code db.query.text}.
+     * Wraps {@code delegate} and reads {@code db.system.name} from each borrowed connection's JDBC
+     * URL, so creating the wrapper never connects to the database and a routing {@link DataSource}
+     * that switches between engines gets each connection's own system and SQL dialect. A URL that
+     * names no known system, or a connection whose metadata cannot be read, is described as {@code
+     * other_sql}, which records no {@code db.query.text}.
      *
      * @param delegate the data source to instrument
      * @param telemetry the telemetry whose tracer and meter record the operations
@@ -211,24 +215,21 @@ public final class O11yDataSource implements DataSource {
     /**
      * Instruments a connection the application borrowed from the delegate some other way, such as
      * through the rest of a proxy chain around it, exactly as {@link #getConnection()} instruments
-     * its own. When the system is read from the URL, a connection wrapped here can be the one it is
-     * read from.
+     * its own. When no system was fixed at construction, the system is read from this connection's
+     * JDBC URL.
      *
      * @param conn a connection from the delegate
      * @return the instrumented connection
      */
     public Connection wrapConnection(Connection conn) {
         Objects.requireNonNull(conn, "conn");
-        DbSystem sys = system;
-        if (sys == null) {
-            sys = detect(conn);
-        }
+        DbSystem sys = configuredSystem != null ? configuredSystem : detect(conn);
         return (Connection) Proxy.newProxyInstance(
                 Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, new ConnectionHandler(conn, sys));
     }
 
-    /** Reads the system from the connection's URL and keeps it for every later connection. */
-    private DbSystem detect(Connection conn) {
+    /** Reads the system from this connection's JDBC URL without caching it across connections. */
+    private static DbSystem detect(Connection conn) {
         DatabaseMetaData metaData;
         String url;
         try {
@@ -236,13 +237,11 @@ public final class O11yDataSource implements DataSource {
             url = metaData == null ? null : metaData.getURL();
         } catch (SQLException ex) {
             // The URL only names the system. A connection that cannot report it is described as
-            // other_sql, which records no query text, and the next connection tries again; the
-            // application sees the failure on its own first use of the connection.
+            // other_sql, which records no query text; the application sees the failure on its own
+            // first use of the connection.
             return DbSystem.OTHER;
         }
-        DbSystem detected = DbSystem.of(systemForJdbcUrl(url));
-        system = detected;
-        return detected;
+        return DbSystem.of(systemForJdbcUrl(url));
     }
 
     private Statement wrapStatement(Statement stmt, @Nullable String fixedSql, DbSystem sys, Class<?> iface) {
