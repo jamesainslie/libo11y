@@ -127,6 +127,22 @@ test("a put whose index write fails keeps nothing, in memory or on disk", async 
   );
 });
 
+test("clear can require successful storage erasure without blocking later operations", async () => {
+  const storage = fakeStorage();
+  const q = await openStorageQueue({ storage, now: () => T0 });
+  for (const operation of ["removeItem", "getAllKeys"] as const) {
+    await q.put({ signal: "logs", body: "old" });
+    storage.fail(operation);
+    await assert.rejects(q.clear(true), new RegExp(operation));
+    await q.clear();
+    storage.heal();
+  }
+
+  await q.clear(true);
+  assert.equal(storage.map.size, 0);
+  assert.ok(await q.put({ signal: "logs", body: "new" }));
+});
+
 test("a body that cannot be read is skipped, not the whole claim, and dropped after three tries", async () => {
   const storage = fakeStorage();
   const q = await openStorageQueue({ storage, now: () => T0 });

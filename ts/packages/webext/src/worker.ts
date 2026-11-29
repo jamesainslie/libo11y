@@ -180,12 +180,14 @@ async function accept(message: unknown, target: Accepting | undefined): Promise<
   if (!isExportMessage(message)) return refused("malformed export message");
   const epoch = target.grantEpoch();
   const stillGranted = () => epoch === target.grantEpoch() && target.gate.recording();
-  await target.consentSync.refresh();
+  if (!(await target.consentSync.refresh())) return refused("stored consent could not be read");
+  const revocation = target.consentSync.observedRevocation();
+  if ((message.revocation ?? 0) !== revocation) return refused(CONSENT_CLOSED);
   if (target.sdkDisabled) return ACCEPTED;
   if (!stillGranted()) return refused(CONSENT_CLOSED);
   // Register the write before starting it, and keep it pending until any rollback finishes.
   const pending = Promise.resolve().then(async () => {
-    await target.markQueue(await target.consentSync.revocation());
+    await target.markQueue(revocation);
     if (!stillGranted()) return refused(CONSENT_CLOSED);
     const entry = await target.queue.put({ signal: message.signal, body: message.body });
     if (!stillGranted()) {

@@ -32,7 +32,7 @@ test("readConsentSnapshot is undefined when nothing, or something malformed, is 
   }
 });
 
-test("readConsentSnapshot is undefined without storage or when storage fails", async () => {
+test("missing storage is an empty snapshot and a failed read rejects", async () => {
   const ext = createFakeExtension();
   ext.stored.set(CONSENT_STORAGE_KEY, "granted");
   assert.equal((await readConsentSnapshot(ext.context({ withoutStorage: true }).chrome)).state, undefined);
@@ -47,7 +47,10 @@ test("readConsentSnapshot is undefined without storage or when storage fails", a
       onChanged: { addListener() {}, removeListener() {} },
     },
   };
-  assert.equal((await readConsentSnapshot(failing)).state, undefined);
+  await assert.rejects(readConsentSnapshot(failing), /storage is broken/);
+  const sync = syncConsent(createFakeConsentController("granted"), failing);
+  assert.equal(await sync.refresh(), false);
+  sync.stop();
 });
 
 test("every controller change is written", async () => {

@@ -376,6 +376,10 @@ export class SensitivityPolicy {
           out.push(e);
           continue;
         }
+        if (!walk.spend()) {
+          changed = true;
+          break;
+        }
         const r = this.classifyComposite(path, e, depth + 1, walk);
         changed ||= r.changed;
         if (r.keep) out.push(r.value);

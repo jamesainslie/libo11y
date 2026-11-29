@@ -9,7 +9,7 @@ import {
   type WebPlatformOptions,
 } from "@libo11y/web/internal";
 import { createFakeQueue, testPlatform } from "../../web/src/test-support/index.ts";
-import { CONSENT_STORAGE_KEY } from "./consent-sync.ts";
+import { CONSENT_REVOCATION_KEY, CONSENT_STORAGE_KEY } from "./consent-sync.ts";
 import { type ContentDeps, setupContentScriptWith, WORKER_ENDPOINT } from "./content.ts";
 import { createTracedMessaging, sendTracedTabMessage } from "./messaging.ts";
 import type { ContentScriptSetupOptions, ContentScriptTelemetry } from "./options.ts";
@@ -133,6 +133,7 @@ test("consent is synced: a grant here is stored, a revoke elsewhere is applied",
 
 test("batches go to the worker as ExportMessages over a memory queue", async () => {
   const r = rig({ stored: "granted" });
+  r.ext.stored.set(CONSENT_REVOCATION_KEY, 3);
   const received: unknown[] = [];
   r.worker.chrome.runtime.onMessage.addListener((m, _s, reply) => {
     received.push(m);
@@ -149,6 +150,13 @@ test("batches go to the worker as ExportMessages over a memory queue", async () 
     assert.deepEqual(result, { kind: "ok" });
     assert.equal(received.length, 1);
     assert.ok(isExportMessage(received[0]));
+    assert.equal(received[0].revocation, 3);
+
+    await r.worker.chrome.storage?.local.set({ [CONSENT_REVOCATION_KEY]: 4 });
+    await r.ext.settle();
+    assert.equal((await d?.transport.send({ signal: "logs", body: "{}", mode: "normal" }))?.kind, "ok");
+    assert.ok(isExportMessage(received[1]));
+    assert.equal(received[1].revocation, 4);
   });
 });
 

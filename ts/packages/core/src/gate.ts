@@ -5,7 +5,12 @@
  */
 import { ExportResultCode } from "@opentelemetry/core";
 import type { LogRecordExporter, LogRecordProcessor, ReadableLogRecord } from "@opentelemetry/sdk-logs";
-import { type IMetricReader, type MetricProducer, MetricReader } from "@opentelemetry/sdk-metrics";
+import {
+  type IMetricReader,
+  type MetricProducer,
+  MetricReader,
+  type PushMetricExporter,
+} from "@opentelemetry/sdk-metrics";
 import {
   type ReadableSpan,
   type Sampler,
@@ -74,36 +79,58 @@ export function trackLogRecords(gate: RecordingGate): LogRecords {
   };
 }
 
-/** Gates collections before an injected reader can export them. */
+/** Gates collections before the reader can export them. */
 export function gatedMetricReader(inner: IMetricReader, gate: RecordingGate): IMetricReader {
   let baseline: MetricBaseline | undefined;
   let epoch = 0;
   let baselinedEpoch = 0;
+  let collecting = 0;
+  let needsOpenBaseline = false;
   let collectAtBoundary: MetricProducer["collect"];
+  const periodic = inner as { _exporter?: PushMetricExporter };
+  const exporter = periodic._exporter;
+  let exportable = new WeakSet<object>();
   const unsubscribe = gate.subscribe((recording) => {
-    if (!recording) epoch++;
+    if (!recording) {
+      epoch++;
+      needsOpenBaseline = collecting > 0;
+      exportable = new WeakSet();
+    }
   });
   const gatedCollect =
     (collect: MetricProducer["collect"]): MetricProducer["collect"] =>
     async (options) => {
       const started = epoch;
       const recording = gate.recording();
-      const result = await collect(options);
+      collecting++;
+      let result: Awaited<ReturnType<MetricProducer["collect"]>>;
+      try {
+        result = await collect(options);
+      } finally {
+        collecting--;
+      }
       const { resourceMetrics } = result;
       const stillRecording = gate.recording();
       const needsBaseline = baselinedEpoch < epoch;
-      if (needsBaseline || (!stillRecording && started === epoch)) {
+      // A concurrent closed-gate collection cannot see a pending observable reading.
+      if (started === epoch && (needsBaseline || !stillRecording) && (recording || !needsOpenBaseline)) {
         baseline = baselineOf(resourceMetrics);
         baselinedEpoch = epoch;
+        needsOpenBaseline = false;
       }
-      if (!recording || !stillRecording || started !== epoch || needsBaseline) {
-        return { ...result, resourceMetrics: { ...resourceMetrics, scopeMetrics: [] } };
+      const allowed = recording && stillRecording && started === epoch && !needsBaseline;
+      let metrics =
+        allowed && (baseline === undefined ? resourceMetrics : sinceBaseline(resourceMetrics, baseline));
+      if (!metrics) return { ...result, resourceMetrics: { ...resourceMetrics, scopeMetrics: [] } };
+      if (exporter !== undefined) {
+        const scopeMetrics = metrics.scopeMetrics.map((entry) => {
+          const scope = { ...entry.scope };
+          exportable.add(scope);
+          return { ...entry, scope };
+        });
+        metrics = { ...metrics, scopeMetrics };
       }
-      if (baseline === undefined) return result;
-      return {
-        ...result,
-        resourceMetrics: sinceBaseline(resourceMetrics, baseline) ?? { ...resourceMetrics, scopeMetrics: [] },
-      };
+      return { ...result, resourceMetrics: metrics };
     };
   return {
     setMetricProducer(producer) {
@@ -114,9 +141,22 @@ export function gatedMetricReader(inner: IMetricReader, gate: RecordingGate): IM
           collectAtBoundary = gatedCollect(collect.bind(inner));
           inner.collect = collectAtBoundary;
           try {
+            if (typeof exporter?.export === "function") {
+              // The SDK splitter preserves each instrumentation scope's identity across batches.
+              periodic._exporter = {
+                export(metrics, callback) {
+                  if (gate.recording() && metrics.scopeMetrics.every((entry) => exportable.has(entry.scope)))
+                    exporter.export(metrics, callback);
+                  else callback({ code: ExportResultCode.SUCCESS });
+                },
+                forceFlush: () => exporter.forceFlush(),
+                shutdown: () => exporter.shutdown(),
+              };
+            }
             inner.setMetricProducer(producer);
           } catch (err) {
             inner.collect = collect;
+            if (exporter !== undefined) periodic._exporter = exporter;
             throw err;
           }
         } else {

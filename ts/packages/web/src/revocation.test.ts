@@ -14,8 +14,10 @@ import {
   AggregationTemporality,
   InMemoryMetricExporter,
   MeterProvider,
+  type MetricCollectOptions,
   MetricReader,
   PeriodicExportingMetricReader,
+  type PushMetricExporter,
 } from "@opentelemetry/sdk-metrics";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { createConsentController } from "./consent/controller.ts";
@@ -604,24 +606,39 @@ for (const shuttingDown of [false, true]) {
 }
 
 for (const injected of [false, true]) {
-  test(`a late metric collection establishes the revocation baseline (${injected ? "injected" : "OTLP"})`, async () => {
-    const producer = new PullReader();
-    const source = new MeterProvider({ readers: [producer] });
+  test(`a stale metric collection cannot establish the revocation baseline (${injected ? "injected" : "OTLP"})`, async () => {
+    const started = deferred();
+    const release = deferred();
+    const releaseClosed = deferred();
     const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
-    const metricReader = new PeriodicExportingMetricReader({ exporter, metricProducers: [producer] });
+    let collections = 0;
+    class HeldReader extends PeriodicExportingMetricReader {
+      override async collect(options?: MetricCollectOptions) {
+        const nth = ++collections;
+        const collected = await super.collect(options);
+        if (nth === 1) {
+          started.resolve();
+          await release.promise;
+        } else if (nth === 2) await releaseClosed.promise;
+        return collected;
+      }
+    }
+    const metricReader = new HeldReader({ exporter });
     const { web, collector } = await start(injected ? { metricReader } : {});
     const flush = web.forceFlush.bind(web);
     web.forceFlush = () => flush({ timeoutMillis: 20 });
-    const started = deferred();
-    const release = deferred();
     const meter = web.meterProvider.getMeter("m");
-    const counter = meter.createCounter("late.counter");
-    // An additional producer still runs callbacks during the injected reader's closed-gate collection.
-    const observableMeter = injected ? source.getMeter("other") : meter;
-    observableMeter.createObservableGauge("slow.gauge").addCallback(async () => {
-      started.resolve();
-      await release.promise;
-    });
+    const counter = injected ? meter.createCounter("late.counter") : undefined;
+    let total = 137;
+    if (!injected) {
+      meter.createObservableCounter("late.counter").addCallback(async (result) => {
+        result.observe(total);
+        if (++collections === 1) {
+          started.resolve();
+          await release.promise;
+        }
+      });
+    }
     const values = () =>
       injected
         ? exporter
@@ -635,26 +652,74 @@ for (const injected of [false, true]) {
             )
         : points(collector, "late.counter").map(value);
     try {
-      counter.add(137);
+      counter?.add(137);
       const pending = flush();
       await started.promise;
-      await Promise.all([web.consent.revoke(), delay(30)]);
+      if (counter !== undefined) counter.add(50);
+      else total += 50;
+      await web.consent.revoke();
       assert.equal(web.consent.grant(), "granted");
       release.resolve();
       await pending;
       assert.equal((await flush()).ok, true);
       assert.deepEqual(values(), []);
 
-      counter.add(5);
+      releaseClosed.resolve();
+      if (counter !== undefined) counter.add(5);
+      else total += 5;
       assert.equal((await flush()).ok, true);
       assert.deepEqual(values(), [5]);
     } finally {
       release.resolve();
+      releaseClosed.resolve();
       await web.shutdown();
-      await source.shutdown();
     }
   });
 }
+
+test("a split metric export cannot dispatch another batch after revoke and regrant", async () => {
+  const started = deferred();
+  const releaseClosed = deferred();
+  const batches: number[] = [];
+  let release = () => {};
+  const exporter: PushMetricExporter = {
+    export(batch, callback) {
+      batches.push(...batch.scopeMetrics.flatMap((scope) => scope.metrics.map((m) => m.dataPoints.length)));
+      if (batches.length === 1) {
+        release = () => callback({ code: ExportResultCode.SUCCESS });
+        started.resolve();
+      } else callback({ code: ExportResultCode.SUCCESS });
+    },
+    forceFlush: async () => {},
+    shutdown: async () => {},
+  };
+  class HeldReader extends PeriodicExportingMetricReader {
+    override async collect(options?: MetricCollectOptions) {
+      if (batches.length > 0) await releaseClosed.promise;
+      return super.collect(options);
+    }
+  }
+  const metricReader = new HeldReader({ exporter, maxExportBatchSize: 1 });
+  const { web } = await start({ metricReader });
+  const flush = web.forceFlush.bind(web);
+  web.forceFlush = () => flush({ timeoutMillis: 20 });
+  try {
+    const counter = web.meterProvider.getMeter("m").createCounter("split.counter");
+    counter.add(1, { series: "one" });
+    counter.add(2, { series: "two" });
+    const pending = flush();
+    await started.promise;
+    await web.consent.revoke();
+    assert.equal(web.consent.grant(), "granted");
+    release();
+    assert.equal((await pending).ok, true);
+    assert.deepEqual(batches, [1]);
+  } finally {
+    release();
+    releaseClosed.resolve();
+    await web.shutdown();
+  }
+});
 
 test("a privacy signal revokes an active grant and clears queued delivery before another grant opens", async () => {
   const navigator = { globalPrivacyControl: false };

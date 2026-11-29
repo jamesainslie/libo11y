@@ -535,6 +535,20 @@ test("arrays keep cycles and shared members as the policy expects them", () => {
   assert.deepEqual(errors, []);
 });
 
+test("a deeply copied member keeps its canonical PII token when reused at a shallow depth", () => {
+  const { logger, lines, exporter, policy } = harness({ pii: "hash" });
+  const shared = { nested: { network: { address: "1.2.3.4" } } };
+  let deep: LogValue = shared;
+  for (let i = 0; i < 15; i++) deep = [deep];
+
+  logger.info("m", { deep, "host.ip": [shared] });
+
+  const expected = policy.tokenOf([shared]);
+  assert.ok(expected);
+  assert.equal(JSON.parse(lines[0] ?? "{}")["host.ip"], expected);
+  assert.equal(exporter.getFinishedLogRecords()[0]?.attributes["host.ip"], expected);
+});
+
 test("child never throws: unreadable bindings are dropped and reported, the rest are kept", () => {
   const { logger, lines, errors } = harness();
   let child = logger;

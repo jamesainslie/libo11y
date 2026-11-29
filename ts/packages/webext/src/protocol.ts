@@ -18,6 +18,8 @@ export interface ExportMessage {
   readonly signal: OtlpSignal;
   /** The OTLP/HTTP JSON request body, exactly as the worker will post it. */
   readonly body: string;
+  /** The consent revocation generation observed by the sender. */
+  readonly revocation?: number;
 }
 
 /**
@@ -81,7 +83,9 @@ export function isExportMessage(m: unknown): m is ExportMessage {
   return (
     framed(m, "export") &&
     (OTLP_SIGNALS as readonly unknown[]).includes(m.signal) &&
-    typeof m.body === "string"
+    typeof m.body === "string" &&
+    (m.revocation === undefined ||
+      (typeof m.revocation === "number" && Number.isSafeInteger(m.revocation) && m.revocation >= 0))
   );
 }
 
