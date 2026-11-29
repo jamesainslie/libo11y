@@ -3,6 +3,8 @@ package o11yrum
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -29,3 +31,20 @@ type namedFailingSink struct{ name string }
 func (s *namedFailingSink) Name() string { return s.name }
 
 func (s *namedFailingSink) Export(context.Context, Batch) error { return errSinkTest }
+
+func TestClassifySinkRejectionNestedJoin(t *testing.T) {
+	perm := &sinkRejectError{msg: "bad", status: http.StatusBadRequest}
+	transient := errors.New("network down")
+	// Simulates exportAll wrapping a composite sink's errors.Join(perm, transient).
+	wrapped := fmt.Errorf("sink fanout: %w", errors.Join(perm, transient))
+	rej := classifySinkRejection(wrapped)
+	if rej.status != http.StatusServiceUnavailable || rej.retryAfter != sinkRetryAfter {
+		t.Fatalf("got %+v, want 503 with Retry-After %v", rej, sinkRetryAfter)
+	}
+	// Permanent-only wrapped join stays permanent.
+	permOnly := fmt.Errorf("sink fanout: %w", errors.Join(perm, &sinkRejectError{msg: "large", status: http.StatusRequestEntityTooLarge}))
+	rej = classifySinkRejection(permOnly)
+	if rej.status != http.StatusBadRequest || rej.retryAfter != 0 {
+		t.Fatalf("perm-only got %+v, want 400 with no Retry-After", rej)
+	}
+}

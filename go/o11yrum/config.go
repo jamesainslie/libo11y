@@ -384,6 +384,9 @@ func (c *Config) validate() error {
 	if c.ShutdownDelay < 0 {
 		return errors.New("shutdown_delay must not be negative")
 	}
+	if err := c.Sinks.OTLP.validateFields(); err != nil {
+		return fmt.Errorf("sinks.otlp: %w", err)
+	}
 	if err := c.ObjectStore.validate(); err != nil {
 		return err
 	}

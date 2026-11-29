@@ -4,7 +4,7 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "5bfb192eba194dd1f18284c114ec4e373f69ffc72065dcacb3045f5d5f4dc410",
+      "sha256": "0726a6fc80387494586561aa7c39a9809b2ca9162288552ede66162550189e3b",
       "bytes": 37619
     },
     {
@@ -333,8 +333,8 @@
       "path": "go/o11yrum/README.md",
       "title": "o11yrum",
       "category": "readme",
-      "sha256": "0ecd2427e61eb9707907f1fe1d0f969442acec7d0b0838cab77c6db2a900c517",
-      "bytes": 28658
+      "sha256": "3575057a47e7ed8c148c615ee43fc411208270d367f806649f41648854aa4ba5",
+      "bytes": 31462
     },
     {
       "path": "go/o11ysql/README.md",

@@ -117,11 +117,19 @@ func (h *Handler) ingest(w http.ResponseWriter, r *http.Request, sig Signal) {
 	if remaining > 0 {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), sinkTimeout)
 		defer cancel()
+		ctx, partial := withPartialRecorder(ctx)
 		if err := exportAll(ctx, h.sinks, b); err != nil {
 			h.log.WarnContext(ctx, "o11yrum: sink export failed",
 				slog.String("o11yrum.app", service), slog.Any("error", err))
-			refuse(a.origins, rejection{status: http.StatusServiceUnavailable, reason: "sink", retryAfter: sinkRetryAfter})
+			refuse(a.origins, classifySinkRejection(err))
 			return
+		}
+		if rejected := min(partial.rejected(), int64(remaining)); rejected > 0 {
+			drops[reasonSinkPartial] += rejected
+			h.log.WarnContext(ctx, "o11yrum: collector rejected records in partial success",
+				slog.String("o11yrum.app", service),
+				slog.String("o11yrum.signal", string(sig)),
+				slog.Int64("o11yrum.records.rejected", rejected))
 		}
 		// Derivation runs only once the sinks hold the batch: a 503 makes
 		// the client retry it, and counting it first would count it twice.

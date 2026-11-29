@@ -21,6 +21,7 @@ const (
 	reasonRUMShape          = "rum_shape"
 	reasonEventRequired     = "event_required"
 	reasonEventUnregistered = "event_unregistered"
+	reasonSinkPartial       = "sink_partial"
 )
 
 // dropCounts counts records dropped, by reason.

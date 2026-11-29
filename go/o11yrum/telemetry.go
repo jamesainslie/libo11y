@@ -90,7 +90,7 @@ func newTelemetry(mp metric.MeterProvider, log *slog.Logger) *telemetry {
 		t.batches, _ = fallback.Int64Counter("o11yrum.batches")
 	}
 	if t.dropped, err = m.Int64Counter("o11yrum.records.dropped", metric.WithUnit("{record}"),
-		metric.WithDescription("Spans and log records validation dropped, by app, signal and reason.")); !check("o11yrum.records.dropped", err) {
+		metric.WithDescription("Spans and log records dropped by validation or a sink's partial success, by app, signal and reason.")); !check("o11yrum.records.dropped", err) {
 		t.dropped, _ = fallback.Int64Counter("o11yrum.records.dropped")
 	}
 	if t.attrsRemoved, err = m.Int64Counter("o11yrum.attributes.removed", metric.WithUnit("{attribute}"),
