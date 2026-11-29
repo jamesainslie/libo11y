@@ -42,9 +42,14 @@ RSpec.describe Libo11y::Internal::SqlText do
       expect(described_class.summarize("SELECT * FROM #{"t" * 200}")).to eq(["SELECT", ""])
     end
 
-    it "takes linear time on a long run of TABLE IF" do
-      query = "CREATE#{" TABLE IF" * 50_000} EXISTS t"
-      Timeout.timeout(5) { described_class.summarize(query) }
+    it "takes linear time on long runs of TABLE IF and unclosed hint parentheses" do
+      [
+        ["CREATE#{" TABLE IF" * 50_000} EXISTS t", :standard],
+        ["SELECT#{" FROM t FORCE INDEX ( SELECT" * 20_000}", :mysql],
+        ["SELECT#{" FROM t TABLESAMPLE SYSTEM ( SELECT" * 20_000}", :standard]
+      ].each do |query, dialect|
+        Timeout.timeout(5) { described_class.summarize(query, dialect) }
+      end
     end
 
     it "omits collection after sanitizing SQLite double-quoted aliases and index hints" do

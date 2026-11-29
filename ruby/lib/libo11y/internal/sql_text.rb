@@ -23,7 +23,7 @@ module Libo11y
       CLAUSE_KEYWORDS = Set.new(
         %w[
           WHERE JOIN INNER LEFT RIGHT FULL CROSS NATURAL OUTER ON USING GROUP ORDER HAVING LIMIT OFFSET FETCH FOR
-          UNION INTERSECT EXCEPT SET VALUES SELECT RETURNING WINDOW INTO FROM
+          UNION INTERSECT EXCEPT SET VALUES SELECT RETURNING WINDOW INTO FROM TABLESAMPLE
         ]
       ).freeze
 
@@ -176,7 +176,7 @@ module Libo11y
           next if !subquery.empty? && !subquery.last # inside a call or a column list
 
           keyword = tok.upcase
-          next unless names_table?(keyword, toks, k)
+          next unless names_table?(operation, keyword, toks, k)
 
           j = k + 1
           j = skip_if_exists(toks, j) if keyword == "TABLE"
@@ -201,38 +201,121 @@ module Libo11y
       end
 
       # Looks past the table name at toks[j] for the comma of a list of
-      # tables, directly or after an alias, column alias list, and under
-      # SQLite an INDEXED BY or NOT INDEXED hint, and for the parenthesis of
-      # a table function. Returns the index past the skipped tokens, which
-      # keeps summarize linear, and whether the table is one of several or a
-      # table function.
+      # tables, directly or after an alias, column alias list, SQLite
+      # INDEXED BY / NOT INDEXED hint, MySQL index hint, or TABLESAMPLE
+      # clause, and for the parenthesis of a table function. Returns the
+      # index past the skipped tokens, which keeps summarize linear, and
+      # whether the table is one of several or a table function.
       def table_follower(keyword, toks, j, sqlite)
         last = toks.length
         nxt = j + 1
         return [nxt, false] if nxt >= last
         return [nxt, true] if toks[nxt] == "," # a list of tables
 
-        from_or_join = %w[FROM JOIN].include?(keyword)
-        return [nxt, true] if toks[nxt] == "(" && from_or_join # a table function
-        return [nxt, false] unless from_or_join || keyword == "UPDATE"
+        table_clause = %w[FROM JOIN USING].include?(keyword)
+        return [nxt, true] if toks[nxt] == "(" && table_clause # a table function
+        return [nxt, false] unless table_clause || keyword == "UPDATE"
 
-        if sqlite
-          after = skip_sqlite_index_hint(toks, nxt)
-          return [after, after < last && toks[after] == ","] if after != nxt
-        end
+        after, unclosed = skip_table_hints(toks, nxt, sqlite)
+        return [last, true] if unclosed
+        return [after, after < last && toks[after] == ","] if after != nxt
+
         after_alias = skip_table_alias(toks, nxt, sqlite)
         return [nxt, false] if after_alias.nil?
 
         nxt = after_alias
 
-        if nxt < last && toks[nxt] == "(" && from_or_join
+        if nxt < last && toks[nxt] == "(" && table_clause
           # A flat list of column aliases: FROM users u(a, b), orders o
           close = nxt + 1
           close += 1 while close < last && toks[close] != ")" && toks[close] != "("
           nxt = close + 1 if close < last && toks[close] == ")"
         end
-        nxt = skip_sqlite_index_hint(toks, nxt) if sqlite
+        nxt, unclosed = skip_table_hints(toks, nxt, sqlite)
+        return [last, true] if unclosed
+
         [nxt, nxt < last && toks[nxt] == ","]
+      end
+
+      # Advances past SQLite index hints, MySQL index hints, and TABLESAMPLE
+      # clauses between a table name (or its alias) and a table-list comma.
+      def skip_table_hints(toks, idx, sqlite)
+        loop do
+          prev = idx
+          idx = skip_sqlite_index_hint(toks, idx) if sqlite
+          idx, unclosed = skip_mysql_index_hints(toks, idx)
+          return [toks.length, true] if unclosed
+
+          idx, unclosed = skip_table_sample(toks, idx)
+          return [toks.length, true] if unclosed
+
+          return [idx, false] if idx == prev
+        end
+      end
+
+      def skip_mysql_index_hints(toks, idx)
+        last = toks.length
+        while idx + 2 < last
+          break unless %w[USE FORCE IGNORE].include?(toks[idx].upcase)
+          break unless %w[INDEX KEY].include?(toks[idx + 1].upcase)
+
+          pos = skip_mysql_hint_scope(toks, idx + 2)
+          return [idx, false] if pos.nil?
+
+          after, unclosed = skip_balanced_parens(toks, pos)
+          return [last, true] if unclosed
+          return [idx, false] if after == pos
+
+          idx = after
+        end
+        [idx, false]
+      end
+
+      def skip_mysql_hint_scope(toks, pos)
+        last = toks.length
+        return pos unless pos < last && toks[pos].casecmp?("FOR")
+
+        pos += 1
+        return pos + 1 if pos < last && toks[pos].casecmp?("JOIN")
+        return pos + 2 if pos + 1 < last && %w[ORDER GROUP].include?(toks[pos].upcase) && toks[pos + 1].casecmp?("BY")
+
+        nil
+      end
+
+      def skip_table_sample(toks, idx)
+        last = toks.length
+        return [idx, false] if idx + 2 >= last || !toks[idx].casecmp?("TABLESAMPLE")
+
+        pos = idx + 1
+        pos += 1 if name?(toks[pos], false)
+        after, unclosed = skip_balanced_parens(toks, pos)
+        return [last, true] if unclosed
+        return [idx, false] if after == pos
+
+        pos = after
+        if pos < last && toks[pos].casecmp?("REPEATABLE")
+          rep, rep_unclosed = skip_balanced_parens(toks, pos + 1)
+          return [last, true] if rep_unclosed
+
+          pos = rep if rep > pos + 1
+        end
+        [pos, false]
+      end
+
+      def skip_balanced_parens(toks, pos)
+        last = toks.length
+        return [pos, false] if pos >= last || toks[pos] != "("
+
+        depth = 1
+        idx = pos + 1
+        while idx < last
+          depth += 1 if toks[idx] == "("
+          depth -= 1 if toks[idx] == ")"
+          return [idx + 1, false] if depth.zero?
+
+          idx += 1
+        end
+        [last, true]
       end
 
       # Under :sqlite, sanitize replaces double-quoted tokens (including
@@ -273,12 +356,13 @@ module Libo11y
         text.byteslice(0, cut)
       end
 
-      def names_table?(keyword, toks, k)
+      def names_table?(operation, keyword, toks, k)
         prev = k.positive? ? toks[k - 1].upcase : ""
         case keyword
         when "JOIN", "INTO", "TABLE" then true
         when "FROM" then prev != "DISTINCT" # a IS DISTINCT FROM b compares values
         when "UPDATE" then !UPDATE_CLAUSE.include?(prev)
+        when "USING" then %w[DELETE MERGE].include?(operation) && k + 1 < toks.length && toks[k + 1] != "("
         else false
         end
       end
