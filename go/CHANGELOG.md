@@ -71,9 +71,10 @@ adhere to [Semantic Versioning](https://semver.org/).
   passed through `slog.Any` are now walked on their dotted member keys on
   every slog sink and canonicalized through `attrNode` under classified
   keys, matching third-party log bridges.
-- `Shutdown` now recovers panics from extra log sinks during best-effort
-  `o11y.telemetry.dropped` emission so a panicking sink cannot crash the
-  process or skip drop reporting for remaining failed signals.
+- `Shutdown` now recovers and isolates panics per log sink during
+  best-effort `o11y.telemetry.dropped` emission so a panicking extra sink
+  cannot crash the process, silence healthy sinks registered after it, or
+  skip drop reporting for remaining failed signals.
 - PII hashing now matches `otelslog` for `uint64` values above
   `math.MaxInt64` across top-level attributes, slog groups, and Go maps,
   and renders `error` values under classified keys via `Error()` (with panic
@@ -81,6 +82,20 @@ adhere to [Semantic Versioning](https://semver.org/).
 - A blank or whitespace-only `service.version` passed through
   `WithResourceAttributes` after `WithServiceVersion` now falls back to
   `0.0.0-unknown` and sets `o11y.config.service_version_fallback=true`.
+- `complex64` and `complex128` values (and pointers, slices, or maps holding
+  them) are now classified on their `r` and `i` components on every slog
+  sink and rendered as `{i, r}` objects under `PIIHash`, matching `otelslog`.
+- Failed `New` and `Setup` initialization cleanup now bounds its wait by
+  `ctx.Done()`, so an unresponsive injected exporter or reader cannot hang
+  failed construction past the caller's deadline.
+- Nested `slog.Group` attributes and `WithGroup` chains now enforce the same
+  16-level depth and 2048-node limits in both fan-out preprocessing and
+  per-sink classification, failing closed past either bound.
+- PII hashing now iterates Go maps with `MapRange`, avoiding a panic when a
+  map under a classified key contains a `math.NaN()` float key.
+- `o11ytest`: `(*Recorder).AssertConforms` now checks span event and span
+  link attributes for secret-classified keys in the clear, in addition to
+  top-level span attributes.
 - PII hashing now canonicalizes `time.Duration` as nanoseconds and
   `time.Time` as Unix nanoseconds on the slog path, so slog groups and
   maps containing durations or timestamps hash identically to the

@@ -51,6 +51,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -268,19 +269,14 @@ func newSDK(ctx context.Context, s *settings) (_ *SDK, err error) {
 
 // abandon stops a pipeline that New or Setup is discarding because
 // construction failed. Nothing in it is worth flushing, so the parts it
-// holds are stopped directly, each exactly once, with a context that is
+// holds are stopped concurrently, each exactly once, with a context that is
 // already past its deadline: the log processors, the span processors
-// (including one from [WithSpanProcessor]), and the meter provider. The
-// trace and log providers are not shut down, so how they would treat a
-// done context does not matter; they are dropped with the SDK. Fields not
-// yet built are skipped.
+// (including one from [WithSpanProcessor]), the meter provider, and any
+// unowned injected parts. Fields not yet built are skipped.
 //
-// What is guaranteed: abandon itself does not wait on the network, so the
-// constructor returns promptly, and every processor and reader has been
-// told to stop. A batch processor's goroutine may outlive abandon while it
-// drains its queue into an exporter that honours the expired context, and
-// a periodic metric export already in flight can hold the reader's
-// shutdown until that export returns.
+// What is guaranteed: abandon bounds its wait by ctx.Done(), so a part that
+// ignores cancellation cannot hold New or Setup past the caller's deadline,
+// and every processor, reader, and exporter has been told to stop.
 //
 // Each call runs user code (an injected processor, reader, or exporter),
 // so a panic from one is recovered and discarded: abandon may run while a
@@ -291,21 +287,51 @@ func (s *SDK) abandon(ctx context.Context) {
 	if !s.shutdownStarted.CompareAndSwap(false, true) {
 		return
 	}
-	defer close(s.shutdownDone)
-	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), time.Unix(0, 0))
-	defer cancel()
-
+	stops := make([]func(context.Context) error, 0, len(s.logProcessors)+len(s.spanProcessors)+1+len(s.injected))
 	for _, p := range s.logProcessors {
-		stopQuietly(ctx, p.Shutdown)
+		stops = append(stops, p.Shutdown)
 	}
 	for _, p := range s.spanProcessors {
-		stopQuietly(ctx, p.Shutdown)
+		stops = append(stops, p.Shutdown)
 	}
 	if s.meterProvider != nil {
-		stopQuietly(ctx, s.meterProvider.Shutdown)
+		stops = append(stops, s.meterProvider.Shutdown)
 	}
 	for _, p := range s.injected {
-		stopQuietly(ctx, p.stop)
+		stops = append(stops, p.stop)
+	}
+	stopAllBounded(ctx, stops, func() { close(s.shutdownDone) })
+}
+
+// stopAllBounded runs every stop concurrently with an already-expired context,
+// calls onDone (when non-nil) once all have returned, and waits at most until
+// ctx ends so an unresponsive part cannot hang failed initialization.
+func stopAllBounded(ctx context.Context, stops []func(context.Context) error, onDone func()) {
+	if len(stops) == 0 {
+		if onDone != nil {
+			onDone()
+		}
+		return
+	}
+	stopCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), time.Unix(0, 0))
+	done := make(chan struct{})
+	go func() {
+		defer func() {
+			cancel()
+			if onDone != nil {
+				onDone()
+			}
+			close(done)
+		}()
+		var wg sync.WaitGroup
+		for _, stop := range stops {
+			wg.Go(func() { stopQuietly(stopCtx, stop) })
+		}
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
@@ -738,12 +764,12 @@ wait:
 	}
 }
 
-// emitDroppedSafe emits one o11y.telemetry.dropped event and recovers any
-// panic from an extra log sink so best-effort shutdown drop reporting never
-// crashes the process or blocks reporting for remaining signals.
+// emitDroppedSafe emits one o11y.telemetry.dropped event with per-sink panic
+// isolation so a panicking extra log sink cannot crash the process, silence
+// later sinks, or block reporting for remaining signals.
 func (s *SDK) emitDroppedSafe(ctx context.Context, signal string, cause error) {
 	defer func() { _ = recover() }()
-	s.emitDropped(ctx, signal, cause)
+	s.emitDropped(fanout.WithRecover(ctx), signal, cause)
 }
 
 // shutdownReserve is the most [SDK.Shutdown] keeps back from the signals'

@@ -7167,7 +7167,8 @@ classification on every signal:
 
 - Classification is by key. On logs a grouped attribute is judged on its
   dotted key (`slog.Group("host", slog.String("ip", v))` is `host.ip`), and
-  Go maps, OTel `attribute.Value` maps and slices, slices of them, and
+  Go maps, OTel `attribute.Value` maps and slices, `complex64`/`complex128`
+  numbers (which `otelslog` expands to `{r, i}` maps), slices of them, and
   pointers logged as one value are walked on every sink and bridge so their
   members are judged the same way. A group
   whose own dotted key is classified is one value under that key, as a map
@@ -7175,9 +7176,10 @@ classification on every signal:
   `logger.WithGroup("http.request.header.authorization")` are dropped with
   everything inside them, and under `PIIHash` a group under a `pii` key
   becomes one token, the same token a bridge produces for it. The walk
-  fails closed: it stops at the first reference back into the current path
-  (a cycle), past 16 levels, or after 2048 nodes, and drops what remains
-  instead of forwarding it unexamined.
+  fails closed for both slog groups and composite values: it stops at the
+  first reference back into the current path (a cycle), past 16 levels, or
+  after 2048 nodes, and drops what remains instead of forwarding it
+  unexamined.
 - `PIIHash` replaces a value with `hmac-sha256:` followed by 32 hex
   digits: HMAC-SHA256 keyed by `WithPIIHashKey`, truncated to 128 bits,
   over one canonical rendering shared by every signal, so a value
@@ -7187,7 +7189,12 @@ classification on every signal:
   bridge path truncate maps, slices, and scalar slices at the same point,
   so they agree on those. A Go value with levels a bridge flattens away,
   such as pointers, can truncate at a different point and get a different
-  token.
+  token. A third-party bridge attached directly to `SDK.LoggerProvider`
+  also converts some Go values before `redactingLogProcessor` sees them
+  (`net.IP` and other named byte-slice types become integer slices, `nil`
+  becomes an empty value, and nested `slog.LogValuer`s inside maps remain
+  unresolved), so those values tokenize differently than through
+  `SDK.Logger()`, which renders `net.IP` as text to match spans.
 - `WithAttrReplacer` runs on every slog sink before classification, so
   renaming a key to a classified name cannot bypass the policy (renaming a
   classified key to an unclassified one is the replacer's own decision).

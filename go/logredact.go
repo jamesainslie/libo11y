@@ -10,6 +10,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/libo11y/libo11y/go/internal/fanout"
 	"github.com/libo11y/libo11y/go/internal/spectables"
 	"github.com/libo11y/libo11y/go/spec"
 )
@@ -93,12 +94,16 @@ func (c *classifier) Handle(ctx context.Context, record slog.Record) error {
 // from comparing slog values, because slog.Value.Equal panics on
 // uncomparable values.
 func (c *classifier) classifyAttr(groups []string, a slog.Attr) (out slog.Attr, keep, changed bool) {
-	return c.classifyAttrIn(groups, a, nil)
+	return c.classifyAttrIn(groups, a, len(groups), nil)
 }
 
-// classifyAttrIn is classifyAttr within an ongoing composite walk; w is nil
-// at the top of an attribute, and a walk starts when a composite is found.
-func (c *classifier) classifyAttrIn(groups []string, a slog.Attr, w *compositeWalk) (out slog.Attr, keep, changed bool) {
+// classifyAttrIn is classifyAttr within an ongoing group or composite walk;
+// w is nil at the top of an attribute, and a walk starts when a group or
+// composite is entered.
+func (c *classifier) classifyAttrIn(groups []string, a slog.Attr, depth int, w *compositeWalk) (out slog.Attr, keep, changed bool) {
+	if len(groups) > maxCompositeDepth {
+		return slog.Attr{}, false, true
+	}
 	a.Value = a.Value.Resolve()
 	if a.Value.Kind() == slog.KindGroup {
 		path := groups
@@ -113,11 +118,21 @@ func (c *classifier) classifyAttrIn(groups []string, a slog.Attr, w *compositeWa
 			}
 			path = append(slices.Clone(groups), a.Key)
 		}
+		if w == nil {
+			w = newCompositeWalk()
+		}
+		if depth >= maxCompositeDepth || len(path) > maxCompositeDepth || !w.spend() {
+			return slog.Attr{}, false, true
+		}
 		members := a.Value.Group()
 		kept := make([]slog.Attr, 0, len(members))
 		memberChanged := false
 		for _, m := range members {
-			mo, mk, mc := c.classifyAttrIn(path, m, w)
+			if !w.spend() {
+				memberChanged = true
+				break
+			}
+			mo, mk, mc := c.classifyAttrIn(path, m, depth+1, w)
 			memberChanged = memberChanged || mc
 			if mk {
 				kept = append(kept, mo)
@@ -140,7 +155,7 @@ func (c *classifier) classifyAttrIn(groups []string, a slog.Attr, w *compositeWa
 				w = newCompositeWalk()
 			}
 			path := append(slices.Clone(groups), a.Key)
-			if v, vk, vc, ok := c.classifyComposite(path, a.Value.Any(), 0, w); ok {
+			if v, vk, vc, ok := c.classifyComposite(path, a.Value.Any(), depth, w); ok {
 				switch {
 				case !vc:
 					return a, true, false
@@ -160,21 +175,22 @@ func (c *classifier) classifyAttrIn(groups []string, a slog.Attr, w *compositeWa
 	return res, true, true
 }
 
-// maxCompositeDepth bounds how deeply a composite walk goes: nested maps by
-// effective key length, and nested slices and pointer indirections by walk
-// depth. The key-length bound counts the handler's own groups too, so a
-// composite under very deeply grouped handlers fails closed even when it is
-// shallow itself; that is deliberate, since the bound must hold whatever the
-// nesting came from. A map or slice past the bound is dropped rather than
-// forwarded unexamined.
-const maxCompositeDepth = 16
+// maxCompositeDepth bounds how deeply a group or composite walk goes: nested
+// groups and maps by effective key length, and nested slices and pointer
+// indirections by walk depth. The key-length bound counts the handler's own
+// groups too, so a composite under very deeply grouped handlers fails closed
+// even when it is shallow itself; that is deliberate, since the bound must
+// hold whatever the nesting came from. A group, map, or slice past the bound
+// is dropped rather than forwarded unexamined.
+const maxCompositeDepth = fanout.MaxGroupDepth
 
-// compositeWalkBudget caps the nodes (maps, slices, pointers, and their
-// members) one walk visits. Shared references make a value without cycles
-// (a map referenced by several members on every level) expand exponentially
-// when walked; past the budget the walk drops what remains, so the work, and
-// the rebuilt value every sink then encodes, stays bounded.
-const compositeWalkBudget = 2048
+// compositeWalkBudget caps the nodes (groups, maps, slices, pointers, and
+// their members) one walk visits. Shared references make a value without
+// cycles (a map or group referenced by several members on every level)
+// expand exponentially when walked; past the budget the walk drops what
+// remains, so the work, and the rebuilt value every sink then encodes, stays
+// bounded.
+const compositeWalkBudget = fanout.MaxGroupNodes
 
 // compositeWalk is the state of one walk over a composite value: the
 // identities of the maps, slices, and pointers on the current path, to cut
@@ -219,15 +235,14 @@ func identity(v reflect.Value) uintptr {
 }
 
 // classifyComposite walks a Go value logged as one slog value when it is a
-// map, an OTel attribute.Value map or slice, or a slice or array that can
-// hold one, so its members are judged on their dotted effective keys under
-// path (the holder's effective key) like slog groups are. Non-nil pointers
-// and interfaces are followed, and map keys that are not strings are rendered
-// with %+v, as otelslog does, so the walk covers the map values otelslog
-// makes (it also turns complex numbers into small maps of their parts, which
-// carry nothing to classify). The console, extra sinks, the OTLP leg, and
-// other bridges therefore agree. ok is false for any other value, which stays
-// a leaf.
+// map, an OTel attribute.Value map or slice, a complex64/complex128 (which
+// otelslog expands to a {r, i} map), or a slice or array that can hold one,
+// so its members are judged on their dotted effective keys under path (the
+// holder's effective key) like slog groups are. Non-nil pointers and
+// interfaces are followed, and map keys that are not strings are rendered
+// with %+v, as otelslog does, so the walk covers every map value otelslog
+// makes. The console, extra sinks, the OTLP leg, and other bridges therefore
+// agree. ok is false for any other value, which stays a leaf.
 //
 // A map or slice emptied by classification is dropped (keep false); a
 // changed one is rebuilt as map[string]any, []any, or attribute.Value holding
@@ -268,6 +283,13 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 			return x, true, false, true
 		}
 		return co, ck, true, true
+	}
+	if z, isComplex := complexParts(rv.Interface()); isComplex {
+		if depth >= maxCompositeDepth || len(path) > maxCompositeDepth || !w.spend() {
+			return nil, false, true, true
+		}
+		co, ck, cc := c.classifyComplex(path, x, z, w)
+		return co, ck, cc, true
 	}
 	if !mayHoldMap(rv) {
 		return x, true, false, false
@@ -338,19 +360,68 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 	return kept, len(kept) > 0, true, true
 }
 
-var attrValueType = reflect.TypeFor[attribute.Value]()
+var (
+	attrValueType  = reflect.TypeFor[attribute.Value]()
+	complex64Type  = reflect.TypeFor[complex64]()
+	complex128Type = reflect.TypeFor[complex128]()
+)
+
+// complexParts returns x as complex128 when x is a plain complex64 or
+// complex128, the two complex types otelslog expands into {r, i} maps.
+func complexParts(x any) (complex128, bool) {
+	switch z := x.(type) {
+	case complex64:
+		return complex128(z), true
+	case complex128:
+		return z, true
+	default:
+		return 0, false
+	}
+}
+
+// classifyComplex classifies the r and i components that otelslog expands a
+// complex number into. An unchanged complex stays its original Go value; a
+// changed one becomes map[string]any holding only surviving or tokenized
+// components, or is dropped when neither survives.
+func (c *classifier) classifyComplex(path []string, orig any, z complex128, w *compositeWalk) (out any, keep, changed bool) {
+	kept := make(map[string]any, 2)
+	for _, part := range [2]struct {
+		key string
+		val float64
+	}{{"i", imag(z)}, {"r", real(z)}} {
+		if !w.spend() {
+			changed = true
+			break
+		}
+		class := c.policy.lookup(attribute.Key(effectiveKey(path, part.key)))
+		if c.policy.actionFor(class) != actionKeep {
+			changed = true
+			if c.policy.decideClass(spec.SignalLogs, class) == actionRewrite {
+				kept[part.key] = c.policy.token(canonicalFloat(part.val))
+			}
+			continue
+		}
+		kept[part.key] = part.val
+	}
+	if !changed {
+		return orig, true, false
+	}
+	return kept, len(kept) > 0, true
+}
 
 // mayHoldMap reports whether v is a map, or a slice or array whose elements
-// can be or lead to one (including attribute.Value composites). Slices of
-// scalars ([]byte, []string) are leaves and are never walked element by
-// element.
+// can be or lead to one (including attribute.Value composites and plain
+// complex64/complex128 values that otelslog expands to maps; scalar
+// attribute.Value and complex values are handled before mayHoldMap). Slices
+// of other scalars ([]byte, []string) are leaves and are never walked
+// element by element.
 func mayHoldMap(v reflect.Value) bool {
 	switch v.Kind() {
 	case reflect.Map:
 		return true
 	case reflect.Slice, reflect.Array:
 		elem := v.Type().Elem()
-		if elem == attrValueType {
+		if elem == attrValueType || elem == complex64Type || elem == complex128Type {
 			return true
 		}
 		switch elem.Kind() {

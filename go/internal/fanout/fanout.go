@@ -25,6 +25,13 @@ import (
 const (
 	TraceIDKey = "trace_id"
 	SpanIDKey  = "span_id"
+
+	// MaxGroupDepth caps how many nested slog groups fanout descends into;
+	// deeper groups are dropped (fail closed), matching o11y's composite walk.
+	MaxGroupDepth = 16
+	// MaxGroupNodes caps the attributes and groups one fanout walk visits;
+	// anything past the budget is dropped (fail closed).
+	MaxGroupNodes = 2048
 )
 
 // Correlate wraps a sink so every record emitted inside a valid span
@@ -75,10 +82,12 @@ func (c correlated) WithGroup(name string) slog.Handler {
 // group names enclosing the attribute. Returning a zero Attr drops it.
 type ReplaceFunc func(groups []string, attr slog.Attr) slog.Attr
 
-// mark is what WithForce and WithReserved put on a context. One value holds
-// both, so the handler reads the context once per record.
+// mark is what WithForce, WithReserved, and WithRecover put on a context.
+// One value holds all of them, so the handler reads the context once per
+// record.
 type mark struct {
 	forced      bool
+	recoverLegs bool
 	reserved    slog.Attr
 	hasReserved bool
 }
@@ -116,6 +125,15 @@ func isForced(ctx context.Context) bool { return markOf(ctx).forced }
 func WithReserved(ctx context.Context, attr slog.Attr) context.Context {
 	m := markOf(ctx)
 	m.reserved, m.hasReserved = attr, true
+	return context.WithValue(ctx, markKey{}, m)
+}
+
+// WithRecover marks ctx so the Handler isolates a panic from any individual
+// leg and continues dispatching to the remaining legs. Used for best-effort
+// shutdown drop events so a panicking extra sink cannot silence later sinks.
+func WithRecover(ctx context.Context) context.Context {
+	m := markOf(ctx)
+	m.recoverLegs = true
 	return context.WithValue(ctx, markKey{}, m)
 }
 
@@ -232,14 +250,28 @@ func (h *Handler) Handle(ctx context.Context, record slog.Record) error {
 
 	var errs []error
 	for _, leg := range h.legs {
-		if !m.forced && !leg.Enabled(ctx, record.Level) {
-			continue
+		var err error
+		if m.recoverLegs {
+			err = dispatchRecover(ctx, leg, m.forced, record.Level, flat)
+		} else {
+			if !m.forced && !leg.Enabled(ctx, record.Level) {
+				continue
+			}
+			err = leg.Handle(ctx, flat.Clone())
 		}
-		if err := leg.Handle(ctx, flat.Clone()); err != nil {
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func dispatchRecover(ctx context.Context, leg slog.Handler, forced bool, level slog.Level, rec slog.Record) (err error) {
+	defer func() { _ = recover() }()
+	if !forced && !leg.Enabled(ctx, level) {
+		return nil
+	}
+	return leg.Handle(ctx, rec.Clone())
 }
 
 func (h *Handler) clone() *Handler {
@@ -281,10 +313,29 @@ func (h *Handler) foldFrames(recordAttrs []slog.Attr) []slog.Attr {
 
 // processAttrs resolves, filters, and replaces attributes at the current
 // group path per the slog.Handler contract: zero attrs are dropped, empty
-// keyed non-groups are dropped, empty-keyed groups are inlined, and empty
-// groups are elided.
+// keyed non-groups are dropped, empty-keyed groups are inlined, empty groups
+// are elided, and each top-level attribute's group walk fails closed past
+// MaxGroupDepth or MaxGroupNodes without starving sibling attributes.
 func (h *Handler) processAttrs(attrs []slog.Attr) []slog.Attr {
-	return h.processAttrsAt(h.groupPath(), attrs)
+	if len(h.frames) > MaxGroupDepth {
+		return nil
+	}
+	path := h.groupPath()
+	out := make([]slog.Attr, 0, len(attrs))
+	for _, a := range attrs {
+		w := attrWalk{budget: MaxGroupNodes}
+		out = h.appendProcessedAttr(out, path, a, len(h.frames), &w)
+	}
+	return out
+}
+
+type attrWalk struct {
+	budget int
+}
+
+func (w *attrWalk) spend() bool {
+	w.budget--
+	return w.budget >= 0
 }
 
 func (h *Handler) groupPath() []string {
@@ -298,59 +349,75 @@ func (h *Handler) groupPath() []string {
 	return path
 }
 
-func (h *Handler) processAttrsAt(path []string, attrs []slog.Attr) []slog.Attr {
+func (h *Handler) processAttrsAt(path []string, attrs []slog.Attr, depth int, w *attrWalk) []slog.Attr {
+	if depth > MaxGroupDepth || len(path) > MaxGroupDepth {
+		return nil
+	}
 	out := make([]slog.Attr, 0, len(attrs))
 	for _, a := range attrs {
-		a.Value = a.Value.Resolve()
-		if a.Equal(slog.Attr{}) {
-			continue
+		if !w.spend() {
+			break
 		}
-		// trace_id and span_id are reserved at the top level: only the
-		// correlation layer may write them. Dropping user-supplied ones
-		// prevents duplicate JSON keys that shadow the genuine identity
-		// at query time.
-		if len(path) == 0 && (a.Key == TraceIDKey || a.Key == SpanIDKey) {
-			continue
-		}
-		if a.Value.Kind() == slog.KindGroup {
-			// Inlined (empty-keyed) groups do not contribute to the group
-			// path, matching ReplaceAttr semantics in the standard library.
-			// The copy also prevents sibling groups from aliasing one
-			// backing array.
-			memberPath := path
-			if a.Key != "" {
-				memberPath = make([]string, len(path)+1)
-				copy(memberPath, path)
-				memberPath[len(path)] = a.Key
-			}
-			members := h.processAttrsAt(memberPath, a.Value.Group())
-			switch {
-			case len(members) == 0:
-				// Elide empty groups.
-			case a.Key == "":
-				// Inline members of empty-keyed groups.
-				out = append(out, members...)
-			default:
-				out = append(out, slog.Attr{Key: a.Key, Value: slog.GroupValue(members...)})
-			}
-			continue
-		}
-		if a.Key == "" {
-			continue
-		}
-		if h.replace != nil {
-			a = h.replace(append([]string(nil), path...), a)
-			a.Value = a.Value.Resolve()
-			if a.Equal(slog.Attr{}) || a.Key == "" {
-				continue
-			}
-			// The replacer can rename an attribute to a reserved key, so
-			// the guard above runs again on what it returns.
-			if len(path) == 0 && (a.Key == TraceIDKey || a.Key == SpanIDKey) {
-				continue
-			}
-		}
-		out = append(out, a)
+		out = h.appendProcessedAttr(out, path, a, depth, w)
 	}
 	return out
+}
+
+func (h *Handler) appendProcessedAttr(out []slog.Attr, path []string, a slog.Attr, depth int, w *attrWalk) []slog.Attr {
+	a.Value = a.Value.Resolve()
+	if a.Equal(slog.Attr{}) {
+		return out
+	}
+	// trace_id and span_id are reserved at the top level: only the
+	// correlation layer may write them. Dropping user-supplied ones
+	// prevents duplicate JSON keys that shadow the genuine identity
+	// at query time.
+	if len(path) == 0 && (a.Key == TraceIDKey || a.Key == SpanIDKey) {
+		return out
+	}
+	if a.Value.Kind() == slog.KindGroup {
+		if depth >= MaxGroupDepth {
+			return out
+		}
+		// Inlined (empty-keyed) groups do not contribute to the group
+		// path, matching ReplaceAttr semantics in the standard library.
+		// The copy also prevents sibling groups from aliasing one
+		// backing array.
+		memberPath := path
+		if a.Key != "" {
+			if len(path) >= MaxGroupDepth {
+				return out
+			}
+			memberPath = make([]string, len(path)+1)
+			copy(memberPath, path)
+			memberPath[len(path)] = a.Key
+		}
+		members := h.processAttrsAt(memberPath, a.Value.Group(), depth+1, w)
+		switch {
+		case len(members) == 0:
+			// Elide empty groups.
+		case a.Key == "":
+			// Inline members of empty-keyed groups.
+			out = append(out, members...)
+		default:
+			out = append(out, slog.Attr{Key: a.Key, Value: slog.GroupValue(members...)})
+		}
+		return out
+	}
+	if a.Key == "" {
+		return out
+	}
+	if h.replace != nil {
+		a = h.replace(append([]string(nil), path...), a)
+		a.Value = a.Value.Resolve()
+		if a.Equal(slog.Attr{}) || a.Key == "" {
+			return out
+		}
+		// The replacer can rename an attribute to a reserved key, so
+		// the guard above runs again on what it returns.
+		if len(path) == 0 && (a.Key == TraceIDKey || a.Key == SpanIDKey) {
+			return out
+		}
+	}
+	return append(out, a)
 }
