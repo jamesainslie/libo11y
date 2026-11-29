@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Source map cache invalidation now tracks generations per active key rather
+  than cache-wide, so invalidating one map no longer discards an unrelated
+  in-flight load.
+
 ## [0.5.1] - 2026-11-29
 
 ### Fixed

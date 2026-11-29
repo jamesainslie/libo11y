@@ -3,6 +3,7 @@ package o11yrum
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -632,6 +633,107 @@ func TestCacheInvalidateFencesInFlightLoad(t *testing.T) {
 	<-firstDone
 	if m, err, cached := c.lookup("k"); !cached || err != nil || m == nil {
 		t.Fatalf("after stale miss finished, lookup = (%v, %v, %v), want cached map", m, err, cached)
+	}
+	c.mu.Lock()
+	leftover := len(c.inFlight)
+	c.mu.Unlock()
+	if leftover != 0 {
+		t.Fatalf("inFlight map retained %d entries after loads finished, want 0", leftover)
+	}
+}
+
+func TestCacheCanceledCallerKeepsFlightFencedAndCleansUp(t *testing.T) {
+	store := &gatedFirstGetStore{
+		memStore: newMemStore(),
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	c := newMapCache(store, testSymCfg, 0, time.Now)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := c.get(ctx, "k")
+		errCh <- err
+	}()
+	<-store.started
+	cancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled get err = %v, want context.Canceled", err)
+	}
+
+	if err := store.Put(context.Background(), "k", fixtureMap(t)); err != nil {
+		t.Fatal(err)
+	}
+	c.invalidate("k")
+
+	// A lookup after cancel + invalidate must start a fresh flight and see the
+	// uploaded map without blocking on the background pre-invalidate load.
+	m, err := c.get(context.Background(), "k")
+	if err != nil || m == nil {
+		t.Fatalf("post-invalidate get = (%v, %v), want non-nil map", m, err)
+	}
+
+	// Release the stale background load; the cached map must remain and the
+	// cleanup goroutine must remove the flight entry once the load completes.
+	close(store.release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.mu.Lock()
+		leftover := len(c.inFlight)
+		c.mu.Unlock()
+		if leftover == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("inFlight map retained %d entries after canceled background load finished", leftover)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got, err, cached := c.lookup("k"); !cached || err != nil || got == nil {
+		t.Fatalf("after stale background load finished, lookup = (%v, %v, %v), want cached map", got, err, cached)
+	}
+}
+
+func TestCacheInvalidateOtherKeyDoesNotDiscardInFlightLoad(t *testing.T) {
+	store := &gatedFirstGetStore{
+		memStore: newMemStore(),
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	c := newMapCache(store, testSymCfg, 0, time.Now)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m, err := c.get(context.Background(), "a")
+		if err != nil || m != nil {
+			t.Errorf("first get(a) = (%v, %v), want (nil, nil)", m, err)
+		}
+	}()
+	<-store.started
+
+	// Invalidating an unrelated key while "a" is in flight must not prevent
+	// "a"'s completed read from populating the cache.
+	c.invalidate("b")
+	close(store.release)
+	<-done
+
+	if _, _, cached := c.lookup("a"); !cached {
+		t.Fatal("in-flight load of key a was discarded when unrelated key b was invalidated")
+	}
+	before := store.getCount("a")
+	if m, err := c.get(context.Background(), "a"); err != nil || m != nil {
+		t.Fatalf("second get(a) = (%v, %v), want cached (nil, nil)", m, err)
+	}
+	if got := store.getCount("a"); got != before {
+		t.Fatalf("store gets for key a grew from %d to %d after unrelated invalidation", before, got)
+	}
+	c.mu.Lock()
+	leftover := len(c.inFlight)
+	c.mu.Unlock()
+	if leftover != 0 {
+		t.Fatalf("inFlight map retained %d entries after loads finished, want 0", leftover)
 	}
 }
 
