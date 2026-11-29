@@ -899,21 +899,22 @@ RSpec.describe "Telemetry lifecycle" do
       expect(duck_reader.shutdowns).to eq(1)
     end
 
-    it "rolls back or retains reader ownership cleanly on failed late add_metric_reader and attaches pre-existing instruments on retry" do
-      transient_reader = Class.new do
+    it "preserves register_meter_provider ordering, avoids duplicate streams on mid-loop retry, and attaches o11y.schema.violations" do
+      lazy_store_reader = Class.new do
         attr_reader :shutdowns
 
         def initialize
           @shutdowns = 0
-          @failed_once = false
+          @store = nil
+        end
+
+        def register_meter_provider(_provider)
           @store = OpenTelemetry::SDK::Metrics::State::MetricStore.new
         end
 
         def metric_store
-          unless @failed_once
-            @failed_once = true
-            raise "transient boom"
-          end
+          raise "reader not registered" if @store.nil?
+
           @store
         end
 
@@ -926,66 +927,105 @@ RSpec.describe "Telemetry lifecycle" do
         end
       end.new
 
-      mid_loop_store = Class.new(OpenTelemetry::SDK::Metrics::State::MetricStore) do
+      lazy_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: lazy_store_reader
+      )
+      begin
+        lazy_handle.meter("m").create_counter("lazy_c").add(3)
+        expect(lazy_store_reader.collect.map(&:name)).to include("lazy_c")
+      ensure
+        lazy_handle.shutdown
+      end
+      expect(lazy_store_reader.shutdowns).to eq(1)
+
+      fail_on_third = Class.new(OpenTelemetry::SDK::Metrics::State::MetricStore) do
         def initialize
           super
-          @failed_once = false
+          @calls = 0
+          @failed = false
         end
 
         def add_metric_stream(stream)
-          unless @failed_once
-            @failed_once = true
-            raise "mid-loop boom"
+          @calls += 1
+          if @calls == 3 && !@failed
+            @failed = true
+            raise "third stream boom"
           end
           super
         end
       end.new
-      mid_loop_reader = Class.new do
-        attr_reader :shutdowns, :metric_store
-
-        def initialize(store)
-          @shutdowns = 0
-          @metric_store = store
+      fail_on_first = Class.new(OpenTelemetry::SDK::Metrics::State::MetricStore) do
+        def initialize
+          super
+          @failed = false
         end
 
-        def collect = @metric_store.collect
-        def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
-
-        def shutdown(**)
-          @shutdowns += 1
-          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        def add_metric_stream(stream)
+          unless @failed
+            @failed = true
+            raise "first stream boom"
+          end
+          super
         end
-      end.new(mid_loop_store)
+      end.new
+      make_reader = lambda do |store|
+        Class.new do
+          attr_reader :shutdowns, :metric_store
 
+          def initialize(backing)
+            @shutdowns = 0
+            @metric_store = backing
+          end
+
+          def collect = @metric_store.collect
+          def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+
+          def shutdown(**)
+            @shutdowns += 1
+            OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          end
+        end.new(store)
+      end
+
+      r_third = make_reader.call(fail_on_third)
+      r_first = make_reader.call(fail_on_first)
       handle = Libo11y.init(
         service_name: "s", environment: "test", env: Libo11y::HERMETIC,
         console_enabled: false, runtime_metrics: false
       )
       plain_mp = OpenTelemetry::SDK::Metrics::MeterProvider.new
       begin
-        before_counter = handle.meter("m").create_counter("before_attach")
-        before_counter.add(1)
+        first_c = handle.meter("m").create_counter("first_c")
+        second_c = handle.meter("m").create_counter("second_c")
 
-        expect { handle.meter_provider.add_metric_reader(transient_reader) }.to raise_error(RuntimeError, "transient boom")
-        expect { handle.meter_provider.add_metric_reader(transient_reader) }.not_to raise_error
-        after_counter = handle.meter("m").create_counter("after_attach")
-        after_counter.add(2)
-        before_counter.add(3)
-        expect(transient_reader.collect.map(&:name)).to include("before_attach", "after_attach")
+        expect { handle.meter_provider.add_metric_reader(r_third) }.to raise_error(RuntimeError, "third stream boom")
+        expect { plain_mp.add_metric_reader(r_third) }.to raise_error(ArgumentError, /more than one MeterProvider/)
+        expect { handle.meter_provider.add_metric_reader(r_third) }.not_to raise_error
 
-        expect { handle.meter_provider.add_metric_reader(mid_loop_reader) }.to raise_error(RuntimeError, "mid-loop boom")
-        expect { plain_mp.add_metric_reader(mid_loop_reader) }.to raise_error(ArgumentError, /more than one MeterProvider/)
-        expect { handle.meter_provider.add_metric_reader(mid_loop_reader) }.not_to raise_error
-        before_counter.add(4)
-        after_counter.add(5)
-        expect(mid_loop_reader.collect.map(&:name)).to include("before_attach", "after_attach")
+        expect { handle.meter_provider.add_metric_reader(r_first) }.to raise_error(RuntimeError, "first stream boom")
+        expect { handle.meter_provider.add_metric_reader(r_first) }.not_to raise_error
+
+        first_c.add(11)
+        second_c.add(2)
+        handle.logger.info("trigger", { "http.request.header.authorization" => "Bearer secret" })
+
+        third_names = r_third.collect.map(&:name)
+        expect(third_names.count("first_c")).to eq(1)
+        expect(third_names.count("second_c")).to eq(1)
+        expect(third_names.count(Libo11y::Spec::METRIC_SCHEMA_VIOLATIONS)).to eq(1)
+
+        first_names = r_first.collect.map(&:name)
+        expect(first_names.count("first_c")).to eq(1)
+        expect(first_names.count("second_c")).to eq(1)
+        expect(first_names.count(Libo11y::Spec::METRIC_SCHEMA_VIOLATIONS)).to eq(1)
 
         plain_mp.shutdown
-        expect([transient_reader.shutdowns, mid_loop_reader.shutdowns]).to eq([0, 0])
+        expect([r_third.shutdowns, r_first.shutdowns]).to eq([0, 0])
       ensure
         handle.shutdown
       end
-      expect([transient_reader.shutdowns, mid_loop_reader.shutdowns]).to eq([1, 1])
+      expect([r_third.shutdowns, r_first.shutdowns]).to eq([1, 1])
     end
 
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
@@ -997,8 +1037,8 @@ RSpec.describe "Telemetry lifecycle" do
   end
 
   describe "a failed start" do
-    def worker_threads
-      Thread.list.count(&:alive?)
+    def live_threads
+      Thread.list.select(&:alive?)
     end
 
     it "frees the global claim when the injected parts cannot be listed" do
@@ -1013,7 +1053,7 @@ RSpec.describe "Telemetry lifecycle" do
     end
 
     it "cleans up when the start is interrupted by something that is not a StandardError" do
-      before = worker_threads
+      before = live_threads
       interrupting = ->(_record) { raise Interrupt }
 
       setup = lambda do |**options|
@@ -1021,16 +1061,16 @@ RSpec.describe "Telemetry lifecycle" do
       end
 
       expect { setup.call(extra_log_sinks: [interrupting]) }.to raise_error(Interrupt)
-      expect(worker_threads).to eq(before)
+      expect(live_threads - before).to be_empty
       setup.call.shutdown
     end
 
     it "stops the workers it had started" do
       env = otlp_env("http://127.0.0.1:9").merge("OTEL_LOGS_EXPORTER" => "prometheus")
-      before = worker_threads
+      before = live_threads
 
       expect { init_with(env, console_enabled: false) }.to raise_error(Libo11y::UnsupportedProtocol)
-      expect(worker_threads).to eq(before)
+      expect(live_threads - before).to be_empty
     end
   end
 end

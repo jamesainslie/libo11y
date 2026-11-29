@@ -302,8 +302,9 @@ module Libo11y
 
         # Delegates LogRecordData readers (body, attributes, severity_text,
         # trace_id, span_id, etc.) while preserving the LogRecord's original
-        # Time timestamps so BatchLogRecordProcessor subclasses that inspect
-        # record fields before calling super work unchanged.
+        # Time timestamps and converting timestamp assignments to nanoseconds
+        # so BatchLogRecordProcessor subclasses that inspect or edit record
+        # fields before calling super work unchanged.
         class Snapshot < SimpleDelegator
           attr_reader :timestamp, :observed_timestamp
 
@@ -313,8 +314,26 @@ module Libo11y
             @observed_timestamp = observed_timestamp
           end
 
+          def timestamp=(value)
+            @timestamp = value
+            __getobj__.timestamp = to_integer_nanoseconds(value)
+          end
+
+          def observed_timestamp=(value)
+            @observed_timestamp = value
+            __getobj__.observed_timestamp = to_integer_nanoseconds(value)
+          end
+
           def to_log_record_data
             __getobj__
+          end
+
+          private
+
+          def to_integer_nanoseconds(value)
+            return (value.to_r * 1_000_000_000).to_i if value.is_a?(Time)
+
+            value
           end
         end
         private_constant :Snapshot
@@ -646,6 +665,47 @@ module Libo11y
         end
       end
 
+      # Wraps a reader's MetricStore during partial registration to track which
+      # streams succeeded so retries never register duplicates.
+      class StreamGuard
+        def initialize(inner, attached, lock)
+          @inner = inner
+          @attached = attached
+          @lock = lock
+        end
+
+        def add_metric_stream(stream)
+          key = StreamGuard.key_for(stream)
+          return nil if @lock.synchronize { @attached[key] }
+
+          @inner.add_metric_stream(stream)
+          @lock.synchronize { @attached[key] = true }
+          nil
+        end
+
+        def method_missing(name, ...)
+          @inner.public_send(name, ...)
+        end
+
+        def respond_to_missing?(name, include_private = false)
+          @inner.respond_to?(name, include_private)
+        end
+
+        def self.key_for(stream)
+          scope = stream.instrumentation_scope
+          [scope&.name.to_s, scope&.version.to_s, stream.name.to_s, stream.instrument_kind, stream.unit.to_s, stream.description.to_s]
+        end
+      end
+
+      # Prepended onto metric readers registered with libo11y so MetricData
+      # collected by both built-in and user-injected readers sanitizes
+      # overflowing integers, BigDecimal, and Rational values before export.
+      module SanitizedCollect
+        def collect
+          Sanitize.sanitize_metrics(super)
+        end
+      end
+
       # A metric reader as the handle's meter provider registers it. Its
       # shutdown and force_flush take the timeout the provider passes, also
       # when the reader's own take none, as the SDK's in-memory pull
@@ -658,24 +718,31 @@ module Libo11y
         def initialize(reader, failures)
           super(reader)
           @failures = failures
-          @cached_metric_store = nil
-          @use_cached_metric_store = false
+          @stream_lock = Mutex.new
+          @tracking_streams = false
+          @attached_streams = {}
         end
 
         # @api private
-        def with_cached_metric_store(store)
-          @cached_metric_store = store
-          @use_cached_metric_store = true
-          yield
-        ensure
-          @cached_metric_store = nil
-          @use_cached_metric_store = false
+        def start_tracking_streams!
+          @stream_lock.synchronize { @tracking_streams = true }
+        end
+
+        # @api private
+        def stop_tracking_streams!
+          @stream_lock.synchronize { @tracking_streams = false }
+        end
+
+        # @api private
+        def attached_stream?(key)
+          @stream_lock.synchronize { @attached_streams.key?(key) }
         end
 
         def metric_store
-          return @cached_metric_store if @use_cached_metric_store
+          store = __getobj__.metric_store
+          return store unless @stream_lock.synchronize { @tracking_streams }
 
-          __getobj__.metric_store
+          StreamGuard.new(store, @attached_streams, @stream_lock)
         end
 
         def shutdown(timeout: nil)
@@ -879,6 +946,7 @@ module Libo11y
           @owner = owner || self
           @mutex = Mutex.new
           @meters = {}
+          @internal_instruments = []
           @readers = {}.compare_by_identity
           @partial_readers = {}.compare_by_identity
           @closed = false
@@ -890,8 +958,22 @@ module Libo11y
           safe_attributes = Bridges.scrub_otel_value(attributes, homogeneous_arrays: true)
           key = [safe_name, safe_version, safe_attributes]
           @mutex.synchronize do
-            @meters[key] ||= PolicyMeter.new(@inner.meter(safe_name, version: safe_version, attributes: safe_attributes), @policy)
+            @meters[key] ||= PolicyMeter.new(
+              @inner.meter(safe_name, version: safe_version, attributes: safe_attributes),
+              @policy,
+              scope_name: safe_name,
+              scope_version: safe_version
+            )
           end
+        end
+
+        # Registers an instrument built directly on @inner (such as
+        # o11y.schema.violations) so a retried late reader attaches to it too.
+        #
+        # @api private
+        def track_internal_instrument(instrument, scope_name:, scope_version:, name:, unit:, description:)
+          key = [scope_name.to_s, scope_version.to_s, name.to_s, instrument.instrument_kind, unit.to_s, description.to_s]
+          @mutex.synchronize { @internal_instruments << [key, instrument] }
         end
 
         def add_metric_reader(reader)
@@ -907,22 +989,9 @@ module Libo11y
 
             if (partial = @partial_readers[raw])
               attach_partial_reader(raw, partial)
-              return nil
+            else
+              register_new_reader(raw)
             end
-
-            isolated = Ownership.reader_for_provider(raw, @failures)
-            Ownership.claim_reader(raw, self, part_owner: @owner, sdk_provider: @inner)
-            begin
-              register_reader_on_sdk(raw, isolated)
-            rescue StandardError
-              if @inner.metric_readers.any? { |known| known.equal?(isolated) }
-                @partial_readers[raw] = isolated
-              else
-                Ownership.release_reader(raw, self, sdk_provider: @inner)
-              end
-              raise
-            end
-            @readers[raw] = true
           end
           nil
         end
@@ -935,21 +1004,42 @@ module Libo11y
 
         private
 
-        def register_reader_on_sdk(raw, isolated)
-          if raw.respond_to?(:metric_store)
-            store = raw.metric_store
-            isolated.with_cached_metric_store(store) { @inner.add_metric_reader(isolated) }
-          else
+        def register_new_reader(raw)
+          isolated = Ownership.reader_for_provider(raw, @failures)
+          Ownership.claim_reader(raw, self, part_owner: @owner, sdk_provider: @inner)
+          isolated.start_tracking_streams!
+          begin
             @inner.add_metric_reader(isolated)
+          rescue StandardError
+            if @inner.metric_readers.any? { |known| known.equal?(isolated) }
+              @partial_readers[raw] = isolated
+            else
+              isolated.stop_tracking_streams!
+              Ownership.release_reader(raw, self, sdk_provider: @inner)
+            end
+            raise
           end
+          isolated.stop_tracking_streams!
+          ensure_sanitized_collect(raw)
+          @readers[raw] = true
+        end
+
+        def ensure_sanitized_collect(raw)
+          return unless raw.respond_to?(:collect) && !raw.frozen? && !raw.is_a?(SanitizedCollect)
+
+          raw.singleton_class.prepend(SanitizedCollect)
         end
 
         def attach_partial_reader(raw, partial)
-          store = raw.respond_to?(:metric_store) ? raw.metric_store : nil
-          attach = lambda do
-            @meters.each_value { |policy_meter| policy_meter.attach_metric_reader(partial) }
+          config = OpenTelemetry::SDK::Metrics::MeterProvider.reader_config(partial)
+          entries = @internal_instruments + @meters.values.flat_map(&:tracked_instruments)
+          entries.each do |key, instrument|
+            next if partial.attached_stream?(key)
+
+            instrument.register_with_new_metric_store(partial.metric_store, default_aggregation: config)
           end
-          store ? partial.with_cached_metric_store(store, &attach) : attach.call
+          partial.stop_tracking_streams!
+          ensure_sanitized_collect(raw)
           @partial_readers.delete(raw)
           @readers[raw] = true
         end
@@ -1009,14 +1099,19 @@ module Libo11y
       class PolicyMeter
         include QuietInspect
 
-        def initialize(inner, policy)
+        def initialize(inner, policy, scope_name: nil, scope_version: nil)
           @inner = inner
           @policy = policy
+          @scope_name = scope_name.to_s
+          @scope_version = scope_version.to_s
+          @mutex = Mutex.new
+          @seen_names = {}
+          @instruments = {}.compare_by_identity
         end
 
         # @api private
-        def attach_metric_reader(reader)
-          @inner.add_metric_reader(reader)
+        def tracked_instruments
+          @mutex.synchronize { @instruments.map { |instrument, key| [key, instrument] } }
         end
 
         # The factories take what the SDK meter's take and pass it on, so
@@ -1025,10 +1120,11 @@ module Libo11y
         # exemplar_reservoir and advisory.
         %i[create_counter create_up_down_counter create_gauge].each do |factory|
           define_method(factory) do |name, **options|
-            PolicySyncInstrument.new(
-              @inner.public_send(factory, Bridges.scrub_utf8(name), **scrub_instrument_options(options)),
-              @policy
-            )
+            safe_name = Bridges.scrub_utf8(name)
+            safe_options = scrub_instrument_options(options)
+            instrument = @inner.public_send(factory, safe_name, **safe_options)
+            track_instrument(instrument, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
+            PolicySyncInstrument.new(instrument, @policy)
           end
         end
 
@@ -1036,17 +1132,22 @@ module Libo11y
         # Public on the SDK's meter, though not part of the OpenTelemetry
         # API. What it returns is wrapped as a factory's result is.
         def create_instrument(kind, name, unit, description, *rest)
-          instrument = @inner.create_instrument(
-            kind, Bridges.scrub_utf8(name), Bridges.scrub_utf8(unit), Bridges.scrub_utf8(description), *rest
-          )
+          safe_name = Bridges.scrub_utf8(name)
+          safe_unit = Bridges.scrub_utf8(unit)
+          safe_desc = Bridges.scrub_utf8(description)
+          instrument = @inner.create_instrument(kind, safe_name, safe_unit, safe_desc, *rest)
+          track_instrument(instrument, name: safe_name, unit: safe_unit, description: safe_desc)
           wrapper = kind.to_s.start_with?("observable") ? PolicyAsyncInstrument : PolicySyncInstrument
           wrapper.new(instrument, @policy)
         end
 
         def create_histogram(name, explicit_bucket_boundaries: nil, **options)
+          safe_name = Bridges.scrub_utf8(name)
           options = scrub_instrument_options(options)
           options[:advisory] = (options[:advisory] || {}).merge(explicit_bucket_boundaries: explicit_bucket_boundaries) if explicit_bucket_boundaries
-          PolicySyncInstrument.new(@inner.create_histogram(Bridges.scrub_utf8(name), **options), @policy)
+          instrument = @inner.create_histogram(safe_name, **options)
+          track_instrument(instrument, name: safe_name, unit: options[:unit], description: options[:description])
+          PolicySyncInstrument.new(instrument, @policy)
         end
 
         # An observable instrument's callbacks take no argument and return a
@@ -1054,10 +1155,11 @@ module Libo11y
         # observe, which the wrapper classifies.
         %i[create_observable_counter create_observable_up_down_counter create_observable_gauge].each do |factory|
           define_method(factory) do |name, **options|
-            PolicyAsyncInstrument.new(
-              @inner.public_send(factory, Bridges.scrub_utf8(name), **scrub_instrument_options(options)),
-              @policy
-            )
+            safe_name = Bridges.scrub_utf8(name)
+            safe_options = scrub_instrument_options(options)
+            instrument = @inner.public_send(factory, safe_name, **safe_options)
+            track_instrument(instrument, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
+            PolicyAsyncInstrument.new(instrument, @policy)
           end
         end
 
@@ -1070,6 +1172,16 @@ module Libo11y
         end
 
         private
+
+        def track_instrument(instrument, name:, unit:, description:)
+          return unless instrument.respond_to?(:register_with_new_metric_store) && instrument.respond_to?(:instrument_kind)
+
+          @mutex.synchronize do
+            canonical_name = (@seen_names[name.to_s.downcase] ||= name.to_s)
+            key = [@scope_name, @scope_version, canonical_name, instrument.instrument_kind, unit.to_s, description.to_s]
+            @instruments[instrument] = key
+          end
+        end
 
         def scrub_instrument_options(options)
           return options unless options.key?(:unit) || options.key?(:description)
@@ -1198,13 +1310,24 @@ module Libo11y
         end
 
         # Sanitizes MetricData before OTLP protobuf encoding so out-of-range
-        # signed int64 data-point or exemplar values encode as OTLP doubles
-        # instead of raising RangeError and dropping the whole metrics batch.
+        # signed int64, BigDecimal, or Rational data-point, histogram, or
+        # exemplar values encode as OTLP doubles instead of raising RangeError
+        # or Google::Protobuf::TypeError and dropping the whole metrics batch.
         def sanitize_metrics(metrics)
-          Array(metrics).map { |metric_data| sanitize_metric_data(metric_data) }
+          return metrics unless metrics.is_a?(Array)
+
+          changed = false
+          sanitized = metrics.map do |metric_data|
+            updated = sanitize_metric_data(metric_data)
+            changed = true unless updated.equal?(metric_data)
+            updated
+          end
+          changed ? sanitized : metrics
         end
 
         def sanitize_metric_data(metric_data)
+          return metric_data unless metric_data.respond_to?(:data_points)
+
           points = metric_data.data_points
           return metric_data if points.nil? || points.empty?
 
@@ -1222,13 +1345,15 @@ module Libo11y
         end
 
         def sanitize_data_point(data_point)
-          val_changed = data_point.respond_to?(:value) && overflow_int?(data_point.value)
+          val_changed = data_point.respond_to?(:value) && coerce_number?(data_point.value)
+          hist_changed = histogram_fields_need_coercion?(data_point)
           exemplars = data_point.respond_to?(:exemplars) ? data_point.exemplars : nil
           new_exemplars, ex_changed = sanitize_exemplars(exemplars)
-          return data_point unless val_changed || ex_changed
+          return data_point unless val_changed || hist_changed || ex_changed
 
           copy = data_point.dup
           copy.value = data_point.value.to_f if val_changed
+          coerce_histogram_fields!(copy) if hist_changed
           copy.exemplars = new_exemplars if ex_changed
           copy
         end
@@ -1238,7 +1363,7 @@ module Libo11y
 
           changed = false
           updated = exemplars.map do |ex|
-            val_changed = overflow_int?(ex.value)
+            val_changed = coerce_number?(ex.value)
             attrs = ex.filtered_attributes
             scrubbed = attrs ? scrub_otel_value(attrs, homogeneous_arrays: true) : attrs
             attrs_changed = !scrubbed.equal?(attrs)
@@ -1255,8 +1380,24 @@ module Libo11y
           [updated, changed]
         end
 
-        def overflow_int?(value)
-          value.is_a?(Integer) && !value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)
+        def coerce_number?(value)
+          return false if value.is_a?(Float)
+          return !value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) if value.is_a?(Integer)
+
+          value.is_a?(Numeric) && value.real?
+        end
+
+        def histogram_fields_need_coercion?(data_point)
+          return false unless data_point.respond_to?(:sum=)
+
+          %i[sum min max].any? { |field| coerce_number?(data_point.public_send(field)) }
+        end
+
+        def coerce_histogram_fields!(copy)
+          %i[sum min max].each do |field|
+            val = copy.public_send(field)
+            copy.public_send(:"#{field}=", val.to_f) if coerce_number?(val)
+          end
         end
       end
 

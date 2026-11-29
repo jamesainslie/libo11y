@@ -301,7 +301,7 @@ module Libo11y
         key = trim_ows(key)
         value = trim_ows(value)
         return nil unless KEY.match?(key) && VALUE.match?(value) && !BAD_PERCENT.match?(value)
-        return nil unless properties.all? { |property| valid_property?(trim_ows(property)) }
+        return nil unless properties.all? { |property| valid_property?(property) }
 
         decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(value))
         canonical = "#{key}=#{value_escape(decoded)}"
@@ -310,17 +310,21 @@ module Libo11y
         [key, canonical]
       end
 
-      # A property is empty (allowed and stripped by Go's baggage.Parse), a
-      # key, or a key and a value.
+      # A property is literally empty (allowed and stripped by Go's
+      # baggage.Parse), a key, or a key and a value. A whitespace-only
+      # segment is rejected, matching Go's validateMetadata.
       def valid_property?(property)
         return true if property.empty?
 
-        key, value = property.split("=", 2)
+        trimmed = trim_ows(property)
+        return false if trimmed.empty?
+
+        key, value = trimmed.split("=", 2)
         return false if key.nil? || !KEY.match?(trim_ows(key))
         return true if value.nil?
 
-        trimmed = trim_ows(value)
-        VALUE.match?(trimmed) && !BAD_PERCENT.match?(trimmed)
+        trimmed_val = trim_ows(value)
+        VALUE.match?(trimmed_val) && !BAD_PERCENT.match?(trimmed_val)
       end
     end
     private_constant :Baggage

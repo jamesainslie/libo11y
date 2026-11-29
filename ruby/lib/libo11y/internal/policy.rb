@@ -282,11 +282,10 @@ module Libo11y
           return true if val.equal?(LogCapture::DROPPED)
 
           if walk.replacer
-            replaced = walk.replacer.call(groups.map(&:dup), key.dup, val)
+            replaced = LogCapture.apply_replacer(walk.replacer, groups, key, val)
             return true if replaced.nil?
 
             key, val = replaced
-            key = self.class.normalize_key(key)
             return true if key.empty?
           end
           key = key.dup.freeze unless key.frozen?
@@ -390,6 +389,19 @@ module Libo11y
 
       module_function
 
+      # Invokes attr_replacer with independent copies of the group path and key,
+      # normalizing the returned key and failing closed on any exception.
+      def apply_replacer(replacer, groups, key, value)
+        replaced = replacer.call(groups.map(&:dup), key.dup, value)
+        return nil if replaced.nil?
+
+        new_key, new_val = replaced
+        [utf8_safe(new_key.to_s), new_val]
+      rescue StandardError => e
+        OpenTelemetry.handle_error(exception: e, message: "libo11y: attr_replacer raised")
+        nil
+      end
+
       # Normalizes any String to valid UTF-8 so encoding differences (such as
       # UTF-16LE, UTF-7, or BINARY) match the UTF-8 registry tables and never
       # break console JSON or OTLP protobuf encoding. Returns str unchanged
@@ -406,42 +418,63 @@ module Libo11y
 
       # Scrubs a scalar, Hash, or Array attribute value for OTLP encoding:
       # strings become valid UTF-8, integers outside signed int64 become
-      # strings, cycles are cut, and mixed scalar/string arrays homogenize.
-      def otel_safe_flat_value(value, active = {}.compare_by_identity)
+      # strings, cycles are cut, and top-level flat arrays homogenize only
+      # when an out-of-range integer was coerced to a String. Returns value
+      # unchanged when nothing needed scrubbing.
+      def otel_safe_flat_value(value, active = {}.compare_by_identity, top_level: true)
         case value
         when String then utf8_safe(value)
         when Integer then value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? value : value.to_s
         when Hash then otel_safe_hash(value, active)
-        when Array then otel_safe_array(value, active)
+        when Array then otel_safe_array(value, active, top_level: top_level)
         else value
         end
       end
 
       def otel_safe_hash(hash, active)
+        changed = false
         active[hash] = true
         begin
           out = {}
           hash.each do |k, v|
-            next if (v.is_a?(Hash) || v.is_a?(Array)) && active.key?(v)
-
-            out[k.is_a?(String) ? utf8_safe(k) : k] = otel_safe_flat_value(v, active)
+            if (v.is_a?(Hash) || v.is_a?(Array)) && active.key?(v)
+              changed = true
+              next
+            end
+            nk = k.is_a?(String) ? utf8_safe(k) : k
+            nv = otel_safe_flat_value(v, active, top_level: false)
+            changed = true unless nk.equal?(k) && nv.equal?(v)
+            out[nk] = nv
           end
-          out
+          changed ? out : hash
         ensure
           active.delete(hash)
         end
       end
 
-      def otel_safe_array(list, active)
+      def otel_safe_array(list, active, top_level:)
+        changed = false
+        int_coerced = false
         active[list] = true
         begin
           mapped = []
           list.each do |el|
-            next if (el.is_a?(Hash) || el.is_a?(Array)) && active.key?(el)
-
-            mapped << otel_safe_flat_value(el, active)
+            if (el.is_a?(Hash) || el.is_a?(Array)) && active.key?(el)
+              changed = true
+              next
+            end
+            nel = otel_safe_flat_value(el, active, top_level: false)
+            unless nel.equal?(el)
+              changed = true
+              int_coerced = true if el.is_a?(Integer) && nel.is_a?(String)
+            end
+            mapped << nel
           end
-          mapped.any?(String) && !mapped.all?(String) ? mapped.map { |el| utf8_safe(el.to_s) } : mapped
+          if top_level && int_coerced && mapped.any?(String) && !mapped.all?(String)
+            changed = true
+            mapped = mapped.map { |el| utf8_safe(el.to_s) }
+          end
+          changed ? mapped : list
         ensure
           active.delete(list)
         end
@@ -460,10 +493,35 @@ module Libo11y
           return [floor == :mask ? Redact.mask_string(raw_v) : raw_v, :passthrough]
         end
         return [raw_v, floor] unless walk.replacer
-        return [raw_v, :passthrough] if floor == :passthrough && walk.captured.key?(raw_v)
+        return [raw_v, :passthrough] if floor == :passthrough && walk.captured.key?(raw_v) && !dirty_composite?(raw_v)
 
         captured, keep = capture_composite(raw_v, floor: floor, path_len: next_path_len, depth: 0, walk: walk, seen: {}.compare_by_identity)
         keep ? [captured, :passthrough] : [DROPPED, :passthrough]
+      end
+
+      # Read-only check (spending zero capture budget) for whether a parent
+      # attr_replacer mutated a captured composite in place to insert a
+      # Redact wrapper or a cycle.
+      def dirty_composite?(value, active = {}.compare_by_identity)
+        return true if active.key?(value)
+
+        active[value] = true
+        begin
+          if value.is_a?(Hash)
+            value.each_value do |child|
+              return true if Redact.redactable?(child)
+              return true if (child.is_a?(Hash) || child.is_a?(Array)) && dirty_composite?(child, active)
+            end
+          else
+            value.each do |child|
+              return true if Redact.redactable?(child)
+              return true if (child.is_a?(Hash) || child.is_a?(Array)) && dirty_composite?(child, active)
+            end
+          end
+          false
+        ensure
+          active.delete(value)
+        end
       end
 
       # Produces a bounded, cycle-safe capture-redacted copy of a composite
@@ -494,10 +552,7 @@ module Libo11y
                          else capture_array(value, floor: floor, path_len: path_len, depth: depth, walk: walk, seen: seen)
                          end
           keep = !out.empty? || !changed
-          if keep
-            out.freeze
-            walk.captured[out] = true
-          end
+          walk.captured[out] = true if keep
           [out, keep]
         ensure
           seen.delete(value)

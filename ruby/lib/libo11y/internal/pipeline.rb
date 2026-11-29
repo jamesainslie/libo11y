@@ -273,8 +273,14 @@ module Libo11y
       # while the resource was built included. It is on the raw provider,
       # because its own attributes are not subject to the policy.
       def count_violations(raw)
+        unit = "{violation}"
+        description = "Specification and sensitivity policy violations."
         counter = raw.meter("libo11y", version: Libo11y::VERSION).create_counter(
-          Spec::METRIC_SCHEMA_VIOLATIONS, unit: "{violation}", description: "Specification and sensitivity policy violations."
+          Spec::METRIC_SCHEMA_VIOLATIONS, unit: unit, description: description
+        )
+        @meter_provider.track_internal_instrument(
+          counter, scope_name: "libo11y", scope_version: Libo11y::VERSION,
+                   name: Spec::METRIC_SCHEMA_VIOLATIONS, unit: unit, description: description
         )
         @violations.attach(lambda do |signal, rule|
           counter.add(1, attributes: { Spec::ATTR_SIGNAL => signal.to_s, Spec::ATTR_RULE => rule.to_s })

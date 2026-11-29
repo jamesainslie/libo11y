@@ -839,18 +839,52 @@ RSpec.describe "Sensitivity classification on every signal" do
       end
     end
 
-    it "freezes captured composites handed to attr_replacer so parent callbacks cannot mutate child hashes in place" do
-      frozen_flags = []
+    it "allows in-place edits in attr_replacer while re-capturing injected Secrets and isolating replacer errors" do
+      seen_child = nil
       replacer = lambda do |_groups, key, value|
-        frozen_flags << [key, value.frozen?] if value.is_a?(Hash)
+        if key == "req" && value.is_a?(Hash)
+          value.delete("token")
+          value["child"]["injected"] = Libo11y::Redact::Secret.new("pw") if value["child"].is_a?(Hash)
+        elsif key == "child" && value.is_a?(Hash)
+          seen_child = value.dup
+        elsif key == "boom"
+          raise "replacer error"
+        end
         [key, value]
       end
 
-      Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
-        rec.telemetry.logger.info("freeze", { "parent" => { "child" => { "ok" => "1" } } })
-        expect(frozen_flags).to eq([["parent", true], ["child", true]])
-        expect(rec.logs.last.attributes).to eq("parent.child.ok" => "1")
+      errors = []
+      previous = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      begin
+        Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
+          req = { "token" => "abc", "path" => "/x", "child" => { "ok" => "1" } }
+          rec.telemetry.logger.info("edit", { "req" => req, "boom" => 1, "keep" => "yes" })
+
+          expect(seen_child).to eq("ok" => "1", "injected" => "REDACTED")
+          expect(rec.logs.last.attributes).to eq("req.path" => "/x", "req.child.ok" => "1", "req.child.injected" => "REDACTED", "keep" => "yes")
+          expect(errors).to include("replacer error")
+        end
+      ensure
+        OpenTelemetry.error_handler = previous
       end
+    end
+
+    it "keeps distinct nested mixed-type metric arrays separate and avoids reallocating clean metric attribute hashes" do
+      Libo11y::Testing.start_recorder do |rec|
+        counter = rec.telemetry.meter("m").create_counter("c_nested")
+        counter.add(1, attributes: { "meta" => [1, "x"] })
+        counter.add(2, attributes: { "meta" => %w[1 x] })
+
+        metric = rec.metrics.find { |m| m.name == "c_nested" }
+        expect(metric.data_points.map { |dp| [dp.attributes["meta"], dp.value] }).to contain_exactly(
+          [[1, "x"], 1],
+          [%w[1 x], 2]
+        )
+      end
+
+      clean = { "a" => [1, "x"] }
+      expect(Libo11y::Internal::SensitivityPolicy.otel_safe_flat_value(clean)).to equal(clean)
     end
   end
 end

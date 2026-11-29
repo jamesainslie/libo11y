@@ -694,5 +694,68 @@ RSpec.describe "What reaches the wire and the SDK" do
         receiver.stop
       end
     end
+
+    it "supports timestamp assignment in batch subclasses and sanitizes BigDecimal, Rational, and injected metric readers" do
+      require "bigdecimal"
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      errors = []
+      previous_handler = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      begin
+        subclass = Class.new(OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor) do
+          def on_emit(log_record, context)
+            log_record.timestamp = Time.at(5).utc if log_record.body == "rewrite-ts"
+            super
+          end
+        end
+        log_exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(endpoint: "#{receiver.endpoint}/v1/logs")
+        batch_sub = subclass.new(log_exporter, schedule_delay: 60_000)
+
+        metric_exporter = OpenTelemetry::Exporter::OTLP::Metrics::MetricsExporter.new(endpoint: "#{receiver.endpoint}/v1/metrics")
+        injected_reader = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(
+          exporter: metric_exporter, export_interval_millis: 60_000
+        )
+
+        tel = Libo11y.init(
+          service_name: "wire-r15",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          log_processors: [batch_sub],
+          metric_reader: injected_reader,
+          env: { "OTEL_TRACES_EXPORTER" => "none" }
+        )
+        begin
+          native = tel.logger_provider.logger(name: "app")
+          native.on_emit(timestamp: Time.at(1).utc, body: "rewrite-ts")
+          native.on_emit(timestamp: Time.at(2).utc, body: "sibling")
+
+          meter = tel.meter("m")
+          meter.create_counter("c_inj_big").add(1 << 64)
+          meter.create_counter("c_bd").add(BigDecimal("1.5"))
+          meter.create_counter("c_rat").add(Rational(1, 2))
+          meter.create_histogram("h_bd").record(BigDecimal("2.5"))
+          meter.create_counter("c_ok").add(1)
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(errors).to be_empty
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.map { |r| [r.body.string_value, r.time_unix_nano] }).to contain_exactly(
+          ["rewrite-ts", 5_000_000_000],
+          ["sibling", 2_000_000_000]
+        )
+
+        metric_names = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).flat_map(&:metrics).map(&:name)
+        expect(metric_names).to include("c_inj_big", "c_bd", "c_rat", "h_bd", "c_ok")
+      ensure
+        OpenTelemetry.error_handler = previous_handler
+        receiver.stop
+      end
+    end
   end
 end
