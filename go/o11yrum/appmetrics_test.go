@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
+	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -481,7 +482,7 @@ func TestAppMetricEmptyHistogramDeltas(t *testing.T) {
 
 func TestAppMetricSetEnforcesCap(t *testing.T) {
 	s := &appMetricSet{max: 1, known: map[string]map[appMetricID]bool{}}
-	a, b := appMetricID{"s", "a"}, appMetricID{"s", "b"}
+	a, b := appMetricID{scopeName: "s", name: "a"}, appMetricID{scopeName: "s", name: "b"}
 	if !s.hasRoom("svc") || s.has("svc", a) {
 		t.Fatal("fresh service should have room and no known metrics")
 	}
@@ -858,5 +859,189 @@ func TestAppMetricBucketlessHistogramAccepted(t *testing.T) {
 	}
 	if hi, ok := dp.Max.Value(); !ok || hi != 4 {
 		t.Fatalf("max = (%v, %v), want (4, true)", hi, ok)
+	}
+}
+
+func TestAppMetricPreservesDistinctInstrumentationScopes(t *testing.T) {
+	p := NewMetricProducer()
+	r := newManualReader(t, p)
+	cfg, err := ParseConfig([]byte("aggregation: {max_metrics_per_app: 4}\n" + testConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(WithConfig(cfg), WithMetricProducer(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "shop-web")
+
+	addScopedSum := func(name, version, schemaURL string, attrs map[string]string, val int64) {
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.SetSchemaUrl(schemaURL)
+		sm.Scope().SetName(name)
+		sm.Scope().SetVersion(version)
+		for k, v := range attrs {
+			sm.Scope().Attributes().PutStr(k, v)
+		}
+		addDeltaSum(sm.Metrics(), "cart.adds", val, nil)
+	}
+
+	// Distinct versions of the same meter must stay separate and keep their versions.
+	addScopedSum("shop-web", "1.0.0", "", nil, 1)
+	addScopedSum("shop-web", "2.0.0", "", nil, 2)
+	// Distinct SchemaURL must stay separate and preserve SchemaURL.
+	addScopedSum("shop-web", "1.0.0", "https://opentelemetry.io/schemas/1.40.0", nil, 4)
+	// Distinct sanitized scope attributes must stay separate, while secrets are stripped.
+	addScopedSum("shop-web", "1.0.0", "", map[string]string{
+		"shop.module":                       "checkout",
+		"http.request.header.authorization": "Bearer secret-token",
+	}, 8)
+	// Same sanitized scope as above (only differing in stripped secret) merges into it.
+	addScopedSum("shop-web", "1.0.0", "", map[string]string{
+		"shop.module":                       "checkout",
+		"http.request.header.authorization": "Bearer other-secret",
+	}, 1)
+	// A 5th distinct scope exceeds max_metrics_per_app=4 and must be rejected.
+	addScopedSum("shop-web", "3.0.0", "", nil, 16)
+
+	code, resp := postMetrics(t, h, md, "203.0.113.5:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 1 || !strings.Contains(resp.PartialSuccess().ErrorMessage(), "metric_limit=1") {
+		t.Fatalf("code=%d rejected=%d msg=%q, want 200 with metric_limit=1", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+
+	sms := collect(t, r)
+	if len(sms) != 4 {
+		t.Fatalf("got %d ScopeMetrics, want 4 distinct scopes: %+v", len(sms), sms)
+	}
+	type wantScope struct {
+		name, version, schemaURL, mod string
+	}
+	gotVals := map[wantScope]float64{}
+	for _, sm := range sms {
+		if _, leaked := sm.Scope.Attributes.Value("http.request.header.authorization"); leaked {
+			t.Fatalf("secret scope attribute leaked into %+v", sm.Scope)
+		}
+		if len(sm.Metrics) != 1 || sm.Metrics[0].Name != "cart.adds" {
+			t.Fatalf("unexpected metrics in scope %+v: %+v", sm.Scope, sm.Metrics)
+		}
+		mod := ""
+		if v, ok := sm.Scope.Attributes.Value("shop.module"); ok {
+			mod = v.AsString()
+		}
+		k := wantScope{name: sm.Scope.Name, version: sm.Scope.Version, schemaURL: sm.Scope.SchemaURL, mod: mod}
+		gotVals[k] = sm.Metrics[0].Data.(metricdata.Sum[float64]).DataPoints[0].Value
+	}
+	want := map[wantScope]float64{
+		{name: "shop-web", version: "1.0.0"}: 1,
+		{name: "shop-web", version: "2.0.0"}: 2,
+		{name: "shop-web", version: "1.0.0", schemaURL: "https://opentelemetry.io/schemas/1.40.0"}: 4,
+		{name: "shop-web", version: "1.0.0", mod: "checkout"}:                                      9,
+	}
+	if !maps.Equal(gotVals, want) {
+		t.Fatalf("got scope totals %+v, want %+v", gotVals, want)
+	}
+
+	// Verify PII (even under pii: allow), unbounded keys, and service.instance.id
+	// are stripped from scope attributes, and oversized version/schemaURL are rejected.
+	p2 := NewMetricProducer()
+	r2 := newManualReader(t, p2)
+	cfgPII, err := ParseConfig([]byte(strings.Replace(testConfig, "service_name: shop-web", "service_name: shop-web\n    pii: allow", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := NewHandler(WithConfig(cfgPII), WithMetricProducer(p2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h2.Close() })
+
+	md2 := pmetric.NewMetrics()
+	rm2 := md2.ResourceMetrics().AppendEmpty()
+	rm2.Resource().Attributes().PutStr("service.name", "shop-web")
+
+	smValid := rm2.ScopeMetrics().AppendEmpty()
+	smValid.Scope().SetName("shop-web")
+	smValid.Scope().SetVersion("1.0.0")
+	sa := smValid.Scope().Attributes()
+	sa.PutStr("shop.module", "cart")
+	sa.PutBool("shop.beta", true)
+	sa.PutInt("shop.tier", 2)
+	sa.PutDouble("shop.weight", 1.5)
+	sa.PutDouble("shop.nan", math.NaN())
+	sa.PutEmptySlice("shop.empty")
+	sa.PutStr("o11y.rum.element.text", "Alice")  // PII: must be stripped even with pii: allow
+	sa.PutStr("device.id", "dev-123")            // PII: must be stripped even with pii: allow
+	sa.PutStr("session.id", "sess-123")          // unbounded: must be stripped
+	sa.PutStr("service.instance.id", "inst-123") // per-instance: must be stripped
+	sa.PutStr("service.name", "spoofed")         // gateway-owned: must be stripped
+	sa.PutBool("o11yrum.metric.conflict", true)  // gateway-owned: must be stripped
+	addDeltaSum(smValid.Metrics(), "cart.adds", 1, nil)
+
+	smBadVer := rm2.ScopeMetrics().AppendEmpty()
+	smBadVer.Scope().SetName("shop-web")
+	smBadVer.Scope().SetVersion(strings.Repeat("v", maxScopeNameLen+1))
+	addDeltaSum(smBadVer.Metrics(), "cart.adds", 1, nil)
+
+	smBadSchema := rm2.ScopeMetrics().AppendEmpty()
+	smBadSchema.Scope().SetName("shop-web")
+	smBadSchema.SetSchemaUrl("https://example.com/" + strings.Repeat("a", maxScopeSchemaURLLen))
+	addDeltaSum(smBadSchema.Metrics(), "cart.adds", 1, nil)
+
+	code2, resp2 := postMetrics(t, h2, md2, "203.0.113.7:1000")
+	if code2 != 200 || resp2.PartialSuccess().RejectedDataPoints() != 2 || !strings.Contains(resp2.PartialSuccess().ErrorMessage(), "invalid_name=2") {
+		t.Fatalf("pii/limits batch: code=%d rejected=%d msg=%q, want 200 with invalid_name=2", code2, resp2.PartialSuccess().RejectedDataPoints(), resp2.PartialSuccess().ErrorMessage())
+	}
+	sms2 := collect(t, r2)
+	if len(sms2) != 1 {
+		t.Fatalf("got %d ScopeMetrics, want 1: %+v", len(sms2), sms2)
+	}
+	scAttrs := sms2[0].Scope.Attributes
+	for _, forbidden := range []attribute.Key{"o11y.rum.element.text", "device.id", "session.id", "service.instance.id", "service.name", "o11yrum.metric.conflict", "shop.nan"} {
+		if _, found := scAttrs.Value(forbidden); found {
+			t.Errorf("forbidden scope attribute %q leaked into %+v", forbidden, sms2[0].Scope)
+		}
+	}
+	if v, ok := scAttrs.Value("shop.beta"); !ok || !v.AsBool() {
+		t.Errorf("shop.beta = (%v, %v), want (true, true)", v, ok)
+	}
+	if v, ok := scAttrs.Value("shop.tier"); !ok || v.AsInt64() != 2 {
+		t.Errorf("shop.tier = (%v, %v), want (2, true)", v, ok)
+	}
+	if v, ok := scAttrs.Value("shop.weight"); !ok || v.AsFloat64() != 1.5 {
+		t.Errorf("shop.weight = (%v, %v), want (1.5, true)", v, ok)
+	}
+	if v, ok := scAttrs.Value("shop.empty"); !ok || len(v.AsStringSlice()) != 0 {
+		t.Errorf("shop.empty = (%v, %v), want ([], true)", v, ok)
+	}
+}
+
+func TestAppMetricNoProducerExcludesNoRecordedValue(t *testing.T) {
+	// Handler with no MetricProducer drops recorded points as no_producer
+	// while ignoring NoRecordedValue-flagged sum and histogram points.
+	h := newTestHandler(t)
+
+	md, ms := appMetricsBatch()
+	mixed := addDeltaSum(ms, "shop.clicks", 1, nil)
+	flaggedSum := mixed.Sum().DataPoints().AppendEmpty()
+	flaggedSum.SetIntValue(99)
+	flaggedSum.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+	flaggedHist := addDeltaHistogram(ms, "shop.latency", []float64{1}, []uint64{1, 0}, 0.5)
+	flaggedHist.Histogram().DataPoints().At(0).SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+
+	code, resp := postMetrics(t, h, md, "203.0.113.5:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 1 || !strings.Contains(resp.PartialSuccess().ErrorMessage(), "no_producer=1") {
+		t.Fatalf("mixed batch: code=%d rejected=%d msg=%q, want 200 with no_producer=1", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+
+	md2, ms2 := appMetricsBatch()
+	onlyFlagged := addDeltaSum(ms2, "shop.stale", 1, nil)
+	onlyFlagged.Sum().DataPoints().At(0).SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+	code, resp = postMetrics(t, h, md2, "203.0.113.6:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 0 {
+		t.Fatalf("all-flagged batch: code=%d rejected=%d msg=%q, want 200 with 0 rejected", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
 	}
 }

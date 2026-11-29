@@ -10,16 +10,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- App metric admission, aggregation, and export now preserve the full
+  sanitized instrumentation scope tuple (`Name`, `Version`, `SchemaURL`, and
+  sanitized `Attributes`) instead of collapsing distinct scopes to `Name`.
+- OTLP/HTTP sink export now returns a permanent error when a collector's
+  HTTP 200 response (raw or gzip-decompressed) exceeds the 64 KiB cap instead
+  of silently discarding partial-success rejections.
 - OTLP/HTTP ingest error responses now encode a `google.rpc.Status` message in
   the request's OTLP encoding (`application/x-protobuf` or `application/json`)
   instead of plain text, preserving HTTP status codes, CORS headers, and
   `Retry-After`.
 - Incompatible metric definitions for the same scope and metric name from
   different apps now keep the first-seen definition (and compatible owners) in
-  the established unattributed scope while isolating only later incompatible
-  owners into distinct `ScopeMetrics` keyed by `service.name`, preserving
-  cumulative stream scope identity across collections without duplicate metric
-  names.
+  the established scope while isolating only later incompatible owners into
+  distinct `ScopeMetrics` keyed by `service.name`, preserving cumulative
+  stream scope identity across collections without duplicate metric names.
 - App histogram ingestion now accepts valid bucketless OTLP histograms (empty
   `explicit_bounds` and empty `bucket_counts`, carrying `count` and `sum`) and
   validates that `count` matches the sum of `bucket_counts` without overflow
@@ -28,7 +33,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 - App sum and histogram ingestion now ignore data points carrying the
   OpenTelemetry `NoRecordedValue` flag without aggregating stale values,
   consuming a `max_metrics_per_app` slot, or counting flagged points in
-  whole-metric rejections (including at admission capacity).
+  whole-metric rejections (including at admission capacity and when no metric
+  producer is attached).
 - Cumulative histogram merging now tracks `min` and `max` availability
   independently across every nonempty delta, omitting either extremum when
   any merged delta lacked it instead of fabricating or retaining stale values.

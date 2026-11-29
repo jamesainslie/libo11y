@@ -371,6 +371,10 @@ func newCollectorTransport() *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone() //nolint:forcetypeassert // the standard library's default
 	tr.MaxIdleConns = maxIdleCollectorConns
 	tr.MaxIdleConnsPerHost = maxIdleCollectorConns
+	// Handle response gzip explicitly so both compressed wire bytes and
+	// decompressed bytes are bounded by maxCollectorResponse and corrupt gzip
+	// is classified consistently as a permanent sink error.
+	tr.DisableCompression = true
 	return tr
 }
 
@@ -474,6 +478,9 @@ func (s *OTLPSink) exportHTTP(ctx context.Context, b Batch) error {
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("Content-Type", "application/x-protobuf")
+	if req.Header.Get("Accept-Encoding") == "" {
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
 	if s.gzip {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
@@ -486,14 +493,32 @@ func (s *OTLPSink) exportHTTP(ctx context.Context, b Batch) error {
 	if resp.StatusCode/100 != 2 {
 		return classifyHTTPStatus(resp, time.Now())
 	}
-	if err == nil && len(respBody) <= maxCollectorResponse {
-		if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
-			respBody, err = gunzip(respBody, maxCollectorResponse)
-		}
-		if err == nil {
-			recordSinkPartial(ctx, parseHTTPPartialSuccess(b.Signal, resp.Header.Get("Content-Type"), respBody))
+	if err != nil {
+		return fmt.Errorf("reading collector response: %w", err)
+	}
+	if len(respBody) > maxCollectorResponse {
+		return &sinkRejectError{
+			msg:    fmt.Sprintf("collector response exceeds %d bytes", maxCollectorResponse),
+			status: http.StatusInternalServerError,
 		}
 	}
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if enc == "gzip" || enc == "x-gzip" {
+		respBody, err = gunzip(respBody, maxCollectorResponse)
+		if err != nil {
+			if errors.Is(err, errDecompressedTooLarge) {
+				return &sinkRejectError{
+					msg:    fmt.Sprintf("collector gzip response exceeds %d bytes", maxCollectorResponse),
+					status: http.StatusInternalServerError,
+				}
+			}
+			return &sinkRejectError{
+				msg:    "collector returned invalid gzip response",
+				status: http.StatusInternalServerError,
+			}
+		}
+	}
+	recordSinkPartial(ctx, parseHTTPPartialSuccess(b.Signal, resp.Header.Get("Content-Type"), respBody))
 	return nil
 }
 
