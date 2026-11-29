@@ -6585,8 +6585,8 @@ libo11y registry check o11y-registry.yaml
 
 ## Per-signal guarantees and caveats
 
-- **Traces:** `PolicyActivityProcessor` and `PolicyActivityExporter` classify span attributes before leaving the process.
-- **Metrics:** `O11yMeter` classifies attributes before recording to `System.Diagnostics.Metrics` (covering derived Views and exemplars). PII is always dropped on metrics even under `PiiMode.Hash`. Trace-based exemplars and `.NET` runtime metrics are enabled by default.
+- Span, event and link attributes are classified before injected end processors and export.
+- `Telemetry.CreateMeter` returns a native `System.Diagnostics.Metrics.Meter` that belongs to the handle. Measurements from owned meters and meters matched by name through `O11yOptions.Meters` have their tags filtered before aggregation, including observable measurements. Secret tags are removed. PII tags are removed unless `PiiMode.Allow` is active. Trace-based exemplars and the native `System.Runtime` metrics are enabled by default. Separate in-process listeners subscribed by name can also see the relay instruments.
 - **Logs:** `O11yLoggerProvider` and `Telemetry.Log` apply capture-time redaction, user `AttrReplacer`, and `SensitivityPolicy` (depth 16, cycle detection, 2048-node budget) to JSON console output, OTLP logs, and extra sinks. Direct OpenTelemetry `LogRecord` emissions pass through `PolicyLogRecordProcessor`.
 - **Policy scope (shared across all languages):** Key-based classification does not inspect log message templates/bodies, span display names, instrumentation scope attributes, map-valued span/metric members, attributes read at `OnStart`, or baggage. Use `Secret<T>`, `Masked<T>`, and `[O11yRedact]` for values under unclassified keys.
 - **OTLP protocols:** Supports both `http/protobuf` (default) and `grpc`.

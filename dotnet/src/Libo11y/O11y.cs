@@ -349,20 +349,21 @@ public static class O11y
         var exemplarFilter = sdkDisabled
             ? ExemplarFilterMode.AlwaysOff
             : O11yEnvParser.ParseExemplarFilter(options.ExemplarFilter, envMap);
+        var metricScope = new MetricRelay.OwnedScope();
 
         MeterProvider? meterProvider = null;
         if (!sdkDisabled)
         {
+            var meterNames = new List<string>(options.Meters) { res.ServiceName, "libo11y*" };
+            if (options.RuntimeMetrics) meterNames.Add("System.Runtime");
+            var relay = new MetricRelay(metricScope, policy, meterNames);
+            Own(relay);
+
             var mb = Sdk.CreateMeterProviderBuilder()
                 .ConfigureServices(ConfigureSdkEnvironment)
                 .SetResourceBuilder(res.Builder)
-                .AddMeter(res.ServiceName)
-                .AddMeter("libo11y*");
-
-            foreach (string mName in options.Meters)
-            {
-                mb.AddMeter(mName);
-            }
+                .AddMeter("*")
+                .AddView(instrument => relay.IsExportInstrument(instrument) ? null : MetricStreamConfiguration.Drop);
 
             mb.SetExemplarFilter(exemplarFilter switch
             {
@@ -371,14 +372,11 @@ public static class O11y
                 _ => ExemplarFilterType.TraceBased,
             });
 
-            if (options.RuntimeMetrics)
-            {
-                mb.AddRuntimeInstrumentation();
-            }
-
             foreach (var (instName, buckets) in options.HistogramBuckets)
             {
-                mb.AddView(instName, new ExplicitBucketHistogramConfiguration { Boundaries = buckets });
+                var matches = MetricRelay.MatchName(instName);
+                var view = new ExplicitBucketHistogramConfiguration { Boundaries = buckets };
+                mb.AddView(instrument => relay.IsExportInstrument(instrument) && matches(instrument.Name) ? view : null);
             }
 
             if (options.MetricReader is not null)
@@ -415,10 +413,11 @@ public static class O11y
 
             meterProvider = mb.Build();
             rollback.Push(meterProvider);
+            if (metricMode != "none") relay.Start();
         }
 
         // Wire o11y.schema.violations self-metric and flush buffered resource violations
-        var selfMeter = new Meter("libo11y", Version);
+        var selfMeter = new Meter(new MeterOptions("libo11y") { Version = Version, Scope = metricScope });
         Own(selfMeter);
         var violationsCounter = selfMeter.CreateCounter<long>(
             SpecMetrics.SchemaViolations,
@@ -559,6 +558,7 @@ public static class O11y
         var telemetry = new Telemetry(
             tracerProvider: tracerProvider,
             meterProvider: meterProvider,
+            metricScope: metricScope,
             loggerProvider: otelLoggerProvider,
             logServices: logServiceProvider,
             loggerFactory: loggerFactory,

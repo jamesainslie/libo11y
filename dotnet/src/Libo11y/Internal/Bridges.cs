@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Diagnostics.Metrics;
 using System.Text.Json;
 using Libo11y.Spec;
 using Microsoft.Extensions.Logging;
@@ -61,54 +60,6 @@ internal sealed class PolicyLogRecordProcessor(SensitivityPolicy policy) : BaseP
     {
         if (data.Attributes is not { Count: > 0 } attributes || attributes is ClassifiedLogAttributes) return;
         data.Attributes = [.. policy.ClassifyLogAttributes(attributes)];
-    }
-}
-
-/// <summary>
-/// Policy-enforcing Meter wrapper that classifies attributes before recording to System.Diagnostics.Metrics
-/// (so derived Views and Exemplars never see secret or PII attributes; PII is always dropped on metrics).
-/// </summary>
-public sealed class O11yMeter(Meter inner, SensitivityPolicy policy) : IDisposable
-{
-    public string Name => inner.Name;
-    public Meter RawMeter => inner;
-
-    public O11yCounter<T> CreateCounter<T>(string name, string? unit = null, string? description = null) where T : struct =>
-        new(inner.CreateCounter<T>(name, unit, description), policy);
-
-    public O11yHistogram<T> CreateHistogram<T>(string name, string? unit = null, string? description = null) where T : struct =>
-        new(inner.CreateHistogram<T>(name, unit, description), policy);
-
-    public O11yUpDownCounter<T> CreateUpDownCounter<T>(string name, string? unit = null, string? description = null) where T : struct =>
-        new(inner.CreateUpDownCounter<T>(name, unit, description), policy);
-
-    public void Dispose() => inner.Dispose();
-}
-
-public sealed class O11yCounter<T>(Counter<T> inner, SensitivityPolicy policy) where T : struct
-{
-    public void Add(T delta, params KeyValuePair<string, object?>[] tags)
-    {
-        var filtered = policy.ClassifyMetricTags(tags);
-        inner.Add(delta, filtered);
-    }
-}
-
-public sealed class O11yHistogram<T>(Histogram<T> inner, SensitivityPolicy policy) where T : struct
-{
-    public void Record(T value, params KeyValuePair<string, object?>[] tags)
-    {
-        var filtered = policy.ClassifyMetricTags(tags);
-        inner.Record(value, filtered);
-    }
-}
-
-public sealed class O11yUpDownCounter<T>(UpDownCounter<T> inner, SensitivityPolicy policy) where T : struct
-{
-    public void Add(T delta, params KeyValuePair<string, object?>[] tags)
-    {
-        var filtered = policy.ClassifyMetricTags(tags);
-        inner.Add(delta, filtered);
     }
 }
 

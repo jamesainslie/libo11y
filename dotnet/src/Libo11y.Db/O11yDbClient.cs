@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using Libo11y.Internal;
+using System.Diagnostics.Metrics;
 
 namespace Libo11y.Db;
 
@@ -15,7 +15,7 @@ public sealed class O11yDbClient
     private readonly string? _dbNamespace;
     private readonly string? _serverAddress;
     private readonly int? _serverPort;
-    private readonly O11yHistogram<double>? _durationHist;
+    private readonly Histogram<double>? _durationHist;
 
     public O11yDbClient(
         string dbSystem,

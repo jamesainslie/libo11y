@@ -1,6 +1,6 @@
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text.RegularExpressions;
-using Libo11y.Internal;
 using Libo11y.Spec;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -33,7 +33,7 @@ public sealed class O11yHttpMiddleware
 
     private readonly RequestDelegate _next;
     private readonly O11yHttpMiddlewareOptions _options;
-    private readonly O11yHistogram<double>? _durationHist;
+    private readonly Histogram<double>? _durationHist;
 
     public O11yHttpMiddleware(RequestDelegate next, O11yHttpMiddlewareOptions? options = null)
     {

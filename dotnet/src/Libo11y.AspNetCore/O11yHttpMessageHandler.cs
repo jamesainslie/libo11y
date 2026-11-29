@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using Libo11y.Internal;
+using System.Diagnostics.Metrics;
 using OpenTelemetry;
 using OpenTelemetry.Context.Propagation;
 
@@ -16,7 +16,7 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
     private readonly Telemetry? _telemetry;
     private readonly Func<Uri, bool>? _propagateFilter;
     private readonly string? _peerService;
-    private readonly O11yHistogram<double>? _durationHist;
+    private readonly Histogram<double>? _durationHist;
 
     public O11yHttpMessageHandler(
         Telemetry? telemetry = null,
