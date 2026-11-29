@@ -1,5 +1,6 @@
 package ing.o11y.libo11y.micrometer;
 
+import ing.o11y.libo11y.ForceEmit;
 import ing.o11y.libo11y.O11yRecord;
 import io.micrometer.context.ThreadLocalAccessor;
 import io.opentelemetry.api.baggage.Baggage;
@@ -83,7 +84,8 @@ public final class OtelContextThreadLocalAccessor implements ThreadLocalAccessor
     private static boolean hasState(Context ctx) {
         return Span.fromContext(ctx).getSpanContext().isValid()
                 || !Baggage.fromContext(ctx).isEmpty()
-                || O11yRecord.fromContext(ctx) != null;
+                || O11yRecord.fromContext(ctx) != null
+                || ForceEmit.isForced(ctx);
     }
 
     // Identity comparison on O11yRecord is deliberate: each request owns one record instance.
@@ -98,6 +100,9 @@ public final class OtelContextThreadLocalAccessor implements ThreadLocalAccessor
             return false;
         }
         if (O11yRecord.fromContext(a) != O11yRecord.fromContext(b)) {
+            return false;
+        }
+        if (ForceEmit.isForced(a) != ForceEmit.isForced(b)) {
             return false;
         }
         return Baggage.fromContext(a).asMap().equals(Baggage.fromContext(b).asMap());

@@ -37,7 +37,8 @@ import org.jspecify.annotations.Nullable;
 public final class O11yObservationHandler implements ObservationHandler<Observation.Context> {
     private static final String START_NANOS_KEY = "libo11y.observation.start_nanos";
     private static final String OWNED_RECORD_KEY = "libo11y.observation.owned_record";
-    private static final String RECORD_SCOPES_KEY = "libo11y.observation.record_scopes";
+    private static final Scope NOOP_SCOPE = () -> {};
+    private static final ThreadLocal<@Nullable Deque<Scope>> RECORD_SCOPES = new ThreadLocal<>();
     private static final List<String> DISALLOWED_CHILD_PREFIXES =
             List.of("http.", "url.", "server.", "o11y.", "error.", "exception.");
 
@@ -121,36 +122,47 @@ public final class O11yObservationHandler implements ObservationHandler<Observat
     @Override
     public void onScopeOpened(Observation.Context context) {
         O11yRecord record = findRecord(context);
-        if (record == null) {
-            return;
-        }
         Context current = Context.current();
-        if (O11yRecord.fromContext(current) == record) {
+        if (record == null || O11yRecord.fromContext(current) == record) {
+            pushRecordScope(NOOP_SCOPE);
             return;
         }
         // Closed in onScopeClosed / onScopeReset.
         @SuppressWarnings("MustBeClosedChecker")
         Scope scope = current.with(record).makeCurrent();
-        Deque<Scope> scopes = context.computeIfAbsent(RECORD_SCOPES_KEY, k -> new ArrayDeque<>(2));
-        scopes.push(scope);
+        pushRecordScope(scope);
     }
 
     @Override
     public void onScopeClosed(Observation.Context context) {
-        closeRecordScope(context);
+        popRecordScope();
     }
 
     @SuppressWarnings("deprecation")
     @Override
     public void onScopeReset(Observation.Context context) {
-        closeRecordScope(context);
+        popRecordScope();
     }
 
-    private static void closeRecordScope(Observation.Context context) {
-        Deque<Scope> scopes = context.get(RECORD_SCOPES_KEY);
-        if (scopes != null && !scopes.isEmpty()) {
-            scopes.pop().close();
+    private static void pushRecordScope(Scope scope) {
+        Deque<Scope> scopes = RECORD_SCOPES.get();
+        if (scopes == null) {
+            scopes = new ArrayDeque<>(4);
+            RECORD_SCOPES.set(scopes);
         }
+        scopes.push(scope);
+    }
+
+    private static void popRecordScope() {
+        Deque<Scope> scopes = RECORD_SCOPES.get();
+        if (scopes == null || scopes.isEmpty()) {
+            return;
+        }
+        Scope scope = scopes.pop();
+        if (scopes.isEmpty()) {
+            RECORD_SCOPES.remove();
+        }
+        scope.close();
     }
 
     @Override

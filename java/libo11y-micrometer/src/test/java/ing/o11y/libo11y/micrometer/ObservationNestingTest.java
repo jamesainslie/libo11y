@@ -2,6 +2,8 @@ package ing.o11y.libo11y.micrometer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import ing.o11y.libo11y.O11yRecord;
@@ -16,8 +18,11 @@ import io.micrometer.tracing.Span;
 import io.micrometer.tracing.Tracer;
 import io.micrometer.tracing.handler.DefaultTracingObservationHandler;
 import io.micrometer.tracing.handler.TracingObservationHandler;
+import io.opentelemetry.context.Context;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -165,5 +170,78 @@ class ObservationNestingTest {
                 rec.entries().stream()
                         .filter(e -> "noop.span.combined".equals(e.eventName()))
                         .count());
+    }
+
+    @Test
+    void reentrantOpenScopeKeepsRecordCurrentUntilOuterScopeCloses() {
+        O11yRecord owned = O11yRecord.create(t, Spec.Events.REQUEST_SUMMARY);
+        Observation parent = Observation.createNotStarted("reentrant.req", observations);
+        O11yObservationHandler.attachRecord(parent.getContext(), owned);
+        parent.start();
+        try {
+            assertNull(O11yRecord.fromContext(Context.current()));
+            try (Observation.Scope outer = parent.openScope()) {
+                assertSame(owned, O11yRecord.fromContext(Context.current()));
+                try (Observation.Scope inner = parent.openScope()) {
+                    assertSame(owned, O11yRecord.fromContext(Context.current()));
+                }
+                assertSame(
+                        owned,
+                        O11yRecord.fromContext(Context.current()),
+                        "closing inner re-entrant scope must not pop outer O11yRecord scope");
+            }
+            assertNull(
+                    O11yRecord.fromContext(Context.current()),
+                    "closing outer scope must clear O11yRecord from thread context");
+        } finally {
+            parent.stop();
+            owned.close();
+        }
+    }
+
+    @Test
+    void concurrentOpenScopesOnDifferentThreadsDoNotCorruptEachOther() throws Exception {
+        O11yRecord owned = O11yRecord.create(t, Spec.Events.REQUEST_SUMMARY);
+        Observation shared = Observation.createNotStarted("shared.req", observations);
+        O11yObservationHandler.attachRecord(shared.getContext(), owned);
+        shared.start();
+
+        CountDownLatch workerOpened = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+        AtomicReference<O11yRecord> workerAfterClose = new AtomicReference<>();
+
+        Thread worker = new Thread(() -> {
+            try {
+                try (Observation.Scope workerScope = shared.openScope()) {
+                    assertSame(owned, O11yRecord.fromContext(Context.current()));
+                    workerOpened.countDown();
+                    assertEquals(true, releaseWorker.await(5, TimeUnit.SECONDS));
+                    assertSame(owned, O11yRecord.fromContext(Context.current()));
+                }
+                workerAfterClose.set(O11yRecord.fromContext(Context.current()));
+            } catch (Throwable ex) {
+                workerFailure.set(ex);
+                workerOpened.countDown();
+            }
+        });
+
+        try {
+            try (Observation.Scope mainScope = shared.openScope()) {
+                assertSame(owned, O11yRecord.fromContext(Context.current()));
+                worker.start();
+                assertEquals(true, workerOpened.await(5, TimeUnit.SECONDS));
+                // Main closes its scope while worker still holds its own scope on another thread.
+            }
+            assertNull(O11yRecord.fromContext(Context.current()));
+            releaseWorker.countDown();
+            worker.join(5_000);
+            assertNull(workerFailure.get(), () -> "worker failed: " + workerFailure.get());
+            assertNull(workerAfterClose.get(), "worker thread must have no leaked O11yRecord after closing scope");
+        } finally {
+            releaseWorker.countDown();
+            shared.stop();
+            owned.close();
+        }
     }
 }
