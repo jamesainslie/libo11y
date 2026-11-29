@@ -846,7 +846,12 @@ const char *o11y_effective_config(const o11y_sdk_t *sdk);
 typedef struct o11y_signal_options {
     /** Total shared budget in milliseconds (0 = 5000 ms default). */
     uint64_t timeout_ms;
-    /** Optional hook invoked after signal receipt and before telemetry shutdown. */
+    /**
+     * Optional hook invoked synchronously on the calling thread after signal
+     * receipt and before telemetry shutdown. It must return before telemetry
+     * shutdown runs with whatever remains of timeout_ms; if it runs longer than
+     * timeout_ms, o11y_shutdown_on_signals cannot return until it finishes.
+     */
     void (*before_shutdown)(void *userdata);
     void *before_shutdown_userdata;
     /**
@@ -859,14 +864,16 @@ typedef struct o11y_signal_options {
 
 /**
  * Installs signal handlers, blocks until a signal arrives, restores SIG_DFL,
- * invokes before_shutdown, and shuts down sdk under one shared deadline.
- * At most one call may be active per process because POSIX signal handler
- * state is process-wide; a concurrent call returns O11Y_ERR_ALREADY_SETUP
- * immediately without disturbing the active waiter. Zeroes out_report on entry.
- * Returns O11Y_ERR_INVALID_ARGUMENT, without waiting, for a NULL sdk, more than
- * 16 signals, non-catchable signals (SIGKILL, SIGSTOP), runtime-reserved
- * signals (SIGIO, plus SIGPIPE on non-Linux POSIX targets), or OS-invalid
- * signal numbers.
+ * invokes before_shutdown synchronously on the calling thread, and shuts down
+ * sdk under whatever remains of the shared timeout_ms deadline (a synchronous
+ * before_shutdown callback that exceeds timeout_ms delays return until it
+ * completes). At most one call may be active per process because POSIX signal
+ * handler state is process-wide; a concurrent call returns
+ * O11Y_ERR_ALREADY_SETUP immediately without disturbing the active waiter.
+ * Zeroes out_report on entry. Returns O11Y_ERR_INVALID_ARGUMENT, without
+ * waiting, for a NULL sdk, more than 16 signals, non-catchable signals
+ * (SIGKILL, SIGSTOP), runtime-reserved signals (SIGIO, plus SIGPIPE on
+ * non-Linux POSIX targets), or OS-invalid signal numbers.
  */
 o11y_err_t o11y_shutdown_on_signals(
     o11y_sdk_t *sdk,

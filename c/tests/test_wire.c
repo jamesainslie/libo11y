@@ -820,6 +820,41 @@ static void test_shared_process_instance_id_across_core_and_recorder(void) {
     ASSERT_NOT_NULL(ecap);
     ASSERT_EQ_STR("explicit-instance-42", o11y_test_span_resource_attr_str(ecap, "service.instance.id"));
     o11y_test_destroy(erec);
+
+    /* Whitespace-only service.instance.id falls back to the shared process UUIDv4. */
+    o11y_attr_t blank_res[] = { o11y_kv_str("service.instance.id", " \t \n") };
+    o11y_test_options_t bopts = o11y_test_options_default();
+    bopts.resource_attributes = blank_res;
+    bopts.resource_attributes_len = 1;
+    o11y_test_recorder_t *brec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&bopts, &brec, NULL));
+    o11y_span_t *bsp = o11y_tracer_start(o11y_tracer(o11y_test_sdk(brec), "iid"), NULL, "blank-op", NULL);
+    o11y_span_end(bsp);
+    const o11y_test_span_t *bcap = o11y_test_find_span(brec, "blank-op");
+    ASSERT_NOT_NULL(bcap);
+    ASSERT_EQ_STR(srv.ids[0], o11y_test_span_resource_attr_str(bcap, "service.instance.id"));
+    o11y_test_destroy(brec);
+
+    /* Whitespace-only service.instance.id with k8s.pod.uid falls back to the pod UUIDv5. */
+    o11y_attr_t k8s_blank_res[] = {
+        o11y_kv_str("service.instance.id", " \t "),
+        o11y_kv_str("k8s.pod.uid", "pod-uid-blank-fallback"),
+    };
+    o11y_test_options_t kopts = o11y_test_options_default();
+    kopts.resource_attributes = k8s_blank_res;
+    kopts.resource_attributes_len = 2;
+    o11y_test_recorder_t *krec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&kopts, &krec, NULL));
+    o11y_span_t *ksp = o11y_tracer_start(o11y_tracer(o11y_test_sdk(krec), "iid"), NULL, "k8s-blank-op", NULL);
+    o11y_span_end(ksp);
+    const o11y_test_span_t *kcap = o11y_test_find_span(krec, "k8s-blank-op");
+    ASSERT_NOT_NULL(kcap);
+    const char *k8s_id = o11y_test_span_resource_attr_str(kcap, "service.instance.id");
+    ASSERT_NOT_NULL(k8s_id);
+    ASSERT_EQ_SIZE(36, strlen(k8s_id));
+    ASSERT_TRUE(strcmp(k8s_id, srv.ids[0]) != 0);
+    ASSERT_TRUE(strcmp(k8s_id, " \t ") != 0);
+    o11y_test_destroy(krec);
 }
 
 int main(void) {

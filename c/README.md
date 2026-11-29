@@ -194,7 +194,8 @@ waits for any remaining background shutdown work before freeing the SDK.
 shared deadline (5000 ms when `timeout_ms` is 0). Passing `NULL` to either
 returns `O11Y_OK` with an all-OK report. `o11y_shutdown_on_signals` waits for
 SIGINT or SIGTERM (at most one active waiter per process), restores the default
-handling, runs an optional callback and shuts down under one shared deadline.
+handling, runs an optional synchronous `before_shutdown` callback on the
+calling thread, and shuts down with whatever remains of the shared deadline.
 
 ## Propagation
 
