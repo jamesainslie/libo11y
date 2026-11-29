@@ -8,6 +8,7 @@ import io.opentelemetry.sdk.trace.ReadWriteSpan;
 import io.opentelemetry.sdk.trace.ReadableSpan;
 import io.opentelemetry.sdk.trace.SpanProcessor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
@@ -17,9 +18,10 @@ import java.util.function.Supplier;
  * of {@code BatchSpanProcessor} and {@code BatchLogRecordProcessor} completes a flush request
  * before it clears it, so a {@code forceFlush} that arrives between the two is handed that
  * finished earlier result and returns while the spans or records ended since are still queued.
- * The wrappers here flush again until they get a request that is still pending, which the worker
- * serves after everything queued before it. Shutdown runs such a flush first, because the batch
- * processor's own shutdown flushes the same way.
+ * The wrappers here flush again until they get a fresh request (either still pending, or a new
+ * instance the worker already completed), failing when the same stale completed result persists
+ * past the retry limit. Shutdown runs such a flush first, because the batch processor's own
+ * shutdown flushes the same way, and propagates any flush failure after stopping the delegate.
  */
 public final class OrderedFlush {
     /** The pause between two flush requests while an earlier request is still being cleared. */
@@ -31,33 +33,76 @@ public final class OrderedFlush {
     private OrderedFlush() {}
 
     /**
-     * Requests a flush until the result is not already complete when it is returned, for at most
-     * a second. A result complete on return is an earlier request's, or a request the worker
-     * served at once, and asking again costs at most one more empty flush.
+     * Requests a flush until a fresh result arrives, for at most a second. A result complete on
+     * return may be an earlier request's; if the exact same completed instance is still returned
+     * when the retry limit expires, ordering cannot be established and this method returns an
+     * exceptional failure rather than stale success.
      */
     static CompletableResultCode pending(Supplier<CompletableResultCode> flush) {
-        CompletableResultCode result = flush.get();
-        long limit = System.nanoTime() + RETRY_LIMIT_NANOS;
-        while (result.isDone() && System.nanoTime() < limit) {
+        return pending(flush, RETRY_LIMIT_NANOS);
+    }
+
+    // Identity on purpose: detecting the exact same stale CompletableResultCode instance.
+    @SuppressWarnings("ReferenceEquality")
+    static CompletableResultCode pending(Supplier<CompletableResultCode> flush, long retryLimitNanos) {
+        CompletableResultCode first = flush.get();
+        if (!first.isDone()) {
+            return first;
+        }
+        long limit = System.nanoTime() + retryLimitNanos;
+        CompletableResultCode result = first;
+        while (result == first && result.isDone() && System.nanoTime() - limit < 0L) {
             LockSupport.parkNanos(RETRY_PAUSE_NANOS);
             result = flush.get();
+        }
+        if (result == first && result.isDone()) {
+            return CompletableResultCode.ofExceptionalFailure(
+                    new TimeoutException("timed out waiting for previous flush request to clear"));
         }
         return result;
     }
 
-    /** Runs a pending flush, then {@code shutdown}, and completes with the shutdown's result. */
+    /**
+     * Runs a pending flush, then {@code shutdown}, and fails if either the flush or shutdown fails
+     * so a stale flush cannot report a clean shutdown.
+     */
     static CompletableResultCode flushThenShutdown(
             Supplier<CompletableResultCode> flush, Supplier<CompletableResultCode> shutdown) {
+        return flushThenShutdown(flush, shutdown, RETRY_LIMIT_NANOS);
+    }
+
+    static CompletableResultCode flushThenShutdown(
+            Supplier<CompletableResultCode> flush, Supplier<CompletableResultCode> shutdown, long retryLimitNanos) {
         CompletableResultCode done = new CompletableResultCode();
-        pending(flush).whenComplete(() -> {
+        CompletableResultCode flushed = pending(flush, retryLimitNanos);
+        flushed.whenComplete(() -> {
             CompletableResultCode stopped;
             try {
                 stopped = shutdown.get();
             } catch (RuntimeException ex) {
+                Throwable flushErr = flushed.isSuccess() ? null : flushed.getFailureThrowable();
+                if (flushErr != null && !flushErr.equals(ex)) {
+                    ex.addSuppressed(flushErr);
+                }
                 done.failExceptionally(ex);
                 return;
             }
             stopped.whenComplete(() -> {
+                if (!flushed.isSuccess()) {
+                    Throwable flushErr = flushed.getFailureThrowable();
+                    Throwable stopErr = stopped.isSuccess() ? null : stopped.getFailureThrowable();
+                    if (flushErr != null) {
+                        if (stopErr != null && !stopErr.equals(flushErr)) {
+                            flushErr.addSuppressed(stopErr);
+                        }
+                        done.failExceptionally(flushErr);
+                    } else if (stopErr != null) {
+                        done.failExceptionally(stopErr);
+                    } else {
+                        done.fail();
+                    }
+                    return;
+                }
                 Throwable failure = stopped.getFailureThrowable();
                 if (stopped.isSuccess()) {
                     done.succeed();

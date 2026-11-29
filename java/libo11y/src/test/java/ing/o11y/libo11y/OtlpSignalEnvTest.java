@@ -170,4 +170,47 @@ class OtlpSignalEnvTest {
         assertEquals(Duration.ofSeconds(3), tr.timeout());
         assertEquals("gzip", tr.compression());
     }
+
+    @Test
+    void baseHttpEndpointWithPathAndQueryAppendsSignalSuffixToPath() {
+        Map<String, String> env = new HashMap<>();
+        env.put("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/ingest?flag=1&tenant=a%20b#frag");
+        O11yEnvParser.ParsedEnv parsed = O11yEnvParser.parse(env);
+        assertEquals(
+                "http://localhost:4318/ingest/v1/traces?flag=1&tenant=a%20b#frag",
+                parsed.otlp(O11yEnvParser.TRACES).endpoint());
+        assertEquals(
+                "http://localhost:4318/ingest/v1/metrics?flag=1&tenant=a%20b#frag",
+                parsed.otlp(O11yEnvParser.METRICS).endpoint());
+        assertEquals(
+                "http://localhost:4318/ingest/v1/logs?flag=1&tenant=a%20b#frag",
+                parsed.otlp(O11yEnvParser.LOGS).endpoint());
+
+        O11yEnvParser.ParsedEnv rootQuery =
+                O11yEnvParser.parse(Map.of("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318?flag=1"));
+        assertEquals(
+                "http://localhost:4318/v1/traces?flag=1",
+                rootQuery.otlp(O11yEnvParser.TRACES).endpoint());
+    }
+
+    @Test
+    void zeroAttributeAndEventLimitsAreHonored() {
+        Map<String, String> env = Map.of(
+                "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "0",
+                "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "0",
+                "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "0",
+                "OTEL_SPAN_EVENT_COUNT_LIMIT", "0",
+                "OTEL_SPAN_LINK_COUNT_LIMIT", "0",
+                "OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "0",
+                "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", "0");
+        O11yEnvParser.ParsedEnv parsed = O11yEnvParser.parse(env);
+        assertEquals(0, parsed.logLimits().getMaxNumberOfAttributes());
+        assertEquals(0, parsed.logLimits().getMaxAttributeValueLength());
+        assertEquals(0, parsed.spanLimits().getMaxNumberOfAttributes());
+        assertEquals(0, parsed.spanLimits().getMaxAttributeValueLength());
+        assertEquals(0, parsed.spanLimits().getMaxNumberOfEvents());
+        assertEquals(0, parsed.spanLimits().getMaxNumberOfLinks());
+        assertEquals(0, parsed.spanLimits().getMaxNumberOfAttributesPerEvent());
+        assertEquals(0, parsed.spanLimits().getMaxNumberOfAttributesPerLink());
+    }
 }

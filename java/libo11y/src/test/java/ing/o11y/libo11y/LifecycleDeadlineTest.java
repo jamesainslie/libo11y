@@ -14,6 +14,7 @@ import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.logs.LogRecordProcessor;
 import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
+import io.opentelemetry.sdk.logs.export.LogRecordExporter;
 import io.opentelemetry.sdk.metrics.InstrumentType;
 import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.export.CollectionRegistration;
@@ -21,11 +22,15 @@ import io.opentelemetry.sdk.metrics.export.MetricReader;
 import io.opentelemetry.sdk.trace.ReadWriteSpan;
 import io.opentelemetry.sdk.trace.ReadableSpan;
 import io.opentelemetry.sdk.trace.SpanProcessor;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SpanExporter;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -279,6 +284,253 @@ class LifecycleDeadlineTest {
         for (String record : otlp.seen) {
             assertFalse(record.contains(Spec.Events.TELEMETRY_DROPPED), "the OTLP leg got " + record);
             assertFalse(record.contains("shutdown failed"), "the OTLP leg got " + record);
+        }
+    }
+
+    @Test
+    void forceFlushAndShutdownReportSdkBatchExporterTimeoutWhenExportStaysPending() {
+        List<CompletableResultCode> spanPending = new CopyOnWriteArrayList<>();
+        List<CompletableResultCode> logPending = new CopyOnWriteArrayList<>();
+        SpanExporter hangingSpans = new SpanExporter() {
+            @Override
+            public CompletableResultCode export(Collection<SpanData> spans) {
+                CompletableResultCode pending = new CompletableResultCode();
+                spanPending.add(pending);
+                return pending;
+            }
+
+            @Override
+            public CompletableResultCode flush() {
+                return CompletableResultCode.ofSuccess();
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        LogRecordExporter hangingLogs = new LogRecordExporter() {
+            @Override
+            public CompletableResultCode export(Collection<LogRecordData> logs) {
+                CompletableResultCode pending = new CompletableResultCode();
+                logPending.add(pending);
+                return pending;
+            }
+
+            @Override
+            public CompletableResultCode flush() {
+                return CompletableResultCode.ofSuccess();
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        Telemetry t = O11y.init(O11yOptions.builder()
+                .serviceName("export-timeout")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleOutput(new ByteArrayOutputStream())
+                .runtimeMetrics(false)
+                .env(Map.of(
+                        "OTEL_METRICS_EXPORTER", "none",
+                        "OTEL_BSP_EXPORT_TIMEOUT", "50",
+                        "OTEL_BLRP_EXPORT_TIMEOUT", "50"))
+                .spanExporter(hangingSpans)
+                .logRecordExporter(hangingLogs)
+                .build());
+        try {
+            t.tracer("timeout").spanBuilder("dropped-span").startSpan().end();
+            t.logger().info("dropped-log");
+            ShutdownReport flushReport = t.forceFlush(Duration.ofSeconds(2));
+            assertEquals(1, spanPending.size(), "span exporter should have been invoked once");
+            assertTrue(!logPending.isEmpty(), "log exporter should have been invoked");
+            assertFalse(flushReport.isOk(), "expired batch exports must fail forceFlush: " + flushReport);
+            assertInstanceOf(TimeoutException.class, flushReport.traceError(), "" + flushReport);
+            assertInstanceOf(TimeoutException.class, flushReport.logError(), "" + flushReport);
+            assertEquals(0, flushReport.traceError().getSuppressed().length, "recorded once");
+
+            // Completing the stale export results later must not break or double-count subsequent windows.
+            spanPending.forEach(CompletableResultCode::fail);
+            logPending.forEach(CompletableResultCode::fail);
+
+            t.tracer("timeout").spanBuilder("dropped-on-shutdown").startSpan().end();
+            t.logger().info("dropped-on-shutdown");
+            ShutdownReport shutdownReport = t.shutdown(Duration.ofSeconds(2));
+            assertFalse(shutdownReport.isOk(), "expired batch exports must fail shutdown: " + shutdownReport);
+            assertInstanceOf(TimeoutException.class, shutdownReport.traceError(), "" + shutdownReport);
+            assertInstanceOf(TimeoutException.class, shutdownReport.logError(), "" + shutdownReport);
+        } finally {
+            t.shutdown();
+        }
+    }
+
+    @Test
+    void forceFlushDoesNotExpireHealthyExportsStartedWhileSiblingSignalFlushes() throws Exception {
+        java.util.concurrent.ScheduledExecutorService exporterPool =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = Thread.ofPlatform()
+                            .daemon()
+                            .name("test-slow-exporter")
+                            .unstarted(r);
+                    return t;
+                });
+        SpanExporter slowHealthySpans = new SpanExporter() {
+            @Override
+            public CompletableResultCode export(Collection<SpanData> spans) {
+                CompletableResultCode res = new CompletableResultCode();
+                var unused = exporterPool.schedule(res::succeed, 30, TimeUnit.MILLISECONDS);
+                return res;
+            }
+
+            @Override
+            public CompletableResultCode flush() {
+                return CompletableResultCode.ofSuccess();
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        io.opentelemetry.sdk.metrics.export.MetricReader slowMetrics =
+                new io.opentelemetry.sdk.metrics.export.MetricReader() {
+                    @Override
+                    public void register(io.opentelemetry.sdk.metrics.export.CollectionRegistration registration) {}
+
+                    @Override
+                    public CompletableResultCode forceFlush() {
+                        CompletableResultCode res = new CompletableResultCode();
+                        var unused = exporterPool.schedule(res::succeed, 80, TimeUnit.MILLISECONDS);
+                        return res;
+                    }
+
+                    @Override
+                    public CompletableResultCode shutdown() {
+                        return CompletableResultCode.ofSuccess();
+                    }
+
+                    @Override
+                    public io.opentelemetry.sdk.metrics.data.AggregationTemporality getAggregationTemporality(
+                            io.opentelemetry.sdk.metrics.InstrumentType instrumentType) {
+                        return io.opentelemetry.sdk.metrics.data.AggregationTemporality.CUMULATIVE;
+                    }
+                };
+        Telemetry t = O11y.init(O11yOptions.builder()
+                .serviceName("steady-load")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleOutput(new ByteArrayOutputStream())
+                .runtimeMetrics(false)
+                .env(Map.of(
+                        "OTEL_METRICS_EXPORTER", "none",
+                        "OTEL_LOGS_EXPORTER", "none",
+                        "OTEL_BSP_SCHEDULE_DELAY", "1",
+                        "OTEL_BSP_EXPORT_TIMEOUT", "5000"))
+                .spanExporter(slowHealthySpans)
+                .metricReader(slowMetrics)
+                .build());
+        java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Thread producer = Thread.ofPlatform()
+                .daemon()
+                .name("test-span-producer")
+                .start(() -> {
+                    while (running.get()) {
+                        t.tracer("load").spanBuilder("steady").startSpan().end();
+                        try {
+                            Thread.sleep(2);
+                        } catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                });
+        try {
+            for (int i = 0; i < 6; i++) {
+                ShutdownReport report = t.forceFlush(Duration.ofSeconds(5));
+                assertTrue(report.isOk(), "iteration " + i + " reported false failure: " + report);
+            }
+        } finally {
+            running.set(false);
+            producer.join(1000);
+            t.shutdown(Duration.ofSeconds(2));
+            exporterPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void closeWithConsoleDisabledBoundsSlowJulHandlerByShutdownDeadline() {
+        CountDownLatch handlerEntered = new CountDownLatch(1);
+        CountDownLatch releaseHandler = new CountDownLatch(1);
+        java.util.logging.Logger jul = java.util.logging.Logger.getLogger(Telemetry.class.getName());
+        java.util.logging.Handler blocking = new java.util.logging.Handler() {
+            @Override
+            public void publish(java.util.logging.LogRecord record) {
+                if (String.valueOf(record.getMessage()).contains("telemetry shutdown failed")) {
+                    handlerEntered.countDown();
+                    try {
+                        releaseHandler.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        jul.addHandler(blocking);
+        try {
+            Telemetry t = O11y.init(O11yOptions.builder()
+                    .hermetic()
+                    .serviceName("jul-deadline")
+                    .environment("test")
+                    .serviceVersion("1.0.0")
+                    .consoleEnabled(false)
+                    .runtimeMetrics(false)
+                    .shutdownTimeout(Duration.ofMillis(80))
+                    .addSpanProcessor(new io.opentelemetry.sdk.trace.SpanProcessor() {
+                        @Override
+                        public void onStart(
+                                io.opentelemetry.context.Context parentContext,
+                                io.opentelemetry.sdk.trace.ReadWriteSpan span) {}
+
+                        @Override
+                        public boolean isStartRequired() {
+                            return false;
+                        }
+
+                        @Override
+                        public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan span) {}
+
+                        @Override
+                        public boolean isEndRequired() {
+                            return false;
+                        }
+
+                        @Override
+                        public CompletableResultCode shutdown() {
+                            return CompletableResultCode.ofFailure();
+                        }
+                    })
+                    .build());
+            long startNanos = System.nanoTime();
+            t.close();
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertTrue(
+                    elapsedMs < 1_000,
+                    "close() waited past shutdown deadline on slow JUL handler: " + elapsedMs + " ms");
+            assertTrue(handlerEntered.await(1, TimeUnit.SECONDS), "JUL fallback handler should have been invoked");
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(ex);
+        } finally {
+            releaseHandler.countDown();
+            jul.removeHandler(blocking);
         }
     }
 }

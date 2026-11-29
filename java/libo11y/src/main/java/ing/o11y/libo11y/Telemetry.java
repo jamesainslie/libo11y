@@ -298,33 +298,36 @@ public final class Telemetry implements AutoCloseable {
         ExportFailures.Window traces = spanFailures.open();
         ExportFailures.Window metrics = metricFailures.open();
         ExportFailures.Window logs = logFailures.open();
-        // Each signal starts on its own thread: a provider's forceFlush calls its processors and
-        // readers on the calling thread, so one that blocks would keep the next signal from starting.
-        CompletableFuture<Throwable> t = startFlush(Spec.Signal.TRACES, sdkTracerProvider::forceFlush);
-        CompletableFuture<Throwable> m = startFlush(Spec.Signal.METRICS, sdkMeterProvider::forceFlush);
-        CompletableFuture<Throwable> l = startFlush(Spec.Signal.LOGS, sdkLoggerProvider::forceFlush);
-        return new ShutdownReport(
-                combine(await(Spec.Signal.TRACES, "flush", t, deadlineNanos), traces.close()),
-                combine(await(Spec.Signal.METRICS, "flush", m, deadlineNanos), metrics.close()),
-                combine(await(Spec.Signal.LOGS, "flush", l, deadlineNanos), logs.close()));
+        // Each signal starts on its own thread and closes its own window when that signal finishes,
+        // so a slower sibling signal cannot hold another signal's window open across later traffic.
+        CompletableFuture<Throwable> t = startFlush(Spec.Signal.TRACES, sdkTracerProvider::forceFlush, traces);
+        CompletableFuture<Throwable> m = startFlush(Spec.Signal.METRICS, sdkMeterProvider::forceFlush, metrics);
+        CompletableFuture<Throwable> l = startFlush(Spec.Signal.LOGS, sdkLoggerProvider::forceFlush, logs);
+        Throwable traceErr = combine(await(Spec.Signal.TRACES, "flush", t, deadlineNanos), traces.close());
+        Throwable metricErr = combine(await(Spec.Signal.METRICS, "flush", m, deadlineNanos), metrics.close());
+        Throwable logErr = combine(await(Spec.Signal.LOGS, "flush", l, deadlineNanos), logs.close());
+        return new ShutdownReport(traceErr, metricErr, logErr);
     }
 
     /**
      * Starts one signal's flush on its own daemon thread. The future completes with the signal's
      * error, or {@code null}, once the flush has finished, however long that takes.
      */
-    private static CompletableFuture<Throwable> startFlush(Spec.Signal signal, Supplier<CompletableResultCode> flush) {
+    private static CompletableFuture<Throwable> startFlush(
+            Spec.Signal signal, Supplier<CompletableResultCode> flush, ExportFailures.Window window) {
         CompletableFuture<Throwable> done = new CompletableFuture<>();
         Thread.ofPlatform().daemon().name("libo11y-flush-" + signal).start(() -> {
             CompletableResultCode result;
             try {
                 result = flush.get();
             } catch (RuntimeException ex) {
-                done.complete(ex);
+                done.complete(combine(ex, window.close()));
                 return;
             }
-            result.whenComplete(
-                    () -> done.complete(result.isSuccess() ? null : failure(signal + " flush failed", result)));
+            result.whenComplete(() -> {
+                Throwable err = result.isSuccess() ? null : failure(signal + " flush failed", result);
+                done.complete(combine(err, window.close()));
+            });
         });
         return done;
     }
@@ -475,7 +478,9 @@ public final class Telemetry implements AutoCloseable {
                         err = combine(err, failure(signal + " shutdown failed", r));
                     }
                 }
-                done.complete(combine(err, window.close()));
+                Throwable failureErr = window.close();
+                failures.close();
+                done.complete(combine(err, failureErr));
             });
         });
         return done;
@@ -586,12 +591,10 @@ public final class Telemetry implements AutoCloseable {
      */
     void reportProblem(String message, long deadlineNanos) {
         String line = "libo11y " + message;
-        if (logger.consoleEnabled()) {
-            writeDiagnostics(
-                    () -> logger.emitLocalForced(Context.root(), Severity.ERROR, line, null, Map.of()), deadlineNanos);
-        } else {
-            INTERNAL.log(Level.WARNING, line);
-        }
+        Runnable write = logger.consoleEnabled()
+                ? () -> logger.emitLocalForced(Context.root(), Severity.ERROR, line, null, Map.of())
+                : () -> INTERNAL.log(Level.WARNING, line);
+        writeDiagnostics(write, deadlineNanos);
     }
 
     /**
@@ -623,5 +626,8 @@ public final class Telemetry implements AutoCloseable {
                 primary.addSuppressed(ex);
             }
         }
+        spanFailures.close();
+        metricFailures.close();
+        logFailures.close();
     }
 }

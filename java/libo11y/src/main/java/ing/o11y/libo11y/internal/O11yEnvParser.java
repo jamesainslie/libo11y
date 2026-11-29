@@ -287,16 +287,45 @@ public final class O11yEnvParser {
                 return validEndpoint(sigKey, sigEndpoint);
             }
             if (!baseEndpoint.isEmpty()) {
-                validEndpoint("OTEL_EXPORTER_OTLP_ENDPOINT", baseEndpoint);
+                URI uri = parseValidEndpoint("OTEL_EXPORTER_OTLP_ENDPOINT", baseEndpoint);
                 if (grpc) {
                     return baseEndpoint;
                 }
-                return baseEndpoint.endsWith("/") ? baseEndpoint + path : baseEndpoint + "/" + path;
+                return appendPath(uri, path);
             }
             return grpc ? DEFAULT_GRPC_ENDPOINT : DEFAULT_HTTP_ENDPOINT + "/" + path;
         }
 
+        private static String appendPath(URI uri, String suffix) {
+            String rawPath = uri.getRawPath();
+            String joinedPath;
+            if (rawPath == null || rawPath.isEmpty()) {
+                joinedPath = "/" + suffix;
+            } else if (rawPath.endsWith("/")) {
+                joinedPath = rawPath + suffix;
+            } else {
+                joinedPath = rawPath + "/" + suffix;
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append(uri.getScheme())
+                    .append("://")
+                    .append(uri.getRawAuthority())
+                    .append(joinedPath);
+            if (uri.getRawQuery() != null) {
+                sb.append('?').append(uri.getRawQuery());
+            }
+            if (uri.getRawFragment() != null) {
+                sb.append('#').append(uri.getRawFragment());
+            }
+            return sb.toString();
+        }
+
         private static String validEndpoint(String key, String value) {
+            parseValidEndpoint(key, value);
+            return value;
+        }
+
+        private static URI parseValidEndpoint(String key, String value) {
             String why;
             try {
                 URI uri = new URI(value);
@@ -306,7 +335,7 @@ public final class O11yEnvParser {
                 } else if (uri.getHost() == null || uri.getHost().isEmpty()) {
                     why = "the URL has no host";
                 } else {
-                    return value;
+                    return uri;
                 }
             } catch (URISyntaxException ex) {
                 why = "not a URL";
@@ -484,11 +513,23 @@ public final class O11yEnvParser {
         }
 
         private @Nullable Integer limit(String key, @Nullable String fallbackKey) {
-            Integer v = parsePositiveInt(get(key));
+            Integer v = parseNonNegativeInt(get(key));
             if (v == null && fallbackKey != null) {
-                v = parsePositiveInt(get(fallbackKey));
+                v = parseNonNegativeInt(get(fallbackKey));
             }
             return v;
+        }
+
+        private static @Nullable Integer parseNonNegativeInt(String raw) {
+            if (raw.isBlank()) {
+                return null;
+            }
+            try {
+                int n = Integer.parseInt(raw.trim());
+                return n >= 0 ? n : null;
+            } catch (NumberFormatException ex) {
+                return null;
+            }
         }
 
         private static void setLimit(@Nullable Integer value, IntConsumer setter) {

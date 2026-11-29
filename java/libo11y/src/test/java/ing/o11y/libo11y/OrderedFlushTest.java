@@ -2,6 +2,8 @@ package ing.o11y.libo11y;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.opentelemetry.sdk.common.CompletableResultCode;
@@ -16,6 +18,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 
@@ -115,9 +118,10 @@ class OrderedFlushTest {
     /**
      * Starts a flush with {@code firstFlush} while the first export is held, and arranges for the
      * worker to wait, inside that flush's completion and before it clears the request, until
-     * {@code second} has run or 300 ms have passed. Returns what {@code second} returned.
+     * {@code second} has run or {@code holdMillis} have passed. Returns what {@code second} returned.
      */
-    private static <T> T inTheWindow(Gate gate, Supplier<CompletableResultCode> firstFlush, Supplier<T> second) {
+    private static <T> T inTheWindow(
+            Gate gate, Supplier<CompletableResultCode> firstFlush, long holdMillis, Supplier<T> second) {
         CountDownLatch inWindow = new CountDownLatch(1);
         CountDownLatch secondDone = new CountDownLatch(1);
         CompletableResultCode first = firstFlush.get();
@@ -125,7 +129,7 @@ class OrderedFlushTest {
         assertFalse(first.isDone(), "the first flush finished before the test could hold it");
         first.whenComplete(() -> {
             inWindow.countDown();
-            await(secondDone, 300);
+            await(secondDone, holdMillis);
         });
         gate.release();
         await(inWindow, 5_000);
@@ -134,6 +138,10 @@ class OrderedFlushTest {
         } finally {
             secondDone.countDown();
         }
+    }
+
+    private static <T> T inTheWindow(Gate gate, Supplier<CompletableResultCode> firstFlush, Supplier<T> second) {
+        return inTheWindow(gate, firstFlush, 300, second);
     }
 
     @Test
@@ -191,5 +199,37 @@ class OrderedFlushTest {
         } finally {
             t.shutdown();
         }
+    }
+
+    @Test
+    void forceFlushFailsInsteadOfReturningStaleSuccessWhenCallbackHoldsPastRetryLimit() {
+        GatedSpans exporter = new GatedSpans();
+        Telemetry t = O11y.init(options().spanExporter(exporter).build());
+        try {
+            t.tracer("flush").spanBuilder("one").startSpan().end();
+            ShutdownReport report = inTheWindow(exporter.gate, t.sdkTracerProvider()::forceFlush, 1_500, () -> {
+                t.tracer("flush").spanBuilder("two").startSpan().end();
+                return t.forceFlush(Duration.ofSeconds(5));
+            });
+            assertFalse(report.isOk(), "stale completed flush must not report success: " + report);
+            assertNotNull(report.traceError(), "" + report);
+            assertInstanceOf(TimeoutException.class, report.traceError(), "" + report);
+        } finally {
+            t.shutdown();
+        }
+    }
+
+    @Test
+    void shutdownFailsInsteadOfReturningStaleSuccessWhenCallbackHoldsPastRetryLimit() {
+        GatedSpans exporter = new GatedSpans();
+        Telemetry t = O11y.init(options().spanExporter(exporter).build());
+        t.tracer("flush").spanBuilder("one").startSpan().end();
+        ShutdownReport report = inTheWindow(exporter.gate, t.sdkTracerProvider()::forceFlush, 1_500, () -> {
+            t.tracer("flush").spanBuilder("two").startSpan().end();
+            return t.shutdown(Duration.ofSeconds(5));
+        });
+        assertFalse(report.isOk(), "stale flush during shutdown must not report success: " + report);
+        assertNotNull(report.traceError(), "" + report);
+        assertInstanceOf(TimeoutException.class, report.traceError(), "" + report);
     }
 }

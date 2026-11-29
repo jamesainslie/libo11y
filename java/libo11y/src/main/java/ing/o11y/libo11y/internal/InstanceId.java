@@ -46,7 +46,12 @@ public final class InstanceId {
         return null;
     }
 
+    private static final class ProcessFallback {
+        static final String VALUE = UUID.randomUUID().toString();
+    }
+
+    /** Returns one lazily generated UUIDv4 shared across handles in this JVM process. */
     public static String random() {
-        return UUID.randomUUID().toString();
+        return ProcessFallback.VALUE;
     }
 }

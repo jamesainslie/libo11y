@@ -60,6 +60,22 @@ class TypedRecordTest {
     }
 
     @Test
+    void maxIgnoresNaNMatchingGo() {
+        O11yRecord rec = O11yRecord.create(null, "typed");
+        rec.max("unset", Double.NaN);
+        assertFalse(rec.snapshot().containsKey("unset"), "NaN must not insert an unset key");
+
+        rec.max("latency", 1.5).max("latency", Double.NaN);
+        assertEquals(1.5, rec.snapshot().get("latency"), "NaN must not overwrite an existing finite max");
+
+        rec.max("after_nan", Double.NaN).max("after_nan", 2.25);
+        assertEquals(2.25, rec.snapshot().get("after_nan"), "NaN must not block a later finite max");
+
+        rec.max(Spec.Attributes.DURATION, 0.5).max(Spec.Attributes.DURATION, Double.NaN);
+        assertEquals(0.5, rec.snapshot().get("o11y.duration"), "typed max must also ignore NaN");
+    }
+
+    @Test
     void typedAddAndMaxIgnoreANullKey() {
         O11yRecord rec = O11yRecord.create(null, "typed");
         rec.add((Spec.Key<Long>) null, 1L).max((Spec.Key<Double>) null, 1.0);

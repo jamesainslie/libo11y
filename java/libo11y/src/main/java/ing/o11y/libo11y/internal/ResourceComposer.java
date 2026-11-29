@@ -126,7 +126,7 @@ public final class ResourceComposer {
 
         // 5. Tier-0 required identity validation
         List<String> missing = new java.util.ArrayList<>();
-        String serviceName = attrs.getOrDefault("service.name", "").trim();
+        String serviceName = trimUnicodeSpace(attrs.getOrDefault("service.name", ""));
         if (serviceName.isEmpty()
                 || "unknown_service".equals(serviceName)
                 || serviceName.startsWith("unknown_service:")) {
@@ -144,12 +144,15 @@ public final class ResourceComposer {
         Set<String> allowedEnvs = new HashSet<>(SpecTables.ENVIRONMENT_VALUES);
         if (options.extraEnvironments() != null) {
             for (String extra : options.extraEnvironments()) {
-                if (extra != null && !extra.isBlank()) {
-                    allowedEnvs.add(extra.trim());
+                if (extra != null) {
+                    String trimmed = trimUnicodeSpace(extra);
+                    if (!trimmed.isEmpty()) {
+                        allowedEnvs.add(trimmed);
+                    }
                 }
             }
         }
-        if (deployEnv.isBlank()) {
+        if (trimUnicodeSpace(deployEnv).isEmpty()) {
             if (options.strictIdentity()) {
                 throw new O11yException(
                         O11yException.ErrorCode.NO_ENVIRONMENT, "deployment.environment.name is required");
@@ -166,13 +169,13 @@ public final class ResourceComposer {
 
         // service.version fallback, flagged in the effective configuration
         boolean versionFallback =
-                attrs.getOrDefault("service.version", "").trim().isEmpty();
+                trimUnicodeSpace(attrs.getOrDefault("service.version", "")).isEmpty();
         if (versionFallback) {
             attrs.put("service.version", UNKNOWN_VERSION);
         }
 
         // service.instance.id derivation
-        if (attrs.getOrDefault("service.instance.id", "").trim().isEmpty()) {
+        if (trimUnicodeSpace(attrs.getOrDefault("service.instance.id", "")).isEmpty()) {
             String derived = InstanceId.derive(
                     attrs.getOrDefault("k8s.pod.uid", ""),
                     attrs.getOrDefault("k8s.pod.name", ""),
@@ -213,11 +216,40 @@ public final class ResourceComposer {
         return new ComposedResource(resource, List.copyOf(missing), Map.copyOf(counts), versionFallback);
     }
 
-    /** Puts an explicit identity option, trimmed, unless it is null or blank. */
+    /** Puts an explicit identity option, trimmed with Go's Unicode space rule, unless null or blank. */
     private static void putIdentity(Map<String, String> attrs, String key, @Nullable String value) {
-        if (value != null && !value.isBlank()) {
-            attrs.put(key, value.trim());
+        if (value != null) {
+            String trimmed = trimUnicodeSpace(value);
+            if (!trimmed.isEmpty()) {
+                attrs.put(key, trimmed);
+            }
         }
+    }
+
+    /**
+     * Trims leading and trailing Unicode White_Space characters, matching Go's
+     * {@code strings.TrimSpace} ({@code unicode.IsSpace}, including U+0085 and U+00A0).
+     */
+    static String trimUnicodeSpace(String s) {
+        int start = 0;
+        int end = s.length();
+        while (start < end && isUnicodeSpace(s.charAt(start))) {
+            start++;
+        }
+        while (end > start && isUnicodeSpace(s.charAt(end - 1))) {
+            end--;
+        }
+        return s.substring(start, end);
+    }
+
+    private static boolean isUnicodeSpace(char c) {
+        return c == '\t'
+                || c == '\n'
+                || c == '\u000B'
+                || c == '\f'
+                || c == '\r'
+                || c == '\u0085'
+                || Character.isSpaceChar(c);
     }
 
     private static String detectHostName() {
