@@ -93,6 +93,9 @@ pub const Record = struct {
     /// the key holds another kind, replaces it with `v`.
     pub fn max(r: *Record, key: []const u8, v: f64) void {
         if (key.len == 0) return;
+        // NaN is not a measurement. It compares false with every value, so
+        // it would replace a recorded maximum.
+        if (std.math.isNan(v)) return;
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         const arena = r.arena.allocator();
@@ -346,4 +349,21 @@ test "a Record copies a value that contains itself in bounded work" {
     defer arena.deinit();
     const snap = try rec.snapshot(arena.allocator());
     try testing.expectEqual(@as(usize, 1), snap.len);
+}
+
+test "Record.max ignores NaN" {
+    var rec = Record.init(testing.allocator, testing.io);
+    defer rec.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // NaN compares false with everything, so it must not replace a
+    // recorded maximum or start one, as in Go.
+    rec.max("only_nan", std.math.nan(f64));
+    rec.max("peak_ms", 12.5);
+    rec.max("peak_ms", std.math.nan(f64));
+    const snap = try rec.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.len);
+    try testing.expectEqualStrings("peak_ms", snap[0].key);
+    try testing.expectEqual(@as(f64, 12.5), snap[0].value.double);
 }

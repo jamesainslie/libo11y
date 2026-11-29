@@ -58,36 +58,37 @@ pub fn methodSpanToken(normalized: []const u8) []const u8 {
     return if (std.mem.eql(u8, normalized, method_other)) "HTTP" else normalized;
 }
 
-/// Strips a leading method from a route template (`"GET /users/{id}"` -> `"/users/{id}"`).
+/// Strips any leading method and host prefix from a route template
+/// (`"GET /users/{id}"` -> `"/users/{id}"`,
+/// `"GET api.example.com/users/{id}"` -> `"/users/{id}"`,
+/// `"api.example.com/items/{id}"` -> `"/items/{id}"`), matching Go's `routeOf`.
+/// Returns `""` when `pattern` contains no `'/'`.
 pub fn routeOnly(pattern: []const u8) []const u8 {
-    if (std.mem.indexOfScalar(u8, pattern, ' ')) |sp| {
-        return pattern[sp + 1 ..];
+    if (std.mem.indexOfScalar(u8, pattern, '/')) |slash| {
+        return pattern[slash..];
     }
-    return pattern;
+    return "";
 }
 
 /// Formats the route-aware span name into `arena`, following Go's
 /// `defaultSpanName` and stable HTTP semantic conventions:
-/// - If `route` is non-empty and contains a space (e.g. `"GET /users/{id}"`),
-///   uses `route` verbatim.
-/// - Else if `route` is non-empty, returns `"{METHOD_TOKEN} {route}"`.
-/// - Else if `operation` is non-empty, returns `operation`.
-/// - Else returns `METHOD_TOKEN` (e.g. `"GET"`, `"HTTP"`).
+/// - If `route` yields a non-empty `routeOnly` path, returns
+///   `"{METHOD_TOKEN} {routeOnly(route)}"` (combining the normalized request
+///   method with `http.route`, never carrying a registered method or host).
+/// - Else returns `METHOD_TOKEN` (e.g. `"GET"`, `"HTTP"`). A span with no
+///   known route is named by its method alone, as SPEC section 3 asks: the
+///   name is `{method} {low-cardinality target}`, never free text.
 pub fn formatSpanName(
     arena: Allocator,
     normalized_method: []const u8,
     route: ?[]const u8,
-    operation: ?[]const u8,
 ) Allocator.Error![]const u8 {
     const token = methodSpanToken(normalized_method);
     if (route) |r| {
-        if (r.len > 0) {
-            if (std.mem.indexOfScalar(u8, r, ' ') != null) return r;
-            return std.fmt.allocPrint(arena, "{s} {s}", .{ token, r });
+        const ro = routeOnly(r);
+        if (ro.len > 0) {
+            return std.fmt.allocPrint(arena, "{s} {s}", .{ token, ro });
         }
-    }
-    if (operation) |op| {
-        if (op.len > 0) return op;
     }
     return token;
 }
@@ -266,14 +267,21 @@ test "normalizeMethod and formatSpanName match Go o11yhttp" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("GET /users/{id}", try formatSpanName(a, "GET", "/users/{id}", "users"));
-    try testing.expectEqualStrings("GET /users/{id}", try formatSpanName(a, "GET", "GET /users/{id}", "users"));
-    try testing.expectEqualStrings("HTTP /items/{id}", try formatSpanName(a, "_OTHER", "/items/{id}", null));
-    try testing.expectEqualStrings("users", try formatSpanName(a, "GET", null, "users"));
-    try testing.expectEqualStrings("GET", try formatSpanName(a, "GET", null, null));
-    try testing.expectEqualStrings("HTTP", try formatSpanName(a, "_OTHER", null, null));
+    try testing.expectEqualStrings("GET /users/{id}", try formatSpanName(a, "GET", "/users/{id}"));
+    try testing.expectEqualStrings("GET /users/{id}", try formatSpanName(a, "GET", "GET /users/{id}"));
+    try testing.expectEqualStrings("HEAD /users/{id}", try formatSpanName(a, "HEAD", "GET /users/{id}"));
+    try testing.expectEqualStrings("GET /items/{id}", try formatSpanName(a, "GET", "api.example.com/items/{id}"));
+    try testing.expectEqualStrings("HEAD /users/{id}", try formatSpanName(a, "HEAD", "GET api.example.com/users/{id}"));
+    try testing.expectEqualStrings("HTTP /items/{id}", try formatSpanName(a, "_OTHER", "/items/{id}"));
+    try testing.expectEqualStrings("HTTP /items/{id}", try formatSpanName(a, "_OTHER", "GET /items/{id}"));
+    try testing.expectEqualStrings("GET", try formatSpanName(a, "GET", null));
+    try testing.expectEqualStrings("GET", try formatSpanName(a, "GET", ""));
+    try testing.expectEqualStrings("HTTP", try formatSpanName(a, "_OTHER", null));
     try testing.expectEqualStrings("/users/{id}", routeOnly("GET /users/{id}"));
+    try testing.expectEqualStrings("/users/{id}", routeOnly("GET api.example.com/users/{id}"));
+    try testing.expectEqualStrings("/items/{id}", routeOnly("api.example.com/items/{id}"));
     try testing.expectEqualStrings("/users/{id}", routeOnly("/users/{id}"));
+    try testing.expectEqualStrings("", routeOnly("GET "));
 }
 
 test "sanitizeUrlFull strips credentials and parseHostPort handles IPv4, IPv6, and defaults" {
