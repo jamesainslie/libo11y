@@ -320,14 +320,16 @@ public final class OtlpHttpReceiver implements AutoCloseable {
     /**
      * Fails unless every request was decoded and no exported attribute, on any resource, scope,
      * span, span event, span link, log record (attributes and a key-value body), metric data point
-     * or exemplar, carries {@code key}. Nested key-value lists are checked under their dotted keys.
+     * or exemplar, carries {@code key}. Nested key-value lists are checked under their dotted keys,
+     * whether the member holds a scalar, a composite or no value, and arrays are walked for the
+     * key-value lists they hold.
      *
      * @param key the attribute key that must not be exported
      * @throws AssertionError naming every place the key was found
      */
     public void assertNoAttributeKey(String key) {
         List<String> found = new ArrayList<>();
-        forEachAttribute((where, kv) -> walk(where, "", kv, (path, value) -> {
+        forEachAttribute((where, kv) -> walkKeys("", kv, (path, value) -> {
             if (key.equals(path)) {
                 found.add(where + ": " + path + "=" + valueString(value));
             }
@@ -456,6 +458,25 @@ public final class OtlpHttpReceiver implements AutoCloseable {
             p.exemplars()
                     .forEach(ex -> ex.getFilteredAttributesList()
                             .forEach(kv -> visit.accept("metric " + p.metricName() + " exemplar", kv)));
+        }
+    }
+
+    /**
+     * Visits the dotted path and value of kv and of every key-value list member under it, at any
+     * depth and whatever its value. Array elements share their holder's path, so an array is
+     * walked for the lists it holds.
+     */
+    private static void walkKeys(String prefix, KeyValue kv, BiConsumer<String, AnyValue> visit) {
+        String path = prefix.isEmpty() ? kv.getKey() : prefix + "." + kv.getKey();
+        visit.accept(path, kv.getValue());
+        walkKeyMembers(path, kv.getValue(), visit);
+    }
+
+    private static void walkKeyMembers(String path, AnyValue value, BiConsumer<String, AnyValue> visit) {
+        if (value.hasKvlistValue()) {
+            value.getKvlistValue().getValuesList().forEach(kv -> walkKeys(path, kv, visit));
+        } else if (value.hasArrayValue()) {
+            value.getArrayValue().getValuesList().forEach(v -> walkKeyMembers(path, v, visit));
         }
     }
 

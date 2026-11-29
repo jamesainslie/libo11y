@@ -554,8 +554,10 @@ public final class AppRegistryValidator {
     }
 
     /**
-     * Parses registry YAML bytes without validating them. The bytes are decoded as YAML does: UTF-8,
-     * or UTF-16 or UTF-32 when a byte order mark or the first bytes say so.
+     * Parses registry YAML bytes without validating them. The bytes are decoded as {@code
+     * gopkg.in/yaml.v3} decodes them: as UTF-16 when they start with a UTF-16 byte order mark, and
+     * as UTF-8 otherwise, with or without a UTF-8 byte order mark. Invalid UTF-8 or UTF-16 fails, and
+     * so does any other encoding, such as UTF-16 without a byte order mark or UTF-32.
      *
      * @param raw the file's bytes
      * @return the parsed registry

@@ -7,7 +7,7 @@
 # ROOT defaults to java. Files under src/test, target and the generated spec
 # package are not checked. The CLI is checked too: it hands System.out and
 # System.err to Main.run as streams, which the pattern does not match. A ROOT
-# that cannot be searched fails the gate with status 2.
+# or a file that cannot be searched fails the gate with status 2.
 set -euo pipefail
 
 ROOT="${1:-java}"
@@ -21,15 +21,28 @@ if ! find "$ROOT" -type f -name '*.java' -print0 >"$files"; then
 fi
 
 fail=0
+search_error=0
 while IFS= read -r -d '' file; do
   case "$file" in
     */src/test/*|*/target/*|*/spec/generated/*) continue ;;
   esac
-  if grep -nE "$pattern" "$file" >/dev/null 2>&1; then
-    echo "java-hygiene: disallowed stdout/stderr print or printStackTrace in $file:" >&2
-    grep -nE "$pattern" "$file" >&2
-    fail=1
-  fi
+  status=0
+  matches="$(grep -nE -- "$pattern" "$file")" || status=$?
+  case "$status" in
+    0)
+      echo "java-hygiene: disallowed stdout/stderr print or printStackTrace in $file:" >&2
+      printf '%s\n' "$matches" >&2
+      fail=1
+      ;;
+    1) ;;
+    *)
+      echo "java-hygiene: cannot search $file" >&2
+      search_error=1
+      ;;
+  esac
 done <"$files"
 
+if [[ "$search_error" -ne 0 ]]; then
+  exit 2
+fi
 exit "$fail"

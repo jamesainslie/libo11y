@@ -177,13 +177,38 @@ public final class O11yRecorder implements AutoCloseable {
      * Flushes the trace and log pipelines, so spans and log records buffered by a batch processor
      * reach their exporters. Metrics are not flushed: the recorder reads them by collecting its
      * in-memory reader, and flushing that reader would run a collection that discards the
-     * exemplars recorded since the last one.
+     * exemplars recorded since the last one. It waits up to two seconds and does not report a
+     * failed or timed-out flush. {@link #assertConforms()} reports one.
      */
     public void forceFlush() {
-        CompletableResultCode.ofAll(List.of(
+        flushTracesAndLogs();
+    }
+
+    /**
+     * Flushes the trace and log pipelines and waits up to {@link #FLUSH_TIMEOUT}.
+     *
+     * @return the combined result, not done when the wait timed out
+     */
+    private CompletableResultCode flushTracesAndLogs() {
+        return CompletableResultCode.ofAll(List.of(
                         telemetry.sdkTracerProvider().forceFlush(),
                         telemetry.sdkLoggerProvider().forceFlush()))
                 .join(FLUSH_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Flushes as {@link #forceFlush()} does and adds a problem when the flush failed or timed out,
+     * because the checks after it would then miss whatever stayed buffered.
+     */
+    private void flushForChecks(List<String> problems) {
+        CompletableResultCode flushed = flushTracesAndLogs();
+        if (!flushed.isDone()) {
+            problems.add("flushing the trace and log pipelines before the checks timed out after "
+                    + FLUSH_TIMEOUT.toMillis() + " ms, so buffered spans and log records may be missing");
+        } else if (!flushed.isSuccess()) {
+            problems.add("flushing the trace and log pipelines before the checks failed,"
+                    + " so buffered spans and log records may be missing");
+        }
     }
 
     /**
@@ -290,7 +315,9 @@ public final class O11yRecorder implements AutoCloseable {
      * Go's {@code o11ytest.AssertConforms} in the same order:
      * <ol>
      *   <li>the resource carries the schema URL and every required tier-0 attribute;</li>
-     *   <li>after a flush, so buffered telemetry is counted, the {@code o11y.schema.violations}
+     *   <li>the trace and log flush that runs before the remaining checks, so buffered telemetry
+     *       is counted, completed within its timeout and succeeded;</li>
+     *   <li>after that flush, the {@code o11y.schema.violations}
      *       self-metric shows no secret-classified attribute the code under test tried to put on a
      *       span, log record or the resource (the pipeline removed it, but secrets must never be
      *       emitted), and no identity rule that {@code strictIdentity(false)} let startup skip;</li>
@@ -309,7 +336,7 @@ public final class O11yRecorder implements AutoCloseable {
     public void assertConforms() {
         List<String> problems = new ArrayList<>();
         ConformanceChecks.checkResource(telemetry.resource(), problems);
-        forceFlush();
+        flushForChecks(problems);
         List<MetricData> collected = metrics();
         ConformanceChecks.checkViolations(collected, problems);
         ConformanceChecks.checkLogs(telemetry.policy(), logs(), entries(), problems);

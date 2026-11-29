@@ -242,6 +242,56 @@ class OtlpHttpReceiverTest {
     }
 
     @Test
+    void assertNoAttributeKeyFindsACompositeOrEmptyValueUnderTheKey() throws Exception {
+        KeyValue map = KeyValue.newBuilder()
+                .setKey("secret.map")
+                .setValue(AnyValue.newBuilder()
+                        .setKvlistValue(KeyValueList.newBuilder().addValues(kv("inner", "v"))))
+                .build();
+        KeyValue emptyArray = KeyValue.newBuilder()
+                .setKey("secret.list")
+                .setValue(AnyValue.newBuilder().setArrayValue(ArrayValue.getDefaultInstance()))
+                .build();
+        KeyValue empty = KeyValue.newBuilder()
+                .setKey("secret.empty")
+                .setValue(AnyValue.getDefaultInstance())
+                .build();
+        postProtobuf(
+                OtlpHttpReceiver.LOGS_PATH,
+                logs(LogRecord.newBuilder()
+                                .addAttributes(map)
+                                .addAttributes(emptyArray)
+                                .addAttributes(empty)
+                                .build())
+                        .toByteArray());
+        AssertionError err = assertThrows(AssertionError.class, () -> receiver.assertNoAttributeKey("secret.map"));
+        assertTrue(err.getMessage().contains("log record: secret.map={inner=v}"), err.getMessage());
+        err = assertThrows(AssertionError.class, () -> receiver.assertNoAttributeKey("secret.list"));
+        assertTrue(err.getMessage().contains("log record: secret.list=[]"), err.getMessage());
+        err = assertThrows(AssertionError.class, () -> receiver.assertNoAttributeKey("secret.empty"));
+        assertTrue(err.getMessage().contains("log record: secret.empty="), err.getMessage());
+        assertDoesNotThrow(() -> receiver.assertNoAttributeKey("secret"));
+    }
+
+    @Test
+    void assertNoAttributeKeyFindsAKeyInAMapInsideAnArray() throws Exception {
+        KeyValue headers = KeyValue.newBuilder()
+                .setKey("http.request")
+                .setValue(AnyValue.newBuilder()
+                        .setArrayValue(ArrayValue.newBuilder()
+                                .addValues(AnyValue.newBuilder()
+                                        .setKvlistValue(KeyValueList.newBuilder()
+                                                .addValues(kv("header.authorization", "Bearer x"))))))
+                .build();
+        postProtobuf(
+                OtlpHttpReceiver.LOGS_PATH,
+                logs(LogRecord.newBuilder().addAttributes(headers).build()).toByteArray());
+        AssertionError err = assertThrows(AssertionError.class, () -> receiver.assertNoAttributeKey(SECRET_KEY));
+        assertEquals(1, err.getMessage().split("\n  - ", -1).length - 1, err.getMessage());
+        assertTrue(err.getMessage().contains("log record: " + SECRET_KEY + "=Bearer x"), err.getMessage());
+    }
+
+    @Test
     void assertNoAttributeKeyFindsAnExemplarAttribute() throws Exception {
         Exemplar ex = Exemplar.newBuilder()
                 .addFilteredAttributes(kv(SECRET_KEY, "Bearer x"))

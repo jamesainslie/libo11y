@@ -391,7 +391,9 @@ is not a container gets no `container.id`.
 ## Sensitivity and redaction
 
 The registry classifies every attribute key. libo11y applies that
-classification to spans, metrics and logs before anything is exported.
+classification to the attributes of spans, metrics, logs and the resource
+before they are exported. The list at the end of this section names what it
+does not cover.
 
 - A `secret` attribute is dropped on every signal. Each drop from a span, a
   log record or the resource adds one to `o11y.schema.violations`, with
@@ -425,6 +427,36 @@ classification to spans, metrics and logs before anything is exported.
   `addAppRegistryYaml` takes the text, and `addAppRegistryBytes` takes the
   raw bytes, such as a classpath resource. Bytes are decoded as a registry
   file is, so invalid UTF-8 fails setup with `INVALID_APP_REGISTRY`.
+
+The classification does not cover these:
+
+- Values under keys that neither the specification nor a loaded application
+  registry classifies. `Redact` protects those when they are captured.
+- Free text. Log record bodies, the structured logger's message, span names,
+  span status descriptions and span event names are exported as written.
+- Instrumentation scope attributes, on every signal.
+- The members of a map-valued attribute on a span or a metric measurement.
+  The attribute is judged on its own key only. Log records do walk map
+  members.
+- What an injected span processor reads when a span starts. Its `onStart`
+  receives the live span, with every attribute set so far. Its `onEnd`
+  receives the classified span.
+- Metrics that do not come from the handle's meters. libo11y registers no
+  OpenTelemetry metric producer and does not read `OTEL_METRICS_PRODUCERS`,
+  so a reader of the handle collects only the handle's own instruments. A
+  Micrometer registry other than `O11yMeterRegistry` exports outside the
+  handle. Add a `SensitivityMeterFilter` to it to strip classified tags.
+- Baggage, which crosses process boundaries unclassified.
+  `O11yOptions.Builder.baggageEgressAllow` takes a predicate that decides
+  which baggage keys the propagators write on outgoing requests. That
+  predicate is an allow-list the application chooses. It does not consult
+  the sensitivity classification, and when it is unset every key leaves the
+  process.
+
+A resource key the policy drops is left off the resource, whether it came
+from the options or from `OTEL_RESOURCE_ATTRIBUTES`. The Java providers take
+the composed resource as given and merge no environment resource underneath
+it, so the key is not exported with an empty value as it is in Go.
 
 ## Logging
 
