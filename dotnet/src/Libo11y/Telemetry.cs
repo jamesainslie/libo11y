@@ -80,9 +80,13 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
 
     public O11yMeter CreateMeter(string name, string? version = null)
     {
-        var m = new Meter(name, version);
-        lock (_shutdownLock) _ownedDisposables.Add(m);
-        return new O11yMeter(m, Policy);
+        lock (_shutdownLock)
+        {
+            ObjectDisposedException.ThrowIf(_shutdownTask is not null, this);
+            var meter = new Meter(name, version);
+            _ownedDisposables.Add(meter);
+            return new O11yMeter(meter, Policy);
+        }
     }
 
     public void Inject(IDictionary<string, string> carrier)
@@ -125,7 +129,12 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     {
         lock (_shutdownLock)
         {
-            _shutdownTask ??= RunShutdownAsync(timeout ?? ShutdownTimeout);
+            if (_shutdownTask is not null) return _shutdownTask;
+
+            var budget = NormalizeShutdownTimeout(timeout ?? ShutdownTimeout);
+            var disposables = _ownedDisposables.ToArray();
+            _ownedDisposables.Clear();
+            _shutdownTask = RunShutdownAsync(budget, disposables);
             return _shutdownTask;
         }
     }
@@ -133,51 +142,84 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     public ShutdownReport Shutdown(TimeSpan? timeout = null) =>
         ShutdownAsync(timeout).GetAwaiter().GetResult();
 
-    private async Task<ShutdownReport> RunShutdownAsync(TimeSpan timeout)
+    internal static TimeSpan NormalizeShutdownTimeout(TimeSpan timeout)
     {
-        int ms = Math.Max(100, (int)timeout.TotalMilliseconds);
+        if (timeout < TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+            throw new ArgumentOutOfRangeException(nameof(timeout));
+        var maximum = TimeSpan.FromMilliseconds(int.MaxValue);
+        return timeout > maximum ? maximum : timeout;
+    }
 
-        Task<Exception?> ShutdownSignal(string name, Func<int, bool>? action) => Task.Run(() =>
+    internal static TimeSpan RemainingShutdownBudget(TimeSpan timeout, long started)
+    {
+        if (timeout == Timeout.InfiniteTimeSpan) return timeout;
+        var remaining = timeout - Stopwatch.GetElapsedTime(started);
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    private async Task<ShutdownReport> RunShutdownAsync(TimeSpan timeout, IDisposable[] disposables)
+    {
+        long started = Stopwatch.GetTimestamp();
+        Task<Exception?> ShutdownSignal(
+            string name, Func<int, bool>? action, IDisposable? provider, IDisposable? loggerFactory = null)
         {
-            if (action is null) return null;
-            try
+            if (action is null && provider is null && loggerFactory is null)
+                return Task.FromResult<Exception?>(null);
+
+            // Exporter shutdown is synchronous and user code may block.
+            return Task.Factory.StartNew<Exception?>(() =>
             {
-                bool ok = action(ms);
-                return ok ? null : new ExporterException($"o11y: {name} shutdown timed out or failed");
-            }
-            catch (Exception ex)
-            {
-                return ex;
-            }
-        });
-
-        var logsTask = ShutdownSignal("logs", _loggerProvider is not null ? _loggerProvider.Shutdown : _logsShutdown);
-        var metricsTask = ShutdownSignal("metrics", _meterProvider is null ? null : _meterProvider.Shutdown);
-        var tracesTask = ShutdownSignal("traces", _tracerProvider is null ? null : _tracerProvider.Shutdown);
-
-        var allTask = Task.WhenAll(logsTask, metricsTask, tracesTask);
-        var completed = await Task.WhenAny(allTask, Task.Delay(timeout)).ConfigureAwait(false);
-
-        Exception? logsErr = logsTask.IsCompleted ? await logsTask.ConfigureAwait(false)
-            : new ExporterException($"o11y: logs shutdown timed out after {timeout.TotalSeconds:F1}s");
-        Exception? metricsErr = metricsTask.IsCompleted ? await metricsTask.ConfigureAwait(false)
-            : new ExporterException($"o11y: metrics shutdown timed out after {timeout.TotalSeconds:F1}s");
-        Exception? tracesErr = tracesTask.IsCompleted ? await tracesTask.ConfigureAwait(false)
-            : new ExporterException($"o11y: traces shutdown timed out after {timeout.TotalSeconds:F1}s");
-
-        _onGlobalShutdown?.Invoke();
-
-        try { _loggerFactory.Dispose(); } catch { /* best effort */ }
-        try { _loggerProvider?.Dispose(); } catch { /* best effort */ }
-        try { _meterProvider?.Dispose(); } catch { /* best effort */ }
-        try { _tracerProvider?.Dispose(); } catch { /* best effort */ }
-        foreach (var d in _ownedDisposables)
-        {
-            try { d.Dispose(); } catch { /* best effort */ }
+                try
+                {
+                    var remaining = RemainingShutdownBudget(timeout, started);
+                    int ms = remaining == Timeout.InfiniteTimeSpan
+                        ? Timeout.Infinite
+                        : (int)Math.Ceiling(remaining.TotalMilliseconds);
+                    return action?.Invoke(ms) == false
+                        ? new ExporterException($"o11y: {name} shutdown timed out or failed")
+                        : null;
+                }
+                catch (Exception ex)
+                {
+                    return ex;
+                }
+                finally
+                {
+                    DisposeQuietly(loggerFactory);
+                    DisposeQuietly(provider);
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
         }
 
-        _ = completed;
-        return new ShutdownReport(tracesErr, metricsErr, logsErr);
+        var logsTask = ShutdownSignal("logs", _loggerProvider is not null ? _loggerProvider.Shutdown : _logsShutdown,
+            _loggerProvider, _loggerFactory);
+        var metricsTask = ShutdownSignal("metrics", _meterProvider is null ? null : _meterProvider.Shutdown, _meterProvider);
+        var tracesTask = ShutdownSignal("traces", _tracerProvider is null ? null : _tracerProvider.Shutdown, _tracerProvider);
+
+        // Shared resources stay alive until every provider has stopped using them.
+        var cleanup = Task.Run(async () =>
+        {
+            await Task.WhenAll(logsTask, metricsTask, tracesTask).ConfigureAwait(false);
+            foreach (var disposable in disposables) DisposeQuietly(disposable);
+        });
+
+        try
+        {
+            await cleanup.WaitAsync(RemainingShutdownBudget(timeout, started)).ConfigureAwait(false);
+        }
+        catch (TimeoutException) { }
+        finally { _onGlobalShutdown?.Invoke(); }
+
+        Exception? Result(Task<Exception?> task, string name) => task.IsCompletedSuccessfully
+            ? task.Result
+            : new ExporterException($"o11y: {name} shutdown timed out after {timeout.TotalSeconds:F1}s");
+
+        return new ShutdownReport(Result(tracesTask, "traces"), Result(metricsTask, "metrics"), Result(logsTask, "logs"));
+    }
+
+    private static void DisposeQuietly(IDisposable? disposable)
+    {
+        try { disposable?.Dispose(); } catch { /* best effort */ }
     }
 
     public void Dispose() => Shutdown();
