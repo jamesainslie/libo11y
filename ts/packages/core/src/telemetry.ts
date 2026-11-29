@@ -62,6 +62,7 @@ import {
   gatedSampler,
   gatedSpanExporter,
   gatedSpanProcessor,
+  trackLogRecords,
 } from "./gate.ts";
 import { buildResource } from "./identity.ts";
 import { registerExemplarViews } from "./internal/exemplar-views.ts";
@@ -915,28 +916,28 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
     }
 
     if (exporters.logExporter !== undefined || exporters.logProcessor !== undefined) {
-      const processors: LogRecordProcessor[] = [new RedactingLogRecordProcessor(policy)];
+      let processors: LogRecordProcessor[] = [new RedactingLogRecordProcessor(policy)];
       // A flush never overlaps another on a processor that exports, and its shutdown never
       // overlaps a flush: upstream's batch processor skips a flush that does, and loses records.
       if (exporters.logProcessor !== undefined) {
         processors.push(new CoalescingLogRecordProcessor(exporters.logProcessor));
       }
+      if (gate !== undefined) processors = processors.map((p) => gatedLogRecordProcessor(p, gate));
       if (exporters.logExporter !== undefined) {
+        const records = gate === undefined ? undefined : trackLogRecords(gate);
         const exporter =
-          gate === undefined ? exporters.logExporter : gatedLogExporter(exporters.logExporter, gate);
-        processors.push(
-          new CoalescingLogRecordProcessor(
-            new BatchLogRecordProcessor({
-              exporter: watches.logs.watch(exporter),
-              ...config.batch.logs,
-            }),
-          ),
+          gate === undefined
+            ? exporters.logExporter
+            : gatedLogExporter(exporters.logExporter, gate, records?.has, records?.stop);
+        const batch = new CoalescingLogRecordProcessor(
+          new BatchLogRecordProcessor({
+            exporter: watches.logs.watch(exporter),
+            ...config.batch.logs,
+          }),
         );
+        processors.push(gate === undefined ? batch : gatedLogRecordProcessor(batch, gate, records?.add));
       }
-      loggerProvider = new LoggerProvider({
-        resource,
-        processors: gate === undefined ? processors : processors.map((p) => gatedLogRecordProcessor(p, gate)),
-      });
+      loggerProvider = new LoggerProvider({ resource, processors });
     }
     if (loggerProvider !== undefined) {
       handOver(injected, exporters.logProcessor);

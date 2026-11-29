@@ -12,7 +12,12 @@ import {
 } from "@libo11y/web/internal";
 import { context, trace } from "@opentelemetry/api";
 import { createFakeQueue, createFakeTransport, testPlatform } from "../../web/src/test-support/index.ts";
-import { CONSENT_STORAGE_KEY } from "./consent-sync.ts";
+import {
+  CONSENT_REVOCATION_KEY,
+  CONSENT_STORAGE_KEY,
+  QUEUE_REVOCATION_KEY,
+  syncConsent,
+} from "./consent-sync.ts";
 import type { WorkerSetupOptions, WorkerTelemetry } from "./options.ts";
 import { createFakeExtension } from "./test-support/fake-chrome.ts";
 import { createFakeConsentController, type FakeConsentController } from "./test-support/fake-consent.ts";
@@ -114,7 +119,7 @@ test("the worker is wired for a worker: persist first, no beacon, mode normal, s
       assert.equal(d?.persistFirst, true);
       assert.equal(d?.mode?.(), "normal");
       assert.equal(d?.queue, r.queue);
-      assert.equal(d?.gate, r.seen.controller);
+      assert.equal(d?.gate.recording(), r.seen.controller?.recording());
       const p = r.seen.platform;
       assert.equal(p?.name, "webext");
       assert.equal(p?.mode?.(), "normal");
@@ -261,12 +266,9 @@ test("other messages are left to other listeners", async () => {
   });
 });
 
-test("acceptForwarded false registers no export listener", async () => {
+test("acceptForwarded false leaves export messages unanswered", async () => {
   const r = rig({ stored: "granted" });
   await withWorker(r, { ...BASE, acceptForwarded: false }, async () => {
-    // The holder of early traced messages goes one task after setup resolves.
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(r.worker.listeners().length, 0);
     await assert.rejects(r.content.chrome.runtime.sendMessage(exportMessage()));
   });
 });
@@ -946,4 +948,72 @@ test("worker shutdown keeps its deadline with a drain send held open, and report
   } finally {
     release();
   }
+});
+
+test("a worker waking after revoke and regrant clears the prior grant's queue before delivery starts", async () => {
+  const queue = { ...seededQueue(), kind: "indexeddb" as const };
+  const r = rig({ stored: "granted", queue });
+  r.ext.stored.set(CONSENT_REVOCATION_KEY, 3);
+  r.ext.stored.set(QUEUE_REVOCATION_KEY, 2);
+  const deps: WorkerDeps = {
+    ...r.deps,
+    createDelivery: (o) => {
+      assert.equal(queue.entries.size, 0);
+      assert.equal(r.ext.stored.get(QUEUE_REVOCATION_KEY), 3);
+      return r.deps.createDelivery(o);
+    },
+  };
+  const worker = await setupWorkerWith(BASE, deps);
+  try {
+    assert.equal(worker.consent.state(), "granted");
+  } finally {
+    await worker.shutdown();
+  }
+});
+
+test("a worker cannot mark an older queue as cleared when durable erasure fails", async () => {
+  const queue = {
+    ...seededQueue(),
+    kind: "indexeddb" as const,
+    async clear(requireSuccess?: boolean) {
+      if (requireSuccess) throw new Error("clearing the queue failed");
+    },
+  };
+  const r = rig({ stored: "granted", queue });
+  r.ext.stored.set(CONSENT_REVOCATION_KEY, 2);
+  r.ext.stored.set(QUEUE_REVOCATION_KEY, 1);
+
+  await assert.rejects(
+    setupWorkerWith(BASE, r.deps).then(async (h) => h.shutdown()),
+    /clearing the queue/,
+  );
+  assert.equal(r.ext.stored.get(QUEUE_REVOCATION_KEY), 1);
+  assert.ok(!r.log.includes("drain"));
+});
+
+test("the worker serializes revocation writes from two extension contexts", async () => {
+  const r = rig({ stored: "granted", queue: { ...seededQueue(), kind: "indexeddb" } });
+  const first = createFakeConsentController("granted");
+  const second = createFakeConsentController("granted");
+  await withWorker(r, BASE, async () => {
+    const a = syncConsent(first, r.content.chrome);
+    const b = syncConsent(second, r.ext.context({ tabId: 6 }).chrome);
+    try {
+      await Promise.all([first.consent.revoke(), second.consent.revoke()]);
+      await Promise.all([a.revocation(), b.revocation()]);
+      assert.deepEqual(
+        r.ext.writes.flatMap((write) => write[CONSENT_REVOCATION_KEY] ?? []),
+        [1, 2],
+      );
+      first.consent.grant();
+      await a.revocation();
+      await r.ext.settle();
+      assert.equal(r.ext.stored.get(CONSENT_REVOCATION_KEY), 2);
+      assert.equal(r.ext.stored.get(QUEUE_REVOCATION_KEY), 2);
+      assert.equal(second.consent.state(), "granted");
+    } finally {
+      a.stop();
+      b.stop();
+    }
+  });
 });

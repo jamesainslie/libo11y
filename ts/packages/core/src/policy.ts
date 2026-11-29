@@ -296,8 +296,7 @@ export class SensitivityPolicy {
    * counts once on the logs signal. Returns attrs itself when nothing changes.
    */
   logAttributes(attrs: LogAttributes): LogAttributes {
-    const walk = new CompositeWalk();
-    const result = this.classifyMembers([], attrs, 0, walk, false);
+    const result = this.classifyMembers([], attrs, 0);
     return result.changed ? (result.value as LogAttributes) : attrs;
   }
 
@@ -307,17 +306,16 @@ export class SensitivityPolicy {
     path: readonly string[],
     group: { readonly [key: string]: unknown },
     depth: number,
-    walk: CompositeWalk,
-    nested: boolean,
+    walk?: CompositeWalk,
   ): { value: { [key: string]: unknown }; keep: boolean; changed: boolean } {
     // Members are visited in UTF-8 key order, as Go visits map members, so truncation is
     // deterministic. The output keeps the group's own order.
     const keys = Object.keys(group);
-    const visit = nested ? [...keys].sort(compareCodePoints) : keys;
+    const visit = walk === undefined ? keys : [...keys].sort(compareCodePoints);
     const kept = new Map<string, unknown>();
     let changed = false;
     for (const k of visit) {
-      if (nested && !walk.spend()) {
+      if (walk !== undefined && !walk.spend()) {
         changed = true; // the budget is spent: drop the remaining members
         break;
       }
@@ -328,7 +326,7 @@ export class SensitivityPolicy {
     if (!changed) return { value: group as { [key: string]: unknown }, keep: true, changed: false };
     const out: { [key: string]: unknown } = {};
     for (const k of keys) if (kept.has(k)) out[k] = kept.get(k);
-    return { value: out, keep: !nested || Object.keys(out).length > 0, changed: true };
+    return { value: out, keep: walk === undefined || kept.size > 0, changed: true };
   }
 
   private classifyEntry(
@@ -336,7 +334,7 @@ export class SensitivityPolicy {
     key: string,
     value: unknown,
     depth: number,
-    walk: CompositeWalk,
+    walk: CompositeWalk | undefined,
   ): { value: unknown; keep: boolean; changed: boolean } {
     // Empty segments are skipped: an empty-keyed group is inlined into its parent, so its members
     // are judged on the parent's path.
@@ -351,7 +349,7 @@ export class SensitivityPolicy {
       }
     }
     if (isGroup(value) || (Array.isArray(value) && holdsComposite(value))) {
-      return this.classifyComposite([...path, key], value, depth, walk);
+      return this.classifyComposite([...path, key], value, depth, walk ?? new CompositeWalk());
     }
     return { value, keep: true, changed: false };
   }
@@ -369,21 +367,11 @@ export class SensitivityPolicy {
     walk.onPath.push(value);
     try {
       if (!Array.isArray(value)) {
-        return this.classifyMembers(
-          path,
-          value as { readonly [key: string]: unknown },
-          depth + 1,
-          walk,
-          true,
-        );
+        return this.classifyMembers(path, value as { readonly [key: string]: unknown }, depth + 1, walk);
       }
       const out: unknown[] = [];
       let changed = false;
       for (const e of value as readonly LogValue[]) {
-        if (!walk.spend()) {
-          changed = true; // the budget is spent: drop the remaining elements
-          break;
-        }
         if (!(isGroup(e) || (Array.isArray(e) && holdsComposite(e)))) {
           out.push(e);
           continue;

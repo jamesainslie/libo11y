@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createConsentController } from "@libo11y/web/internal";
 import type { ChromeLike } from "./chrome.ts";
-import { CONSENT_STORAGE_KEY, readStoredConsent, syncConsent } from "./consent-sync.ts";
+import {
+  CONSENT_REVOCATION_KEY,
+  CONSENT_STORAGE_KEY,
+  readConsentSnapshot,
+  syncConsent,
+} from "./consent-sync.ts";
 import { createFakeExtension } from "./test-support/fake-chrome.ts";
 import { createFakeConsentController } from "./test-support/fake-consent.ts";
 
@@ -10,27 +15,27 @@ test("the storage key is libo11y.consent", () => {
   assert.equal(CONSENT_STORAGE_KEY, "libo11y.consent");
 });
 
-test("readStoredConsent returns each stored state", async () => {
+test("readConsentSnapshot returns each stored state", async () => {
   for (const state of ["pending", "granted", "denied"] as const) {
     const ext = createFakeExtension();
     ext.stored.set(CONSENT_STORAGE_KEY, state);
-    assert.equal(await readStoredConsent(ext.context().chrome), state);
+    assert.equal((await readConsentSnapshot(ext.context().chrome)).state, state);
   }
 });
 
-test("readStoredConsent is undefined when nothing, or something malformed, is stored", async () => {
+test("readConsentSnapshot is undefined when nothing, or something malformed, is stored", async () => {
   const ext = createFakeExtension();
-  assert.equal(await readStoredConsent(ext.context().chrome), undefined);
+  assert.equal((await readConsentSnapshot(ext.context().chrome)).state, undefined);
   for (const bad of [42, "yes", "GRANTED", { state: "granted" }, null, true]) {
     ext.stored.set(CONSENT_STORAGE_KEY, bad);
-    assert.equal(await readStoredConsent(ext.context().chrome), undefined, JSON.stringify(bad));
+    assert.equal((await readConsentSnapshot(ext.context().chrome)).state, undefined, JSON.stringify(bad));
   }
 });
 
-test("readStoredConsent is undefined without storage or when storage fails", async () => {
+test("readConsentSnapshot is undefined without storage or when storage fails", async () => {
   const ext = createFakeExtension();
   ext.stored.set(CONSENT_STORAGE_KEY, "granted");
-  assert.equal(await readStoredConsent(ext.context({ withoutStorage: true }).chrome), undefined);
+  assert.equal((await readConsentSnapshot(ext.context({ withoutStorage: true }).chrome)).state, undefined);
   const broken = ext.context().chrome;
   const failing: ChromeLike = {
     runtime: broken.runtime,
@@ -42,7 +47,7 @@ test("readStoredConsent is undefined without storage or when storage fails", asy
       onChanged: { addListener() {}, removeListener() {} },
     },
   };
-  assert.equal(await readStoredConsent(failing), undefined);
+  assert.equal((await readConsentSnapshot(failing)).state, undefined);
 });
 
 test("every controller change is written", async () => {
@@ -55,7 +60,10 @@ test("every controller change is written", async () => {
   await controller.consent.revoke();
   await ext.settle();
   assert.equal(ext.stored.get(CONSENT_STORAGE_KEY), "denied");
-  assert.deepEqual(ext.writes, [{ [CONSENT_STORAGE_KEY]: "granted" }, { [CONSENT_STORAGE_KEY]: "denied" }]);
+  assert.deepEqual(ext.writes, [
+    { [CONSENT_STORAGE_KEY]: "granted" },
+    { [CONSENT_STORAGE_KEY]: "denied", [CONSENT_REVOCATION_KEY]: 1 },
+  ]);
   // The echo of its own writes changes nothing here.
   assert.deepEqual(controller.calls, { grant: 1, revoke: 1 });
   assert.equal(controller.consent.state(), "denied");
@@ -255,4 +263,42 @@ test("a stored grant that a privacy signal here refuses is replaced by denied at
   await ext.settle();
   assert.equal(worker.consent.state(), "denied");
   assert.equal(ext.stored.get(CONSENT_STORAGE_KEY), "denied");
+});
+
+test("refresh waits for revocation cleanup when the stored grant has already been renewed", async () => {
+  const ext = createFakeExtension();
+  ext.stored.set(CONSENT_STORAGE_KEY, "granted");
+  const controller = createConsentController({ initial: "granted" });
+  const sync = syncConsent(controller, ext.context().chrome);
+  let started = () => {};
+  let release = () => {};
+  const cleaning = new Promise<void>((done) => {
+    started = done;
+  });
+  const cleared = new Promise<void>((done) => {
+    release = done;
+  });
+  controller.onRevoke(() => {
+    started();
+    return cleared;
+  });
+  try {
+    await sync.refresh();
+    // Another context revoked and granted again before this context read storage.
+    const renewed = { [CONSENT_STORAGE_KEY]: "granted", [CONSENT_REVOCATION_KEY]: 1 };
+    await ext.context().chrome.storage?.local.set(renewed);
+    const refreshed = sync.refresh();
+    assert.equal(
+      await Promise.race([cleaning.then(() => "clearing"), refreshed.then(() => "refreshed")]),
+      "clearing",
+    );
+    assert.equal(controller.recording(), false);
+    release();
+    await refreshed;
+    assert.equal(controller.recording(), true);
+    assert.deepEqual(ext.writes, [renewed]);
+  } finally {
+    release();
+    sync.stop();
+  }
 });

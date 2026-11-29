@@ -10,7 +10,7 @@ import { utf8Encode } from "./utf8.ts";
 const WITHHELD = "unparseable";
 
 // Encoding modes, as in Go's net/url.
-type Mode = "path" | "host" | "zone" | "userPassword" | "fragment";
+type Mode = "path" | "host" | "zone";
 
 class ParseError extends Error {}
 
@@ -26,32 +26,8 @@ function isAlnum(c: number): boolean {
 function shouldEscape(c: number, mode: Mode): boolean {
   if (isAlnum(c)) return false;
   const ch = String.fromCharCode(c);
-  if ((mode === "host" || mode === "zone") && "!$&'()*+,;=:[]<>\"".includes(ch)) return false;
   if ("-_.~".includes(ch)) return false;
-  if ("$&+,/:;=?@".includes(ch)) {
-    switch (mode) {
-      case "path":
-        return ch === "?";
-      case "userPassword":
-        return ch === "@" || ch === "/" || ch === "?" || ch === ":";
-      case "fragment":
-        return false;
-    }
-  }
-  if (mode === "fragment" && "!()*".includes(ch)) return false;
-  return true;
-}
-
-function isHex(c: number | undefined): boolean {
-  return (
-    c !== undefined && ((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46))
-  );
-}
-
-function unhex(c: number): number {
-  if (c <= 0x39) return c - 0x30;
-  if (c <= 0x46) return c - 0x41 + 10;
-  return c - 0x61 + 10;
+  return mode === "path" ? !"$&+,/:;=@".includes(ch) : !"!$&'()*+,;=:[]<>\"".includes(ch);
 }
 
 // A byte string holds one UTF-8 byte per char code, so Go's byte-wise logic ports directly.
@@ -65,33 +41,18 @@ function toBytes(s: string): Bytes {
 
 // urlUnescape is Go's unescape: it validates the escapes for mode and decodes them.
 function urlUnescape(s: Bytes, mode: Mode): Bytes {
-  for (let i = 0; i < s.length; ) {
-    const c = s.charCodeAt(i);
-    if (c === 0x25) {
-      const h1 = s.charCodeAt(i + 1);
-      const h2 = s.charCodeAt(i + 2);
-      if (i + 2 >= s.length || !isHex(h1) || !isHex(h2)) fail();
-      if (mode === "host" && unhex(h1) < 8 && s.slice(i, i + 3) !== "%25") fail();
-      if (mode === "zone") {
-        const v = (unhex(h1) << 4) | unhex(h2);
-        if (s.slice(i, i + 3) !== "%25" && v !== 0x20 && shouldEscape(v, "host")) fail();
-      }
-      i += 3;
-    } else {
-      if ((mode === "host" || mode === "zone") && c < 0x80 && shouldEscape(c, mode)) fail();
-      i++;
+  return s.replace(/%([0-9a-f]{2})?|[^%]/gi, (ch, hex: string | undefined) => {
+    if (ch.startsWith("%")) {
+      if (hex === undefined) fail();
+      const byte = Number.parseInt(hex, 16);
+      if (mode === "host" && byte < 0x80 && byte !== 0x25) fail();
+      if (mode === "zone" && byte !== 0x25 && byte !== 0x20 && shouldEscape(byte, "host")) fail();
+      return String.fromCharCode(byte);
     }
-  }
-  let out = "";
-  for (let i = 0; i < s.length; i++) {
-    if (s.charCodeAt(i) === 0x25) {
-      out += String.fromCharCode((unhex(s.charCodeAt(i + 1)) << 4) | unhex(s.charCodeAt(i + 2)));
-      i += 2;
-    } else {
-      out += s[i];
-    }
-  }
-  return out;
+    const byte = ch.charCodeAt(0);
+    if (mode !== "path" && byte < 0x80 && shouldEscape(byte, mode)) fail();
+    return ch;
+  });
 }
 
 const UPPER_HEX = "0123456789ABCDEF";
@@ -105,25 +66,14 @@ function urlEscape(s: Bytes, mode: Mode): Bytes {
   return out;
 }
 
-function validEncoded(s: Bytes, mode: Mode): boolean {
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if ("!$&'()*+,;=:@[]%".includes(s[i] as string)) continue;
-    if (shouldEscape(c, mode)) return false;
-  }
-  return true;
-}
+const RAW_PATH = /^[a-z0-9_.~!$&'()*+,:;=@%[\]/-]*$/i;
 
 function validOptionalPort(port: Bytes): boolean {
   return port === "" || /^:[0-9]*$/.test(port);
 }
 
-function validUserinfo(s: Bytes): boolean {
-  for (let i = 0; i < s.length; i++) {
-    if (!isAlnum(s.charCodeAt(i)) && !"-._:~!$&'()*+,;=%@".includes(s[i] as string)) return false;
-  }
-  return true;
-}
+const BAD_ESCAPE = /%(?![0-9a-f]{2})/i;
+const USERINFO = /^[a-z0-9_.:~!$&'()*+,;=%-]*$/i;
 
 // parseIPv4 is netip's strict dotted-decimal parse: four fields, no leading zeros, each <= 255.
 function parseIPv4(s: string): boolean {
@@ -207,147 +157,41 @@ function parseHost(scheme: string, host: Bytes): Bytes {
   return urlUnescape(host, "host");
 }
 
-interface ParsedURL {
-  scheme: string;
-  opaque: string;
-  hasUser: boolean;
-  host: Bytes;
-  path: Bytes;
-  rawPath: Bytes;
-  omitHost: boolean;
-}
-
-function getScheme(raw: Bytes): [string, Bytes] {
-  for (let i = 0; i < raw.length; i++) {
-    const c = raw.charCodeAt(i);
-    if ((c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a)) continue;
-    if ((c >= 0x30 && c <= 0x39) || c === 0x2b || c === 0x2d || c === 0x2e) {
-      if (i === 0) return ["", raw];
-      continue;
-    }
-    if (c === 0x3a) {
-      if (i === 0) fail();
-      return [raw.slice(0, i), raw.slice(i + 1)];
-    }
-    return ["", raw];
-  }
-  return ["", raw];
-}
-
-// parse is Go's url.Parse, keeping only what sanitizeEndpoint reads.
-function parse(rawURL: Bytes): ParsedURL {
-  const hash = rawURL.indexOf("#");
-  const u = hash < 0 ? rawURL : rawURL.slice(0, hash);
-  const frag = hash < 0 ? "" : rawURL.slice(hash + 1);
-  for (let i = 0; i < u.length; i++) {
-    const c = u.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f) fail(); // Go rejects any ASCII control character
-  }
-  const url: ParsedURL = {
-    scheme: "",
-    opaque: "",
-    hasUser: false,
-    host: "",
-    path: "",
-    rawPath: "",
-    omitHost: false,
-  };
-  if (u === "*") {
-    url.path = "*";
-  } else {
-    let [scheme, rest] = getScheme(u);
-    url.scheme = scheme.toLowerCase();
-    if (rest.endsWith("?") && rest.indexOf("?") === rest.length - 1) {
-      rest = rest.slice(0, -1);
-    } else if (rest.includes("?")) {
-      rest = rest.slice(0, rest.indexOf("?"));
-    }
-    let done = false;
-    if (!rest.startsWith("/")) {
-      if (url.scheme !== "") {
-        url.opaque = rest;
-        done = true;
-      } else if ((rest.split("/")[0] ?? "").includes(":")) {
-        fail();
-      }
-    }
-    if (!done) {
-      if ((url.scheme !== "" || !rest.startsWith("///")) && rest.startsWith("//")) {
-        let authority = rest.slice(2);
-        rest = "";
-        const slash = authority.indexOf("/");
-        if (slash >= 0) {
-          rest = authority.slice(slash);
-          authority = authority.slice(0, slash);
-        }
-        const at = authority.lastIndexOf("@");
-        url.host = parseHost(url.scheme, at < 0 ? authority : authority.slice(at + 1));
-        if (at >= 0) {
-          const userinfo = authority.slice(0, at);
-          if (!validUserinfo(userinfo)) fail();
-          const colon = userinfo.indexOf(":");
-          if (colon < 0) {
-            urlUnescape(userinfo, "userPassword");
-          } else {
-            urlUnescape(userinfo.slice(0, colon), "userPassword");
-            urlUnescape(userinfo.slice(colon + 1), "userPassword");
-          }
-          url.hasUser = true;
-        }
-      } else if (url.scheme !== "" && rest.startsWith("/")) {
-        url.omitHost = true;
-      }
-      url.path = urlUnescape(rest, "path");
-      url.rawPath = urlEscape(url.path, "path") === rest ? "" : rest;
-    }
-  }
-  if (frag !== "") urlUnescape(frag, "fragment");
-  return url;
-}
-
-function escapedPath(u: ParsedURL): Bytes {
-  if (u.rawPath !== "" && validEncoded(u.rawPath, "path")) {
-    try {
-      if (urlUnescape(u.rawPath, "path") === u.path) return u.rawPath;
-    } catch {
-      // An invalid raw path falls through to the computed escaping.
-    }
-  }
-  if (u.path === "*") return "*";
-  return urlEscape(u.path, "path");
-}
-
-// format is Go's URL.String for a URL without userinfo, query or fragment.
-function format(u: ParsedURL): Bytes {
-  let out = u.scheme === "" ? "" : `${u.scheme}:`;
-  if (u.opaque !== "") return out + u.opaque;
-  if ((u.scheme !== "" || u.host !== "") && !(u.omitHost && u.host === "")) {
-    if (u.host !== "" || u.path !== "") out += "//";
-    if (u.host !== "") out += urlEscape(u.host, "host");
-  }
-  const path = escapedPath(u);
-  if (path !== "" && path[0] !== "/" && u.host !== "") out += "/";
-  if (out === "" && (path.split("/")[0] ?? "").includes(":")) out += "./";
-  return out + path;
-}
-
 /** Renders an exporter endpoint for display without credentials, as Go's sanitizeEndpoint does. */
 export function sanitizeEndpoint(raw: string): string {
   const schemeless = !raw.includes("://");
   const input = toBytes(schemeless ? `//${raw}` : raw);
-  let u: ParsedURL;
+  const hash = input.indexOf("#");
+  const url = hash < 0 ? input : input.slice(0, hash);
+  for (let i = 0; i < url.length; i++) {
+    const byte = url.charCodeAt(i);
+    if (byte < 0x20 || byte === 0x7f) return WITHHELD;
+  }
+  if (hash >= 0 && BAD_ESCAPE.test(input.slice(hash + 1))) return WITHHELD;
+
+  // Only authority-bearing URLs can produce a summary. Query and fragment are never printed.
+  const pathAndAuthority = url.split("?", 1)[0] ?? "";
+  const parts = /^([a-z][a-z0-9+.-]*:)?\/\/([^/]+)(.*)$/i.exec(pathAndAuthority);
+  if (parts === null) return WITHHELD;
+  const [, scheme = "", authority = "", path = ""] = parts;
+  const at = authority.indexOf("@");
+  const firstAt = input.indexOf("@");
+  if (firstAt !== input.lastIndexOf("@") || (firstAt >= 0 && at < 0)) return WITHHELD;
+  if (at >= 0) {
+    const userinfo = authority.slice(0, at);
+    if (!USERINFO.test(userinfo) || BAD_ESCAPE.test(userinfo)) return WITHHELD;
+  }
+
   try {
-    u = parse(input);
+    const prefix = scheme.toLowerCase();
+    const host = parseHost(prefix.slice(0, -1), authority.slice(at + 1));
+    if (host === "") return WITHHELD;
+    const decoded = urlUnescape(path, "path");
+    const escaped = RAW_PATH.test(path) ? path : urlEscape(decoded, "path");
+    if (escaped.includes("@")) return WITHHELD;
+    return `${schemeless ? "" : `${prefix}//`}${urlEscape(host, "host")}${escaped}`;
   } catch (err) {
     if (err instanceof ParseError) return WITHHELD;
     throw err;
   }
-  if (u.host === "") return WITHHELD;
-  const ats = input.split("@").length - 1;
-  if (ats > 1 || (ats === 1 && !u.hasUser)) return WITHHELD;
-  let out = format(u);
-  if (out.includes("@")) return WITHHELD;
-  if (schemeless && out.startsWith("//")) out = out.slice(2);
-  // Every byte above 0x7f was escaped, so the byte string is ASCII and reads as text directly.
-  return out;
 }

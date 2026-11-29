@@ -4,7 +4,7 @@
  * pipelines share.
  */
 import { ExportResultCode } from "@opentelemetry/core";
-import type { LogRecordExporter, LogRecordProcessor } from "@opentelemetry/sdk-logs";
+import type { LogRecordExporter, LogRecordProcessor, ReadableLogRecord } from "@opentelemetry/sdk-logs";
 import { type IMetricReader, type MetricProducer, MetricReader } from "@opentelemetry/sdk-metrics";
 import {
   type ReadableSpan,
@@ -18,16 +18,27 @@ import { baselineOf, type MetricBaseline, sinceBaseline } from "./metric-baselin
 import type { RecordingGate } from "./platform.ts";
 
 /** Discards buffered batches that reach the exporter while the gate is closed. */
-function gatedExporter<T>(inner: WatchedExporter<T>, gate: RecordingGate): Required<WatchedExporter<T>> {
+function gatedExporter<T>(
+  inner: WatchedExporter<T[]>,
+  gate: RecordingGate,
+  allow?: (item: T) => boolean,
+  unsubscribe?: () => void,
+): Required<WatchedExporter<T[]>> {
   return {
     export(items, resultCallback) {
-      if (gate.recording()) inner.export(items, resultCallback);
-      else resultCallback({ code: ExportResultCode.SUCCESS });
+      if (gate.recording()) {
+        if (allow !== undefined) items = items.filter(allow);
+        if (items.length > 0 || allow === undefined) return inner.export(items, resultCallback);
+      }
+      resultCallback({ code: ExportResultCode.SUCCESS });
     },
     forceFlush: async () => {
       await inner.forceFlush?.();
     },
-    shutdown: () => inner.shutdown(),
+    shutdown() {
+      unsubscribe?.();
+      return inner.shutdown();
+    },
   };
 }
 
@@ -35,14 +46,39 @@ export function gatedSpanExporter(inner: SpanExporter, gate: RecordingGate): Spa
   return gatedExporter(inner, gate);
 }
 
-export function gatedLogExporter(inner: LogRecordExporter, gate: RecordingGate): LogRecordExporter {
-  return gatedExporter(inner, gate);
+export function gatedLogExporter(
+  inner: LogRecordExporter,
+  gate: RecordingGate,
+  allow?: (record: ReadableLogRecord) => boolean,
+  unsubscribe?: () => void,
+): LogRecordExporter {
+  return gatedExporter(inner, gate, allow, unsubscribe);
+}
+
+interface LogRecords {
+  add(record: ReadableLogRecord): void;
+  has(record: ReadableLogRecord): boolean;
+  stop(): void;
+}
+
+/** The SDK buffers the same record object it passes to onEmit. */
+export function trackLogRecords(gate: RecordingGate): LogRecords {
+  let records = new WeakSet<ReadableLogRecord>();
+  const stop = gate.subscribe((recording) => {
+    if (!recording) records = new WeakSet();
+  });
+  return {
+    add: (record: ReadableLogRecord) => records.add(record),
+    has: (record: ReadableLogRecord) => records.has(record),
+    stop,
+  };
 }
 
 /** Gates collections before an injected reader can export them. */
 export function gatedMetricReader(inner: IMetricReader, gate: RecordingGate): IMetricReader {
   let baseline: MetricBaseline | undefined;
   let epoch = 0;
+  let baselinedEpoch = 0;
   let collectAtBoundary: MetricProducer["collect"];
   const unsubscribe = gate.subscribe((recording) => {
     if (!recording) epoch++;
@@ -55,8 +91,12 @@ export function gatedMetricReader(inner: IMetricReader, gate: RecordingGate): IM
       const result = await collect(options);
       const { resourceMetrics } = result;
       const stillRecording = gate.recording();
-      if (!stillRecording && started === epoch) baseline = baselineOf(resourceMetrics);
-      if (!recording || !stillRecording || started !== epoch) {
+      const needsBaseline = baselinedEpoch < epoch;
+      if (needsBaseline || (!stillRecording && started === epoch)) {
+        baseline = baselineOf(resourceMetrics);
+        baselinedEpoch = epoch;
+      }
+      if (!recording || !stillRecording || started !== epoch || needsBaseline) {
         return { ...result, resourceMetrics: { ...resourceMetrics, scopeMetrics: [] } };
       }
       if (baseline === undefined) return result;
@@ -126,10 +166,17 @@ export function gatedSampler(inner: Sampler, gate: RecordingGate): Sampler {
  * disabled, so a record emitted straight through the logs API is neither classified nor buffered.
  * Flush and shutdown always reach inner.
  */
-export function gatedLogRecordProcessor(inner: LogRecordProcessor, gate: RecordingGate): LogRecordProcessor {
+export function gatedLogRecordProcessor(
+  inner: LogRecordProcessor,
+  gate: RecordingGate,
+  remember?: (record: ReadableLogRecord) => void,
+): LogRecordProcessor {
   return {
     onEmit(record, ctx) {
-      if (gate.recording()) inner.onEmit(record, ctx);
+      if (gate.recording()) {
+        remember?.(record);
+        inner.onEmit(record, ctx);
+      }
     },
     enabled(opts) {
       if (!gate.recording()) return false;

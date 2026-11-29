@@ -120,8 +120,8 @@ export interface Delivery {
    * drain runs.
    */
   drain(): Promise<void>;
-  /** Aborts current sends, cancels the retry timer and clears the queue after pending writes settle. */
-  clear(): Promise<void>;
+  /** Aborts current sends and clears the queue. With requireSuccess, rejects if storage fails. */
+  clear(requireSuccess?: boolean): Promise<void>;
   /**
    * Cancels the timer and stops listening, then waits for the drain in progress. With
    * opts.timeoutMillis it also waits for the deliveries in flight, and only until that deadline:

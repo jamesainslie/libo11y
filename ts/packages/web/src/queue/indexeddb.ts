@@ -232,13 +232,18 @@ class IndexedDbQueue implements PersistentQueue {
     failed: T,
     onMemory: (q: PersistentQueue) => Promise<T>,
     onDb: (db: IDBDatabase) => Promise<T>,
+    requireSuccess?: boolean,
   ): Promise<T> {
     const db = await this.connection();
-    if (db === undefined) return onMemory(this.memory());
+    if (db === undefined) {
+      if (requireSuccess) throw new Error("libo11y: the IndexedDB queue is unavailable");
+      return onMemory(this.memory());
+    }
     try {
       return await onDb(db);
     } catch (err) {
       diag.error(`libo11y: IndexedDB queue ${op} failed`, err);
+      if (requireSuccess) throw err;
       return failed;
     }
   }
@@ -351,7 +356,7 @@ class IndexedDbQueue implements PersistentQueue {
     );
   }
 
-  clear(): Promise<void> {
+  clear(requireSuccess?: boolean): Promise<void> {
     return this.run(
       "clear",
       undefined,
@@ -361,6 +366,7 @@ class IndexedDbQueue implements PersistentQueue {
           store.clear();
           return () => undefined;
         }),
+      requireSuccess,
     );
   }
 
