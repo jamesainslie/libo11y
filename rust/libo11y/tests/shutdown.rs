@@ -1626,6 +1626,44 @@ impl opentelemetry_sdk::trace::SpanExporter for PanickingShutdownAndDrop {
     }
 }
 
+impl opentelemetry_sdk::logs::LogExporter for PanickingShutdownAndDrop {
+    async fn export(
+        &self,
+        _: opentelemetry_sdk::logs::LogBatch<'_>,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.shutdowns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("log exporter shutdown boom");
+    }
+}
+
+impl opentelemetry_sdk::metrics::exporter::PushMetricExporter for PanickingShutdownAndDrop {
+    async fn export(
+        &self,
+        _: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.shutdowns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("metric exporter shutdown boom");
+    }
+
+    fn temporality(&self) -> opentelemetry_sdk::metrics::Temporality {
+        opentelemetry_sdk::metrics::Temporality::Cumulative
+    }
+}
+
 fn wait_for_counts(
     label: &str,
     shutdowns: &std::sync::atomic::AtomicUsize,
@@ -1789,16 +1827,15 @@ fn caller_deadline_preserves_observed_direct_shutdown_failure_while_sibling_bloc
     );
 
     let sdk_for_shutdown = sdk.clone();
-    let shutdown_handle = std::thread::spawn(move || {
-        sdk_for_shutdown.shutdown_with_timeout(Duration::from_millis(350))
-    });
+    let shutdown_handle =
+        std::thread::spawn(move || sdk_for_shutdown.shutdown_with_timeout(Duration::from_secs(1)));
     assert!(
         export_entered.wait_timeout(Duration::from_secs(3)),
         "sibling batch exporter did not enter export during Sdk::shutdown within 3s"
     );
 
-    // Release the custom processor while the sibling batch exporter remains
-    // blocked past the 350ms deadline.
+    // Release the custom processor well ahead of the 1s deadline while the
+    // sibling batch exporter remains blocked past it.
     proc_release.open();
     let err = shutdown_handle
         .join()
@@ -1847,4 +1884,102 @@ fn caller_deadline_preserves_observed_direct_shutdown_failure_while_sibling_bloc
         "prior direct processor failure lost at caller deadline: {err}"
     );
     export_release2.open();
+}
+
+#[test]
+fn registered_exporters_panicking_in_shutdown_and_drop_do_not_abort() {
+    run_child_test_bounded(
+        "registered_exporters_panicking_in_shutdown_and_drop_child",
+        "LIBO11Y_REGISTERED_EXPORTER_DOUBLE_PANIC_CHILD",
+        Duration::from_secs(15),
+    );
+}
+
+struct RejectingCanarySink;
+
+impl libo11y::LogSink for RejectingCanarySink {
+    fn emit(&self, _: &libo11y::LogRecord) -> Result<(), libo11y::BoxError> {
+        Err("canary rejected".into())
+    }
+}
+
+#[test]
+#[ignore = "invoked in a subprocess by registered_exporters_panicking_in_shutdown_and_drop_do_not_abort"]
+fn registered_exporters_panicking_in_shutdown_and_drop_child() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    if std::env::var_os("LIBO11Y_REGISTERED_EXPORTER_DOUBLE_PANIC_CHILD").is_none() {
+        return;
+    }
+
+    // 1. Active span, log, and metric exporters whose shutdown_with_timeout and
+    //    Drop both panic must report shutdown errors cleanly without aborting.
+    let (span_s, span_d) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (log_s, log_d) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (met_s, met_d) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let sdk = hermetic("active-double-panic-exporters")
+        .with_span_exporter(PanickingShutdownAndDrop {
+            shutdowns: Arc::clone(&span_s),
+            drops: Arc::clone(&span_d),
+        })
+        .with_log_exporter(PanickingShutdownAndDrop {
+            shutdowns: Arc::clone(&log_s),
+            drops: Arc::clone(&log_d),
+        })
+        .with_metric_exporter(PanickingShutdownAndDrop {
+            shutdowns: Arc::clone(&met_s),
+            drops: Arc::clone(&met_d),
+        })
+        .build()
+        .expect("SDK");
+
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_secs(2))
+        .expect_err("panicking registered exporters fail shutdown");
+    for signal in [Signal::Logs, Signal::Metrics, Signal::Traces] {
+        let failure = err
+            .failures()
+            .iter()
+            .find(|f| f.signal() == signal)
+            .unwrap_or_else(|| panic!("missing failure for {signal:?}: {err}"));
+        assert!(
+            failure
+                .errors()
+                .any(|e| e.to_string().contains("the exporter panicked")),
+            "missing exporter panic cause for {signal:?}: {failure}"
+        );
+    }
+    drop(sdk);
+    wait_for_counts("active span exporter", &span_s, &span_d);
+    wait_for_counts("active log exporter", &log_s, &log_d);
+    wait_for_counts("active metric exporter", &met_s, &met_d);
+
+    // 2. Sdk::abandon (triggered when the startup canary rejects a record
+    //    after build_sdk has registered all three exporters) tears down active
+    //    double-panicking span, log, and metric exporters without aborting.
+    let (ab_span_s, ab_span_d) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (ab_log_s, ab_log_d) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (ab_met_s, ab_met_d) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let abandoned = hermetic("abandoned-double-panic-exporters")
+        .without_console_log()
+        .with_extra_log_sink(RejectingCanarySink)
+        .with_span_exporter(PanickingShutdownAndDrop {
+            shutdowns: Arc::clone(&ab_span_s),
+            drops: Arc::clone(&ab_span_d),
+        })
+        .with_log_exporter(PanickingShutdownAndDrop {
+            shutdowns: Arc::clone(&ab_log_s),
+            drops: Arc::clone(&ab_log_d),
+        })
+        .with_metric_exporter(PanickingShutdownAndDrop {
+            shutdowns: Arc::clone(&ab_met_s),
+            drops: Arc::clone(&ab_met_d),
+        })
+        .setup()
+        .expect_err("rejected startup canary abandons built SDK");
+    assert!(matches!(abandoned, Error::StartupCanary(_)), "{abandoned}");
+    wait_for_counts("abandoned span exporter", &ab_span_s, &ab_span_d);
+    wait_for_counts("abandoned log exporter", &ab_log_s, &ab_log_d);
+    wait_for_counts("abandoned metric exporter", &ab_met_s, &ab_met_d);
 }
