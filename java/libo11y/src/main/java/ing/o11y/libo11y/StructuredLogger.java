@@ -460,17 +460,23 @@ public final class StructuredLogger {
 
         // Scrub capture-time @O11yRedact / Secret / Masked / Value objects with a fresh node budget
         // per top-level attribute, matching SensitivityPolicy and Go's per-attribute composite walk.
+        // For hashed PII keys, preserve canonical "truncated" tail slots so PiiTokenizer produces
+        // the same token across StructuredLogger and direct tokenization.
+        java.util.function.Predicate<String> isHashedPiiKey = policy.piiMode() == PiiMode.HASH
+                ? k -> policy.sensitivityOf(k) == ing.o11y.libo11y.spec.generated.SpecTables.Sensitivity.PII
+                : null;
         Map<String, Object> scrubbed = new LinkedHashMap<>(Math.min(merged.size(), 64));
         for (Map.Entry<String, Object> e : merged.entrySet()) {
             String key = e.getKey();
             if (key == null || (hasEventName && Spec.EVENT_NAME_KEY.equals(key))) {
                 continue;
             }
-            Object val = Redact.scrubBounded(e.getValue(), new Redact.Budget(SensitivityPolicy.MAX_NODES));
+            Object val = Redact.scrubBounded(
+                    e.getValue(), new Redact.Budget(SensitivityPolicy.MAX_NODES), key, isHashedPiiKey);
             if (attrReplacer != null) {
                 val = attrReplacer.apply(key, val);
                 if (val != null) {
-                    val = Redact.scrubBounded(val, new Redact.Budget(SensitivityPolicy.MAX_NODES));
+                    val = Redact.scrubBounded(val, new Redact.Budget(SensitivityPolicy.MAX_NODES), key, isHashedPiiKey);
                 }
             }
             // After the replacer, so only the correlation layer writes trace_id and span_id.

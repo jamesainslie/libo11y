@@ -270,8 +270,8 @@
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "dcbef785f263ca3a7bbaac0740d0004885d1189d6e92f30f5fc51f5dbf194466",
-      "bytes": 59067
+      "sha256": "b80ce0918ba98a79a386728c96e5fa8eb0e505fc88e36d461bb994bfed985efb",
+      "bytes": 59159
     },
     {
       "path": "docs/DESIGN.md",
@@ -347,8 +347,8 @@
       "path": "java/README.md",
       "title": "libo11y Java",
       "category": "readme",
-      "sha256": "0468b010aa209f64c2dfb1caf7bd84142df05c9057632ad57580605d15de2bdc",
-      "bytes": 40390
+      "sha256": "ed3cc1b828bf5b61ff6bfa28e4f4dceacd2f4cf159e286e24b1437c978ed57ff",
+      "bytes": 40576
     },
     {
       "path": "ops/README.md",

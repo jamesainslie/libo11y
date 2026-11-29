@@ -546,3 +546,265 @@ fn custom_span_processor_failure_does_not_starve_batch_span_exporter() {
     assert_eq!(spans.names(), ["op"], "buffered span flushed");
     assert!(spans.was_shut_down(), "batch span exporter shut down");
 }
+
+#[derive(Debug, Clone, Default)]
+struct GatedFlushProcessor {
+    flushing: Gate,
+    release: Gate,
+    flushes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    shutdowns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl opentelemetry_sdk::trace::SpanProcessor for GatedFlushProcessor {
+    fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+    fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {}
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.flushes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.flushing.open();
+        self.release.wait();
+        Ok(())
+    }
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.shutdowns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn two_processor_flush_timeout_keeps_busy_and_serializes_shutdown() {
+    use std::sync::atomic::Ordering;
+
+    let processor = GatedFlushProcessor::default();
+    let _release = Release(processor.release.clone());
+    let spans = Spans::default();
+    let sdk = hermetic("two-proc-flush-busy")
+        .with_span_processor(processor.clone())
+        .with_span_exporter(spans.clone())
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("op").end();
+
+    // First flush times out on the blocked custom processor while the batch
+    // exporter finishes flushing buffered spans.
+    let err = sdk
+        .force_flush_with_timeout(Duration::from_millis(100))
+        .expect_err("custom processor flush blocks");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(err.failures()[0].is_timeout(), "{err}");
+    processor.flushing.wait();
+    assert_eq!(processor.flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(spans.names(), ["op"]);
+
+    // Repeated flush while the first flush is still blocked must not spawn
+    // another flush on the custom processor.
+    let err = sdk
+        .force_flush_with_timeout(Duration::from_millis(100))
+        .expect_err("custom processor is still flushing");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(err.failures()[0].is_timeout(), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "o11y: flush traces: still running from an earlier call"
+    );
+    assert_eq!(processor.flushes.load(Ordering::SeqCst), 1);
+
+    // Shutdown after the timed-out flush must wait for the custom processor's
+    // active flush before shutting it down, while shutting down the healthy
+    // batch span exporter immediately.
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_millis(100))
+        .expect_err("custom processor flush still holds busy");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(err.failures()[0].is_timeout(), "{err}");
+    assert_eq!(
+        processor.shutdowns.load(Ordering::SeqCst),
+        0,
+        "shutdown must not overlap an active flush"
+    );
+    assert!(
+        spans.was_shut_down(),
+        "healthy batch span exporter still shuts down"
+    );
+
+    // Releasing the flush unblocks the queued custom processor shutdown.
+    processor.release.open();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while processor.shutdowns.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(processor.shutdowns.load(Ordering::SeqCst), 1);
+
+    // Post-shutdown flush must not re-invoke shut-down processors.
+    let _ = sdk.force_flush_with_timeout(Duration::from_secs(1));
+    assert_eq!(processor.flushes.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Debug, Clone)]
+struct SignalingBlockingShutdown {
+    entered: Gate,
+    release: Gate,
+}
+
+impl opentelemetry_sdk::trace::SpanProcessor for SignalingBlockingShutdown {
+    fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+    fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {}
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.entered.open();
+        self.release.wait();
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct FailingShutdownProcessor(&'static str);
+
+impl opentelemetry_sdk::trace::SpanProcessor for FailingShutdownProcessor {
+    fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+    fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {}
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+            self.0.to_owned(),
+        ))
+    }
+}
+
+#[test]
+fn sdk_shutdown_observes_direct_tracer_provider_shutdown_state() {
+    // 1. Direct provider shutdown still running: Sdk::shutdown must not return
+    //    Ok while the direct call is blocked.
+    let entered = Gate::default();
+    let release = Gate::default();
+    let _release = Release(release.clone());
+    let span_exp = ShutdownCounter::default();
+    let sdk = hermetic("direct-shutdown-running")
+        .with_span_processor(SignalingBlockingShutdown {
+            entered: entered.clone(),
+            release: release.clone(),
+        })
+        .with_span_exporter(span_exp.clone())
+        .build()
+        .expect("SDK");
+    let direct_provider = sdk.tracer_provider().clone();
+    let direct = std::thread::spawn(move || direct_provider.shutdown());
+    entered.wait();
+
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_millis(150))
+        .expect_err("direct provider shutdown is still running");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(err.failures()[0].is_timeout(), "{err}");
+    assert!(!release.is_open());
+    span_exp.wait_for(1, Duration::from_secs(2), "batch exporter shut down");
+    release.open();
+    direct.join().expect("direct join").expect("direct ok");
+
+    // 2. Direct provider shutdown already failed: Sdk::shutdown observes that
+    //    recorded failure.
+    let sdk = hermetic("direct-shutdown-failed")
+        .with_span_processor(FailingShutdownProcessor("direct trace failure"))
+        .with_span_exporter(ShutdownCounter::default())
+        .build()
+        .expect("SDK");
+    let _ = sdk.tracer_provider().shutdown();
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_secs(1))
+        .expect_err("direct failure preserved");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(err.to_string().contains("direct trace failure"), "{err}");
+}
+
+#[derive(Debug)]
+struct RejectingSpanExporter(&'static str);
+
+impl opentelemetry_sdk::trace::SpanExporter for RejectingSpanExporter {
+    async fn export(
+        &self,
+        _: Vec<opentelemetry_sdk::trace::SpanData>,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+            self.0.to_owned(),
+        ))
+    }
+}
+
+#[test]
+fn panicking_span_processor_preserves_batch_export_rejection() {
+    let sdk = hermetic("panic-plus-export-reject")
+        .with_span_processor(PanickingShutdown)
+        .with_span_exporter(RejectingSpanExporter("collector rejected spans 503"))
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("op").end();
+
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_secs(2))
+        .expect_err("both panic and batch export rejection reported");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    let msgs: Vec<String> = err.failures()[0]
+        .errors()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("the provider panicked")),
+        "missing panic cause in {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("collector rejected spans 503")),
+        "missing batch export rejection in {msgs:?}"
+    );
+}
+
+#[test]
+fn disabled_pipelines_skip_unused_env_lookups() {
+    // without_log_export() does not read OTEL_BLRP_* keys.
+    let sdk = Sdk::builder()
+        .service_name("no-logs-env")
+        .environment(Environment::Test)
+        .without_log_export()
+        .env_lookup(EnvLookup::from_fn(|key| {
+            assert!(
+                !key.starts_with("OTEL_BLRP_"),
+                "unexpected log batch env lookup: {key}"
+            );
+            match key {
+                "OTEL_TRACES_EXPORTER" | "OTEL_METRICS_EXPORTER" => Some("none".to_owned()),
+                _ => None,
+            }
+        }))
+        .build()
+        .expect("build succeeds without log batch env reads");
+    sdk.shutdown().expect("shutdown");
+
+    // OTEL_SDK_DISABLED=true does not read OTEL_METRIC_EXPORT_INTERVAL.
+    let sdk = Sdk::builder()
+        .service_name("disabled-env")
+        .environment(Environment::Test)
+        .env_lookup(EnvLookup::from_fn(|key| {
+            assert!(
+                key != "OTEL_METRIC_EXPORT_INTERVAL",
+                "unexpected metric interval lookup while disabled"
+            );
+            match key {
+                "OTEL_SDK_DISABLED" => Some("true".to_owned()),
+                _ => None,
+            }
+        }))
+        .build()
+        .expect("build succeeds while disabled");
+    sdk.shutdown().expect("shutdown");
+}

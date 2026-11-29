@@ -185,5 +185,24 @@ class TypedRecordTest {
         O11yRecord r3 = O11yRecord.create(null, "app.err3");
         r3.recordError(new IllegalStateException("plain error"));
         assertEquals("plain error", r3.snapshot().get("exception.message"));
+
+        // Anonymous Throwable capturing enclosing @O11yRedact or local Secret must redact.
+        RedactTest.EnclosingSecret enclosing = new RedactTest.EnclosingSecret("raw-anon-record-secret");
+        O11yRecord r4 = O11yRecord.create(null, "app.err4");
+        r4.recordError(enclosing.anonymousError());
+        assertEquals(Redact.REDACTED, r4.snapshot().get("exception.message"));
+
+        Redact.Secret<String> captured = Redact.Secret.of("raw-captured-record-secret");
+        RuntimeException capturedErr = new RuntimeException("captured") {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String getMessage() {
+                return "leak:" + captured.expose();
+            }
+        };
+        O11yRecord r5 = O11yRecord.create(null, "app.err5");
+        r5.recordError(capturedErr);
+        assertEquals(Redact.REDACTED, r5.snapshot().get("exception.message"));
     }
 }

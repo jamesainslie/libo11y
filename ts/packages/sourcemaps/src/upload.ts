@@ -125,7 +125,7 @@ export async function uploadSourceMapsWith(options: UploadOptions, deps: UploadD
                 0,
                 file.script,
                 [],
-                { cause: err },
+                { cause: sanitizeCause(err, options.token) },
               );
       }
     }
@@ -173,6 +173,20 @@ function describe(err: unknown): string {
 // redact removes the token from a message, whatever a runtime put in its error.
 function redact(message: string, token: string): string {
   return token === "" ? message : message.split(token).join("[token]");
+}
+
+// sanitizeCause clones an error chain with the token redacted so UploadError.cause never leaks it.
+function sanitizeCause(err: unknown, token: string, seen = new Set<unknown>()): Error | undefined {
+  if (err === undefined || err === null) return undefined;
+  if (err instanceof Error) {
+    if (seen.has(err)) return undefined;
+    seen.add(err);
+    const cause = sanitizeCause(err.cause, token, seen);
+    const clean = new Error(redact(err.message, token), cause === undefined ? undefined : { cause });
+    clean.name = redact(err.name, token);
+    return clean;
+  }
+  return new Error(redact(String(err), token));
 }
 
 // retryDelay is the wait before attempt+1: the response's Retry-After in seconds, capped, or the
@@ -227,35 +241,48 @@ async function uploadOne(
         file.script,
         [],
         {
-          cause: err,
+          cause: sanitizeCause(err, options.token),
         },
       );
     }
-    if (res.ok) {
-      const key = await keyOf(res);
-      return { script: file.script, url: file.url, key };
+    const text = await res.text().catch(() => "");
+    if (res.status === 201) {
+      const key = keyOf(text);
+      if (key !== "") return { script: file.script, url: file.url, key };
+      const detail = redact(text, options.token).trim().slice(0, 200);
+      throw new UploadError(
+        `upload of ${file.url} returned 201 without an object key${detail === "" ? "" : `: ${detail}`}`,
+        res.status,
+        file.script,
+      );
     }
-    const detail = (await res.text().catch(() => "")).trim().slice(0, 200);
     if ((res.status === 429 || res.status >= 500) && attempt < MAX_ATTEMPTS) {
       await deps.sleep(retryDelay(attempt, res.headers.get("retry-after")));
       continue;
     }
+    const detail = redact(text, options.token).trim().slice(0, 200);
     throw new UploadError(
-      `upload of ${file.url} failed with ${res.status}${detail === "" ? "" : `: ${redact(detail, options.token)}`}`,
+      `upload of ${file.url} failed with ${res.status}${detail === "" ? "" : `: ${detail}`}`,
       res.status,
       file.script,
     );
   }
 }
 
-async function keyOf(res: Response): Promise<string> {
+function keyOf(text: string): string {
   try {
-    const parsed: unknown = await res.json();
-    if (typeof parsed === "object" && parsed !== null && "key" in parsed && typeof parsed.key === "string") {
+    const parsed: unknown = JSON.parse(text);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "key" in parsed &&
+      typeof parsed.key === "string" &&
+      parsed.key.trim() !== ""
+    ) {
       return parsed.key;
     }
   } catch {
-    // A success without a JSON body still stored the map.
+    // Non-JSON responses cannot confirm the gateway stored the map.
   }
   return "";
 }

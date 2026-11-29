@@ -381,7 +381,10 @@ pub const SpanData = struct {
             link.attributes = provider.policy.apply(.link, @constCast(link.attributes), arena);
         }
         data.mutex.unlock(data.io);
-        for (provider.processors) |p| p.onEnd(data);
+        if (provider.beginOperation()) {
+            defer provider.endOperation();
+            for (provider.processors) |p| p.onEnd(data);
+        }
         data.release();
     }
 

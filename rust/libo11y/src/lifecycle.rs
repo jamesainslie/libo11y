@@ -356,6 +356,36 @@ impl std::error::Error for FlushError {
     }
 }
 
+/// Sentinel message returned from [`TracePipeline::force_flush`](crate::traces::TracePipeline::force_flush)
+/// when a span processor is still running an earlier flush.
+pub(crate) const STILL_RUNNING_MARKER: &str = "still running from an earlier call";
+
+/// Error value used when a provider panic is combined with recorded export
+/// failures so neither cause is lost in [`SignalFailure::errors`].
+#[derive(Debug)]
+struct ProviderPanickedError;
+
+impl fmt::Display for ProviderPanickedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the provider panicked")
+    }
+}
+
+impl std::error::Error for ProviderPanickedError {}
+
+/// Error value used when a still-running processor is combined with recorded
+/// export failures from a sibling processor.
+#[derive(Debug)]
+struct StillRunningError;
+
+impl fmt::Display for StillRunningError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(STILL_RUNNING_MARKER)
+    }
+}
+
+impl std::error::Error for StillRunningError {}
+
 /// Whether a step of one signal is running, across calls. A flush that
 /// finds the signal claimed starts no step. A shutdown waits for the claim,
 /// so the provider is stopped once the running step ends.
@@ -367,13 +397,13 @@ pub(crate) struct Busy {
 
 impl Busy {
     /// Claims the signal unless a step of it is running.
-    fn try_claim(&self) -> bool {
+    pub(crate) fn try_claim(&self) -> bool {
         let mut claimed = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
         !std::mem::replace(&mut *claimed, true)
     }
 
     /// Claims the signal, waiting for a running step to end.
-    fn claim(&self) {
+    pub(crate) fn claim(&self) {
         let claimed = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
         let mut claimed = self
             .released
@@ -382,7 +412,7 @@ impl Busy {
         *claimed = true;
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         *self.claimed.lock().unwrap_or_else(PoisonError::into_inner) = false;
         self.released.notify_all();
     }
@@ -465,29 +495,8 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
                 let left = deadline.map_or(timeout, |deadline| {
                     deadline.saturating_duration_since(Instant::now())
                 });
-                let outcome = if let Ok(result) = catch_unwind(AssertUnwindSafe(|| run(left))) {
-                    let provider_timeout =
-                        result.as_ref().err().and_then(provider_timeout_duration);
-                    let errors = match window {
-                        Some(window) => window.finish(result),
-                        None => match result {
-                            Ok(()) => Vec::new(),
-                            Err(err) => vec![Arc::new(err) as SharedError],
-                        },
-                    };
-                    if errors.is_empty() {
-                        None
-                    } else if let Some(after) = provider_timeout
-                        && errors.len() == 1
-                    {
-                        Some(FailureKind::TimedOut(after))
-                    } else {
-                        Some(FailureKind::Errors(errors))
-                    }
-                } else {
-                    drop(window);
-                    Some(FailureKind::Panicked)
-                };
+                let outcome =
+                    finish_step_outcome(catch_unwind(AssertUnwindSafe(|| run(left))), window);
                 busy.release();
                 // The caller may have stopped waiting; then nobody listens.
                 let _ = tx.send((i, outcome));
@@ -522,6 +531,61 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
         .zip(signals)
         .filter_map(|(outcome, signal)| outcome.map(|kind| SignalFailure { op, signal, kind }))
         .collect()
+}
+
+/// Converts a step thread's `catch_unwind` result and optional export-failure
+/// window into a [`FailureKind`], preserving recorded export failures even
+/// when the step panicked or reported a still-running processor.
+fn finish_step_outcome(
+    caught: std::thread::Result<OTelSdkResult>,
+    window: Option<crate::export::failures::FailureWindow>,
+) -> Option<FailureKind> {
+    let Ok(result) = caught else {
+        let mut errors = match window {
+            Some(window) => window.finish(Ok(())),
+            None => Vec::new(),
+        };
+        return if errors.is_empty() {
+            Some(FailureKind::Panicked)
+        } else {
+            errors.insert(0, Arc::new(ProviderPanickedError) as SharedError);
+            Some(FailureKind::Errors(errors))
+        };
+    };
+    let provider_timeout = result.as_ref().err().and_then(provider_timeout_duration);
+    let still_running = matches!(
+        &result,
+        Err(OTelSdkError::InternalFailure(msg)) if msg == STILL_RUNNING_MARKER
+    );
+    let errors = match window {
+        Some(window) => {
+            if still_running {
+                let mut recorded = window.finish(Ok(()));
+                if !recorded.is_empty() {
+                    recorded.insert(0, Arc::new(StillRunningError) as SharedError);
+                }
+                recorded
+            } else {
+                window.finish(result)
+            }
+        }
+        None => match result {
+            Ok(()) => Vec::new(),
+            Err(_) if still_running => Vec::new(),
+            Err(err) => vec![Arc::new(err) as SharedError],
+        },
+    };
+    if still_running && errors.is_empty() {
+        Some(FailureKind::StillRunning)
+    } else if errors.is_empty() {
+        None
+    } else if let Some(after) = provider_timeout
+        && errors.len() == 1
+    {
+        Some(FailureKind::TimedOut(after))
+    } else {
+        Some(FailureKind::Errors(errors))
+    }
 }
 
 /// Recognizes a provider timeout and preserves its reported duration,

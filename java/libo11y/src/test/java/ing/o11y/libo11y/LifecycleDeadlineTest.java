@@ -799,4 +799,328 @@ class LifecycleDeadlineTest {
             pool.shutdownNow();
         }
     }
+
+    @SuppressWarnings("serial")
+    static final class SecretShutdownException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        @Redact.O11yRedact
+        final String token;
+
+        SecretShutdownException(String token) {
+            super(token);
+            this.token = token;
+        }
+    }
+
+    @Test
+    void closeScrubsProtectedShutdownErrorsAndBoundsThrowingOrBlockingGetMessage() {
+        String rawSecret = "raw-shutdown-token-12345";
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        SpanProcessor secretFail = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofExceptionalFailure(new SecretShutdownException(rawSecret));
+            }
+        };
+        Telemetry t1 = O11y.init(options()
+                .consoleOutput(console)
+                .addSpanProcessor(secretFail)
+                .shutdownTimeout(Duration.ofMillis(400))
+                .build());
+        t1.close();
+        String output = console.toString(StandardCharsets.UTF_8);
+        assertFalse(output.contains(rawSecret), "close() leaked raw secret: " + output);
+        assertTrue(output.contains(Redact.REDACTED), "close() should report REDACTED: " + output);
+
+        // Programmatic shutdown() still preserves the original throwable while toException() scrubs the summary.
+        Telemetry t2 = O11y.init(options().addSpanProcessor(secretFail).build());
+        ShutdownReport report = t2.shutdown(Duration.ofSeconds(2));
+        assertInstanceOf(SecretShutdownException.class, report.traceError());
+        O11yException ex = report.toException();
+        assertNotNull(ex);
+        assertFalse(ex.getMessage().contains(rawSecret), ex.getMessage());
+        assertTrue(ex.getMessage().contains(Redact.REDACTED), ex.getMessage());
+        assertSame(report.traceError(), ex.getSuppressed()[0]);
+
+        // A throwing getMessage() must never escape close().
+        SpanProcessor throwingMsg = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofExceptionalFailure(new RuntimeException() {
+                    private static final long serialVersionUID = 1L;
+
+                    @Override
+                    public String getMessage() {
+                        throw new IllegalStateException("broken getter");
+                    }
+                });
+            }
+        };
+        Telemetry t3 = O11y.init(options()
+                .addSpanProcessor(throwingMsg)
+                .shutdownTimeout(Duration.ofMillis(400))
+                .build());
+        t3.close();
+
+        // A blocking getMessage() must not hold close() past the shutdown timeout.
+        SpanProcessor blockingMsg = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofExceptionalFailure(new RuntimeException() {
+                    private static final long serialVersionUID = 1L;
+
+                    @Override
+                    public String getMessage() {
+                        await();
+                        return "late";
+                    }
+                });
+            }
+        };
+        Telemetry t4 = O11y.init(options()
+                .addSpanProcessor(blockingMsg)
+                .shutdownTimeout(Duration.ofMillis(300))
+                .build());
+        long start = System.nanoTime();
+        t4.close();
+        long took = millisSince(start);
+        assertTrue(took < 1_500, "blocking getMessage() held close() for " + took + " ms");
+    }
+
+    @Test
+    void blockingOrThrowingSpanOrLogProcessorStillAllowsSameSignalSiblingToShutDown() throws Exception {
+        // 1. Regular shutdown with blocking first span processor.
+        CountDownLatch spanSibling1 = new CountDownLatch(1);
+        SpanProcessor blockingSpan = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                await();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        SpanProcessor latchingSpan1 = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                spanSibling1.countDown();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        Telemetry t1 = O11y.init(options()
+                .addSpanProcessor(blockingSpan)
+                .addSpanProcessor(latchingSpan1)
+                .shutdownTimeout(Duration.ofMillis(250))
+                .build());
+        long s1 = System.nanoTime();
+        ShutdownReport r1 = t1.shutdown(Duration.ofMillis(250));
+        assertTrue(millisSince(s1) < 1_500);
+        assertInstanceOf(TimeoutException.class, r1.traceError());
+        assertTrue(spanSibling1.await(3, TimeUnit.SECONDS), "second span processor never received shutdown");
+
+        // 2. Regular shutdown with synchronously throwing first span processor.
+        CountDownLatch spanSibling2 = new CountDownLatch(1);
+        SpanProcessor throwingSpan = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                throw new IllegalStateException("first-span-boom");
+            }
+        };
+        SpanProcessor latchingSpan2 = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                spanSibling2.countDown();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        Telemetry t2 = O11y.init(options()
+                .addSpanProcessor(throwingSpan)
+                .addSpanProcessor(latchingSpan2)
+                .build());
+        ShutdownReport r2 = t2.shutdown(Duration.ofSeconds(2));
+        assertNotNull(r2.traceError());
+        assertTrue(spanSibling2.await(3, TimeUnit.SECONDS), "second span processor skipped after sync throw");
+
+        // 3. Regular shutdown with blocking first log processor.
+        CountDownLatch logSibling = new CountDownLatch(1);
+        LogRecordProcessor blockingLog = new LogRecordProcessor() {
+            @Override
+            public void onEmit(Context context, ReadWriteLogRecord logRecord) {}
+
+            @Override
+            public CompletableResultCode shutdown() {
+                await();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        LogRecordProcessor latchingLog = new LogRecordProcessor() {
+            @Override
+            public void onEmit(Context context, ReadWriteLogRecord logRecord) {}
+
+            @Override
+            public CompletableResultCode shutdown() {
+                logSibling.countDown();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        Telemetry t3 = O11y.init(options()
+                .addLogRecordProcessor(blockingLog)
+                .addLogRecordProcessor(latchingLog)
+                .shutdownTimeout(Duration.ofMillis(250))
+                .build());
+        ShutdownReport r3 = t3.shutdown(Duration.ofMillis(250));
+        assertInstanceOf(TimeoutException.class, r3.logError());
+        assertTrue(logSibling.await(3, TimeUnit.SECONDS), "second log processor never received shutdown");
+
+        // 4. Rollback from a rejected startup canary (Telemetry.abandon) with blocking first span processor.
+        CountDownLatch abandonSibling = new CountDownLatch(1);
+        SpanProcessor latchingSpan3 = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                abandonSibling.countDown();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        long s4 = System.nanoTime();
+        O11yException canaryErr = org.junit.jupiter.api.Assertions.assertThrows(
+                O11yException.class,
+                () -> O11y.setup(options()
+                        .addSpanProcessor(blockingSpan)
+                        .addSpanProcessor(latchingSpan3)
+                        .addExtraLogSink(e -> {
+                            throw new IllegalStateException("reject canary");
+                        })
+                        .shutdownTimeout(Duration.ofMillis(250))
+                        .build()));
+        assertEquals(O11yException.ErrorCode.CANARY_REJECTED, canaryErr.code());
+        assertTrue(millisSince(s4) < 1_500, "canary rollback blocked past shutdown timeout");
+        assertTrue(abandonSibling.await(3, TimeUnit.SECONDS), "canary rollback never shut down second span processor");
+    }
 }

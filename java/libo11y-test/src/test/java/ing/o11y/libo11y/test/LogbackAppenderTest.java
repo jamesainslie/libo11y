@@ -328,4 +328,60 @@ class LogbackAppenderTest {
                     "message too large: " + entry.message().length());
         }
     }
+
+    static final class EnclosingSecretOwner {
+        @Redact.O11yRedact
+        final String secret;
+
+        EnclosingSecretOwner(String secret) {
+            this.secret = secret;
+        }
+
+        RuntimeException anonymousError() {
+            return new RuntimeException("anon leak " + secret) {
+                private static final long serialVersionUID = 1L;
+            };
+        }
+    }
+
+    record OneHopTagBox(List<String> values) {}
+
+    @SuppressWarnings("serial")
+    static final class OneHopContainerException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        final OneHopTagBox box;
+
+        OneHopContainerException(String token) {
+            super("onehop leak " + token);
+            this.box = new OneHopTagBox(new SecretTagList(token));
+        }
+    }
+
+    @Test
+    void anonymousAndOneHopProtectedThrowablesDoNotLeakThroughLogback() {
+        try (O11yRecorder rec = O11yRecorder.start();
+                O11yLogbackAppender ignored = O11yLogbackAppender.install(rec.telemetry())) {
+            LoggerFactory.getLogger("demo")
+                    .error("anon-fail", new EnclosingSecretOwner("raw-logback-anon-secret").anonymousError());
+            LoggerFactory.getLogger("demo")
+                    .error("onehop-fail", new OneHopContainerException("raw-logback-onehop-secret"));
+            rec.forceFlush();
+
+            for (String line : rec.consoleLines()) {
+                assertFalse(line.contains("raw-logback-anon-secret"), line);
+                assertFalse(line.contains("raw-logback-onehop-secret"), line);
+            }
+            for (String msg : List.of("anon-fail", "onehop-fail")) {
+                StructuredLogger.LogEntry entry = withMessage(rec, msg).get(0);
+                assertEquals(Redact.REDACTED, entry.attributes().get("exception.message"), msg);
+                assertNull(entry.attributes().get("exception.stacktrace"), msg);
+            }
+            for (io.opentelemetry.sdk.logs.data.LogRecordData otlp : rec.logs()) {
+                String text = otlp.getAttributes().toString();
+                assertFalse(text.contains("raw-logback-anon-secret"), text);
+                assertFalse(text.contains("raw-logback-onehop-secret"), text);
+            }
+        }
+    }
 }

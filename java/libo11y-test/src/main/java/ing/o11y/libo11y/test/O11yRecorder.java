@@ -6,6 +6,7 @@ import ing.o11y.libo11y.O11yOptions;
 import ing.o11y.libo11y.ShutdownReport;
 import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
+import ing.o11y.libo11y.internal.TelemetryFlushBridge;
 import ing.o11y.libo11y.spec.generated.Spec;
 import ing.o11y.libo11y.spec.generated.SpecTables;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
@@ -34,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
@@ -183,26 +185,45 @@ public final class O11yRecorder implements AutoCloseable {
     }
 
     /**
-     * Captures any exemplars recorded so far and flushes the telemetry pipelines through {@link
-     * Telemetry#forceFlush(Duration)} with a two-second deadline, so buffered spans and log records
-     * reach their exporters without losing recorded exemplars. Does not report a failed or timed-out
-     * flush; {@link #assertConforms()} reports one.
+     * Captures any exemplars and delta metrics recorded so far, flushes traces and logs within a
+     * two-second deadline, captures any delta metrics produced during trace or log flush (such as
+     * {@code o11y.schema.violations}) before flushing the metric pipeline, and then flushes
+     * metrics. Does not report a failed or timed-out flush; {@link #assertConforms()} reports one.
+     *
+     * <p>With a delta-temporality reader ({@link InMemoryMetricReader#createDelta()}), prefer this
+     * method over calling {@code telemetry().forceFlush(...)} directly: calling the handle's flush
+     * directly runs {@link InMemoryMetricReader#forceFlush()}, which discards uncollected delta
+     * batches.
      */
     public void forceFlush() {
+        long deadlineNanos = System.nanoTime() + FLUSH_TIMEOUT.toNanos();
         metrics();
-        telemetry.forceFlush(FLUSH_TIMEOUT);
+        TelemetryFlushBridge.forceFlushTracesAndLogs(telemetry, FLUSH_TIMEOUT);
+        metrics();
+        long remainingNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(100), deadlineNanos - System.nanoTime());
+        TelemetryFlushBridge.forceFlushMetrics(telemetry, Duration.ofNanos(remainingNanos));
+        metrics();
     }
 
     /**
-     * Flushes through {@link Telemetry#forceFlush(Duration)} and records any flush failure, timeout,
-     * or batch export failure, because the checks after it would otherwise miss buffered or dropped
-     * telemetry.
+     * Flushes traces and logs first, collects delta metrics and exemplars produced during that
+     * flush before {@link InMemoryMetricReader#forceFlush()} can discard them, and then flushes
+     * metrics within the remaining budget so any flush failure, timeout, or batch export failure is
+     * reported.
      */
     private void flushForChecks(List<String> problems) {
-        ShutdownReport report = telemetry.forceFlush(FLUSH_TIMEOUT);
-        reportFlushProblem("traces", report.traceError(), problems);
-        reportFlushProblem("metrics", report.metricError(), problems);
-        reportFlushProblem("logs", report.logError(), problems);
+        long deadlineNanos = System.nanoTime() + FLUSH_TIMEOUT.toNanos();
+        ShutdownReport traceAndLog = TelemetryFlushBridge.forceFlushTracesAndLogs(telemetry, FLUSH_TIMEOUT);
+        reportFlushProblem("traces", traceAndLog.traceError(), problems);
+        reportFlushProblem("logs", traceAndLog.logError(), problems);
+        // Collect delta metrics (including o11y.schema.violations recorded while flushing a trace
+        // or log batch) before SdkMeterProvider.forceFlush() runs InMemoryMetricReader.forceFlush(),
+        // which collects and discards its result.
+        metrics();
+        long remainingNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(100), deadlineNanos - System.nanoTime());
+        ShutdownReport metricReport =
+                TelemetryFlushBridge.forceFlushMetrics(telemetry, Duration.ofNanos(remainingNanos));
+        reportFlushProblem("metrics", metricReport.metricError(), problems);
     }
 
     private static void reportFlushProblem(String signal, @Nullable Throwable err, List<String> problems) {
@@ -237,6 +258,11 @@ public final class O11yRecorder implements AutoCloseable {
     /**
      * Collects the metrics now. Collection resets delta data; the exemplars and delta metric
      * batches it returns are kept for {@link #exemplars()} and {@link #assertConforms()}.
+     *
+     * <p>With a delta-temporality reader ({@link InMemoryMetricReader#createDelta()}), read
+     * metrics through this method rather than calling {@code metricReader().collectAllMetrics()}
+     * directly: a direct reader collection drains delta points without storing them in this
+     * recorder, so {@link #assertConforms()} would not see earlier delta violations.
      *
      * @return an unmodifiable list of the collected metrics
      */
@@ -335,8 +361,13 @@ public final class O11yRecorder implements AutoCloseable {
     }
 
     /**
-     * Forgets everything recorded so far: spans, log records, entries, exemplars and console
-     * lines, and drains the metric reader.
+     * Forgets recorded spans, log records, structured log entries, console lines, accumulated
+     * exemplars, and retained delta metric batches, and drains the metric reader.
+     *
+     * <p>Cumulative-temporality instruments on the underlying meter provider (including {@code
+     * o11y.schema.violations} on the default cumulative reader) are not reset by the OpenTelemetry
+     * SDK; start a new {@link O11yRecorder} when a test needs cumulative metrics or violations to
+     * start from zero.
      */
     public void reset() {
         spanExporter.reset();

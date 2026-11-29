@@ -276,9 +276,11 @@ pub const Telemetry = struct {
     /// Set when the call that performed the shutdown has returned, after
     /// which nothing of its still uses the SDK.
     shutdown_returned: Io.Event = .unset,
-    /// Number of callers currently inside `shutdownBy`, so `deinit` waits for
-    /// waiting callers to finish reading `shutdown_report` before freeing `self`.
+    /// Number of callers currently inside `shutdown` or `shutdownBy`, so `deinit`
+    /// waits for active shutdown callers to exit before freeing `self`.
     shutdown_callers: std.atomic.Value(u32) = .init(0),
+    test_shutdown_entered: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
+    test_allow_shutdown_continue: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
     test_waiter_woke: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
     test_allow_waiter_read: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
     shutdown_report: ShutdownReport = .{},
@@ -288,17 +290,19 @@ pub const Telemetry = struct {
     dropped_task_started: bool = false,
 
     /// Shuts down the pipeline if not already shut down, waits for the elected
-    /// shutdown call, any concurrent shutdown callers reading the report,
-    /// background shutdown tasks, and any in-flight global `std.log` readers,
-    /// then frees all owned memory.
+    /// shutdown call, any concurrent `shutdown` / `shutdownBy` callers already
+    /// in flight, background shutdown tasks, and any in-flight global `std.log`
+    /// readers, then frees all owned memory.
+    ///
+    /// Callers must not start new calls on `*Telemetry` once `deinit` has begun.
     pub fn deinit(self: *Telemetry) void {
         if (!self.shutdown_started.load(.acquire)) {
             _ = self.shutdown(null);
         }
         // Always wait for the elected shutdown caller to return, even if
         // another caller won the election between the load above and
-        // `shutdown`, and then drain any concurrent callers still reading
-        // `shutdown_report` before joining tasks or freeing owned memory.
+        // `shutdown`, and then drain any concurrent callers already inside
+        // `shutdown` or `shutdownBy` before joining tasks or freeing memory.
         self.shutdown_returned.waitUncancelable(self.io);
         self.waitShutdownCallers();
         self.joinShutdownTasks();
@@ -335,8 +339,14 @@ pub const Telemetry = struct {
     /// result every later call returns. Its shutdown keeps running, and
     /// `deinit` waits for it.
     pub fn shutdown(self: *Telemetry, timeout: ?Io.Duration) ShutdownReport {
+        _ = self.shutdown_callers.fetchAdd(1, .acq_rel);
+        defer _ = self.shutdown_callers.fetchSub(1, .acq_rel);
+        if (builtin.is_test) {
+            if (self.test_shutdown_entered) |ev| ev.set(self.io);
+            if (self.test_allow_shutdown_continue) |ev| ev.waitUncancelable(self.io);
+        }
         const dl = deadline_mod.after(self.io, timeout orelse signals_mod.default_shutdown_timeout);
-        return self.shutdownBy(dl);
+        return self.shutdownByAdmitted(dl);
     }
 
     /// One signal's shutdown, run as its own task so a signal that hangs
@@ -348,6 +358,7 @@ pub const Telemetry = struct {
         done: Io.Event = .unset,
         result: ?processor.ExportError = null,
         future: ?Io.Future(void) = null,
+        unscheduled: bool = false,
 
         fn run(task: *SignalTask) void {
             const t = task.telemetry;
@@ -365,6 +376,15 @@ pub const Telemetry = struct {
             return null;
         }
     };
+
+    fn hasSignalProvider(self: *const Telemetry, signal: spec.Signal) bool {
+        return switch (signal) {
+            .logs => self.logger_provider != null,
+            .metrics => self.meter_provider != null,
+            .traces => self.tracer_provider != null,
+            else => false,
+        };
+    }
 
     /// Best-effort dropped-event emission after shutdown, run as its own task
     /// so a blocking log sink cannot hold the initiating caller past its
@@ -394,7 +414,10 @@ pub const Telemetry = struct {
     pub fn shutdownBy(self: *Telemetry, deadline: Deadline) ShutdownReport {
         _ = self.shutdown_callers.fetchAdd(1, .acq_rel);
         defer _ = self.shutdown_callers.fetchSub(1, .acq_rel);
+        return self.shutdownByAdmitted(deadline);
+    }
 
+    fn shutdownByAdmitted(self: *Telemetry, deadline: Deadline) ShutdownReport {
         if (self.shutdown_started.swap(true, .acq_rel)) {
             // A finished shutdown wins over an expired deadline: the event
             // is checked before the clock.
@@ -424,14 +447,24 @@ pub const Telemetry = struct {
         const signals = [_]spec.Signal{ .logs, .metrics, .traces };
         for (&self.shutdown_tasks, signals) |*task, signal| {
             task.* = .{ .telemetry = self, .signal = signal, .deadline = signal_deadline };
-            task.future = self.io.concurrent(SignalTask.run, .{task}) catch null;
+            if (!self.hasSignalProvider(signal)) {
+                task.done.set(self.io);
+                continue;
+            }
+            if (self.io.concurrent(SignalTask.run, .{task})) |future| {
+                task.future = future;
+            } else |_| {
+                // Do not run signal shutdown inline when concurrency is
+                // unavailable: an injected processor that ignores its deadline
+                // would block shutdown past the caller's deadline and withhold
+                // shutdown_done. Report ExportFailed now and defer teardown to
+                // deinit's joinShutdownTasks.
+                task.unscheduled = true;
+                task.result = error.ExportFailed;
+                task.done.set(self.io);
+            }
         }
         self.shutdown_tasks_started = true;
-        // Without a task to run it in, a signal shuts down on this one.
-        // Skipping it would drop what it has buffered.
-        for (&self.shutdown_tasks) |*task| {
-            if (task.future == null) SignalTask.run(task);
-        }
 
         var report: ShutdownReport = .{};
         for (&self.shutdown_tasks) |*task| {
@@ -488,17 +521,21 @@ pub const Telemetry = struct {
     }
 
     /// Waits for a signal shutdown or dropped-event write that outlived its
-    /// caller's deadline. Signal shutdown tasks are asked to cancel first; the
-    /// dropped-event task is awaited without canceling so surviving sinks
-    /// finish writing `o11y.telemetry.dropped`. A part that blocks holds
-    /// `deinit` until it returns, because the SDK cannot be freed under a task
-    /// that still uses it.
+    /// caller's deadline, and runs any signal shutdown that could not be
+    /// scheduled concurrently during `shutdown`. Signal shutdown tasks are
+    /// asked to cancel first; the dropped-event task is awaited without
+    /// canceling so surviving sinks finish writing `o11y.telemetry.dropped`.
+    /// A part that blocks holds `deinit` until it returns, because the SDK
+    /// cannot be freed under a task that still uses it.
     fn joinShutdownTasks(self: *Telemetry) void {
         if (self.shutdown_tasks_started) {
             for (&self.shutdown_tasks) |*task| {
                 if (task.future) |*future| {
                     future.cancel(self.io);
                     task.future = null;
+                } else if (task.unscheduled) {
+                    task.unscheduled = false;
+                    SignalTask.run(task);
                 }
             }
         }
@@ -3181,6 +3218,162 @@ test "unclassified scalar arrays respect the 2048-node budget on console and ext
     try testing.expect(std.mem.indexOf(u8, console.buf.items, "9999") == null);
 }
 
+test "PII hashing parity across Record, struct literals, replacer rename, and bounded DAG walks" {
+    var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
+    defer log_exp.deinit();
+    var console: TestConsole = .{ .gpa = testing.allocator };
+    defer console.deinit();
+
+    const Cap = struct {
+        last_tok: ?[]u8 = null,
+        last_attr_count: usize = 0,
+        gpa: Allocator,
+
+        fn deinit(self: *@This()) void {
+            if (self.last_tok) |tok| self.gpa.free(tok);
+        }
+        fn enabled(_: *anyopaque, _: Context, _: log_pipeline_mod.Level) bool {
+            return true;
+        }
+        fn emit(ptr: *anyopaque, _: Context, rec: log_pipeline_mod.SinkRecord) log_pipeline_mod.LogSink.SinkError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.last_attr_count = rec.attributes.len;
+            if (log_record.find(rec.attributes, "host.ip")) |v| {
+                if (v == .string) {
+                    if (self.last_tok) |old| self.gpa.free(old);
+                    self.last_tok = self.gpa.dupe(u8, v.string) catch null;
+                }
+            }
+        }
+        fn sink(self: *@This()) log_pipeline_mod.LogSink {
+            return .{ .ptr = self, .vtable = &.{ .enabled = enabled, .emit = emit } };
+        }
+    };
+    var cap: Cap = .{ .gpa = testing.allocator };
+    defer cap.deinit();
+    const extra_sinks = [_]log_pipeline_mod.LogSink{cap.sink()};
+
+    const Renamer = struct {
+        fn replace(_: ?*anyopaque, _: []const []const u8, a: log_record.KeyValue, _: Allocator) ?log_record.KeyValue {
+            if (std.mem.eql(u8, a.key, "raw_ips")) {
+                return .{ .key = "host.ip", .value = a.value };
+            }
+            return a;
+        }
+    };
+
+    const pii_key = "0123456789abcdef0123456789abcdef";
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "dag-parity-svc",
+        .environment = "test",
+        .pii_mode = .hash,
+        .pii_hash_key = pii_key,
+        .console_writer = console.writer(),
+        .extra_log_sinks = &extra_sinks,
+        .log_exporter = log_exp.exporter(),
+        .attr_replacer = .{ .ptr = null, .replace = Renamer.replace },
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t.deinit();
+
+    // 1. Cyclic map stored in Record (via set and setAttrs(&array)) must hash
+    // identically to {"self":"truncated"} across OTLP, console, and extra sink.
+    var expected_cycle_buf: [pii.token_len]u8 = undefined;
+    const expected_cycle_tok = pii.token(&expected_cycle_buf, pii_key, "{\"self\":\"truncated\"}");
+
+    var self_map: [1]log_record.KeyValue = undefined;
+    self_map[0] = .{ .key = "self", .value = .{ .map = &self_map } };
+
+    var rec = record_mod.Record.init(testing.allocator, testing.io);
+    defer rec.deinit();
+    const rec_kvs = [_]log_record.KeyValue{.{ .key = "host.ip", .value = .{ .map = &self_map } }};
+    rec.setAttrs(&rec_kvs);
+    rec.emitEvent(Context.background, t, "rec.cycle", .{});
+    _ = t.forceFlush(.fromSeconds(5));
+    try testing.expectEqualStrings(expected_cycle_tok, log_record.find(log_exp.records.items[0].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_cycle_tok, cap.last_tok.?);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, expected_cycle_tok) != null);
+
+    // 2. Wide 2,100-element log_record.Value passed via struct literals and
+    // via an attr_replacer renaming "raw_ips" -> "host.ip" must all produce
+    // the exact canonical hash over all 2,100 elements.
+    const wide = try testing.allocator.alloc(log_record.Value, 2100);
+    defer testing.allocator.free(wide);
+    const wide_pii = try testing.allocator.alloc(pii.Value, 2100);
+    defer testing.allocator.free(wide_pii);
+    for (wide, wide_pii, 0..) |*dst, *pdst, i| {
+        dst.* = .{ .int = @intCast(i) };
+        pdst.* = .{ .int = @intCast(i) };
+    }
+    const wide_canon = try pii.canonical(testing.allocator, .{ .array = wide_pii });
+    defer testing.allocator.free(wide_canon);
+    var wide_tok_buf: [pii.token_len]u8 = undefined;
+    const expected_wide_tok = pii.token(&wide_tok_buf, pii_key, wide_canon);
+    const wide_val: log_record.Value = .{ .array = wide };
+
+    t.logger().info(.background, "struct-wide", .{ .@"host.ip" = wide_val });
+    t.event(.background, "event.struct.wide", .{ .@"host.ip" = wide_val });
+    var rec2 = record_mod.Record.init(testing.allocator, testing.io);
+    defer rec2.deinit();
+    rec2.setAttrs(.{ .@"host.ip" = wide_val });
+    rec2.emitEvent(Context.background, t, "rec.struct.wide", .{});
+    t.logger().info(.background, "rename-wide", .{ .raw_ips = wide_val });
+    _ = t.forceFlush(.fromSeconds(5));
+
+    try testing.expectEqualStrings(expected_wide_tok, log_record.find(log_exp.records.items[1].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_wide_tok, log_record.find(log_exp.records.items[2].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_wide_tok, log_record.find(log_exp.records.items[3].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_wide_tok, log_record.find(log_exp.records.items[4].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_wide_tok, cap.last_tok.?);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, expected_wide_tok) != null);
+
+    // 3. 12-level 4-wide DAG under host.ip with attr_replacer active must stay
+    // bounded by walk budget (sub-100 ms, not 4^12 = 16.7M steps).
+    var dag_leaf = [_]log_record.Value{ .{ .int = 1 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 4 } };
+    var dag_levels: [12][4]log_record.Value = undefined;
+    dag_levels[0] = .{ .{ .array = &dag_leaf }, .{ .array = &dag_leaf }, .{ .array = &dag_leaf }, .{ .array = &dag_leaf } };
+    for (1..dag_levels.len) |i| {
+        const prev: log_record.Value = .{ .array = &dag_levels[i - 1] };
+        dag_levels[i] = .{ prev, prev, prev, prev };
+    }
+    const dag_t0 = Io.Clock.awake.now(testing.io);
+    t.logger().info(.background, "whole-dag", @as([]const log_record.KeyValue, &.{
+        .{ .key = "host.ip", .value = .{ .array = &dag_levels[dag_levels.len - 1] } },
+    }));
+    const dag_ns = dag_t0.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expect(dag_ns < 500 * std.time.ns_per_ms);
+
+    // 4. 15-level binary DAG of empty-keyed inline groups must not reset
+    // walk.budget at nested depth and must stay bounded.
+    var inline_leaf = [_]log_record.KeyValue{.{ .key = "leaf", .value = .{ .int = 1 } }};
+    var inline_levels: [15][2]log_record.KeyValue = undefined;
+    inline_levels[0] = .{
+        .{ .key = "", .value = .{ .map = &inline_leaf } },
+        .{ .key = "", .value = .{ .map = &inline_leaf } },
+    };
+    for (1..inline_levels.len) |i| {
+        const prev: log_record.Value = .{ .map = &inline_levels[i - 1] };
+        inline_levels[i] = .{ .{ .key = "", .value = prev }, .{ .key = "", .value = prev } };
+    }
+    t.logger().info(.background, "inline-dag", @as([]const log_record.KeyValue, &.{
+        .{ .key = "", .value = .{ .map = &inline_levels[inline_levels.len - 1] } },
+    }));
+    try testing.expect(cap.last_attr_count <= policy_runtime.composite_walk_budget);
+
+    // 5. Array of 10,000 empty maps under an ordinary key charges walk.spend()
+    // and terminates within budget.
+    const empty_maps = try testing.allocator.alloc(log_record.Value, 10_000);
+    defer testing.allocator.free(empty_maps);
+    for (empty_maps) |*m| m.* = .{ .map = &.{} };
+    const em_t0 = Io.Clock.awake.now(testing.io);
+    t.logger().info(.background, "empty-maps", @as([]const log_record.KeyValue, &.{
+        .{ .key = "junk", .value = .{ .array = empty_maps } },
+    }));
+    const em_ns = em_t0.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expect(em_ns < 500 * std.time.ns_per_ms);
+}
+
 test "Telemetry.event drops event on OTLP leg when attribute value length limit truncates event.name" {
     var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
     defer log_exp.deinit();
@@ -3450,4 +3643,100 @@ test "deinit waits for a concurrent shutdown waiter to finish reading the report
     try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), waiter_report.traces);
     deinit_task.await(testing.io);
     try testing.expect(deinit_done.isSet());
+}
+
+test "deinit waits for a concurrent shutdown caller paused before deadline computation" {
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "shutdown-entry-svc",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+
+    var entered: Io.Event = .unset;
+    var allow_continue: Io.Event = .unset;
+    t.test_shutdown_entered = &entered;
+    t.test_allow_shutdown_continue = &allow_continue;
+
+    var caller = try testing.io.concurrent(struct {
+        fn run(sdk: *Telemetry) ShutdownReport {
+            return sdk.shutdown(.fromSeconds(5));
+        }
+    }.run, .{t});
+
+    // Wait until the caller has entered shutdown() before deadline_mod.after().
+    entered.waitUncancelable(testing.io);
+    t.test_shutdown_entered = null;
+    t.test_allow_shutdown_continue = null;
+
+    // A second shutdown completes via shutdownBy (bypassing the test hook),
+    // after which deinit runs and must still wait for the first caller.
+    _ = t.shutdownBy(deadline_mod.after(testing.io, .fromSeconds(5)));
+
+    var deinit_done: Io.Event = .unset;
+    var deinit_task = try testing.io.concurrent(struct {
+        fn run(sdk: *Telemetry, done: *Io.Event) void {
+            sdk.deinit();
+            done.set(testing.io);
+        }
+    }.run, .{ t, &deinit_done });
+
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!deinit_done.isSet());
+
+    allow_continue.set(testing.io);
+    const report = caller.await(testing.io);
+    try testing.expect(report.ok());
+    deinit_task.await(testing.io);
+    try testing.expect(deinit_done.isSet());
+}
+
+test "shutdown returns ExportFailed within deadline when concurrency is unavailable and deinit runs deferred teardown" {
+    const RecordingProc = struct {
+        shutdown_calls: std.atomic.Value(u32) = .init(0),
+
+        fn onStart(_: *anyopaque, _: Context, _: *span_mod.SpanData) void {}
+        fn onEnd(_: *anyopaque, _: *const span_mod.SpanData) void {}
+        fn forceFlush(_: *anyopaque, _: Deadline) processor.ExportError!void {}
+        fn shutdown(ptr: *anyopaque, _: Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.shutdown_calls.fetchAdd(1, .acq_rel);
+        }
+        const vtable: processor.SpanProcessor.VTable = .{
+            .onStart = onStart,
+            .onEnd = onEnd,
+            .forceFlush = forceFlush,
+            .shutdown = shutdown,
+        };
+    };
+
+    var single: Io.Threaded = .init_single_threaded;
+    const single_io = single.io();
+    var proc: RecordingProc = .{};
+
+    const t = try init(testing.allocator, single_io, .{
+        .service_name = "no-conc-svc",
+        .environment = "test",
+        .console_enabled = false,
+        .span_processor = .{ .ptr = &proc, .vtable = &RecordingProc.vtable },
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    var cleaned = false;
+    defer if (!cleaned) t.deinit();
+
+    // Under a single-threaded Io, io.concurrent returns ConcurrencyUnavailable.
+    // shutdown must not run active providers inline; it reports ExportFailed
+    // immediately for active providers (metrics and traces), leaves null
+    // providers (logs) as null, and defers teardown to deinit.
+    const report = t.shutdown(.fromMilliseconds(10));
+    try testing.expectEqual(@as(?processor.ExportError, null), report.logs);
+    try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), report.metrics);
+    try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), report.traces);
+    try testing.expectEqual(@as(u32, 0), proc.shutdown_calls.load(.acquire));
+
+    cleaned = true;
+    t.deinit();
+    try testing.expectEqual(@as(u32, 1), proc.shutdown_calls.load(.acquire));
 }

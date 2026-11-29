@@ -72,9 +72,13 @@ import java.lang.management.ThreadMXBean;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import javax.management.ListenerNotFoundException;
 import javax.management.NotificationEmitter;
@@ -154,11 +158,159 @@ public final class PolicyBridges {
     }
 
     /**
+     * An idempotent shutdown hook for one processor wrapped in {@link GuardedSpanProcessor} or
+     * {@link GuardedLogRecordProcessor}, allowing libo11y to trigger shutdown on siblings that an
+     * SDK serial composite failed to reach because an earlier processor blocked or threw.
+     */
+    public record GuardedStop(BooleanSupplier started, Supplier<CompletableResultCode> stop) {}
+
+    /**
+     * Wraps a {@link SpanProcessor} so {@link #shutdown()} executes at most once and can be
+     * dispatched independently if a sibling processor blocks or throws during shutdown.
+     */
+    public static final class GuardedSpanProcessor implements SpanProcessor {
+        private final SpanProcessor delegate;
+        private final AtomicBoolean shutdownStarted = new AtomicBoolean();
+        private final CompletableResultCode shutdownResult = new CompletableResultCode();
+
+        public GuardedSpanProcessor(SpanProcessor delegate) {
+            this.delegate = Objects.requireNonNull(delegate, "delegate");
+        }
+
+        public GuardedStop guardedStop() {
+            return new GuardedStop(shutdownStarted::get, this::shutdown);
+        }
+
+        @Override
+        public void onStart(Context parentContext, ReadWriteSpan span) {
+            delegate.onStart(parentContext, span);
+        }
+
+        @Override
+        public boolean isStartRequired() {
+            return delegate.isStartRequired();
+        }
+
+        @Override
+        public void onEnd(ReadableSpan span) {
+            delegate.onEnd(span);
+        }
+
+        @Override
+        public boolean isEndRequired() {
+            return delegate.isEndRequired();
+        }
+
+        @Override
+        public CompletableResultCode forceFlush() {
+            return delegate.forceFlush();
+        }
+
+        @Override
+        public CompletableResultCode shutdown() {
+            if (!shutdownStarted.compareAndSet(false, true)) {
+                return shutdownResult;
+            }
+            try {
+                CompletableResultCode res = delegate.shutdown();
+                res.whenComplete(() -> completeResult(shutdownResult, res));
+            } catch (RuntimeException ex) {
+                shutdownResult.failExceptionally(ex);
+                throw ex;
+            } catch (Error err) {
+                shutdownResult.failExceptionally(err);
+                throw err;
+            }
+            return shutdownResult;
+        }
+    }
+
+    /**
+     * Wraps a {@link LogRecordProcessor} so {@link #shutdown()} executes at most once and can be
+     * dispatched independently if a sibling processor blocks or throws during shutdown.
+     */
+    public static final class GuardedLogRecordProcessor implements LogRecordProcessor {
+        private final LogRecordProcessor delegate;
+        private final AtomicBoolean shutdownStarted = new AtomicBoolean();
+        private final CompletableResultCode shutdownResult = new CompletableResultCode();
+
+        public GuardedLogRecordProcessor(LogRecordProcessor delegate) {
+            this.delegate = Objects.requireNonNull(delegate, "delegate");
+        }
+
+        public GuardedStop guardedStop() {
+            return new GuardedStop(shutdownStarted::get, this::shutdown);
+        }
+
+        boolean wrapsSdkExportProcessor() {
+            return isSdkExportProcessor(delegate);
+        }
+
+        @Override
+        public void onEmit(Context context, ReadWriteLogRecord logRecord) {
+            delegate.onEmit(context, logRecord);
+        }
+
+        @Override
+        public CompletableResultCode forceFlush() {
+            return delegate.forceFlush();
+        }
+
+        @Override
+        public CompletableResultCode shutdown() {
+            if (!shutdownStarted.compareAndSet(false, true)) {
+                return shutdownResult;
+            }
+            try {
+                CompletableResultCode res = delegate.shutdown();
+                res.whenComplete(() -> completeResult(shutdownResult, res));
+            } catch (RuntimeException ex) {
+                shutdownResult.failExceptionally(ex);
+                throw ex;
+            } catch (Error err) {
+                shutdownResult.failExceptionally(err);
+                throw err;
+            }
+            return shutdownResult;
+        }
+    }
+
+    private static void completeResult(CompletableResultCode target, CompletableResultCode source) {
+        if (source.isSuccess()) {
+            target.succeed();
+            return;
+        }
+        Throwable err = source.getFailureThrowable();
+        if (err != null) {
+            target.failExceptionally(err);
+        } else {
+            target.fail();
+        }
+    }
+
+    private static boolean isSdkExportProcessor(@Nullable LogRecordProcessor processor) {
+        if (processor instanceof GuardedLogRecordProcessor guarded) {
+            return guarded.wrapsSdkExportProcessor();
+        }
+        return processor instanceof BatchLogRecordProcessor
+                || processor instanceof SimpleLogRecordProcessor
+                || (processor instanceof OrderedFlush.Logs ordered && ordered.wrapsSdkExportProcessor());
+    }
+
+    /**
      * Wraps {@code processors} behind a single {@link PolicySpanProcessor} so every span is
      * classified once before any processor sees it.
      */
     public static PolicySpanProcessor wrapSpanProcessors(List<SpanProcessor> processors, SensitivityPolicy policy) {
-        return new PolicySpanProcessor(SpanProcessor.composite(processors), policy);
+        List<SpanProcessor> guarded = new ArrayList<>(processors.size());
+        List<GuardedStop> stops = new ArrayList<>(processors.size());
+        for (SpanProcessor p : processors) {
+            GuardedSpanProcessor gp =
+                    p instanceof GuardedSpanProcessor existing ? existing : new GuardedSpanProcessor(p);
+            guarded.add(gp);
+            stops.add(gp.guardedStop());
+        }
+        return new PolicySpanProcessor(SpanProcessor.composite(guarded), policy, List.copyOf(stops));
     }
 
     /**
@@ -167,7 +319,16 @@ public final class PolicyBridges {
      */
     public static PolicyLogRecordProcessor wrapLogRecordProcessors(
             List<LogRecordProcessor> processors, SensitivityPolicy policy, @Nullable LogLimits logLimits) {
-        return new PolicyLogRecordProcessor(policy, LogRecordProcessor.composite(processors), logLimits);
+        List<LogRecordProcessor> guarded = new ArrayList<>(processors.size());
+        List<GuardedStop> stops = new ArrayList<>(processors.size());
+        for (LogRecordProcessor p : processors) {
+            GuardedLogRecordProcessor gp =
+                    p instanceof GuardedLogRecordProcessor existing ? existing : new GuardedLogRecordProcessor(p);
+            guarded.add(gp);
+            stops.add(gp.guardedStop());
+        }
+        return new PolicyLogRecordProcessor(
+                policy, LogRecordProcessor.composite(guarded), logLimits, List.copyOf(stops));
     }
 
     /**
@@ -178,10 +339,20 @@ public final class PolicyBridges {
     public static final class PolicySpanProcessor implements SpanProcessor {
         private final SpanProcessor delegate;
         private final SensitivityPolicy policy;
+        private final List<GuardedStop> guardedStops;
 
         public PolicySpanProcessor(SpanProcessor delegate, SensitivityPolicy policy) {
+            this(delegate, policy, List.of());
+        }
+
+        private PolicySpanProcessor(SpanProcessor delegate, SensitivityPolicy policy, List<GuardedStop> guardedStops) {
             this.delegate = delegate;
             this.policy = policy;
+            this.guardedStops = guardedStops;
+        }
+
+        public List<GuardedStop> guardedStops() {
+            return guardedStops;
         }
 
         @Override
@@ -314,23 +485,36 @@ public final class PolicyBridges {
         private final SensitivityPolicy policy;
         private final LogRecordProcessor delegate;
         private final LogLimits logLimits;
+        private final List<GuardedStop> guardedStops;
         /** Whether the delegate could set attributes, so every record needs the classifying view. */
         private final boolean delegateMaySetAttributes;
 
         public PolicyLogRecordProcessor(SensitivityPolicy policy, LogRecordProcessor delegate) {
-            this(policy, delegate, LogLimits.getDefault());
+            this(policy, delegate, LogLimits.getDefault(), List.of());
         }
 
         public PolicyLogRecordProcessor(
                 SensitivityPolicy policy, LogRecordProcessor delegate, @Nullable LogLimits logLimits) {
+            this(policy, delegate, logLimits, List.of());
+        }
+
+        private PolicyLogRecordProcessor(
+                SensitivityPolicy policy,
+                LogRecordProcessor delegate,
+                @Nullable LogLimits logLimits,
+                List<GuardedStop> guardedStops) {
             this.policy = policy;
             this.delegate = delegate;
             this.logLimits = logLimits != null ? logLimits : LogLimits.getDefault();
+            this.guardedStops = guardedStops;
             // LogRecordProcessor.composite returns a lone processor itself, so libo11y's own batch
-            // processor (wrapped in OrderedFlush.Logs) is told apart from a chain with injected processors.
-            this.delegateMaySetAttributes = !(delegate instanceof BatchLogRecordProcessor
-                    || delegate instanceof SimpleLogRecordProcessor
-                    || (delegate instanceof OrderedFlush.Logs ordered && ordered.wrapsSdkExportProcessor()));
+            // processor (wrapped in OrderedFlush.Logs and GuardedLogRecordProcessor) is told apart
+            // from a chain with injected processors.
+            this.delegateMaySetAttributes = !isSdkExportProcessor(delegate);
+        }
+
+        public List<GuardedStop> guardedStops() {
+            return guardedStops;
         }
 
         /**

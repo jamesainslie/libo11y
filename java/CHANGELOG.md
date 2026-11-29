@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `Redact` inspects runtime field values (including compiler-generated non-static synthetic capture fields `this$0` and `val$...`) on application objects, enums, and custom `Map`/`Iterable` subclasses without over-redacting clean third-party maps, closing one-hop custom container and anonymous/inner class capture leaks across `Redact.scrub`, `O11yRecord.recordError`, and `O11yLogbackAppender`.
+- `StructuredLogger` and `Redact.scrubBounded` preserve canonical `"truncated"` tail slots and UTF-8 sorted map keys on oversized hashed PII arrays and maps so tokens match standalone `PiiTokenizer.token`, and `PiiTokenizer` stops dereferencing `Value` array and key-value list members once the walk budget is spent.
+- `ShutdownReport.toException()`, `Telemetry.close()`, and `Signals` scrub protected shutdown error messages through `Redact.scrub` and evaluate error summaries inside the deadline-bounded diagnostic writer, so protected throwables never leak cleartext and blocking or throwing `getMessage()` implementations cannot break or stall `close()`.
+- Owned span and log processors are wrapped with idempotent shutdown guards so a blocking or throwing processor cannot prevent sibling processors on the same signal from shutting down during regular shutdown or canary-failure rollback.
+- `O11yRecorder.forceFlush()` and `assertConforms()` flush traces and logs first and collect delta metrics and exemplars before flushing `InMemoryMetricReader` so delta `o11y.schema.violations` recorded during trace/log flush are retained rather than discarded, and Javadoc documents delta-reader direct-call and `reset()` cumulative-metric semantics.
+- `SqlSanitizer` distinguishes `JOIN ... USING (col, ...)` column lists after a top-level `JOIN` from parenthesized `DELETE`/`MERGE USING (...)` table sources, matching Go `o11ysql` (`#321`).
+
 ## [0.2.0] - 2026-11-29
 
 Reworks `libo11y-spring-boot-starter` to extend Spring Boot 4.2+'s `spring-boot-starter-opentelemetry` and Micrometer Observation pipeline instead of replacing them, introduces typed `Spec` keys/enums and JSpecify nullness annotations, and fixes the `java/v0.1.0` review defects across redaction, SQL sanitization, OTLP/Logback/shutdown bounds, and container ID detection.
@@ -94,7 +103,7 @@ Reworks `libo11y-spring-boot-starter` to extend Spring Boot 4.2+'s `spring-boot-
 - Synchronous instruments from libo11y's meters report the SDK's `isEnabled()`, so an instrument on a meter that the SDK's meter configuration disables reports `false`.
 - In `libo11y-test`, the leak checks of `assertConforms()` walk nested log attribute maps and arrays under their dotted keys, and `OtlpHttpReceiver.assertNoAttributeKey` finds a key whatever its value holds, including a key-value list, an empty array or no value.
 - `ExportFailures` tracks pending async OTLP export attempts against the configured exporter timeout (using the same resolved 30-second default metric timeout as `PeriodicMetricReader`), settles already-completed results under the recorder lock in both close and expiry paths, schedules timers against remaining time, owns a lazy per-signal daemon scheduler with a cleared context class loader that closes on shutdown or caller deadline, and closes each signal's flush window when that signal finishes without falsely expiring live exports started after the flush.
-- `OrderedFlush` uses overflow-safe `System.nanoTime()` subtraction, keeps retrying when a batch processor hands back the static already-completed singleton result past its retry bound, and still runs shutdown for cleanup in `flushThenShutdown` while propagating any flush failure.
+- `OrderedFlush` uses overflow-safe `System.nanoTime()` subtraction, retries within its 1-second bound when a batch processor hands back a stale already-completed result (failing with a timeout when a non-singleton stale result persists past that bound), and still runs shutdown for cleanup in `flushThenShutdown` while propagating any flush failure.
 - Failed `O11y.setup` and `O11y.init` rollback dispatches each owned cleanup concurrently on bounded daemon threads under the shutdown timeout and releases the global setup guard in a `finally` block so a stuck processor cannot hang setup or block retries.
 - `Telemetry.reportProblem` routes its `java.util.logging` fallback through the shutdown deadline-bounded diagnostic writer so a blocking JUL handler cannot hold shutdown or the JVM shutdown hook past its deadline, and `Signals` scrubs failure details before writing diagnostics.
 - `InstanceId.random()` caches one lazily generated UUIDv4 per JVM process, matching Go's process-wide fallback `service.instance.id`.
