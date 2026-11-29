@@ -142,8 +142,9 @@ public final class O11yRestClientInterceptor implements ClientHttpRequestInterce
         } catch (IOException | RuntimeException ex) {
             span.setAttribute(ERROR_TYPE, ex.getClass().getName());
             metricAttrs.put(ERROR_TYPE, ex.getClass().getName());
-            span.recordException(ex);
-            span.setStatus(StatusCode.ERROR); // no message: it may quote request data
+            // No status message and no exception event: both would carry the exception's
+            // message, which can quote request data and is not classified.
+            span.setStatus(StatusCode.ERROR);
             throw ex;
         } finally {
             double seconds = (System.nanoTime() - startNanos) / 1_000_000_000.0;
