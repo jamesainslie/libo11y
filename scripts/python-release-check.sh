@@ -36,6 +36,8 @@ raw = sys.argv[1].strip()
 if not raw:
     raise SystemExit("python-release-check: version must not be empty")
 
+has_semver_prerelease = "-" in raw
+
 try:
     from packaging.version import InvalidVersion, Version
 except ImportError:
@@ -44,10 +46,17 @@ except ImportError:
 
 if Version is not None:
     try:
-        print(str(Version(raw)))
-        raise SystemExit(0)
+        parsed = Version(raw)
     except InvalidVersion as exc:
         raise SystemExit(f"python-release-check: invalid PEP 440 version {raw!r}: {exc}")
+    if has_semver_prerelease and (not parsed.is_prerelease or parsed.is_postrelease):
+        raise SystemExit(
+            f"python-release-check: SemVer prerelease {raw!r} normalizes to {str(parsed)!r}, "
+            "which does not preserve prerelease ordering "
+            "(use -alpha.N, -beta.N, -rc.N, or -dev.N)"
+        )
+    print(str(parsed))
+    raise SystemExit(0)
 
 match = re.fullmatch(
     r"v?"
@@ -68,7 +77,10 @@ if epoch:
     parts.append(f"{epoch}!")
 parts.append(".".join(str(int(seg)) for seg in match.group("release").split(".")))
 pre_l = match.group("pre_l")
+is_pre = False
+is_post = False
 if pre_l:
+    is_pre = True
     norm_pre = {
         "alpha": "a",
         "a": "a",
@@ -81,11 +93,20 @@ if pre_l:
     }[pre_l.lower()]
     parts.append(f"{norm_pre}{int(match.group('pre_n') or 0)}")
 if match.group("post_n1") is not None or match.group("post_l"):
+    is_post = True
     post_n = match.group("post_n1") if match.group("post_n1") is not None else match.group("post_n2")
     parts.append(f".post{int(post_n or 0)}")
 if match.group("dev_l"):
+    is_pre = True
     parts.append(f".dev{int(match.group('dev_n') or 0)}")
-print("".join(parts))
+normalized = "".join(parts)
+if has_semver_prerelease and (not is_pre or is_post):
+    raise SystemExit(
+        f"python-release-check: SemVer prerelease {raw!r} normalizes to {normalized!r}, "
+        "which does not preserve prerelease ordering "
+        "(use -alpha.N, -beta.N, -rc.N, or -dev.N)"
+    )
+print(normalized)
 PY
 }
 

@@ -132,10 +132,20 @@ def test_release_check_normalizes_pep440_versions(raw: str, want: str) -> None:
     assert res.stdout.strip() == want
 
 
-def test_release_check_rejects_non_pep440_version() -> None:
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "0.2.0-foo.1",
+        "v0.2.0-1",
+        "0.2.0-1",
+        "v0.2.0-post.1",
+        "v0.2.0-rc.1-1",
+    ],
+)
+def test_release_check_rejects_non_pep440_or_postrelease_semver_prerelease(raw: str) -> None:
     script = PYTHON_DIR.parent / "scripts" / "python-release-check.sh"
     res = subprocess.run(
-        [str(script), "--pep440", "0.2.0-foo.1"],
+        [str(script), "--pep440", raw],
         capture_output=True,
         text=True,
         timeout=30,

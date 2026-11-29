@@ -8,7 +8,17 @@ import inspect
 import sys
 from collections.abc import Mapping, Sequence
 from enum import IntEnum
-from typing import Annotated, Any, Final, ForwardRef, Protocol, cast, get_args, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Final,
+    ForwardRef,
+    Protocol,
+    TypeAliasType,
+    cast,
+    get_args,
+    get_origin,
+)
 
 REDACTED: Final[str] = "REDACTED"
 
@@ -213,7 +223,40 @@ def _is_unresolved(value: object) -> bool:
     )
 
 
-def _extract_field_protection(field_name: str, annotation: object) -> _Protection:
+def _unwrap_type_alias(field_name: str, annotation: object, seen: set[int]) -> object:
+    """Resolve PEP 695 TypeAliasType (including parameterized aliases) with cycle detection."""
+    ann = annotation
+    while True:
+        alias: TypeAliasType | None = None
+        if isinstance(ann, TypeAliasType):
+            alias = ann
+        else:
+            origin: object = get_origin(ann)
+            if isinstance(origin, TypeAliasType):
+                alias = origin
+        if alias is None:
+            return ann
+        alias_id = id(alias)
+        if alias_id in seen:
+            raise TypeError(
+                f"cyclic type alias {alias.__name__!r} on field {field_name!r} "
+                "cannot be resolved for redaction tags"
+            )
+        seen.add(alias_id)
+        try:
+            ann = alias.__value__
+        except Exception as exc:
+            raise TypeError(
+                f"cannot resolve type alias {alias.__name__!r} on field {field_name!r} "
+                "to read its redaction tags"
+            ) from exc
+
+
+def _extract_field_protection(
+    field_name: str, annotation: object, _seen: set[int] | None = None
+) -> _Protection:
+    seen = set[int]() if _seen is None else _seen
+    annotation = _unwrap_type_alias(field_name, annotation, seen)
     if isinstance(annotation, _UnresolvedAlias):
         # An undefined generic: it may be Annotated under another name, so a
         # string argument could be a tag that would otherwise be ignored.
@@ -227,6 +270,10 @@ def _extract_field_protection(field_name: str, annotation: object) -> _Protectio
         return _Protection.PASSTHROUGH
     args = get_args(annotation)
     level = _Protection.PASSTHROUGH
+    if args:
+        inner_level = _extract_field_protection(field_name, args[0], seen)
+        if inner_level > level:
+            level = inner_level
     for meta in args[1:]:
         if _is_unresolved(meta):
             raise TypeError(
