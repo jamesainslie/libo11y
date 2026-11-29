@@ -273,14 +273,22 @@ module Libo11y
 
         OpenTelemetry::Baggage.build(context: context) do |builder|
           normalized.split(",").each do |raw|
-            pair, meta = raw.split(";", 2)
+            pair, raw_meta = raw.split(";", 2)
             key, value = pair.to_s.split("=", 2)
             next if value.nil?
 
+            meta = normalize_metadata(raw_meta)
             decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(trim_ows(value)))
             builder.set_value(trim_ows(key), decoded, metadata: meta)
           end
         end
+      end
+
+      def normalize_metadata(raw_meta)
+        return nil if raw_meta.nil? || raw_meta.empty?
+
+        cleaned = raw_meta.split(";", -1).reject(&:empty?).join(";")
+        cleaned.empty? ? nil : cleaned
       end
 
       # Parses one list member into [key, canonical_encoded_string], or nil
@@ -297,13 +305,16 @@ module Libo11y
 
         decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(value))
         canonical = "#{key}=#{value_escape(decoded)}"
-        meta = raw.split(";", 2)[1]
-        canonical = "#{canonical};#{meta}" if meta && !meta.empty?
+        meta = normalize_metadata(raw.split(";", 2)[1])
+        canonical = "#{canonical};#{meta}" if meta
         [key, canonical]
       end
 
-      # A property is a key, or a key and a value.
+      # A property is empty (allowed and stripped by Go's baggage.Parse), a
+      # key, or a key and a value.
       def valid_property?(property)
+        return true if property.empty?
+
         key, value = property.split("=", 2)
         return false if key.nil? || !KEY.match?(trim_ows(key))
         return true if value.nil?

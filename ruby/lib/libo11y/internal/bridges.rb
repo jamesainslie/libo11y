@@ -301,9 +301,18 @@ module Libo11y
         include QuietInspect
 
         # Delegates LogRecordData readers (body, attributes, severity_text,
-        # trace_id, span_id, etc.) so BatchLogRecordProcessor subclasses that
-        # inspect the record before calling super work unchanged.
+        # trace_id, span_id, etc.) while preserving the LogRecord's original
+        # Time timestamps so BatchLogRecordProcessor subclasses that inspect
+        # record fields before calling super work unchanged.
         class Snapshot < SimpleDelegator
+          attr_reader :timestamp, :observed_timestamp
+
+          def initialize(data, timestamp:, observed_timestamp:)
+            super(data)
+            @timestamp = timestamp
+            @observed_timestamp = observed_timestamp
+          end
+
           def to_log_record_data
             __getobj__
           end
@@ -326,7 +335,11 @@ module Libo11y
           detached.event_name = deep_copy(detached.event_name)
           detached.trace_id = copy_binary_id(detached.trace_id)
           detached.span_id = copy_binary_id(detached.span_id)
-          @inner.on_emit(Snapshot.new(detached), context)
+          detached.instrumentation_scope = copy_scope(detached.instrumentation_scope)
+          @inner.on_emit(
+            Snapshot.new(detached, timestamp: log_record.timestamp, observed_timestamp: log_record.observed_timestamp),
+            context
+          )
         end
 
         def force_flush(timeout: nil)
@@ -396,6 +409,14 @@ module Libo11y
           return raw_id unless raw_id.is_a?(String) && !raw_id.frozen?
 
           raw_id.dup
+        end
+
+        def copy_scope(scope)
+          return nil if scope.nil?
+
+          OpenTelemetry::SDK::InstrumentationScope.new(
+            copy_string(scope.name), copy_string(scope.version), deep_copy(scope.attributes)
+          )
         end
       end
 
@@ -549,7 +570,7 @@ module Libo11y
           log_record.event_name = scrubbed_event unless scrubbed_event.equal?(log_record.event_name)
           return if classified_attrs.nil?
 
-          scrubbed_attrs = Bridges.scrub_otel_value(classified_attrs)
+          scrubbed_attrs = Bridges.scrub_otel_value(classified_attrs, homogeneous_arrays: true)
           log_record.attributes = scrubbed_attrs unless scrubbed_attrs.equal?(attrs)
         end
 
@@ -637,6 +658,24 @@ module Libo11y
         def initialize(reader, failures)
           super(reader)
           @failures = failures
+          @cached_metric_store = nil
+          @use_cached_metric_store = false
+        end
+
+        # @api private
+        def with_cached_metric_store(store)
+          @cached_metric_store = store
+          @use_cached_metric_store = true
+          yield
+        ensure
+          @cached_metric_store = nil
+          @use_cached_metric_store = false
+        end
+
+        def metric_store
+          return @cached_metric_store if @use_cached_metric_store
+
+          __getobj__.metric_store
         end
 
         def shutdown(timeout: nil)
@@ -841,6 +880,7 @@ module Libo11y
           @mutex = Mutex.new
           @meters = {}
           @readers = {}.compare_by_identity
+          @partial_readers = {}.compare_by_identity
           @closed = false
         end
 
@@ -865,13 +905,18 @@ module Libo11y
             end
             return nil if @readers[raw]
 
+            if (partial = @partial_readers[raw])
+              attach_partial_reader(raw, partial)
+              return nil
+            end
+
             isolated = Ownership.reader_for_provider(raw, @failures)
             Ownership.claim_reader(raw, self, part_owner: @owner, sdk_provider: @inner)
             begin
-              @inner.add_metric_reader(isolated)
+              register_reader_on_sdk(raw, isolated)
             rescue StandardError
               if @inner.metric_readers.any? { |known| known.equal?(isolated) }
-                @readers[raw] = true
+                @partial_readers[raw] = isolated
               else
                 Ownership.release_reader(raw, self, sdk_provider: @inner)
               end
@@ -885,8 +930,31 @@ module Libo11y
         # @api private
         def attached_reader?(reader)
           raw = Ownership.unwrap_reader(reader)
-          @mutex.synchronize { @readers.key?(raw) }
+          @mutex.synchronize { @readers.key?(raw) || @partial_readers.key?(raw) }
         end
+
+        private
+
+        def register_reader_on_sdk(raw, isolated)
+          if raw.respond_to?(:metric_store)
+            store = raw.metric_store
+            isolated.with_cached_metric_store(store) { @inner.add_metric_reader(isolated) }
+          else
+            @inner.add_metric_reader(isolated)
+          end
+        end
+
+        def attach_partial_reader(raw, partial)
+          store = raw.respond_to?(:metric_store) ? raw.metric_store : nil
+          attach = lambda do
+            @meters.each_value { |policy_meter| policy_meter.attach_metric_reader(partial) }
+          end
+          store ? partial.with_cached_metric_store(store, &attach) : attach.call
+          @partial_readers.delete(raw)
+          @readers[raw] = true
+        end
+
+        public
 
         # Adds a view, under the rules of the views option. The SDK adds a
         # view's attribute_keys to every measurement of the instruments it
@@ -944,6 +1012,11 @@ module Libo11y
         def initialize(inner, policy)
           @inner = inner
           @policy = policy
+        end
+
+        # @api private
+        def attach_metric_reader(reader)
+          @inner.add_metric_reader(reader)
         end
 
         # The factories take what the SDK meter's take and pass it on, so
@@ -1122,6 +1195,68 @@ module Libo11y
           ensure
             active.delete(list)
           end
+        end
+
+        # Sanitizes MetricData before OTLP protobuf encoding so out-of-range
+        # signed int64 data-point or exemplar values encode as OTLP doubles
+        # instead of raising RangeError and dropping the whole metrics batch.
+        def sanitize_metrics(metrics)
+          Array(metrics).map { |metric_data| sanitize_metric_data(metric_data) }
+        end
+
+        def sanitize_metric_data(metric_data)
+          points = metric_data.data_points
+          return metric_data if points.nil? || points.empty?
+
+          changed = false
+          sanitized = points.map do |point|
+            updated = sanitize_data_point(point)
+            changed = true unless updated.equal?(point)
+            updated
+          end
+          return metric_data unless changed
+
+          copy = metric_data.dup
+          copy.data_points = sanitized
+          copy
+        end
+
+        def sanitize_data_point(data_point)
+          val_changed = data_point.respond_to?(:value) && overflow_int?(data_point.value)
+          exemplars = data_point.respond_to?(:exemplars) ? data_point.exemplars : nil
+          new_exemplars, ex_changed = sanitize_exemplars(exemplars)
+          return data_point unless val_changed || ex_changed
+
+          copy = data_point.dup
+          copy.value = data_point.value.to_f if val_changed
+          copy.exemplars = new_exemplars if ex_changed
+          copy
+        end
+
+        def sanitize_exemplars(exemplars)
+          return [exemplars, false] if exemplars.nil? || exemplars.empty?
+
+          changed = false
+          updated = exemplars.map do |ex|
+            val_changed = overflow_int?(ex.value)
+            attrs = ex.filtered_attributes
+            scrubbed = attrs ? scrub_otel_value(attrs, homogeneous_arrays: true) : attrs
+            attrs_changed = !scrubbed.equal?(attrs)
+            if val_changed || attrs_changed
+              changed = true
+              copy = ex.dup
+              copy.value = ex.value.to_f if val_changed
+              copy.filtered_attributes = scrubbed if attrs_changed
+              copy
+            else
+              ex
+            end
+          end
+          [updated, changed]
+        end
+
+        def overflow_int?(value)
+          value.is_a?(Integer) && !value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)
         end
       end
 
@@ -1469,6 +1604,12 @@ module Libo11y
           default_aggregation: { histogram: histogram_aggregation(env_map) },
           **tls
         )
+        sanitize_export = Module.new do
+          def export(metrics, timeout: nil)
+            super(Sanitize.sanitize_metrics(metrics), timeout: timeout)
+          end
+        end
+        exporter.singleton_class.prepend(sanitize_export)
         stamp_schema_url(exporter, Opentelemetry::Proto::Collector::Metrics::V1::ExportMetricsServiceRequest, :resource_metrics)
       end
 

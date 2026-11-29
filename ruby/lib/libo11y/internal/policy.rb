@@ -404,16 +404,46 @@ module Libo11y
         str.b.force_encoding(Encoding::UTF_8).scrub
       end
 
-      # Scrubs a scalar or flat attribute array for OTLP encoding: strings
-      # become valid UTF-8 and integers outside signed int64 become strings.
-      def otel_safe_flat_value(value)
+      # Scrubs a scalar, Hash, or Array attribute value for OTLP encoding:
+      # strings become valid UTF-8, integers outside signed int64 become
+      # strings, cycles are cut, and mixed scalar/string arrays homogenize.
+      def otel_safe_flat_value(value, active = {}.compare_by_identity)
         case value
         when String then utf8_safe(value)
         when Integer then value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? value : value.to_s
-        when Array
-          mapped = value.map { |el| otel_safe_flat_value(el) }
-          mapped.any?(String) && !mapped.all?(String) ? mapped.map { |el| utf8_safe(el.to_s) } : mapped
+        when Hash then otel_safe_hash(value, active)
+        when Array then otel_safe_array(value, active)
         else value
+        end
+      end
+
+      def otel_safe_hash(hash, active)
+        active[hash] = true
+        begin
+          out = {}
+          hash.each do |k, v|
+            next if (v.is_a?(Hash) || v.is_a?(Array)) && active.key?(v)
+
+            out[k.is_a?(String) ? utf8_safe(k) : k] = otel_safe_flat_value(v, active)
+          end
+          out
+        ensure
+          active.delete(hash)
+        end
+      end
+
+      def otel_safe_array(list, active)
+        active[list] = true
+        begin
+          mapped = []
+          list.each do |el|
+            next if (el.is_a?(Hash) || el.is_a?(Array)) && active.key?(el)
+
+            mapped << otel_safe_flat_value(el, active)
+          end
+          mapped.any?(String) && !mapped.all?(String) ? mapped.map { |el| utf8_safe(el.to_s) } : mapped
+        ensure
+          active.delete(list)
         end
       end
 
@@ -464,7 +494,10 @@ module Libo11y
                          else capture_array(value, floor: floor, path_len: path_len, depth: depth, walk: walk, seen: seen)
                          end
           keep = !out.empty? || !changed
-          walk.captured[out] = true if keep
+          if keep
+            out.freeze
+            walk.captured[out] = true
+          end
           [out, keep]
         ensure
           seen.delete(value)

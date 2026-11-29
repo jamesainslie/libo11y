@@ -611,5 +611,88 @@ RSpec.describe "What reaches the wire and the SDK" do
         receiver.stop
       end
     end
+
+    it "preserves Time timestamps and copies scope in batch snapshots, homogenizes native log arrays, and exports overflowing/Hash metrics" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      errors = []
+      previous_handler = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      begin
+        seen_iso = []
+        subclass = Class.new(OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor) do
+          define_method(:on_emit) do |log_record, context|
+            seen_iso << log_record.timestamp.iso8601 if log_record.timestamp.respond_to?(:iso8601)
+            super(log_record, context)
+          end
+        end
+        log_exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(endpoint: "#{receiver.endpoint}/v1/logs")
+        batch_sub = subclass.new(log_exporter, schedule_delay: 60_000)
+
+        scope_mutator = Class.new do
+          def initialize = @count = 0
+
+          def on_emit(log_record, _context)
+            @count += 1
+            log_record.instrumentation_scope.name.replace("bad\xff".b) if @count == 2 && log_record.instrumentation_scope
+          end
+
+          def force_flush(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+        end.new
+
+        acct_cls = Struct.new(:name, :big) { include Libo11y::Redact::Fields }
+
+        tel = Libo11y.init(
+          service_name: "wire-r14",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          log_processors: [batch_sub, scope_mutator],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_TRACES_EXPORTER" => "none",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
+        )
+        begin
+          native = tel.logger_provider.logger(name: +"shared-scope")
+          native.on_emit(timestamp: Time.at(1).utc, body: "first", attributes: { "arr" => [1, 1 << 63], "after" => "kept" })
+          native.on_emit(timestamp: Time.at(2).utc, body: "second")
+
+          meter = tel.meter("m")
+          sum_overflow = meter.create_counter("c_sum_overflow")
+          sum_overflow.add((1 << 63) - 1)
+          sum_overflow.add(1)
+          meter.create_counter("c_direct_overflow").add(1 << 64)
+          meter.create_observable_gauge("g_overflow", callback: -> { 1 << 64 })
+          meter.create_counter("c_fields").add(1, attributes: { "acct" => acct_cls.new("a\xff".b, 1 << 63), "meta" => { "big" => 1 << 63 } })
+          meter.create_counter("c_healthy").add(5, attributes: { "ok" => "1" })
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(errors).to be_empty
+        expect(seen_iso).to eq(["1970-01-01T00:00:01Z", "1970-01-01T00:00:02Z"])
+
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.map { |r| r.body.string_value }).to contain_exactly("first", "second")
+        first_attrs = log_records.find { |r| r.body.string_value == "first" }.attributes.to_h do |kv|
+          val = kv.value.value == :array_value ? kv.value.array_value.values.map(&:string_value) : kv.value.string_value
+          [kv.key, val]
+        end
+        expect(first_attrs).to eq("arr" => ["1", (1 << 63).to_s], "after" => "kept")
+
+        metrics = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).flat_map(&:metrics)
+        expect(metrics.map(&:name)).to include("c_sum_overflow", "c_direct_overflow", "g_overflow", "c_fields", "c_healthy")
+      ensure
+        OpenTelemetry.error_handler = previous_handler
+        receiver.stop
+      end
+    end
   end
 end

@@ -838,6 +838,20 @@ RSpec.describe "Sensitivity classification on every signal" do
         expect(Libo11y::Internal::PII.token("k" * 32, iso_val)).to start_with("hmac-sha256:")
       end
     end
+
+    it "freezes captured composites handed to attr_replacer so parent callbacks cannot mutate child hashes in place" do
+      frozen_flags = []
+      replacer = lambda do |_groups, key, value|
+        frozen_flags << [key, value.frozen?] if value.is_a?(Hash)
+        [key, value]
+      end
+
+      Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
+        rec.telemetry.logger.info("freeze", { "parent" => { "child" => { "ok" => "1" } } })
+        expect(frozen_flags).to eq([["parent", true], ["child", true]])
+        expect(rec.logs.last.attributes).to eq("parent.child.ok" => "1")
+      end
+    end
   end
 end
 

@@ -134,7 +134,7 @@ RSpec.describe "Propagation beyond a request" do
     end
 
     it "drops a member whose value or properties are not W3C baggage" do
-      expect(with_baggage("a=1;ttl=5;secure,b=2;bad prop,c=3;=x,d=%zz,e=5")).to eq("a=1;ttl=5;secure,e=5")
+      expect(with_baggage("a=1;ttl=5;secure,b=2;bad prop,c=3;bad=a b,=x,d=%zz,e=5")).to eq("a=1;ttl=5;secure,e=5")
     end
   end
 
@@ -432,6 +432,13 @@ RSpec.describe "Propagation beyond a request" do
       expanding_rt = Libo11y::Detached::Carrier.unmarshal_text(expanding.marshal_text)
       expect(expanding_rt.baggage).to eq("")
       expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(expanding))).to eq({})
+
+      empty_prop = Libo11y::Detached::Carrier.new(traceparent, "", "a=1;;flag;,b=2")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(empty_prop.marshal_text).baggage).to eq("a=1;;flag;,b=2")
+      expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(empty_prop))).to eq("a" => "1", "b" => "2")
+
+      empty_prop_filtered = Libo11y::Detached::Carrier.new(traceparent, "", "k=v;;p,=bad")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(empty_prop_filtered.marshal_text).baggage).to eq("k=v;;p")
     end
 
     it "does not fail a request, an outbound call or the handle's own inject and extract" do

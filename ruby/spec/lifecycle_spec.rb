@@ -899,13 +899,25 @@ RSpec.describe "Telemetry lifecycle" do
       expect(duck_reader.shutdowns).to eq(1)
     end
 
-    it "retains reader ownership when late add_metric_reader raises after the SDK already appended the reader" do
-      flaky_reader = Class.new do
+    it "rolls back or retains reader ownership cleanly on failed late add_metric_reader and attaches pre-existing instruments on retry" do
+      transient_reader = Class.new do
         attr_reader :shutdowns
 
-        def initialize = @shutdowns = 0
-        def metric_store = raise("boom")
-        def collect = []
+        def initialize
+          @shutdowns = 0
+          @failed_once = false
+          @store = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+        end
+
+        def metric_store
+          unless @failed_once
+            @failed_once = true
+            raise "transient boom"
+          end
+          @store
+        end
+
+        def collect = @store.collect
         def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
 
         def shutdown(**)
@@ -914,21 +926,66 @@ RSpec.describe "Telemetry lifecycle" do
         end
       end.new
 
+      mid_loop_store = Class.new(OpenTelemetry::SDK::Metrics::State::MetricStore) do
+        def initialize
+          super
+          @failed_once = false
+        end
+
+        def add_metric_stream(stream)
+          unless @failed_once
+            @failed_once = true
+            raise "mid-loop boom"
+          end
+          super
+        end
+      end.new
+      mid_loop_reader = Class.new do
+        attr_reader :shutdowns, :metric_store
+
+        def initialize(store)
+          @shutdowns = 0
+          @metric_store = store
+        end
+
+        def collect = @metric_store.collect
+        def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+
+        def shutdown(**)
+          @shutdowns += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new(mid_loop_store)
+
       handle = Libo11y.init(
         service_name: "s", environment: "test", env: Libo11y::HERMETIC,
         console_enabled: false, runtime_metrics: false
       )
       plain_mp = OpenTelemetry::SDK::Metrics::MeterProvider.new
       begin
-        handle.meter("m").create_counter("c")
-        expect { handle.meter_provider.add_metric_reader(flaky_reader) }.to raise_error(RuntimeError, "boom")
-        expect { plain_mp.add_metric_reader(flaky_reader) }.to raise_error(ArgumentError, /more than one MeterProvider/)
+        before_counter = handle.meter("m").create_counter("before_attach")
+        before_counter.add(1)
+
+        expect { handle.meter_provider.add_metric_reader(transient_reader) }.to raise_error(RuntimeError, "transient boom")
+        expect { handle.meter_provider.add_metric_reader(transient_reader) }.not_to raise_error
+        after_counter = handle.meter("m").create_counter("after_attach")
+        after_counter.add(2)
+        before_counter.add(3)
+        expect(transient_reader.collect.map(&:name)).to include("before_attach", "after_attach")
+
+        expect { handle.meter_provider.add_metric_reader(mid_loop_reader) }.to raise_error(RuntimeError, "mid-loop boom")
+        expect { plain_mp.add_metric_reader(mid_loop_reader) }.to raise_error(ArgumentError, /more than one MeterProvider/)
+        expect { handle.meter_provider.add_metric_reader(mid_loop_reader) }.not_to raise_error
+        before_counter.add(4)
+        after_counter.add(5)
+        expect(mid_loop_reader.collect.map(&:name)).to include("before_attach", "after_attach")
+
         plain_mp.shutdown
-        expect(flaky_reader.shutdowns).to eq(0)
+        expect([transient_reader.shutdowns, mid_loop_reader.shutdowns]).to eq([0, 0])
       ensure
         handle.shutdown
       end
-      expect(flaky_reader.shutdowns).to eq(1)
+      expect([transient_reader.shutdowns, mid_loop_reader.shutdowns]).to eq([1, 1])
     end
 
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
