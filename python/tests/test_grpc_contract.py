@@ -1252,3 +1252,73 @@ def test_sync_grpc_throwing_propagator_inject_does_not_abort_or_leak_span(
         assert len(reported) == 1
         assert "RuntimeError" in str(reported[0])
         assert "secret-propagator-failure" not in str(reported[0])
+
+
+def test_grpc_server_system_exit_exports_span_and_duration() -> None:
+    from types import SimpleNamespace
+
+    from libo11y import grpc as o11y_grpc_mod
+
+    with start_recorder(service_name="grpc-sysexit") as rec:
+        ic = o11y_grpc_mod.server_interceptor(telemetry=rec.telemetry)
+
+        def _boom(_req: object, _ctx: object) -> object:
+            raise SystemExit(1)
+
+        raw_handler: grpc.RpcMethodHandler[Any, Any] = grpc.unary_unary_rpc_method_handler(_boom)
+
+        def _cont(_details: grpc.HandlerCallDetails) -> grpc.RpcMethodHandler[Any, Any]:
+            return raw_handler
+
+        details = SimpleNamespace(method=UNARY, invocation_metadata=())
+        wrapped = ic.intercept_service(_cont, cast(Any, details))
+        assert wrapped is not None and wrapped.unary_unary is not None
+
+        with pytest.raises(SystemExit):
+            wrapped.unary_unary(b"x", cast(Any, SimpleNamespace()))
+
+        server = _one(rec, SpanKind.SERVER, UNARY)
+        assert server.status.status_code is StatusCode.ERROR
+        assert _attr(server, "rpc.response.status_code") == "UNKNOWN"
+        assert _attr(server, "error.type") == "UNKNOWN"
+        assert [e.name for e in server.events] == ["exception"]
+        pts = rec.metric_points("rpc.server.call.duration")
+        assert sum(p["count"] for p in pts) == 1
+
+
+def test_grpc_client_clears_stale_baggage_when_egress_filter_rejects_all_keys() -> None:
+    from opentelemetry import baggage, context
+
+    from libo11y import grpc as o11y_grpc_mod
+
+    def _allow_only_allowed(key: str) -> bool:
+        return key == "allowed"
+
+    tok = context.attach(baggage.set_baggage("blocked", "secret-val"))
+    try:
+        with start_recorder(
+            service_name="grpc-egress-clear",
+            baggage_egress_allow=_allow_only_allowed,
+        ) as rec:
+            starter = o11y_grpc_mod._ClientStarter(  # pyright: ignore[reportPrivateUsage]
+                rec.telemetry,
+                ignore_health_checks=False,
+                filt=None,
+                server_address=None,
+                server_port=None,
+            )
+            rpc = starter.start(UNARY)
+            assert rpc is not None
+            try:
+                merged = starter.inject([("baggage", "stale=1"), ("x-keep", "ok")], rpc)
+            finally:
+                rpc.finish(
+                    o11y_grpc_mod._Outcome(grpc.StatusCode.OK)  # pyright: ignore[reportPrivateUsage]
+                )
+            assert merged is not None
+            keys = [k.lower() for k, _ in merged]
+            assert "baggage" not in keys
+            assert ("x-keep", "ok") in merged
+            assert "traceparent" in keys
+    finally:
+        context.detach(tok)

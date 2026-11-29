@@ -337,3 +337,193 @@ def test_public_add_span_processor_enforces_policy_with_single_violation_count()
         assert "http.request.header.authorization" not in (
             extra_exp2.get_finished_spans()[0].attributes or {}
         )
+
+
+def test_processor_dispatch_rechecks_shutdown_and_isolates_callback_exceptions() -> None:
+    from typing import Any
+
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    from libo11y._internal.logs_bridge import LogRecordProcessor, ReadWriteLogRecord
+
+    # 1. Span processor 1 calling shutdown() in on_start stops processor 2 post-shutdown.
+    events: list[str] = []
+
+    class _ShutdownOnStartSP(SpanProcessor):
+        def __init__(self, shutdown_fn: Any) -> None:
+            self._shutdown_fn = shutdown_fn
+
+        def on_start(self, span: Span, parent_context: Any = None) -> None:
+            del span, parent_context
+            events.append("sp1.on_start")
+            self._shutdown_fn()
+
+        def on_end(self, span: ReadableSpan) -> None:
+            del span
+
+        def shutdown(self) -> None:
+            events.append("sp1.shutdown")
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            return True
+
+    class _RecordingSP(SpanProcessor):
+        def __init__(self, label: str) -> None:
+            self._label = label
+
+        def on_start(self, span: Span, parent_context: Any = None) -> None:
+            del span, parent_context
+            events.append(f"{self._label}.on_start")
+
+        def on_end(self, span: ReadableSpan) -> None:
+            del span
+            events.append(f"{self._label}.on_end")
+
+        def shutdown(self) -> None:
+            events.append(f"{self._label}.shutdown")
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            events.append(f"{self._label}.force_flush")
+            return True
+
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="sp-shutdown-recheck",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+    ) as tel:
+        tel.tracer_provider.add_span_processor(_ShutdownOnStartSP(tel.tracer_provider.shutdown))
+        tel.tracer_provider.add_span_processor(_RecordingSP("sp2"))
+        tracer = tel.tracer_provider.get_tracer("test")
+        with tracer.start_as_current_span("op"):
+            pass
+    assert "sp2.on_start" not in events
+    assert "sp2.on_end" not in events
+    assert "sp2.shutdown" in events
+
+    # 2. Span processor raising in on_start/on_end/force_flush reports error and does not skip sp2.
+    events.clear()
+    reported: list[Exception] = []
+
+    class _BoomSP(SpanProcessor):
+        def on_start(self, span: Span, parent_context: Any = None) -> None:
+            del span, parent_context
+            raise ValueError("boom-start")
+
+        def on_end(self, span: ReadableSpan) -> None:
+            del span
+            raise ValueError("boom-end")
+
+        def shutdown(self) -> None:
+            pass
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            raise ValueError("boom-flush")
+
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="sp-isolate",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        error_handler=reported.append,
+    ) as tel:
+        tel.tracer_provider.add_span_processor(_BoomSP())
+        tel.tracer_provider.add_span_processor(_RecordingSP("sp2"))
+        tracer = tel.tracer_provider.get_tracer("test")
+        with tracer.start_as_current_span("op"):
+            pass
+        assert not tel.tracer_provider.force_flush()
+    assert events == ["sp2.on_start", "sp2.on_end", "sp2.force_flush", "sp2.shutdown"]
+    assert len(reported) >= 3
+
+    # 3. Log processor shutdown recheck and exception isolation across enabled/on_emit/force_flush.
+    log_events: list[str] = []
+    log_reported: list[Exception] = []
+
+    class _BoomLP(LogRecordProcessor):
+        def enabled(self, **kwargs: Any) -> bool:
+            del kwargs
+            raise ValueError("boom-enabled")
+
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            del log_record
+            raise ValueError("boom-emit")
+
+        def shutdown(self) -> None:
+            pass
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            raise ValueError("boom-log-flush")
+
+    class _ShutdownOnEmitLP(LogRecordProcessor):
+        def __init__(self, shutdown_fn: Any) -> None:
+            self._shutdown_fn = shutdown_fn
+
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            del log_record
+            log_events.append("lp1.on_emit")
+            self._shutdown_fn()
+
+        def shutdown(self) -> None:
+            log_events.append("lp1.shutdown")
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            return True
+
+    class _RecordingLP(LogRecordProcessor):
+        def enabled(self, **kwargs: Any) -> bool:
+            del kwargs
+            log_events.append("lp2.enabled")
+            return True
+
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            del log_record
+            log_events.append("lp2.on_emit")
+
+        def shutdown(self) -> None:
+            log_events.append("lp2.shutdown")
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            log_events.append("lp2.force_flush")
+            return True
+
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="lp-isolate",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        error_handler=log_reported.append,
+    ) as tel:
+        lp = tel.logger_provider
+        lp.add_log_record_processor(_BoomLP())
+        lp.add_log_record_processor(_RecordingLP())
+        otel_logger = lp.get_logger("test")
+        otel_logger.emit(body="hello")
+        assert not lp.force_flush()
+    assert "lp2.on_emit" in log_events
+    assert "lp2.force_flush" in log_events
+    assert len(log_reported) >= 2
+
+    log_events.clear()
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="lp-shutdown-recheck",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+    ) as tel:
+        lp = tel.logger_provider
+        lp.add_log_record_processor(_ShutdownOnEmitLP(lp.shutdown))
+        lp.add_log_record_processor(_RecordingLP())
+        lp.get_logger("test").emit(body="hello")
+    assert "lp2.on_emit" not in log_events
+    assert "lp2.shutdown" in log_events

@@ -18,9 +18,11 @@ adhere to [Semantic Versioning](https://semver.org/).
   member visits and `LogValuer` resolutions during flattening so repeated
   references to wide inline groups stay within the 2,048-node budget.
 - Rebuilt maps with colliding rendered keys (such as multiple `math.NaN()`
-  keys) now resolve deterministically across log sinks, and `redact.Struct`
-  breaks equal key-text and type-name ties by the rendered protected value
-  so both output and `PIIHash` tokens are deterministic.
+  keys) now resolve deterministically across log sinks (omitting keys whose
+  bounded comparison ties on truncated or non-equivalent values), and
+  `redact.Struct` breaks equal key-text and type-name ties with a recursive
+  type-aware ordering key over the protected value so both output and
+  `PIIHash` tokens are deterministic.
 - Metric view evaluation is now memoized per instrument across wrapped user
   views and the catch-all default view so a stateful custom view cannot cause
   the SDK to install an unprotected implicit default stream.

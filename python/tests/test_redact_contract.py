@@ -869,3 +869,292 @@ attributes:
         masked_demo = cast(dict[str, Any], (logs[2].log_record.attributes or {})["demo"])
         assert masked_demo == {"billing": {"0": {"key": "XXXX", "value": "XX"}}}
         assert "demo-masked-secret" not in str(masked_demo)
+
+
+def test_positional_map_hides_raw_keys_from_replacer_and_pickle_and_honors_mutations(
+    tmp_path: Any,
+) -> None:
+    import copy
+    import pickle
+
+    from libo11y._internal.policy import SensitivityPolicy, load_app_registries
+    from libo11y.options import PIIMode
+
+    reg_file = tmp_path / "app-registry.yaml"
+    reg_file.write_text(
+        """schema: libo11y.app-registry/v1
+namespace: demo
+attributes:
+  demo.secrets.billing_key.token:
+    type: string
+    sensitivity: secret
+    cardinality: unbounded
+""",
+        encoding="utf-8",
+    )
+
+    @redacted
+    @dataclasses.dataclass
+    class _MaskedHolder:
+        secrets: Annotated[dict[str, dict[str, str]], MASK]
+
+    inst = _MaskedHolder(
+        secrets={
+            "alice@example.com": {"note": "ok"},
+            "billing_key": {"token": "raw-tok", "note": "keep"},
+        }
+    )
+
+    # 1. Public render_redacted() and to_redacted_dict() return plain dicts with zero raw keys
+    # surviving pickle or copy.deepcopy.
+    rendered: Any = render_redacted(inst)
+    assert type(rendered) is dict
+    rendered_dict = to_redacted_dict(inst)
+    assert type(rendered_dict["secrets"]) is dict
+    assert b"alice@example.com" not in pickle.dumps(rendered)
+    assert b"alice@example.com" not in pickle.dumps(copy.deepcopy(rendered_dict))
+    assert b"billing_key" not in pickle.dumps(rendered)
+
+    # 2. attr_replacer never sees raw MASK keys either as k or in nested groups, while
+    # SensitivityPolicy still drops the secret nested field on its real dotted path.
+    seen: list[tuple[tuple[str, ...], str, Any]] = []
+    policy = SensitivityPolicy(pii_mode=PIIMode.DROP, app_classes=load_app_registries(reg_file))
+
+    def _recording_replacer(groups: tuple[str, ...], k: str, v: Any) -> tuple[str, Any]:
+        seen.append((groups, k, v))
+        return (k, v)
+
+    classified = policy.classify_log_attributes({"demo": inst}, replacer=_recording_replacer)
+    for groups, k, _v in seen:
+        assert "alice@example.com" not in groups
+        assert "billing_key" not in groups
+        assert k not in {"alice@example.com", "billing_key"}
+    demo_out = cast(dict[str, Any], classified["demo"])
+    assert demo_out == {
+        "secrets": {
+            "0": {
+                "key": "X" * len("alice@example.com"),
+                "value": {"0": {"key": "XXXX", "value": "XX"}},
+            },
+            "1": {
+                "key": "X" * len("billing_key"),
+                "value": {"0": {"key": "XXXX", "value": "XXXX"}},
+            },
+        }
+    }
+
+    # 3. Clearing a nested positional map in place inside attr_replacer removes its entries.
+    def _clearing_replacer(groups: tuple[str, ...], k: str, v: Any) -> tuple[str, Any]:
+        del groups
+        v_out: Any = v
+        if k == "secrets" and isinstance(v, dict):
+            cast(dict[str, Any], v).clear()
+        return (k, v_out)
+
+    cleared = policy.classify_log_attributes({"demo": inst}, replacer=_clearing_replacer)
+    assert cleared == {"demo": {"secrets": {}}}
+
+    # 4. Renaming a non-masked colliding positional key updates the emitted "key" field.
+    class _CollidingKey:
+        def __str__(self) -> str:
+            return "dup"
+
+    @redacted
+    @dataclasses.dataclass
+    class _CollidingHolder:
+        items: dict[object, str]
+
+    def _renaming_replacer(groups: tuple[str, ...], k: str, v: Any) -> tuple[str, Any]:
+        del groups
+        if k == "dup":
+            return ("renamed", v)
+        return (k, v)
+
+    colliding = _CollidingHolder(items={_CollidingKey(): "v1", "dup": "v2"})
+    renamed = policy.classify_log_attributes({"holder": colliding}, replacer=_renaming_replacer)
+    assert renamed == {
+        "holder": {
+            "items": {
+                "0": {"key": "renamed", "value": "v2"},
+                "1": {"key": "renamed", "value": "v1"},
+            }
+        }
+    }
+
+
+def test_redacted_diamond_generic_base_and_local_undecorated_base() -> None:
+    import sys
+    import types
+    from typing import Generic, TypeVar
+
+    # 1. Diamond inheritance: Child(Left, Right) selects Root's SECRET Field, not Right's str.
+    @redacted
+    @dataclasses.dataclass
+    class _Root:
+        token: Annotated[str, SECRET]
+
+    @dataclasses.dataclass
+    class _Left(_Root):
+        pass
+
+    @redacted
+    @dataclasses.dataclass
+    class _Right(_Root):
+        token: str
+
+    @redacted
+    @dataclasses.dataclass
+    class _DiamondChild(_Left, _Right):
+        pass
+
+    diamond = _DiamondChild(token="diamond-secret")
+    assert to_redacted_dict(diamond) == {"token": REDACTED}
+    assert "diamond-secret" not in repr(diamond)
+
+    # 2. Generic bases (PEP 695 decorated, PEP 695 plain, multi-level, and classic Generic[T]).
+    @redacted
+    @dataclasses.dataclass
+    class _RedactedGenericBase[T]:
+        value: T
+
+    @redacted
+    @dataclasses.dataclass
+    class _RedactedGenericChild(_RedactedGenericBase[Annotated[str, SECRET]]):
+        pass
+
+    @dataclasses.dataclass
+    class _PlainGenericBase[T]:
+        value: T
+
+    @dataclasses.dataclass
+    class _MidGeneric[U](_PlainGenericBase[list[U]]):
+        pass
+
+    @redacted
+    @dataclasses.dataclass
+    class _DeepGenericChild(_MidGeneric[Annotated[str, SECRET]]):
+        pass
+
+    TClassic = TypeVar("TClassic")
+
+    @dataclasses.dataclass
+    class _ClassicGenericBase(Generic[TClassic]):
+        value: TClassic
+
+    @redacted
+    @dataclasses.dataclass
+    class _ClassicGenericChild(_ClassicGenericBase[Annotated[str, SECRET]]):
+        pass
+
+    assert to_redacted_dict(_RedactedGenericChild(value="g1")) == {"value": REDACTED}
+    assert to_redacted_dict(_DeepGenericChild(value=["g2"])) == {"value": REDACTED}
+    assert to_redacted_dict(_ClassicGenericChild(value="g3")) == {"value": REDACTED}
+
+    # 3. Undecorated function-local base under `from __future__ import annotations`.
+    mod_name = "_test_r7_local_base_postponed"
+    mod = types.ModuleType(mod_name)
+    sys.modules[mod_name] = mod
+    try:
+        exec(
+            """from __future__ import annotations
+from dataclasses import dataclass
+from typing import Annotated
+from libo11y.redact import SECRET, redacted
+
+def make_hierarchy():
+    LocalSecret = Annotated[str, SECRET]
+
+    @dataclass
+    class Base:
+        token: LocalSecret
+
+    @redacted
+    @dataclass
+    class Child(Base):
+        other: str = ""
+
+    return Child
+""",
+            mod.__dict__,
+        )
+        child_cls = mod.__dict__["make_hierarchy"]()
+        inst = child_cls(token="local-base-secret", other="ok")
+        assert to_redacted_dict(inst) == {"token": REDACTED, "other": "ok"}
+        assert "local-base-secret" not in str(inst)
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_redacted_recursive_generic_container_alias_and_pep696_reentry_defaults() -> None:
+    import sys
+    import types
+
+    # 1. Guarded recursive generic container alias resolves; unguarded Id[Loop] raises TypeError.
+    type _Box[T] = list[T]  # pyright: ignore[reportGeneralTypeIssues]
+    type _BoxTree = str | _Box[_BoxTree]  # pyright: ignore[reportGeneralTypeIssues]
+    type _SecretBoxTree = Annotated[str, SECRET] | _Box[_SecretBoxTree]  # pyright: ignore[reportGeneralTypeIssues]
+    type _Id[T] = T  # pyright: ignore[reportGeneralTypeIssues]
+    type _IdLoop = _Id[_IdLoop]  # pyright: ignore[reportGeneralTypeIssues]
+
+    @redacted
+    @dataclasses.dataclass
+    class _BoxHolder:
+        tree: _BoxTree
+        secret_tree: _SecretBoxTree
+
+    bh = _BoxHolder(tree=["ok", ["nested"]], secret_tree=["raw-secret"])
+    assert to_redacted_dict(bh) == {"tree": ["ok", ["nested"]], "secret_tree": REDACTED}
+
+    with pytest.raises(TypeError, match="cyclic type alias"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _BadIdLoop:
+            x: _IdLoop
+
+        del _BadIdLoop
+
+    # 2. On CPython 3.13+: re-entering a recursive alias evaluates omitted PEP 696 defaults,
+    # and unresolvable PEP 696 defaults raise TypeError rather than NameError.
+    if sys.version_info >= (3, 13):
+        mod_name = "_test_r7_pep696_reentry"
+        mod = types.ModuleType(mod_name)
+        sys.modules[mod_name] = mod
+        try:
+            exec(
+                """from dataclasses import dataclass
+from typing import Annotated
+from libo11y.redact import SECRET, redacted
+
+type RecWithDefault[T = Annotated[str, SECRET]] = list[RecWithDefault] | T
+type RecSelfDefault[T = RecSelfDefault] = list[RecSelfDefault] | T
+type BadUndefinedDefault[T = TotallyUndefinedDefaultName] = T
+
+@redacted
+@dataclass
+class AppliedRec:
+    v: RecWithDefault[int]
+
+@redacted
+@dataclass
+class AppliedSelfDefault:
+    v: RecSelfDefault[int]
+""",
+                mod.__dict__,
+            )
+            assert to_redacted_dict(mod.__dict__["AppliedRec"](v=[["leaked-secret"]])) == {
+                "v": REDACTED
+            }
+            assert to_redacted_dict(mod.__dict__["AppliedSelfDefault"](v=42)) == {"v": 42}
+
+            with pytest.raises(TypeError, match="cannot resolve default"):
+                exec(
+                    """@redacted
+@dataclass
+class UsesBadDefault:
+    x: BadUndefinedDefault
+""",
+                    mod.__dict__,
+                )
+        finally:
+            sys.modules.pop(mod_name, None)

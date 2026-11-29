@@ -112,7 +112,9 @@ Reworks `libo11y-spring-boot-starter` to extend Spring Boot 4.2+'s `spring-boot-
 - `O11yObservationHandler`, `O11yMicrometerTracing` and `O11yAutoConfiguration` guard `OtelSpan.toOtel` with `instanceof OtelSpan`, so non-OTel Micrometer tracers (such as `Tracer.NOOP`) do not throw `ClassCastException` on observation stop.
 - `libo11y registry check` catches `InvalidPathException` on malformed path arguments and exits with status 2 instead of an uncaught exception.
 - `O11yRecorder.forceFlush()` captures metrics and exemplars before a best-effort `telemetry.forceFlush(FLUSH_TIMEOUT)`, `assertConforms()` runs all signal flushes concurrently under one deadline while reporting flush and batch export failures and retains delta metric batches across recorder-driven collections without counting cumulative points twice, and `topLevelJsonStrings` requires complete valid RFC 8259 JSON objects with ASCII hex escapes and unique top-level correlation keys.
-- `scripts/java-release-check.sh` checks `find`'s exit status before reading the staged-artifact inventory, compares staged artifacts with `cmp -s` so comparison errors fail closed, and verifies both Maven 3.9 and Maven 3.10 `_remote.repositories` origin markers.
+- `scripts/java-release-check.sh` checks `find`'s exit status before reading the staged-artifact inventory, compares staged artifacts with `cmp -s` so comparison errors fail closed, verifies both Maven 3.9 and Maven 3.10 `_remote.repositories` origin markers, and hardens release artifact signing.
+- `YamlV3Parser` and `AppRegistryValidator` decode YAML merge keys iteratively, `SqlSanitizer` aligns Unicode folding, and `O11yEnvParser` aligns env parsing.
+- `LogAttributeClassifier` and `ClassifiedLogRecord` hash raw PII before applying log length limits, bound `Value`/`BYTES` length limiting, and restore depth-before-budget traversal order.
 
 ### Deprecated
 

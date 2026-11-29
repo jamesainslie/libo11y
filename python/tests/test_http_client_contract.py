@@ -1007,7 +1007,7 @@ def test_httpx_redirect_strips_cross_mount_undeclared_and_filtered_hop_headers()
         assert "baggage" not in seen_filtered
 
 
-async def test_httpx_and_requests_omit_default_ports_and_emit_go_metric_attributes(
+async def test_httpx_and_requests_emit_default_ports_and_metric_attributes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import io
@@ -1017,23 +1017,21 @@ async def test_httpx_and_requests_omit_default_ports_and_emit_go_metric_attribut
     seen = _Seen()
     with start_recorder() as rec:
         with _sync_client(rec, seen) as client:
-            client.get("http://api.local:80/a")
-            client.get("https://api.local:443/b")
+            client.get("http://api.local/a")
+            client.get("https://api.local/b")
             client.get("http://api.local:8080/c")
         spans = [_attrs(s) for s in _client_spans(rec)]
         pts = rec.metric_points("http.client.request.duration")
 
-    assert spans[0]["server.address"] == "api.local"
-    assert "server.port" not in spans[0]
-    assert spans[1]["server.address"] == "api.local"
-    assert "server.port" not in spans[1]
+    assert (spans[0]["server.address"], spans[0]["server.port"]) == ("api.local", 80)
+    assert (spans[1]["server.address"], spans[1]["server.port"]) == ("api.local", 443)
     assert (spans[2]["server.address"], spans[2]["server.port"]) == ("api.local", 8080)
     by_scheme_port = {
         (p["attributes"].get("url.scheme"), p["attributes"].get("server.port")): p["attributes"]
         for p in pts
     }
-    assert ("http", None) in by_scheme_port
-    assert ("https", None) in by_scheme_port
+    assert ("http", 80) in by_scheme_port
+    assert ("https", 443) in by_scheme_port
     assert ("http", 8080) in by_scheme_port
     for mattrs in by_scheme_port.values():
         assert mattrs["network.protocol.name"] == "http"
@@ -1061,25 +1059,23 @@ async def test_httpx_and_requests_omit_default_ports_and_emit_go_metric_attribut
         sess = requests.Session()
         o11y_requests.mount(sess, telemetry=rec.telemetry)
         try:
-            sess.get("http://api.local:80/a")
-            sess.get("https://api.local:443/b")
+            sess.get("http://api.local/a")
+            sess.get("https://api.local/b")
             sess.get("http://api.local:8080/c")
         finally:
             sess.close()
         rspans = [_attrs(s) for s in _client_spans(rec)]
         rpts = rec.metric_points("http.client.request.duration")
 
-    assert rspans[0]["server.address"] == "api.local"
-    assert "server.port" not in rspans[0]
-    assert rspans[1]["server.address"] == "api.local"
-    assert "server.port" not in rspans[1]
+    assert (rspans[0]["server.address"], rspans[0]["server.port"]) == ("api.local", 80)
+    assert (rspans[1]["server.address"], rspans[1]["server.port"]) == ("api.local", 443)
     assert (rspans[2]["server.address"], rspans[2]["server.port"]) == ("api.local", 8080)
     r_by_key = {
         (p["attributes"].get("url.scheme"), p["attributes"].get("server.port")): p["attributes"]
         for p in rpts
     }
-    assert ("http", None) in r_by_key
-    assert ("https", None) in r_by_key
+    assert ("http", 80) in r_by_key
+    assert ("https", 443) in r_by_key
     assert ("http", 8080) in r_by_key
     for mattrs in r_by_key.values():
         assert mattrs["network.protocol.name"] == "http"
@@ -1624,3 +1620,225 @@ def test_requests_redirect_normalization_and_same_origin_uninstrumented_relay() 
         s2.server_close()
         t1.join(timeout=2.0)
         t2.join(timeout=2.0)
+
+
+def test_http_clients_restore_headers_on_reused_request_and_preserve_repeated_httpx_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    import requests.adapters
+    from opentelemetry import baggage, context
+
+    tok = context.attach(baggage.set_baggage("tenant", "acme"))
+    try:
+        with start_recorder() as rec:
+            # 1. httpx: reused Request across allowed 200, error, and denied send never leaks
+            # stale headers; repeated caller baggage headers stay distinct after restore.
+            httpx_seen: list[dict[str, str]] = []
+            allow_flag = True
+            fail_once = False
+
+            def _httpx_handler(req: httpx.Request) -> httpx.Response:
+                httpx_seen.append({k.lower(): v for k, v in req.headers.items()})
+                if fail_once:
+                    raise httpx.ConnectError("boom", request=req)
+                return httpx.Response(200, text="ok")
+
+            transport = o11y_httpx.SyncTransport(
+                httpx.MockTransport(_httpx_handler),
+                telemetry=rec.telemetry,
+                propagate_fn=lambda _url: allow_flag,
+            )
+            with httpx.Client(transport=transport) as client:
+                req = client.build_request(
+                    "GET",
+                    "https://api.local/reused",
+                    headers=[("baggage", "a=1"), ("baggage", "b=2")],
+                )
+                r1 = client.send(req)
+                assert r1.status_code == 200
+                baggage_pairs = [
+                    (k.lower(), v) for k, v in req.headers.multi_items() if k.lower() == "baggage"
+                ]
+                assert baggage_pairs == [("baggage", "a=1"), ("baggage", "b=2")]
+                assert "traceparent" not in req.headers
+
+                fail_once = True
+                with pytest.raises(httpx.ConnectError):
+                    client.send(req)
+                assert "traceparent" not in req.headers
+
+                fail_once = False
+                allow_flag = False
+                r2 = client.send(req)
+                assert r2.status_code == 200
+                assert "traceparent" in httpx_seen[0]
+                assert "traceparent" not in httpx_seen[2]
+
+            # 2. requests: reused PreparedRequest across allowed 200, error, and denied send.
+            req_seen: list[dict[str, str]] = []
+            req_allow = True
+            req_fail = False
+
+            class _FakeRaw(io.BytesIO):
+                version = 11
+
+            def fake_send(
+                self: Any,
+                request: requests.PreparedRequest,
+                *args: Any,
+                **kwargs: Any,
+            ) -> requests.Response:
+                del self, args, kwargs
+                req_seen.append({k.lower(): str(v) for k, v in request.headers.items()})
+                if req_fail:
+                    raise requests.ConnectionError("boom")
+                resp = requests.Response()
+                resp.request = request
+                resp.url = request.url or ""
+                resp.status_code = 200
+                resp.raw = _FakeRaw(b"ok")
+                return resp
+
+            monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+            sess = requests.Session()
+            o11y_requests.mount(
+                sess,
+                telemetry=rec.telemetry,
+                propagate_fn=lambda _url: req_allow,
+            )
+            try:
+                prep = sess.prepare_request(requests.Request("GET", "https://api.local/reused"))
+                assert sess.send(prep).status_code == 200
+                assert "traceparent" not in prep.headers
+
+                req_fail = True
+                with pytest.raises(requests.ConnectionError):
+                    sess.send(prep)
+                assert "traceparent" not in prep.headers
+
+                req_fail = False
+                req_allow = False
+                assert sess.send(prep).status_code == 200
+            finally:
+                sess.close()
+
+            assert "traceparent" in req_seen[0]
+            assert "baggage" in req_seen[0]
+            assert "traceparent" not in req_seen[2]
+            assert "baggage" not in req_seen[2]
+    finally:
+        context.detach(tok)
+
+
+def test_requests_redirect_provenance_survives_many_chains_without_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    import requests.adapters
+    from opentelemetry import baggage, context
+
+    class _FakeRaw(io.BytesIO):
+        version = 11
+
+    seen_other: list[dict[str, str]] = []
+
+    def fake_send(
+        self: Any,
+        request: requests.PreparedRequest,
+        *args: Any,
+        **kwargs: Any,
+    ) -> requests.Response:
+        del self, args, kwargs
+        url = request.url or ""
+        resp = requests.Response()
+        resp.request = request
+        resp.url = url
+        if "start" in url:
+            resp.status_code = 302
+            resp.headers["Location"] = "https://other.example/final"
+            resp.raw = _FakeRaw(b"")
+        else:
+            seen_other.append({k.lower(): str(v) for k, v in request.headers.items()})
+            resp.status_code = 200
+            resp.raw = _FakeRaw(b"ok")
+        return resp
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    tok = context.attach(baggage.set_baggage("tenant", "acme"))
+    try:
+        with start_recorder() as rec:
+            sess = requests.Session()
+            o11y_requests.mount(sess, telemetry=rec.telemetry)
+            try:
+                saved = sess.get("https://origin.example/start-0", allow_redirects=False)
+                assert saved.next is not None
+                # Perform more than 1,024 intervening redirects to prove no bounded cache eviction.
+                for i in range(1100):
+                    sess.get(f"https://origin.example/start-{i + 1}", allow_redirects=False)
+                follow = sess.send(saved.next)
+                assert follow.status_code == 200
+            finally:
+                sess.close()
+
+            assert len(seen_other) == 1
+            assert "traceparent" not in seen_other[0]
+            assert "baggage" not in seen_other[0]
+    finally:
+        context.detach(tok)
+
+
+def test_httpx_sync_and_async_stream_close_error_marks_span_error() -> None:
+    import asyncio
+
+    class _BadCloseSyncStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"chunk1"
+            yield b"chunk2"
+
+        def close(self) -> None:
+            raise OSError("sync close failed")
+
+    class _BadCloseAsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"chunk1"
+            yield b"chunk2"
+
+        async def aclose(self) -> None:
+            raise OSError("async close failed")
+
+    with start_recorder() as rec:
+        sync_transport = o11y_httpx.SyncTransport(
+            httpx.MockTransport(lambda _req: httpx.Response(200, stream=_BadCloseSyncStream())),
+            telemetry=rec.telemetry,
+        )
+        with (
+            httpx.Client(transport=sync_transport) as client,
+            pytest.raises(OSError, match="sync close failed"),
+            client.stream("GET", "https://api.local/sync-close") as resp,
+        ):
+            next(resp.iter_raw())
+
+        async def _run_async() -> None:
+            async_transport = o11y_httpx.AsyncTransport(
+                httpx.MockTransport(
+                    lambda _req: httpx.Response(200, stream=_BadCloseAsyncStream())
+                ),
+                telemetry=rec.telemetry,
+            )
+            async with httpx.AsyncClient(transport=async_transport) as aclient:
+                with pytest.raises(OSError, match="async close failed"):
+                    async with aclient.stream("GET", "https://api.local/async-close") as resp:
+                        await anext(resp.aiter_raw())
+
+        asyncio.run(_run_async())
+
+        spans = _client_spans(rec)
+        assert len(spans) == 2
+        for span in spans:
+            assert span.status.status_code == StatusCode.ERROR
+            assert _attrs(span)["error.type"] == "OSError"
+            assert _attrs(span)["http.response.status_code"] == 200
+            assert _exception_events(span) == ["exception"]

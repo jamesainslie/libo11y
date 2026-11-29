@@ -382,13 +382,13 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 /// The operation is the upper-cased first token when it is a known SQL
 /// operation keyword (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, etc.). A
 /// statement starting with `WITH` returns an empty [`Summary`]. The collection
-/// is the single table named after `FROM`, `JOIN`, `INTO`, `UPDATE`, or
-/// `TABLE`, unquoted and qualified with its schema when present (including
-/// `SQLite` `[bracket]` identifiers under [`Dialect::Sqlite`]). It is empty
-/// when the statement names zero or multiple tables (including
-/// comma-separated aliased tables such as `FROM users u, orders o`), a
-/// subquery, a table function, or a name exceeding [`MAX_COLLECTION_LEN`]
-/// bytes, and for `SHOW`.
+/// is the single table named after `FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`,
+/// or `DELETE`/`MERGE` `USING`, unquoted and qualified with its schema when
+/// present (including `SQLite` `[bracket]` identifiers under
+/// [`Dialect::Sqlite`]). It is empty when the statement names zero or multiple
+/// tables (including comma-separated aliased tables such as `FROM users u,
+/// orders o`), a subquery, a table function, or a name exceeding
+/// [`MAX_COLLECTION_LEN`] bytes, and for `SHOW`.
 #[must_use]
 pub fn summarize(sanitized: &str, dialect: Dialect) -> Summary {
     let sqlite = dialect == Dialect::Sqlite;
@@ -431,7 +431,7 @@ pub fn summarize(sanitized: &str, dialect: Dialect) -> Summary {
             continue;
         }
         let keyword = toks[k].to_ascii_uppercase();
-        if !names_table(&keyword, &toks, k) {
+        if !names_table(&operation, &keyword, &toks, k, !subquery.is_empty()) {
             k += 1;
             continue;
         }
@@ -470,38 +470,52 @@ pub fn summarize(sanitized: &str, dialect: Dialect) -> Summary {
 }
 
 /// Inspects the tokens after the table name at `toks[j]` for a table-list
-/// comma (directly or after an optional alias and column alias list) or a
-/// table-function call.
+/// comma (directly or after an optional alias, column alias list, `SQLite`
+/// `INDEXED BY` / `NOT INDEXED` hint, `MySQL` index hint, or `TABLESAMPLE`
+/// clause) or a table-function call.
 ///
-/// Returns the index past any skipped alias tokens (so [`summarize`] stays
-/// linear) and whether the table belongs to a multi-table list or a table
-/// function.
+/// Returns the index past any skipped tokens (so [`summarize`] stays linear)
+/// and whether the table belongs to a multi-table list or a table function.
 fn check_table_follower(keyword: &str, toks: &[&str], j: usize, sqlite: bool) -> (usize, bool) {
     let mut next = j + 1;
     if next >= toks.len() {
         return (next, false);
     }
-    let from_or_join = keyword == "FROM" || keyword == "JOIN";
+    let table_list_kw = matches!(keyword, "FROM" | "JOIN" | "USING");
     if toks[next] == "," {
         return (next, true);
     }
-    if toks[next] == "(" && from_or_join {
+    if toks[next] == "(" && table_list_kw {
         return (next, true);
     }
-    if !from_or_join && keyword != "UPDATE" {
+    if !table_list_kw && keyword != "UPDATE" {
         return (next, false);
     }
+    let (after_hints, unclosed) = skip_table_hints(toks, next, sqlite);
+    if unclosed {
+        return (toks.len(), true);
+    }
+    if after_hints != next {
+        return (
+            after_hints,
+            after_hints < toks.len() && toks[after_hints] == ",",
+        );
+    }
+    // Under Dialect::Sqlite, sanitize replaces double-quoted tokens (including
+    // double-quoted table aliases) with `?`, and a bind parameter cannot
+    // follow a table name in FROM/JOIN/UPDATE/USING.
+    let is_alias = |tok: &str| is_name(tok, sqlite) || (sqlite && tok == "?");
     if toks[next].eq_ignore_ascii_case("AS") {
-        if next + 1 >= toks.len() || !is_name(toks[next + 1], sqlite) {
+        if next + 1 >= toks.len() || !is_alias(toks[next + 1]) {
             return (next, false);
         }
         next += 2;
-    } else if is_name(toks[next], sqlite) && !is_clause_keyword(toks[next]) {
+    } else if is_alias(toks[next]) && !is_clause_keyword(toks[next]) {
         next += 1;
     } else {
         return (next, false);
     }
-    if next < toks.len() && toks[next] == "(" && from_or_join {
+    if next < toks.len() && toks[next] == "(" && table_list_kw {
         // Skip an optional flat column alias list: FROM users u(a, b), orders o
         let mut close = next + 1;
         while close < toks.len() && toks[close] != ")" && toks[close] != "(" {
@@ -511,7 +525,156 @@ fn check_table_follower(keyword: &str, toks: &[&str], j: usize, sqlite: bool) ->
             next = close + 1;
         }
     }
-    (next, next < toks.len() && toks[next] == ",")
+    let (after_hints, unclosed) = skip_table_hints(toks, next, sqlite);
+    if unclosed {
+        return (toks.len(), true);
+    }
+    (
+        after_hints,
+        after_hints < toks.len() && toks[after_hints] == ",",
+    )
+}
+
+/// Advances past `SQLite` index hints (`INDEXED BY` / `NOT INDEXED`), `MySQL`
+/// index hints (`{USE|FORCE|IGNORE} {INDEX|KEY} [FOR ...] (...)`), and
+/// `TABLESAMPLE` clauses that may stand between a table name (or its alias)
+/// and a table-list comma. Returns `(toks.len(), true)` when a hint's
+/// parenthesized list is unclosed so [`summarize`] fails closed in linear time.
+fn skip_table_hints(toks: &[&str], mut i: usize, sqlite: bool) -> (usize, bool) {
+    loop {
+        let prev = i;
+        if sqlite {
+            i = skip_sqlite_index_hint(toks, i);
+        }
+        let (next, unclosed) = skip_mysql_index_hints(toks, i);
+        if unclosed {
+            return (toks.len(), true);
+        }
+        i = next;
+        let (next, unclosed) = skip_table_sample(toks, i);
+        if unclosed {
+            return (toks.len(), true);
+        }
+        i = next;
+        if i == prev {
+            return (i, false);
+        }
+    }
+}
+
+/// Advances past zero or more `MySQL` index hints:
+/// `{USE|FORCE|IGNORE} {INDEX|KEY} [FOR {JOIN|ORDER BY|GROUP BY}] (...)`.
+fn skip_mysql_index_hints(toks: &[&str], mut i: usize) -> (usize, bool) {
+    while i + 2 < toks.len() {
+        let first_ok = toks[i].eq_ignore_ascii_case("USE")
+            || toks[i].eq_ignore_ascii_case("FORCE")
+            || toks[i].eq_ignore_ascii_case("IGNORE");
+        if !first_ok {
+            break;
+        }
+        let second_ok =
+            toks[i + 1].eq_ignore_ascii_case("INDEX") || toks[i + 1].eq_ignore_ascii_case("KEY");
+        if !second_ok {
+            break;
+        }
+        let mut p = i + 2;
+        if p < toks.len() && toks[p].eq_ignore_ascii_case("FOR") {
+            p += 1;
+            if p < toks.len() && toks[p].eq_ignore_ascii_case("JOIN") {
+                p += 1;
+            } else if p + 1 < toks.len()
+                && (toks[p].eq_ignore_ascii_case("ORDER") || toks[p].eq_ignore_ascii_case("GROUP"))
+                && toks[p + 1].eq_ignore_ascii_case("BY")
+            {
+                p += 2;
+            } else {
+                return (i, false);
+            }
+        }
+        let (after, unclosed) = skip_balanced_parens(toks, p);
+        if unclosed {
+            return (toks.len(), true);
+        }
+        if after == p {
+            return (i, false);
+        }
+        i = after;
+    }
+    (i, false)
+}
+
+/// Advances past a `TABLESAMPLE <method> (...) [REPEATABLE (...)]` clause at
+/// `toks[i]`, returning `(i, false)` if none is present.
+fn skip_table_sample(toks: &[&str], i: usize) -> (usize, bool) {
+    if i + 2 >= toks.len() || !toks[i].eq_ignore_ascii_case("TABLESAMPLE") {
+        return (i, false);
+    }
+    let mut p = i + 1;
+    if is_name(toks[p], false) {
+        p += 1;
+    }
+    let (after, unclosed) = skip_balanced_parens(toks, p);
+    if unclosed {
+        return (toks.len(), true);
+    }
+    if after == p {
+        return (i, false);
+    }
+    p = after;
+    if p < toks.len() && toks[p].eq_ignore_ascii_case("REPEATABLE") {
+        let (rep, rep_unclosed) = skip_balanced_parens(toks, p + 1);
+        if rep_unclosed {
+            return (toks.len(), true);
+        }
+        if rep > p + 1 {
+            p = rep;
+        }
+    }
+    (p, false)
+}
+
+/// Advances past a balanced `(...)` group starting at `toks[p]`.
+/// Returns `(p, false)` when `toks[p]` is not `"("`, `(end, false)` when a
+/// matching `")"` is found, and `(toks.len(), true)` when `"("` is unclosed.
+fn skip_balanced_parens(toks: &[&str], p: usize) -> (usize, bool) {
+    if p >= toks.len() || toks[p] != "(" {
+        return (p, false);
+    }
+    let mut depth = 1usize;
+    for (idx, tok) in toks.iter().enumerate().skip(p + 1) {
+        match *tok {
+            "(" => depth += 1,
+            ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    return (idx + 1, false);
+                }
+            }
+            _ => {}
+        }
+    }
+    (toks.len(), true)
+}
+
+/// Advances past a `SQLite` `INDEXED BY <name>` or `NOT INDEXED` clause at
+/// `toks[i]`, returning `i` unchanged when neither is present. Under
+/// [`Dialect::Sqlite`], [`sanitize`] replaces double-quoted tokens with `?`,
+/// so a sanitized double-quoted index name arrives as `?`.
+fn skip_sqlite_index_hint(toks: &[&str], i: usize) -> usize {
+    if i + 2 < toks.len()
+        && toks[i].eq_ignore_ascii_case("INDEXED")
+        && toks[i + 1].eq_ignore_ascii_case("BY")
+        && (is_name(toks[i + 2], true) || toks[i + 2] == "?")
+    {
+        return i + 3;
+    }
+    if i + 1 < toks.len()
+        && toks[i].eq_ignore_ascii_case("NOT")
+        && toks[i + 1].eq_ignore_ascii_case("INDEXED")
+    {
+        return i + 2;
+    }
+    i
 }
 
 /// Reports whether `tok` is a SQL clause keyword that cannot serve as an
@@ -546,6 +709,7 @@ fn is_clause_keyword(tok: &str) -> bool {
         "WINDOW",
         "INTO",
         "FROM",
+        "TABLESAMPLE",
     ];
     CLAUSE_KEYWORDS
         .iter()
@@ -596,7 +760,7 @@ fn is_table_modifier(tok: &str) -> bool {
         || tok.eq_ignore_ascii_case("IGNORE")
 }
 
-fn names_table(keyword: &str, toks: &[&str], k: usize) -> bool {
+fn names_table(operation: &str, keyword: &str, toks: &[&str], k: usize, in_subquery: bool) -> bool {
     let prev = if k > 0 {
         toks[k - 1].to_ascii_uppercase()
     } else {
@@ -606,6 +770,7 @@ fn names_table(keyword: &str, toks: &[&str], k: usize) -> bool {
         "JOIN" | "INTO" | "TABLE" => true,
         "FROM" => prev != "DISTINCT",
         "UPDATE" => !is_update_clause_prev(&prev),
+        "USING" => (operation == "DELETE" || operation == "MERGE") && !in_subquery,
         _ => false,
     }
 }
@@ -1985,5 +2150,250 @@ mod tests {
             .text,
             "SELECT * FROM [t IN (?, ?)] WHERE id IN (?)"
         );
+    }
+
+    fn assert_summarize_cases(cases: &[(&str, &str, &str, Dialect)]) {
+        for &(sql, want_op, want_coll, dialect) in cases {
+            let got = summarize(sql, dialect);
+            assert_eq!(
+                (got.operation.as_str(), got.collection.as_str()),
+                (want_op, want_coll),
+                "summarize({sql:?}, {dialect:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn summarize_table_hints_tablesample_and_sqlite_aliases() {
+        assert_summarize_cases(&[
+            (
+                "SELECT * FROM users NOT INDEXED WHERE id = ?",
+                "SELECT",
+                "users",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM users indexed WHERE indexed.id = ?",
+                "SELECT",
+                "users",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM users INDEXED BY idx_users, orders",
+                "SELECT",
+                "",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM users NOT INDEXED, orders",
+                "SELECT",
+                "",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM users AS ? INDEXED BY users_id, orders AS o",
+                "SELECT",
+                "",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM users ? INDEXED BY users_id, orders ?",
+                "SELECT",
+                "",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM users ?, orders ?",
+                "SELECT",
+                "",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM users AS ? WHERE id = ?",
+                "SELECT",
+                "users",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM t1 FORCE INDEX (i), t2",
+                "SELECT",
+                "",
+                Dialect::Mysql,
+            ),
+            (
+                "SELECT * FROM t1 AS a USE INDEX FOR JOIN (i1) IGNORE KEY FOR ORDER BY (i2), t2",
+                "SELECT",
+                "",
+                Dialect::Mysql,
+            ),
+            (
+                "SELECT * FROM t1 FORCE INDEX (i) WHERE id = ?",
+                "SELECT",
+                "t1",
+                Dialect::Mysql,
+            ),
+            (
+                "SELECT * FROM t1 USE INDEX (), t2",
+                "SELECT",
+                "",
+                Dialect::Mysql,
+            ),
+            (
+                "SELECT * FROM t TABLESAMPLE SYSTEM (?), u",
+                "SELECT",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "SELECT * FROM t AS x TABLESAMPLE BERNOULLI (?) REPEATABLE (?), u",
+                "SELECT",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "SELECT * FROM t TABLESAMPLE SYSTEM (?) WHERE id = ?",
+                "SELECT",
+                "t",
+                Dialect::Postgres,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn summarize_delete_and_merge_using() {
+        assert_summarize_cases(&[
+            (
+                "DELETE FROM orders USING customers WHERE orders.cid = customers.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = ?",
+                "MERGE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "SELECT * FROM a JOIN b USING (id)",
+                "SELECT",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "SELECT * FROM t JOIN t USING (id)",
+                "SELECT",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t USING t, u WHERE t.id = u.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t USING t WHERE t.id = ?",
+                "DELETE",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b USING (id))",
+                "DELETE",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO t USING (SELECT * FROM s) src ON t.id = src.id WHEN MATCHED THEN DELETE",
+                "MERGE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO dst USING (VALUES (?)) AS s(id) ON dst.id = s.id WHEN MATCHED THEN DELETE",
+                "MERGE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO dst USING (SELECT ?) AS s(id) ON dst.id = s.id WHEN MATCHED THEN UPDATE SET a = ?",
+                "MERGE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM dst USING (VALUES (?)) AS s(id) WHERE dst.id = s.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM dst USING (SELECT ?) AS s(id) WHERE dst.id = s.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO t USING t ON t.id = t.id WHEN MATCHED AND EXISTS (SELECT ? FROM t a JOIN t b USING (id)) THEN DELETE",
+                "MERGE",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM unnest USING unnest(?)",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn sqlite_sanitized_quoted_alias_with_index_hint() {
+        let queries = [
+            r#"SELECT * FROM users AS "u" INDEXED BY users_id, orders AS o"#,
+            r#"SELECT * FROM users "u" INDEXED BY "users_id", orders "o""#,
+            r#"SELECT * FROM users "u", orders "o""#,
+        ];
+        for query in queries {
+            let sanitized = sanitize(query, Dialect::Sqlite);
+            assert!(sanitized.safe, "sanitize({query:?}) should be safe");
+            let summary = summarize(&sanitized.text, Dialect::Sqlite);
+            assert_eq!(
+                (summary.operation.as_str(), summary.collection.as_str()),
+                ("SELECT", ""),
+                "summarize(sanitize({query:?})) with sanitized={:?}",
+                sanitized.text
+            );
+        }
+    }
+
+    #[test]
+    fn summarize_linear_on_unclosed_table_hints() {
+        let cases = [
+            (
+                format!("SELECT{}", " FROM t FORCE INDEX ( SELECT".repeat(20_000)),
+                Dialect::Mysql,
+            ),
+            (
+                format!(
+                    "SELECT{}",
+                    " FROM t TABLESAMPLE SYSTEM ( SELECT".repeat(20_000)
+                ),
+                Dialect::Postgres,
+            ),
+        ];
+        for (query, dialect) in cases {
+            let start = std::time::Instant::now();
+            let summary = summarize(&query, dialect);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "summarize took {:?}",
+                start.elapsed()
+            );
+            assert_eq!(summary.operation, "SELECT");
+            assert_eq!(summary.collection, "");
+        }
     }
 }

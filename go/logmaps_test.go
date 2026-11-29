@@ -824,3 +824,178 @@ func TestSlogRedactStructTiedMapKeysProduceStablePIIToken(t *testing.T) {
 		})
 	}
 }
+
+// Colliding map keys whose values are large slices differing only past the
+// bounded comparison budget must resolve deterministically (by omitting the
+// ambiguous key) on both unclassified cleartext maps and classified PIIHash
+// map members.
+func TestSlogCollidingTruncatedMapValuesAreDeterministic(t *testing.T) {
+	t.Parallel()
+	makeSlice := func(tail string) []string {
+		s := make([]string, o11y.CompositeWalkBudget/2+1)
+		for i := range s {
+			s[i] = "same"
+		}
+		s[len(s)-1] = tail
+		return s
+	}
+	sA := makeSlice("tail-a")
+	sB := makeSlice("tail-b")
+
+	t.Run("unclassified colliding keys omitted deterministically", func(t *testing.T) {
+		t.Parallel()
+		m := map[any]any{int(1): sA, int64(1): sB, "safe": "ok"}
+		exp := &memLogExporter{}
+		sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp))
+		const runs = 30
+		for range runs {
+			sdk.Logger().Info("trunc-collide", slog.Any("data", m))
+		}
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		consoleRecs := consoleRecords(t, console)
+		otlpRecs := exp.snapshot()
+		if len(consoleRecs) != runs || len(otlpRecs) != runs {
+			t.Fatalf("console=%d otlp=%d, want %d", len(consoleRecs), len(otlpRecs), runs)
+		}
+		for i := range runs {
+			cMap := consoleRecs[i]["data"].(map[string]any)
+			if _, exists := cMap["1"]; exists {
+				t.Fatalf("console run %d kept ambiguous colliding key 1", i)
+			}
+			if cMap["safe"] != "ok" {
+				t.Fatalf("console run %d lost sibling safe key: %v", i, cMap)
+			}
+			oStr := exportedAttrs(otlpRecs[i])["data"].String()
+			if strings.Contains(oStr, "tail-") {
+				t.Fatalf("otlp run %d kept ambiguous colliding value: %s", i, oStr)
+			}
+		}
+	})
+
+	t.Run("classified PIIHash colliding member omitted deterministically", func(t *testing.T) {
+		t.Parallel()
+		type strKey string
+		m := map[any]any{"ip": sA, strKey("ip"): sB, "name": "web-1"}
+		exp := &memLogExporter{}
+		sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp),
+			o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+		const runs = 30
+		for range runs {
+			sdk.Logger().Info("trunc-pii", slog.Any("host", m))
+		}
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		consoleRecs := consoleRecords(t, console)
+		otlpRecs := exp.snapshot()
+		if len(consoleRecs) != runs || len(otlpRecs) != runs {
+			t.Fatalf("console=%d otlp=%d, want %d", len(consoleRecs), len(otlpRecs), runs)
+		}
+		for i := range runs {
+			cMap := consoleRecs[i]["host"].(map[string]any)
+			if _, exists := cMap["ip"]; exists {
+				t.Fatalf("console run %d kept ambiguous colliding host.ip token: %v", i, cMap["ip"])
+			}
+			if cMap["name"] != "web-1" {
+				t.Fatalf("console run %d lost host.name: %v", i, cMap)
+			}
+			if got := exportedAttrs(otlpRecs[i])["host"].String(); strings.Contains(got, "hmac-sha256:") {
+				t.Fatalf("otlp run %d kept ambiguous colliding host.ip token: %s", i, got)
+			}
+		}
+	})
+
+	t.Run("classified PIIHash colliding invalid UTF-8 strings are deterministic", func(t *testing.T) {
+		t.Parallel()
+		type strKey string
+		m := map[any]any{"ip": "\xff", strKey("ip"): "\xfe"}
+		exp := &memLogExporter{}
+		sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp),
+			o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+		const runs = 30
+		for range runs {
+			sdk.Logger().Info("utf8-pii", slog.Any("host", m))
+		}
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		consoleRecs := consoleRecords(t, console)
+		otlpRecs := exp.snapshot()
+		wantConsole := consoleRecs[0]["host"].(map[string]any)["ip"]
+		wantOTLP := exportedAttrs(otlpRecs[0])["host"].String()
+		for i := range runs {
+			if got := consoleRecs[i]["host"].(map[string]any)["ip"]; got != wantConsole {
+				t.Fatalf("console run %d host.ip=%v != %v", i, got, wantConsole)
+			}
+			if got := exportedAttrs(otlpRecs[i])["host"].String(); got != wantOTLP {
+				t.Fatalf("otlp run %d host=%s != %s", i, got, wantOTLP)
+			}
+		}
+	})
+
+	t.Run("unclassified colliding untruncated non-equal values omitted deterministically", func(t *testing.T) {
+		t.Parallel()
+		tUTC := time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("", 0))
+		tPlus1 := tUTC.In(time.FixedZone("", 3600))
+		m := map[any]any{int(1): tUTC, int64(1): tPlus1, "safe": "ok"}
+		exp := &memLogExporter{}
+		sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp))
+		const runs = 30
+		for range runs {
+			sdk.Logger().Info("time-collide", slog.Any("data", m))
+		}
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		consoleRecs := consoleRecords(t, console)
+		for i := range runs {
+			cMap := consoleRecs[i]["data"].(map[string]any)
+			if _, exists := cMap["1"]; exists {
+				t.Fatalf("console run %d kept ambiguous colliding time key: %v", i, cMap["1"])
+			}
+			if cMap["safe"] != "ok" {
+				t.Fatalf("console run %d lost sibling safe key: %v", i, cMap)
+			}
+		}
+	})
+}
+
+// redact.Struct map values that encode identically in JSON (such as
+// int(1000000) and float64(1000000)) must still sort deterministically so
+// PIIHash produces one stable token across runs.
+func TestSlogRedactStructJSONEqualTypesProduceStablePIIToken(t *testing.T) {
+	t.Parallel()
+	type secretKey struct {
+		ID  int
+		Tok string `o11y:"redact"`
+	}
+	payload := map[secretKey]any{
+		{ID: 1, Tok: "s1"}: int(1000000),
+		{ID: 2, Tok: "s2"}: float64(1000000),
+	}
+	exp := &memLogExporter{}
+	sdk, _, _, _ := newHermetic(t, o11y.WithLogExporter(exp),
+		o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+	const runs = 30
+	for range runs {
+		sdk.Logger().Info("redact-num", slog.Any("host.ip", redact.Struct(payload)))
+	}
+	if err := sdk.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	recs := exp.snapshot()
+	if len(recs) != runs {
+		t.Fatalf("got %d records, want %d", len(recs), runs)
+	}
+	first := logAttrs(recs[0])["host.ip"]
+	if !strings.HasPrefix(first, "hmac-sha256:") {
+		t.Fatalf("first token = %q, want hmac-sha256 prefix", first)
+	}
+	for i, rec := range recs[1:] {
+		if got := logAttrs(rec)["host.ip"]; got != first {
+			t.Fatalf("run %d token %q != first token %q", i+1, got, first)
+		}
+	}
+}

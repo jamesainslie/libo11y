@@ -66,7 +66,7 @@ from opentelemetry.util.types import AttributeValue
 
 from libo11y._internal.http_common import HTTP_DURATION_BUCKETS, error_type_for_exception
 from libo11y._internal.logging_handler import default_error_handler
-from libo11y._internal.propagators import get_global_propagator
+from libo11y._internal.propagators import egress_cleared_fields, get_global_propagator
 
 if TYPE_CHECKING:
     # typeshed declares grpcio's call-future and call-iterator types as
@@ -157,9 +157,12 @@ def _metadata_to_dict(metadata: _MetadataPairs | None) -> dict[str, str]:
 
 
 def _merge_metadata(
-    existing: _MetadataPairs | None, injected: list[tuple[str, str]]
+    existing: _MetadataPairs | None,
+    injected: list[tuple[str, str]],
+    *,
+    cleared: frozenset[str] = frozenset(),
 ) -> list[tuple[str, str | bytes]]:
-    keys = {k for k, _ in injected}
+    keys = {k for k, _ in injected} | cleared
     merged: list[tuple[str, str | bytes]] = [
         (k, v) for k, v in existing or () if k.lower() not in keys
     ]
@@ -416,11 +419,13 @@ class _ClientStarter:
     def inject(
         self, metadata: _MetadataPairs | None, rpc: _Rpc | None
     ) -> list[tuple[str, str | bytes]] | None:
-        """Return metadata carrying the trace context, or None when nothing was injected."""
+        """Return metadata carrying the trace context, or None when nothing changed."""
         ctx = trace.set_span_in_context(rpc.span) if rpc is not None else None
+        prop = self._source.propagator()
+        cleared = egress_cleared_fields(prop)
         injected: list[tuple[str, str]] = []
         try:
-            self._source.propagator().inject(injected, context=ctx, setter=_META_SETTER)
+            prop.inject(injected, context=ctx, setter=_META_SETTER)
         except Exception as exc:
             default_error_handler(
                 RuntimeError(
@@ -428,9 +433,10 @@ class _ClientStarter:
                     "trace context may be incomplete"
                 )
             )
-        if not injected:
+        has_stale = bool(cleared and metadata and any(k.lower() in cleared for k, _ in metadata))
+        if not injected and not has_stale:
             return None
-        return _merge_metadata(metadata, injected)
+        return _merge_metadata(metadata, injected, cleared=cleared)
 
 
 class _SyncClientCallDetails(grpc.ClientCallDetails):
@@ -1040,7 +1046,7 @@ def _outcome_after_return(servicer_ctx: object) -> _Outcome:
     return _Outcome(grpc.StatusCode.OK)
 
 
-def _outcome_after_error(servicer_ctx: object, exc: Exception) -> _Outcome:
+def _outcome_after_error(servicer_ctx: object, exc: BaseException) -> _Outcome:
     """Map a handler exception to the status grpcio sends for it.
 
     ``abort`` sets the context status and raises a sentinel, so a non-OK
@@ -1052,6 +1058,36 @@ def _outcome_after_error(servicer_ctx: object, exc: Exception) -> _Outcome:
     if isinstance(exc, grpc.RpcError) and _context_cancelled(servicer_ctx):
         return _CANCELLED
     return _Outcome(grpc.StatusCode.UNKNOWN, None, exc)
+
+
+class _ServerFinishGuard:
+    """Finalize a gRPC server RPC on return or any Exception/BaseException without swallowing it."""
+
+    __slots__ = ("_rpc", "_servicer_ctx")
+
+    def __init__(self, rpc: _Rpc, servicer_ctx: object) -> None:
+        self._rpc = rpc
+        self._servicer_ctx = servicer_ctx
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, tb
+        if self._rpc.finished:
+            return
+        if exc is not None:
+            if isinstance(exc, (asyncio.CancelledError, GeneratorExit)):
+                self._rpc.finish(_CANCELLED)
+            else:
+                self._rpc.finish(_outcome_after_error(self._servicer_ctx, exc))
+        else:
+            self._rpc.finish(_outcome_after_return(self._servicer_ctx))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1103,13 +1139,8 @@ def _wrap_sync_unary(call: _ServerCall, fn: _Behaviour) -> _Behaviour:
         with call.run() as rpc:
             if rpc is None:
                 return fn(request, servicer_ctx)
-            try:
-                response = fn(request, servicer_ctx)
-            except Exception as exc:
-                rpc.finish(_outcome_after_error(servicer_ctx, exc))
-                raise
-            rpc.finish(_outcome_after_return(servicer_ctx))
-            return response
+            with _ServerFinishGuard(rpc, servicer_ctx):
+                return fn(request, servicer_ctx)
 
     return handler
 
@@ -1120,16 +1151,8 @@ def _wrap_sync_stream(call: _ServerCall, fn: _Behaviour) -> _Behaviour:
             if rpc is None:
                 yield from cast("Iterator[object]", fn(request, servicer_ctx))
                 return
-            try:
+            with _ServerFinishGuard(rpc, servicer_ctx):
                 yield from cast("Iterator[object]", fn(request, servicer_ctx))
-            except GeneratorExit:
-                # grpcio dropped the stream: the client cancelled or went away.
-                rpc.finish(_CANCELLED)
-                raise
-            except Exception as exc:
-                rpc.finish(_outcome_after_error(servicer_ctx, exc))
-                raise
-            rpc.finish(_outcome_after_return(servicer_ctx))
 
     return handler
 
@@ -1139,19 +1162,10 @@ def _wrap_aio_unary(call: _ServerCall, fn: _Behaviour) -> _Behaviour:
 
     async def handler(request: object, servicer_ctx: object) -> object:
         with call.run() as rpc:
-            awaitable = cast("Awaitable[object]", fn(request, servicer_ctx))
             if rpc is None:
-                return await awaitable
-            try:
-                response = await awaitable
-            except asyncio.CancelledError:
-                rpc.finish(_CANCELLED)
-                raise
-            except Exception as exc:
-                rpc.finish(_outcome_after_error(servicer_ctx, exc))
-                raise
-            rpc.finish(_outcome_after_return(servicer_ctx))
-            return response
+                return await cast("Awaitable[object]", fn(request, servicer_ctx))
+            with _ServerFinishGuard(rpc, servicer_ctx):
+                return await cast("Awaitable[object]", fn(request, servicer_ctx))
 
     return handler
 
@@ -1161,22 +1175,17 @@ def _wrap_aio_stream(call: _ServerCall, fn: _Behaviour) -> _Behaviour:
 
     async def handler(request: object, servicer_ctx: object) -> AsyncIterator[object]:
         with call.run() as rpc:
-            responses = cast("AsyncGenerator[object]", fn(request, servicer_ctx))
-            async with contextlib.aclosing(responses):
-                if rpc is None:
+            if rpc is None:
+                responses = cast("AsyncGenerator[object]", fn(request, servicer_ctx))
+                async with contextlib.aclosing(responses):
                     async for item in responses:
                         yield item
-                    return
-                try:
+                return
+            with _ServerFinishGuard(rpc, servicer_ctx):
+                responses = cast("AsyncGenerator[object]", fn(request, servicer_ctx))
+                async with contextlib.aclosing(responses):
                     async for item in responses:
                         yield item
-                except (asyncio.CancelledError, GeneratorExit):
-                    rpc.finish(_CANCELLED)
-                    raise
-                except Exception as exc:
-                    rpc.finish(_outcome_after_error(servicer_ctx, exc))
-                    raise
-                rpc.finish(_outcome_after_return(servicer_ctx))
 
     return handler
 
