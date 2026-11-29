@@ -394,7 +394,47 @@ class SqlSanitizerTest {
                 arguments("SELECT * FROM users AS ? INDEXED BY users_id, orders AS o", "SELECT", "", Dialect.SQLITE),
                 arguments("SELECT * FROM users ? INDEXED BY users_id, orders ?", "SELECT", "", Dialect.SQLITE),
                 arguments("SELECT * FROM users ?, orders ?", "SELECT", "", Dialect.SQLITE),
-                arguments("SELECT * FROM users AS ? WHERE id = ?", "SELECT", "users", Dialect.SQLITE));
+                arguments("SELECT * FROM users AS ? WHERE id = ?", "SELECT", "users", Dialect.SQLITE),
+                arguments(
+                        "DELETE FROM orders USING customers WHERE orders.cid = customers.id",
+                        "DELETE",
+                        "",
+                        Dialect.STANDARD),
+                arguments(
+                        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = ?",
+                        "MERGE",
+                        "",
+                        Dialect.STANDARD),
+                arguments("SELECT * FROM t1 FORCE INDEX (i), t2", "SELECT", "", Dialect.MYSQL),
+                arguments(
+                        "SELECT * FROM t1 AS a USE INDEX FOR JOIN (i1) IGNORE KEY FOR ORDER BY (i2), t2",
+                        "SELECT",
+                        "",
+                        Dialect.MYSQL),
+                arguments("SELECT * FROM t1 FORCE INDEX (i) WHERE id = ?", "SELECT", "t1", Dialect.MYSQL),
+                arguments("SELECT * FROM t TABLESAMPLE SYSTEM (?), u", "SELECT", "", Dialect.STANDARD),
+                arguments(
+                        "SELECT * FROM t AS x TABLESAMPLE BERNOULLI (?) REPEATABLE (?), u",
+                        "SELECT",
+                        "",
+                        Dialect.STANDARD),
+                arguments("SELECT * FROM t TABLESAMPLE SYSTEM (?) WHERE id = ?", "SELECT", "t", Dialect.STANDARD),
+                arguments("SELECT * FROM a JOIN b USING (id)", "SELECT", "", Dialect.STANDARD),
+                arguments("SELECT * FROM t JOIN t USING (id)", "SELECT", "t", Dialect.STANDARD),
+                arguments("DELETE FROM t USING t, u WHERE t.id = u.id", "DELETE", "", Dialect.STANDARD),
+                arguments("DELETE FROM t USING t WHERE t.id = ?", "DELETE", "t", Dialect.STANDARD),
+                arguments(
+                        "DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b USING (id))",
+                        "DELETE",
+                        "t",
+                        Dialect.STANDARD),
+                arguments(
+                        "MERGE INTO t USING (SELECT * FROM s) src ON t.id = src.id WHEN MATCHED THEN DELETE",
+                        "MERGE",
+                        "",
+                        Dialect.STANDARD),
+                arguments("SELECT * FROM t1 USE INDEX (), t2", "SELECT", "", Dialect.MYSQL),
+                arguments("DELETE FROM unnest USING unnest(?)", "DELETE", "", Dialect.STANDARD));
     }
 
     /** Go {@code TestSummarizeClauses}. */
@@ -469,10 +509,22 @@ class SqlSanitizerTest {
 
     @Test
     void summarizeIsLinear() {
-        String q = "CREATE" + " TABLE IF".repeat(50_000) + " EXISTS t";
-        long start = System.nanoTime();
-        SqlSanitizer.summarize(q, Dialect.STANDARD);
-        assertTrue(System.nanoTime() - start < 5_000_000_000L, "summarize took more than 5s on 450 KB of TABLE IF");
+        List<Arguments> cases = List.of(
+                arguments("TABLE IF", "CREATE" + " TABLE IF".repeat(50_000) + " EXISTS t", Dialect.STANDARD),
+                arguments("unclosed index", "SELECT" + " FROM t FORCE INDEX ( SELECT".repeat(20_000), Dialect.MYSQL),
+                arguments(
+                        "unclosed sampling",
+                        "SELECT" + " FROM t TABLESAMPLE SYSTEM ( SELECT".repeat(20_000),
+                        Dialect.STANDARD));
+        for (Arguments c : cases) {
+            Object[] args = c.get();
+            String name = (String) args[0];
+            String q = (String) args[1];
+            Dialect dialect = (Dialect) args[2];
+            long start = System.nanoTime();
+            SqlSanitizer.summarize(q, dialect);
+            assertTrue(System.nanoTime() - start < 5_000_000_000L, "summarize took more than 5s on " + name);
+        }
     }
 
     /**

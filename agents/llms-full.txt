@@ -8619,8 +8619,8 @@ it, so the key is not exported with an empty value as it is in Go.
   and FATAL is `ERROR+4`.
 - A `byte[]` value is written as a base64 string on the console and as a
   bytes value on OTLP. A null member of a map or list is written as `null` on
-  the console. On OTLP a list keeps an empty element and a map leaves the
-  member out.
+  the console. On OTLP both lists and maps keep an empty value
+  (`Value.empty()`).
 - Attributes that an injected log processor sets are classified on every
   record before they are exported.
 - `O11yLogbackAppender.install(telemetry)` returns an `AutoCloseable` that
@@ -8774,7 +8774,7 @@ class CheckoutTest {
   metrics,
 - `strictIdentity(false)` let startup skip an identity rule,
 - a registered event record lacks an attribute its contract requires,
-- the trace or log flush before the checks failed or timed out.
+- the trace, metric or log flush before the checks failed or timed out.
 
 The leak checks walk nested log attribute maps and arrays under their dotted
 keys.

@@ -141,7 +141,14 @@ class O11yRecorderTest {
                 "{\"trace_id\":\"t\",\"span_id\":\"s\"} trailing",
                 "{\"trace_id\":\"t\",\"span_id\":\"s\",\"bad\":invalid}",
                 "{\"trace_id\":\"t\",\"span_id\":\"s\",\"bad\":[1,2",
-                "{\"trace_id\":\"t\",\"span_id\":\"s\"")) {
+                "{\"trace_id\":\"t\",\"span_id\":\"s\"",
+                // Non-ASCII digits in JSON unicode escapes (fullwidth '0' = U+FF10) are not valid RFC 8259 JSON.
+                "{\"trace_id\":\"\\u\uFF10\uFF10\uFF14\uFF11\",\"span_id\":\"s\"}",
+                // Duplicate top-level correlation keys are ambiguous regardless of value type.
+                "{\"trace_id\":\"t\",\"trace_id\":null,\"span_id\":\"s\"}",
+                "{\"trace_id\":123,\"trace_id\":\"t\",\"span_id\":\"s\"}",
+                "{\"trace_id\":\"t\",\"trace_id\":\"t2\",\"span_id\":\"s\"}",
+                "{\"trace_id\":\"t\",\"span_id\":\"s\",\"span_id\":false}")) {
             assertEquals(Map.of(), O11yRecorder.topLevelJsonStrings(bad), bad);
         }
     }

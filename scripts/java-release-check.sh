@@ -49,21 +49,34 @@ verify_staged_artifacts() {
 	local consumer_repo="$1"
 	local stage="$2"
 	local verified=0
-	local file rel
+	local file rel inventory
+	inventory="$(mktemp)"
+	if ! find "$consumer_repo/ing/o11y" -type f \( -name '*.jar' -o -name '*.pom' \) -print0 >"$inventory"; then
+		rm -f -- "$inventory"
+		fail "failed to scan consumer repository"
+	fi
 	while IFS= read -r -d '' file; do
 		rel="${file#"$consumer_repo"/}"
-		[[ -f "$stage/$rel" ]] || fail "the consumer resolved $rel, which the layout does not hold"
-		cmp -s "$file" "$stage/$rel" ||
+		if [[ ! -f "$stage/$rel" ]]; then
+			rm -f -- "$inventory"
+			fail "the consumer resolved $rel, which the layout does not hold"
+		fi
+		if ! cmp -s "$file" "$stage/$rel"; then
+			rm -f -- "$inventory"
 			fail "the consumer's $rel is not the staged file"
+		fi
 		# Maven 3.9 records "<file>>libo11y-stage="; Maven 3.10 adds a URL hash ("<file>>libo11y-stage-<hex>=").
-		awk -v name="${file##*/}" '
+		if ! awk -v name="${file##*/}" '
 			$0 == name ">libo11y-stage=" { found = 1; exit }
 			index($0, name ">libo11y-stage-") == 1 && substr($0, length(name ">libo11y-stage-") + 1) ~ /^[0-9a-f]+=$/ { found = 1; exit }
 			END { exit !found }
-		' "${file%/*}/_remote.repositories" 2>/dev/null ||
+		' "${file%/*}/_remote.repositories" 2>/dev/null; then
+			rm -f -- "$inventory"
 			fail "the consumer did not take $rel from the libo11y-stage repository"
+		fi
 		verified=$((verified + 1))
-	done < <(find "$consumer_repo/ing/o11y" -type f \( -name '*.jar' -o -name '*.pom' \) -print0)
+	done <"$inventory"
+	rm -f -- "$inventory"
 	[[ "$verified" -gt 0 ]] || fail "the consumer resolved no libo11y jars or POMs"
 	echo "java-release-check: the consumer's $verified libo11y jars and POMs are the staged files"
 }

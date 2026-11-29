@@ -10,9 +10,13 @@ import ing.o11y.libo11y.spec.generated.Spec;
 import ing.o11y.libo11y.spec.generated.SpecTables;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
+import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.ExemplarData;
+import io.opentelemetry.sdk.metrics.data.ExponentialHistogramData;
+import io.opentelemetry.sdk.metrics.data.HistogramData;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.metrics.data.PointData;
+import io.opentelemetry.sdk.metrics.data.SumData;
 import io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
@@ -57,6 +61,7 @@ public final class O11yRecorder implements AutoCloseable {
     private final ByteArrayOutputStream consoleBuffer;
     private final List<StructuredLogger.LogEntry> entries;
     private final List<RecordedExemplar> accumulatedExemplars = new CopyOnWriteArrayList<>();
+    private final List<MetricData> accumulatedDeltaMetrics = new CopyOnWriteArrayList<>();
     private final Telemetry telemetry;
 
     private O11yRecorder(
@@ -230,8 +235,8 @@ public final class O11yRecorder implements AutoCloseable {
     }
 
     /**
-     * Collects the metrics now. Collection resets delta data, and the exemplars it returns are
-     * kept for {@link #exemplars()}.
+     * Collects the metrics now. Collection resets delta data; the exemplars and delta metric
+     * batches it returns are kept for {@link #exemplars()} and {@link #assertConforms()}.
      *
      * @return an unmodifiable list of the collected metrics
      */
@@ -239,7 +244,31 @@ public final class O11yRecorder implements AutoCloseable {
         Collection<MetricData> collected = metricReader.collectAllMetrics();
         List<MetricData> list = List.copyOf(collected);
         captureExemplars(list);
+        for (MetricData md : list) {
+            if (isDelta(md) && !md.getData().getPoints().isEmpty()) {
+                accumulatedDeltaMetrics.add(md);
+            }
+        }
         return list;
+    }
+
+    private static boolean isDelta(MetricData md) {
+        return switch (md.getData()) {
+            case SumData<?> s -> s.getAggregationTemporality() == AggregationTemporality.DELTA;
+            case HistogramData h -> h.getAggregationTemporality() == AggregationTemporality.DELTA;
+            case ExponentialHistogramData eh -> eh.getAggregationTemporality() == AggregationTemporality.DELTA;
+            default -> false;
+        };
+    }
+
+    private List<MetricData> combineForChecks(List<MetricData> latest) {
+        List<MetricData> combined = new ArrayList<>(accumulatedDeltaMetrics);
+        for (MetricData md : latest) {
+            if (!isDelta(md)) {
+                combined.add(md);
+            }
+        }
+        return combined;
     }
 
     private void captureExemplars(Collection<MetricData> collected) {
@@ -314,8 +343,9 @@ public final class O11yRecorder implements AutoCloseable {
         logExporter.reset();
         entries.clear();
         accumulatedExemplars.clear();
+        accumulatedDeltaMetrics.clear();
         consoleBuffer.reset();
-        metricReader.collectAllMetrics(); // drain any prior exemplars
+        metricReader.collectAllMetrics(); // drain any prior exemplars and delta points
     }
 
     /**
@@ -324,8 +354,8 @@ public final class O11yRecorder implements AutoCloseable {
      * Go's {@code o11ytest.AssertConforms} in the same order:
      * <ol>
      *   <li>the resource carries the schema URL and every required tier-0 attribute;</li>
-     *   <li>the trace and log flush that runs before the remaining checks, so buffered telemetry
-     *       is counted, completed within its timeout and succeeded;</li>
+     *   <li>the trace, metric and log flush that runs before the remaining checks, so buffered
+     *       telemetry is counted, completed within its timeout and succeeded;</li>
      *   <li>after that flush, the {@code o11y.schema.violations}
      *       self-metric shows no secret-classified attribute the code under test tried to put on a
      *       span, log record or the resource (the pipeline removed it, but secrets must never be
@@ -346,16 +376,18 @@ public final class O11yRecorder implements AutoCloseable {
         List<String> problems = new ArrayList<>();
         ConformanceChecks.checkResource(telemetry.resource(), problems);
         // Capture metrics and exemplars before forceFlush() resets the in-memory reader's
-        // exemplar reservoirs, then collect again after flush for violations recorded during flush.
+        // exemplar reservoirs and drains delta data, then collect again after flush for
+        // violations recorded during flush.
         List<MetricData> beforeFlush = metrics();
         flushForChecks(problems);
         List<MetricData> collected = metrics();
-        ConformanceChecks.checkViolations(collected, problems);
+        List<MetricData> combinedMetrics = combineForChecks(collected);
+        ConformanceChecks.checkViolations(combinedMetrics, problems);
         ConformanceChecks.checkLogs(telemetry.policy(), logs(), entries(), problems);
         ConformanceChecks.checkSpans(telemetry.policy(), spans(), problems);
         List<String> metricProblems = new ArrayList<>();
         ConformanceChecks.checkMetrics(telemetry.policy(), beforeFlush, metricProblems);
-        ConformanceChecks.checkMetrics(telemetry.policy(), collected, metricProblems);
+        ConformanceChecks.checkMetrics(telemetry.policy(), combinedMetrics, metricProblems);
         problems.addAll(new LinkedHashSet<>(metricProblems));
         if (!problems.isEmpty()) {
             throw new AssertionError("libo11y conformance check failed:\n  - " + String.join("\n  - ", problems));
@@ -468,10 +500,12 @@ public final class O11yRecorder implements AutoCloseable {
     /**
      * Parses top-level string fields of one complete, valid JSON object line, ignoring nested
      * objects and arrays so caller attributes or messages cannot shadow top-level {@code trace_id}
-     * or {@code span_id}. Returns an empty map if the line is not a valid RFC 8259 JSON object.
+     * or {@code span_id}. Returns an empty map if the line is not a valid RFC 8259 JSON object or
+     * repeats a top-level correlation key ({@code trace_id} or {@code span_id}).
      */
     static Map<String, String> topLevelJsonStrings(String line) {
         Map<String, String> out = new LinkedHashMap<>();
+        Set<String> seenKeys = new LinkedHashSet<>();
         int[] pos = {skipWs(line, 0)};
         int n = line.length();
         if (pos[0] >= n || line.charAt(pos[0]) != '{') {
@@ -487,6 +521,9 @@ public final class O11yRecorder implements AutoCloseable {
             pos[0] = skipWs(line, pos[0]);
             String key = readJsonString(line, pos);
             if (key == null) {
+                return Map.of();
+            }
+            if (!seenKeys.add(key) && ("trace_id".equals(key) || "span_id".equals(key))) {
                 return Map.of();
             }
             pos[0] = skipWs(line, pos[0]);
@@ -568,7 +605,7 @@ public final class O11yRecorder implements AutoCloseable {
                         }
                         int code = 0;
                         for (int k = 0; k < 4; k++) {
-                            int d = Character.digit(s.charAt(i + k), 16);
+                            int d = asciiHexDigit(s.charAt(i + k));
                             if (d < 0) {
                                 return null;
                             }
@@ -586,6 +623,19 @@ public final class O11yRecorder implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    private static int asciiHexDigit(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        }
+        return -1;
     }
 
     private static final int MAX_JSON_DEPTH = 128;

@@ -604,4 +604,55 @@ class AssertConformsTest {
         assertTrue(err.getMessage().contains("on traces"), err.getMessage());
         assertTrue(err.getMessage().contains("missing required attribute"), err.getMessage());
     }
+
+    @Test
+    void attachedDeltaMetricReaderRetainsViolationsAcrossFlushAndCollections() {
+        var spanExporter = io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter.create();
+        var deltaReader = io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader.createDelta();
+        var logExporter = io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter.create();
+        var console = new java.io.ByteArrayOutputStream();
+        List<StructuredLogger.LogEntry> entries = new java.util.concurrent.CopyOnWriteArrayList<>();
+        Telemetry telemetry = ing.o11y.libo11y.O11y.init(ing.o11y.libo11y.O11yOptions.builder()
+                .serviceName("delta-service")
+                .environment(Spec.DeploymentEnvironment.TEST)
+                .env(ing.o11y.libo11y.O11yEnv.HERMETIC)
+                .runtimeMetrics(false)
+                .consoleOutput(console)
+                .addSpanProcessor(io.opentelemetry.sdk.trace.export.SimpleSpanProcessor.create(spanExporter))
+                .metricReader(deltaReader)
+                .addLogRecordProcessor(io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor.create(logExporter))
+                .addExtraLogSink(entries::add)
+                .build());
+        try (O11yRecorder rec =
+                O11yRecorder.attach(spanExporter, deltaReader, logExporter, console, entries, telemetry)) {
+            telemetry.logger().info("secret-1", Map.of(SECRET_KEY, "Bearer first"));
+            // Direct assertConforms() must catch the delta violation even though it collects before flushing.
+            AssertionError err1 = conformanceFailure(rec);
+            assertTrue(
+                    err1.getMessage().contains("emitted secret-classified attributes on logs (1 redaction(s) counted)"),
+                    err1.getMessage());
+
+            // A second violation followed by metrics() and forceFlush() must combine with the first.
+            telemetry.logger().info("secret-2", Map.of(SECRET_KEY, "Bearer second"));
+            rec.metrics();
+            rec.forceFlush();
+            AssertionError err2 = conformanceFailure(rec);
+            assertTrue(
+                    err2.getMessage().contains("emitted secret-classified attributes on logs (2 redaction(s) counted)"),
+                    err2.getMessage());
+
+            // reset() clears retained delta violations.
+            rec.reset();
+            assertDoesNotThrow(rec::assertConforms);
+        }
+    }
+
+    @Test
+    void cumulativeMetricReaderDoesNotDoubleCountViolations(O11yRecorder rec) {
+        rec.telemetry().logger().info("one-secret", Map.of(SECRET_KEY, "Bearer once"));
+        AssertionError err = conformanceFailure(rec);
+        assertTrue(
+                err.getMessage().contains("emitted secret-classified attributes on logs (1 redaction(s) counted)"),
+                err.getMessage());
+    }
 }
