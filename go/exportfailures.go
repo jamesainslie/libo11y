@@ -119,7 +119,12 @@ func (f *exportFailures) record(err error) {
 // a count of the failed exports beyond the first maxWindowErrors.
 func (f *exportFailures) during(ctx context.Context, call func(context.Context) error) error {
 	w := f.open()
-	err := call(ctx)
+	return f.finish(w, call(ctx))
+}
+
+// finish closes w and returns err joined with the failures recorded while w
+// was open that err does not already carry.
+func (f *exportFailures) finish(w *failureWindow, err error) error {
 	errs, keys, more := f.close(w)
 	carried := treeKeys(err)
 	for i, failure := range errs {

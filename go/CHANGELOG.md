@@ -10,6 +10,11 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `SDK.ForceFlush` now flushes active log, metric, and trace providers
+  concurrently under one shared deadline (returning per-signal timeout or
+  cancellation errors for unfinished flushes) so a blocked processor or
+  exporter cannot hold `ForceFlush` past `ctx` or prevent other signals from
+  flushing.
 - Span and log processor shutdown wrappers now stop forwarding `OnStart`,
   `OnEnd`, `OnEmit`, `Enabled`, and `ForceFlush` once shutdown starts, even
   when a canceled shutdown context causes the upstream provider to return
