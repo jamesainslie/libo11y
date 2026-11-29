@@ -195,10 +195,12 @@ const compositeWalkBudget = fanout.MaxGroupNodes
 
 // compositeWalk is the state of one walk over a composite value: the
 // identities of the maps, slices, and pointers on the current path, to cut
-// references back into it, and the remaining node budget.
+// references back into it, the remaining node budget, and whether any bound
+// (depth, budget, or cycle) truncated a canonical node walk.
 type compositeWalk struct {
-	onPath []uintptr
-	budget int
+	onPath    []uintptr
+	budget    int
+	truncated bool
 }
 
 func newCompositeWalk() *compositeWalk { return &compositeWalk{budget: compositeWalkBudget} }
@@ -206,7 +208,17 @@ func newCompositeWalk() *compositeWalk { return &compositeWalk{budget: composite
 // spend takes one node from the budget and reports whether any remained.
 func (w *compositeWalk) spend() bool {
 	w.budget--
-	return w.budget >= 0
+	if w.budget < 0 {
+		w.truncated = true
+		return false
+	}
+	return true
+}
+
+// truncate marks the walk as truncated and returns canonicalTruncated.
+func (w *compositeWalk) truncate() string {
+	w.truncated = true
+	return canonicalTruncated
 }
 
 // enter records that the walk descends into v and reports false when v is
@@ -216,6 +228,7 @@ func (w *compositeWalk) spend() bool {
 func (w *compositeWalk) enter(v reflect.Value) bool {
 	id := identity(v)
 	if id != 0 && slices.Contains(w.onPath, id) {
+		w.truncated = true
 		return false
 	}
 	w.onPath = append(w.onPath, id)
@@ -368,16 +381,27 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 						bestVal   any
 						bestOrder string
 						bestType  string
+						bestTrunc bool
+						tied      bool
 					)
 					for k := i; k < j; k++ {
 						mv := members[k].value
-						order := canonicalOrderKey(mv, orderBudget)
+						order, trunc := canonicalOrderKey(mv, orderBudget)
 						typ := fmt.Sprintf("%T", mv)
-						if k == i || order < bestOrder || (order == bestOrder && typ < bestType) {
-							bestVal, bestOrder, bestType = mv, order, typ
+						switch {
+						case k == i || order < bestOrder || (order == bestOrder && typ < bestType):
+							bestVal, bestOrder, bestType, bestTrunc, tied = mv, order, typ, trunc, false
+						case order == bestOrder && typ == bestType && (bestTrunc || trunc):
+							// At least one candidate truncated under
+							// orderBudget and may diverge under the full
+							// canonical walk; omit deterministically instead
+							// of picking by map order.
+							tied = true
 						}
 					}
-					kept[key] = c.policy.token(canonicalAny(bestVal))
+					if !tied {
+						kept[key] = c.policy.token(canonicalAny(bestVal))
+					}
 				}
 				i = j
 				continue
@@ -390,6 +414,8 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 				winnerVal   any
 				winnerOrder string
 				winnerType  string
+				winnerTrunc bool
+				tied        bool
 				spent       int
 			)
 			for k := i; k < j; k++ {
@@ -403,14 +429,19 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 				if !mk {
 					continue
 				}
-				order := canonicalOrderKey(mv, orderBudget)
+				order, trunc := canonicalOrderKey(mv, orderBudget)
 				typ := fmt.Sprintf("%T", mv)
-				if !hasWinner || order < winnerOrder || (order == winnerOrder && typ < winnerType) {
-					hasWinner, winnerVal, winnerOrder, winnerType = true, mv, order, typ
+				switch {
+				case !hasWinner || order < winnerOrder || (order == winnerOrder && typ < winnerType):
+					hasWinner, winnerVal, winnerOrder, winnerType, winnerTrunc, tied = true, mv, order, typ, trunc, false
+				case order == winnerOrder && typ == winnerType && (winnerTrunc || trunc || !reflect.DeepEqual(winnerVal, mv)):
+					// Bounded comparison cannot prove these colliding values
+					// equivalent; omit deterministically across sinks and runs.
+					tied = true
 				}
 			}
 			w.budget -= spent
-			if hasWinner {
+			if hasWinner && !tied {
 				kept[key] = winnerVal
 			}
 			i = j

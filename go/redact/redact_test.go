@@ -953,26 +953,58 @@ func TestStructTiedMapKeysAreDeterministic(t *testing.T) {
 	emptyGroups := map[float64]any{}
 	emptyGroups[math.NaN()] = struct{}{}
 	emptyGroups[math.NaN()] = emptyWrapper{}
+	jsonEqualTypes := map[secretKey]any{
+		{ID: 1, Tok: "s1"}: int(1000000),
+		{ID: 2, Tok: "s2"}: float64(1000000),
+	}
+	tInstant := time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("", 0))
+	fixedZones := map[secretKey]any{
+		{ID: 1, Tok: "s1"}: tInstant,
+		{ID: 2, Tok: "s2"}: tInstant.In(time.FixedZone("", 3600)),
+	}
 
 	for name, payload := range map[string]any{
 		"redacted keys":      redactedMap,
 		"two NaN keys":       twoNaN,
 		"empty group values": emptyGroups,
+		"int vs float64":     jsonEqualTypes,
+		"time fixed zones":   fixedZones,
 	} {
 		t.Run(name, func(t *testing.T) {
 			first, err := json.Marshal(redact.Struct(payload))
 			if err != nil {
 				t.Fatal(err)
 			}
+			firstShape := describeSlogValue(redact.Struct(payload).LogValue())
 			for range 30 {
 				got, err := json.Marshal(redact.Struct(payload))
 				if err != nil {
 					t.Fatal(err)
 				}
 				if string(got) != string(first) {
-					t.Fatalf("tied map key ordering is not deterministic:\n%s\n%s", first, got)
+					t.Fatalf("tied map key JSON ordering is not deterministic:\n%s\n%s", first, got)
+				}
+				if gotShape := describeSlogValue(redact.Struct(payload).LogValue()); gotShape != firstShape {
+					t.Fatalf("tied map key slog.Value ordering is not deterministic:\n%s\n%s", firstShape, gotShape)
 				}
 			}
 		})
 	}
+}
+
+func describeSlogValue(v slog.Value) string {
+	v = v.Resolve()
+	if v.Kind() == slog.KindGroup {
+		var b strings.Builder
+		b.WriteString("Group{")
+		for i, a := range v.Group() {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, "%q=%s", a.Key, describeSlogValue(a.Value))
+		}
+		b.WriteString("}")
+		return b.String()
+	}
+	return fmt.Sprintf("%s:%v", v.Kind(), v.Any())
 }
