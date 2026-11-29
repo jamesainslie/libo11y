@@ -1032,13 +1032,77 @@ fn shutdown_deadline_preserves_batch_exporter_rejection_while_custom_processor_b
     );
     assert_eq!(err.failures().len(), 1, "{err}");
     assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(
+        err.failures()[0].is_timeout(),
+        "timed-out signal with export rejections must keep is_timeout() == true: {err}"
+    );
+    let errors: Vec<String> = err.failures()[0]
+        .errors()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|msg| msg.contains("collector rejected final spans 503")),
+        "missing batch export rejection in errors(): {errors:?}"
+    );
     let rendered = err.to_string();
     assert!(
         rendered.contains("collector rejected final spans 503"),
         "missing batch export rejection: {rendered}"
     );
     assert!(
-        rendered.contains("deadline exceeded") || rendered.contains("timed out"),
+        rendered.contains("deadline exceeded"),
         "missing timeout detail: {rendered}"
     );
+}
+
+#[test]
+fn dropping_sdk_during_unwind_with_panicking_processor_does_not_abort() {
+    // Run the unwind-drop scenario in a subprocess so a double-panic abort in
+    // `SdkTracerProvider::drop` would fail with non-zero status instead of
+    // killing the test runner.
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("dropping_sdk_during_unwind_with_panicking_processor_child")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("LIBO11Y_UNWIND_DROP_CHILD", "1")
+        .output()
+        .expect("spawn child test");
+    assert!(
+        output.status.success(),
+        "child aborted or failed: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "invoked in a subprocess by dropping_sdk_during_unwind_with_panicking_processor_does_not_abort"]
+fn dropping_sdk_during_unwind_with_panicking_processor_child() {
+    if std::env::var_os("LIBO11Y_UNWIND_DROP_CHILD").is_none() {
+        return;
+    }
+    let spans = Spans::default();
+    let spans_for_check = spans.clone();
+    let sdk = hermetic("unwind-drop-panicking-proc")
+        .with_span_processor(PanickingShutdown)
+        .with_span_exporter(spans)
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("op").end();
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _sdk = sdk;
+        panic!("application unwind while holding last SDK reference");
+    }));
+    assert!(caught.is_err(), "outer application panic should be caught");
+    assert!(
+        spans_for_check.was_shut_down(),
+        "sibling batch span exporter must still shut down when injected processor panics during Drop"
+    );
+    assert_eq!(spans_for_check.names(), ["op"]);
 }
