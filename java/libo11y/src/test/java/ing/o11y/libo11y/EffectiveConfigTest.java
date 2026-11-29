@@ -71,7 +71,12 @@ class EffectiveConfigTest {
         assertEquals("off", cfg.get("o11y.config.console"));
         assertEquals("true", cfg.get("o11y.config.runtime_metrics"));
         assertEquals("DEBUG", config(b -> b.logLevel(Severity.DEBUG)).get("o11y.config.level"));
-        assertEquals("ERROR", config(b -> b.logLevel(Severity.FATAL)).get("o11y.config.level"));
+        // The level is named as Go's slog.Level.String() names it, the same text the console
+        // level field and the OTLP severity text carry.
+        assertEquals("ERROR+4", config(b -> b.logLevel(Severity.FATAL)).get("o11y.config.level"));
+        assertEquals("DEBUG-4", config(b -> b.logLevel(Severity.TRACE)).get("o11y.config.level"));
+        assertEquals("DEBUG+1", config(b -> b.logLevel(Severity.DEBUG2)).get("o11y.config.level"));
+        assertEquals("INFO+1", config(b -> b.logLevel(Severity.INFO2)).get("o11y.config.level"));
     }
 
     @Test
