@@ -19,7 +19,7 @@ browsers, Manifest V3 extensions and React Native apps.
 |----------|--------|----------|
 | Go | Implemented | [`go/`](go/) |
 | TypeScript | Implemented for Bun, Node, browsers and Manifest V3 extensions. The browser packages first ship in `ts/v0.2.1`, browser RUM in `ts/v0.3.0`, and session replay and the React Native preview in `ts/v0.4.0` | [`ts/`](ts/) |
-| Zig | Implemented for Zig 0.17.1 (`zig/v0.1.0`) | [`zig/`](zig/) |
+| Zig | Implemented for Zig 0.17.1 (`zig/v0.2.0`) | [`zig/`](zig/) |
 | Python | Implemented for Python 3.12, 3.13, and 3.14 (`python/v0.1.0`) | [`python/`](python/) |
 | C | Implemented for C11 (`c/v0.2.0`, pure C11 ABI backed by `zig/`) | [`c/`](c/) |
 | Rust | Implemented for Rust 1.88+ (`rust/v0.2.0`; `libo11y-sqlx` requires 1.94) | [`rust/`](rust/) |
@@ -359,14 +359,14 @@ and [`ts/packages/web`](ts/packages/web) and
 ## Installation (Zig)
 
 ```sh
-zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0
+zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.2.0
 ```
 
 Requires Zig 0.17.1. The package exports `o11y`, `o11ytest`, and `o11yhttp`
 by default, plus option-gated integrations `o11yhttpz` (`.httpz = true`),
 `o11ypg` (`.pg = true`), and `o11ysqlite` (`.sqlite = true`) whose
 third-party libraries are lazy and fetched only when enabled. It implements
-spec 1.2.0.
+spec 1.3.0.
 
 ## Quick start (Zig)
 

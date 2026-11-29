@@ -17,7 +17,7 @@ The TypeScript columns describe the `@libo11y/*` packages on Bun 1.3.13 and
 Node 24. They are built on OpenTelemetry JS 3.x (`@opentelemetry/api`
 1.10.0, the SDK packages at 3.1.1 and the OTLP exporters at 0.301.1).
 
-The Zig columns describe `libo11y-zig` (`zig/v0.1.0`) on Zig 0.17.1. Because
+The Zig columns describe `libo11y-zig` (`zig/v0.2.0`) on Zig 0.17.1. Because
 upstream `opentelemetry-zig` did not meet the contract (process-global
 configuration, un-deadlined shutdown and retries, unredacted exemplars,
 missing TLS client certs/ALPN), libo11y Zig owns its telemetry pipeline
@@ -59,7 +59,7 @@ capabilities row by row. All three pass the full shared `conformance/` suite
 cases).
 
 The matrix describes the latest releases: `go/v0.5.1`, `ts/v0.5.0`,
-`zig/v0.1.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.2.0`.
+`zig/v0.2.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.2.0`.
 
 A status describes how a capability is designed and built. It does not say
 the release is free of defects in it. The section "Known defects in the

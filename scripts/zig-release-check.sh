@@ -5,7 +5,7 @@
 # Usage: zig-release-check.sh [VERSION] [--url URL]
 #
 # Defaults:
-#   VERSION  v0.1.0 (leading v is optional; `make zig-release-check` passes
+#   VERSION  v0.2.0 (leading v is optional; `make zig-release-check` passes
 #            v$(ZIG_RELEASE_VERSION)).
 #
 # Without --url:
@@ -25,7 +25,7 @@
 # none of the optional lazy dependencies (httpz, pg, sqlite) were fetched.
 set -euo pipefail
 
-version="v0.1.0"
+version="v0.2.0"
 version_set=false
 url=""
 

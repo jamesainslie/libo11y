@@ -17,7 +17,7 @@ libo11y/
   scripts/       release and schema checks, with their tests
   rust/          Rust workspace (rust/v0.1.0)
   java/          Java 21+ Maven reactor (OpenTelemetry, Micrometer, Spring Boot 4)
-  zig/           Zig package (zig/v0.1.0), published through the
+  zig/           Zig package (zig/v0.2.0), published through the
                  root build.zig and build.zig.zon shim
   python/        Python package (python/v0.1.0), published to PyPI as
                  libo11y with optional extras
