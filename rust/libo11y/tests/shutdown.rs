@@ -771,15 +771,18 @@ fn panicking_span_processor_preserves_batch_export_rejection() {
 
 #[test]
 fn disabled_pipelines_skip_unused_env_lookups() {
-    // without_log_export() does not read OTEL_BLRP_* keys.
+    // Disabling all three exporters skips OTEL_BLRP_*, OTEL_BSP_*, and
+    // OTEL_METRIC_EXPORT_INTERVAL.
     let sdk = Sdk::builder()
-        .service_name("no-logs-env")
+        .service_name("no-exporters-env")
         .environment(Environment::Test)
         .without_log_export()
         .env_lookup(EnvLookup::from_fn(|key| {
             assert!(
-                !key.starts_with("OTEL_BLRP_"),
-                "unexpected log batch env lookup: {key}"
+                !key.starts_with("OTEL_BLRP_")
+                    && !key.starts_with("OTEL_BSP_")
+                    && key != "OTEL_METRIC_EXPORT_INTERVAL",
+                "unexpected unused pipeline env lookup: {key}"
             );
             match key {
                 "OTEL_TRACES_EXPORTER" | "OTEL_METRICS_EXPORTER" => Some("none".to_owned()),
@@ -787,17 +790,20 @@ fn disabled_pipelines_skip_unused_env_lookups() {
             }
         }))
         .build()
-        .expect("build succeeds without log batch env reads");
+        .expect("build succeeds without unused pipeline env reads");
     sdk.shutdown().expect("shutdown");
 
-    // OTEL_SDK_DISABLED=true does not read OTEL_METRIC_EXPORT_INTERVAL.
+    // OTEL_SDK_DISABLED=true skips OTEL_METRIC_EXPORT_INTERVAL, OTEL_BSP_*,
+    // and OTEL_BLRP_*.
     let sdk = Sdk::builder()
         .service_name("disabled-env")
         .environment(Environment::Test)
         .env_lookup(EnvLookup::from_fn(|key| {
             assert!(
-                key != "OTEL_METRIC_EXPORT_INTERVAL",
-                "unexpected metric interval lookup while disabled"
+                !key.starts_with("OTEL_BLRP_")
+                    && !key.starts_with("OTEL_BSP_")
+                    && key != "OTEL_METRIC_EXPORT_INTERVAL",
+                "unexpected pipeline env lookup while disabled: {key}"
             );
             match key {
                 "OTEL_SDK_DISABLED" => Some("true".to_owned()),
@@ -807,4 +813,232 @@ fn disabled_pipelines_skip_unused_env_lookups() {
         .build()
         .expect("build succeeds while disabled");
     sdk.shutdown().expect("shutdown");
+}
+
+#[test]
+fn overlapping_flush_does_not_block_shutdown_of_healthy_span_exporter() {
+    use std::sync::atomic::Ordering;
+
+    let processor = GatedFlushProcessor::default();
+    let _release = Release(processor.release.clone());
+    let spans = Spans::default();
+    let sdk = hermetic("overlap-flush-shutdown")
+        .with_span_processor(processor.clone())
+        .with_span_exporter(spans.clone())
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("first").end();
+
+    let flusher_sdk = sdk.clone();
+    let flusher = std::thread::spawn(move || flusher_sdk.force_flush_with_timeout(Duration::MAX));
+    processor.flushing.wait();
+
+    // Emit another span while the custom processor is still blocked inside the
+    // long-running flush, then call shutdown with a short deadline.
+    sdk.tracer("t").start("second").end();
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_millis(150))
+        .expect_err("custom processor flush blocks shutdown");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(err.failures()[0].is_timeout(), "{err}");
+    assert_eq!(
+        processor.shutdowns.load(Ordering::SeqCst),
+        0,
+        "custom processor shutdown must wait for its active flush"
+    );
+    assert!(
+        spans.was_shut_down(),
+        "healthy batch exporter must shut down even while another processor's flush is active"
+    );
+    assert_eq!(spans.names(), ["first", "second"]);
+
+    processor.release.open();
+    let _ = flusher.join().expect("flusher joined");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while processor.shutdowns.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(processor.shutdowns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn direct_tracer_provider_flush_and_shutdown_serialize_and_stay_bounded() {
+    use std::sync::atomic::Ordering;
+
+    // Direction 1: direct tracer_provider().force_flush() holds Busy, so
+    // Sdk::shutdown must not overlap it while still shutting down the healthy
+    // batch exporter.
+    let processor = GatedFlushProcessor::default();
+    let _release1 = Release(processor.release.clone());
+    let spans = Spans::default();
+    let sdk = hermetic("direct-flush-vs-sdk-shutdown")
+        .with_span_processor(processor.clone())
+        .with_span_exporter(spans.clone())
+        .build()
+        .expect("SDK");
+    let direct_provider = sdk.tracer_provider().clone();
+    let direct_flush = std::thread::spawn(move || direct_provider.force_flush());
+    processor.flushing.wait();
+
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_millis(150))
+        .expect_err("direct flush holds processor gate");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(err.failures()[0].is_timeout(), "{err}");
+    assert_eq!(
+        processor.shutdowns.load(Ordering::SeqCst),
+        0,
+        "shutdown must not overlap an active direct force_flush"
+    );
+    assert!(spans.was_shut_down());
+    processor.release.open();
+    direct_flush
+        .join()
+        .expect("direct flush joined")
+        .expect("direct flush ok");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while processor.shutdowns.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(processor.shutdowns.load(Ordering::SeqCst), 1);
+
+    // Direction 2: timed-out Sdk::force_flush holds Busy; direct
+    // tracer_provider().force_flush() must not re-enter the processor, and
+    // direct tracer_provider().shutdown_with_timeout(150ms) must respect its
+    // deadline and finish shutdown once the flush unblocks.
+    let processor = GatedFlushProcessor::default();
+    let _release2 = Release(processor.release.clone());
+    let sdk = hermetic("sdk-flush-vs-direct-shutdown")
+        .with_span_processor(processor.clone())
+        .build()
+        .expect("SDK");
+    let _ = sdk.force_flush_with_timeout(Duration::from_millis(100));
+    processor.flushing.wait();
+
+    let direct_flush_err = sdk
+        .tracer_provider()
+        .force_flush()
+        .expect_err("direct flush must observe active flush");
+    assert!(
+        direct_flush_err
+            .to_string()
+            .contains("still running from an earlier call"),
+        "{direct_flush_err}"
+    );
+    assert_eq!(processor.flushes.load(Ordering::SeqCst), 1);
+
+    let start = Instant::now();
+    let direct_shutdown_err = sdk
+        .tracer_provider()
+        .shutdown_with_timeout(Duration::from_millis(150))
+        .expect_err("direct shutdown must time out while flush is blocked");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "direct shutdown waited {:?}",
+        start.elapsed()
+    );
+    assert!(
+        direct_shutdown_err.to_string().contains("Timeout(150ms)"),
+        "{direct_shutdown_err}"
+    );
+    assert_eq!(processor.shutdowns.load(Ordering::SeqCst), 0);
+
+    processor.release.open();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while processor.shutdowns.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(processor.shutdowns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn dropping_sdk_with_blocked_flush_stays_bounded() {
+    use std::sync::atomic::Ordering;
+
+    let processor = GatedFlushProcessor::default();
+    let _release = Release(processor.release.clone());
+    let sdk = hermetic("drop-with-blocked-flush")
+        .with_span_processor(processor.clone())
+        .build()
+        .expect("SDK");
+    let _ = sdk.force_flush_with_timeout(Duration::from_millis(100));
+    processor.flushing.wait();
+
+    // Upstream SdkTracerProvider::drop calls shutdown_with_timeout(5s). Dropping
+    // the Sdk must stay bounded by that 5s timeout rather than hanging forever.
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(sdk);
+        let _ = dropped_tx.send(());
+    });
+    dropped_rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("Sdk::drop remained bounded while flush was blocked");
+    dropper.join().expect("dropper joined");
+    assert_eq!(processor.shutdowns.load(Ordering::SeqCst), 0);
+
+    processor.release.open();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while processor.shutdowns.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(processor.shutdowns.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Debug, Clone)]
+struct SignalingRejectingSpanExporter {
+    message: &'static str,
+    rejected: Gate,
+}
+
+impl opentelemetry_sdk::trace::SpanExporter for SignalingRejectingSpanExporter {
+    async fn export(
+        &self,
+        _: Vec<opentelemetry_sdk::trace::SpanData>,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        let err = opentelemetry_sdk::error::OTelSdkError::InternalFailure(self.message.to_owned());
+        self.rejected.open();
+        Err(err)
+    }
+}
+
+#[test]
+fn shutdown_deadline_preserves_batch_exporter_rejection_while_custom_processor_blocks() {
+    let processor = GatedFlushProcessor::default();
+    let _release = Release(processor.release.clone());
+    let rejected = Gate::default();
+    let sdk = hermetic("deadline-preserves-rejection")
+        .with_span_processor(processor.clone())
+        .with_span_exporter(SignalingRejectingSpanExporter {
+            message: "collector rejected final spans 503",
+            rejected: rejected.clone(),
+        })
+        .build()
+        .expect("SDK");
+    let _ = sdk.force_flush_with_timeout(Duration::from_millis(100));
+    processor.flushing.wait();
+
+    // Queue a fresh span so the batch exporter runs a rejecting export during
+    // shutdown while the custom processor remains blocked in its flush.
+    sdk.tracer("t").start("op").end();
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_millis(300))
+        .expect_err("shutdown reports both timeout and batch export rejection");
+    assert!(
+        rejected.is_open(),
+        "batch exporter rejected before shutdown deadline"
+    );
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("collector rejected final spans 503"),
+        "missing batch export rejection: {rendered}"
+    );
+    assert!(
+        rendered.contains("deadline exceeded") || rendered.contains("timed out"),
+        "missing timeout detail: {rendered}"
+    );
 }

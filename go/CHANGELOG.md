@@ -45,9 +45,11 @@ adhere to [Semantic Versioning](https://semver.org/).
 - `complex64` and `complex128` values (and pointers, slices, or maps holding
   them) are now classified on their `r` and `i` components on every slog
   sink and rendered as `{i, r}` objects under `PIIHash`, matching `otelslog`.
-- Failed `New` and `Setup` initialization cleanup now bounds its wait by
-  `ctx.Done()`, so an unresponsive injected exporter or reader cannot hang
-  failed construction past the caller's deadline.
+- Failed `New` and `Setup` initialization cleanup (including duplicate `Setup`
+  returning `ErrAlreadySetup`) now bounds its wait by `ctx.Done()` or the
+  default 5-second shutdown timeout when the caller's context has no deadline,
+  so an unresponsive injected exporter or reader cannot hang failed
+  construction indefinitely.
 - Nested `slog.Group` attributes and `WithGroup` chains now enforce the same
   16-level depth and 2048-node limits in both fan-out preprocessing and
   per-sink classification, failing closed past either bound.

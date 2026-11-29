@@ -786,17 +786,20 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
         env: &env,
     });
     let exemplar_filter = ExemplarFilter::resolve(settings.exemplar_filter, &env);
-    let metric_export_interval = if disabled {
-        crate::metrics::DEFAULT_EXPORT_INTERVAL
-    } else {
-        export_interval(&env)
-    };
+    let metric_export_interval =
+        if !disabled && (exporters.metrics.is_some() || !settings.extra_metric_sinks.is_empty()) {
+            export_interval(&env)
+        } else {
+            crate::metrics::DEFAULT_EXPORT_INTERVAL
+        };
     let trace_limits = span_limits(&env);
-    let trace_batch = batch_config(&env);
-    let log_batch = exporters
-        .logs
-        .is_some()
-        .then(|| crate::logs::batch_config(&env));
+    let trace_batch = if !disabled && exporters.spans.is_some() {
+        batch_config(&env)
+    } else {
+        opentelemetry_sdk::trace::BatchConfig::default()
+    };
+    let log_batch =
+        (!disabled && exporters.logs.is_some()).then(|| crate::logs::batch_config(&env));
 
     // Guard constructed providers so an unwind during subsequent assembly
     // (such as a panicking user metric view) shuts them down through

@@ -191,16 +191,21 @@ class YamlV3CompatTest {
 
     @Test
     void firstDocumentDecodeErrorWinsOverSecondDocumentSyntaxError() {
-        String yaml = "bogus: 1\n---\nfoo: [\n";
-        AppRegistryValidator.AppRegistryParseException ex = assertThrows(
-                AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(yaml));
-        assertEquals("unknown-key", ex.kind());
+        for (String yaml : List.of(
+                "bogus: 1\n---\nfoo: [\n",
+                "schema: x\nbogus: 1\n...\n%YAML 1.2\n---\na: b\n",
+                "schema: \"a\\'b\"\nbogus: 1\n---\nfoo: \"unterminated\n")) {
+            AppRegistryValidator.AppRegistryParseException ex = assertThrows(
+                    AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(yaml), yaml);
+            assertEquals("unknown-key", ex.kind(), yaml);
+        }
     }
 
     @Test
     void blockAndFlowNestingLimitsAreTrackedSeparately() {
-        // 10,000 flow sequences inside a block sequence still stays within both 10,000 caps.
-        String nested = "a:\n  - " + "[".repeat(5_000) + "]".repeat(5_000) + "\n";
+        // 10,000 flow sequences inside a block sequence exceeds a combined 10,000 cap (10,002 total)
+        // while staying within each separate 10,000 limit, matching yaml.v3.
+        String nested = "a:\n  - " + "[".repeat(10_000) + "]".repeat(10_000) + "\n";
         AppRegistryValidator.AppRegistryParseException ex = assertThrows(
                 AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(nested));
         assertEquals("unknown-key", ex.kind());

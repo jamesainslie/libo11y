@@ -386,6 +386,55 @@ impl fmt::Display for StillRunningError {
 
 impl std::error::Error for StillRunningError {}
 
+/// Error value used when a caller deadline expires after export rejections
+/// were already recorded in the step's failure window.
+#[derive(Debug)]
+struct DeadlineExceededError(Duration);
+
+impl fmt::Display for DeadlineExceededError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "deadline exceeded after {:?}", self.0)
+    }
+}
+
+impl std::error::Error for DeadlineExceededError {}
+
+/// Drops a caught panic payload without letting a panicking `Drop` impl unwind
+/// out of a lifecycle worker or suppress its failure report.
+fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(secondary);
+    }
+}
+
+/// Releases a signal-level [`Busy`] gate on drop, including on unwind.
+struct StepBusyGuard(Option<Arc<Busy>>);
+
+impl Drop for StepBusyGuard {
+    fn drop(&mut self) {
+        if let Some(busy) = self.0.take() {
+            busy.release();
+        }
+    }
+}
+
+/// Shared handle to an open [`FailureWindow`](crate::export::failures::FailureWindow)
+/// so either the worker (when it finishes before the deadline) or the caller
+/// (when the deadline expires first) can close and drain recorded rejections
+/// exactly once.
+#[derive(Clone)]
+struct SharedWindow(Arc<Mutex<Option<crate::export::failures::FailureWindow>>>);
+
+impl SharedWindow {
+    fn new(window: crate::export::failures::FailureWindow) -> Self {
+        Self(Arc::new(Mutex::new(Some(window))))
+    }
+
+    fn take(&self) -> Option<crate::export::failures::FailureWindow> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
 /// Whether a step of one signal is running, across calls. A flush that
 /// finds the signal claimed starts no step. A shutdown waits for the claim,
 /// so the provider is stopped once the running step ends.
@@ -426,8 +475,10 @@ impl Busy {
 /// One signal's part of a shutdown or flush.
 pub(crate) struct Step {
     pub(crate) signal: Signal,
-    /// Claimed while a step of this signal runs, across calls.
-    pub(crate) busy: Arc<Busy>,
+    /// Optional signal-wide gate claimed while a step of this signal runs,
+    /// across calls. `None` when the signal's pipeline enforces finer-grained
+    /// per-processor serialization itself.
+    pub(crate) busy: Option<Arc<Busy>>,
     /// Signal export-failure recorder. When set, a recording window is opened
     /// before waiting on `busy` so a shutdown queued behind an active flush
     /// still captures export failures recorded before the provider's shutdown
@@ -462,43 +513,54 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
 ) -> Vec<SignalFailure> {
     let deadline = Instant::now().checked_add(timeout);
     let (tx, rx) = mpsc::channel();
-    let mut outcomes: Vec<Option<FailureKind>> = (0..steps.len()).map(|_| None).collect();
+    let step_count = steps.len();
+    let mut outcomes: Vec<Option<FailureKind>> = (0..step_count).map(|_| None).collect();
+    let mut pending_windows: Vec<Option<SharedWindow>> = (0..step_count).map(|_| None).collect();
     let signals: Vec<Signal> = steps.iter().map(|step| step.signal).collect();
     let claimed = op == Op::Flush;
-    let mut prepared = Vec::with_capacity(steps.len());
+    let mut prepared = Vec::with_capacity(step_count);
     for (i, step) in steps.into_iter().enumerate() {
         // A flush claims its signal here, so a second flush adds no thread.
         // A shutdown claims it on its own thread, where it can wait.
-        if claimed && !step.busy.try_claim() {
+        if claimed && step.busy.as_ref().is_some_and(|busy| !busy.try_claim()) {
             outcomes[i] = Some(FailureKind::StillRunning);
             continue;
         }
         // Open the failure-recording window before waiting on `busy` so a
         // shutdown queued behind an active flush captures any export failure
-        // that happens while the flush finishes. Dropping `window` unregisters
-        // it automatically if thread spawning fails or the step panics.
-        let window = step.failures.as_ref().map(ExportFailures::open);
-        prepared.push((i, step, window));
+        // that happens while the flush finishes. Both the worker and caller
+        // hold a handle so whichever finishes first (worker or deadline)
+        // closes and drains the window once.
+        let shared = step
+            .failures
+            .as_ref()
+            .map(|failures| SharedWindow::new(failures.open()));
+        pending_windows[i].clone_from(&shared);
+        prepared.push((i, step, shared));
     }
     after_open();
     let mut pending = 0;
-    for (i, step, window) in prepared {
+    for (i, step, shared_window) in prepared {
         let tx = tx.clone();
-        let busy = Arc::clone(&step.busy);
+        let busy_for_worker = step.busy.clone();
         let run = step.run;
         let spawned = std::thread::Builder::new()
             .name(format!("libo11y-{}-{}", op.as_str(), step.signal))
             .spawn(move || {
-                if !claimed {
-                    busy.claim();
-                }
-                let left = deadline.map_or(timeout, |deadline| {
-                    deadline.saturating_duration_since(Instant::now())
-                });
-                let outcome =
-                    finish_step_outcome(catch_unwind(AssertUnwindSafe(|| run(left))), window);
-                busy.release();
-                // The caller may have stopped waiting; then nobody listens.
+                let outcome = {
+                    if !claimed && let Some(ref busy) = busy_for_worker {
+                        busy.claim();
+                    }
+                    let _busy_guard = StepBusyGuard(busy_for_worker);
+                    let left = deadline.map_or(timeout, |deadline| {
+                        deadline.saturating_duration_since(Instant::now())
+                    });
+                    let caught = catch_unwind(AssertUnwindSafe(|| run(left)));
+                    let window = shared_window.and_then(|shared| shared.take());
+                    finish_step_outcome(caught, window)
+                };
+                // `_busy_guard` is already dropped before sending `outcome` so
+                // a caller receiving completion never races a follow-up flush.
                 let _ = tx.send((i, outcome));
             });
         match spawned {
@@ -507,8 +569,11 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
                 pending += 1;
             }
             Err(err) => {
-                if claimed {
-                    step.busy.release();
+                if claimed && let Some(busy) = &step.busy {
+                    busy.release();
+                }
+                if let Some(shared) = pending_windows[i].take() {
+                    drop(shared.take());
                 }
                 outcomes[i] = Some(FailureKind::Errors(vec![Arc::new(err)]));
             }
@@ -524,13 +589,68 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
         };
         let Some((i, outcome)) = received else { break };
         outcomes[i] = outcome;
+        pending_windows[i] = None;
         pending -= 1;
     }
+    drain_timed_out_windows(&mut outcomes, &mut pending_windows, &rx, timeout);
     outcomes
         .into_iter()
         .zip(signals)
         .filter_map(|(outcome, signal)| outcome.map(|kind| SignalFailure { op, signal, kind }))
         .collect()
+}
+
+/// Closes and drains any failure window still open when the caller hits its
+/// deadline, preserving export rejections already recorded before the timeout.
+///
+/// If a worker already claimed its window right at the deadline boundary,
+/// briefly drains `rx` so its in-progress `finish_step_outcome` result is not
+/// dropped.
+fn drain_timed_out_windows(
+    outcomes: &mut [Option<FailureKind>],
+    pending_windows: &mut [Option<SharedWindow>],
+    rx: &mpsc::Receiver<(usize, Option<FailureKind>)>,
+    timeout: Duration,
+) {
+    while let Ok((i, outcome)) = rx.try_recv() {
+        outcomes[i] = outcome;
+        pending_windows[i] = None;
+    }
+    let mut need_worker_result = Vec::new();
+    for (i, (outcome, slot)) in outcomes
+        .iter_mut()
+        .zip(pending_windows.iter_mut())
+        .enumerate()
+    {
+        let Some(shared) = slot.take() else {
+            continue;
+        };
+        if let Some(window) = shared.take() {
+            let mut recorded = window.finish(Ok(()));
+            if !recorded.is_empty() && matches!(outcome, Some(FailureKind::TimedOut(_))) {
+                recorded.insert(0, Arc::new(DeadlineExceededError(timeout)) as SharedError);
+                *outcome = Some(FailureKind::Errors(recorded));
+            }
+        } else if matches!(outcome, Some(FailureKind::TimedOut(_))) {
+            need_worker_result.push(i);
+        }
+    }
+    if !need_worker_result.is_empty() {
+        let grace_deadline = Instant::now() + Duration::from_millis(50);
+        while !need_worker_result.is_empty() {
+            let left = grace_deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let Ok((i, outcome)) = rx.recv_timeout(left) else {
+                break;
+            };
+            if let Some(pos) = need_worker_result.iter().position(|&idx| idx == i) {
+                outcomes[i] = outcome;
+                need_worker_result.swap_remove(pos);
+            }
+        }
+    }
 }
 
 /// Converts a step thread's `catch_unwind` result and optional export-failure
@@ -540,17 +660,21 @@ fn finish_step_outcome(
     caught: std::thread::Result<OTelSdkResult>,
     window: Option<crate::export::failures::FailureWindow>,
 ) -> Option<FailureKind> {
-    let Ok(result) = caught else {
-        let mut errors = match window {
-            Some(window) => window.finish(Ok(())),
-            None => Vec::new(),
-        };
-        return if errors.is_empty() {
-            Some(FailureKind::Panicked)
-        } else {
-            errors.insert(0, Arc::new(ProviderPanickedError) as SharedError);
-            Some(FailureKind::Errors(errors))
-        };
+    let result = match caught {
+        Ok(result) => result,
+        Err(payload) => {
+            drop_panic_payload(payload);
+            let mut errors = match window {
+                Some(window) => window.finish(Ok(())),
+                None => Vec::new(),
+            };
+            return if errors.is_empty() {
+                Some(FailureKind::Panicked)
+            } else {
+                errors.insert(0, Arc::new(ProviderPanickedError) as SharedError);
+                Some(FailureKind::Errors(errors))
+            };
+        }
     };
     let provider_timeout = result.as_ref().err().and_then(provider_timeout_duration);
     let still_running = matches!(
@@ -780,7 +904,7 @@ mod tests {
     fn step(signal: Signal, run: Run) -> Step {
         Step {
             signal,
-            busy: Arc::default(),
+            busy: Some(Arc::default()),
             failures: None,
             run,
         }
@@ -912,7 +1036,7 @@ mod tests {
             Op::Flush,
             vec![Step {
                 signal: Signal::Metrics,
-                busy: Arc::clone(&busy),
+                busy: Some(Arc::clone(&busy)),
                 failures: None,
                 run: hung,
             }],
@@ -924,7 +1048,7 @@ mod tests {
             vec![
                 Step {
                     signal: Signal::Metrics,
-                    busy: Arc::clone(&busy),
+                    busy: Some(Arc::clone(&busy)),
                     failures: None,
                     run: Box::new(|_| unreachable!("no second thread")),
                 },
@@ -947,7 +1071,7 @@ mod tests {
                 Op::Flush,
                 vec![Step {
                     signal: Signal::Metrics,
-                    busy,
+                    busy: Some(busy),
                     failures: None,
                     run: ok(),
                 }],
@@ -966,7 +1090,7 @@ mod tests {
             Op::Flush,
             vec![Step {
                 signal: Signal::Metrics,
-                busy: Arc::clone(&busy),
+                busy: Some(Arc::clone(&busy)),
                 failures: None,
                 run: hung,
             }],
@@ -982,7 +1106,7 @@ mod tests {
             Op::Shutdown,
             vec![Step {
                 signal: Signal::Metrics,
-                busy,
+                busy: Some(busy),
                 failures: None,
                 run: Box::new(move |left| {
                     let _ = ran_tx.send(left);
@@ -1008,7 +1132,7 @@ mod tests {
             Op::Flush,
             vec![Step {
                 signal: Signal::Logs,
-                busy: Arc::clone(&busy),
+                busy: Some(Arc::clone(&busy)),
                 failures: None,
                 run: hung,
             }],
@@ -1020,7 +1144,7 @@ mod tests {
             Op::Shutdown,
             vec![Step {
                 signal: Signal::Logs,
-                busy,
+                busy: Some(busy),
                 failures: None,
                 run: Box::new(move |left| {
                     let _ = ran_tx.send(left);
@@ -1054,7 +1178,7 @@ mod tests {
                 Op::Flush,
                 vec![Step {
                     signal: Signal::Traces,
-                    busy: flush_busy,
+                    busy: Some(flush_busy),
                     failures: Some(flush_recorder.clone()),
                     run: Box::new(move |_| {
                         let _ = flush_started_tx.send(());
@@ -1079,7 +1203,7 @@ mod tests {
             Op::Shutdown,
             vec![Step {
                 signal: Signal::Traces,
-                busy,
+                busy: Some(busy),
                 failures: Some(recorder.clone()),
                 run: ok(),
             }],
@@ -1207,7 +1331,7 @@ mod tests {
             Op::Shutdown,
             vec![Step {
                 signal: Signal::Logs,
-                busy,
+                busy: Some(busy),
                 failures: None,
                 run: Box::new(|_| Err(OTelSdkError::Timeout(Duration::from_millis(40)))),
             }],
@@ -1303,7 +1427,7 @@ mod tests {
             Op::Shutdown,
             vec![Step {
                 signal: Signal::Traces,
-                busy: Arc::default(),
+                busy: Some(Arc::default()),
                 failures: Some(recorder.clone()),
                 run: Box::new(move |_| {
                     recorder.record(&Err(OTelSdkError::InternalFailure(
@@ -1591,5 +1715,79 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_millis(250));
         assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn caller_deadline_drains_recorded_export_failures() {
+        let recorder = ExportFailures::default();
+        let (recorded_tx, recorded_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let step_recorder = recorder.clone();
+        let failures = run_steps(
+            Op::Shutdown,
+            vec![Step {
+                signal: Signal::Traces,
+                busy: None,
+                failures: Some(recorder.clone()),
+                run: Box::new(move |_| {
+                    step_recorder.record(&Err(OTelSdkError::InternalFailure(
+                        "collector rejected batch before deadline".to_owned(),
+                    )));
+                    let _ = recorded_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                }),
+            }],
+            Duration::from_millis(120),
+        );
+        recorded_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("export failure was recorded before deadline");
+        drop(release_tx);
+
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].signal(), Signal::Traces);
+        assert!(
+            failures[0].to_string().contains("deadline exceeded after"),
+            "{failures:?}"
+        );
+        assert!(
+            failures[0]
+                .to_string()
+                .contains("collector rejected batch before deadline"),
+            "{failures:?}"
+        );
+        assert!(!recorder.window_open());
+    }
+
+    #[test]
+    fn panicking_drop_on_panic_payload_releases_busy_and_reports_panic() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("destructor boom");
+            }
+        }
+
+        let busy = Arc::new(Busy::default());
+        let failures = run_steps(
+            Op::Flush,
+            vec![Step {
+                signal: Signal::Traces,
+                busy: Some(Arc::clone(&busy)),
+                failures: None,
+                run: Box::new(|_| std::panic::panic_any(PanicOnDrop)),
+            }],
+            Duration::from_secs(2),
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(
+            failures[0].to_string(),
+            "o11y: flush traces: the provider panicked"
+        );
+        assert!(
+            !busy.is_claimed(),
+            "Busy must be released even when dropping the panic payload panics"
+        );
     }
 }

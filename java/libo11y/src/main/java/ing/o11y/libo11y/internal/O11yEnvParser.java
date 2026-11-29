@@ -284,7 +284,11 @@ public final class O11yEnvParser {
             boolean grpc = "grpc".equals(protocol);
             String path = "v1/" + signal.toLowerCase(Locale.ROOT);
             if (!sigEndpoint.isEmpty()) {
-                return validEndpoint(sigKey, sigEndpoint);
+                URI uri = parseValidEndpoint(sigKey, sigEndpoint);
+                if (grpc) {
+                    return sigEndpoint;
+                }
+                return sanitizeHttpEndpoint(uri);
             }
             if (!baseEndpoint.isEmpty()) {
                 URI uri = parseValidEndpoint("OTEL_EXPORTER_OTLP_ENDPOINT", baseEndpoint);
@@ -294,6 +298,14 @@ public final class O11yEnvParser {
                 return appendPath(uri, path);
             }
             return grpc ? DEFAULT_GRPC_ENDPOINT : DEFAULT_HTTP_ENDPOINT + "/" + path;
+        }
+
+        private static String sanitizeHttpEndpoint(URI uri) {
+            String rawPath = uri.getRawPath();
+            String normalizedPath = (rawPath == null || rawPath.isEmpty()) ? "/" : rawPath;
+            String host = uri.getHost() == null ? "" : uri.getHost();
+            String hostPort = uri.getPort() >= 0 ? host + ":" + uri.getPort() : host;
+            return uri.getScheme() + "://" + hostPort + normalizedPath;
         }
 
         private static String appendPath(URI uri, String suffix) {
@@ -311,11 +323,6 @@ public final class O11yEnvParser {
             String host = uri.getHost() == null ? "" : uri.getHost();
             String hostPort = uri.getPort() >= 0 ? host + ":" + uri.getPort() : host;
             return uri.getScheme() + "://" + hostPort + joinedPath;
-        }
-
-        private static String validEndpoint(String key, String value) {
-            parseValidEndpoint(key, value);
-            return value;
         }
 
         private static URI parseValidEndpoint(String key, String value) {
@@ -390,9 +397,10 @@ public final class O11yEnvParser {
 
         /**
          * Returns the sampler {@code OTEL_TRACES_SAMPLER} and {@code OTEL_TRACES_SAMPLER_ARG}
-         * select; the parent-based always-on sampler when unset or hermetic.
+         * select; the parent-based always-on sampler when unset or hermetic. An invalid ratio logs
+         * a warning and falls back to {@code 1.0}.
          *
-         * @throws O11yException {@code INVALID_OPTION} for an unknown sampler or a bad ratio
+         * @throws O11yException {@code INVALID_OPTION} for an unknown sampler
          */
         public Sampler sampler() {
             String arg = get("OTEL_TRACES_SAMPLER_ARG").trim();
@@ -616,8 +624,16 @@ public final class O11yEnvParser {
     private static final java.util.logging.Logger LOG =
             java.util.logging.Logger.getLogger(O11yEnvParser.class.getName());
 
+    /** Decimal or scientific float grammar matching Go's {@code strconv.ParseFloat} (no Java d/f suffixes or hex). */
+    private static final java.util.regex.Pattern GO_DECIMAL_FLOAT =
+            java.util.regex.Pattern.compile("^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?$");
+
     private static double parseRatio(String arg) {
         if (arg == null || arg.isEmpty()) {
+            return 1.0;
+        }
+        if (!GO_DECIMAL_FLOAT.matcher(arg).matches()) {
+            LOG.warning("invalid OTEL_TRACES_SAMPLER_ARG: " + arg + "; falling back to 1.0");
             return 1.0;
         }
         try {
