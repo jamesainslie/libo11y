@@ -50,10 +50,10 @@ adhere to [Semantic Versioning](https://semver.org/).
   back to the original `*http.Request` on return or panic so `net/http` can
   clean up spilled temporary upload files.
 - `o11ysql`: collection inference now recognizes `DELETE ... USING` and
-  `MERGE ... USING` table clauses (including parenthesized `VALUES` and
-  subquery sources at the top level), MySQL
-  `{USE|FORCE|IGNORE} {INDEX|KEY}` hints, and `TABLESAMPLE` clauses before
-  table-list commas.
+  `MERGE ... USING` table clauses (including parenthesized `VALUES`,
+  `SELECT`, and `WITH` derived sources while ignoring `JOIN ... USING (col)`
+  column lists), MySQL `{USE|FORCE|IGNORE} {INDEX|KEY}` hints, and
+  `TABLESAMPLE` clauses before table-list commas.
 
 ## [0.5.0] - 2026-11-29
 

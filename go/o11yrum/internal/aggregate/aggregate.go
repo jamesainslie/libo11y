@@ -86,23 +86,44 @@ type metric struct {
 }
 
 type point struct {
-	attrs    attribute.Set
-	start    time.Time
-	last     time.Time
-	sum      float64
-	count    uint64
-	counts   []uint64
-	min, max float64
-	extrema  bool // min and max hold an observed value
+	attrs      attribute.Set
+	start      time.Time
+	last       time.Time
+	sum        float64
+	count      uint64
+	counts     []uint64
+	min, max   float64
+	hasMin     bool
+	hasMax     bool
+	missingMin bool // a nonempty merged delta lacked min
+	missingMax bool // a nonempty merged delta lacked max
 }
 
-func (p *point) observe(v float64) {
-	if !p.extrema {
-		p.min, p.max, p.extrema = v, v, true
+func (p *point) observeMin(v float64) {
+	if p.missingMin {
+		return
+	}
+	if !p.hasMin {
+		p.min, p.hasMin = v, true
 		return
 	}
 	p.min = math.Min(p.min, v)
+}
+
+func (p *point) observeMax(v float64) {
+	if p.missingMax {
+		return
+	}
+	if !p.hasMax {
+		p.max, p.hasMax = v, true
+		return
+	}
 	p.max = math.Max(p.max, v)
+}
+
+func (p *point) observe(v float64) {
+	p.observeMin(v)
+	p.observeMax(v)
 }
 
 // Aggregator holds cumulative metrics. It is safe for concurrent use.
@@ -206,10 +227,16 @@ func (a *Aggregator) Merge(d Desc, attrs attribute.Set, counts []uint64, sum flo
 		p.count += total
 		p.sum += sum
 		if min != nil {
-			p.observe(*min)
+			p.observeMin(*min)
+		} else {
+			p.missingMin = true
+			p.hasMin = false
 		}
 		if max != nil {
-			p.observe(*max)
+			p.observeMax(*max)
+		} else {
+			p.missingMax = true
+			p.hasMax = false
 		}
 		return nil
 	})
@@ -402,8 +429,10 @@ func render(s snapshot) metricdata.Metrics {
 				BucketCounts: p.counts,
 				Sum:          p.sum,
 			}
-			if p.extrema {
+			if p.hasMin {
 				dp.Min = metricdata.NewExtrema(p.min)
+			}
+			if p.hasMax {
 				dp.Max = metricdata.NewExtrema(p.max)
 			}
 			dps[i] = dp
