@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Report injected span and log export failures that occur during flush or shutdown.
 - Close injected exporters, readers, and processors when initialization fails or disables the SDK. A rejected global setup leaves components already owned by the active setup with that owner.
 - Register each injected processor instance once.
+- Write detached carriers as Go-compatible query text, enforce the 32 KiB limit during capture, and keep reading JSON stored by .NET 0.1.0.
 
 ## [0.1.0] - 2026-11-28
 
