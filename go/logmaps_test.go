@@ -632,3 +632,88 @@ func TestSlogNaNMapKeyUnderClassifiedKeyDoesNotPanic(t *testing.T) {
 		t.Errorf("console %q, OTLP %q: want matching hmac-sha256 tokens", consoleToken, otlpToken)
 	}
 }
+
+// Logging an unclassified Go map whose key is or contains math.NaN() must not
+// panic when the OTLP slog bridge converts the map.
+func TestSlogUnclassifiedNaNMapKeyDoesNotPanicOnOTLP(t *testing.T) {
+	t.Parallel()
+	type structKey struct {
+		label string
+		score float64
+	}
+	cases := map[string]any{
+		"float64 key":    map[float64]int{math.NaN(): 1, 2: 3},
+		"complex128 key": map[complex128]int{complex(math.NaN(), 1): 4, complex(1, 2): 5},
+		"struct key":     map[structKey]int{{label: "x", score: math.NaN()}: 6},
+		"array key":      map[[2]float64]int{{0, math.NaN()}: 10},
+		"any key":        map[any]int{math.NaN(): 7, "ok": 8},
+		"slice of maps":  []map[float64]int{{math.NaN(): 9}},
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			exp := &memLogExporter{}
+			sdk, _, _, _ := newHermetic(t, o11y.WithLogExporter(exp))
+			sdk.Logger().Info("unclassified-nan", slog.Any("data", payload))
+			sdk.Logger().With(slog.Any("bound", payload)).Info("unclassified-nan-bound")
+			if err := sdk.ForceFlush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(exp.snapshot()); got != 2 {
+				t.Fatalf("exported %d records, want 2", got)
+			}
+		})
+	}
+}
+
+// Distinct map keys that render to the same key string (such as two NaN keys
+// or int(1) and int64(1)) must hash to a single deterministic PII token
+// across randomized map iteration orders.
+func TestSlogCollidingNaNMapKeysProduceStableToken(t *testing.T) {
+	t.Parallel()
+	twoNaN := map[float64]string{}
+	twoNaN[math.NaN()] = "one"
+	twoNaN[math.NaN()] = "two"
+	mixedInts := map[any]string{int(1): "one", int64(1): "two"}
+	// A string whose text equals a slice's JSON rendering must still resolve
+	// deterministically (comparing JSON encodings, not unquoted renderCanonical).
+	stringVsSlice := map[any]any{int(1): `["a"]`, int64(1): []string{"a"}}
+	// Colliding keys whose combined size exceeds the composite node budget
+	// must still produce one deterministic token regardless of iteration order.
+	bigSlice := make([]int, o11y.CompositeWalkBudget+50)
+	overBudget := map[any]any{int(1): bigSlice, int64(1): "z"}
+
+	for name, payload := range map[string]any{
+		"two NaN keys":         twoNaN,
+		"int vs int64":         mixedInts,
+		"string vs slice JSON": stringVsSlice,
+		"over-budget collide":  overBudget,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			exp := &memLogExporter{}
+			sdk, _, _, _ := newHermetic(t, o11y.WithLogExporter(exp),
+				o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+			const runs = 30
+			for range runs {
+				sdk.Logger().Info("collide", slog.Any("host.ip", payload))
+			}
+			if err := sdk.ForceFlush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			recs := exp.snapshot()
+			if len(recs) != runs {
+				t.Fatalf("got %d records, want %d", len(recs), runs)
+			}
+			first := logAttrs(recs[0])["host.ip"]
+			if !strings.HasPrefix(first, "hmac-sha256:") {
+				t.Fatalf("first token = %q, want hmac-sha256 prefix", first)
+			}
+			for i, rec := range recs[1:] {
+				if got := logAttrs(rec)["host.ip"]; got != first {
+					t.Fatalf("run %d token %q != first token %q", i+1, got, first)
+				}
+			}
+		})
+	}
+}

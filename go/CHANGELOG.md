@@ -10,6 +10,25 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Metric view evaluation is now memoized per instrument across wrapped user
+  views and the catch-all default view so a stateful custom view cannot cause
+  the SDK to install an unprotected implicit default stream.
+- `Shutdown` now stops any owned span or log processors that
+  `TracerProvider.Shutdown` or `LoggerProvider.Shutdown` skipped after
+  context cancellation, preventing background batch workers from leaking.
+- `slog.Group` values returned by `WithAttrReplacer` now enforce the same
+  group depth, node budget, and reserved-key bounds in fan-out, and canonical
+  inline-group flattening under `PIIHash` now enforces the composite depth
+  and node limits.
+- Unclassified Go maps carrying `math.NaN()` keys (directly or inside
+  complex, struct, array, or interface keys) are now rebuilt as
+  `map[string]any` before reaching `otelslog`, avoiding a panic in the OTLP
+  log bridge.
+- Canonical PII hashing of Go maps now resolves colliding rendered keys
+  (such as multiple `math.NaN()` keys or `int(1)` and `int64(1)`)
+  deterministically instead of depending on map iteration order.
+- `redact.Struct` now iterates maps with `MapRange` so entries keyed by
+  `math.NaN()` preserve or mask their values instead of collapsing to `null`.
 - `complex64` and `complex128` values (and pointers, slices, or maps holding
   them) are now classified on their `r` and `i` components on every slog
   sink and rendered as `{i, r}` objects under `PIIHash`, matching `otelslog`.

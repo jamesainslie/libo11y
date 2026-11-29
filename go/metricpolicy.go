@@ -2,6 +2,7 @@ package o11y
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -9,39 +10,127 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 )
 
+// instrumentKey identifies a metric instrument for memoizing user view
+// evaluations across the wrapped views and the catch-all default view.
+// sdkmetric.Instrument embeds a non-comparable marker, so its fields are
+// unpacked here with Scope.Attributes reduced to its comparable Distinct key.
+type instrumentKey struct {
+	name        string
+	description string
+	kind        sdkmetric.InstrumentKind
+	unit        string
+	scopeName   string
+	scopeVer    string
+	scopeSchema string
+	scopeAttrs  attribute.Distinct
+}
+
+func instrumentKeyOf(inst sdkmetric.Instrument) instrumentKey {
+	return instrumentKey{
+		name:        inst.Name,
+		description: inst.Description,
+		kind:        inst.Kind,
+		unit:        inst.Unit,
+		scopeName:   inst.Scope.Name,
+		scopeVer:    inst.Scope.Version,
+		scopeSchema: inst.Scope.SchemaURL,
+		scopeAttrs:  inst.Scope.Attributes.Equivalent(),
+	}
+}
+
+type viewEval struct {
+	streams    []sdkmetric.Stream
+	matched    []bool
+	anyMatched bool
+}
+
 // metricViews wraps every user view so its streams also apply the
 // sensitivity policy, and appends a catch-all view, matching only
 // instruments no user view matched, that applies the policy to the default
 // stream. User view semantics (renames, multiple matches, their own
 // filters) are preserved.
 //
+// Each user view is evaluated once per instrument and its result is reused
+// by the catch-all view, so a stateful view cannot miss on its own call and
+// match on the catch-all check to leave the SDK's implicit default stream
+// unprotected.
+//
 // Every stream therefore carries an attribute filter, so the SDK never
 // substitutes an instrument's advisory attribute keys (an experimental
 // instrument option it applies only to streams without a filter). Those
 // keys are not visible to a view, so they cannot be composed here.
 func (p *sensitivityPolicy) metricViews(user []sdkmetric.View) []sdkmetric.View {
-	views := make([]sdkmetric.View, 0, len(user)+1)
+	active := make([]sdkmetric.View, 0, len(user))
 	for _, v := range user {
-		views = append(views, func(inst sdkmetric.Instrument) (sdkmetric.Stream, bool) {
-			s, ok := v(inst)
-			if !ok {
-				return s, false
-			}
-			return p.protectStream(s), true
-		})
-	}
-	views = append(views, func(inst sdkmetric.Instrument) (sdkmetric.Stream, bool) {
-		for _, v := range user {
-			if _, ok := v(inst); ok {
-				return sdkmetric.Stream{}, false
-			}
+		if v != nil {
+			active = append(active, v)
 		}
-		// The SDK's implicit default stream, which a matching view replaces.
+	}
+	defaultStream := func(inst sdkmetric.Instrument) sdkmetric.Stream {
 		return p.protectStream(sdkmetric.Stream{
 			Name:        inst.Name,
 			Description: inst.Description,
 			Unit:        inst.Unit,
-		}), true
+		})
+	}
+	if len(active) == 0 {
+		return []sdkmetric.View{func(inst sdkmetric.Instrument) (sdkmetric.Stream, bool) {
+			return defaultStream(inst), true
+		}}
+	}
+
+	var (
+		mu    sync.Mutex
+		cache = make(map[instrumentKey]viewEval)
+	)
+	evalFor := func(inst sdkmetric.Instrument) viewEval {
+		key := instrumentKeyOf(inst)
+		mu.Lock()
+		if eval, ok := cache[key]; ok {
+			mu.Unlock()
+			return eval
+		}
+		mu.Unlock()
+
+		// Evaluate user views outside the lock so slow or re-entrant views
+		// cannot deadlock, then keep the first stored result as canonical.
+		eval := viewEval{
+			streams: make([]sdkmetric.Stream, len(active)),
+			matched: make([]bool, len(active)),
+		}
+		for i, v := range active {
+			s, ok := v(inst)
+			if !ok {
+				continue
+			}
+			eval.streams[i] = p.protectStream(s)
+			eval.matched[i] = true
+			eval.anyMatched = true
+		}
+
+		mu.Lock()
+		if existing, ok := cache[key]; ok {
+			mu.Unlock()
+			return existing
+		}
+		cache[key] = eval
+		mu.Unlock()
+		return eval
+	}
+
+	views := make([]sdkmetric.View, 0, len(active)+1)
+	for i := range active {
+		views = append(views, func(inst sdkmetric.Instrument) (sdkmetric.Stream, bool) {
+			eval := evalFor(inst)
+			return eval.streams[i], eval.matched[i]
+		})
+	}
+	views = append(views, func(inst sdkmetric.Instrument) (sdkmetric.Stream, bool) {
+		if evalFor(inst).anyMatched {
+			return sdkmetric.Stream{}, false
+		}
+		// The SDK's implicit default stream, which a matching view replaces.
+		return defaultStream(inst), true
 	})
 	return views
 }

@@ -2,6 +2,7 @@ package o11y
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -76,5 +77,52 @@ func TestCanonicalScalarSliceMatchesSlogPath(t *testing.T) {
 		if got := canonicalAttr(v); got != want {
 			t.Errorf("%s canonical form differs from the slog path's (%d and %d bytes)", name, len(got), len(want))
 		}
+	}
+}
+
+type recursiveInlineValuer struct{}
+
+func (r recursiveInlineValuer) LogValue() slog.Value {
+	return slog.GroupValue(slog.Attr{Key: "", Value: slog.AnyValue(r)})
+}
+
+// TestCanonicalSlogInlineGroupsAreBounded pins that inlineGroups enforces
+// maxCompositeDepth and the composite walk node budget, terminating on
+// recursive inline LogValuer values and marking truncation so deep inline
+// groups do not collide with shallow equivalents.
+func TestCanonicalSlogInlineGroupsAreBounded(t *testing.T) {
+	deep := slog.Group("", slog.String("secret", "hidden"))
+	for range maxCompositeDepth + 4 {
+		deep = slog.Group("", deep)
+	}
+	deepCanon := canonicalSlog(slog.GroupValue(deep, slog.String("k", "v")))
+	shallowCanon := canonicalSlog(slog.GroupValue(slog.String("k", "v")))
+	if !strings.Contains(deepCanon, canonicalTruncated) {
+		t.Errorf("deep inline group canonical = %q, want truncation marker", deepCanon)
+	}
+	if deepCanon == shallowCanon {
+		t.Errorf("deep inline group collided with shallow canonical %q", shallowCanon)
+	}
+
+	recCanon := canonicalSlog(slog.GroupValue(
+		slog.Attr{Key: "", Value: slog.AnyValue(recursiveInlineValuer{})},
+		slog.String("k", "v"),
+	))
+	if !strings.Contains(recCanon, canonicalTruncated) {
+		t.Errorf("recursive inline group canonical = %q, want truncation marker", recCanon)
+	}
+
+	// A wide inline-group DAG (2^13 inline groups, shallow depth) must also
+	// trip the node budget and mark truncation in bounded size.
+	dag := slog.Group("", slog.String("leaf", "x"))
+	for range 13 {
+		dag = slog.Group("", dag, dag)
+	}
+	dagCanon := canonicalSlog(slog.GroupValue(dag))
+	if !strings.Contains(dagCanon, canonicalTruncated) {
+		t.Errorf("wide inline-group DAG canonical = %q, want truncation marker", dagCanon)
+	}
+	if len(dagCanon) > 64<<10 {
+		t.Errorf("wide inline-group DAG canonical = %d bytes, want bounded size", len(dagCanon))
 	}
 }

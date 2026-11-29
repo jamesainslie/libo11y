@@ -286,3 +286,85 @@ func TestSlogGroupFailsClosedPastDepthAndNodeBudget(t *testing.T) {
 		}
 	})
 }
+
+type recursiveInlineGroupValuer struct{}
+
+func (r recursiveInlineGroupValuer) LogValue() slog.Value {
+	return slog.GroupValue(slog.Attr{Key: "", Value: slog.AnyValue(r)})
+}
+
+// A user attr replacer returning a deep or recursive slog.Group must still
+// obey the group depth and node bounds in fanout before reaching sinks or
+// PIIHash classification.
+func TestReplacerGroupAndInlineGroupWalkAreBounded(t *testing.T) {
+	t.Parallel()
+
+	t.Run("replacer returning deep named group is bounded", func(t *testing.T) {
+		t.Parallel()
+		replacer := func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key != "expand" {
+				return a
+			}
+			g := slog.Group("n", slog.String("leaf", "too-deep-replacer"))
+			for i := o11y.MaxCompositeDepth + 3; i >= 0; i-- {
+				g = slog.Group("n", g, slog.String("level", fmt.Sprint(i)))
+			}
+			return g
+		}
+		exp := &memLogExporter{}
+		sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp), o11y.WithAttrReplacer(replacer))
+		sdk.Logger().Info("replacer-deep", slog.String("expand", "go"), slog.String("safe", "ok"))
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(console.String(), "too-deep-replacer") {
+			t.Errorf("console forwarded leaf past group depth bound from replacer: %s", console.String())
+		}
+		got := exportedAttrs(exp.snapshot()[0])
+		if strings.Contains(got["n"].String(), "too-deep-replacer") {
+			t.Errorf("OTLP forwarded leaf past group depth bound from replacer: %s", got["n"].String())
+		}
+		if got["safe"].AsString() != "ok" {
+			t.Errorf("sibling safe attr = %q, want ok", got["safe"].AsString())
+		}
+	})
+
+	t.Run("replacer returning deep inline group under PIIHash is bounded", func(t *testing.T) {
+		t.Parallel()
+		deepInline := slog.Group("", slog.String("secret", "deep-val"))
+		for range o11y.MaxCompositeDepth + 4 {
+			deepInline = slog.Group("", deepInline)
+		}
+		replacer := func(_ []string, a slog.Attr) slog.Attr {
+			switch a.Value.String() {
+			case "deep":
+				return slog.Group("host.ip", deepInline, slog.String("k", "v"))
+			case "recursive":
+				return slog.Group("host.ip", slog.Attr{Key: "", Value: slog.AnyValue(recursiveInlineGroupValuer{})}, slog.String("k", "v"))
+			default:
+				return a
+			}
+		}
+		exp := &memLogExporter{}
+		sdk, _, _, _ := newHermetic(t,
+			o11y.WithLogExporter(exp),
+			o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey),
+			o11y.WithAttrReplacer(replacer))
+
+		sdk.Logger().Info("m1", slog.String("x", "deep"))
+		sdk.Logger().Info("m2", slog.String("x", "recursive"))
+		if err := sdk.ForceFlush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		recs := exp.snapshot()
+		if len(recs) != 2 {
+			t.Fatalf("got %d records, want 2", len(recs))
+		}
+		for i, label := range []string{"deep", "recursive"} {
+			tok := exportedAttrs(recs[i])["host.ip"].AsString()
+			if !strings.HasPrefix(tok, "hmac-sha256:") {
+				t.Errorf("%s token = %q, want hmac-sha256 prefix", label, tok)
+			}
+		}
+	})
+}

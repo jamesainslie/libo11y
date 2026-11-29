@@ -426,13 +426,13 @@ func protectValue(v reflect.Value, floor protection, depth int) slog.Value {
 		if v.IsNil() {
 			return slog.AnyValue(nil)
 		}
-		keys := v.MapKeys()
-		entries := make([]mapEntry, len(keys))
+		entries := make([]mapEntry, 0, v.Len())
 		positional := floor == mask
-		for i, k := range keys {
-			entries[i] = renderMapKey(k)
-			entries[i].index = i
-			positional = positional || entries[i].redacted
+		for it := v.MapRange(); it.Next(); {
+			entry := renderMapKey(it.Key())
+			entry.val = it.Value()
+			positional = positional || entry.redacted
+			entries = append(entries, entry)
 		}
 		slices.SortStableFunc(entries, func(a, b mapEntry) int {
 			return cmp.Or(cmp.Compare(a.text, b.text), cmp.Compare(a.typeName, b.typeName))
@@ -443,7 +443,7 @@ func protectValue(v reflect.Value, floor protection, depth int) slog.Value {
 		}
 		attrs := make([]slog.Attr, 0, len(entries))
 		for pos, e := range entries {
-			value := protectValue(v.MapIndex(keys[e.index]), floor, depth+1)
+			value := protectValue(e.val, floor, depth+1)
 			if !positional {
 				attrs = append(attrs, slog.Attr{Key: e.text, Value: value})
 				continue
@@ -468,14 +468,14 @@ func protectValue(v reflect.Value, floor protection, depth int) slog.Value {
 	}
 }
 
-// mapEntry is a map key prepared for rendering: its text, the dynamic type
-// name used as a deterministic sort tiebreaker, whether the text was
-// redacted, and the key's index in the MapKeys result.
+// mapEntry is a map key and value prepared for rendering: its text, the
+// dynamic type name used as a deterministic sort tiebreaker, whether the text
+// was redacted, and the entry's value from MapRange.
 type mapEntry struct {
 	text     string
 	typeName string
 	redacted bool
-	index    int
+	val      reflect.Value
 }
 
 // renderMapKey renders a map key safely. A key whose dynamic type may carry

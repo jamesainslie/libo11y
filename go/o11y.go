@@ -115,9 +115,10 @@ type SDK struct {
 	meterProvider  *sdkmetric.MeterProvider
 	loggerProvider *sdklog.LoggerProvider
 	// spanProcessors and logProcessors are the processors the providers
-	// own, kept so abandon can stop them directly.
-	spanProcessors []sdktrace.SpanProcessor
-	logProcessors  []sdklog.Processor
+	// own, wrapped so Shutdown runs at most once per processor and any
+	// processor skipped after context cancellation can still be stopped.
+	spanProcessors []*onceSpanProcessor
+	logProcessors  []*onceLogProcessor
 	// spanFailures and logFailures observe the span and log exporters, so
 	// Shutdown and ForceFlush report exports that fail while they run.
 	spanFailures *exportFailures
@@ -343,10 +344,70 @@ func stopQuietly(ctx context.Context, stop func(context.Context) error) {
 	_ = stop(ctx)
 }
 
+// onceSpanProcessor ensures an owned span processor's Shutdown runs at most
+// once and records whether Shutdown has started, so runShutdown can stop
+// processors that TracerProvider.Shutdown skipped after context cancellation.
+type onceSpanProcessor struct {
+	sdktrace.SpanProcessor
+	started atomic.Bool
+	once    sync.Once
+	err     error
+}
+
+func (p *onceSpanProcessor) Shutdown(ctx context.Context) error {
+	p.started.Store(true)
+	p.once.Do(func() {
+		p.err = p.SpanProcessor.Shutdown(ctx)
+	})
+	return p.err
+}
+
+// onceLogProcessor is the log-processor counterpart to onceSpanProcessor.
+type onceLogProcessor struct {
+	sdklog.Processor
+	started atomic.Bool
+	once    sync.Once
+	err     error
+}
+
+func (p *onceLogProcessor) Shutdown(ctx context.Context) error {
+	p.started.Store(true)
+	p.once.Do(func() {
+		p.err = p.Processor.Shutdown(ctx)
+	})
+	return p.err
+}
+
+// stopUnstartedSpanProcessors stops every owned span processor whose Shutdown
+// has not started yet (for instance after TracerProvider.Shutdown stopped
+// early on a canceled context) under an already-expired context, bounded by
+// ctx.Done().
+func (s *SDK) stopUnstartedSpanProcessors(ctx context.Context) {
+	var remaining []func(context.Context) error
+	for _, p := range s.spanProcessors {
+		if !p.started.Load() {
+			remaining = append(remaining, p.Shutdown)
+		}
+	}
+	stopAllBounded(ctx, remaining, nil)
+}
+
+// stopUnstartedLogProcessors is the log-processor counterpart to
+// stopUnstartedSpanProcessors.
+func (s *SDK) stopUnstartedLogProcessors(ctx context.Context) {
+	var remaining []func(context.Context) error
+	for _, p := range s.logProcessors {
+		if !p.started.Load() {
+			remaining = append(remaining, p.Shutdown)
+		}
+	}
+	stopAllBounded(ctx, remaining, nil)
+}
+
 // buildTracerProvider returns the tracer provider and the span processors
 // registered on it, in registration order.
-func buildTracerProvider(ctx context.Context, s *settings, res *resource.Resource, policy *sensitivityPolicy, failures *exportFailures) (*sdktrace.TracerProvider, []sdktrace.SpanProcessor, error) {
-	var processors []sdktrace.SpanProcessor
+func buildTracerProvider(ctx context.Context, s *settings, res *resource.Resource, policy *sensitivityPolicy, failures *exportFailures) (*sdktrace.TracerProvider, []*onceSpanProcessor, error) {
+	var processors []*onceSpanProcessor
 	opts := []sdktrace.TracerProviderOption{sdktrace.WithResource(res)}
 	if s.ignoreEnv {
 		opts = append(opts, sdktrace.WithRawSpanLimits(defaultSpanLimits()))
@@ -374,11 +435,11 @@ func buildTracerProvider(ctx context.Context, s *settings, res *resource.Resourc
 		if s.spanExporter != nil {
 			procPolicy = policy.silent()
 		}
-		processors = append(processors, redactingProcessor(s.spanProcessor, procPolicy))
+		processors = append(processors, &onceSpanProcessor{SpanProcessor: redactingProcessor(s.spanProcessor, procPolicy)})
 	}
 	switch {
 	case s.spanExporter != nil:
-		processors = append(processors, sdktrace.NewBatchSpanProcessor(observedSpanExporter{redactingExporter(s.spanExporter, policy), failures}, batch...))
+		processors = append(processors, &onceSpanProcessor{SpanProcessor: sdktrace.NewBatchSpanProcessor(observedSpanExporter{redactingExporter(s.spanExporter, policy), failures}, batch...)})
 	case s.spanProcessor != nil, s.ignoreEnv:
 		// A caller-supplied processor owns the export path, or the
 		// environment is ignored: build no environment exporter. Spans are
@@ -388,7 +449,7 @@ func buildTracerProvider(ctx context.Context, s *settings, res *resource.Resourc
 		if err != nil {
 			return nil, nil, fmt.Errorf("o11y: building span exporter: %w", err)
 		}
-		processors = append(processors, sdktrace.NewBatchSpanProcessor(observedSpanExporter{redactingExporter(exporter, policy), failures}, batch...))
+		processors = append(processors, &onceSpanProcessor{SpanProcessor: sdktrace.NewBatchSpanProcessor(observedSpanExporter{redactingExporter(exporter, policy), failures}, batch...)})
 	}
 	for _, p := range processors {
 		opts = append(opts, sdktrace.WithSpanProcessor(p))
@@ -432,7 +493,7 @@ func buildMeterProvider(ctx context.Context, s *settings, res *resource.Resource
 // optional OTLP sink (through the otelslog bridge), and any extra sinks.
 // Console and extra sinks receive top-level trace correlation attributes;
 // the OTLP sink derives trace context natively from the record context.
-func buildLogPipeline(ctx context.Context, s *settings, res *resource.Resource, policy *sensitivityPolicy, failures *exportFailures) (*sdklog.LoggerProvider, []sdklog.Processor, slog.Handler, error) {
+func buildLogPipeline(ctx context.Context, s *settings, res *resource.Resource, policy *sensitivityPolicy, failures *exportFailures) (*sdklog.LoggerProvider, []*onceLogProcessor, slog.Handler, error) {
 	var legs []slog.Handler
 
 	if s.consoleEnabled {
@@ -448,7 +509,7 @@ func buildLogPipeline(ctx context.Context, s *settings, res *resource.Resource, 
 	}
 
 	var loggerProvider *sdklog.LoggerProvider
-	var processors []sdklog.Processor
+	var processors []*onceLogProcessor
 	if s.logExportEnabled() {
 		exporter := s.logExporter
 		if exporter == nil {
@@ -458,9 +519,9 @@ func buildLogPipeline(ctx context.Context, s *settings, res *resource.Resource, 
 				return nil, nil, nil, fmt.Errorf("o11y: building log exporter: %w", err)
 			}
 		}
-		processors = []sdklog.Processor{
-			redactingLogProcessor{policy: policy},
-			sdklog.NewBatchProcessor(observedLogExporter{exporter, failures}, logBatchOptions(s)...),
+		processors = []*onceLogProcessor{
+			{Processor: redactingLogProcessor{policy: policy}},
+			{Processor: sdklog.NewBatchProcessor(observedLogExporter{exporter, failures}, logBatchOptions(s)...)},
 		}
 		providerOpts := []sdklog.LoggerProviderOption{sdklog.WithResource(res)}
 		for _, p := range processors {
@@ -672,25 +733,40 @@ func (s *SDK) runShutdown(ctx context.Context) {
 	defer cancelSteps()
 
 	type step struct {
-		signal   string
-		shutdown func(context.Context) error
+		signal       string
+		shutdown     func(context.Context) error
+		onUnfinished func(context.Context)
 	}
 	// Each signal's step also shuts down the injected parts of that signal
 	// that no provider owns (see injectedPart).
 	steps := []step{
-		{"logs", func(ctx context.Context) error {
-			var err error
-			if s.loggerProvider != nil {
-				err = s.logFailures.during(ctx, s.loggerProvider.Shutdown)
-			}
-			return errors.Join(err, s.stopInjected(ctx, "logs"))
-		}},
-		{"metrics", func(ctx context.Context) error {
-			return errors.Join(s.meterProvider.Shutdown(ctx), s.stopInjected(ctx, "metrics"))
-		}},
-		{"traces", func(ctx context.Context) error {
-			return errors.Join(s.spanFailures.during(ctx, s.tracerProvider.Shutdown), s.stopInjected(ctx, "traces"))
-		}},
+		{
+			signal: "logs",
+			shutdown: func(stepCtx context.Context) error {
+				var err error
+				if s.loggerProvider != nil {
+					err = s.logFailures.during(stepCtx, s.loggerProvider.Shutdown)
+					s.stopUnstartedLogProcessors(ctx)
+				}
+				return errors.Join(err, s.stopInjected(stepCtx, "logs"))
+			},
+			onUnfinished: s.stopUnstartedLogProcessors,
+		},
+		{
+			signal: "metrics",
+			shutdown: func(stepCtx context.Context) error {
+				return errors.Join(s.meterProvider.Shutdown(stepCtx), s.stopInjected(stepCtx, "metrics"))
+			},
+		},
+		{
+			signal: "traces",
+			shutdown: func(stepCtx context.Context) error {
+				err := s.spanFailures.during(stepCtx, s.tracerProvider.Shutdown)
+				s.stopUnstartedSpanProcessors(ctx)
+				return errors.Join(err, s.stopInjected(stepCtx, "traces"))
+			},
+			onUnfinished: s.stopUnstartedSpanProcessors,
+		},
 	}
 	// Each step reports on a channel with room for every result, so a step
 	// that outlives the wait below still finishes and its goroutine ends.
@@ -721,6 +797,14 @@ wait:
 	// a part that ignores its context decides, not the SDK.
 	for len(results) > 0 {
 		record(<-results)
+	}
+	// If a step is still blocked (for example on an unresponsive injected
+	// processor) when ctx ends, trigger shutdown on any owned processors that
+	// its provider has not reached yet so background batch workers still stop.
+	for i, st := range steps {
+		if !finished[i] && st.onUnfinished != nil {
+			st.onUnfinished(ctx)
+		}
 	}
 	errs := make([]error, len(steps))
 	for i, st := range steps {

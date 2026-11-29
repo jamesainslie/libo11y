@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -909,5 +910,27 @@ func TestPanickingStringerFailsClosed(t *testing.T) {
 	members := got.Group()
 	if len(members) != 1 || members[0].Value.String() != redact.Redacted {
 		t.Errorf("panicking Stringer = %v, want P=%s", got, redact.Redacted)
+	}
+}
+
+func TestStructMapNaNKeyPreservesValue(t *testing.T) {
+	type holder struct {
+		Plain  map[float64]string
+		Masked map[float64]string `o11y:"mask"`
+	}
+	plain := map[float64]string{math.NaN(): "alpha", 1.5: "beta"}
+	masked := map[float64]string{math.NaN(): "secret-val"}
+	out := logJSONString(t, "v", redact.Struct(holder{Plain: plain, Masked: masked}))
+	if strings.Contains(out, `"NaN":null`) {
+		t.Fatalf("NaN map key lost its value: %s", out)
+	}
+	if !strings.Contains(out, `"NaN":"alpha"`) || !strings.Contains(out, `"1.5":"beta"`) {
+		t.Errorf("Plain map missing preserved values: %s", out)
+	}
+	if strings.Contains(out, "secret-val") || strings.Contains(out, `"value":null`) {
+		t.Errorf("Masked NaN entry leaked or turned null: %s", out)
+	}
+	if !strings.Contains(out, `"value":"XXXXXXXXXX"`) {
+		t.Errorf("Masked NaN entry did not mask its value: %s", out)
 	}
 }
