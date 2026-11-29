@@ -9,7 +9,15 @@ import queue
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from contextlib import AbstractContextManager, suppress
 from contextvars import Token
 from dataclasses import dataclass
@@ -275,6 +283,30 @@ class _ClientCallGuard:
             self.error = exc
 
 
+def _extract_connect_headers(raw_headers: Any) -> dict[str, str]:
+    """Flatten Connect request headers while combining repeated lines (e.g. baggage)."""
+    hdrs: dict[str, str] = {}
+    allitems: object = getattr(raw_headers, "allitems", None)
+    if callable(allitems):
+        for raw_k, raw_v in cast(Iterable[tuple[object, object]], allitems()):
+            k = str(raw_k).lower()
+            v = str(raw_v)
+            hdrs[k] = f"{hdrs[k]},{v}" if k in hdrs else v
+        return hdrs
+    getall: object = getattr(raw_headers, "getall", None)
+    if callable(getall):
+        getall_fn = cast(Callable[[str], Sequence[str]], getall)
+        for raw_k in cast(Iterable[object], raw_headers):
+            k_str = str(raw_k)
+            k_low = k_str.lower()
+            if k_low not in hdrs:
+                vals = getall_fn(k_str)
+                if vals:
+                    hdrs[k_low] = ",".join(str(v) for v in vals)
+        return hdrs
+    return {str(k).lower(): str(v) for k, v in raw_headers.items()}
+
+
 def _start_server[RequestT, ResponseT](
     ctx: RequestContext[RequestT, ResponseT],
     *,
@@ -298,7 +330,7 @@ def _start_server[RequestT, ResponseT](
     if cur_sc.is_valid:
         parent_ctx = context.get_current()
     else:
-        hdrs = {k.lower(): v for k, v in ctx.request_headers.items()}
+        hdrs = _extract_connect_headers(ctx.request_headers)
         extracted = source.propagator().extract(hdrs, context=Context(), getter=HEADER_GETTER)
         if public_endpoint:
             remote_sc = trace.get_current_span(extracted).get_span_context()
@@ -583,7 +615,7 @@ class _AsyncServerCall[RequestT, ResponseT]:
 class _PendingAsyncOrphan:
     """Fallback guard when an event loop stops and closes before running an orphan task."""
 
-    __slots__ = ("__weakref__", "call", "completed", "it", "responses")
+    __slots__ = ("__weakref__", "call", "completed", "coro", "it", "responses")
 
     def __init__(
         self,
@@ -594,11 +626,13 @@ class _PendingAsyncOrphan:
         self.call = call
         self.responses = responses
         self.it = it
+        self.coro: Coroutine[Any, Any, None] | None = None
         self.completed = False
 
     def __del__(self) -> None:
         if not self.completed:
             self.completed = True
+            self.coro = None
             self.responses = None
             self.it = None
             _enqueue_sync_orphan((self.call, None, None))
@@ -608,9 +642,11 @@ def _fallback_async_orphan(
     pending: _PendingAsyncOrphan,
     coro: Coroutine[Any, Any, None] | None = None,
 ) -> None:
-    if coro is not None:
+    unstarted = coro if coro is not None else pending.coro
+    pending.coro = None
+    if unstarted is not None:
         with suppress(Exception):
-            coro.close()
+            unstarted.close()
     if not pending.completed:
         pending.completed = True
         pending.responses = None
@@ -662,6 +698,9 @@ async def _close_and_finish_async_orphan(
     pending = pending_ref()
     if pending is None or pending.completed:
         return
+    # Drop the strong reference to this coroutine before any await so weakref.finalize
+    # never roots a suspended task through coro.cr_await -> Future -> Task.__wakeup.
+    pending.coro = None
     call = pending.call
     responses = pending.responses
     it = pending.it
@@ -684,13 +723,13 @@ def _schedule_async_orphan(
         _fallback_async_orphan(pending)
         return
     coro = _close_and_finish_async_orphan(weakref.ref(pending))
+    pending.coro = coro
     try:
-        # Intentionally not pinned in a module-global set: while scheduled or awaiting
-        # loop I/O, the event loop keeps the task alive; weakref.finalize on task keeps
-        # pending alive until task finishes or is destroyed on loop.close(), closing coro
-        # cleanly and triggering _fallback_async_orphan even under warning capture.
+        # Hold coro only on pending (cleared on entry before any suspension), never in
+        # weakref.finalize args, so unstarted tasks still close coro cleanly while
+        # started suspended tasks are collectable on loop.close() and trigger fallback.
         task = loop.create_task(coro)
-        weakref.finalize(task, _fallback_async_orphan, pending, coro)
+        weakref.finalize(task, _fallback_async_orphan, pending)
         del task
     except RuntimeError:
         _fallback_async_orphan(pending, coro)
@@ -759,7 +798,11 @@ class _AsyncServerStream[REQ, RES]:
         self._loop = None
         try:
             await _aclose_server_streams(
-                responses, it, self._call, close_guard, suppress_errors=False
+                responses,
+                it,
+                self._call,
+                close_guard,
+                suppress_errors=(error is not None),
             )
         finally:
             self._call.finish(error if error is not None else close_guard.error)
@@ -1103,7 +1146,11 @@ class _SyncServerStream[REQ, RES]:
         self._it = None
         try:
             _close_server_streams_sync(
-                responses, it, self._call, close_guard, suppress_errors=False
+                responses,
+                it,
+                self._call,
+                close_guard,
+                suppress_errors=(error is not None),
             )
         finally:
             self._call.finish(error if error is not None else close_guard.error)

@@ -1409,3 +1409,45 @@ async def test_http_server_duration_metric_matches_go_otelhttp_attributes() -> N
     assert wattrs["network.protocol.name"] == "http"
     assert wattrs["network.protocol.version"] == "1.1"
     assert wattrs["http.response.status_code"] == 200
+
+
+def test_wsgi_close_error_does_not_replace_active_body_exception() -> None:
+    closed: list[str] = []
+
+    class _FailingBodyAndClose:
+        def __init__(self, fail_body: bool) -> None:
+            self._fail_body = fail_body
+
+        def __iter__(self) -> Iterator[bytes]:
+            return self
+
+        def __next__(self) -> bytes:
+            if self._fail_body:
+                raise RuntimeError("body boom")
+            raise StopIteration
+
+        def close(self) -> None:
+            closed.append("closed")
+            raise ValueError("close boom")
+
+    with start_recorder() as rec:
+        mw_both = o11y_wsgi.WSGIMiddleware(
+            lambda _env, sr: (sr("200 OK", []), _FailingBodyAndClose(fail_body=True))[1],
+            telemetry=rec.telemetry,
+        )
+        with pytest.raises(RuntimeError, match="body boom"):
+            list(mw_both(_environ("/fail-both"), _StartResponse()))
+        assert closed == ["closed"]
+
+        mw_close_only = o11y_wsgi.WSGIMiddleware(
+            lambda _env, sr: (sr("200 OK", []), _FailingBodyAndClose(fail_body=False))[1],
+            telemetry=rec.telemetry,
+        )
+        with pytest.raises(ValueError, match="close boom"):
+            list(mw_close_only(_environ("/fail-close"), _StartResponse()))
+        assert closed == ["closed", "closed"]
+
+        spans = _server_spans(rec)
+        assert len(spans) == 2
+        assert _attrs(spans[0])["error.type"] == "RuntimeError"
+        assert _attrs(spans[1])["error.type"] == "ValueError"

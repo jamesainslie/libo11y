@@ -1842,3 +1842,336 @@ def test_httpx_sync_and_async_stream_close_error_marks_span_error() -> None:
             assert _attrs(span)["error.type"] == "OSError"
             assert _attrs(span)["http.response.status_code"] == 200
             assert _exception_events(span) == ["exception"]
+
+
+def test_cross_origin_redirect_does_not_forward_egress_rejected_baggage() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import requests.adapters
+
+    httpx_seen: list[tuple[str, dict[str, str]]] = []
+    req_seen: list[tuple[str, dict[str, str]]] = []
+
+    def _deny_all(_k: str) -> bool:
+        return False
+
+    with start_recorder(baggage_egress_allow=_deny_all) as rec:
+        # 1. httpx: cross-origin redirect to BOTH instrumented and uninstrumented mounts.
+        def _origin_a(req: httpx.Request) -> httpx.Response:
+            httpx_seen.append((str(req.url), {k.lower(): v for k, v in req.headers.items()}))
+            return httpx.Response(302, headers={"Location": "http://origin-b.test/target"})
+
+        def _origin_b(req: httpx.Request) -> httpx.Response:
+            httpx_seen.append((str(req.url), {k.lower(): v for k, v in req.headers.items()}))
+            return httpx.Response(200, text="ok")
+
+        t_a = o11y_httpx.SyncTransport(httpx.MockTransport(_origin_a), telemetry=rec.telemetry)
+        t_b_inst = o11y_httpx.SyncTransport(httpx.MockTransport(_origin_b), telemetry=rec.telemetry)
+        t_b_raw = httpx.MockTransport(_origin_b)
+
+        for dest_transport in (t_b_inst, t_b_raw):
+            httpx_seen.clear()
+            with httpx.Client(
+                mounts={"http://origin-a.test": t_a, "http://origin-b.test": dest_transport},
+                follow_redirects=True,
+            ) as client:
+                req = httpx.Request(
+                    "GET", "http://origin-a.test/start", headers={"baggage": "private=old"}
+                )
+                resp = client.send(req)
+                assert resp.status_code == 200
+                assert req.headers.get("baggage") == "private=old"
+            assert len(httpx_seen) == 2
+            assert "baggage" not in httpx_seen[0][1]
+            assert "traceparent" in httpx_seen[0][1]
+            assert "baggage" not in httpx_seen[1][1]
+            assert "traceparent" not in httpx_seen[1][1]
+
+        # 2. requests: cross-origin redirect to instrumented and uninstrumented adapters.
+        dest_port = 0
+
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                req_seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                if self.path == "/start":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{dest_port}/target")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        s1 = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        s2 = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        port1 = s1.server_address[1]
+        dest_port = s2.server_address[1]
+        th1 = threading.Thread(target=s1.serve_forever, daemon=True)
+        th2 = threading.Thread(target=s2.serve_forever, daemon=True)
+        th1.start()
+        th2.start()
+        try:
+            for dest_adapter in (
+                o11y_requests.HTTPAdapter(telemetry=rec.telemetry),
+                requests.adapters.HTTPAdapter(),
+            ):
+                req_seen.clear()
+                sess = requests.Session()
+                sess.mount(
+                    f"http://127.0.0.1:{port1}/",
+                    o11y_requests.HTTPAdapter(telemetry=rec.telemetry),
+                )
+                sess.mount(f"http://127.0.0.1:{dest_port}/", dest_adapter)
+                try:
+                    prep = sess.prepare_request(
+                        requests.Request(
+                            "GET",
+                            f"http://127.0.0.1:{port1}/start",
+                            headers={"baggage": "private=old"},
+                        )
+                    )
+                    resp = sess.send(prep, allow_redirects=True)
+                    assert resp.status_code == 200
+                    assert prep.headers.get("baggage") == "private=old"
+                finally:
+                    sess.close()
+                assert [p for p, _ in req_seen] == ["/start", "/target"]
+                assert "baggage" not in req_seen[0][1]
+                assert "traceparent" in req_seen[0][1]
+                assert "baggage" not in req_seen[1][1]
+                assert "traceparent" not in req_seen[1][1]
+        finally:
+            s1.shutdown()
+            s1.server_close()
+            s2.shutdown()
+            s2.server_close()
+            th1.join(timeout=2.0)
+            th2.join(timeout=2.0)
+
+
+async def test_httpx_concurrent_sends_do_not_share_headers_and_preserve_raw_casing_order() -> None:
+    import asyncio
+
+    allow_var = True
+    started = asyncio.Event()
+    release = asyncio.Event()
+    seen: list[dict[str, str]] = []
+
+    async def _handler(req: httpx.Request) -> httpx.Response:
+        seen.append({k.lower(): v for k, v in req.headers.items()})
+        if len(seen) == 1:
+            started.set()
+            await release.wait()
+        return httpx.Response(200, text="ok")
+
+    def _allow_ok(k: str) -> bool:
+        return k == "ok"
+
+    with start_recorder(baggage_egress_allow=_allow_ok) as rec:
+        transport = o11y_httpx.AsyncTransport(
+            httpx.MockTransport(_handler),
+            telemetry=rec.telemetry,
+            propagate_fn=lambda _url: allow_var,
+        )
+        raw_pairs = [(b"Baggage", b"a=1"), (b"X-Keep", b"1"), (b"bAgGaGe", b"b=2")]
+        req = httpx.Request("GET", "https://api.local/concurrent", headers=httpx.Headers(raw_pairs))
+        orig_raw = list(req.headers.raw)
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            t1 = asyncio.create_task(client.send(req))
+            await started.wait()
+            allow_var = False
+            resp2 = await client.send(req)
+            release.set()
+            resp1 = await t1
+            assert resp1.status_code == 200
+            assert resp2.status_code == 200
+
+        assert len(seen) == 2
+        assert "traceparent" in seen[0]
+        assert "traceparent" not in seen[1]
+        assert req.headers.raw == orig_raw
+
+
+def test_httpx_exhausting_iter_raw_and_aiter_raw_records_auto_close_error() -> None:
+    import asyncio
+
+    class _OneChunkBadCloseSync(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"only-chunk"
+
+        def close(self) -> None:
+            raise OSError("auto sync close boom")
+
+    class _OneChunkBadCloseAsync(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"only-chunk"
+
+        async def aclose(self) -> None:
+            raise OSError("auto async close boom")
+
+    with start_recorder() as rec:
+        sync_t = o11y_httpx.SyncTransport(
+            httpx.MockTransport(lambda _r: httpx.Response(200, stream=_OneChunkBadCloseSync())),
+            telemetry=rec.telemetry,
+        )
+        with (
+            httpx.Client(transport=sync_t) as client,
+            pytest.raises(OSError, match="auto sync close boom"),
+            client.stream("GET", "https://api.local/raw-sync") as resp,
+        ):
+            list(resp.iter_raw())
+
+        async def _run_async() -> None:
+            async_t = o11y_httpx.AsyncTransport(
+                httpx.MockTransport(
+                    lambda _r: httpx.Response(200, stream=_OneChunkBadCloseAsync())
+                ),
+                telemetry=rec.telemetry,
+            )
+            async with httpx.AsyncClient(transport=async_t) as aclient:
+                with pytest.raises(OSError, match="auto async close boom"):
+                    async with aclient.stream("GET", "https://api.local/raw-async") as resp:
+                        _ = [chunk async for chunk in resp.aiter_raw()]
+
+        asyncio.run(_run_async())
+
+        spans = _client_spans(rec)
+        assert len(spans) == 2
+        for span in spans:
+            assert span.status.status_code == StatusCode.ERROR
+            assert _attrs(span)["error.type"] == "OSError"
+            assert _exception_events(span) == ["exception"]
+
+
+def test_requests_close_error_and_generator_exit_keep_span_open_until_close() -> None:
+    import requests.adapters
+
+    class _BadCloseRaw:
+        def __init__(self) -> None:
+            self._chunks = [b"aa", b"bb"]
+
+        def read(self, amt: int | None = None, **_kwargs: Any) -> bytes:
+            del amt
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def stream(
+            self, amt: int | None = 65536, decode_content: bool | None = None
+        ) -> Iterator[bytes]:
+            del amt, decode_content
+            yield b"aa"
+            yield b"bb"
+
+        def close(self) -> None:
+            raise OSError("requests close boom")
+
+        def release_conn(self) -> None:
+            raise OSError("requests release boom")
+
+    class _SlotBadCloseRaw:
+        __slots__ = ("_n",)
+
+        def __init__(self) -> None:
+            self._n = 0
+
+        def stream(
+            self, amt: int | None = 65536, decode_content: bool | None = None
+        ) -> Iterator[bytes]:
+            del amt, decode_content
+            yield b"x"
+            yield b"y"
+
+        def close(self) -> None:
+            raise OSError("slot close boom")
+
+    class _RawAdapter(o11y_requests.HTTPAdapter):
+        def __init__(self, factory: Callable[[], Any], **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self._factory = factory
+
+        def send(
+            self,
+            request: requests.PreparedRequest,
+            stream: bool = False,
+            timeout: float | tuple[float, float] | tuple[float, None] | None = None,
+            verify: bool | str = True,
+            cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
+            proxies: Mapping[str, str] | None = None,
+        ) -> requests.Response:
+            orig_send = requests.adapters.HTTPAdapter.send
+
+            def _fake_super(
+                _self: Any,
+                req: requests.PreparedRequest,
+                **_kw: Any,
+            ) -> requests.Response:
+                resp = requests.Response()
+                resp.status_code = 200
+                resp.url = req.url or ""
+                resp.raw = self._factory()
+                resp_any: Any = resp
+                resp_any._content_consumed = False
+                return resp
+
+            requests.adapters.HTTPAdapter.send = _fake_super  # type: ignore[method-assign]
+            try:
+                return super().send(
+                    request,
+                    stream=stream,
+                    timeout=timeout,
+                    verify=verify,
+                    cert=cert,
+                    proxies=proxies,
+                )
+            finally:
+                requests.adapters.HTTPAdapter.send = orig_send  # type: ignore[method-assign]
+
+    with start_recorder() as rec:
+        # 1. Partial read followed by failing close() marks span ERROR.
+        sess1 = requests.Session()
+        sess1.mount("https://", _RawAdapter(_BadCloseRaw, telemetry=rec.telemetry))
+        try:
+            r1 = sess1.get("https://api.local/req-close", stream=True)
+            assert r1.raw.read(2) == b"aa"
+            with pytest.raises(OSError, match="requests close boom"):
+                r1.close()
+        finally:
+            sess1.close()
+
+        # 2. Partial stream() abandoned via GeneratorExit leaves span open until close() fails.
+        sess2 = requests.Session()
+        sess2.mount("https://", _RawAdapter(_BadCloseRaw, telemetry=rec.telemetry))
+        try:
+            r2 = sess2.get("https://api.local/req-genexit", stream=True)
+            it = r2.raw.stream(2)
+            assert next(it) == b"aa"
+            it.close()
+            with pytest.raises(OSError, match="requests close boom"):
+                r2.close()
+        finally:
+            sess2.close()
+
+        # 3. Slot-only proxy stream() + close() failure.
+        sess3 = requests.Session()
+        sess3.mount("https://", _RawAdapter(_SlotBadCloseRaw, telemetry=rec.telemetry))
+        try:
+            r3 = sess3.get("https://api.local/req-slot-close", stream=True)
+            sit = r3.raw.stream(2)
+            assert next(sit) == b"x"
+            sit.close()
+            with pytest.raises(OSError, match="slot close boom"):
+                r3.close()
+        finally:
+            sess3.close()
+
+        spans = _client_spans(rec)
+        assert len(spans) == 3
+        for span in spans:
+            assert span.status.status_code == StatusCode.ERROR
+            assert _attrs(span)["error.type"] == "OSError"
+            assert _exception_events(span) == ["exception"]

@@ -1322,3 +1322,80 @@ def test_grpc_client_clears_stale_baggage_when_egress_filter_rejects_all_keys() 
             assert "traceparent" in keys
     finally:
         context.detach(tok)
+
+
+def test_grpc_client_single_use_iterator_metadata_and_system_exit_finalization() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from libo11y import grpc as o11y_grpc_mod
+
+    def _allow_allowed(k: str) -> bool:
+        return k == "allowed"
+
+    with start_recorder(
+        service_name="grpc-client-r8",
+        baggage_egress_allow=_allow_allowed,
+    ) as rec:
+        # 1. Single-use iterator metadata is not double-consumed in _ClientStarter.inject().
+        starter = o11y_grpc_mod._ClientStarter(  # pyright: ignore[reportPrivateUsage]
+            rec.telemetry,
+            ignore_health_checks=False,
+            filt=None,
+            server_address=None,
+            server_port=None,
+        )
+        merged = starter.inject(iter([("x-keep", "val"), ("baggage", "denied=1")]), None)
+        assert merged is not None
+        assert ("x-keep", "val") in merged
+        assert all(k.lower() != "baggage" for k, _ in merged)
+
+        # 2. Sync and aio client continuations raising SystemExit still finalize client spans.
+        sync_ic = o11y_grpc.client_interceptor(telemetry=rec.telemetry)
+        sync_details = cast(
+            Any,
+            SimpleNamespace(
+                method=UNARY,
+                timeout=None,
+                metadata=(),
+                credentials=None,
+                wait_for_ready=None,
+                compression=None,
+            ),
+        )
+
+        def _sync_exit(_details: Any, _req: Any) -> Any:
+            raise SystemExit(2)
+
+        with pytest.raises(SystemExit):
+            sync_ic.intercept_unary_unary(_sync_exit, sync_details, b"req")
+        with pytest.raises(SystemExit):
+            sync_ic.intercept_unary_stream(_sync_exit, sync_details, b"req")
+
+        async def _aio_exit(_details: Any, _req: Any) -> Any:
+            raise SystemExit(2)
+
+        aio_ics = o11y_grpc.aio_client_interceptors(telemetry=rec.telemetry)
+        aio_details = grpc.aio.ClientCallDetails(
+            method=UNARY,
+            timeout=None,
+            metadata=grpc.aio.Metadata(),
+            credentials=None,
+            wait_for_ready=None,
+        )
+
+        async def _run_aio() -> None:
+            uu_ic = cast(o11y_grpc_mod.AioUnaryUnaryClientInterceptor, aio_ics[0])
+            with pytest.raises(SystemExit):
+                await uu_ic.intercept_unary_unary(_aio_exit, aio_details, b"req")
+
+        asyncio.run(_run_aio())
+
+        client_spans = [s for s in rec.spans() if s.kind is SpanKind.CLIENT]
+        assert len(client_spans) == 3
+        for sp in client_spans:
+            assert sp.status.status_code is StatusCode.ERROR
+            assert _attr(sp, "rpc.response.status_code") == "UNKNOWN"
+            assert _attr(sp, "error.type") == "SystemExit"
+        pts = rec.metric_points("rpc.client.call.duration")
+        assert sum(p["count"] for p in pts) == 3

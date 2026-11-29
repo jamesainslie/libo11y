@@ -890,3 +890,39 @@ def test_sqlite_indexed_by_multi_table_omits_collection_end_to_end(rec: Recorder
     ]
     assert pts
     assert all("db.collection.name" not in p["attributes"] for p in pts)
+
+
+def test_dbapi_records_error_type_and_status_on_base_exception(rec: Recorder) -> None:
+    from opentelemetry.trace import StatusCode
+
+    class _ExitCursor:
+        def execute(self, _op: object, *_args: object, **_kwargs: object) -> object:
+            raise SystemExit(3)
+
+        def close(self) -> None:
+            pass
+
+    class _ExitConn:
+        def cursor(self) -> _ExitCursor:
+            return _ExitCursor()
+
+        def close(self) -> None:
+            pass
+
+    conn = dbapi.wrap(_ExitConn(), system="sqlite", telemetry=rec.telemetry)
+    with (
+        rec.telemetry.tracer_provider.get_tracer("app").start_as_current_span("parent"),
+        pytest.raises(SystemExit),
+    ):
+        conn.cursor().execute("SELECT 1")
+
+    spans = [s for s in _client_spans(rec) if s.name == "SELECT"]
+    assert len(spans) == 1
+    assert spans[0].status.status_code is StatusCode.ERROR
+    assert (spans[0].attributes or {}).get("error.type") == "SystemExit"
+    pts = [
+        p
+        for p in rec.metric_points("db.client.operation.duration")
+        if p["attributes"].get("error.type") == "SystemExit"
+    ]
+    assert len(pts) == 1

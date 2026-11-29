@@ -1439,3 +1439,138 @@ def test_connect_server_stream_closes_distinct_iter_on_error_and_worker_releases
             gc.collect()
             time.sleep(0.01)
         assert weak_ref is not None and weak_ref() is None
+
+
+def test_connect_suspended_async_orphan_task_finalizes_after_loop_close() -> None:
+    import gc
+    import time
+    import weakref
+
+    from connectrpc.request import Headers as ConnectHeaders
+
+    with start_recorder(service_name="connect-suspended-orphan") as rec:
+        async_ic = instrument.server_interceptor(telemetry=rec.telemetry)
+        task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None = None
+
+        loop = asyncio.new_event_loop()
+        started = asyncio.Event()
+        try:
+
+            async def _handler(_req: StringValue, _ctx: RPCContext) -> AsyncIterator[StringValue]:
+                try:
+                    yield StringValue(value="first")
+                    yield StringValue(value="second")
+                finally:
+                    nonlocal task_ref
+                    cur = asyncio.current_task()
+                    if cur is not None:
+                        task_ref = weakref.ref(cur)
+                    started.set()
+                    await asyncio.get_running_loop().create_future()
+
+            async def _drive() -> None:
+                ctx: RPCContext = RequestContext(
+                    method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+                )
+                stream = async_ic.intercept_server_stream(_handler, StringValue(value="x"), ctx)
+                assert await anext(stream) == StringValue(value="first")
+                del stream
+                gc.collect()
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+
+            loop.run_until_complete(_drive())
+        finally:
+            loop.close()
+            del loop
+            gc.collect()
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            gc.collect()
+            if (
+                task_ref is not None
+                and task_ref() is None
+                and any(s.kind is SpanKind.SERVER for s in rec.spans())
+            ):
+                break
+            time.sleep(0.01)
+
+        assert task_ref is not None and task_ref() is None
+        spans = [s for s in rec.spans() if s.kind is SpanKind.SERVER]
+        assert len(spans) == 1
+        pts = rec.metric_points("rpc.server.call.duration")
+        assert sum(p["count"] for p in pts) == 1
+
+
+def test_connect_close_failure_preserves_active_handler_error_and_combines_repeated_baggage() -> (
+    None
+):
+    from connectrpc.request import Headers as ConnectHeaders
+    from opentelemetry import baggage as otel_baggage
+
+    closed: list[str] = []
+
+    class _SyncErrStream:
+        def __iter__(self) -> _SyncErrStream:
+            return self
+
+        def __next__(self) -> StringValue:
+            raise ConnectError(Code.NOT_FOUND, "missing")
+
+        def close(self) -> None:
+            closed.append("sync")
+            raise ValueError("sync close boom")
+
+    class _AsyncErrStream:
+        def __aiter__(self) -> _AsyncErrStream:
+            return self
+
+        async def __anext__(self) -> StringValue:
+            raise ConnectError(Code.NOT_FOUND, "missing")
+
+        async def aclose(self) -> None:
+            closed.append("async")
+            raise ValueError("async close boom")
+
+    with start_recorder(service_name="connect-err-and-baggage") as rec:
+        sync_ic = instrument.sync_server_interceptor(telemetry=rec.telemetry)
+        async_ic = instrument.server_interceptor(telemetry=rec.telemetry)
+
+        # 1. Active ConnectError(NOT_FOUND) is not replaced by close()/aclose() ValueError.
+        sctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        sstream = sync_ic.intercept_server_stream_sync(
+            lambda _r, _c: _SyncErrStream(), StringValue(value="x"), sctx
+        )
+        with pytest.raises(ConnectError) as s_exc:
+            next(sstream)
+        assert s_exc.value.code is Code.NOT_FOUND
+
+        async def _run_async() -> None:
+            actx: RPCContext = RequestContext(
+                method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+            )
+            astream = async_ic.intercept_server_stream(
+                lambda _r, _c: _AsyncErrStream(), StringValue(value="x"), actx
+            )
+            with pytest.raises(ConnectError) as a_exc:
+                await anext(astream)
+            assert a_exc.value.code is Code.NOT_FOUND
+
+        asyncio.run(_run_async())
+        assert closed == ["sync", "async"]
+
+        # 2. Repeated inbound baggage header lines are combined before extraction.
+        seen_baggage: dict[str, object] = {}
+
+        def _unary_handler(req: StringValue, _ctx: RPCContext) -> StringValue:
+            seen_baggage.update(otel_baggage.get_all())
+            return req
+
+        b_headers = ConnectHeaders([("baggage", "a=1"), ("baggage", "b=2")])
+        bctx: RPCContext = RequestContext(
+            method=UNARY, http_method="POST", request_headers=b_headers
+        )
+        sync_ic.intercept_unary_sync(_unary_handler, StringValue(value="ok"), bctx)
+        assert seen_baggage == {"a": "1", "b": "2"}

@@ -6,9 +6,10 @@ exporter's own sessions are never instrumented.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 import requests.adapters
@@ -19,9 +20,11 @@ from libo11y._internal.http_common import (
     InstrumentResolver,
     Origin,
     origin_of,
-    restore_injected_headers,
+    redirect_strip_fields,
     sanitize_url_full,
     should_propagate,
+    strip_header_names,
+    strip_headers,
 )
 
 if TYPE_CHECKING:
@@ -65,6 +68,59 @@ def _remember_redirect_origin(request: requests.PreparedRequest, first_origin: O
         return
     base: Mapping[str, Any] = cast(Mapping[str, Any], hooks) if isinstance(hooks, Mapping) else {}
     request.hooks = _TrackedHooks(base, first_origin)
+
+
+def _clone_prepared_request(request: requests.PreparedRequest) -> requests.PreparedRequest:
+    """Shallow-copy PreparedRequest with an isolated CaseInsensitiveDict for wire headers."""
+    outbound = copy.copy(request)
+    outbound.headers = request.headers.copy()
+    return outbound
+
+
+def _redirect_target_origin(raw_url: str, response: requests.Response) -> Origin | None:
+    location = response.headers.get("location")
+    if not location:
+        return None
+    try:
+        target = urljoin(raw_url, location)
+        parsed = urlsplit(target)
+    except Exception:
+        return None
+    return origin_of(parsed.scheme, parsed.hostname or "", parsed.port)
+
+
+def _clear_redirect_stripper(request: requests.PreparedRequest) -> None:
+    if "_o11y_orig_copy" in request.__dict__:
+        orig_copy = request.__dict__.pop("_o11y_orig_copy")
+        if orig_copy is None:
+            request.__dict__.pop("copy", None)
+        else:
+            request.__dict__["copy"] = orig_copy
+
+
+def _attach_redirect_stripper(
+    request: requests.PreparedRequest,
+    strip_fields: frozenset[str],
+) -> None:
+    """Strip disallowed propagation fields on the redirect copy built by resolve_redirects."""
+    if not strip_fields or not request.headers:
+        return
+    if not any(k.lower() in strip_fields for k in request.headers):
+        return
+    _clear_redirect_stripper(request)
+    had_own = "copy" in request.__dict__
+    orig_copy: Any = request.__dict__.get("copy") if had_own else None
+    base_copy: Callable[[], requests.PreparedRequest] = request.copy
+
+    def _strip_on_redirect_copy() -> requests.PreparedRequest:
+        _clear_redirect_stripper(request)
+        copied = base_copy()
+        if copied.headers:
+            strip_header_names(strip_fields, copied.headers)
+        return copied
+
+    request.__dict__["_o11y_orig_copy"] = orig_copy
+    request.__dict__["copy"] = _strip_on_redirect_copy
 
 
 def _has_buffered_decoded_data(raw: Any) -> bool:
@@ -221,6 +277,7 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
             nonlocal active_reads
             if amt == 0:
                 return
+            completed = False
             try:
                 with BodySpanGuard(exchange):
                     it = iter(stream_fn(amt, decode_content=decode_content))
@@ -233,13 +290,15 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
                                 chunk = next(it)
                             except StopIteration:
                                 succeeded = True
+                                completed = True
                                 break
                         succeeded = True
                     finally:
                         _finish_read(succeeded)
                     yield chunk
             finally:
-                exchange.end_span()
+                if completed:
+                    exchange.end_span()
 
         raw.stream = _stream
 
@@ -249,6 +308,7 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
 
         def _read_chunked(*args: Any, **kwargs: Any) -> Iterator[bytes]:
             nonlocal active_reads
+            completed = False
             try:
                 with BodySpanGuard(exchange):
                     it = iter(read_chunked_fn(*args, **kwargs))
@@ -261,13 +321,14 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
                                 chunk = next(it)
                             except StopIteration:
                                 succeeded = True
+                                completed = True
                                 break
                         succeeded = True
                     finally:
                         _finish_read(succeeded)
                     yield chunk
             finally:
-                if active_reads == 0:
+                if completed and active_reads == 0:
                     exchange.end_span()
 
         raw.read_chunked = _read_chunked
@@ -278,7 +339,8 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
         def _close() -> None:
             nonlocal released_during_read
             try:
-                orig_close()
+                with BodySpanGuard(exchange):
+                    orig_close()
             finally:
                 if active_reads == 0:
                     exchange.end_span()
@@ -293,7 +355,8 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
         def _release_conn() -> None:
             nonlocal released_during_read
             try:
-                orig_release()
+                with BodySpanGuard(exchange):
+                    orig_release()
             finally:
                 if active_reads == 0:
                     exchange.end_span()
@@ -359,24 +422,31 @@ class _ObservedRawProxy:
     ) -> Iterator[bytes]:
         if amt == 0:
             return
+        completed = False
         try:
             with BodySpanGuard(self._exchange):
                 yield from self._inner.stream(amt, decode_content=decode_content)
+            completed = True
         finally:
-            self._exchange.end_span()
+            if completed:
+                self._exchange.end_span()
 
     def read_chunked(self, *args: Any, **kwargs: Any) -> Iterator[bytes]:
+        completed = False
         try:
             with BodySpanGuard(self._exchange):
                 yield from self._inner.read_chunked(*args, **kwargs)
+            completed = True
         finally:
-            self._exchange.end_span()
+            if completed:
+                self._exchange.end_span()
 
     def close(self) -> None:
         close_fn: object = getattr(self._inner, "close", None)
         try:
             if callable(close_fn):
-                close_fn()
+                with BodySpanGuard(self._exchange):
+                    close_fn()
         finally:
             self._exchange.end_span()
 
@@ -384,16 +454,20 @@ class _ObservedRawProxy:
         release_fn: object = getattr(self._inner, "release_conn", None)
         try:
             if callable(release_fn):
-                release_fn()
+                with BodySpanGuard(self._exchange):
+                    release_fn()
         finally:
             self._exchange.end_span()
 
     def __iter__(self) -> Iterator[Any]:
+        completed = False
         try:
             with BodySpanGuard(self._exchange):
                 yield from iter(self._inner)
+            completed = True
         finally:
-            self._exchange.end_span()
+            if completed:
+                self._exchange.end_span()
 
     def __next__(self) -> Any:
         try:
@@ -413,7 +487,8 @@ class _ObservedRawProxy:
         exit_fn = getattr(self._inner, "__exit__", None)
         try:
             if callable(exit_fn):
-                return exit_fn(exc_type, exc, tb)
+                with BodySpanGuard(self._exchange):
+                    return exit_fn(exc_type, exc, tb)
             self.close()
             return False
         finally:
@@ -446,7 +521,8 @@ def _observe_response(exchange: ClientExchange, response: requests.Response) -> 
 
     def _resp_close() -> None:
         try:
-            orig_resp_close()
+            with BodySpanGuard(exchange):
+                orig_resp_close()
         finally:
             exchange.end_span()
 
@@ -498,6 +574,7 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
         proxies: Mapping[str, str] | None = None,
     ) -> requests.Response:
+        _clear_redirect_stripper(request)
         instruments = self._instruments.resolve()
         raw_url = request.url or ""
         parsed = urlsplit(raw_url)
@@ -510,11 +587,22 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         allow_prop = same_origin and should_propagate(self._propagate_fn, raw_url)
 
         if self._filter is not None and not self._filter(request):
+            outbound = _clone_prepared_request(request)
+            if redirected and not same_origin:
+                strip_headers(instruments.propagator, outbound.headers)
             response = super().send(
-                request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies
+                outbound, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies
             )
+            response.request = request
             if response.is_redirect:
                 _remember_redirect_origin(request, chain_origin)
+                target_origin = _redirect_target_origin(raw_url, response)
+                strip_fields = redirect_strip_fields(
+                    instruments.propagator,
+                    cross_origin=(target_origin is not None and target_origin != chain_origin),
+                    allow_prop=False,
+                )
+                _attach_redirect_stripper(request, strip_fields)
             return response
 
         exchange = ClientExchange(
@@ -527,21 +615,29 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             scheme=parsed.scheme,
         )
         with exchange.observe():
-            prior = exchange.inject(request.headers) if allow_prop else {}
-            try:
-                response = super().send(
-                    request,
-                    stream=stream,
-                    timeout=timeout,
-                    verify=verify,
-                    cert=cert,
-                    proxies=proxies,
-                )
-            finally:
-                if prior:
-                    restore_injected_headers(prior, request.headers)
+            outbound = _clone_prepared_request(request)
+            if allow_prop:
+                exchange.inject(outbound.headers)
+            elif redirected and not same_origin:
+                exchange.strip(outbound.headers)
+            response = super().send(
+                outbound,
+                stream=stream,
+                timeout=timeout,
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+            )
+            response.request = request
             if response.is_redirect:
                 _remember_redirect_origin(request, chain_origin)
+                target_origin = _redirect_target_origin(raw_url, response)
+                strip_fields = redirect_strip_fields(
+                    instruments.propagator,
+                    cross_origin=(target_origin is not None and target_origin != chain_origin),
+                    allow_prop=allow_prop,
+                )
+                _attach_redirect_stripper(request, strip_fields)
             _observe_response(exchange, response)
             return response
 
