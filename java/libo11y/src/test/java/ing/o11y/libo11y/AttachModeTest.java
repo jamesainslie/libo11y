@@ -589,6 +589,12 @@ class AttachModeTest {
                     .logRecordBuilder()
                     .setBody("raw")
                     .emit();
+            telemetry
+                    .loggerProvider()
+                    .get("test")
+                    .logRecordBuilder()
+                    .setBody("direct bridge")
+                    .emit();
             telemetry.logger().info("local.still.works", Map.of());
 
             assertEquals(0, hostSpans.get(), "disabled attach must not emit spans to host provider");

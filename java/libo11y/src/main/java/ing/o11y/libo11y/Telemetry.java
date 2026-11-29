@@ -172,8 +172,9 @@ public final class Telemetry implements AutoCloseable {
     }
 
     /**
-     * Returns the SDK tracer provider. While {@code OTEL_SDK_DISABLED} switches the SDK off it has
-     * no processor and samples nothing, and {@link #tracerProvider()} hands out the no-op provider.
+     * Returns the underlying SDK tracer provider. In attach mode this is the host-supplied
+     * provider, even when telemetry is disabled. Use {@link #tracerProvider()} for instrumentation
+     * that respects the disabled setting.
      *
      * @return the SDK tracer provider
      */
@@ -182,8 +183,9 @@ public final class Telemetry implements AutoCloseable {
     }
 
     /**
-     * Returns the SDK logger provider, whose processors apply the sensitivity policy to every
-     * record before export.
+     * Returns the underlying SDK logger provider. In attach mode this is the host-supplied
+     * provider, even when telemetry is disabled. Use {@link #loggerProvider()} for bridges that
+     * respect the disabled setting.
      *
      * @return the SDK logger provider
      */
@@ -215,13 +217,13 @@ public final class Telemetry implements AutoCloseable {
     }
 
     /**
-     * Returns the logger provider for log bridges, the same provider as {@link
-     * #sdkLoggerProvider()}.
+     * Returns the logger provider for log bridges. Its processors apply the sensitivity policy
+     * before export. When telemetry is disabled, this returns the OpenTelemetry no-op provider.
      *
      * @return the logger provider
      */
     public LoggerProvider loggerProvider() {
-        return sdkLoggerProvider;
+        return loggerProvider;
     }
 
     /**
