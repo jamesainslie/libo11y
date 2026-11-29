@@ -5,7 +5,10 @@ module Libo11y
     # SQL statement text for telemetry: a lexer that removes every literal and
     # comment, and a summary of the statement's operation and table. It is a
     # port of go/o11ysql/internal/sqltext and works on bytes as that does, so
-    # both give the same text for the same statement.
+    # both give the same sanitized text for the same statement. In summary
+    # tokenization, Ruby also treats form feed (\f) as whitespace and compares
+    # qualified table names by unquoted component boundaries with optional
+    # whitespace around '.' (see docs/PARITY.md).
     module SqlText
       DIALECTS = %i[standard mysql sqlite].freeze
       MAX_COLLECTION_BYTES = 128
@@ -24,6 +27,16 @@ module Libo11y
         %w[
           WHERE JOIN INNER LEFT RIGHT FULL CROSS NATURAL OUTER ON USING GROUP ORDER HAVING LIMIT OFFSET FETCH FOR
           UNION INTERSECT EXCEPT SET VALUES SELECT RETURNING WINDOW INTO FROM TABLESAMPLE
+        ]
+      ).freeze
+      # Strictly reserved clause keywords across PostgreSQL, MySQL, and SQLite
+      # that cannot be unquoted table names after a spaced dot (such as
+      # malformed `FROM t1 . JOIN t1`), while preserving valid unquoted
+      # qualified names like `main . offset` or `db . full`.
+      SPACED_DOT_RESERVED_KEYWORDS = Set.new(
+        %w[
+          WHERE JOIN INNER LEFT RIGHT CROSS NATURAL OUTER ON USING GROUP ORDER HAVING
+          UNION INTERSECT EXCEPT SELECT FROM INTO
         ]
       ).freeze
 
@@ -519,7 +532,7 @@ module Libo11y
 
           if (j > i || k > j + 1) && ident_start?(s.getbyte(k))
             word = s.byteslice(k, skip_ident(s, k) - k).upcase
-            return i if CLAUSE_KEYWORDS.include?(word)
+            return i if SPACED_DOT_RESERVED_KEYWORDS.include?(word)
           end
 
           i = k

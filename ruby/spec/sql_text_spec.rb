@@ -181,10 +181,17 @@ RSpec.describe Libo11y::Internal::SqlText do
         ["DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)", "DELETE", "t"],
         ["DELETE FROM t USING t AS a JOIN t AS b USING (values) WHERE t.values = a.values", "DELETE", "t"],
         ["MERGE INTO t USING t AS a JOIN t AS b USING (values) ON t.values = a.values WHEN MATCHED THEN DELETE", "MERGE", "t"],
-        ["DELETE t FROM t JOIN t AS b USING (VALUES (?))", "DELETE", ""]
+        ["DELETE t FROM t JOIN t AS b USING (VALUES (?))", "DELETE", ""],
+        ["SELECT * FROM main . offset JOIN main ON 1", "SELECT", ""],
+        ["SELECT * FROM main . offset WHERE id = 1", "SELECT", "main.offset"],
+        ["SELECT * FROM db . full JOIN db ON 1", "SELECT", ""],
+        ["SELECT * FROM t1 . JOIN t1 ON 1", "SELECT", "t1"],
+        ["SELECT * FROM\fusers", "SELECT", "users"]
       ].each do |query, op, coll|
         expect(described_class.summarize(query, :standard)).to eq([op, coll]), query
       end
+      expect(described_class.summarize("SELECT * FROM main . offset JOIN main ON 1", :sqlite)).to eq(["SELECT", ""])
+      expect(described_class.summarize("SELECT * FROM main . offset JOIN main ON 1", :mysql)).to eq(["SELECT", ""])
       unclosed = "DELETE t FROM t JOIN t USING (#{"id, " * 5_000}"
       expect(described_class.summarize(unclosed, :standard)).to eq(["DELETE", ""])
       # Contiguous invalid UTF-8 runs collapse to one U+FFFD (matching Go strings.ToValidUTF8) before MAX_COLLECTION_BYTES (128).

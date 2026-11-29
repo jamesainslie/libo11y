@@ -54,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A view in the `views` option that names one of libo11y's duration histograms replaces the built-in view. 0.2.0 kept both, so the histogram was written as two streams.
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
 - `Testing::Recorder#assert_conforms!` also fails for a secret key of an application registry that reached a sink in the clear. 0.2.0 looked for the specification's secret keys only.
+- Adding an already-stopped `PeriodicMetricReader` to a handle's meter provider raises `ArgumentError` instead of registering a reader whose background export loop is dead.
+- `DB::Client` and `SqlText.summarize` treat form feed (`\f`) as whitespace and compare qualified table names by their unquoted identifier component boundaries, accepting optional SQL whitespace around `.`.
 
 ### Fixed
 

@@ -270,7 +270,7 @@
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "b99587d41a87b3f526745be4c9f464e5c82fc708552b383d50b36b545b9e4b5f",
+      "sha256": "b9bb564ea01659c8313514501195ecda8821a408050f24fbb03283297a96b2c2",
       "bytes": 59177
     },
     {
@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "78980151b2966d96bcf71fb5f8fb1b347b13c12561e12620c84186475ab56eb9",
-      "bytes": 126709
+      "sha256": "f58a8d441e1618cefd2295ed465f3db551c213586430047cf6b6364539a3a984",
+      "bytes": 126857
     },
     {
       "path": "docs/RUM.md",

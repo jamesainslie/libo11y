@@ -62,6 +62,27 @@ expect_failure() {
 	echo "ok   $name"
 }
 
+expect_failure_all() {
+	local name="$1" want_status="$2" dir="$3"
+	shift 3
+	local status=0
+	"$script" "$dir" >"$work/out" 2>"$work/err" || status=$?
+	if [[ "$status" -ne "$want_status" ]]; then
+		fail "$name: exited $status, want $want_status"
+		cat "$work/out" "$work/err" >&2
+		return
+	fi
+	local want_err
+	for want_err in "$@"; do
+		if ! grep -qF -- "$want_err" "$work/err"; then
+			fail "$name: stderr lacks \"$want_err\""
+			cat "$work/err" >&2
+			return
+		fi
+	done
+	echo "ok   $name"
+}
+
 expect_pass "passes clean library code" "$(tree clean 'a.rb=def add(a, b)\n  a + b\nrescue ArgumentError\n  0\nend')"
 
 expect_failure "fails puts" 1 "a.rb:2: puts in library code" "$(tree puts 'a.rb=def f\n  puts "hello"\nend')"
@@ -85,15 +106,24 @@ expect_failure "fails parenthesized (binding).pry" 1 "a.rb:1: binding.pry in lib
 expect_failure "fails begin-wrapped (begin; binding; end).pry" 1 "a.rb:1: binding.pry in library code" "$(tree begin-pry 'a.rb=(begin; binding; end).pry')"
 expect_failure "fails rescue-branch binding.pry" 1 "a.rb:1: binding.pry in library code" "$(tree rescue-pry 'a.rb=(begin; raise "x"; rescue RuntimeError; binding; end).pry')"
 expect_failure "fails else-branch binding.pry" 1 "a.rb:1: binding.pry in library code" "$(tree else-pry 'a.rb=(begin; Object.new; rescue RuntimeError; Object.new; else; binding; end).pry')"
-expect_failure "fails if-branch and ternary binding.pry" 1 "a.rb:1: binding.pry in library code" "$(tree if-pry 'a.rb=(if ok; binding; else; nil; end).pry\n(ok ? binding : nil).pry')"
-expect_failure "fails modifier-if and modifier-unless binding.pry" 1 "a.rb:1: binding.pry in library code" "$(tree mod-pry 'a.rb=(binding if true).pry\n(binding unless false).pry')"
-expect_failure "fails rescue-modifier binding.irb and fallback binding.pry" 1 "a.rb:1: binding.irb in library code" "$(tree rescue-mod-pry 'a.rb=(binding rescue nil).irb\n(foo rescue binding).pry')"
-expect_failure "fails boolean and case receiver binding.pry" 1 "a.rb:1: binding.pry in library code" "$(tree binary-case-pry 'a.rb=(x || binding).pry\n(case y; when 1 then binding; end).pry')"
+expect_failure_all "fails if-branch and ternary binding.pry" 1 \
+	"$(tree if-pry 'a.rb=(if ok; binding; else; nil; end).pry\n(ok ? binding : nil).pry')" \
+	"a.rb:1: binding.pry in library code" "a.rb:2: binding.pry in library code"
+expect_failure_all "fails modifier-if and modifier-unless binding.pry" 1 \
+	"$(tree mod-pry 'a.rb=(binding if true).pry\n(binding unless false).pry')" \
+	"a.rb:1: binding.pry in library code" "a.rb:2: binding.pry in library code"
+expect_failure_all "fails rescue-modifier binding.irb and fallback binding.pry" 1 \
+	"$(tree rescue-mod-pry 'a.rb=(binding rescue nil).irb\n(foo rescue binding).pry')" \
+	"a.rb:1: binding.irb in library code" "a.rb:2: binding.pry in library code"
+expect_failure_all "fails boolean and case receiver binding.pry" 1 \
+	"$(tree binary-case-pry 'a.rb=(x || binding).pry\n(case y; when 1 then binding; end).pry')" \
+	"a.rb:1: binding.pry in library code" "a.rb:2: binding.pry in library code"
 expect_failure "fails rescue Object::Exception" 1 "a.rb:3: rescue Exception in library code" \
 	"$(tree rescue-object 'a.rb=begin\n  work\nrescue Object::Exception\n  nil\nend')"
 expect_failure "reports exact line for multi-line rescue Foo::Exception, Exception" 1 "a.rb:4: rescue Exception in library code" \
 	"$(tree rescue-multiline 'a.rb=begin\n  work\nrescue Foo::Exception,\n       Exception => e\n  e\nend')"
-expect_failure "fails printf and putc" 1 "a.rb:1: printf in library code" "$(tree printf-putc 'a.rb=printf("%s", x)\nputc(65)')"
+expect_failure "fails printf" 1 "a.rb:1: printf in library code" "$(tree printf 'a.rb=printf("%s", x)')"
+expect_failure "fails putc" 1 "a.rb:1: putc in library code" "$(tree putc 'a.rb=putc(65)')"
 expect_failure "fails parenthesized (::Kernel).p" 1 "a.rb:1: p in library code" "$(tree paren-kernel-p 'a.rb=(::Kernel).p(3)')"
 expect_failure "fails self.p" 1 "a.rb:1: p in library code" "$(tree self-p 'a.rb=self.p 1')"
 expect_failure "fails binding.irb" 1 "a.rb:1: binding.irb in library code" "$(tree irb 'a.rb=binding.irb')"
@@ -109,7 +139,8 @@ expect_failure "fails rescue Exception" 1 "a.rb:3: rescue Exception in library c
 	"$(tree rescue 'a.rb=begin\n  work\nrescue Exception => e\n  nil\nend')"
 expect_failure "fails rescue of a list with Exception" 1 "a.rb:3: rescue Exception in library code" \
 	"$(tree rescue-list 'a.rb=begin\n  work\nrescue ArgumentError, ::Exception\n  nil\nend')"
-expect_failure "reports every finding" 1 "a.rb:2: pp in library code" "$(tree two 'a.rb=puts 1\npp 2')"
+expect_failure_all "reports every finding" 1 "$(tree two 'a.rb=puts 1\npp 2')" \
+	"a.rb:1: puts in library code" "a.rb:2: pp in library code"
 expect_failure "reads nested directories" 1 "deep/b.rb:1: puts in library code" "$(tree nested 'a.rb=x = 1' 'deep/b.rb=puts 1')"
 
 expect_pass "passes the words in comments, strings, symbols and heredocs" "$(tree words \
