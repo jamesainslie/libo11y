@@ -14,6 +14,7 @@ from libo11y._internal.http_common import (
     Origin,
     origin_of,
     protocol_version,
+    required_http_port,
     sanitize_url_full,
     should_propagate,
     strip_header_names,
@@ -36,6 +37,16 @@ _INJECTED_FIELDS_EXTENSION: Final[str] = "libo11y.injected_fields"
 
 def _url_origin(url: httpx.URL) -> Origin:
     return origin_of(url.scheme, url.host, url.port)
+
+
+def _resolve_redirect_url(request_url: httpx.URL, location: str) -> httpx.URL | None:
+    try:
+        target = request_url.join(location)
+    except Exception:
+        return None
+    if not target.scheme or not target.host:
+        return None
+    return target
 
 
 def _recorded_injected_fields(request: httpx.Request) -> frozenset[str]:
@@ -105,8 +116,9 @@ class _Instrumentation:
             method_raw=request.method,
             url_full=sanitize_url_full(str(url)),
             host=url.host,
-            port=url.port,
+            port=required_http_port(url.scheme, url.port),
             peer_service=self._peer_service,
+            scheme=url.scheme,
         )
 
     def apply_propagation(
@@ -121,6 +133,30 @@ class _Instrumentation:
         if allow_prop:
             written = exchange.inject(request.headers)
             request.extensions[_INJECTED_FIELDS_EXTENSION] = previous_fields | written
+
+    def prepare_redirect_response(self, request: httpx.Request, response: httpx.Response) -> None:
+        """Strip injected headers before httpx builds a declined redirect hop.
+
+        httpx copies ``request.headers`` into the follow-up request before
+        dispatching to the destination mount. Stripping here stops trace
+        context and baggage from leaking even when a cross-origin or declined
+        redirect lands on an uninstrumented mount or is sent via
+        ``response.next_request``.
+        """
+        if not response.has_redirect_location:
+            return
+        location = response.headers.get("location")
+        target = _resolve_redirect_url(request.url, location) if location is not None else None
+        first_origin: object = request.extensions.get(_ORIGIN_EXTENSION)
+        chain_origin = first_origin if first_origin is not None else _url_origin(request.url)
+        same_origin = target is not None and chain_origin == _url_origin(target)
+        allow_next = (
+            same_origin and target is not None and should_propagate(self._propagate_fn, target)
+        )
+        if not allow_next:
+            strip_header_names(_recorded_injected_fields(request), request.headers)
+            strip_headers(self._instruments.resolve().propagator, request.headers)
+            request.extensions[_INJECTED_FIELDS_EXTENSION] = frozenset[str]()
 
 
 class _ObservedSyncByteStream(httpx.SyncByteStream):
@@ -224,13 +260,16 @@ class SyncTransport(httpx.BaseTransport):
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         _redirected, allow_prop, previous_fields = self._instrumentation.prepare_hop(request)
         if not self._instrumentation.admits(request):
-            return self._inner.handle_request(request)
+            response = self._inner.handle_request(request)
+            self._instrumentation.prepare_redirect_response(request, response)
+            return response
         exchange = self._instrumentation.start_exchange(request)
         with exchange.observe():
             self._instrumentation.apply_propagation(
                 exchange, request, allow_prop=allow_prop, previous_fields=previous_fields
             )
             response = self._inner.handle_request(request)
+            self._instrumentation.prepare_redirect_response(request, response)
             _observe_sync_response(exchange, response)
             return response
 
@@ -259,13 +298,16 @@ class AsyncTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         _redirected, allow_prop, previous_fields = self._instrumentation.prepare_hop(request)
         if not self._instrumentation.admits(request):
-            return await self._inner.handle_async_request(request)
+            response = await self._inner.handle_async_request(request)
+            self._instrumentation.prepare_redirect_response(request, response)
+            return response
         exchange = self._instrumentation.start_exchange(request)
         with exchange.observe():
             self._instrumentation.apply_propagation(
                 exchange, request, allow_prop=allow_prop, previous_fields=previous_fields
             )
             response = await self._inner.handle_async_request(request)
+            self._instrumentation.prepare_redirect_response(request, response)
             _observe_async_response(exchange, response)
             return response
 

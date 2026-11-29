@@ -503,8 +503,8 @@ def parse_port(port_str: str) -> int | None:
 
 
 def required_http_port(scheme: str, port: int | None) -> int | None:
-    """Return port unless it is the scheme default (80 for http, 443 for https)."""
-    if port is None or port <= 0:
+    """Return port unless it is out of range or the scheme default (80 for http, 443 for https)."""
+    if port is None or not (1 <= port <= 65535):
         return None
     low = scheme.lower()
     if (low == "http" and port == 80) or (low == "https" and port == 443):
@@ -516,7 +516,9 @@ def split_host_port(hostport: str) -> tuple[str | None, int | None]:
     """Split a Host or :authority header value into (host, port).
 
     Handles ``host``, ``host:port``, ``[ipv6]``, and ``[ipv6]:port``. Returns
-    ``(None, None)`` when the value is empty or malformed.
+    ``(host, None)`` when the host is well formed and only the port is invalid
+    (matching Go otelhttp's SplitHostPort), and ``(None, None)`` when the host
+    itself is empty or malformed.
     """
     value = hostport.split(",", 1)[0].strip()
     if not value:
@@ -531,16 +533,14 @@ def split_host_port(hostport: str) -> tuple[str | None, int | None]:
             return host, None
         if not rest.startswith(":"):
             return None, None
-        port = parse_port(rest[1:])
-        return (host, port) if port is not None else (None, None)
+        return host, parse_port(rest[1:])
     if ":" in value:
         if value.count(":") > 1:
             return None, None
         host, _, port_str = value.rpartition(":")
         if not host:
             return None, None
-        port = parse_port(port_str)
-        return (host, port) if port is not None else (None, None)
+        return host, parse_port(port_str)
     return value, None
 
 
@@ -599,6 +599,8 @@ class ServerExchange:
         "_method_raw",
         "_protocol_version",
         "_scheme",
+        "_server_address",
+        "_server_port",
         "_start_ns",
         "_telemetry",
         "context",
@@ -629,6 +631,14 @@ class ServerExchange:
         self._method_raw = method_raw
         self._scheme = scheme
         self._protocol_version = protocol_version
+        raw_addr = attributes.get("server.address")
+        self._server_address: str | None = (
+            raw_addr if isinstance(raw_addr, str) and raw_addr else None
+        )
+        raw_port = attributes.get("server.port")
+        self._server_port: int | None = (
+            raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) else None
+        )
         method, exact = normalize_method(method_raw)
         self.span_method = span_method_name(method)
         attrs: dict[str, AttributeValue] = {"http.request.method": method, "url.scheme": scheme}
@@ -715,6 +725,10 @@ class ServerExchange:
                 "http.request.method": normalize_method(self._method_raw)[0],
                 "url.scheme": self._scheme,
             }
+            if self._server_address is not None:
+                metric_attrs["server.address"] = self._server_address
+            if self._server_port is not None:
+                metric_attrs["server.port"] = self._server_port
             if http_route:
                 metric_attrs["http.route"] = http_route
             if status is not None:
@@ -722,6 +736,7 @@ class ServerExchange:
             if error_type is not None:
                 metric_attrs["error.type"] = error_type
             if self._protocol_version:
+                metric_attrs["network.protocol.name"] = "http"
                 metric_attrs["network.protocol.version"] = self._protocol_version
             self._instruments.duration.record(elapsed_s, metric_attrs, context=self.context)
 
@@ -838,19 +853,24 @@ class ClientExchange:
         host: str,
         port: int | None,
         peer_service: str | None,
+        scheme: str = "",
     ) -> None:
         self._finished = False
         self._headers_recorded = False
         self._instruments = instruments
         method, exact = normalize_method(method_raw)
+        resolved_scheme = scheme.lower() if scheme else urlsplit(url_full).scheme.lower()
+        effective_port = required_http_port(resolved_scheme, port)
         attrs: dict[str, AttributeValue] = {"http.request.method": method, "url.full": url_full}
         metric_attrs: dict[str, AttributeValue] = {"http.request.method": method}
         if not exact:
             attrs["http.request.method_original"] = method_raw
         if host:
             attrs["server.address"] = metric_attrs["server.address"] = host
-        if port is not None:
-            attrs["server.port"] = metric_attrs["server.port"] = port
+        if resolved_scheme:
+            metric_attrs["url.scheme"] = resolved_scheme
+        if effective_port is not None:
+            attrs["server.port"] = metric_attrs["server.port"] = effective_port
         if peer_service:
             attrs["peer.service"] = peer_service
         self._metric_attrs = metric_attrs
@@ -908,6 +928,7 @@ class ClientExchange:
         metric_attrs["http.response.status_code"] = status_code
         if protocol_version:
             span.set_attribute("network.protocol.version", protocol_version)
+            metric_attrs["network.protocol.name"] = "http"
             metric_attrs["network.protocol.version"] = protocol_version
         if status_code >= 400:
             error_type = error_type_for_status(status_code)
@@ -949,6 +970,7 @@ class ClientExchange:
                     metric_attrs["http.response.status_code"] = status_code
                 if protocol_version:
                     span.set_attribute("network.protocol.version", protocol_version)
+                    metric_attrs["network.protocol.name"] = "http"
                     metric_attrs["network.protocol.version"] = protocol_version
                 error_type: str | None = None
                 if error is not None:
@@ -966,7 +988,7 @@ class ClientExchange:
 
 
 class BodySpanGuard:
-    """Record any body-read Exception or BaseException (except GeneratorExit) and end the span."""
+    """Record any body-read Exception or BaseException (except GeneratorExit/Stop*Iteration)."""
 
     __slots__ = ("_exchange",)
 
@@ -983,7 +1005,9 @@ class BodySpanGuard:
         tb: TracebackType | None,
     ) -> None:
         del exc_type, tb
-        if exc is not None and not isinstance(exc, GeneratorExit):
+        if exc is not None and not isinstance(
+            exc, (GeneratorExit, StopIteration, StopAsyncIteration)
+        ):
             self._exchange.fail_body(exc)
             self._exchange.end_span()
 

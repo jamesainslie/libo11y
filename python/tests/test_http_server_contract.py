@@ -1307,19 +1307,31 @@ async def test_server_authority_handles_huge_ports_and_omits_default_ports() -> 
                 "server": ("10.0.0.1", 80),
                 "headers": [],
             },
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/socket-out-of-range",
+                "scheme": "http",
+                "server": ("10.0.0.1", 70000),
+                "headers": [],
+            },
         )
         for scope in scopes:
             await mw(scope, noop_receive, noop_send)
         spans = [_attrs(s) for s in _server_spans(rec)]
 
-    assert (spans[0]["server.address"], spans[0]["server.port"]) == ("10.0.0.1", 8080)
-    assert (spans[1]["server.address"], spans[1]["server.port"]) == ("10.0.0.1", 8080)
+    assert spans[0]["server.address"] == "example.com"
+    assert "server.port" not in spans[0]
+    assert spans[1]["server.address"] == "::1"
+    assert "server.port" not in spans[1]
     assert spans[2]["server.address"] == "example.com"
     assert "server.port" not in spans[2]
     assert spans[3]["server.address"] == "example.com"
     assert "server.port" not in spans[3]
     assert spans[4]["server.address"] == "10.0.0.1"
     assert "server.port" not in spans[4]
+    assert spans[5]["server.address"] == "10.0.0.1"
+    assert "server.port" not in spans[5]
 
     with start_recorder() as rec:
         wsgi_mw = o11y_wsgi.WSGIMiddleware(_wsgi_app([b"ok"]), telemetry=rec.telemetry)
@@ -1333,7 +1345,8 @@ async def test_server_authority_handles_huge_ports_and_omits_default_ports() -> 
             list(wsgi_mw(env, _StartResponse()))
         wspans = [_attrs(s) for s in rec.spans()]
 
-    assert (wspans[0]["server.address"], wspans[0]["server.port"]) == ("localhost", 8080)
+    assert wspans[0]["server.address"] == "example.com"
+    assert "server.port" not in wspans[0]
     assert wspans[1]["server.address"] == "10.0.0.2"
     assert "server.port" not in wspans[1]
     assert wspans[2]["server.address"] == "example.com"
@@ -1342,3 +1355,57 @@ async def test_server_authority_handles_huge_ports_and_omits_default_ports() -> 
     assert "server.port" not in wspans[3]
     assert wspans[4]["server.address"] == "10.0.0.2"
     assert "server.port" not in wspans[4]
+
+
+async def test_http_server_duration_metric_matches_go_otelhttp_attributes() -> None:
+    async def noop_receive() -> o11y_asgi.ASGIMessage:
+        return {"type": "http.request", "body": b""}
+
+    async def noop_send(_msg: o11y_asgi.ASGIMessage) -> None:
+        return None
+
+    with start_recorder() as rec:
+        mw = o11y_asgi.ASGIMiddleware(_asgi_app(), telemetry=rec.telemetry)
+        await mw(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/items",
+                "scheme": "https",
+                "http_version": "1.1",
+                "headers": [(b"host", b"api.example.com:8443")],
+            },
+            noop_receive,
+            noop_send,
+        )
+        [pt] = rec.metric_points("http.server.request.duration")
+    attrs = pt["attributes"]
+    assert attrs["http.request.method"] == "GET"
+    assert attrs["url.scheme"] == "https"
+    assert attrs["server.address"] == "api.example.com"
+    assert attrs["server.port"] == 8443
+    assert attrs["network.protocol.name"] == "http"
+    assert attrs["network.protocol.version"] == "1.1"
+    assert attrs["http.response.status_code"] == 200
+
+    with start_recorder() as rec:
+        wsgi_mw = o11y_wsgi.WSGIMiddleware(_wsgi_app([b"ok"]), telemetry=rec.telemetry)
+        list(
+            wsgi_mw(
+                _environ(
+                    "/items",
+                    HTTP_HOST="api.example.com:8443",
+                    **{"wsgi.url_scheme": "https"},
+                ),
+                _StartResponse(),
+            )
+        )
+        [wpt] = rec.metric_points("http.server.request.duration")
+    wattrs = wpt["attributes"]
+    assert wattrs["http.request.method"] == "GET"
+    assert wattrs["url.scheme"] == "https"
+    assert wattrs["server.address"] == "api.example.com"
+    assert wattrs["server.port"] == 8443
+    assert wattrs["network.protocol.name"] == "http"
+    assert wattrs["network.protocol.version"] == "1.1"
+    assert wattrs["http.response.status_code"] == 200
