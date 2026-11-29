@@ -41,18 +41,17 @@ export interface RumDeps
   readonly storage?: RumCoreDeps<WebSetupOptions, WebTelemetry>["storage"];
 }
 
-/** The real dependencies of a page. */
-export function defaultRumDeps(): RumDeps {
+/** Browser dependencies shared by pages and extension contexts, without web setup or localStorage. */
+export function defaultBrowserRumDeps(): Omit<RumDeps, "web" | "sessionStore"> {
   const g = globalThis as {
     document?: EventTarget & { visibilityState?: string; prerendering?: boolean };
     location?: { href: string };
     navigator?: { connection?: { effectiveType?: string } };
+    addEventListener?: unknown;
   };
-  const web = defaultSetupDeps();
+  const doc = g.document;
   return {
-    web,
     openRetentionQueue: openQueue,
-    sessionStore: () => localStorageSessionStore(),
     now: Date.now,
     perfNow: () => performance.now(),
     timeOrigin: performance.timeOrigin,
@@ -63,7 +62,19 @@ export function defaultRumDeps(): RumDeps {
       return (nav?.activationStart ?? 0) > 0;
     },
     connection: () => g.navigator?.connection?.effectiveType,
-    document: g.document,
+    document: doc,
+    window:
+      doc !== undefined && typeof g.addEventListener === "function" ? (globalThis as EventTarget) : undefined,
+  };
+}
+
+/** The real dependencies of a page. */
+export function defaultRumDeps(): RumDeps {
+  const web = defaultSetupDeps();
+  return {
+    ...defaultBrowserRumDeps(),
+    web,
+    sessionStore: () => localStorageSessionStore(),
     window: web.window,
   };
 }

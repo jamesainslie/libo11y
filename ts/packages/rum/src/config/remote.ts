@@ -67,8 +67,12 @@ export interface RemoteConfigClient {
   pin?(doc: RemoteConfigDocument): void;
   /** Fetches now. Resolves true when the newest document changed. Never rejects. */
   refresh(): Promise<boolean>;
-  /** Refreshes now and every refreshMillis while visible, calling onChange when the newest document changed. */
-  start(onChange: (doc: RemoteConfigDocument | undefined) => void): () => void;
+  /**
+   * Refreshes now and every refreshMillis while visible, calling onChange when the newest document
+   * changed and onRefresh after any other refresh, as a 304, when another tab may have cached a
+   * document since.
+   */
+  start(onChange: (doc: RemoteConfigDocument | undefined) => void, onRefresh?: () => void): () => void;
   /** Removes the cache, and keeps a response in flight from being cached. */
   clear(): void;
 }
@@ -258,12 +262,12 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
       }
     },
     refresh,
-    start(onChange) {
+    start(onChange, onRefresh) {
       const gen = generation;
       let timer: unknown;
       const run = (): void => {
         void refresh().then((changed) => {
-          if (changed && gen === generation) onChange(load().doc);
+          if (gen === generation) changed ? onChange(load().doc) : onRefresh?.();
         });
       };
       const tick = (): void => {

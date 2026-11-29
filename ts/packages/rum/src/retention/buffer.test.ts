@@ -392,3 +392,36 @@ test("a batch handed over before allowed turns false is removed and never sent a
   );
   next.close();
 });
+
+test("a close while a batch is handed over keeps the queue open until its removal commits", async () => {
+  const idb = new IDBFactory();
+  const open = () => openQueue({ ...RETENTION_QUEUE_DEFAULTS, indexedDB: idb });
+  const buffer = createRetentionBuffer({ open });
+  await buffer.put({ signal: "logs", body: "a" });
+  let release: () => void = () => {};
+  let started: () => void = () => {};
+  const sending = new Promise<void>((r) => {
+    started = r;
+  });
+  const d = recordingDelivery();
+  const flushing = buffer.flush({
+    ...d,
+    async deliver(b) {
+      started();
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      return d.deliver(b);
+    },
+  });
+  await sending;
+  buffer.close();
+  release();
+  assert.equal(await flushing, 1);
+  // The next page flushes once the first flush's lease on a has run out.
+  const next = createRetentionBuffer({ open, now: () => Date.now() + 120_000 });
+  const nd = recordingDelivery();
+  assert.equal(await next.flush(nd), 0);
+  assert.deepEqual(nd.sent, [], "a is never delivered a second time");
+  next.close();
+});

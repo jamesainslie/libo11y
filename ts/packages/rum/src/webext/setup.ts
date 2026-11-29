@@ -37,10 +37,13 @@ import {
   type WorkerDeps,
 } from "@libo11y/webext/internal";
 import { diag } from "@opentelemetry/api";
-import type { WebRumBind } from "../bind.ts";
+import { type WebRumBind, webLifecycle } from "../bind.ts";
+import { takeBootstrap } from "../bootstrap/buffer.ts";
+import { replayBootstrap } from "../bootstrap/replay.ts";
 import type { CollectorName } from "../contracts/runtime.ts";
+import { setupRumCore } from "../core-setup.ts";
 import type { Rum, RumOptions } from "../options.ts";
-import { defaultRumDeps, type RumDeps, setupRumWith } from "../setup.ts";
+import { defaultBrowserRumDeps, type RumDeps } from "../setup.ts";
 import { gatewayTransportOptions } from "../wire.ts";
 import { getRumChrome, type RumChromeLike } from "./chrome.ts";
 import { type ConfigStorage, chromeConfigStorage } from "./config-storage.ts";
@@ -85,14 +88,17 @@ export interface RumExtensionDeps {
   readonly chrome: RumChromeLike | undefined;
   readonly content: ContentDeps;
   /** RUM's dependencies. The platform, binding, session store and cache storage are replaced, and in a content script the retention queue. */
-  readonly rum: RumDeps;
+  readonly rum: Omit<RumDeps, "web" | "sessionStore"> & {
+    readonly web?: RumDeps["web"];
+    readonly sessionStore?: RumDeps["sessionStore"];
+  };
   /** Install the telemetry globally. Default true. */
   readonly install?: boolean;
 }
 
 /** The real dependencies of this context. */
 export function defaultRumExtensionDeps(): RumExtensionDeps {
-  return { chrome: getRumChrome(), content: defaultContentDeps(), rum: defaultRumDeps() };
+  return { chrome: getRumChrome(), content: defaultContentDeps(), rum: defaultBrowserRumDeps() };
 }
 
 /** The binding of extension contexts: @libo11y/webext's setupContentScriptWith with RUM's wrappers. */
@@ -185,39 +191,44 @@ export async function setupRumExtensionWith(
   let cache: (ConfigStorage & { close(): void }) | undefined;
   let shutDown = false;
   const extensionBase = chrome.runtime.getURL?.("") ?? `chrome-extension://${chrome.runtime.id}/`;
-  const rumDeps: RumDeps = {
-    ...deps.rum,
-    platform: "webext",
-    bind: contentBinding(deps.content, deps.install !== false),
-    sessionStore: () => chromeSessionStore(chrome),
-    storage: async () => {
-      const opened = cache ?? (await chromeConfigStorage(chrome));
-      // A cache that finished loading after shutdown stops listening at once.
-      if (shutDown) opened?.close();
-      else cache = opened;
-      return opened;
-    },
-    ...(inContent
-      ? {
-          openRetentionQueue: async (o) => createMemoryQueue(o),
-          prerendered: () => false,
-          scope: contentScope({
-            base: extensionBase,
-            host: hostOf(deps.rum.location()),
-            ...(content?.uiRoot === undefined ? {} : { uiRoot: content.uiRoot }),
-          }),
-        }
-      : {}),
-  };
   const viewName = content?.viewName ?? CONTENT_VIEW_NAME;
   const rumOptions: RumOptions | undefined = inContent ? { ...rum, viewName: () => viewName } : rum;
-  const t = await setupRumWith(
+  const t = await setupRumCore(
     {
       ...base,
       ...(inContent ? { instrumentations: { ...base.instrumentations, documentLoad: false } } : {}),
-      ...(rumOptions === undefined ? {} : { rum: rumOptions }),
     },
-    rumDeps,
+    rumOptions,
+    {
+      ...deps.rum,
+      platform: "webext",
+      bind: contentBinding(deps.content, deps.install !== false),
+      lifecycle: deps.rum.lifecycle ?? webLifecycle(deps.rum.document, deps.rum.window),
+      sessionStore: () => chromeSessionStore(chrome),
+      storage: async () => {
+        // A content script's navigator.locks is the host page's, so it updates without a lock.
+        const opened = cache ?? (await chromeConfigStorage(chrome, inContent ? null : undefined));
+        // A cache that finished loading after shutdown stops listening at once.
+        if (shutDown) opened?.close();
+        else cache = opened;
+        return opened;
+      },
+      bootstrap: () => {
+        const early = takeBootstrap();
+        return (runtime) => replayBootstrap(runtime, early);
+      },
+      ...(inContent
+        ? {
+            openRetentionQueue: async (o) => createMemoryQueue(o),
+            prerendered: () => false,
+            scope: contentScope({
+              base: extensionBase,
+              host: hostOf(deps.rum.location()),
+              ...(content?.uiRoot === undefined ? {} : { uiRoot: content.uiRoot }),
+            }),
+          }
+        : {}),
+    },
   );
   const handle = t as unknown as RumExtensionTelemetry & { shutdown: RumExtensionTelemetry["shutdown"] };
   const rumShutdown = handle.shutdown.bind(handle);
