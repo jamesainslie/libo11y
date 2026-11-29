@@ -748,31 +748,38 @@ module Libo11y
       # streams succeeded so retries never register duplicates and rejected
       # streams can be pruned from instruments.
       class StreamGuard
+        CreatedStream = Struct.new(:stream, :store, :attached, :rejected, :known, :lock)
         MAX_SCAN_DEPTH = 16
         MAX_SCAN_NODES = 512
         MAX_SCAN_ENQUEUE = 512
         MAX_COLLECTION_SCAN = 4_096
-        private_constant :MAX_SCAN_DEPTH, :MAX_SCAN_NODES, :MAX_SCAN_ENQUEUE, :MAX_COLLECTION_SCAN
+        NO_STREAM = Object.new.freeze
+        private_constant :MAX_SCAN_DEPTH, :MAX_SCAN_NODES, :MAX_SCAN_ENQUEUE, :MAX_COLLECTION_SCAN, :NO_STREAM
 
-        def initialize(inner, attached, rejected, lock)
+        def initialize(inner, attached, rejected, lock, known: nil)
           @inner = inner
           @attached = attached
           @rejected = rejected
+          @known = known
           @lock = lock
         end
 
         def add_metric_stream(stream)
           return nil if @lock.synchronize { @attached.key?(stream) }
 
-          Thread.current[CREATING_STREAMS_KEY]&.push([stream, @inner, @attached, @lock])
+          Thread.current[CREATING_STREAMS_KEY]&.push(CreatedStream.new(stream, @inner, @attached, @rejected, @known, @lock))
           @inner.add_metric_stream(stream)
-          @lock.synchronize { @attached[stream] = true }
+          @lock.synchronize do
+            @attached[stream] = true
+            @known[stream] = true if @known
+          end
           nil
         rescue StandardError
           accepted = stream_accepted?(@inner, stream)
           @lock.synchronize do
             if accepted
               @attached[stream] = true
+              @known[stream] = true if @known
             else
               @rejected[stream] = true
             end
@@ -794,10 +801,59 @@ module Libo11y
           new(store, nil, nil, nil).collect_metric_stores
         end
 
+        # Removes stream from reachable SDK MetricStores, or from a pure
+        # duck-typed custom store's mutable collections when no backing SDK
+        # MetricStore exists.
+        def self.prune_stream(store, stream)
+          sdk_stores = reachable_metric_stores(store)
+          if sdk_stores.empty?
+            StreamPruner.new(store, stream).prune
+            return
+          end
+
+          sdk_stores.each do |sdk_store|
+            store_mutex = sdk_store.instance_variable_get(:@mutex)
+            remove = lambda do
+              streams = sdk_store.instance_variable_get(:@metric_streams)
+              streams.reject! { |ms| ms.equal?(stream) } if streams.is_a?(Array)
+            end
+            store_mutex.is_a?(Mutex) ? store_mutex.synchronize(&remove) : remove.call
+          end
+        end
+
+        def self.non_store_boundary?(node)
+          node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStream) ||
+            node.is_a?(OpenTelemetry::SDK::Metrics::MeterProvider) ||
+            node.is_a?(OpenTelemetry::SDK::Metrics::Meter) ||
+            node.is_a?(OpenTelemetry::SDK::Metrics::Export::MetricReader) ||
+            node.is_a?(OpenTelemetry::SDK::Metrics::Instrument::SynchronousInstrument) ||
+            node.is_a?(OpenTelemetry::SDK::Metrics::Instrument::AsynchronousInstrument) ||
+            node.is_a?(PolicyMeterProvider) || node.is_a?(PolicyMeter) || node.is_a?(IsolatedReader)
+        end
+
+        def self.entry_holds_stream?(elem, stream)
+          return false if stream.equal?(NO_STREAM)
+          return true if elem.equal?(stream)
+          return false if scalar_leaf?(elem) || non_store_boundary?(elem)
+          return false if elem.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore) || elem.is_a?(Array) || elem.is_a?(Hash) || elem.is_a?(Set)
+
+          if elem.is_a?(Struct)
+            elem.any? { |val| val.equal?(stream) }
+          elsif elem.is_a?(Data)
+            elem.deconstruct.any? { |val| val.equal?(stream) }
+          else
+            elem.instance_variables.any? { |ivar| elem.instance_variable_get(ivar).equal?(stream) }
+          end
+        end
+
+        def self.scalar_leaf?(node)
+          node.nil? || node.equal?(true) || node.equal?(false) || node.is_a?(Numeric) || node.is_a?(Symbol) || node.is_a?(String)
+        end
+
         # @api private
         def collect_metric_stores
           state = initial_scan_state(@inner)
-          scan_wrapper(state, nil)
+          scan_wrapper(state, NO_STREAM)
           state[:seen_stores].keys
         end
 
@@ -868,7 +924,7 @@ module Libo11y
         end
 
         def skip_bfs_node?(node, depth, state)
-          return true if scalar_leaf?(node) || node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStream)
+          return true if StreamGuard.scalar_leaf?(node) || StreamGuard.non_store_boundary?(node)
           return true if state[:seen_stores].key?(node)
 
           prev = state[:expanded_depth][node]
@@ -876,12 +932,10 @@ module Libo11y
         end
 
         def metric_store_has_stream?(store, stream)
+          return false if stream.equal?(NO_STREAM)
+
           streams = store.instance_variable_get(:@metric_streams)
           streams.is_a?(Array) && streams.any? { |existing| existing.equal?(stream) }
-        end
-
-        def scalar_leaf?(node)
-          node.nil? || node.equal?(true) || node.equal?(false) || node.is_a?(Numeric) || node.is_a?(Symbol) || node.is_a?(String)
         end
 
         def collection_node?(node)
@@ -900,7 +954,7 @@ module Libo11y
         end
 
         def push_candidate?(state, node, next_depth, priority: false)
-          return true if scalar_leaf?(node) || node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStream)
+          return true if StreamGuard.scalar_leaf?(node) || StreamGuard.non_store_boundary?(node)
           return true if state[:seen_stores].key?(node)
 
           prev = state[:best_depth][node]
@@ -938,26 +992,14 @@ module Libo11y
           end
         end
 
-        def entry_holds_stream?(elem, stream)
-          return true if elem.equal?(stream)
-          return false if scalar_leaf?(elem) || elem.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStream)
-          return false if elem.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore) || elem.is_a?(Array) || elem.is_a?(Hash) || elem.is_a?(Set)
-
-          if elem.is_a?(Struct)
-            elem.any? { |val| val.equal?(stream) }
-          elsif elem.is_a?(Data)
-            elem.deconstruct.any? { |val| val.equal?(stream) }
-          else
-            elem.instance_variables.any? { |ivar| elem.instance_variable_get(ivar).equal?(stream) }
-          end
-        end
-
         def scan_array?(state, list, next_depth, stream)
           scanned = 0
           list.reverse_each do |elem|
             return true if check_candidate_store?(state, elem, stream)
 
-            state[:found_in_collection] = true if !state[:found_metric_store] && !state[:found_in_collection] && entry_holds_stream?(elem, stream)
+            if !state[:found_metric_store] && !state[:found_in_collection] && StreamGuard.entry_holds_stream?(elem, stream)
+              state[:found_in_collection] = true
+            end
             push_candidate?(state, elem, next_depth)
             scanned += 1
             break if scanned >= MAX_COLLECTION_SCAN
@@ -970,7 +1012,9 @@ module Libo11y
           set.each do |elem|
             return true if check_candidate_store?(state, elem, stream)
 
-            state[:found_in_collection] = true if !state[:found_metric_store] && !state[:found_in_collection] && entry_holds_stream?(elem, stream)
+            if !state[:found_metric_store] && !state[:found_in_collection] && StreamGuard.entry_holds_stream?(elem, stream)
+              state[:found_in_collection] = true
+            end
             push_candidate?(state, elem, next_depth)
             scanned += 1
             break if scanned >= MAX_COLLECTION_SCAN
@@ -984,7 +1028,7 @@ module Libo11y
             return true if check_candidate_store?(state, k, stream) || check_candidate_store?(state, v, stream)
 
             if !state[:found_metric_store] && !state[:found_in_collection] &&
-               (entry_holds_stream?(k, stream) || entry_holds_stream?(v, stream))
+               (StreamGuard.entry_holds_stream?(k, stream) || StreamGuard.entry_holds_stream?(v, stream))
               state[:found_in_collection] = true
             end
             push_candidate?(state, k, next_depth)
@@ -996,19 +1040,89 @@ module Libo11y
         end
       end
 
-      # Lightweight store proxy returned by IsolatedReader#metric_store only
-      # while PolicyMeter#with_stream_rollback is creating an instrument, so
-      # streams added to already-registered healthy readers are rolled back if
-      # a sibling reader raises during instrument creation.
-      class CreatingStoreProxy
-        def initialize(inner, created)
+      # Bounded BFS pruner for pure duck-typed custom stores (those without a
+      # backing SDK MetricStore), removing an orphaned stream from mutable
+      # Array, Set, and Hash collections during instrument-creation rollback.
+      class StreamPruner
+        MAX_DEPTH = 16
+        MAX_NODES = 512
+        private_constant :MAX_DEPTH, :MAX_NODES
+
+        def initialize(store, stream)
+          @store = store
+          @stream = stream
+        end
+
+        def prune
+          store_mutex = @store.instance_variable_defined?(:@mutex) ? @store.instance_variable_get(:@mutex) : nil
+          work = -> { walk }
+          store_mutex.is_a?(Mutex) && !store_mutex.owned? ? store_mutex.synchronize(&work) : work.call
+        end
+
+        private
+
+        def walk
+          visited = {}.compare_by_identity
+          queue = [[@store, 0]]
+          while (entry = queue.shift)
+            node, depth = entry
+            next if visited.key?(node) || StreamGuard.scalar_leaf?(node) || StreamGuard.non_store_boundary?(node)
+            next if visited.size >= MAX_NODES
+
+            visited[node] = true
+            prune_collection(node)
+            next if depth >= MAX_DEPTH
+
+            enqueue_children(node, depth + 1, queue, visited)
+          end
+        end
+
+        def prune_collection(node)
+          return if node.frozen?
+
+          case node
+          when Array
+            node.reject! { |elem| StreamGuard.entry_holds_stream?(elem, @stream) }
+          when Set
+            node.delete_if { |elem| StreamGuard.entry_holds_stream?(elem, @stream) }
+          when Hash
+            node.delete_if { |k, v| StreamGuard.entry_holds_stream?(k, @stream) || StreamGuard.entry_holds_stream?(v, @stream) }
+          end
+        end
+
+        def enqueue_children(node, next_depth, queue, visited)
+          children = case node
+                     when Array, Set, Struct then node.to_a
+                     when Hash then node.keys + node.values
+                     when Data then node.deconstruct
+                     else node.instance_variables.map { |ivar| node.instance_variable_get(ivar) }
+                     end
+          children.each do |child|
+            next if visited.key?(child) || StreamGuard.scalar_leaf?(child) || StreamGuard.non_store_boundary?(child)
+
+            queue << [child, next_depth]
+          end
+        end
+      end
+
+      # Lightweight store proxy returned by IsolatedReader#metric_store so
+      # accepted streams are recorded in the reader's WeakMap for concurrent
+      # instrument/reader reconciliation, and streams added while
+      # PolicyMeter#with_stream_rollback is active can be rolled back if a
+      # sibling reader raises.
+      class RecordStreamProxy
+        def initialize(inner, known, lock, created)
           @inner = inner
+          @known = known
+          @lock = lock
           @created = created
         end
 
         def add_metric_stream(stream)
-          @created.push([stream, @inner, nil, nil])
-          @inner.add_metric_stream(stream)
+          @created&.push(StreamGuard::CreatedStream.new(stream, @inner, nil, nil, @known, @lock))
+          result = @inner.add_metric_stream(stream)
+          @lock.synchronize { @known[stream] = true }
+          result
         end
 
         def method_missing(name, ...)
@@ -1237,9 +1351,11 @@ module Libo11y
           super(reader)
           @failures = failures
           @stream_lock = Mutex.new
+          @attach_mutex = Mutex.new
           @tracking_streams = false
           @attached_streams = {}.compare_by_identity
           @rejected_streams = {}.compare_by_identity
+          @known_streams = ObjectSpace::WeakMap.new
         end
 
         # @api private
@@ -1262,6 +1378,38 @@ module Libo11y
         end
 
         # @api private
+        def owns_stream?(stream)
+          @stream_lock.synchronize { !@known_streams[stream].nil? }
+        end
+
+        # @api private
+        def tracks_instrument?(instrument)
+          streams = instrument.instance_variable_get(:@metric_streams)
+          streams.is_a?(Array) && @stream_lock.synchronize { streams.any? { |ms| !@known_streams[ms].nil? } }
+        end
+
+        # @api private
+        def attach_instrument_if_missing(instrument, config)
+          @attach_mutex.synchronize do
+            return false if tracks_instrument?(instrument)
+
+            streams = instrument.instance_variable_get(:@metric_streams)
+            before_len = streams.is_a?(Array) ? streams.length : nil
+            completed = false
+            begin
+              instrument.register_with_new_metric_store(metric_store, default_aggregation: config)
+              completed = true
+            ensure
+              if !completed && before_len && streams.is_a?(Array) && streams.length > before_len
+                added = streams[before_len..]
+                streams.reject! { |ms| added.any? { |candidate| candidate.equal?(ms) } && !owns_stream?(ms) }
+              end
+            end
+            true
+          end
+        end
+
+        # @api private
         def drain_rejected_streams
           @stream_lock.synchronize do
             drained = @rejected_streams
@@ -1272,10 +1420,11 @@ module Libo11y
 
         def metric_store
           store = __getobj__.metric_store
-          return StreamGuard.new(store, @attached_streams, @rejected_streams, @stream_lock) if @stream_lock.synchronize { @tracking_streams }
+          if @stream_lock.synchronize { @tracking_streams }
+            return StreamGuard.new(store, @attached_streams, @rejected_streams, @stream_lock, known: @known_streams)
+          end
 
-          created = Thread.current[CREATING_STREAMS_KEY]
-          created ? CreatingStoreProxy.new(store, created) : store
+          RecordStreamProxy.new(store, @known_streams, @stream_lock, Thread.current[CREATING_STREAMS_KEY])
         end
 
         def shutdown(timeout: nil)
@@ -1727,6 +1876,103 @@ module Libo11y
         end
       end
 
+      # Stateless helpers for decorating, stopping, and cleaning up metric
+      # readers attached to a PolicyMeterProvider.
+      module ReaderHelpers
+        module_function
+
+        def clear_dangling_meter_provider(raw, sdk_provider)
+          return if raw.frozen?
+          return unless raw.instance_variable_get(:@meter_provider).equal?(sdk_provider)
+
+          raw.instance_variable_set(:@meter_provider, nil)
+        end
+
+        def ensure_sanitized_collect(raw)
+          return unless raw.respond_to?(:collect) && !raw.frozen? && !raw.is_a?(SanitizedCollect)
+
+          raw.singleton_class.prepend(SanitizedCollect)
+        end
+
+        def ensure_observed_periodic_reader(raw, failures)
+          return unless raw.is_a?(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) && !raw.frozen?
+
+          raw.instance_variable_set(:@libo11y_export_failures, failures)
+          return if raw.is_a?(ObservedPeriodicReader)
+
+          raw.instance_variable_set(:@libo11y_shutdown_lock, Mutex.new)
+          raw.instance_variable_set(:@libo11y_shutdown_depth, 0)
+          raw.singleton_class.prepend(ObservedPeriodicReader)
+        end
+
+        def clear_observed_periodic_reader(raw)
+          return unless raw.is_a?(ObservedPeriodicReader) && !raw.frozen?
+
+          raw.instance_variable_set(:@libo11y_export_failures, nil)
+        end
+
+        def mark_inner_stopped_if_uncontended(sdk_provider)
+          inner_mutex = sdk_provider.instance_variable_get(:@mutex)
+          if inner_mutex.is_a?(Mutex)
+            return unless inner_mutex.try_lock
+
+            begin
+              sdk_provider.instance_variable_set(:@stopped, true)
+            ensure
+              inner_mutex.unlock
+            end
+          else
+            sdk_provider.instance_variable_set(:@stopped, true)
+          end
+        end
+
+        def mark_inner_stopped_and_drop(sdk_provider, isolated)
+          inner_mutex = sdk_provider.instance_variable_get(:@mutex)
+          update = lambda do
+            sdk_provider.instance_variable_set(:@stopped, true)
+            sdk_provider.metric_readers.reject! { |known| known.equal?(isolated) }
+          end
+          inner_mutex.is_a?(Mutex) ? inner_mutex.synchronize(&update) : update.call
+        end
+
+        def prune_rejected_streams(isolated, instruments)
+          rejected = isolated.drain_rejected_streams
+          return if rejected.empty?
+
+          instruments.each do |entry|
+            streams = entry.last.instance_variable_get(:@metric_streams)
+            streams.reject! { |ms| rejected.key?(ms) } if streams.is_a?(Array)
+          end
+        end
+
+        def cleanup_late_reader(raw:, isolated:, provider:, sdk_provider:, owner:, claimed_part:, attached:)
+          mark_inner_stopped_and_drop(sdk_provider, isolated)
+          isolated.stop_tracking_streams!
+          isolated.shutdown(timeout: nil) if attached
+          clear_dangling_meter_provider(raw, sdk_provider) unless attached
+          clear_observed_periodic_reader(raw)
+          if attached
+            Ownership.release_parts([raw], owner) if claimed_part
+          else
+            Ownership.release_reader(raw, provider, sdk_provider: sdk_provider, part_owner: owner, release_part: claimed_part)
+          end
+          OpenTelemetry.logger.warn("libo11y: add_metric_reader after shutdown, the reader is not added")
+        end
+
+        def attach_instruments(reader, instruments, stop_check)
+          config = OpenTelemetry::SDK::Metrics::MeterProvider.reader_config(reader)
+          instruments.each do |entry|
+            break if stop_check.call
+
+            instrument = entry.last
+            streams = instrument.instance_variable_get(:@metric_streams)
+            next if streams.is_a?(Array) && streams.any? { |ms| reader.attached_stream?(ms) || reader.owns_stream?(ms) }
+
+            reader.attach_instrument_if_missing(instrument, config)
+          end
+        end
+      end
+
       # Policy-enforcing MeterProvider wrapper: classifies attributes before SDK recording so
       # every derived View stream and every Exemplar receives filtered attributes (PII always dropped).
       class PolicyMeterProvider
@@ -1769,6 +2015,10 @@ module Libo11y
         private_constant :EMPTY_SCOPE_ATTRIBUTES
 
         def meter(name, version: nil, attributes: nil)
+          if closed?
+            OpenTelemetry.logger.warn("calling MeterProvider#meter after shutdown, a noop meter will be returned.")
+            return OpenTelemetry::Metrics::Meter.new
+          end
           safe_name = Bridges.snapshot_utf8(name)
           safe_version = Bridges.snapshot_utf8(version) || ""
           norm_attributes = if attributes.nil?
@@ -1778,11 +2028,15 @@ module Libo11y
                             end
           key = [safe_name, safe_version, norm_attributes]
           @mutex.synchronize do
-            return @inner.meter(safe_name, version: safe_version, attributes: norm_attributes) if @closed || @inner.instance_variable_get(:@stopped)
+            if @closed || closed? || @inner.instance_variable_get(:@stopped)
+              OpenTelemetry.logger.warn("calling MeterProvider#meter after shutdown, a noop meter will be returned.")
+              return OpenTelemetry::Metrics::Meter.new
+            end
 
             @meters[key] ||= PolicyMeter.new(
               @inner.meter(safe_name, version: safe_version, attributes: norm_attributes),
               @policy,
+              provider: self,
               scope_name: safe_name,
               scope_version: safe_version,
               scope_attributes: norm_attributes
@@ -1799,12 +2053,32 @@ module Libo11y
           @mutex.synchronize { @internal_instruments << [key, instrument] }
         end
 
+        # Attaches a newly created instrument to any reader that completed
+        # late registration in the window between SDK instrument registration
+        # and descriptor publication.
+        #
+        # @api private
+        def reconcile_instrument(instrument)
+          snapshot_active_readers.each do |reader|
+            break if closed?
+
+            config = OpenTelemetry::SDK::Metrics::MeterProvider.reader_config(reader)
+            reader.attach_instrument_if_missing(instrument, config)
+          end
+        end
+
         def add_metric_reader(reader)
           return nil if @disabled
 
+          if closed?
+            OpenTelemetry.logger.warn("libo11y: add_metric_reader after shutdown, the reader is not added")
+            return nil
+          end
+
           raw = Ownership.unwrap_reader(reader)
           @mutex.synchronize do
-            if @closed
+            if @closed || closed?
+              @closed = true
               OpenTelemetry.logger.warn("libo11y: add_metric_reader after shutdown, the reader is not added")
               return nil
             end
@@ -1830,94 +2104,87 @@ module Libo11y
         def register_new_reader(raw)
           isolated = Ownership.reader_for_provider(raw, @failures)
           claimed_part = Ownership.claim_reader(raw, self, part_owner: @owner, sdk_provider: @inner)
-          ensure_sanitized_collect(raw)
-          ensure_observed_periodic_reader(raw)
+          ReaderHelpers.ensure_sanitized_collect(raw)
+          ReaderHelpers.ensure_observed_periodic_reader(raw, @failures)
           isolated.start_tracking_streams!
+          completed = false
           begin
             @inner.add_metric_reader(isolated)
-          rescue StandardError
-            prune_rejected_streams(isolated)
-            if @inner.metric_readers.any? { |known| known.equal?(isolated) }
-              @partial_readers[raw] = isolated
-              @owned_late_readers << raw if claimed_part
-              record_active_reader(isolated)
-            else
-              clear_dangling_meter_provider(raw)
-              isolated.stop_tracking_streams!
-              clear_observed_periodic_reader(raw)
-              Ownership.release_reader(raw, self, sdk_provider: @inner, part_owner: @owner, release_part: claimed_part)
+            completed = true
+          ensure
+            finalize_failed_reader_registration(raw, isolated, claimed_part) unless completed
+          end
+          unless publish_active_reader(raw, isolated, claimed_part)
+            cleanup_late_reader_after_shutdown(raw, isolated, claimed_part)
+            return nil
+          end
+          finish_registered_reader(raw, isolated)
+        end
+
+        def publish_active_reader(raw, isolated, claimed_part)
+          @active_readers_mutex.synchronize do
+            return false if @stopped_snapshot
+
+            @owned_late_readers << raw if claimed_part
+            @active_readers << isolated unless @active_readers.any? { |known| known.equal?(isolated) }
+            true
+          end
+        end
+
+        def finish_registered_reader(raw, isolated)
+          reconciled = false
+          begin
+            ReaderHelpers.attach_instruments(isolated, tracked_instruments, -> { closed? })
+            reconciled = true
+          ensure
+            unless reconciled
+              ReaderHelpers.prune_rejected_streams(isolated, tracked_instruments)
+              @partial_readers[raw] = isolated unless closed?
             end
-            raise
           end
           isolated.stop_tracking_streams!
-          @readers[raw] = true
-          @owned_late_readers << raw if claimed_part
-          record_active_reader(isolated)
+          @readers[raw] = true unless closed?
         end
 
-        def clear_dangling_meter_provider(raw)
-          return if raw.frozen?
-          return unless raw.instance_variable_get(:@meter_provider).equal?(@inner)
-
-          raw.instance_variable_set(:@meter_provider, nil)
-        end
-
-        def record_active_reader(isolated)
-          @active_readers_mutex.synchronize do
-            @active_readers << isolated unless @active_readers.any? { |known| known.equal?(isolated) }
+        def finalize_failed_reader_registration(raw, isolated, claimed_part)
+          ReaderHelpers.prune_rejected_streams(isolated, tracked_instruments)
+          attached = @inner.metric_readers.any? { |known| known.equal?(isolated) }
+          if closed?
+            cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: attached)
+          elsif attached
+            @partial_readers[raw] = isolated
+            publish_active_reader(raw, isolated, claimed_part)
+          else
+            ReaderHelpers.clear_dangling_meter_provider(raw, @inner)
+            isolated.stop_tracking_streams!
+            ReaderHelpers.clear_observed_periodic_reader(raw)
+            Ownership.release_reader(raw, self, sdk_provider: @inner, part_owner: @owner, release_part: claimed_part)
           end
         end
 
-        def prune_rejected_streams(isolated)
-          rejected = isolated.drain_rejected_streams
-          return if rejected.empty?
-
-          entries = @internal_instruments + @meters.values.flat_map(&:tracked_instruments)
-          entries.each do |entry|
-            streams = entry.last.instance_variable_get(:@metric_streams)
-            streams.reject! { |ms| rejected.key?(ms) } if streams.is_a?(Array)
-          end
+        def cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: true)
+          @closed = true
+          ReaderHelpers.cleanup_late_reader(
+            raw: raw, isolated: isolated, provider: self, sdk_provider: @inner,
+            owner: @owner, claimed_part: claimed_part, attached: attached
+          )
         end
 
-        def ensure_sanitized_collect(raw)
-          return unless raw.respond_to?(:collect) && !raw.frozen? && !raw.is_a?(SanitizedCollect)
-
-          raw.singleton_class.prepend(SanitizedCollect)
-        end
-
-        def ensure_observed_periodic_reader(raw)
-          return unless raw.is_a?(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) && !raw.frozen?
-
-          raw.instance_variable_set(:@libo11y_export_failures, @failures)
-          return if raw.is_a?(ObservedPeriodicReader)
-
-          raw.instance_variable_set(:@libo11y_shutdown_lock, Mutex.new)
-          raw.instance_variable_set(:@libo11y_shutdown_depth, 0)
-          raw.singleton_class.prepend(ObservedPeriodicReader)
-        end
-
-        def clear_observed_periodic_reader(raw)
-          return unless raw.is_a?(ObservedPeriodicReader) && !raw.frozen?
-
-          raw.instance_variable_set(:@libo11y_export_failures, nil)
+        def tracked_instruments
+          @internal_instruments + @meters.values.flat_map(&:tracked_instruments)
         end
 
         def attach_partial_reader(raw, partial)
-          config = OpenTelemetry::SDK::Metrics::MeterProvider.reader_config(partial)
-          entries = @internal_instruments + @meters.values.flat_map(&:tracked_instruments)
-          entries.each do |entry|
-            instrument = entry.last
-            streams = instrument.instance_variable_get(:@metric_streams)
-            next if streams.is_a?(Array) && streams.any? { |ms| partial.attached_stream?(ms) }
-
-            instrument.register_with_new_metric_store(partial.metric_store, default_aggregation: config)
+          completed = false
+          begin
+            ReaderHelpers.attach_instruments(partial, tracked_instruments, -> { closed? })
+            completed = true
+          ensure
+            ReaderHelpers.prune_rejected_streams(partial, tracked_instruments) unless completed
           end
           partial.stop_tracking_streams!
           @partial_readers.delete(raw)
-          @readers[raw] = true
-        rescue StandardError
-          prune_rejected_streams(partial)
-          raise
+          @readers[raw] = true unless closed?
         end
 
         public
@@ -1966,7 +2233,7 @@ module Libo11y
           readers = claim_readers_for_shutdown
           return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
 
-          @coordinator.shutdown(readers, timeout, on_all_done: metrics_release_callback)
+          @coordinator.shutdown(readers, timeout, on_all_done: metrics_release_callback(readers))
         end
 
         # @api private
@@ -1984,7 +2251,7 @@ module Libo11y
           readers = claim_readers_for_shutdown
           return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
 
-          @coordinator.flush_and_shutdown(readers, timeout, on_all_done: metrics_release_callback)
+          @coordinator.flush_and_shutdown(readers, timeout, on_all_done: metrics_release_callback(readers))
         end
 
         def force_flush(timeout: nil)
@@ -1993,32 +2260,29 @@ module Libo11y
 
         private
 
-        def metrics_release_callback
-          late = @mutex.synchronize { @owned_late_readers.dup }
+        def metrics_release_callback(readers)
+          late = @active_readers_mutex.synchronize { @owned_late_readers.dup }
           lambda do
+            readers.each { |reader| reader.stop_tracking_streams! if reader.respond_to?(:stop_tracking_streams!) }
             Ownership.release_parts(late, @owner) unless late.empty?
             @owner.release_signal(:metrics) if @owner.respond_to?(:release_signal) && (!@owner.respond_to?(:handed?) || @owner.handed?(:metrics))
           end
         end
 
         def claim_readers_for_shutdown
-          @mutex.synchronize do
-            inner_mutex = @inner.instance_variable_get(:@mutex)
-            inner_mutex.synchronize do
-              if @closed || @inner.instance_variable_get(:@stopped)
-                @closed = true
-                @active_readers_mutex.synchronize { @stopped_snapshot = true }
-                OpenTelemetry.logger.warn("calling MetricProvider#shutdown multiple times.")
-                return nil
-              end
-
-              @closed = true
-              @inner.instance_variable_set(:@stopped, true)
-              @active_readers_mutex.synchronize { @stopped_snapshot = true }
-              @coordinator.begin_shutdown!
-              @inner.metric_readers.dup
+          readers = @active_readers_mutex.synchronize do
+            if @stopped_snapshot || @inner.instance_variable_get(:@stopped)
+              @stopped_snapshot = true
+              OpenTelemetry.logger.warn("calling MetricProvider#shutdown multiple times.")
+              return nil
             end
+
+            @stopped_snapshot = true
+            @coordinator.begin_shutdown!
+            @active_readers.dup
           end
+          ReaderHelpers.mark_inner_stopped_if_uncontended(@inner)
+          readers
         end
 
         def snapshot_active_readers
@@ -2033,9 +2297,10 @@ module Libo11y
       class PolicyMeter
         include QuietInspect
 
-        def initialize(inner, policy, scope_name: nil, scope_version: nil, scope_attributes: nil)
+        def initialize(inner, policy, provider: nil, scope_name: nil, scope_version: nil, scope_attributes: nil)
           @inner = inner
           @policy = policy
+          @provider = provider
           @scope_name = scope_name.to_s
           @scope_version = scope_version.to_s
           @scope_attributes = scope_attributes || {}
@@ -2057,8 +2322,11 @@ module Libo11y
           define_method(factory) do |name, **options|
             safe_name = Bridges.snapshot_utf8(name)
             safe_options = scrub_instrument_options(options)
-            instrument = with_stream_rollback { @inner.public_send(factory, safe_name, **safe_options) }
-            track_instrument(instrument, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
+            instrument = with_stream_rollback do
+              inst = @inner.public_send(factory, safe_name, **safe_options)
+              track_and_reconcile(inst, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
+              inst
+            end
             PolicySyncInstrument.new(instrument, @policy)
           end
         end
@@ -2073,9 +2341,21 @@ module Libo11y
             rest = rest.dup
             rest[3] = normalize_histogram_advisory({ advisory: rest[3] }, nil)[:advisory]
           end
-          instrument = with_stream_rollback { @inner.create_instrument(kind, safe_name, safe_unit, safe_desc, *rest) }
-          track_instrument(instrument, name: safe_name, unit: safe_unit, description: safe_desc)
-          wrapper = kind.to_s.start_with?("observable") ? PolicyAsyncInstrument : PolicySyncInstrument
+          observable = kind.to_s.start_with?("observable")
+          defer_cb = observable && @inner.is_a?(OpenTelemetry::SDK::Metrics::Meter) && !rest.empty?
+          orig_cb = nil
+          if defer_cb
+            rest = rest.dup
+            orig_cb = rest[0]
+            rest[0] = nil
+          end
+          instrument = with_stream_rollback do
+            inst = @inner.create_instrument(kind, safe_name, safe_unit, safe_desc, *rest)
+            was_new = track_and_reconcile(inst, name: safe_name, unit: safe_unit, description: safe_desc)
+            commit_observable_callbacks(inst, orig_cb, was_new, safe_name) if defer_cb && !orig_cb.nil?
+            inst
+          end
+          wrapper = observable ? PolicyAsyncInstrument : PolicySyncInstrument
           wrapper.new(instrument, @policy)
         end
 
@@ -2087,8 +2367,11 @@ module Libo11y
           safe_name = Bridges.snapshot_utf8(name)
           options = scrub_instrument_options(options)
           options = normalize_histogram_advisory(options, explicit_bucket_boundaries)
-          instrument = with_stream_rollback { @inner.create_histogram(safe_name, **options) }
-          track_instrument(instrument, name: safe_name, unit: options[:unit], description: options[:description])
+          instrument = with_stream_rollback do
+            inst = @inner.create_histogram(safe_name, **options)
+            track_and_reconcile(inst, name: safe_name, unit: options[:unit], description: options[:description])
+            inst
+          end
           PolicySyncInstrument.new(instrument, @policy)
         end
 
@@ -2099,8 +2382,18 @@ module Libo11y
           define_method(factory) do |name, **options|
             safe_name = Bridges.snapshot_utf8(name)
             safe_options = scrub_instrument_options(options)
-            instrument = with_stream_rollback { @inner.public_send(factory, safe_name, **safe_options) }
-            track_instrument(instrument, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
+            defer_cb = @inner.is_a?(OpenTelemetry::SDK::Metrics::Meter) && safe_options.key?(:callback)
+            orig_cb = nil
+            if defer_cb
+              safe_options = safe_options.dup
+              orig_cb = safe_options.delete(:callback)
+            end
+            instrument = with_stream_rollback do
+              inst = @inner.public_send(factory, safe_name, **safe_options)
+              was_new = track_and_reconcile(inst, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
+              commit_observable_callbacks(inst, orig_cb, was_new, safe_name) if defer_cb && !orig_cb.nil?
+              inst
+            end
             PolicyAsyncInstrument.new(instrument, @policy)
           end
         end
@@ -2115,53 +2408,109 @@ module Libo11y
 
         private
 
-        # Rolls back any streams registered on partial readers if instrument
-        # creation itself raises before returning an instrument to the caller,
-        # clearing observable callbacks and pruning orphaned SDK streams.
+        # Rolls back any streams registered on readers if instrument creation
+        # raises or is interrupted before returning an instrument to the caller.
         def with_stream_rollback
           prev = Thread.current[CREATING_STREAMS_KEY]
           created = []
+          committed = false
           Thread.current[CREATING_STREAMS_KEY] = created
-          yield
-        rescue StandardError
-          rollback_created_streams(created)
-          raise
+          result = yield
+          committed = true
+          result
         ensure
           Thread.current[CREATING_STREAMS_KEY] = prev
+          rollback_created_streams(created) unless committed
         end
 
         def rollback_created_streams(created)
-          created.each do |stream, store, attached, lock|
+          created.each do |entry|
+            StreamGuard.prune_stream(entry.store, entry.stream)
+            clear_stream_callbacks(entry.stream)
+            next unless entry.lock
+
+            entry.lock.synchronize do
+              entry.attached&.delete(entry.stream)
+              entry.rejected&.delete(entry.stream)
+              entry.known&.delete(entry.stream)
+            end
+          end
+        end
+
+        def clear_stream_callbacks(stream)
+          stream_mutex = stream.instance_variable_defined?(:@mutex) ? stream.instance_variable_get(:@mutex) : nil
+          clear = lambda do
             %i[@callback @callbacks].each do |ivar|
               next unless stream.instance_variable_defined?(ivar)
 
               cbs = stream.instance_variable_get(ivar)
               cbs.clear if cbs.is_a?(Array)
             end
-            prune_stream_from_store(store, stream)
-            lock.synchronize { attached.delete(stream) } if attached && lock
+          end
+          stream_mutex.is_a?(Mutex) && !stream_mutex.owned? ? stream_mutex.synchronize(&clear) : clear.call
+        end
+
+        def commit_observable_callbacks(instrument, callback, was_new, name)
+          if was_new
+            streams = instrument.instance_variable_get(:@metric_streams)
+            with_stream_mutexes(streams.is_a?(Array) ? streams : []) { instrument.init_callback(callback) }
+          elsif !Array(callback).empty?
+            OpenTelemetry.logger.warn(
+              "repeated observable instrument creation with callbacks for instrument name '#{name}'. " \
+              "Ignoring new callbacks. Use Meter#register_callback to add callbacks."
+            )
           end
         end
 
-        def prune_stream_from_store(store, stream)
-          StreamGuard.reachable_metric_stores(store).each do |sdk_store|
-            store_mutex = sdk_store.instance_variable_get(:@mutex)
-            remove = lambda do
-              streams = sdk_store.instance_variable_get(:@metric_streams)
-              streams.reject! { |ms| ms.equal?(stream) } if streams.is_a?(Array)
-            end
-            store_mutex.is_a?(Mutex) ? store_mutex.synchronize(&remove) : remove.call
+        def with_stream_mutexes(streams, index = 0, &block)
+          while index < streams.length
+            stream = streams[index]
+            index += 1
+            mutex = stream.instance_variable_defined?(:@mutex) ? stream.instance_variable_get(:@mutex) : nil
+            next unless mutex.is_a?(Mutex) && !mutex.owned?
+
+            return mutex.synchronize { with_stream_mutexes(streams, index, &block) }
           end
+          block.call
         end
 
-        def track_instrument(instrument, name:, unit:, description:)
-          return unless instrument.respond_to?(:register_with_new_metric_store) && instrument.respond_to?(:instrument_kind)
+        def track_and_reconcile(instrument, name:, unit:, description:)
+          return false unless instrument.respond_to?(:register_with_new_metric_store) && instrument.respond_to?(:instrument_kind)
 
-          @mutex.synchronize do
+          was_new = @mutex.synchronize do
             canonical_name = (@seen_names[name.to_s.downcase] ||= name.to_s)
             key = [@scope_name, @scope_version, @scope_attributes, canonical_name, instrument.instrument_kind, unit.to_s, description.to_s]
+            fresh = !@instruments.key?(instrument)
             @instruments[instrument] = key
+            fresh
           end
+          reconciled = false
+          begin
+            @provider&.reconcile_instrument(instrument)
+            reconciled = true
+          ensure
+            untrack_instrument(instrument, name) if !reconciled && was_new
+          end
+          was_new
+        end
+
+        def untrack_instrument(instrument, name)
+          @mutex.synchronize { @instruments.delete(instrument) }
+          return unless @inner.is_a?(OpenTelemetry::SDK::Metrics::Meter)
+
+          meter_mutex = @inner.instance_variable_get(:@mutex)
+          remove = lambda do
+            descriptors = @inner.instance_variable_get(:@instrument_descriptors)
+            next unless descriptors.is_a?(Hash)
+
+            key = name.to_s.downcase
+            list = descriptors[key]
+            next unless list.is_a?(Array)
+
+            kept = list.reject { |desc| desc.instrument.equal?(instrument) }
+            kept.empty? ? descriptors.delete(key) : descriptors[key] = kept
+          end
+          meter_mutex.is_a?(Mutex) ? meter_mutex.synchronize(&remove) : remove.call
         end
 
         def scrub_instrument_options(options)
@@ -2617,7 +2966,9 @@ module Libo11y
         end
 
         # Whether part is currently registered on an active (non-stopped)
-        # MetricProvider (libo11y or plain OpenTelemetry SDK).
+        # MetricProvider (libo11y or plain OpenTelemetry SDK). Only checks
+        # actual reader ownership registries, never arbitrary @meter_provider
+        # instance variables on non-reader processors/exporters.
         def active_reader_owned?(part, allowed_owner = nil)
           raw = unwrap_reader(part)
           libo11y_mp = READER_OWNERS_MUTEX.synchronize { READER_OWNERS[raw] }
@@ -2627,13 +2978,21 @@ module Libo11y
           if owners
             existing = mutex ? mutex.synchronize { owners[raw] } : owners[raw]
             return true if existing && !existing.equal?(allowed_owner) && !provider_stopped?(existing)
+
+            return false
           end
+          return false unless raw.is_a?(OpenTelemetry::SDK::Metrics::Export::MetricReader)
+
           provider = raw.instance_variable_get(:@meter_provider)
           !provider.nil? && !provider.equal?(allowed_owner) && !provider_stopped?(provider)
         end
 
         def provider_stopped?(provider)
           provider.respond_to?(:closed?) ? provider.closed? : provider.instance_variable_get(:@stopped) == true
+        end
+
+        def weakmap_key?(obj)
+          !(obj.nil? || obj.equal?(true) || obj.equal?(false) || Integer === obj || Float === obj || Symbol === obj) # rubocop:disable Style/CaseEquality
         end
 
         def upstream_reader_owners
@@ -2655,6 +3014,25 @@ module Libo11y
           end
           provider = raw.instance_variable_get(:@meter_provider)
           !provider.nil? && !provider.equal?(allowed_owner)
+        end
+
+        # Atomically checks upstream READER_OWNERS for a non-metric part and
+        # claims an unclaimed entry so a plain SDK MeterProvider cannot
+        # register a hybrid object while libo11y owns it as a span/log part.
+        def claim_upstream_non_metric!(part, owner)
+          raw = unwrap_reader(part)
+          owners, mutex = upstream_reader_owners
+          return unless owners && weakmap_key?(raw)
+
+          claim = lambda do
+            existing = owners[raw]
+            if existing && !existing.equal?(owner) && !provider_stopped?(existing)
+              raise ArgumentError, "libo11y: injected #{part.class} is already owned by an active meter provider"
+            end
+
+            owners[raw] = owner if existing.nil?
+          end
+          mutex ? mutex.synchronize(&claim) : claim.call
         end
 
         def claim_upstream_reader(raw, sdk_provider, allowed_owner: nil)
@@ -2683,7 +3061,7 @@ module Libo11y
           return unless sdk_provider
 
           owners, mutex = upstream_reader_owners
-          return unless owners
+          return unless owners && weakmap_key?(raw)
 
           release = lambda do
             next unless owners[raw].equal?(sdk_provider)
@@ -2760,8 +3138,14 @@ module Libo11y
               rescue ArgumentError
                 return false
               end
-            elsif active_reader_owned?(part, owner)
-              return false
+            else
+              return false if active_reader_owned?(part, owner)
+
+              begin
+                claim_upstream_non_metric!(part, owner)
+              rescue ArgumentError
+                return false
+              end
             end
 
             PART_OWNERS[part] = owner
@@ -2778,15 +3162,22 @@ module Libo11y
           PART_OWNERS_MUTEX.synchronize do
             validate_parts_for_reserve!(parts_by_role, owner)
             claimed_upstream = []
+            completed = false
             begin
-              Array(parts_by_role[:metrics]).each do |part|
-                raw = unwrap_reader(part)
-                claim_upstream_reader(raw, owner, allowed_owner: owner)
-                claimed_upstream << raw
+              parts_by_role.each do |role, list|
+                list.each do |part|
+                  raw = unwrap_reader(part)
+                  if role == :metrics
+                    claim_upstream_reader(raw, owner, allowed_owner: owner)
+                  else
+                    claim_upstream_non_metric!(part, owner)
+                  end
+                  claimed_upstream << raw
+                end
               end
-            rescue StandardError
-              claimed_upstream.each { |raw| release_upstream_reader(raw, owner) }
-              raise
+              completed = true
+            ensure
+              claimed_upstream.each { |raw| release_upstream_reader(raw, owner) } unless completed
             end
             parts_by_role.each do |role, list|
               list.each do |part|
@@ -2805,14 +3196,13 @@ module Libo11y
               raise ArgumentError, conflict_role_message(part, prev, role) if prev && prev != role
 
               seen_role[part] = role
-              raise ArgumentError, READER_OWNERSHIP_ERROR if role == :metrics && reader_owned?(part)
-              if role != :metrics && active_reader_owned?(part)
-                raise ArgumentError, "libo11y: injected #{part.class} is already owned by an active meter provider"
-              end
-
               existing = PART_OWNERS[part]
               if !existing.nil? && !existing.equal?(owner)
                 raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle"
+              end
+              raise ArgumentError, READER_OWNERSHIP_ERROR if role == :metrics && reader_owned?(part)
+              if role != :metrics && active_reader_owned?(part)
+                raise ArgumentError, "libo11y: injected #{part.class} is already owned by an active meter provider"
               end
             end
           end
@@ -2843,6 +3233,7 @@ module Libo11y
             raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle" unless existing.nil?
             raise ArgumentError, "libo11y: injected #{part.class} is already owned by an active meter provider" if active_reader_owned?(part, owner)
 
+            claim_upstream_non_metric!(part, owner)
             PART_OWNERS[part] = owner
             PART_ROLES[part] = role if role
             true

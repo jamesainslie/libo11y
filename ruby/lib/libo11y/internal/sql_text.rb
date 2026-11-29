@@ -162,7 +162,7 @@ module Libo11y
 
         subquery = [] # per open parenthesis: whether it holds a subquery
         seen_join = false # top-level JOIN seen, so a later USING (col, ...) can be a join column list
-        collection = ""
+        collection_parts = nil
         last = toks.length
         k = -1
         while (k += 1) < last - 1
@@ -193,13 +193,15 @@ module Libo11y
           # A list of tables, or a table function.
           return [operation, ""] if several
 
-          name = unquote_name(toks[j], sqlite)
-          return [operation, ""] if !collection.empty? && collection != name
+          parts = unquote_name_parts(toks[j], sqlite)
+          return [operation, ""] if !collection_parts.nil? && collection_parts != parts
 
-          collection = name
+          collection_parts = parts
           k = after - 1 if after > k
         end
-        scrubbed = to_valid_utf8(collection)
+        return [operation, ""] if collection_parts.nil?
+
+        scrubbed = to_valid_utf8(collection_parts.join("."))
         return [operation, ""] if scrubbed.bytesize > MAX_COLLECTION_BYTES
 
         [operation, scrubbed]
@@ -435,28 +437,38 @@ module Libo11y
         last
       end
 
-      # Removes the quotes around each part of a name and turns a doubled
-      # quote inside them back into one. With sqlite, [brackets] go too.
-      def unquote_name(tok, sqlite)
-        return tok.dup unless tok.include?('"') || tok.include?("`") || tok.include?("[")
-
-        out = +"".b
+      # Splits a possibly qualified name into unquoted components, turning a
+      # doubled quote inside a quoted part back into one. Keeping component
+      # boundaries prevents `"a.b".c` and `a."b.c"` from comparing equal.
+      def unquote_name_parts(tok, sqlite)
+        parts = []
         i = 0
         n = tok.bytesize
         while i < n
+          part, i = read_unquoted_part(tok, i, sqlite)
+          parts << part
+          i += 1 if i < n && tok.getbyte(i) == DOT
+        end
+        parts
+      end
+
+      def read_unquoted_part(tok, i, sqlite)
+        part = +"".b
+        n = tok.bytesize
+        while i < n && tok.getbyte(i) != DOT
           q = tok.getbyte(i)
           bracket = q == LBRACKET && sqlite
           unless bracket || q == DQUOTE || q == BACKTICK
-            out << q.chr
+            part << q.chr
             i += 1
             next
           end
           finish, closed = bracket ? skip_quoted_name(tok, i) : skip_quoted(tok, i, q, false)
           inner = tok.byteslice(i + 1, (closed ? finish - 1 : finish) - (i + 1))
-          out << (bracket ? inner : inner.gsub(q.chr * 2, q.chr))
+          part << (bracket ? inner : inner.gsub(q.chr * 2, q.chr))
           i = finish
         end
-        out
+        [part, i]
       end
 
       def tokenize(s, sqlite)

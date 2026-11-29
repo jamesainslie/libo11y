@@ -144,7 +144,7 @@ def receiver_tails(node, out = [])
     end
   when :case
     receiver_tails(node[2], out) if node[2].is_a?(Array)
-  when :when
+  when :when, :in
     body, rest = node[2], node[3]
     receiver_tails(body.last, out) if body.is_a?(Array) && !body.empty?
     receiver_tails(rest, out) if rest.is_a?(Array)

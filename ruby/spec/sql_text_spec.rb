@@ -63,6 +63,12 @@ RSpec.describe Libo11y::Internal::SqlText do
         expect(described_class.summarize(sanitized, :sqlite)).to eq(["SELECT", ""])
       end
     end
+
+    it "keeps component boundaries when comparing quoted qualified table names" do
+      expect(described_class.summarize('SELECT * FROM "a.b".c JOIN a."b.c" ON TRUE')).to eq(["SELECT", ""])
+      expect(described_class.summarize('SELECT * FROM "a.b".c')).to eq(["SELECT", "a.b.c"])
+      expect(described_class.summarize('SELECT * FROM public."users" JOIN "public".users ON TRUE')).to eq(["SELECT", "public.users"])
+    end
   end
 
   describe ".truncate" do
