@@ -372,6 +372,10 @@ impl Builder {
     /// one, both run. `on_end` receives the span redacted by the sensitivity
     /// policy; `on_start` receives the live span, before redaction.
     ///
+    /// Shutdown (`shutdown_with_timeout`) and final destruction (`Drop`) run on
+    /// bounded worker threads rather than the caller's thread so a blocking or
+    /// panicking processor cannot stall shutdown or abort an active unwind.
+    ///
     /// `OTEL_SDK_DISABLED=true` overrides this: the processor receives
     /// nothing and is shut down when the SDK is built.
     pub fn with_span_processor<P: SpanProcessor + 'static>(mut self, processor: P) -> Self {

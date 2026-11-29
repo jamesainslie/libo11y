@@ -22,7 +22,7 @@ use libo11y_spec::{Signal, go_quote};
 use crate::diagnostics::TelemetryError;
 use crate::env::EnvLookup;
 use crate::export::failures::{ExportFailures, ObservedSpanExporter, SharedError};
-use crate::lifecycle::{Busy, STILL_RUNNING_MARKER, StepOutcome};
+use crate::lifecycle::{Busy, STILL_RUNNING_MARKER, StepOutcome, StepProgress};
 use crate::violations::ViolationRecorder;
 use crate::{Decision, Policy, Violations};
 
@@ -165,7 +165,10 @@ pub(crate) struct SharedSpanProcessor(Arc<OnceSpanProcessor>);
 
 #[derive(Debug)]
 struct OnceSpanProcessor {
-    inner: Box<dyn SpanProcessor>,
+    /// Stored in `Option` solely so [`Drop`] can move the concrete processor
+    /// onto a bounded, panic-safe worker thread via `discard_one`; always
+    /// `Some` while any [`SharedSpanProcessor`] handle exists.
+    inner: Option<Box<dyn SpanProcessor>>,
     busy: Busy,
     /// Set while a prior flush worker is still running deferred cleanup
     /// (dropping a caught panic payload) so repeated flushes cannot accumulate
@@ -173,6 +176,14 @@ struct OnceSpanProcessor {
     flush_cleanup_pending: AtomicBool,
     shutdown: Mutex<ProcessorShutdownState>,
     shutdown_done: Condvar,
+}
+
+impl Drop for OnceSpanProcessor {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            crate::lifecycle::discard_one(Box::new(move || drop(inner)));
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -286,12 +297,16 @@ fn drop_panic_payload(payload: Box<dyn Any + Send>) {
 impl SharedSpanProcessor {
     fn new<P: SpanProcessor + 'static>(processor: P) -> Self {
         Self(Arc::new(OnceSpanProcessor {
-            inner: Box::new(processor),
+            inner: Some(Box::new(processor)),
             busy: Busy::default(),
             flush_cleanup_pending: AtomicBool::new(false),
             shutdown: Mutex::new(ProcessorShutdownState::Idle),
             shutdown_done: Condvar::new(),
         }))
+    }
+
+    fn inner(&self) -> Option<&dyn SpanProcessor> {
+        self.0.inner.as_deref()
     }
 
     /// Transitions shutdown from `Idle` to `Running` for the first caller, or
@@ -377,7 +392,8 @@ impl SharedSpanProcessor {
         let mut unwind = UnwindFinishGuard(Some(self));
         let left = deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
         let (outcome, payload) = match catch_unwind(AssertUnwindSafe(|| {
-            self.0.inner.shutdown_with_timeout(left)
+            self.inner()
+                .map_or(Ok(()), |inner| inner.shutdown_with_timeout(left))
         })) {
             Ok(result) => {
                 self.finish_shutdown(StoredShutdownOutcome::from_result(&result));
@@ -433,22 +449,26 @@ impl SharedSpanProcessor {
     }
 
     fn inner_force_flush(&self) -> OTelSdkResult {
-        self.0.inner.force_flush()
+        self.inner().map_or(Ok(()), SpanProcessor::force_flush)
     }
 }
 
 impl SpanProcessor for SharedSpanProcessor {
     fn on_start(&self, span: &mut Span, cx: &Context) {
-        self.0.inner.on_start(span, cx);
+        if let Some(inner) = self.inner() {
+            inner.on_start(span, cx);
+        }
     }
 
     fn on_end(&self, span: SpanData) {
-        self.0.inner.on_end(span);
+        if let Some(inner) = self.inner() {
+            inner.on_end(span);
+        }
     }
 
     fn force_flush(&self) -> OTelSdkResult {
         match self.try_claim_flush() {
-            FlushClaim::Claimed(_busy_guard) => self.0.inner.force_flush(),
+            FlushClaim::Claimed(_busy_guard) => self.inner_force_flush(),
             FlushClaim::AlreadyShutdown => Ok(()),
             FlushClaim::StillRunning => Err(OTelSdkError::InternalFailure(
                 STILL_RUNNING_MARKER.to_owned(),
@@ -508,7 +528,6 @@ pub(crate) struct TracePipeline {
 enum ProcessorOutcome {
     Result(OTelSdkResult),
     TimedOut(Duration),
-    StillRunning,
     Panicked,
 }
 
@@ -517,9 +536,6 @@ impl ProcessorOutcome {
         match self {
             Self::Result(res) => res,
             Self::TimedOut(after) => Err(OTelSdkError::Timeout(after)),
-            Self::StillRunning => Err(OTelSdkError::InternalFailure(
-                STILL_RUNNING_MARKER.to_owned(),
-            )),
             Self::Panicked => StoredShutdownOutcome::Panicked.into_sdk_result(),
         }
     }
@@ -557,20 +573,19 @@ impl TracePipeline {
         &self,
         wait: Duration,
         report_timeout: Duration,
+        progress: &StepProgress,
     ) -> StepOutcome {
         if self.processors.is_empty() {
             return StepOutcome::from(self.provider.shutdown_with_timeout(wait));
         }
         let deadline = Instant::now().checked_add(wait);
-        let (tx, rx) = mpsc::channel::<(usize, ProcessorOutcome)>();
-        let mut outcomes: Vec<Option<ProcessorOutcome>> =
-            (0..self.processors.len()).map(|_| None).collect();
+        let (tx, rx) = mpsc::channel::<()>();
         let mut to_run = Vec::with_capacity(self.processors.len());
         let mut to_wait = Vec::new();
         for (i, processor) in self.processors.iter().enumerate() {
             match processor.begin_shutdown() {
                 ShutdownClaim::Run => to_run.push((i, processor.clone())),
-                ShutdownClaim::Wait => to_wait.push((i, processor.clone())),
+                ShutdownClaim::Wait => to_wait.push(processor.clone()),
             }
         }
         // Mark `SdkTracerProvider` shut down immediately; every processor is
@@ -582,27 +597,27 @@ impl TracePipeline {
         for (i, processor) in to_run {
             let tx = tx.clone();
             let proc_for_worker = processor.clone();
+            let progress_for_worker = progress.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("libo11y-traces-shutdown-{i}"))
                 .spawn(move || {
                     let (outcome, payload) =
                         proc_for_worker.run_claimed_shutdown(deadline, report_timeout);
-                    let _ = tx.send((i, outcome));
+                    record_processor_outcome(&progress_for_worker, outcome);
+                    let _ = tx.send(());
                     if let Some(payload) = payload {
                         drop_panic_payload(payload);
                     }
                 });
             match spawned {
-                Ok(_) => {
-                    outcomes[i] = Some(ProcessorOutcome::TimedOut(report_timeout));
-                    pending += 1;
-                }
+                Ok(_) => pending += 1,
                 Err(err) => {
                     let msg = err.to_string();
                     processor.finish_shutdown(StoredShutdownOutcome::Err(msg.clone()));
-                    outcomes[i] = Some(ProcessorOutcome::Result(Err(
-                        OTelSdkError::InternalFailure(msg),
-                    )));
+                    record_processor_outcome(
+                        progress,
+                        ProcessorOutcome::Result(Err(OTelSdkError::InternalFailure(msg))),
+                    );
                 }
             }
         }
@@ -615,25 +630,32 @@ impl TracePipeline {
                     .ok(),
                 None => rx.recv().ok(),
             };
-            let Some((i, outcome)) = received else {
+            if received.is_none() {
                 break;
-            };
-            outcomes[i] = Some(outcome);
+            }
             pending -= 1;
         }
-
-        for (i, processor) in to_wait {
-            outcomes[i] = Some(processor.wait_shutdown(deadline, report_timeout));
+        if pending > 0 {
+            progress.record_timeout(report_timeout);
         }
 
-        aggregate_processor_outcomes(outcomes)
+        for processor in to_wait {
+            record_processor_outcome(progress, processor.wait_shutdown(deadline, report_timeout));
+        }
+
+        StepOutcome::default()
     }
 
     /// Flushes every registered span processor independently under one shared
     /// `wait` budget, keeping each processor's [`Busy`] gate claimed until its
     /// flush finishes so repeated flushes never pile up threads and a later
     /// shutdown waits for an active flush on the same processor.
-    pub(crate) fn force_flush(&self, wait: Duration, report_timeout: Duration) -> StepOutcome {
+    pub(crate) fn force_flush(
+        &self,
+        wait: Duration,
+        report_timeout: Duration,
+        progress: &StepProgress,
+    ) -> StepOutcome {
         if self.processors.is_empty()
             || self
                 .processors
@@ -643,25 +665,21 @@ impl TracePipeline {
             return StepOutcome::from(self.provider.force_flush());
         }
         let deadline = Instant::now().checked_add(wait);
-        let (tx, rx) = mpsc::channel::<(usize, ProcessorOutcome)>();
-        let mut outcomes: Vec<Option<ProcessorOutcome>> =
-            (0..self.processors.len()).map(|_| None).collect();
+        let (tx, rx) = mpsc::channel::<()>();
         let mut pending = 0usize;
 
         for (i, processor) in self.processors.iter().enumerate() {
             let busy_guard = match processor.try_claim_flush() {
                 FlushClaim::Claimed(guard) => guard,
-                FlushClaim::AlreadyShutdown => {
-                    outcomes[i] = Some(ProcessorOutcome::Result(Ok(())));
-                    continue;
-                }
+                FlushClaim::AlreadyShutdown => continue,
                 FlushClaim::StillRunning => {
-                    outcomes[i] = Some(ProcessorOutcome::StillRunning);
+                    progress.record_still_running();
                     continue;
                 }
             };
             let tx = tx.clone();
             let proc_for_worker = processor.clone();
+            let progress_for_worker = progress.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("libo11y-traces-flush-{i}"))
                 .spawn(move || {
@@ -687,23 +705,25 @@ impl TracePipeline {
                             }
                         }
                     };
-                    // `_busy_guard` is already dropped so a caller receiving
-                    // completion never races an immediate follow-up flush, and
-                    // any caught panic payload is dropped only after reporting.
-                    let _ = tx.send((i, outcome));
+                    // Publish into `progress` and release `_busy_guard` before
+                    // notifying the coordinator and before dropping any panic
+                    // payload, so a caller deadline never drops a completed
+                    // processor error.
+                    record_processor_outcome(&progress_for_worker, outcome);
+                    let _ = tx.send(());
                     if let Some((_cleanup_guard, payload)) = cleanup {
                         drop_panic_payload(payload);
                     }
                 });
             match spawned {
-                Ok(_) => {
-                    outcomes[i] = Some(ProcessorOutcome::TimedOut(report_timeout));
-                    pending += 1;
-                }
+                Ok(_) => pending += 1,
                 Err(err) => {
-                    outcomes[i] = Some(ProcessorOutcome::Result(Err(
-                        OTelSdkError::InternalFailure(err.to_string()),
-                    )));
+                    record_processor_outcome(
+                        progress,
+                        ProcessorOutcome::Result(Err(OTelSdkError::InternalFailure(
+                            err.to_string(),
+                        ))),
+                    );
                 }
             }
         }
@@ -716,14 +736,16 @@ impl TracePipeline {
                     .ok(),
                 None => rx.recv().ok(),
             };
-            let Some((i, outcome)) = received else {
+            if received.is_none() {
                 break;
-            };
-            outcomes[i] = Some(outcome);
+            }
             pending -= 1;
         }
+        if pending > 0 {
+            progress.record_timeout(report_timeout);
+        }
 
-        aggregate_processor_outcomes(outcomes)
+        StepOutcome::default()
     }
 
     /// Claims one-time shutdown on every processor, marks the provider shut
@@ -759,29 +781,16 @@ impl TracePipeline {
     }
 }
 
-fn aggregate_processor_outcomes(outcomes: Vec<Option<ProcessorOutcome>>) -> StepOutcome {
-    let mut step = StepOutcome::default();
-
-    for outcome in outcomes.into_iter().flatten() {
-        match outcome {
-            ProcessorOutcome::Result(Ok(())) => {}
-            ProcessorOutcome::Result(Err(OTelSdkError::Timeout(after)))
-            | ProcessorOutcome::TimedOut(after) => {
-                step.timeout = Some(step.timeout.map_or(after, |cur| cur.max(after)));
-            }
-            ProcessorOutcome::StillRunning => {
-                step.still_running = true;
-            }
-            ProcessorOutcome::Result(Err(err)) => {
-                step.errors.push(Arc::new(err) as SharedError);
-            }
-            ProcessorOutcome::Panicked => {
-                step.panicked = true;
-            }
+fn record_processor_outcome(progress: &StepProgress, outcome: ProcessorOutcome) {
+    match outcome {
+        ProcessorOutcome::Result(Ok(())) => {}
+        ProcessorOutcome::Result(Err(OTelSdkError::Timeout(after)))
+        | ProcessorOutcome::TimedOut(after) => progress.record_timeout(after),
+        ProcessorOutcome::Result(Err(err)) => {
+            progress.record_error(Arc::new(err) as SharedError);
         }
+        ProcessorOutcome::Panicked => progress.record_panic(),
     }
-
-    step
 }
 
 /// A span exporter waiting to be wrapped and batched. It erases the
