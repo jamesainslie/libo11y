@@ -50,6 +50,8 @@ pub const Tracer = struct {
         const parent: ids.SpanContext = if (options.new_root) .invalid else ctx.span_context;
         const provider = tracer.provider orelse return .{ .span_context = parent };
         if (provider.is_shutdown.load(.acquire)) return .{ .span_context = parent };
+        if (!provider.beginOperation()) return .{ .span_context = parent };
+        defer provider.endOperation();
 
         const parent_ctx = if (options.new_root) ctx.withSpanContext(.invalid) else ctx;
         const trace_id = if (parent.isValid()) parent.trace_id else provider.id_generator.traceId();
@@ -98,6 +100,13 @@ pub const TracerProvider = struct {
     is_shutdown: std.atomic.Value(bool) = .init(false),
     shutdown_done: Io.Event = .unset,
     shutdown_result: ?processor.ExportError = null,
+
+    // Span starts, span ends and flushes in progress, so shutdown waits for
+    // them before shutting processors down, matching LoggerProvider and Go.
+    ops_mutex: Io.Mutex = .init,
+    ops_idle: Io.Condition = .init,
+    ops_active: usize = 0,
+    ops_stopped: bool = false,
 
     pub const Options = struct {
         /// Borrowed: it must outlive the provider.
@@ -171,9 +180,30 @@ pub const TracerProvider = struct {
         return t;
     }
 
+    /// Enters a processor operation (`onStart`, `onEnd`, `forceFlush`) if the
+    /// provider has not started shutting down. Pairs with `endOperation`.
+    pub fn beginOperation(p: *TracerProvider) bool {
+        p.ops_mutex.lockUncancelable(p.io);
+        defer p.ops_mutex.unlock(p.io);
+        if (p.ops_stopped) return false;
+        p.ops_active += 1;
+        return true;
+    }
+
+    /// Leaves a processor operation started with `beginOperation`.
+    pub fn endOperation(p: *TracerProvider) void {
+        p.ops_mutex.lockUncancelable(p.io);
+        p.ops_active -= 1;
+        const wake = p.ops_stopped and p.ops_active == 0;
+        p.ops_mutex.unlock(p.io);
+        if (wake) p.ops_idle.broadcast(p.io);
+    }
+
     /// Flushes every processor in order, under one deadline, and returns
-    /// the first error.
+    /// the first error. After shutdown it does nothing, as in Go.
     pub fn forceFlush(p: *TracerProvider, deadline: Deadline) processor.ExportError!void {
+        if (!p.beginOperation()) return;
+        defer p.endOperation();
         var first: ?processor.ExportError = null;
         for (p.processors) |sp| {
             sp.forceFlush(deadline) catch |err| {
@@ -183,9 +213,13 @@ pub const TracerProvider = struct {
         if (first) |err| return err;
     }
 
-    /// Shuts every processor down in order, under one deadline. Later
-    /// spans are no-ops. Concurrent and later calls wait for the first
-    /// shutdown to finish and return its result.
+    /// Stops new processor calls, waits for in-flight starts, ends and
+    /// flushes, then shuts every processor down in order under one deadline.
+    /// Even if waiting times out, every processor is still shut down so
+    /// workers and exporters are released. Later spans are no-ops, and late
+    /// `Span.end` calls release the span without invoking processors.
+    /// Concurrent and later calls wait for the first shutdown to finish and
+    /// return its result.
     pub fn shutdown(p: *TracerProvider, deadline: Deadline) processor.ExportError!void {
         if (p.is_shutdown.swap(true, .acq_rel)) {
             p.shutdown_done.waitTimeout(p.io, deadline_mod.timeout(deadline)) catch |err| switch (err) {
@@ -196,6 +230,9 @@ pub const TracerProvider = struct {
             return;
         }
         var first: ?processor.ExportError = null;
+        p.waitForOperations(deadline) catch |err| {
+            first = err;
+        };
         for (p.processors) |sp| {
             sp.shutdown(deadline) catch |err| {
                 if (first == null) first = err;
@@ -204,6 +241,18 @@ pub const TracerProvider = struct {
         p.shutdown_result = first;
         p.shutdown_done.set(p.io);
         if (first) |err| return err;
+    }
+
+    fn waitForOperations(p: *TracerProvider, deadline: Deadline) processor.ExportError!void {
+        p.ops_mutex.lockUncancelable(p.io);
+        defer p.ops_mutex.unlock(p.io);
+        p.ops_stopped = true;
+        while (p.ops_active > 0) {
+            p.ops_idle.waitTimeout(p.io, &p.ops_mutex, deadline_mod.timeout(deadline)) catch |err| switch (err) {
+                error.Timeout => return error.Timeout,
+                error.Canceled => return error.Canceled,
+            };
+        }
     }
 };
 
