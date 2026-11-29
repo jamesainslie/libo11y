@@ -192,9 +192,10 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   handler, metric view, `EnvLookup`, or `SpanProcessor::set_resource`), running
   each teardown hook independently with panic recovery (catching shutdown and
   `Drop` panics separately, disposing of caught shutdown panic payloads only
-  after component destruction, and guarding registered span, log, and metric
-  exporter wrappers against shutdown and `Drop` panics during active shutdown
-  and `Sdk::abandon`) and a bounded wait (leaking rather than running
+  after component destruction, offloading registered span, log, and metric
+  exporter destruction to bounded workers with detached panic-payload cleanup,
+  and surfacing terminal exporter shutdown or `Drop` panics through both
+  `Sdk::shutdown` and direct provider shutdown) and a bounded wait (leaking rather than running
   inline any hook whose worker thread cannot be spawned); isolate injected and
   batch span processors independently during both explicit SDK shutdown/flush
   and `Sdk::abandon` with per-processor busy serialization (shared with direct

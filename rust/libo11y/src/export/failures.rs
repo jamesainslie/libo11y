@@ -12,6 +12,7 @@
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -201,102 +202,151 @@ pub(crate) struct MoreFailures {
     count: usize,
 }
 
+/// Error text recorded when a registered exporter panics during shutdown or
+/// destruction.
+pub(crate) const EXPORTER_PANICKED_MSG: &str = "the exporter panicked";
+
+/// Tracks whether a registered exporter panicked during `shutdown_with_timeout`
+/// or `Drop`, so batch processors whose upstream workers discard the exporter's
+/// shutdown return value still report terminal teardown panics to direct
+/// provider shutdown callers and subsequent SDK shutdowns.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TeardownPanic(Arc<AtomicBool>);
+
+impl TeardownPanic {
+    pub(crate) fn record(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn occurred(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Stores a registered exporter so `shutdown_with_timeout` panics are caught
-/// without dropping the exporter during unwind, shutdown panic payloads are
-/// disposed of only after the exporter's destructor has run, and exporter
-/// destruction itself is guarded against panicking `Drop` impls.
+/// without dropping the exporter during unwind, exporter destruction runs on a
+/// bounded panic-safe worker thread (leaking on thread-spawn failure with no
+/// inline fallback), and caught panic payloads are disposed of on a separate
+/// detached worker thread only after the exporter's destructor has run.
 #[derive(Debug)]
-struct GuardedExporter<E> {
+struct GuardedExporter<E: Send + 'static> {
+    /// Always `Some` until [`Drop`] begins.
     inner: Option<E>,
+    failures: ExportFailures,
+    teardown_panic: TeardownPanic,
     deferred_payloads: Mutex<Vec<Box<dyn Any + Send>>>,
 }
 
-impl<E> GuardedExporter<E> {
-    fn new(inner: E) -> Self {
+impl<E: Send + 'static> GuardedExporter<E> {
+    fn new(inner: E, failures: ExportFailures) -> Self {
         Self {
             inner: Some(inner),
+            failures,
+            teardown_panic: TeardownPanic::default(),
             deferred_payloads: Mutex::new(Vec::new()),
         }
     }
 
-    fn as_ref(&self) -> Option<&E> {
+    fn teardown_panic(&self) -> TeardownPanic {
+        self.teardown_panic.clone()
+    }
+
+    /// Returns a reference to the inner exporter (`None` only after `Drop`
+    /// has started).
+    fn get(&self) -> Option<&E> {
         self.inner.as_ref()
     }
 
-    fn as_mut(&mut self) -> Option<&mut E> {
+    /// Returns a mutable reference to the inner exporter (`None` only after
+    /// `Drop` has started).
+    fn get_mut(&mut self) -> Option<&mut E> {
         self.inner.as_mut()
     }
 
-    fn shutdown_with(
-        &self,
-        failures: &ExportFailures,
-        call: impl FnOnce(&E) -> OTelSdkResult,
-    ) -> OTelSdkResult {
-        let Some(inner) = self.as_ref() else {
+    fn shutdown_with(&self, call: impl FnOnce(&E) -> OTelSdkResult) -> OTelSdkResult {
+        let Some(inner) = self.get() else {
             return Ok(());
         };
         match catch_unwind(AssertUnwindSafe(|| call(inner))) {
             Ok(result) => result,
             Err(payload) => {
-                // Record the failure before storing or disposing of the panic
-                // payload so callers observe the shutdown failure even when
-                // upstream's batch worker ignores the shutdown return value.
-                failures.record(&Err(OTelSdkError::InternalFailure(
-                    "the exporter panicked".to_owned(),
+                // Record the terminal teardown failure before storing the
+                // panic payload so both open ExportFailures windows and direct
+                // provider shutdown callers observe the panic.
+                self.teardown_panic.record();
+                self.failures.record(&Err(OTelSdkError::InternalFailure(
+                    EXPORTER_PANICKED_MSG.to_owned(),
                 )));
                 self.deferred_payloads
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(payload);
                 Err(OTelSdkError::InternalFailure(
-                    "the exporter panicked".to_owned(),
+                    EXPORTER_PANICKED_MSG.to_owned(),
                 ))
             }
         }
     }
 }
 
-impl<E> Drop for GuardedExporter<E> {
+impl<E: Send + 'static> Drop for GuardedExporter<E> {
     fn drop(&mut self) {
-        let drop_payload = self
-            .inner
-            .take()
-            .and_then(|inner| catch_unwind(AssertUnwindSafe(move || drop(inner))).err());
-        let deferred = std::mem::take(
+        let inner = self.inner.take();
+        let mut deferred = std::mem::take(
             &mut *self
                 .deferred_payloads
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        for payload in deferred {
-            crate::lifecycle::drop_panic_payload(payload);
+        if inner.is_none() && deferred.is_empty() {
+            return;
         }
-        if let Some(payload) = drop_payload {
-            crate::lifecycle::drop_panic_payload(payload);
-        }
+        let failures = self.failures.clone();
+        let teardown_panic = self.teardown_panic.clone();
+        crate::lifecycle::discard_one(Box::new(move || {
+            if let Some(inner) = inner
+                && let Err(drop_payload) = catch_unwind(AssertUnwindSafe(move || drop(inner)))
+            {
+                teardown_panic.record();
+                failures.record(&Err(OTelSdkError::InternalFailure(
+                    EXPORTER_PANICKED_MSG.to_owned(),
+                )));
+                deferred.push(drop_payload);
+            }
+            // Dispose of caught shutdown and drop panic payloads on a separate
+            // detached worker after `inner` has dropped, with no inline
+            // fallback, so a blocking panic payload cannot hang `Sdk::drop`,
+            // rejected `setup()`, or batch worker joins.
+            crate::lifecycle::dispose_panic_payloads_detached(deferred);
+        }));
     }
 }
 
 /// A span exporter whose failed exports are recorded and whose shutdown and
 /// destruction are panic-isolated.
 #[derive(Debug)]
-pub(crate) struct ObservedSpanExporter<E> {
+pub(crate) struct ObservedSpanExporter<E: Send + 'static> {
     inner: GuardedExporter<E>,
     failures: ExportFailures,
 }
 
-impl<E> ObservedSpanExporter<E> {
+impl<E: Send + 'static> ObservedSpanExporter<E> {
     pub(crate) fn new(inner: E, failures: ExportFailures) -> Self {
         Self {
-            inner: GuardedExporter::new(inner),
+            inner: GuardedExporter::new(inner, failures.clone()),
             failures,
         }
     }
+
+    pub(crate) fn teardown_panic(&self) -> TeardownPanic {
+        self.inner.teardown_panic()
+    }
 }
 
-impl<E: SpanExporter> SpanExporter for ObservedSpanExporter<E> {
+impl<E: SpanExporter + 'static> SpanExporter for ObservedSpanExporter<E> {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-        let Some(inner) = self.inner.as_ref() else {
+        // `None` is only reachable after `Drop` has started.
+        let Some(inner) = self.inner.get() else {
             return Ok(());
         };
         let result = inner.export(batch).await;
@@ -306,17 +356,15 @@ impl<E: SpanExporter> SpanExporter for ObservedSpanExporter<E> {
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
         self.inner
-            .shutdown_with(&self.failures, |inner| inner.shutdown_with_timeout(timeout))
+            .shutdown_with(|inner| inner.shutdown_with_timeout(timeout))
     }
 
     fn force_flush(&self) -> OTelSdkResult {
-        self.inner
-            .as_ref()
-            .map_or(Ok(()), SpanExporter::force_flush)
+        self.inner.get().map_or(Ok(()), SpanExporter::force_flush)
     }
 
     fn set_resource(&mut self, resource: &Resource) {
-        if let Some(inner) = self.inner.as_mut() {
+        if let Some(inner) = self.inner.get_mut() {
             inner.set_resource(resource);
         }
     }
@@ -327,23 +375,24 @@ impl<E: SpanExporter> SpanExporter for ObservedSpanExporter<E> {
 /// export as a bare `Failed to flush` or `Failed to shutdown`, without the
 /// exporter's error.
 #[derive(Debug)]
-pub(crate) struct ObservedMetricExporter<E> {
+pub(crate) struct ObservedMetricExporter<E: Send + 'static> {
     inner: GuardedExporter<E>,
     failures: ExportFailures,
 }
 
-impl<E> ObservedMetricExporter<E> {
+impl<E: Send + 'static> ObservedMetricExporter<E> {
     pub(crate) fn new(inner: E, failures: ExportFailures) -> Self {
         Self {
-            inner: GuardedExporter::new(inner),
+            inner: GuardedExporter::new(inner, failures.clone()),
             failures,
         }
     }
 }
 
-impl<E: PushMetricExporter> PushMetricExporter for ObservedMetricExporter<E> {
+impl<E: PushMetricExporter + 'static> PushMetricExporter for ObservedMetricExporter<E> {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
-        let Some(inner) = self.inner.as_ref() else {
+        // `None` is only reachable after `Drop` has started.
+        let Some(inner) = self.inner.get() else {
             return Ok(());
         };
         let result = inner.export(metrics).await;
@@ -353,18 +402,18 @@ impl<E: PushMetricExporter> PushMetricExporter for ObservedMetricExporter<E> {
 
     fn force_flush(&self) -> OTelSdkResult {
         self.inner
-            .as_ref()
+            .get()
             .map_or(Ok(()), PushMetricExporter::force_flush)
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
         self.inner
-            .shutdown_with(&self.failures, |inner| inner.shutdown_with_timeout(timeout))
+            .shutdown_with(|inner| inner.shutdown_with_timeout(timeout))
     }
 
     fn temporality(&self) -> Temporality {
         self.inner
-            .as_ref()
+            .get()
             .map_or(Temporality::Cumulative, PushMetricExporter::temporality)
     }
 }
@@ -372,23 +421,28 @@ impl<E: PushMetricExporter> PushMetricExporter for ObservedMetricExporter<E> {
 /// A log exporter whose failed exports are recorded and whose shutdown and
 /// destruction are panic-isolated.
 #[derive(Debug)]
-pub(crate) struct ObservedLogExporter<E> {
+pub(crate) struct ObservedLogExporter<E: Send + 'static> {
     inner: GuardedExporter<E>,
     failures: ExportFailures,
 }
 
-impl<E> ObservedLogExporter<E> {
+impl<E: Send + 'static> ObservedLogExporter<E> {
     pub(crate) fn new(inner: E, failures: ExportFailures) -> Self {
         Self {
-            inner: GuardedExporter::new(inner),
+            inner: GuardedExporter::new(inner, failures.clone()),
             failures,
         }
     }
+
+    pub(crate) fn teardown_panic(&self) -> TeardownPanic {
+        self.inner.teardown_panic()
+    }
 }
 
-impl<E: LogExporter> LogExporter for ObservedLogExporter<E> {
+impl<E: LogExporter + 'static> LogExporter for ObservedLogExporter<E> {
     async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
-        let Some(inner) = self.inner.as_ref() else {
+        // `None` is only reachable after `Drop` has started.
+        let Some(inner) = self.inner.get() else {
             return Ok(());
         };
         let result = inner.export(batch).await;
@@ -398,7 +452,7 @@ impl<E: LogExporter> LogExporter for ObservedLogExporter<E> {
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
         self.inner
-            .shutdown_with(&self.failures, |inner| inner.shutdown_with_timeout(timeout))
+            .shutdown_with(|inner| inner.shutdown_with_timeout(timeout))
     }
 
     fn event_enabled(
@@ -408,12 +462,12 @@ impl<E: LogExporter> LogExporter for ObservedLogExporter<E> {
         name: Option<&str>,
     ) -> bool {
         self.inner
-            .as_ref()
+            .get()
             .is_some_and(|inner| inner.event_enabled(level, target, name))
     }
 
     fn set_resource(&mut self, resource: &Resource) {
-        if let Some(inner) = self.inner.as_mut() {
+        if let Some(inner) = self.inner.get_mut() {
             inner.set_resource(resource);
         }
     }
@@ -567,12 +621,16 @@ mod tests {
         let payload_dropped = Arc::new(AtomicBool::new(false));
 
         let failures = ExportFailures::default();
-        let guarded = GuardedExporter::new(FakeExporter(Arc::clone(&exporter_dropped)));
+        let guarded = GuardedExporter::new(
+            FakeExporter(Arc::clone(&exporter_dropped)),
+            failures.clone(),
+        );
+        let teardown_panic = guarded.teardown_panic();
         let dropped_for_payload = Arc::clone(&exporter_dropped);
         let payload_flag = Arc::clone(&payload_dropped);
 
         let errors = failures.during(|| {
-            guarded.shutdown_with(&failures, |_| {
+            guarded.shutdown_with(|_| {
                 std::panic::panic_any(WaitingPayload {
                     exporter_dropped: dropped_for_payload,
                     payload_dropped: payload_flag,
@@ -580,6 +638,7 @@ mod tests {
             })
         });
         assert_eq!(texts(&errors), ["Operation failed: the exporter panicked"]);
+        assert!(teardown_panic.occurred());
         assert!(
             !payload_dropped.load(Ordering::SeqCst),
             "shutdown panic payload stays deferred until exporter drops"
@@ -593,9 +652,13 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner),
             "exporter destructor ran"
         );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !payload_dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(
             payload_dropped.load(Ordering::SeqCst),
-            "deferred shutdown panic payload dropped after exporter destructor"
+            "deferred shutdown panic payload dropped on detached worker after exporter destructor"
         );
     }
 }

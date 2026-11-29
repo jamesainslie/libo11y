@@ -1671,7 +1671,7 @@ fn wait_for_counts(
 ) {
     use std::sync::atomic::Ordering;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while (shutdowns.load(Ordering::SeqCst) == 0 || drops.load(Ordering::SeqCst) == 0)
         && Instant::now() < deadline
     {
@@ -1982,4 +1982,256 @@ fn registered_exporters_panicking_in_shutdown_and_drop_child() {
     wait_for_counts("abandoned span exporter", &ab_span_s, &ab_span_d);
     wait_for_counts("abandoned log exporter", &ab_log_s, &ab_log_d);
     wait_for_counts("abandoned metric exporter", &ab_met_s, &ab_met_d);
+}
+
+#[derive(Debug)]
+struct BlockingPayloadMetricExporter {
+    payload_release: Gate,
+    exporter_dropped: Gate,
+}
+
+impl Drop for BlockingPayloadMetricExporter {
+    fn drop(&mut self) {
+        self.exporter_dropped.open();
+    }
+}
+
+impl opentelemetry_sdk::metrics::exporter::PushMetricExporter for BlockingPayloadMetricExporter {
+    async fn export(
+        &self,
+        _: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        struct BlockingPanicPayload(Gate);
+        impl Drop for BlockingPanicPayload {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
+        std::panic::panic_any(BlockingPanicPayload(self.payload_release.clone()));
+    }
+
+    fn temporality(&self) -> opentelemetry_sdk::metrics::Temporality {
+        opentelemetry_sdk::metrics::Temporality::Cumulative
+    }
+}
+
+#[test]
+fn blocking_metric_panic_payload_does_not_hang_rejected_setup() {
+    run_child_test_bounded(
+        "blocking_metric_panic_payload_does_not_hang_rejected_setup_child",
+        "LIBO11Y_BLOCKING_METRIC_PAYLOAD_SETUP_CHILD",
+        Duration::from_secs(15),
+    );
+}
+
+#[test]
+#[ignore = "invoked in a subprocess by blocking_metric_panic_payload_does_not_hang_rejected_setup"]
+fn blocking_metric_panic_payload_does_not_hang_rejected_setup_child() {
+    if std::env::var_os("LIBO11Y_BLOCKING_METRIC_PAYLOAD_SETUP_CHILD").is_none() {
+        return;
+    }
+
+    let payload_release = Gate::default();
+    let _release = Release(payload_release.clone());
+    let exporter_dropped = Gate::default();
+    let start = Instant::now();
+    let err = hermetic("canary-blocking-metric-payload")
+        .without_console_log()
+        .with_extra_log_sink(RejectingCanarySink)
+        .with_metric_exporter(BlockingPayloadMetricExporter {
+            payload_release: payload_release.clone(),
+            exporter_dropped: exporter_dropped.clone(),
+        })
+        .setup()
+        .expect_err("canary rejection returns StartupCanary");
+    assert!(matches!(err, Error::StartupCanary(_)), "{err}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "setup waited {:?} on blocking metric panic payload",
+        start.elapsed()
+    );
+    assert!(
+        !payload_release.is_open(),
+        "setup must return while the panic payload destructor is still blocked"
+    );
+    assert!(
+        exporter_dropped.wait_timeout(Duration::from_secs(3)),
+        "metric exporter destructor must still run before detached payload cleanup"
+    );
+    payload_release.open();
+}
+
+#[derive(Debug)]
+struct DropOnlyPanickingExporter;
+
+impl Drop for DropOnlyPanickingExporter {
+    fn drop(&mut self) {
+        panic!("drop-only exporter boom");
+    }
+}
+
+impl opentelemetry_sdk::trace::SpanExporter for DropOnlyPanickingExporter {
+    async fn export(
+        &self,
+        _: Vec<opentelemetry_sdk::trace::SpanData>,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+}
+
+impl opentelemetry_sdk::logs::LogExporter for DropOnlyPanickingExporter {
+    async fn export(
+        &self,
+        _: opentelemetry_sdk::logs::LogBatch<'_>,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+}
+
+#[test]
+fn direct_provider_shutdown_and_drop_only_panics_surface_exporter_panics() {
+    run_child_test_bounded(
+        "direct_provider_shutdown_and_drop_only_panics_surface_exporter_panics_child",
+        "LIBO11Y_DIRECT_EXPORTER_PANIC_CHILD",
+        Duration::from_secs(15),
+    );
+}
+
+#[test]
+#[ignore = "invoked in a subprocess by direct_provider_shutdown_and_drop_only_panics_surface_exporter_panics"]
+fn direct_provider_shutdown_and_drop_only_panics_surface_exporter_panics_child() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    if std::env::var_os("LIBO11Y_DIRECT_EXPORTER_PANIC_CHILD").is_none() {
+        return;
+    }
+
+    // 1. Direct tracer_provider().shutdown() on a shutdown-panicking span
+    //    exporter reports the failure, and a subsequent Sdk::shutdown() sees
+    //    the cached failure rather than Ok(()).
+    let (s1, d1) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let sdk = hermetic("direct-span-exporter-panic")
+        .with_span_exporter(PanickingShutdownAndDrop {
+            shutdowns: Arc::clone(&s1),
+            drops: Arc::clone(&d1),
+        })
+        .build()
+        .expect("SDK");
+    let direct_err = sdk
+        .tracer_provider()
+        .shutdown()
+        .expect_err("direct tracer provider shutdown surfaces exporter panic");
+    assert!(
+        direct_err.to_string().contains("the exporter panicked"),
+        "{direct_err}"
+    );
+    let sdk_err = sdk
+        .shutdown_with_timeout(Duration::from_secs(2))
+        .expect_err("subsequent Sdk::shutdown preserves cached exporter panic");
+    assert!(
+        sdk_err.failures().iter().any(
+            |f| f.signal() == Signal::Traces && f.to_string().contains("the exporter panicked")
+        ),
+        "{sdk_err}"
+    );
+    wait_for_counts("direct span exporter", &s1, &d1);
+
+    // 2. Direct logger_provider().shutdown() on a shutdown-panicking log
+    //    exporter surfaces the panic.
+    let (s2, d2) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let sdk = hermetic("direct-log-exporter-panic")
+        .with_log_exporter(PanickingShutdownAndDrop {
+            shutdowns: Arc::clone(&s2),
+            drops: Arc::clone(&d2),
+        })
+        .build()
+        .expect("SDK");
+    let direct_log_err = sdk
+        .logger_provider()
+        .expect("logger provider")
+        .shutdown()
+        .expect_err("direct logger provider shutdown surfaces exporter panic");
+    assert!(
+        direct_log_err.to_string().contains("the exporter panicked"),
+        "{direct_log_err}"
+    );
+    wait_for_counts("direct log exporter", &s2, &d2);
+
+    assert_drop_only_exporter_panics_surface();
+}
+
+fn assert_drop_only_exporter_panics_surface() {
+    // 3. Drop-only panicking span and log exporters surface their panic on
+    //    both direct provider shutdown (plus subsequent Sdk::shutdown for
+    //    traces) and direct Sdk::shutdown without aborting.
+    let sdk = hermetic("drop-only-direct-span-and-log")
+        .with_span_exporter(DropOnlyPanickingExporter)
+        .with_log_exporter(DropOnlyPanickingExporter)
+        .build()
+        .expect("SDK");
+    let direct_span_drop_err = sdk
+        .tracer_provider()
+        .shutdown()
+        .expect_err("direct tracer shutdown surfaces Drop-only exporter panic");
+    assert!(
+        direct_span_drop_err
+            .to_string()
+            .contains("the exporter panicked"),
+        "{direct_span_drop_err}"
+    );
+    let direct_log_drop_err = sdk
+        .logger_provider()
+        .expect("logger provider")
+        .shutdown()
+        .expect_err("direct logger shutdown surfaces Drop-only exporter panic");
+    assert!(
+        direct_log_drop_err
+            .to_string()
+            .contains("the exporter panicked"),
+        "{direct_log_drop_err}"
+    );
+    let cached_err = sdk
+        .shutdown_with_timeout(Duration::from_secs(2))
+        .expect_err("subsequent Sdk::shutdown preserves Drop-only trace panic");
+    assert!(
+        cached_err.failures().iter().any(
+            |f| f.signal() == Signal::Traces && f.to_string().contains("the exporter panicked")
+        ),
+        "{cached_err}"
+    );
+
+    let sdk = hermetic("drop-only-sdk-shutdown")
+        .with_span_exporter(DropOnlyPanickingExporter)
+        .with_log_exporter(DropOnlyPanickingExporter)
+        .build()
+        .expect("SDK");
+    let sdk_drop_err = sdk
+        .shutdown_with_timeout(Duration::from_secs(2))
+        .expect_err("Sdk::shutdown surfaces Drop-only span and log exporter panics");
+    for signal in [Signal::Logs, Signal::Traces] {
+        assert!(
+            sdk_drop_err
+                .failures()
+                .iter()
+                .any(|f| f.signal() == signal && f.to_string().contains("the exporter panicked")),
+            "missing Drop-only panic for {signal:?}: {sdk_drop_err}"
+        );
+    }
 }
