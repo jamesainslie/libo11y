@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `Automatic-Module-Name` in every jar's manifest: `ing.o11y.libo11y.spec`, `ing.o11y.libo11y`, `ing.o11y.libo11y.test`, `ing.o11y.libo11y.micrometer`, `ing.o11y.libo11y.spring` and `ing.o11y.libo11y.cli`. No package is split across jars.
 - `Detached.startLinked(Tracer, String, Carrier)`, which starts the linked span with the given tracer under the current context.
 - `O11yDataSource.wrapConnection(Connection)` is public. It instruments a connection the application borrowed from the delegate some other way, such as through the rest of a proxy chain.
+- `StructuredLogger.emit` and `StructuredLogger.emitLocal` overloads taking an explicit `@Nullable Instant` timestamp, used by `O11yLogbackAppender` to preserve each Logback event's original timestamp.
 
 ### Changed
 
@@ -35,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The starter reads `libo11y.app-registries` resources as bytes through `addAppRegistryBytes` and closes each stream. A registry that is not valid UTF-8 now fails startup with `INVALID_APP_REGISTRY`.
 - `O11yFailureAnalyzer` gives `EXPORTER` its own advice, which covers exporter names, endpoints and TLS files.
 - The `libo11y.console-enabled` description in the configuration metadata says that the lines go to standard error.
-- The build runs Error Prone, NullAway on main code, the full `javac` lint set, the Maven Enforcer rules and a Spotless format check, and `java/mvnw` runs Maven 3.10.2. Build one module with `mvn -pl <module> -am`.
+- The build runs Error Prone, NullAway on main code, the full `javac` lint set, the Maven Enforcer rules and a Spotless format check, and `java/mvnw` runs Maven 3.10.2. Build one module with `./mvnw -pl <module> -am`.
 - Breaking: `libo11y.pii-mode=keep`, set through any property source such as `application.yaml` or `LIBO11Y_PIIMODE`, now fails startup with `INVALID_OPTION`. The specification requires the opt-in to cleartext PII to be made in code. Call `piiMode(PiiMode.KEEP)` in an `O11yOptionsCustomizer` bean instead. `drop` and `hash` bind as before.
 - The console `level` field and the OTLP severity text name a level as Go's `slog.Level.String()` does. TRACE is now `DEBUG-4`, INFO2 is `INFO+1` and FATAL is `ERROR+4`, where 0.1.0 wrote the OpenTelemetry names `TRACE`, `INFO2` and `FATAL`. `o11y.config.level` uses the same names, so FATAL is now `ERROR+4` where 0.1.0 wrote `ERROR`.
 - `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS` and `OTEL_EXPORTER_OTLP_LOGS_HEADERS` replace `OTEL_EXPORTER_OTLP_HEADERS` for their signal, as every other per-signal variable does. In 0.1.0 they were merged over it, so a separate collector received the general credentials. A blank per-signal list leaves the general one in place.
@@ -54,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Invalid histogram buckets, a boundary that is not finite or a list that is not strictly ascending, fail setup with `INVALID_OPTION` naming the instrument.
 - `o11y.telemetry.dropped` events and the shutdown failure report go to the console and the extra sinks only, never to the OTLP log leg.
 - `assertConforms()` reports a problem when the trace or log flush before its checks fails or times out.
+- `O11yDataSource.detectingSystem` reads the database system and SQL dialect from each borrowed connection's JDBC URL rather than caching the first connection's system, so routing data sources that switch between engines get the right system and sanitizer dialect on every statement.
+- Breaking: `O11yAutoConfiguration.libo11yTelemetry` no longer declares `throws IOException` and wraps `IOException`, missing Spring resource URLs and `InvalidPathException` when loading `libo11y.app-registries` in `O11yException(INVALID_APP_REGISTRY)`.
+- Breaking: `O11yRecorder.assertCorrelated` and `assertTriangle` require the console leg to be enabled with valid complete JSON objects and require a recorded span to share its `(traceId, spanId)` pair with an OTLP log record, a structured log entry, a console JSON line and (for `assertTriangle`) a metric exemplar.
+- `StructuredLogger` exports top-level `Map` attributes on OTLP logs as `KEY_VALUE_LIST` (`Value.of(KeyValue...)`), matching maps inside lists and Go `otelslog` `MapValue`, and keeping empty top-level maps consistent across console, extra sinks and OTLP.
+- `make java-check`, `make java-format` and `scripts/java-release-check.sh` invoke `java/mvnw` (Maven 3.10.2) by default instead of a system `mvn`.
 
 ### Fixed
 
@@ -70,12 +76,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Shutdown releases the global and publishes its report before it writes the `o11y.telemetry.dropped` events. Those writes, and the failure report of `close()` and the `Signals` hook, wait until the shutdown deadline at most, so a blocked extra sink or console cannot hold shutdown. `forceFlush` starts each signal on its own thread, so a blocked span processor cannot stop the other signals flushing.
 - Two injected span processors no longer count one span violation twice. They sit behind one policy processor, so an ended span is classified once.
 - `forceFlush` and shutdown wait for spans and log records that were still queued. The SDK's batch processors could hand a flush the finished result of an earlier one.
-- A null member of a logged map or list no longer aborts the log call. The console writes `null`, and on OTLP a list keeps an empty element and a map leaves the member out.
+- A null member of a logged map or list no longer aborts the log call. The console writes `null`, and on OTLP both lists and maps keep an empty value (`Value.empty()`).
 - Attributes a downstream log processor sets are classified on every record, structured logger records included. Before, a record with nothing classified reached the processors raw.
 - `Redact.scrub` judges a value by its runtime class, so a subclass that adds an `@O11yRedact` field, a `Secret` or a `Masked` is protected wherever it is held, and a protected value inside a JDK holder such as `Optional` or `AtomicReference` no longer prints through the holder's `toString()`.
 - With `opentelemetry-api-incubator` on the classpath, the instrument builders from libo11y's meters implement the incubator's `Extended*Builder` interfaces and pass attribute advice to the SDK. In 0.1.0 the advice was lost, so HTTP duration histograms from OpenTelemetry instrumentation kept `url.path` and every other attribute. The policy still classifies the advised attributes. The incubator is an optional dependency.
 - Synchronous instruments from libo11y's meters report the SDK's `isEnabled()`, so an instrument on a meter that the SDK's meter configuration disables reports `false`.
 - In `libo11y-test`, the leak checks of `assertConforms()` walk nested log attribute maps and arrays under their dotted keys, and `OtlpHttpReceiver.assertNoAttributeKey` finds a key whatever its value holds, including a key-value list, an empty array or no value.
+- `ExportFailures` tracks pending async OTLP export attempts against the configured exporter timeout (using the same resolved metric timeout as `PeriodicMetricReader`), owns a lazy per-signal daemon scheduler with a cleared context class loader that closes on shutdown, and closes each signal's flush window when that signal finishes without falsely expiring live exports started after the flush.
+- `OrderedFlush` uses overflow-safe `System.nanoTime()` subtraction, fails with a timeout if a batch processor returns the same already-completed result past its retry bound, and still runs shutdown for cleanup in `flushThenShutdown` while propagating any flush failure.
+- `Telemetry.reportProblem` routes its `java.util.logging` fallback through the shutdown deadline-bounded diagnostic writer so a blocking JUL handler cannot hold shutdown or the JVM shutdown hook past its deadline.
+- `InstanceId.random()` caches one lazily generated UUIDv4 per JVM process, matching Go's process-wide fallback `service.instance.id`.
+- `O11yEnvParser` honors `0` for span and log attribute/event/link count and attribute value length limits, and joins OTLP/HTTP signal path suffixes onto the parsed URL path while preserving query strings and fragments.
+- `O11yRecord.max` ignores `NaN` values, matching Go's `Record.Max`, and `ResourceComposer` trims all 25 Unicode `White_Space` code points matching Go's `strings.TrimSpace`.
+- `LogAttributeClassifier` continues walking composite `Value<?>` containers under kept PII keys so nested secrets are dropped and nested PII is classified on every path.
+- `StructuredLogger` normalizes OpenTelemetry `Value<?>` trees before and after `attrReplacer`, gives each top-level composite attribute its own 2048-node budget while leaving top-level scalars free, skips null attribute keys, reserves API-supplied `event.name` after replacement and classification, deep-freezes nested maps and lists, builds immutable OTLP attributes before extra sinks run, and copies `byte[]` values across multiple extra sinks.
+- `StructuredLogger` exports nested maps, nested lists, `byte[]`, nulls and heterogeneous lists as OpenTelemetry `Value` trees instead of `String.valueOf`, omits non-empty composite containers whose members were all dropped, and matches Go `slog.NewJSONHandler` float (including non-finite `+Inf`, `-Inf`, `NaN` error strings) and RFC 3339 fractional-second formatting.
+- `O11yLogbackAppender` inspects the underlying `Throwable` (including causes and suppressed exceptions) before rendering exception attributes, failing closed on protected throwables and proxies without an underlying `Throwable` by keeping `exception.type`/`error.type`, redacting `exception.message` and omitting `exception.stacktrace`.
+- `PiiTokenizer` unwraps OpenTelemetry `Value<?>` directly so spans, bridge logs and structured logs produce identical PII tokens.
+- `ClassifiedLogRecord` enforces `LogLimits` (`maxNumberOfAttributes` and `maxAttributeValueLength`) on attributes added by downstream log processors without incrementing total attribute count when replacing an existing key, and `PolicyLogRecordProcessor` passes clean records through unwrapped behind `OrderedFlush.Logs(BatchLogRecordProcessor)`.
+- `Redact` uses an explicit safe-class allowlist instead of a platform-package denylist, inspects enum constant anonymous classes, fails closed on user subclasses of opaque platform classes, snapshots `AtomicInteger` and `AtomicLong` to immutable numeric values, and bounds map traversal, atomic arrays and nested `Masked` wrappers under the node and depth budgets.
+- `SqlSanitizer` skips SQLite `INDEXED BY` and `NOT INDEXED` table hints and treats sanitized double-quoted SQLite `?` aliases as aliases when summarizing `db.collection.name`, matching Go's `o11ysql` lexer.
+- `O11yObservationHandler`, `O11yMicrometerTracing` and `O11yAutoConfiguration` guard `OtelSpan.toOtel` with `instanceof OtelSpan`, so non-OTel Micrometer tracers (such as `Tracer.NOOP`) do not throw `ClassCastException` on observation stop.
+- `libo11y registry check` catches `InvalidPathException` on malformed path arguments and exits with status 2 instead of an uncaught exception.
+- `O11yRecorder.forceFlush()` and `assertConforms()` capture metrics before calling `telemetry.forceFlush(FLUSH_TIMEOUT)`, preserving metric exemplars while running all signal flushes concurrently under one deadline and reporting batch export failures, and `topLevelJsonStrings` requires complete valid RFC 8259 JSON objects.
+- `scripts/java-release-check.sh` compares staged artifacts with `cmp -s` so comparison errors fail closed, and verifies both Maven 3.9 and Maven 3.10 `_remote.repositories` origin markers.
 
 ### Deprecated
 

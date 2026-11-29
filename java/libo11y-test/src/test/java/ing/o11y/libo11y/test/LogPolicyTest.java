@@ -1,10 +1,12 @@
 package ing.o11y.libo11y.test;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import ing.o11y.libo11y.PiiMode;
@@ -423,7 +425,9 @@ class LogPolicyTest {
             assertEquals(List.of(1.5, 2.5), otlp.get(AttributeKey.doubleArrayKey("app.doubles")));
             assertEquals(List.of(true, false), otlp.get(AttributeKey.booleanArrayKey("app.bools")));
             assertEquals(List.of("a", "b"), otlp.get(AttributeKey.stringArrayKey("app.strings")));
-            assertEquals(List.of("1", "b"), otlp.get(AttributeKey.stringArrayKey("app.mixed")));
+            assertEquals(
+                    Value.of(List.<Value<?>>of(Value.of(1L), Value.of("b"))),
+                    otlp.get(AttributeKey.valueKey("app.mixed")));
         }
     }
 
@@ -469,8 +473,14 @@ class LogPolicyTest {
 
             Attributes otlp = exported(rec, "headers").getAttributes();
             assertFalse(otlp.toString().contains("raw-sink-tok"), otlp.toString());
-            assertEquals("json", otlp.get(AttributeKey.stringKey("http.request.header.accept")));
-            assertEquals(List.of("one", "uno"), otlp.get(AttributeKey.stringArrayKey("acme.ctx.1")));
+            assertEquals(
+                    Value.of(KeyValue.of("REDACTED", Value.of("v")), KeyValue.of("accept", Value.of("json"))),
+                    otlp.get(AttributeKey.valueKey("http.request.header")));
+            assertEquals(
+                    Value.of(KeyValue.of(
+                            "ctx",
+                            Value.of(KeyValue.of("1", Value.of(List.<Value<?>>of(Value.of("one"), Value.of("uno"))))))),
+                    otlp.get(AttributeKey.valueKey("acme")));
         }
     }
 
@@ -495,7 +505,9 @@ class LogPolicyTest {
             Attributes otlp = exported(rec, "nulls").getAttributes();
             assertEquals(
                     Value.of(List.<Value<?>>of(Value.of(1L), Value.empty())), otlp.get(AttributeKey.valueKey("app.l")));
-            assertEquals("x", otlp.get(AttributeKey.stringKey("app.m.b")));
+            assertEquals(
+                    Value.of(KeyValue.of("a", Value.empty()), KeyValue.of("b", Value.of("x"))),
+                    otlp.get(AttributeKey.valueKey("app.m")));
             assertFalse(otlp.toString().contains(EMAIL), otlp.toString());
         }
     }
@@ -521,7 +533,7 @@ class LogPolicyTest {
             Attributes otlp = exported(rec, "bytes").getAttributes();
             assertFalse(otlp.toString().contains("[B@"), otlp.toString());
             assertEquals(Value.of(bytes), otlp.get(AttributeKey.valueKey("app.b")));
-            assertEquals(Value.of(bytes), otlp.get(AttributeKey.valueKey("app.nested.raw")));
+            assertEquals(Value.of(KeyValue.of("raw", Value.of(bytes))), otlp.get(AttributeKey.valueKey("app.nested")));
             assertEquals(Value.of(List.<Value<?>>of(Value.of(bytes))), otlp.get(AttributeKey.valueKey("app.list")));
             assertEquals(Value.of(bytes), otlp.get(AttributeKey.valueKey("acme.customer_email")));
         }
@@ -597,6 +609,439 @@ class LogPolicyTest {
                 assertEquals(name, exported(rec, msg).getSeverityText());
                 assertEquals(severity, exported(rec, msg).getSeverity());
             });
+        }
+    }
+
+    @Test
+    void keptPiiCompositeOnBridgeAndDownstreamProcessorStillDropsSecretDescendant() {
+        String reg = """
+                schema: libo11y.app-registry/v1
+                namespace: acme
+                attributes:
+                  acme.profile: {type: string, sensitivity: pii, cardinality: unbounded}
+                  acme.profile.secret_pin: {type: string, sensitivity: secret, cardinality: unbounded}
+                  acme.wrap.profile: {type: string, sensitivity: pii, cardinality: unbounded}
+                  acme.wrap.profile.secret_pin: {type: string, sensitivity: secret, cardinality: unbounded}
+                """;
+        Capture after = new Capture();
+        LogRecordProcessor downstream = (ctx, rec) -> rec.setAttribute(
+                AttributeKey.valueKey("acme.profile"),
+                Value.of(
+                        KeyValue.of("display", Value.of("alice")),
+                        KeyValue.of("secret_pin", Value.of("raw-pin-downstream"))));
+        try (O11yRecorder rec = O11yRecorder.start(b -> b.addAppRegistryYaml(reg, "test")
+                .piiMode(PiiMode.KEEP)
+                .addLogRecordProcessor(downstream)
+                .addLogRecordProcessor(after))) {
+            // Root-level kept PII composite with a secret descendant
+            rec.telemetry()
+                    .loggerProvider()
+                    .get("bridge")
+                    .logRecordBuilder()
+                    .setBody("bridge-kept-pii")
+                    .setAttribute(
+                            AttributeKey.valueKey("acme.wrap"),
+                            Value.of(KeyValue.of(
+                                    "profile",
+                                    Value.of(
+                                            KeyValue.of("display", Value.of("bob")),
+                                            KeyValue.of("secret_pin", Value.of("raw-pin-member"))))))
+                    .emit();
+            Attributes otlp = exported(rec, "bridge-kept-pii").getAttributes();
+            String bridgeDump = otlp.toString();
+            assertFalse(bridgeDump.contains("raw-pin-member"), bridgeDump);
+            assertTrue(bridgeDump.contains("bob"), bridgeDump);
+
+            assertEquals(1, after.dataAttrs.size());
+            String afterDump = after.dataAttrs.get(0).toString();
+            assertFalse(afterDump.contains("raw-pin-member"), afterDump);
+            assertFalse(afterDump.contains("raw-pin-downstream"), afterDump);
+            assertTrue(afterDump.contains("bob"), afterDump);
+            assertTrue(afterDump.contains("alice"), afterDump);
+        }
+    }
+
+    @Test
+    void extraLogSinksReceiveDeeplyImmutableAttributesAndIsolatedBytes() {
+        List<byte[]> seenBySecond = new ArrayList<>();
+        try (O11yRecorder rec = O11yRecorder.start(b -> b.addExtraLogSink(e -> {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> nested =
+                            (Map<String, Object>) e.attributes().get("app.nested");
+                    assertThrows(UnsupportedOperationException.class, () -> nested.put("injected", "bad"));
+                    @SuppressWarnings("unchecked")
+                    List<Object> list = (List<Object>) e.attributes().get("app.list");
+                    assertThrows(UnsupportedOperationException.class, () -> list.add("bad"));
+                    byte[] raw = (byte[]) e.attributes().get("app.raw");
+                    raw[0] = (byte) 0x99;
+                })
+                .addExtraLogSink(e -> seenBySecond.add(((byte[]) e.attributes().get("app.raw")).clone())))) {
+            Map<String, Object> nested = new LinkedHashMap<>();
+            nested.put("k", "v");
+            List<Object> list = new ArrayList<>();
+            list.add("a");
+            byte[] raw = {1, 2, 3};
+            rec.telemetry().logger().info("isolated", Map.of("app.nested", nested, "app.list", list, "app.raw", raw));
+
+            assertEquals(1, seenBySecond.size());
+            assertArrayEquals(new byte[] {1, 2, 3}, seenBySecond.get(0));
+            Attributes otlp = exported(rec, "isolated").getAttributes();
+            assertEquals(Value.of(new byte[] {1, 2, 3}), otlp.get(AttributeKey.valueKey("app.raw")));
+        }
+    }
+
+    @Test
+    void listsOfMapsListsAndNestedBytesExportAsRecursiveOtelValues() {
+        try (O11yRecorder rec = O11yRecorder.start()) {
+            byte[] raw = {4, 5};
+            Map<String, Object> headerEntry = new LinkedHashMap<>();
+            headerEntry.put("x", 1);
+            headerEntry.put("bin", raw);
+            Map<String, Object> attrs = new LinkedHashMap<>();
+            attrs.put("app.hdrs", List.of(headerEntry));
+            attrs.put("app.matrix", List.of(List.of(1, 2)));
+            attrs.put("app.hetero", List.of((short) 7, "two", true));
+            rec.telemetry().logger().info("recursive-lists", attrs);
+
+            Attributes otlp = exported(rec, "recursive-lists").getAttributes();
+            assertFalse(otlp.toString().contains("[B@"), otlp.toString());
+            assertEquals(
+                    Value.of(List.<Value<?>>of(
+                            Value.of(KeyValue.of("x", Value.of(1L)), KeyValue.of("bin", Value.of(raw))))),
+                    otlp.get(AttributeKey.valueKey("app.hdrs")));
+            assertEquals(
+                    Value.of(List.<Value<?>>of(Value.of(List.<Value<?>>of(Value.of(1L), Value.of(2L))))),
+                    otlp.get(AttributeKey.valueKey("app.matrix")));
+            assertEquals(
+                    Value.of(List.<Value<?>>of(Value.of(7L), Value.of("two"), Value.of(true))),
+                    otlp.get(AttributeKey.valueKey("app.hetero")));
+        }
+    }
+
+    @Test
+    void compositesEmptiedByClassificationAreDroppedWhileInitiallyEmptyOnesStay() {
+        try (O11yRecorder rec = recorder(PiiMode.DROP, b -> {})) {
+            Map<String, Object> attrs = new LinkedHashMap<>();
+            attrs.put("http", Map.of("request", Map.of("header", Map.of("authorization", "Bearer secret"))));
+            attrs.put("http.request.header", List.of(Map.of("authorization", "Bearer secret")));
+            attrs.put("app.empty_map", Map.of());
+            attrs.put("app.empty_list", List.of());
+            rec.telemetry().logger().info("emptied", attrs);
+
+            String console = rec.consoleLines().get(rec.consoleLines().size() - 1);
+            assertFalse(console.contains("\"http\""), console);
+            assertFalse(console.contains("http.request.header"), console);
+            assertTrue(console.contains("\"app.empty_map\":{}"), console);
+            assertTrue(console.contains("\"app.empty_list\":[]"), console);
+
+            StructuredLogger.LogEntry entry = rec.entries().get(rec.entries().size() - 1);
+            assertFalse(entry.attributes().containsKey("http"), entry.toString());
+            assertFalse(entry.attributes().containsKey("http.request.header"), entry.toString());
+            assertEquals(Map.of(), entry.attributes().get("app.empty_map"));
+            assertEquals(List.of(), entry.attributes().get("app.empty_list"));
+
+            Attributes otlp = exported(rec, "emptied").getAttributes();
+            assertNull(otlp.get(AttributeKey.stringKey("http.request.header.authorization")));
+            assertNull(otlp.get(AttributeKey.valueKey("http.request.header")));
+            assertEquals(Value.of(new KeyValue[0]), otlp.get(AttributeKey.valueKey("app.empty_map")));
+            assertEquals(List.of(), otlp.get(AttributeKey.stringArrayKey("app.empty_list")));
+        }
+    }
+
+    @Test
+    void spanBridgeLogAndStructuredLoggerProduceIdenticalPiiHashesForOtelValues() {
+        try (O11yRecorder rec = recorder(PiiMode.HASH, b -> {})) {
+            Value<?> otelArray = Value.of(List.<Value<?>>of(Value.of("first"), Value.of("second")));
+            rec.telemetry().logger().info("logger-hash", Map.of("acme.customer_email", List.of("first", "second")));
+            rec.telemetry()
+                    .loggerProvider()
+                    .get("bridge")
+                    .logRecordBuilder()
+                    .setBody("bridge-hash")
+                    .setAttribute(AttributeKey.valueKey("acme.customer_email"), otelArray)
+                    .emit();
+            rec.telemetry()
+                    .tracer("test")
+                    .spanBuilder("span-hash")
+                    .setAttribute(AttributeKey.valueKey("acme.customer_email"), otelArray)
+                    .startSpan()
+                    .end();
+            rec.forceFlush();
+
+            String loggerToken = exported(rec, "logger-hash").getAttributes().get(EMAIL_KEY);
+            String bridgeToken = exported(rec, "bridge-hash").getAttributes().get(EMAIL_KEY);
+            String spanToken = rec.spans().stream()
+                    .filter(s -> "span-hash".equals(s.getName()))
+                    .findFirst()
+                    .orElseThrow()
+                    .getAttributes()
+                    .get(EMAIL_KEY);
+            assertNotNull(loggerToken);
+            assertTrue(loggerToken.startsWith("hmac-sha256:"), loggerToken);
+            assertEquals(loggerToken, bridgeToken);
+            assertEquals(loggerToken, spanToken);
+        }
+    }
+
+    @Test
+    void downstreamLogProcessorAdditionsObeyConfiguredLogLimits() {
+        Capture after = new Capture();
+        LogRecordProcessor adder = (ctx, record) -> {
+            record.setAttribute(AttributeKey.stringKey("app.long"), "0123456789abcdef");
+            record.setAttribute(AttributeKey.stringKey("app.extra1"), "v1");
+            record.setAttribute(AttributeKey.stringKey("app.extra2"), "v2");
+            record.setAttribute(AttributeKey.stringKey("app.extra3"), "v3");
+        };
+        Telemetry t = ing.o11y.libo11y.O11y.init(ing.o11y.libo11y.O11yOptions.builder()
+                .serviceName("log-limits")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleEnabled(false)
+                .runtimeMetrics(false)
+                .env(Map.of(
+                        "OTEL_TRACES_EXPORTER", "none",
+                        "OTEL_METRICS_EXPORTER", "none",
+                        "OTEL_LOGS_EXPORTER", "none",
+                        "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "2",
+                        "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "5"))
+                .addLogRecordProcessor(adder)
+                .addLogRecordProcessor(after)
+                .build());
+        try {
+            t.loggerProvider()
+                    .get("bridge")
+                    .logRecordBuilder()
+                    .setBody("limited")
+                    .setAttribute(AttributeKey.stringKey("app.initial"), "init")
+                    .emit();
+            assertEquals(1, after.dataAttrs.size());
+            Attributes seen = after.dataAttrs.get(0);
+            assertEquals(2, seen.size(), seen.toString());
+            assertEquals("init", seen.get(AttributeKey.stringKey("app.initial")));
+            assertEquals("01234", seen.get(AttributeKey.stringKey("app.long")));
+            assertNull(seen.get(AttributeKey.stringKey("app.extra1")));
+        } finally {
+            t.shutdown();
+        }
+    }
+
+    @Test
+    void consoleFloatsAndTimestampsMatchGoSlogJsonFormat() {
+        StructuredLogger.LogEntry entry = new StructuredLogger.LogEntry(
+                java.time.Instant.parse("2026-11-29T08:51:59.100000000Z"),
+                Severity.INFO,
+                "nums",
+                null,
+                "",
+                "",
+                "",
+                Map.of("one", 1.0, "big", 1e21, "small", 1e-7, "fixed", 1e-6, "negzero", -0.0));
+        String json = StructuredLogger.formatJson(entry);
+        assertTrue(json.contains("\"time\":\"2026-11-29T08:51:59.1Z\""), json);
+        assertTrue(json.contains("\"one\":1"), json);
+        assertFalse(json.contains("\"one\":1.0"), json);
+        assertTrue(json.contains("\"big\":1e+21"), json);
+        assertTrue(json.contains("\"small\":1e-7"), json);
+        assertTrue(json.contains("\"fixed\":0.000001"), json);
+        assertTrue(json.contains("\"negzero\":-0"), json);
+
+        Map<String, Object> nonFinite = new LinkedHashMap<>();
+        nonFinite.put("pos_inf", Double.POSITIVE_INFINITY);
+        nonFinite.put("neg_inf", Double.NEGATIVE_INFINITY);
+        nonFinite.put("nan", Double.NaN);
+        nonFinite.put("f_inf", Float.POSITIVE_INFINITY);
+        nonFinite.put("f_nan", Float.NaN);
+        StructuredLogger.LogEntry nfEntry = new StructuredLogger.LogEntry(
+                java.time.Instant.parse("2026-11-29T08:51:59Z"), Severity.INFO, "nf", null, "", "", "", nonFinite);
+        String nfJson = StructuredLogger.formatJson(nfEntry);
+        assertTrue(nfJson.contains("\"pos_inf\":\"!ERROR:json: unsupported value: +Inf\""), nfJson);
+        assertTrue(nfJson.contains("\"neg_inf\":\"!ERROR:json: unsupported value: -Inf\""), nfJson);
+        assertTrue(nfJson.contains("\"nan\":\"!ERROR:json: unsupported value: NaN\""), nfJson);
+        assertTrue(nfJson.contains("\"f_inf\":\"!ERROR:json: unsupported value: +Inf\""), nfJson);
+        assertTrue(nfJson.contains("\"f_nan\":\"!ERROR:json: unsupported value: NaN\""), nfJson);
+    }
+
+    @Test
+    void structuredLoggerNormalizesOtelValuesBeforeAndAfterReplacerAndMatchesBridgeHashes() {
+        Value<?> secretHeader = Value.of(
+                KeyValue.of("authorization", Value.of("probe-secret-1")),
+                KeyValue.of("accept", Value.of("application/json")));
+        try (O11yRecorder rec = recorder(
+                PiiMode.HASH,
+                b -> b.attrReplacer((k, v) -> "http.request.header".equals(k) && "trigger".equals(v)
+                        ? Value.of(KeyValue.of("authorization", Value.of("probe-secret-2")))
+                        : v))) {
+            Map<String, Object> direct = new LinkedHashMap<>();
+            direct.put("http.request.header", secretHeader);
+            direct.put("acme.customer_email", Value.of(EMAIL));
+            direct.put("acme.customer_age", Value.of(AGE));
+            rec.telemetry().logger().info("direct-otel-val", direct);
+
+            rec.telemetry().logger().info("replaced-otel-val", Map.of("http.request.header", "trigger"));
+
+            rec.telemetry()
+                    .loggerProvider()
+                    .get("bridge")
+                    .logRecordBuilder()
+                    .setBody("bridge-otel-val")
+                    .setAttribute(AttributeKey.valueKey("acme.customer_email"), Value.of(EMAIL))
+                    .setAttribute(AttributeKey.valueKey("acme.customer_age"), Value.of(AGE))
+                    .emit();
+            rec.forceFlush();
+
+            for (String line : rec.consoleLines()) {
+                assertFalse(line.contains("probe-secret"), line);
+                assertFalse(line.contains(EMAIL), line);
+            }
+            String directConsole = rec.consoleLines().stream()
+                    .filter(l -> l.contains("\"msg\":\"direct-otel-val\""))
+                    .findFirst()
+                    .orElseThrow();
+            assertTrue(directConsole.contains("\"accept\":\"application/json\""), directConsole);
+            assertTrue(directConsole.contains("\"acme.customer_email\":\"" + EMAIL_TOKEN + "\""), directConsole);
+            assertTrue(directConsole.contains("\"acme.customer_age\":\"" + AGE_TOKEN + "\""), directConsole);
+
+            Attributes directOtlp = exported(rec, "direct-otel-val").getAttributes();
+            Attributes bridgeOtlp = exported(rec, "bridge-otel-val").getAttributes();
+            assertEquals(EMAIL_TOKEN, directOtlp.get(EMAIL_KEY));
+            assertEquals(AGE_TOKEN, directOtlp.get(AGE_TOKEN_KEY));
+            assertEquals(bridgeOtlp.get(EMAIL_KEY), directOtlp.get(EMAIL_KEY));
+            assertEquals(bridgeOtlp.get(AGE_TOKEN_KEY), directOtlp.get(AGE_TOKEN_KEY));
+            assertEquals(
+                    Value.of(KeyValue.of("accept", Value.of("application/json"))),
+                    directOtlp.get(AttributeKey.valueKey("http.request.header")));
+
+            Attributes replacedOtlp = exported(rec, "replaced-otel-val").getAttributes();
+            assertFalse(replacedOtlp.toString().contains("probe-secret"), replacedOtlp.toString());
+            assertNull(replacedOtlp.get(AttributeKey.valueKey("http.request.header")));
+        }
+    }
+
+    @Test
+    void oversizedCompositeDoesNotDropLaterScalarsOrEventNameAndReplacerCannotAlterEventName() {
+        List<Integer> bigList = new ArrayList<>(3_000);
+        for (int i = 0; i < 3_000; i++) {
+            bigList.add(i);
+        }
+        try (O11yRecorder rec = O11yRecorder.start(b -> b.attrReplacer((k, v) -> {
+            if (Spec.EVENT_NAME_KEY.equals(k)) {
+                return null;
+            }
+            return v;
+        }))) {
+            Map<String, Object> attrs = new LinkedHashMap<>();
+            attrs.put("app.items", bigList);
+            attrs.put("app.after", "kept?");
+            attrs.put(Spec.EVENT_NAME_KEY, "caller-fake");
+            attrs.put("event", Map.of("name", "nested-fake"));
+            rec.telemetry().logger().event("app.thing.happened", attrs);
+            rec.forceFlush();
+
+            StructuredLogger.LogEntry entry = rec.entries().stream()
+                    .filter(e -> "app.thing.happened".equals(e.eventName()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("kept?", entry.attributes().get("app.after"));
+            assertEquals("app.thing.happened", entry.attributes().get(Spec.EVENT_NAME_KEY));
+
+            String console = rec.consoleLines().stream()
+                    .filter(l -> l.contains("\"msg\":\"app.thing.happened\""))
+                    .findFirst()
+                    .orElseThrow();
+            assertTrue(console.contains("\"app.after\":\"kept?\""), console);
+            assertTrue(console.contains("\"event.name\":\"app.thing.happened\""), console);
+
+            LogRecordData otlp = exported(rec, "app.thing.happened");
+            assertEquals("app.thing.happened", otlp.getEventName());
+            assertEquals("kept?", otlp.getAttributes().get(AttributeKey.stringKey("app.after")));
+            assertEquals("app.thing.happened", otlp.getAttributes().get(AttributeKey.stringKey(Spec.EVENT_NAME_KEY)));
+            assertEquals(
+                    Value.of(KeyValue.of("name", Value.of("nested-fake"))),
+                    otlp.getAttributes().get(AttributeKey.valueKey("event")));
+        }
+    }
+
+    @Test
+    void mutableScalarHoldersAndReplacerOutputsAreSnapshottedAndFrozenAcrossSinks() {
+        var callerInt = new java.util.concurrent.atomic.AtomicInteger(1);
+        var callerLong = new java.util.concurrent.atomic.AtomicLong(2L);
+        var replacerInt = new java.util.concurrent.atomic.AtomicInteger(3);
+        List<Object> sink2Seen = new ArrayList<>();
+        try (O11yRecorder rec = O11yRecorder.start(b -> b.attrReplacer((k, v) -> {
+                    if ("app.replaced_list".equals(k)) {
+                        List<Object> m = new ArrayList<>();
+                        m.add(replacerInt);
+                        return m;
+                    }
+                    return v;
+                })
+                .addExtraLogSink(e -> {
+                    assertEquals(1, e.attributes().get("app.int"));
+                    assertEquals(2L, e.attributes().get("app.long"));
+                    @SuppressWarnings("unchecked")
+                    List<Object> replaced = (List<Object>) e.attributes().get("app.replaced_list");
+                    assertThrows(UnsupportedOperationException.class, () -> replaced.add("bad"));
+                    assertEquals(List.of(3), replaced);
+                })
+                .addExtraLogSink(e -> sink2Seen.add(e.attributes())))) {
+            Map<String, Object> attrs = new LinkedHashMap<>();
+            attrs.put("app.int", callerInt);
+            attrs.put("app.long", callerLong);
+            attrs.put("app.replaced_list", "go");
+            rec.telemetry().logger().info("holders", attrs);
+            callerInt.set(99);
+            callerLong.set(99L);
+            replacerInt.set(99);
+
+            assertEquals(1, sink2Seen.size());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> seen = (Map<String, Object>) sink2Seen.get(0);
+            assertEquals(1, seen.get("app.int"));
+            assertEquals(2L, seen.get("app.long"));
+            assertEquals(List.of(3), seen.get("app.replaced_list"));
+        }
+    }
+
+    @Test
+    void nullAttributeKeysAreIgnoredWithoutThrowing() {
+        try (O11yRecorder rec = O11yRecorder.start()) {
+            Map<String, Object> withNull = new HashMap<>();
+            withNull.put(null, "ignored");
+            withNull.put("app.ok", "yes");
+            assertDoesNotThrow(() -> rec.telemetry().logger().with(withNull).info("with-null-bound", withNull));
+            assertDoesNotThrow(
+                    () -> rec.telemetry().logger().with(null, "ignored").info("with-null-pair", withNull));
+
+            StructuredLogger.LogEntry entry = rec.entries().stream()
+                    .filter(e -> "with-null-bound".equals(e.message()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("yes", entry.attributes().get("app.ok"));
+            assertFalse(entry.attributes().containsKey(null));
+        }
+    }
+
+    @Test
+    void downstreamLogProcessorReplacementDoesNotClaimDroppedAttributes() {
+        List<LogRecordData> seen = new CopyOnWriteArrayList<>();
+        LogRecordProcessor replacer = (ctx, record) -> record.setAttribute(AttributeKey.stringKey("app.k"), "v2");
+        LogRecordProcessor capturer = (ctx, record) -> seen.add(record.toLogRecordData());
+        try (O11yRecorder rec =
+                O11yRecorder.start(b -> b.addLogRecordProcessor(replacer).addLogRecordProcessor(capturer))) {
+            rec.telemetry()
+                    .loggerProvider()
+                    .get("bridge")
+                    .logRecordBuilder()
+                    .setBody("replace-only")
+                    .setAttribute(AttributeKey.stringKey("app.k"), "v1")
+                    .setAttribute(AUTH, "Bearer secret-forces-wrapper")
+                    .emit();
+            assertEquals(1, seen.size());
+            LogRecordData data = seen.get(0);
+            assertEquals("v2", data.getAttributes().get(AttributeKey.stringKey("app.k")));
+            assertEquals(1, data.getAttributes().size());
+            // Raw record had 2 attributes (app.k + dropped secret); replacing app.k must not bump total to 3.
+            assertEquals(2, data.getTotalAttributeCount());
         }
     }
 }

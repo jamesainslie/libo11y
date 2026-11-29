@@ -104,6 +104,64 @@ public sealed class OtlpConfigurationTests
     }
 
     [Theory]
+    [InlineData(null, "wirespanvalue", "wirelogvalue")]
+    [InlineData("8", "wirespan", "wirelogv")]
+    public void AttributeLimits_UseTheSelectedEnvironment(string? limit, string expectedSpan, string expectedLog)
+    {
+        const string spanVariable = "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT";
+        const string logVariable = "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT";
+        const string spanValue = "wirespanvalue";
+        const string logValue = "wirelogvalue";
+        const string service = "otlp-attribute-limits";
+        string? originalSpan = System.Environment.GetEnvironmentVariable(spanVariable);
+        string? originalLog = System.Environment.GetEnvironmentVariable(logVariable);
+        try
+        {
+            System.Environment.SetEnvironmentVariable(spanVariable, "1");
+            System.Environment.SetEnvironmentVariable(logVariable, "1");
+            using var receiver = new OtlpHttpReceiver();
+            var env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_METRICS_EXPORTER"] = "none",
+                [spanVariable.ToLowerInvariant()] = "2",
+            };
+            if (limit is not null)
+            {
+                env[spanVariable] = limit;
+                env[logVariable] = limit;
+            }
+            using var telemetry = O11y.Init(OtlpOptions(service, env));
+            using var source = new ActivitySource(service);
+            using (var span = source.StartActivity("attribute-limit"))
+            {
+                Assert.NotNull(span);
+                span.SetTag("test.attribute", spanValue);
+                telemetry.Log(LogLevel.Information, "test attribute limit", new Dictionary<string, object?>
+                {
+                    ["test.attribute"] = logValue,
+                });
+            }
+
+            Assert.True(telemetry.Shutdown().IsOk);
+            string spanWire = Encoding.Latin1.GetString(Assert.Single(receiver.TraceRequests).Body);
+            string logWire = Encoding.Latin1.GetString(Assert.Single(receiver.LogRequests).Body);
+            Assert.Contains(expectedSpan, spanWire);
+            Assert.Contains(expectedLog, logWire);
+            if (limit is not null)
+            {
+                Assert.DoesNotContain(spanValue, spanWire);
+                Assert.DoesNotContain(logValue, logWire);
+            }
+        }
+        finally
+        {
+            System.Environment.SetEnvironmentVariable(spanVariable, originalSpan);
+            System.Environment.SetEnvironmentVariable(logVariable, originalLog);
+        }
+    }
+
+    [Theory]
     [InlineData("http/protobuf", false, null)]
     [InlineData("http/protobuf", true, null)]
     [InlineData("grpc", true, null)]
@@ -391,14 +449,53 @@ public sealed class OtlpConfigurationTests
         }
     }
 
+    [Theory]
+    [InlineData(null, "base2_exponential_bucket_histogram", 9)]
+    [InlineData("base2_exponential_bucket_histogram", "explicit_bucket_histogram", 10)]
+    public void HistogramAggregation_UsesTheSelectedEnvironment(string? aggregation, string ambientAggregation, int expectedField)
+    {
+        const string variable = "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION";
+        const string service = "otlp-histogram-aggregation";
+        const string instrument = "test.histogram";
+        string? original = System.Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            System.Environment.SetEnvironmentVariable(variable, ambientAggregation);
+            using var receiver = new OtlpHttpReceiver();
+            var env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_TRACES_EXPORTER"] = "none",
+                ["OTEL_LOGS_EXPORTER"] = "none",
+            };
+            if (aggregation is not null) env[variable] = aggregation;
+            using var telemetry = O11y.Init(OtlpOptions(service, env));
+            using var meter = new Meter(service);
+            meter.CreateHistogram<double>(instrument).Record(1.5);
+            Assert.True(telemetry.ForceFlush());
+
+            byte[] request = Assert.Single(receiver.MetricRequests).Body;
+            var metric = Assert.Single(ReadMetricMessages(request), message =>
+                Encoding.UTF8.GetString(ReadMessages(message, 1).Single()) == instrument);
+            Assert.Single(ReadMessages(metric, expectedField));
+        }
+        finally
+        {
+            System.Environment.SetEnvironmentVariable(variable, original);
+        }
+    }
+
     private static Dictionary<string, long> ReadSumTemporalities(byte[] request) =>
-        // ExportMetricsServiceRequest.resource_metrics -> ResourceMetrics.scope_metrics -> ScopeMetrics.metrics
-        ReadMessages(request, 1).SelectMany(resource => ReadMessages(resource, 2))
-            .SelectMany(scope => ReadMessages(scope, 2))
+        ReadMetricMessages(request)
             .SelectMany(metric => ReadMessages(metric, 7).Select(sum => (
                 Name: Encoding.UTF8.GetString(ReadMessages(metric, 1).Single()),
                 Temporality: ReadFields(sum).Single(field => field.Tag == (2 << 3)).Varint)))
             .ToDictionary(sum => sum.Name, sum => sum.Temporality, StringComparer.Ordinal);
+
+    private static IEnumerable<byte[]> ReadMetricMessages(byte[] request) =>
+        // ExportMetricsServiceRequest.resource_metrics -> ResourceMetrics.scope_metrics -> ScopeMetrics.metrics
+        ReadMessages(request, 1).SelectMany(resource => ReadMessages(resource, 2))
+            .SelectMany(scope => ReadMessages(scope, 2));
 
     private static IEnumerable<byte[]> ReadMessages(byte[] message, int fieldNumber) =>
         ReadFields(message).Where(field => field.Tag == ((fieldNumber << 3) | 2)).Select(field => field.Bytes!);

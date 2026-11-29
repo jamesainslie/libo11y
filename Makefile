@@ -275,9 +275,14 @@ ruby-release-check:
 # changelog, the jars with sources and javadoc in a Maven repository layout,
 # and a throwaway consumer that resolves them from that layout, exports all
 # three signals to an in-process OTLP/HTTP receiver and runs the CLI.
-# Needs JDK 21 and Maven 3.9.
+# Needs JDK 21 (defaults to java/mvnw, which pins Maven 3.10.2 by SHA-256;
+# Maven 3.9 is the minimum when overriding JAVA_RELEASE_MVN).
 java-release-check:
 	scripts/java-release-check.sh $(JAVA_RELEASE_VERSION)
+
+# Test java-release-check.sh staged-artifact verification against fixture trees.
+java-release-check-test:
+	scripts/java-release-check_test.sh
 
 # Test java-central-publish.sh against a fake curl.
 java-central-publish-test:
@@ -588,6 +593,10 @@ dotnet-check:
 	cd agents/examples/dotnet && dotnet test Examples.csproj --configuration Release -maxcpucount:$(DOTNET_MAXCPU) --disable-build-servers
 	scripts/dotnet-hygiene.sh dotnet/src
 
+# Maven command for the Java reactor (java/mvnw pins Maven 3.10.2 by SHA-256;
+# Maven 3.9 is the minimum when overriding JAVA_MVN).
+JAVA_MVN ?= ./mvnw
+
 # Java Maven reactor (java/): compile on Java 21 with -Xlint:all minus the try
 # category (and processing in the Spring Boot starter), Error Prone, NullAway
 # on main code, and -Werror, under the Maven Enforcer rules, after a Spotless
@@ -595,8 +604,8 @@ dotnet-check:
 # conformance, Micrometer, Spring Boot, CLI, and OTLP wire suites; run the CLI
 # from the built classes against a valid registry; then the hygiene gate and
 # its test.
-java-check: java-hygiene-test
-	cd java && mvn -B test dependency:build-classpath -Dmdep.includeScope=runtime -Dmdep.outputFile=target/runtime-classpath.txt
+java-check: java-hygiene-test java-release-check-test
+	cd java && $(JAVA_MVN) -B test dependency:build-classpath -Dmdep.includeScope=runtime -Dmdep.outputFile=target/runtime-classpath.txt
 	@out="$$(java -cp "java/libo11y-cli/target/classes:$$(cat java/libo11y-cli/target/runtime-classpath.txt)" ing.o11y.libo11y.cli.Main registry check conformance/appregistry/valid.yaml)" || { echo "java-check: the CLI rejected conformance/appregistry/valid.yaml" >&2; exit 1; }; \
 	case "$$out" in "conformance/appregistry/valid.yaml: ok ("*) echo "$$out" ;; *) echo "java-check: unexpected CLI output: $$out" >&2; exit 1 ;; esac
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
@@ -608,7 +617,7 @@ java-check: java-hygiene-test
 # Rewrite the Java sources in the palantir-java-format style that
 # java-check enforces through Spotless.
 java-format:
-	cd java && mvn -B spotless:apply
+	cd java && $(JAVA_MVN) -B spotless:apply
 
 # Test java-hygiene.sh against fixture trees.
 java-hygiene-test:

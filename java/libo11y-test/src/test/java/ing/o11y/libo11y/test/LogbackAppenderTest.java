@@ -160,6 +160,29 @@ class LogbackAppenderTest {
         assertSame(console, root.getAppender(TEST_CONSOLE));
     }
 
+    @Test
+    void appenderCarriesEventTimestampIntoConsoleAndOtlp() {
+        try (O11yRecorder rec = O11yRecorder.start();
+                O11yLogbackAppender appender = O11yLogbackAppender.install(rec.telemetry())) {
+            java.time.Instant past = java.time.Instant.parse("2024-05-06T07:08:09.123456789Z");
+            ch.qos.logback.classic.spi.LoggingEvent event = new ch.qos.logback.classic.spi.LoggingEvent(
+                    Logger.FQCN, root, ch.qos.logback.classic.Level.INFO, "from-async", null, null);
+            event.setInstant(past);
+            appender.doAppend(event);
+            rec.forceFlush();
+
+            StructuredLogger.LogEntry entry = withMessage(rec, "from-async").get(0);
+            assertEquals(past, entry.timestamp());
+            io.opentelemetry.sdk.logs.data.LogRecordData otlp = rec.logs().stream()
+                    .filter(r -> r.getBodyValue() != null
+                            && "from-async".equals(r.getBodyValue().asString()))
+                    .findFirst()
+                    .orElseThrow();
+            long wantNanos = past.getEpochSecond() * 1_000_000_000L + past.getNano();
+            assertEquals(wantNanos, otlp.getTimestampEpochNanos());
+        }
+    }
+
     record Customer(
             String id, @Redact.O11yRedact(Redact.Mode.MASK) String cardNumber) {}
 
@@ -174,6 +197,65 @@ class LogbackAppenderTest {
                     .orElseThrow();
             assertFalse(entry.message().contains("4111111111114242"), entry.message());
             assertTrue(entry.message().contains("cardNumber=XXXXXXXXXXXXXXXX"), entry.message());
+        }
+    }
+
+    static final class ProtectedException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        @Redact.O11yRedact
+        final String token;
+
+        ProtectedException(String token) {
+            super("failed with token " + token);
+            this.token = token;
+        }
+    }
+
+    @Test
+    void protectedThrowablesCausesSuppressedAndOpaqueProxiesDoNotLeakThroughLogback() {
+        try (O11yRecorder rec = O11yRecorder.start();
+                O11yLogbackAppender appender = O11yLogbackAppender.install(rec.telemetry())) {
+            // 1. Direct protected throwable
+            LoggerFactory.getLogger("demo").error("direct-fail", new ProtectedException("raw-direct-secret"));
+            // 2. Clean wrapper with protected cause
+            LoggerFactory.getLogger("demo")
+                    .error("cause-fail", new RuntimeException("outer", new ProtectedException("raw-cause-secret")));
+            // 3. Clean wrapper with protected suppressed exception
+            RuntimeException withSuppressed = new RuntimeException("outer-sup");
+            withSuppressed.addSuppressed(new ProtectedException("raw-suppressed-secret"));
+            LoggerFactory.getLogger("demo").error("suppressed-fail", withSuppressed);
+            // 4. Deserialized LoggingEventVO (ThrowableProxyVO without an underlying Throwable)
+            ch.qos.logback.classic.spi.LoggingEvent rawOpaque = new ch.qos.logback.classic.spi.LoggingEvent(
+                    Logger.FQCN,
+                    root,
+                    ch.qos.logback.classic.Level.ERROR,
+                    "opaque-fail",
+                    new ProtectedException("raw-opaque-secret"),
+                    null);
+            ILoggingEvent opaqueEvent = ch.qos.logback.classic.spi.LoggingEventVO.build(rawOpaque);
+            appender.doAppend(opaqueEvent);
+            rec.forceFlush();
+
+            for (String line : rec.consoleLines()) {
+                assertFalse(line.contains("raw-direct-secret"), line);
+                assertFalse(line.contains("raw-cause-secret"), line);
+                assertFalse(line.contains("raw-suppressed-secret"), line);
+                assertFalse(line.contains("raw-opaque-secret"), line);
+            }
+            for (String msg : List.of("direct-fail", "cause-fail", "suppressed-fail", "opaque-fail")) {
+                StructuredLogger.LogEntry entry = withMessage(rec, msg).get(0);
+                assertNotNull(entry.attributes().get("exception.type"), msg);
+                assertNotNull(entry.attributes().get("error.type"), msg);
+                assertEquals(Redact.REDACTED, entry.attributes().get("exception.message"), msg);
+                assertNull(entry.attributes().get("exception.stacktrace"), msg);
+            }
+            assertEquals(
+                    ProtectedException.class.getName(),
+                    withMessage(rec, "direct-fail").get(0).attributes().get("exception.type"));
+            assertEquals(
+                    ProtectedException.class.getName(),
+                    withMessage(rec, "opaque-fail").get(0).attributes().get("exception.type"));
         }
     }
 }

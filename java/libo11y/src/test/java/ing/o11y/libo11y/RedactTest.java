@@ -772,6 +772,274 @@ class RedactTest {
         assertEquals("Person alice", Redact.scrub(new Person()));
     }
 
+    static final class SecretNumber extends Number {
+        private static final long serialVersionUID = 1L;
+
+        @O11yRedact
+        final String token;
+
+        SecretNumber(String token) {
+            this.token = token;
+        }
+
+        @Override
+        public int intValue() {
+            return 1;
+        }
+
+        @Override
+        public long longValue() {
+            return 1L;
+        }
+
+        @Override
+        public float floatValue() {
+            return 1.0f;
+        }
+
+        @Override
+        public double doubleValue() {
+            return 1.0;
+        }
+
+        @Override
+        public String toString() {
+            return "SecretNumber(" + token + ")";
+        }
+    }
+
+    enum SecretFieldEnum {
+        TOKEN("raw-enum-tok-1");
+
+        @O11yRedact
+        final String secret;
+
+        SecretFieldEnum(String secret) {
+            this.secret = secret;
+        }
+
+        @Override
+        public String toString() {
+            return "SecretFieldEnum(" + secret + ")";
+        }
+    }
+
+    enum BodySecretEnum {
+        LEAK {
+            @O11yRedact
+            final String secret = "raw-enum-tok-2";
+
+            @Override
+            public String toString() {
+                return "BodySecretEnum(" + secret + ")";
+            }
+        }
+    }
+
+    // Testing capture-time redaction of a subclass of java.util.Date.
+    @SuppressWarnings("JavaUtilDate")
+    static final class SecretDate extends java.util.Date {
+        private static final long serialVersionUID = 1L;
+
+        @O11yRedact
+        final String token;
+
+        SecretDate(String token) {
+            super(0L);
+            this.token = token;
+        }
+
+        @Override
+        public String toString() {
+            return "SecretDate(" + token + ")";
+        }
+    }
+
+    static final class CustomEvent extends EventObject {
+        private static final long serialVersionUID = 1L;
+
+        CustomEvent(Object source) {
+            super(source);
+        }
+    }
+
+    static final class PlatformFieldHolder {
+        final java.lang.Record rec;
+        final EventObject event;
+        final java.util.Properties props;
+        final Number number;
+        final java.util.Date date;
+
+        PlatformFieldHolder(
+                java.lang.Record rec,
+                EventObject event,
+                java.util.Properties props,
+                Number number,
+                java.util.Date date) {
+            this.rec = rec;
+            this.event = event;
+            this.props = props;
+            this.number = number;
+            this.date = date;
+        }
+
+        @Override
+        public String toString() {
+            return "PlatformFieldHolder(" + rec + "," + event + "," + props + "," + number + "," + date + ")";
+        }
+    }
+
+    // Testing capture-time redaction of a java.util.Date field holding a plain or subclassed Date.
+    @SuppressWarnings("JavaUtilDate")
+    @Test
+    void subclassesOfPlatformTypesAndProtectedEnumsFailClosed() {
+        SecretNumber num = new SecretNumber("raw-num-tok");
+        assertEquals(Map.of("token", Redact.REDACTED), Redact.scrub(num));
+
+        assertEquals(Map.of("secret", Redact.REDACTED), Redact.scrub(SecretFieldEnum.TOKEN));
+        assertEquals(Map.of("secret", Redact.REDACTED), Redact.scrub(BodySecretEnum.LEAK));
+
+        assertEquals(Redact.REDACTED, Redact.scrub(new SecretDate("raw-date-tok")));
+        assertEquals(Redact.REDACTED, Redact.scrub(new CustomEvent(new Card("4111", "raw-ev-tok", "9", 1))));
+
+        java.util.Properties props = new java.util.Properties();
+        props.put("card", new Card("4111", "raw-prop-tok", "9", 1));
+        PlatformFieldHolder holder = new PlatformFieldHolder(
+                new Card("4111", "raw-rec-tok", "9", 1),
+                new EventObject(new Card("4111", "raw-evobj-tok", "9", 1)),
+                props,
+                num,
+                new SecretDate("raw-date-tok-2"));
+        Object scrubbed = Redact.scrub(holder);
+        String text = String.valueOf(scrubbed);
+        assertFalse(text.contains("raw-num-tok"), text);
+        assertFalse(text.contains("raw-rec-tok"), text);
+        assertFalse(text.contains("raw-evobj-tok"), text);
+        assertFalse(text.contains("raw-prop-tok"), text);
+        assertFalse(text.contains("raw-date-tok"), text);
+        assertEquals(Redact.REDACTED, asMap(scrubbed).get("event"));
+        assertEquals(Redact.REDACTED, asMap(scrubbed).get("date"));
+        assertEquals(Map.of("token", Redact.REDACTED), asMap(scrubbed).get("number"));
+
+        // Plain JDK instances inside open fields still render their values.
+        java.util.Date plainDate = new java.util.Date(0L);
+        PlatformFieldHolder cleanHolder = new PlatformFieldHolder(
+                new Card("4111", "cvv", "9", 1), new EventObject("ok"), new java.util.Properties(), 42, plainDate);
+        assertEquals(42, asMap(Redact.scrub(cleanHolder)).get("number"));
+        assertEquals(plainDate.toString(), asMap(Redact.scrub(cleanHolder)).get("date"));
+    }
+
+    @Test
+    void structuredLoggerBoundsDagExpansionDuringCaptureScrub() {
+        // 22 levels of shared pairs would expand to >4 million nodes without a capture-time budget.
+        Object node = "leaf";
+        for (int i = 0; i < 22; i++) {
+            node = List.of(node, node);
+        }
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        Telemetry t = O11y.init(O11yOptions.builder()
+                .hermetic()
+                .serviceName("dag-test")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleOutput(console)
+                .runtimeMetrics(false)
+                .build());
+        try {
+            long startNanos = System.nanoTime();
+            t.logger().info("dag", Map.of("app.dag", node));
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            assertTrue(elapsedMs < 2_000, "DAG logging took too long: " + elapsedMs + " ms");
+            String out = console.toString(StandardCharsets.UTF_8);
+            assertTrue(out.length() < 64_000, "DAG output should be bounded, was " + out.length() + " chars");
+        } finally {
+            t.shutdown();
+        }
+    }
+
+    @Test
+    void boundedScrubCapsFlatMapsAtomicArraysAndNestedMaskedWrappers() {
+        // Custom map counting entrySet iterations to prove protectMap stops at the budget.
+        int[] visited = {0};
+        Map<String, Object> hugeMap = new java.util.AbstractMap<>() {
+            @Override
+            public java.util.Set<Entry<String, Object>> entrySet() {
+                return new java.util.AbstractSet<>() {
+                    @Override
+                    public java.util.Iterator<Entry<String, Object>> iterator() {
+                        return new java.util.Iterator<>() {
+                            int i;
+
+                            @Override
+                            public boolean hasNext() {
+                                return i < 5_000;
+                            }
+
+                            @Override
+                            public Entry<String, Object> next() {
+                                visited[0]++;
+                                return Map.entry("k" + i, i++);
+                            }
+                        };
+                    }
+
+                    @Override
+                    public int size() {
+                        return 5_000;
+                    }
+                };
+            }
+        };
+
+        Map<String, Object> plainOut = asMap(Redact.scrubBounded(hugeMap, new Redact.Budget(16)));
+        assertTrue(plainOut.size() <= 16, "plain map size " + plainOut.size());
+        assertTrue(visited[0] <= 17, "plain map visited " + visited[0]);
+
+        visited[0] = 0;
+        Map<String, Object> maskedOut = asMap(Redact.scrubBounded(Masked.of(hugeMap), new Redact.Budget(16)));
+        assertTrue(maskedOut.size() <= 16, "masked map size " + maskedOut.size());
+        assertTrue(visited[0] <= 17, "masked map visited " + visited[0]);
+
+        // Atomic arrays respect budget without copying every element.
+        var intArr = new java.util.concurrent.atomic.AtomicIntegerArray(4_000);
+        var longArr = new java.util.concurrent.atomic.AtomicLongArray(4_000);
+        var refArr = new java.util.concurrent.atomic.AtomicReferenceArray<Object>(4_000);
+        for (int i = 0; i < 4_000; i++) {
+            intArr.set(i, i);
+            longArr.set(i, i);
+            refArr.set(i, "v" + i);
+        }
+        assertTrue(((List<?>) Redact.scrubBounded(intArr, new Redact.Budget(16))).size() <= 16);
+        assertTrue(((List<?>) Redact.scrubBounded(longArr, new Redact.Budget(16))).size() <= 16);
+        assertTrue(((List<?>) Redact.scrubBounded(refArr, new Redact.Budget(16))).size() <= 16);
+
+        // Deeply nested Masked wrappers spend depth and fail closed past MAX_DEPTH.
+        Object deep = "inner-secret";
+        for (int i = 0; i < 50; i++) {
+            deep = Masked.of(deep);
+        }
+        assertEquals(Redact.REDACTED, Redact.scrub(deep));
+        assertEquals(Redact.REDACTED, deep.toString());
+
+        // AtomicInteger and AtomicLong snapshot to immutable numeric values.
+        var ai = new java.util.concurrent.atomic.AtomicInteger(7);
+        var al = new java.util.concurrent.atomic.AtomicLong(9L);
+        Object scrubbedInt = Redact.scrub(ai);
+        Object scrubbedLong = Redact.scrub(al);
+        ai.set(99);
+        al.set(99L);
+        assertEquals(7, scrubbedInt);
+        assertEquals(9L, scrubbedLong);
+        assertEquals("XX", Redact.scrub(Masked.of(new java.util.concurrent.atomic.AtomicInteger(42))));
+
+        // OpenTelemetry Value trees unwrap through their public API.
+        io.opentelemetry.api.common.Value<?> otelMap = io.opentelemetry.api.common.Value.of(
+                io.opentelemetry.api.common.KeyValue.of("authorization", io.opentelemetry.api.common.Value.of("tok")),
+                io.opentelemetry.api.common.KeyValue.of("n", io.opentelemetry.api.common.Value.of(3L)));
+        assertEquals(Map.of("authorization", "tok", "n", 3L), Redact.scrub(otelMap));
+        assertEquals("XXX", Redact.scrub(Masked.of(io.opentelemetry.api.common.Value.of("abc"))));
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<String, Object> asMap(Object v) {
         return (Map<String, Object>) assertInstanceOf(Map.class, v);

@@ -243,25 +243,38 @@ public final class SensitivityPolicy implements SensitivityClassifier {
 
     /**
      * Classifies a structured-log attribute map, walking nested Maps/Collections on dotted keys
-     * with cycle detection, depth cap (16), and node budget (2048).
+     * with cycle detection, depth cap (16), and a fresh node budget (2048) per top-level composite
+     * attribute, leaving top-level scalars free (matching Go's {@code logredact.go}).
      */
     public Map<String, Object> classifyLogMap(Map<String, Object> raw, boolean countViolation) {
         if (raw == null || raw.isEmpty()) {
             return Map.of();
         }
-        LogWalk walk = new LogWalk();
         Map<String, Object> out = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : raw.entrySet()) {
             String k = entry.getKey();
             if (k == null || k.isEmpty()) {
                 continue;
             }
-            Object v = classifyLogValue(k, entry.getValue(), 0, walk, countViolation);
+            Object rawVal = entry.getValue();
+            Object v;
+            if (isComposite(rawVal)) {
+                v = classifyLogValue(k, rawVal, 0, new LogWalk(), countViolation);
+            } else {
+                Decision d = classifyScalar(k, rawVal, Spec.Signal.LOGS, countViolation);
+                v = d.drop() ? DROPPED_SENTINEL : d.value();
+            }
             if (v != DROPPED_SENTINEL) {
                 out.put(k, v);
             }
         }
         return out;
+    }
+
+    private static boolean isComposite(@Nullable Object value) {
+        return value instanceof Map<?, ?>
+                || value instanceof Collection<?>
+                || (value != null && value.getClass().isArray() && !(value instanceof byte[]));
     }
 
     private static final Object DROPPED_SENTINEL = new Object();
@@ -300,6 +313,9 @@ public final class SensitivityPolicy implements SensitivityClassifier {
             return null;
         }
         if (value instanceof Map<?, ?> map) {
+            if (map.isEmpty()) {
+                return Map.of();
+            }
             if (!walk.active.add(map)) {
                 return DROPPED_SENTINEL;
             }
@@ -313,7 +329,8 @@ public final class SensitivityPolicy implements SensitivityClassifier {
                         nested.put(childKey, cv);
                     }
                 }
-                return nested;
+                // Drop a non-empty map that classification emptied, matching Go's logredact.go.
+                return nested.isEmpty() ? DROPPED_SENTINEL : nested;
             } finally {
                 walk.active.remove(map);
             }
@@ -340,13 +357,16 @@ public final class SensitivityPolicy implements SensitivityClassifier {
         }
         try {
             List<Object> nested = new ArrayList<>();
+            boolean hadElements = false;
             for (Object el : elements) {
+                hadElements = true;
                 Object cv = classifyLogValue(dottedKey, el, depth + 1, walk, countViolation);
                 if (cv != DROPPED_SENTINEL) {
                     nested.add(cv);
                 }
             }
-            return nested;
+            // Keep a sequence that was empty to begin with; drop one classification emptied.
+            return hadElements && nested.isEmpty() ? DROPPED_SENTINEL : nested;
         } finally {
             walk.active.remove(identity);
         }
