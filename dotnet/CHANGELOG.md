@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `Telemetry.CreateMeter` returns a native `System.Diagnostics.Metrics.Meter`. Use the returned meter directly where code previously accessed `RawMeter`.
+- `Detached.StartLinked` returns a disposable `Detached.LinkedScope`. Keep the scope in the `using` declaration and access the optional span through `scope.Activity`.
 
 ### Fixed
 
@@ -31,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Close injected exporters, readers, and processors when initialization fails or disables the SDK. A rejected global setup leaves components already owned by the active setup with that owner.
 - Register each injected processor instance once.
 - Write detached carriers as Go-compatible query text, enforce the 32 KiB limit during capture, and keep reading JSON stored by .NET 0.1.0.
+- Start detached jobs in a new trace with a link to the captured origin. Merge carrier baggage into the worker's baggage for the job and restore the worker's context on disposal, even when the source creates no span.
 
 ## [0.1.0] - 2026-11-28
 

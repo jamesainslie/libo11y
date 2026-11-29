@@ -945,9 +945,9 @@ public sealed class CoreTests : IDisposable
 
         using (var job = Detached.StartLinked(restored, "job.run", src, rec.Telemetry))
         {
-            Assert.NotNull(job);
+            var activity = Assert.IsType<Activity>(job.Activity);
             Assert.Equal("acme", Baggage.Current.GetBaggage("tenant"));
-            Assert.Contains(job!.Links, l => l.Context.TraceId == originTraceId);
+            Assert.Contains(activity.Links, l => l.Context.TraceId == originTraceId);
         }
 
         Assert.Contains("TRACEPARENT", childEnv.Keys);
