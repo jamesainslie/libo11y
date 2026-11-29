@@ -819,5 +819,103 @@ RSpec.describe "What reaches the wire and the SDK" do
         receiver.stop
       end
     end
+
+    it "exports deep native log bodies and metric hashes within protobuf limits, aligns float view bounds, and keeps mixed-type scopes distinct" do
+      require "bigdecimal"
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      errors = []
+      previous_handler = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      begin
+        boundary = (2**53) + 3
+        explicit_agg = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [boundary])
+        exp_agg = OpenTelemetry::SDK::Metrics::Aggregation::ExponentialBucketHistogram.new(zero_threshold: BigDecimal(boundary.to_s))
+
+        tel = Libo11y.init(
+          service_name: "wire-r18",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          histogram_buckets: { "unsorted_h" => [10, 1, 5] },
+          views: [
+            { name: "explicit_view_h", aggregation: explicit_agg },
+            { name: "exp_view_h", aggregation: exp_agg }
+          ],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
+        )
+        begin
+          # Deep 50-level array log body and 32-level hash metric attribute must not drop OTLP batches.
+          deep_arr = "leaf"
+          50.times { deep_arr = [deep_arr] }
+          deep_hash = "leaf"
+          32.times { deep_hash = { "k" => deep_hash } }
+
+          raw_logger = tel.logger_provider.logger(name: "raw")
+          raw_logger.on_emit(body: "ordinary")
+          raw_logger.on_emit(body: deep_arr)
+          raw_logger.on_emit(body: deep_hash)
+
+          tel.meter("m").create_counter("c_deep_hash").add(1, attributes: { "h" => deep_hash })
+          tel.meter("m").create_histogram("explicit_view_h").record((2**53) + 4)
+          tel.meter("m").create_histogram("exp_view_h").record((2**53) + 4)
+          tel.meter("m").create_histogram("unsorted_h").record(3)
+
+          # Invalid advisory boundaries on create_histogram do not raise into app code.
+          expect { tel.meter("m").create_histogram("bad_adv", explicit_bucket_boundaries: [10, 1, Float::INFINITY]) }.not_to raise_error
+
+          # Mixed-type scope attribute arrays stay distinct from all-string arrays.
+          tel.tracer("mix", version: "1.0", attributes: { "tag" => [1, "1"] }).in_span("s1") { nil }
+          tel.tracer("mix", version: "1.0", attributes: { "tag" => %w[1 1] }).in_span("s2") { nil }
+          tel.meter("mix", version: "1.0", attributes: { "tag" => [1, "1"] }).create_counter("mc").add(1)
+          tel.meter("mix", version: "1.0", attributes: { "tag" => %w[1 1] }).create_counter("mc").add(2)
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(errors.select { |msg| msg.include?("Exceeded maximum depth") }).to be_empty
+        expect(errors.any? { |msg| msg.include?("ignoring invalid explicit_bucket_boundaries") }).to be(true)
+
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.length).to eq(3)
+
+        mix_span_scopes = receiver.trace_requests.flat_map(&:resource_spans).flat_map(&:scope_spans).select { |ss| ss.scope.name == "mix" }
+        expect(mix_span_scopes.length).to eq(2)
+
+        metrics = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).flat_map(&:metrics)
+        expect(metrics.map(&:name)).to include("c_deep_hash", "explicit_view_h", "exp_view_h", "unsorted_h")
+
+        explicit_dp = metrics.find { |m| m.name == "explicit_view_h" }.histogram.data_points.first
+        expect(explicit_dp.bucket_counts.to_a).to eq([1, 0])
+
+        exp_dp = metrics.find { |m| m.name == "exp_view_h" }.exponential_histogram.data_points.first
+        expect(exp_dp.zero_count).to eq(1)
+
+        unsorted_dp = metrics.find { |m| m.name == "unsorted_h" }.histogram.data_points.first
+        expect(unsorted_dp.explicit_bounds.to_a).to eq([1.0, 5.0, 10.0])
+
+        mix_metric_scopes = receiver.metric_requests.first.resource_metrics.flat_map(&:scope_metrics)
+                                    .select { |sm| sm.scope.name == "mix" }
+        expect(mix_metric_scopes.length).to eq(2)
+        expect(mix_metric_scopes.map { |sm| sm.metrics.first.sum.data_points.first.as_int }).to contain_exactly(1, 2)
+
+        # Collapsed float bounds fold the collapsed interval into the inclusive lower bucket.
+        collapsed_dp = OpenTelemetry::SDK::Metrics::Aggregation::HistogramDataPoint.new(
+          {}, 0, 1, 6, 30, [1, 2, 3], [2**63, (2**63) + 1], 0, [], 1, 10
+        )
+        sanitized_dp = Libo11y::Internal::Bridges::Sanitize.sanitize_data_point(collapsed_dp)
+        expect(sanitized_dp.explicit_bounds).to eq([(2**63).to_f])
+        expect(sanitized_dp.bucket_counts).to eq([3, 3])
+      ensure
+        OpenTelemetry.error_handler = previous_handler
+        receiver.stop
+      end
+    end
   end
 end

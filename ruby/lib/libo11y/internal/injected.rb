@@ -37,6 +37,18 @@ module Libo11y
         @mutex.synchronize { @handed[signal] = true }
       end
 
+      # Releases ownership entries held by this handle for one signal once its
+      # shutdown thread has finished.
+      def release_signal(signal)
+        Bridges::Ownership.release_parts(@parts.fetch(signal), self)
+      end
+
+      # Releases ownership entries held by this handle for one part once its
+      # discard thread has finished.
+      def release_part(part)
+        Bridges::Ownership.release_parts([part], self)
+      end
+
       # Releases ownership entries held by this handle after shutdown or abandon.
       def release_all!
         Bridges::Ownership.release_parts(@parts.values.flatten, self)
@@ -66,7 +78,11 @@ module Libo11y
       # others, so a part that blocks holds up none of them.
       def discards
         @parts.keys.flat_map { |signal| unclaimed(signal) }.map do |part|
-          -> { Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: 0) : part.shutdown }
+          lambda do
+            Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: 0) : part.shutdown
+          ensure
+            release_part(part)
+          end
         end
       end
 

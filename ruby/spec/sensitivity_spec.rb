@@ -944,6 +944,27 @@ RSpec.describe "Sensitivity classification on every signal" do
       )
       sanitized = Libo11y::Internal::Bridges::Sanitize.sanitize_exemplars([ex]).first.first
       expect(sanitized.filtered_attributes).to eq("ids" => ["1", (1 << 70).to_s], "mixed" => [1, "x"])
+
+      # Redact.render stays within MAX_NODES even at MAX_DEPTH.
+      wide_leaf = Array.new(5_000, "x")
+      nested_at_cutoff = wide_leaf
+      Libo11y::Redact::MAX_DEPTH.times { nested_at_cutoff = [nested_at_cutoff] }
+      rendered = Libo11y::Redact.render(nested_at_cutoff)
+      leaf = rendered
+      Libo11y::Redact::MAX_DEPTH.times { leaf = leaf.first }
+      expect(leaf.length).to be <= Libo11y::Redact::MAX_NODES
+
+      # OtelSafe shares one 2048-node budget across the whole 16x16x100 graph and cuts top-level cycles in attr_map.
+      shared_leaf = Array.new(100, "x")
+      layer1 = Array.new(16, shared_leaf)
+      fanout = Array.new(16, layer1)
+      scrubbed_fanout = Libo11y::Internal::OtelSafe.flat_value(fanout, snapshot: true)
+      total_leaves = scrubbed_fanout.flatten.length
+      expect(total_leaves).to be <= Libo11y::Internal::PII::MAX_COMPOSITE_NODES
+
+      cyclic_map = { "x" => 1 }
+      cyclic_map["self"] = cyclic_map
+      expect(Libo11y::Internal::OtelSafe.attr_map(cyclic_map)).to eq("x" => 1)
     end
   end
 end

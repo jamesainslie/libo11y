@@ -227,10 +227,13 @@ module Libo11y
         steps << -> { provider.shutdown(timeout: left.call) }
         # What the options injected and no provider took, as under OTEL_SDK_DISABLED.
         steps << -> { @injected.stop_unused(signal, timeout: left.call) }
-        every(steps)
+        begin
+          every(steps)
+        ensure
+          @injected.release_signal(signal)
+        end
       end
       report_dropped(errors, deadline)
-      @injected.release_all!
       @on_global_shutdown&.call if @is_global
       ShutdownReport.new(traces_error: errors[:traces], metrics_error: errors[:metrics], logs_error: errors[:logs])
     end
@@ -387,7 +390,13 @@ module Libo11y
       # must not hold up the error the caller is about to get. Then it
       # frees the global claim.
       def abandon(built, injected, is_global)
-        stops = built.map { |provider| -> { provider.shutdown(timeout: 1.0) } }
+        stops = built.map do |provider|
+          lambda do
+            provider.shutdown(timeout: 1.0)
+          ensure
+            release_provider_signal(provider, injected)
+          end
+        end
         stops.concat(injected.discards)
         threads = stops.map do |stop|
           Thread.new do
@@ -397,9 +406,20 @@ module Libo11y
           end
         end
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + FAILED_START_CLEANUP
-        threads.each { |thread| thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }
-        injected.release_all!
+        all_done = threads.all? { |thread| thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }
+        injected.release_all! if all_done
         reset_global! if is_global
+      end
+
+      def release_provider_signal(provider, injected)
+        case provider
+        when Internal::Bridges::PolicyTracerProvider, Internal::Bridges::NoopTracerProvider
+          injected.release_signal(:traces)
+        when OpenTelemetry::SDK::Metrics::MeterProvider
+          injected.release_signal(:metrics)
+        when Internal::Bridges::QuietLoggerProvider
+          injected.release_signal(:logs)
+        end
       end
 
       def reset_global!

@@ -1254,6 +1254,198 @@ RSpec.describe "Telemetry lifecycle" do
       expect(transient_exporter.shutdowns).to eq(1)
     end
 
+    it "handles MetricStore acceptance, Struct/Set stores, exporter flush errors, prepended flush, and blocked shutdown" do
+      # 1. Gemspec pins opentelemetry-exporter-otlp-common >= 0.4.0, < 0.5.
+      gemspec = Gem::Specification.load(File.expand_path("../libo11y.gemspec", __dir__))
+      common_dep = gemspec.runtime_dependencies.find { |d| d.name == "opentelemetry-exporter-otlp-common" }
+      expect(common_dep).not_to be_nil
+      expect(common_dep.requirement.satisfied_by?(Gem::Version.new("0.2.0"))).to be(false)
+      expect(common_dep.requirement.satisfied_by?(Gem::Version.new("0.4.0"))).to be(true)
+
+      # 2. MetricStore saving @last_attempt before raising, @audit_log before super, Struct wrapper, and Set store.
+      handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false
+      )
+      begin
+        hits = handle.meter("m").create_counter("hits")
+
+        last_attempt_store = Class.new(OpenTelemetry::SDK::Metrics::State::MetricStore) do
+          def initialize
+            super
+            @failed = false
+          end
+
+          def add_metric_stream(stream)
+            @last_attempt = stream
+            unless @failed
+              @failed = true
+              raise "saved before raise"
+            end
+            super
+          end
+        end.new
+
+        audit_store = Class.new(OpenTelemetry::SDK::Metrics::State::MetricStore) do
+          def initialize
+            @audit_log = (1..70).map { |i| "entry-#{i}" }
+            @failed = false
+            super
+          end
+
+          def add_metric_stream(stream)
+            super
+            return if @failed
+
+            @failed = true
+            raise "after super with audit log"
+          end
+        end.new
+
+        struct_store_cls = Struct.new(:backing) do
+          def add_metric_stream(stream)
+            backing.add_metric_stream(stream)
+            return if @failed
+
+            @failed = true
+            raise "struct wrapper boom"
+          end
+
+          def collect = backing.collect
+        end
+        struct_store = struct_store_cls.new(OpenTelemetry::SDK::Metrics::State::MetricStore.new)
+
+        set_store = Class.new do
+          def initialize
+            @streams = Set.new
+            @failed = false
+          end
+
+          def add_metric_stream(stream)
+            @streams.add(stream)
+            return if @failed
+
+            @failed = true
+            raise "set store boom"
+          end
+
+          def collect
+            now = OpenTelemetry::Common::Utilities.time_in_nanoseconds
+            @streams.flat_map { |s| s.collect(now, now) }
+          end
+        end.new
+
+        wrap = lambda do |store|
+          Class.new do
+            attr_reader :metric_store
+
+            def initialize(backing) = @metric_store = backing
+            def collect = @metric_store.collect
+            def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+            def shutdown(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          end.new(store)
+        end
+
+        r_last = wrap.call(last_attempt_store)
+        r_audit = wrap.call(audit_store)
+        r_struct = wrap.call(struct_store)
+        r_set = wrap.call(set_store)
+
+        [r_last, r_audit, r_struct, r_set].each do |reader|
+          expect { handle.meter_provider.add_metric_reader(reader) }.to raise_error(RuntimeError)
+          expect { handle.meter_provider.add_metric_reader(reader) }.not_to raise_error
+        end
+
+        hits.add(3)
+        expect(r_last.collect.count { |m| m.name == "hits" }).to eq(1)
+        expect(r_audit.collect.count { |m| m.name == "hits" }).to eq(1)
+        expect(r_struct.collect.count { |m| m.name == "hits" }).to eq(1)
+        expect(r_set.collect.count { |m| m.name == "hits" }).to eq(1)
+      ensure
+        handle.shutdown
+      end
+
+      # 3. PeriodicMetricReader exporter whose force_flush raises still gets shutdown called,
+      # and prepending a module after registration preserves zero-arg force_flush subclasses.
+      flush_raising_exporter = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(_metrics, timeout: nil) = OpenTelemetry::SDK::Metrics::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+        def force_flush(timeout: nil) = raise("flush exploded") # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @shutdowns += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new
+      zero_sub = Class.new(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) do
+        def force_flush
+          @ran = true
+          super
+        end
+      end.new(exporter: flush_raising_exporter, export_interval_millis: 60_000)
+
+      pm_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: zero_sub
+      )
+      outer_mod = Module.new do
+        def force_flush(timeout: nil)
+          super
+        end
+      end
+      zero_sub.singleton_class.prepend(outer_mod)
+      expect(pm_handle.force_flush(timeout: 5)).to be(true)
+      pm_report = pm_handle.shutdown(timeout: 5)
+      expect(pm_report.ok?).to be(false)
+      expect(flush_raising_exporter.shutdowns).to eq(1)
+
+      # 4. Timed-out shutdown keeps injected exporter claimed until blocked shutdown finishes.
+      gate = Queue.new
+      blocking_exporter = Class.new do
+        def initialize(queue) = @queue = queue
+        def export(_spans, timeout: nil) = OpenTelemetry::SDK::Trace::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Trace::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @queue.pop
+          OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end.new(gate)
+
+      first = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, span_exporter: blocking_exporter
+      )
+      timed_out = first.shutdown(timeout: 0.05)
+      expect(timed_out.ok?).to be(false)
+
+      expect do
+        Libo11y.init(
+          service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+          console_enabled: false, runtime_metrics: false, span_exporter: blocking_exporter
+        )
+      end.to raise_error(ArgumentError, /already owned/)
+
+      gate << :unblock
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2.0
+      reused = nil
+      while reused.nil? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        begin
+          reused = Libo11y.init(
+            service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+            console_enabled: false, runtime_metrics: false, span_exporter: blocking_exporter
+          )
+        rescue ArgumentError
+          sleep 0.02
+        end
+      end
+      expect(reused).not_to be_nil
+      gate << :unblock
+      expect(reused.shutdown(timeout: 5).ok?).to be(true)
+    end
+
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
       mp = OpenTelemetry::SDK::Metrics::MeterProvider
       expect(mp.const_defined?(:READER_OWNERS, false)).to be(true)

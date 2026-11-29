@@ -32,12 +32,15 @@ Gem::Specification.new do |spec|
   spec.add_dependency "opentelemetry-logs-api", "~> 0.7"
   spec.add_dependency "opentelemetry-metrics-api", "~> 0.10"
   spec.add_dependency "opentelemetry-sdk", "~> 1.13"
-  # These five are 0.x gems, and libo11y uses parts of them that they call
+  # These six are 0.x gems, and libo11y uses parts of them that they call
   # internal: the exporters' private send method to add the resource schema
-  # URL, the metrics SDK's view selector, and MeterProvider::READER_OWNERS /
-  # READER_OWNERS_MUTEX for single-provider metric reader ownership. Each is
-  # held to the minor version the suite runs against.
+  # URL and scope attributes, opentelemetry-exporter-otlp-common 0.4's
+  # utilities and encoders, the metrics SDK's view selector, and
+  # MeterProvider::READER_OWNERS / READER_OWNERS_MUTEX for single-provider
+  # metric reader ownership. Each is held to the minor version the suite runs
+  # against.
   spec.add_dependency "opentelemetry-exporter-otlp", ">= 0.37.0", "< 0.38"
+  spec.add_dependency "opentelemetry-exporter-otlp-common", ">= 0.4.0", "< 0.5"
   spec.add_dependency "opentelemetry-exporter-otlp-logs", ">= 0.7.0", "< 0.8"
   spec.add_dependency "opentelemetry-exporter-otlp-metrics", ">= 0.15.0", "< 0.16"
   spec.add_dependency "opentelemetry-logs-sdk", ">= 0.8.1", "< 0.9"

@@ -371,12 +371,12 @@ module Libo11y
 
         private
 
-        def deep_copy(value, active = {}.compare_by_identity)
+        def deep_copy(value, active = {}.compare_by_identity, depth = 0, budget = [PII::MAX_COMPOSITE_NODES])
           case value
           when Hash
-            copy_hash(value, active)
+            copy_hash(value, active, depth, budget)
           when Array
-            copy_array(value, active)
+            copy_array(value, active, depth, budget)
           when String
             copy_string(value)
           when Integer
@@ -386,15 +386,22 @@ module Libo11y
           end
         end
 
-        def copy_hash(hash, active)
+        def copy_hash(hash, active, depth, budget)
+          return {} if depth >= PII::MAX_COMPOSITE_DEPTH
+
+          budget[0] -= 1
+          return {} if budget[0].negative?
+
           copy = {}
           active[hash] = true
           begin
             hash.each do |k, v|
+              budget[0] -= 1
+              break if budget[0].negative?
               next if (v.is_a?(Hash) || v.is_a?(Array)) && active.key?(v)
 
               safe_key = k.is_a?(String) ? copy_string(k) : k
-              copy[safe_key] = deep_copy(v, active)
+              copy[safe_key] = deep_copy(v, active, depth + 1, budget)
             end
           ensure
             active.delete(hash)
@@ -402,14 +409,21 @@ module Libo11y
           copy
         end
 
-        def copy_array(list, active)
+        def copy_array(list, active, depth, budget)
+          return [] if depth >= PII::MAX_COMPOSITE_DEPTH
+
+          budget[0] -= 1
+          return [] if budget[0].negative?
+
           copy = []
           active[list] = true
           begin
             list.each do |el|
+              budget[0] -= 1
+              break if budget[0].negative?
               next if (el.is_a?(Hash) || el.is_a?(Array)) && active.key?(el)
 
-              copy << deep_copy(el, active)
+              copy << deep_copy(el, active, depth + 1, budget)
             end
           ensure
             active.delete(list)
@@ -724,33 +738,54 @@ module Libo11y
 
         # Detects whether store (an SDK MetricStore, a subclass, or a duck-typed
         # delegator) already retained the freshly constructed stream before
-        # raising, by scanning its object references for exact identity.
+        # raising. Direct MetricStore instances check only @metric_streams;
+        # duck-typed wrappers run a bounded BFS checking wrapped MetricStores
+        # and collection entries (Array, Hash keys/values, Set) while ignoring
+        # scalar diagnostic ivars such as @last_attempt.
         def stream_accepted?(store, stream)
-          references_stream?(store, stream, 0, [MAX_SCAN_NODES], {}.compare_by_identity)
+          return metric_store_has_stream?(store, stream) if store.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
+
+          queue = [[store, 0, false]]
+          seen = {}.compare_by_identity
+          visited = 0
+          while (entry = queue.shift)
+            node, depth, in_collection = entry
+            next if scalar_leaf?(node) || seen.key?(node)
+            return true if in_collection && node.equal?(stream)
+            return metric_store_has_stream?(node, stream) if node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
+
+            seen[node] = true
+            visited += 1
+            break if visited >= MAX_SCAN_NODES
+            next if depth >= MAX_SCAN_DEPTH
+
+            enqueue_children(queue, node, depth + 1)
+          end
+          false
         end
 
-        def references_stream?(node, stream, depth, budget, seen)
-          return true if node.equal?(stream)
-          return false if depth >= MAX_SCAN_DEPTH || node.nil? || node == true || node == false || node.is_a?(Numeric) || node.is_a?(Symbol)
-          return false if seen.key?(node)
-
-          budget[0] -= 1
-          return false if budget[0].negative?
-
-          seen[node] = true
-          scan_children?(node, stream, depth + 1, budget, seen)
+        def metric_store_has_stream?(store, stream)
+          streams = store.instance_variable_get(:@metric_streams)
+          streams.is_a?(Array) && streams.any? { |existing| existing.equal?(stream) }
         end
 
-        def scan_children?(node, stream, next_depth, budget, seen)
+        def scalar_leaf?(node)
+          node.nil? || node.equal?(true) || node.equal?(false) || node.is_a?(Numeric) || node.is_a?(Symbol) || node.is_a?(String)
+        end
+
+        def enqueue_children(queue, node, next_depth)
           case node
-          when Array
-            node.any? { |el| references_stream?(el, stream, next_depth, budget, seen) }
+          when Array, Set
+            node.each { |el| queue << [el, next_depth, true] }
           when Hash
-            node.each_value.any? { |val| references_stream?(val, stream, next_depth, budget, seen) }
-          else
-            node.instance_variables.any? do |ivar|
-              references_stream?(node.instance_variable_get(ivar), stream, next_depth, budget, seen)
+            node.each do |k, v|
+              queue << [k, next_depth, true]
+              queue << [v, next_depth, true]
             end
+          when Struct
+            node.each { |val| queue << [val, next_depth, false] }
+          else
+            node.instance_variables.each { |ivar| queue << [node.instance_variable_get(ivar), next_depth, false] }
           end
         end
       end
@@ -767,7 +802,8 @@ module Libo11y
       # Prepended onto PeriodicMetricReader instances registered with libo11y
       # so rejected, timed-out, or raising exports on user-injected readers
       # propagate to Telemetry#force_flush and Telemetry#shutdown without
-      # terminating the reader's background worker thread.
+      # terminating the reader's background worker thread or skipping exporter
+      # shutdown when exporter#force_flush raises.
       module ObservedPeriodicReader
         FLUSH_RESULT_KEY = :libo11y_periodic_export_result
 
@@ -776,8 +812,8 @@ module Libo11y
           slot = []
           Thread.current[FLUSH_RESULT_KEY] = slot
           begin
-            status = if args.empty? && kwargs.size == 1 && kwargs.key?(:timeout) &&
-                        !Bridges.method_takes_timeout?(method(:force_flush).super_method)
+            super_meth = ObservedPeriodicReader.instance_method(:force_flush).bind(self).super_method
+            status = if drop_timeout_kwarg?(args, kwargs, super_meth)
                        super(&)
                      else
                        super
@@ -790,7 +826,49 @@ module Libo11y
           end
         end
 
+        def shutdown(*args, **kwargs, &)
+          super_meth = ObservedPeriodicReader.instance_method(:shutdown).bind(self).super_method
+          unless super_meth&.owner == OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader
+            return drop_timeout_kwarg?(args, kwargs, super_meth) ? super(&) : super
+          end
+
+          stop_periodic_worker
+          flush_error = run_exporter_step(:force_flush)
+          shutdown_error = run_exporter_step(:shutdown)
+          first_error = flush_error || shutdown_error
+          return OpenTelemetry::SDK::Metrics::Export::SUCCESS unless first_error
+
+          @libo11y_export_failures&.record(first_error) unless @exporter.is_a?(ObservedExporter)
+          OpenTelemetry.handle_error(exception: first_error, message: "Fail to shutdown PeriodicMetricReader.")
+          OpenTelemetry::SDK::Metrics::Export::FAILURE
+        end
+
         private
+
+        def drop_timeout_kwarg?(args, kwargs, super_meth)
+          args.empty? && kwargs.size == 1 && kwargs.key?(:timeout) && !Bridges.method_takes_timeout?(super_meth)
+        end
+
+        def stop_periodic_worker
+          thread = lock do
+            @continue = false
+            @condition.signal
+            @thread
+          end
+          thread&.join(@export_interval)
+        end
+
+        def run_exporter_step(step)
+          return nil unless @exporter.respond_to?(step)
+
+          result = @exporter.public_send(step)
+          return nil if result.nil? || result == OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          return Timeout::Error.new("the metrics #{step} timed out") if result == OpenTelemetry::SDK::Metrics::Export::TIMEOUT
+
+          ExporterError.new("the metrics #{step} failed")
+        rescue StandardError => e
+          e
+        end
 
         def export(timeout: nil)
           result = super
@@ -911,8 +989,7 @@ module Libo11y
         end
 
         def tracer(deprecated_name = nil, deprecated_version = nil, name: nil, version: nil, attributes: nil)
-          scrubbed_attrs = Bridges.scrub_otel_value(attributes, homogeneous_arrays: true)
-          snap_attrs = scrubbed_attrs.nil? ? nil : LogCapture.otel_safe_flat_value(scrubbed_attrs, snapshot: true)
+          snap_attrs = attributes.nil? ? nil : LogCapture.otel_safe_attr_map(attributes, snapshot: true)
           super(
             Bridges.scrub_utf8(deprecated_name),
             Bridges.scrub_utf8(deprecated_version),
@@ -1082,11 +1159,10 @@ module Libo11y
         def meter(name, version: nil, attributes: nil)
           safe_name = Bridges.scrub_utf8(name)
           safe_version = Bridges.scrub_utf8(version) || ""
-          safe_attributes = Bridges.scrub_otel_value(attributes, homogeneous_arrays: true)
-          norm_attributes = if safe_attributes.nil?
+          norm_attributes = if attributes.nil?
                               EMPTY_SCOPE_ATTRIBUTES
                             else
-                              LogCapture.otel_safe_flat_value(safe_attributes, snapshot: true)
+                              LogCapture.otel_safe_attr_map(attributes, snapshot: true)
                             end
           key = [safe_name, safe_version, norm_attributes]
           @mutex.synchronize do
@@ -1307,14 +1383,7 @@ module Libo11y
         def create_histogram(name, explicit_bucket_boundaries: nil, **options)
           safe_name = Bridges.scrub_utf8(name)
           options = scrub_instrument_options(options)
-          if explicit_bucket_boundaries
-            bounds = Bridges.normalize_histogram_boundaries(explicit_bucket_boundaries, source: "explicit_bucket_boundaries")
-            options[:advisory] = (options[:advisory] || {}).merge(explicit_bucket_boundaries: bounds)
-          elsif options[:advisory].is_a?(Hash) && options[:advisory].key?(:explicit_bucket_boundaries)
-            raw_bounds = options[:advisory][:explicit_bucket_boundaries]
-            bounds = Bridges.normalize_histogram_boundaries(raw_bounds, source: "advisory.explicit_bucket_boundaries")
-            options[:advisory] = options[:advisory].merge(explicit_bucket_boundaries: bounds)
-          end
+          options = normalize_histogram_advisory(options, explicit_bucket_boundaries)
           instrument = @inner.create_histogram(safe_name, **options)
           track_instrument(instrument, name: safe_name, unit: options[:unit], description: options[:description])
           PolicySyncInstrument.new(instrument, @policy)
@@ -1360,6 +1429,25 @@ module Libo11y
           out[:unit] = Bridges.scrub_utf8(out[:unit]) if out.key?(:unit)
           out[:description] = Bridges.scrub_utf8(out[:description]) if out.key?(:description)
           out
+        end
+
+        def normalize_histogram_advisory(options, explicit_bucket_boundaries)
+          if explicit_bucket_boundaries
+            raw_bounds = explicit_bucket_boundaries
+            source = "explicit_bucket_boundaries"
+          elsif options[:advisory].is_a?(Hash) && options[:advisory].key?(:explicit_bucket_boundaries)
+            raw_bounds = options[:advisory][:explicit_bucket_boundaries]
+            source = "advisory.explicit_bucket_boundaries"
+          else
+            return options
+          end
+
+          bounds = Bridges.normalize_histogram_boundaries(raw_bounds, source: source)
+          options.merge(advisory: (options[:advisory] || {}).merge(explicit_bucket_boundaries: bounds))
+        rescue ArgumentError => e
+          OpenTelemetry.handle_error(message: "libo11y: ignoring invalid #{e.message.delete_prefix("libo11y: ")}")
+          advisory = options[:advisory].is_a?(Hash) ? options[:advisory].except(:explicit_bucket_boundaries) : nil
+          advisory ? options.merge(advisory: advisory) : options
         end
       end
 
@@ -1417,7 +1505,9 @@ module Libo11y
 
       # Cycle-safe, bounded UTF-8 and OTLP int64 value scrubbing helpers.
       module Sanitize
-        MAX_SCRUB_DEPTH = 256
+        # Stays well below google-protobuf's 100-frame nesting limit even for
+        # nested Hashes (3 protobuf frames per Ruby Hash level).
+        MAX_SCRUB_DEPTH = PII::MAX_COMPOSITE_DEPTH
         private_constant :MAX_SCRUB_DEPTH
 
         module_function
@@ -1614,7 +1704,10 @@ module Libo11y
           merged_counts = [counts.first]
           coerced.each_with_index do |bound, idx|
             if !merged_bounds.empty? && bound <= merged_bounds.last
-              merged_counts[-1] += counts[idx + 1]
+              # Fold the collapsed interval (prev, bound] into the inclusive
+              # bucket <= prev, and advance the upper bucket to counts[idx + 1].
+              merged_counts[-2] += merged_counts[-1]
+              merged_counts[-1] = counts[idx + 1]
             else
               merged_bounds << bound
               merged_counts << counts[idx + 1]
@@ -1636,8 +1729,9 @@ module Libo11y
       end
 
       # Validates and normalizes explicit histogram bucket boundaries to finite,
-      # strictly increasing Float values so recording-time bucket assignment
-      # matches OTLP protobuf double explicit_bounds.
+      # strictly increasing Float values (sorting first, matching upstream
+      # ExplicitBucketHistogram) so recording-time bucket assignment matches
+      # OTLP protobuf double explicit_bounds.
       #
       # @raise [ArgumentError]
       def normalize_histogram_boundaries(boundaries, source: "histogram_buckets")
@@ -1651,13 +1745,39 @@ module Libo11y
           raise ArgumentError, "libo11y: #{source} boundaries must be finite real numbers, got #{bound.inspect}" unless f.finite?
 
           f
-        end
+        end.sort
         floats.each_cons(2) do |prev, curr|
           next if prev < curr
 
           raise ArgumentError, "libo11y: #{source} boundaries must remain strictly increasing as floats"
         end
         floats
+      end
+
+      def normalize_view_aggregation!(aggregation)
+        if aggregation.is_a?(OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram)
+          raw_bounds = aggregation.instance_variable_get(:@boundaries)
+          return unless raw_bounds
+
+          floats = normalize_histogram_boundaries(raw_bounds, source: "view aggregation")
+          return unless raw_bounds.any? { |b| !b.is_a?(Float) } || floats != raw_bounds
+
+          aggregation.instance_variable_set(:@boundaries, floats)
+          reservoir = aggregation.instance_variable_get(:@exemplar_reservoir)
+          if reservoir.is_a?(OpenTelemetry::SDK::Metrics::Exemplar::AlignedHistogramBucketExemplarReservoir)
+            reservoir.instance_variable_set(:@boundaries, floats)
+          end
+        elsif aggregation.is_a?(OpenTelemetry::SDK::Metrics::Aggregation::ExponentialBucketHistogram)
+          zt = aggregation.instance_variable_get(:@zero_threshold)
+          return unless zt.is_a?(Numeric) && !zt.is_a?(Float)
+
+          f = zt.real? ? zt.to_f : Float::NAN
+          unless f.finite? && f >= 0
+            raise ArgumentError, "libo11y: view aggregation zero_threshold must be a finite non-negative number, got #{zt.inspect}"
+          end
+
+          aggregation.instance_variable_set(:@zero_threshold, f)
+        end
       end
 
       # A view's options, checked, with its attribute_keys classified as
@@ -1675,11 +1795,7 @@ module Libo11y
           raise ArgumentError, "libo11y: a view needs an :aggregation from OpenTelemetry::SDK::Metrics::Aggregation, got #{aggregation.inspect}"
         end
 
-        if aggregation.is_a?(OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram)
-          raw_bounds = aggregation.instance_variable_get(:@boundaries)
-          normalize_histogram_boundaries(raw_bounds, source: "view aggregation") if raw_bounds
-        end
-
+        normalize_view_aggregation!(aggregation)
         return options if options[:attribute_keys].nil?
 
         # The SDK takes anything that converts to a Hash.

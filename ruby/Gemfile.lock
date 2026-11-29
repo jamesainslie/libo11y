@@ -6,6 +6,7 @@ PATH
       opentelemetry-api (~> 1.11)
       opentelemetry-common (~> 0.25)
       opentelemetry-exporter-otlp (>= 0.37.0, < 0.38)
+      opentelemetry-exporter-otlp-common (>= 0.4.0, < 0.5)
       opentelemetry-exporter-otlp-logs (>= 0.7.0, < 0.8)
       opentelemetry-exporter-otlp-metrics (>= 0.15.0, < 0.16)
       opentelemetry-logs-api (~> 0.7)

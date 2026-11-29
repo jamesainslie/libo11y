@@ -581,15 +581,28 @@ module Libo11y
     # Bounded, cycle-safe OTLP attribute value scrubber with zero allocations
     # on clean shallow inputs and deep snapshotting when snapshot: true.
     module OtelSafe
+      MAX_DEPTH = PII::MAX_COMPOSITE_DEPTH
+      private_constant :MAX_DEPTH
+
       module_function
 
       def attr_map(attrs, snapshot: false)
         return attrs unless attrs.is_a?(Hash)
 
+        budget = attrs.size > 16 ? [PII::MAX_COMPOSITE_NODES] : nil
         out = nil
         attrs.each do |k, v|
+          if budget && !spend_budget?(budget)
+            out ||= copy_hash_prefix(attrs, k)
+            break
+          end
+          if cycle?(v, attrs, nil, nil)
+            out ||= copy_hash_prefix(attrs, k)
+            next
+          end
+          budget ||= [PII::MAX_COMPOSITE_NODES] if needs_budget?(v)
           nk = k.is_a?(String) ? safe_string(k, snapshot: snapshot) : k
-          nv = flat_value(v, top_level: true, snapshot: snapshot)
+          nv = flat_value(v, nil, attrs, top_level: true, snapshot: snapshot, depth: 0, budget: budget)
           out = update_hash(out, attrs, k, nk, nv) if out || !nk.equal?(k) || !nv.equal?(v)
         end
         finalize(out, attrs, snapshot)
@@ -621,6 +634,29 @@ module Libo11y
 
       def cycle?(node, parent, active, root)
         (node.is_a?(Hash) || node.is_a?(Array)) && (node.equal?(parent) || node.equal?(root) || (!active.nil? && active.key?(node)))
+      end
+
+      # Returns true without allocating when child is large or contains a
+      # nested Hash/Array so the top-level caller allocates one shared budget
+      # across the entire walk instead of per-subtree budgets.
+      def needs_budget?(child)
+        if child.is_a?(Array)
+          len = child.length
+          return true if len > 16
+
+          idx = 0
+          while idx < len
+            item = child[idx]
+            return true if item.is_a?(Hash) || item.is_a?(Array)
+
+            idx += 1
+          end
+        elsif child.is_a?(Hash)
+          return true if child.size > 16
+
+          child.each_value { |item| return true if item.is_a?(Hash) || item.is_a?(Array) }
+        end
+        false
       end
 
       def spend_budget?(budget)
@@ -677,7 +713,7 @@ module Libo11y
       end
 
       def scrub_hash(hash, active, root, snapshot: false, depth: 0, budget: nil)
-        return snapshot ? {}.freeze : {} if depth >= Redact::MAX_DEPTH
+        return snapshot ? {}.freeze : {} if depth >= MAX_DEPTH
 
         budget ||= [PII::MAX_COMPOSITE_NODES] if depth >= 2 || hash.size > 16
         return snapshot ? {}.freeze : {} unless spend_budget?(budget)
@@ -692,6 +728,7 @@ module Libo11y
             out ||= copy_hash_prefix(hash, k)
             next
           end
+          budget ||= [PII::MAX_COMPOSITE_NODES] if needs_budget?(v)
           nk = k.is_a?(String) ? safe_string(k, snapshot: snapshot) : k
           nv = scrub_child(v, hash, active, root, snapshot: snapshot, depth: depth, budget: budget)
           out = update_hash(out, hash, k, nk, nv) if out || !nk.equal?(k) || !nv.equal?(v)
@@ -700,7 +737,7 @@ module Libo11y
       end
 
       def scrub_array(list, active, root, top_level:, snapshot: false, depth: 0, budget: nil)
-        return snapshot ? [].freeze : [] if depth >= Redact::MAX_DEPTH
+        return snapshot ? [].freeze : [] if depth >= MAX_DEPTH
 
         budget ||= [PII::MAX_COMPOSITE_NODES] if depth >= 2 || list.length > 16
         return snapshot ? [].freeze : [] unless spend_budget?(budget)
@@ -723,6 +760,7 @@ module Libo11y
           if cycle?(elem, list, active, root)
             mapped ||= list[0, idx]
           else
+            budget ||= [PII::MAX_COMPOSITE_NODES] if needs_budget?(elem)
             next_elem = scrub_child(elem, list, active, root, snapshot: snapshot, depth: depth, budget: budget)
             int_coerced = true if elem.is_a?(Integer) && next_elem.is_a?(String)
             mapped = append_item(mapped, list, idx, next_elem) if mapped || !next_elem.equal?(elem)
