@@ -43,8 +43,10 @@ const (
 // it; the other fields except Description must agree on every measurement.
 type Desc struct {
 	// Owner separates metrics that clients define, so one app cannot claim
-	// another app's metric with a different definition. It is not exported.
-	// Owners that define a metric the same way render as one metric.
+	// another app's metric with a different definition. Owners that define a
+	// metric the same way render as one metric without exporting Owner.
+	// Owners that define the same scope and metric name differently render in
+	// separate scopes carrying service.name=Owner.
 	Owner       string
 	Scope       string
 	Name        string
@@ -333,28 +335,40 @@ func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 // snapshot is one metric copied under the lock, so rendering, sorting and
 // encoding happen outside it and never stall measurements.
 type snapshot struct {
-	desc   Desc // never modified after creation, so it is shared
+	desc   Desc   // never modified after creation, so it is shared
+	owner  string // non-empty only when (scope, name) has incompatible definitions across owners
 	points []point
 }
 
 // Produce renders every metric as cumulative metricdata, grouped by scope
 // in first-seen order, with points sorted by their attribute encoding.
-// Owners that define a metric the same way render as one metric. Owners
-// that define one name differently render as separate metrics of that
-// name: an OTLP backend keeps both, apart by service.name, while a
-// Prometheus exporter keeps one. Refusing the second definition instead
-// would let one app's clients block another app's metric. The result
-// shares nothing with the Aggregator.
+// Owners that define a metric the same way render as one metric under their
+// scope name. When two owners define the same scope and metric name
+// differently, each non-empty owner renders in its own ScopeMetrics whose
+// scope carries service.name=<owner> (an unowned definition stays in the
+// unattributed scope), so no ScopeMetrics ever contains duplicate metric
+// names with incompatible definitions. Refusing the second definition
+// instead would let one app's clients block another app's metric. The
+// result shares nothing with the Aggregator.
 func (a *Aggregator) Produce() []metricdata.ScopeMetrics {
 	snaps := a.snapshot()
+	type scopeKey struct {
+		name  string
+		owner string
+	}
 	var out []metricdata.ScopeMetrics
-	scopes := map[string]int{}
+	scopes := map[scopeKey]int{}
 	for _, s := range snaps {
-		i, ok := scopes[s.desc.Scope]
+		sk := scopeKey{name: s.desc.Scope, owner: s.owner}
+		i, ok := scopes[sk]
 		if !ok {
 			i = len(out)
-			scopes[s.desc.Scope] = i
-			out = append(out, metricdata.ScopeMetrics{Scope: instrumentation.Scope{Name: s.desc.Scope}})
+			scopes[sk] = i
+			sc := instrumentation.Scope{Name: s.desc.Scope}
+			if s.owner != "" {
+				sc.Attributes = attribute.NewSet(serviceKey.String(s.owner))
+			}
+			out = append(out, metricdata.ScopeMetrics{Scope: sc})
 		}
 		out[i].Metrics = append(out[i].Metrics, render(s))
 	}
@@ -362,31 +376,46 @@ func (a *Aggregator) Produce() []metricdata.ScopeMetrics {
 }
 
 // snapshot copies every metric with points, merging owners that define
-// one metric the same way, in first-seen order.
+// one metric the same way, in first-seen order. When two owners with
+// points define the same (scope, name) incompatibly, each owner gets its
+// own snapshot keyed by its owner so Produce places them in distinct
+// ScopeMetrics.
 func (a *Aggregator) snapshot() []snapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var snaps []snapshot
-	// byName indexes snaps by scope and name. A key holds one entry per
-	// distinct definition, which is almost always one.
-	byName := map[[2]string][]int{}
+	firstDesc := map[[2]string]Desc{}
+	conflicted := map[[2]string]bool{}
 	for _, id := range a.order {
 		m := a.metrics[id]
 		if len(m.points) == 0 {
 			continue
 		}
 		key := [2]string{m.desc.Scope, m.desc.Name}
-		i := -1
-		for _, j := range byName[key] {
-			if sameDesc(snaps[j].desc, m.desc) {
-				i = j
-				break
-			}
+		if prev, ok := firstDesc[key]; !ok {
+			firstDesc[key] = m.desc
+		} else if !sameDesc(prev, m.desc) {
+			conflicted[key] = true
 		}
-		if i < 0 {
+	}
+	var snaps []snapshot
+	// merged indexes unconflicted (scope, name) entries in snaps.
+	merged := map[[2]string]int{}
+	for _, id := range a.order {
+		m := a.metrics[id]
+		if len(m.points) == 0 {
+			continue
+		}
+		key := [2]string{m.desc.Scope, m.desc.Name}
+		var i int
+		if conflicted[key] {
+			i = len(snaps)
+			snaps = append(snaps, snapshot{desc: m.desc, owner: m.desc.Owner})
+		} else if j, ok := merged[key]; ok {
+			i = j
+		} else {
 			i = len(snaps)
 			snaps = append(snaps, snapshot{desc: m.desc})
-			byName[key] = append(byName[key], i)
+			merged[key] = i
 		}
 		for _, p := range m.points {
 			cp := *p

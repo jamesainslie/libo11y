@@ -2,8 +2,8 @@ package o11yrum
 
 import (
 	"errors"
+	"math"
 	"regexp"
-	"slices"
 	"sync"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -283,6 +283,9 @@ func (d *deriver) aggregateAppMetric(service string, desc aggregate.Desc, m pmet
 	if desc.Kind == aggregate.Sum {
 		for i := range m.Sum().DataPoints().Len() {
 			p := m.Sum().DataPoints().At(i)
+			if p.Flags().NoRecordedValue() {
+				continue
+			}
 			var v float64
 			switch p.ValueType() {
 			case pmetric.NumberDataPointValueTypeInt:
@@ -304,24 +307,31 @@ func (d *deriver) aggregateAppMetric(service string, desc aggregate.Desc, m pmet
 	}
 	for i := range m.Histogram().DataPoints().Len() {
 		p := m.Histogram().DataPoints().At(i)
-		if !p.HasSum() || p.ExplicitBounds().Len() > maxAppBounds {
+		if p.Flags().NoRecordedValue() {
+			continue
+		}
+		counts := p.BucketCounts().AsRaw()
+		if !p.HasSum() || p.ExplicitBounds().Len() > maxAppBounds || len(counts) != p.ExplicitBounds().Len()+1 {
 			// Without a sum the cumulative sum, and every mean from it, would
 			// be wrong. Every series of a histogram keeps a count per bucket,
 			// so the client may not choose thousands of them.
 			drops[reasonInvalidValue]++
 			continue
 		}
-		counts := p.BucketCounts().AsRaw()
-		if p.Sum() == 0 && !slices.ContainsFunc(counts, func(c uint64) bool { return c > 0 }) {
-			continue // an empty delta observed nothing
+		var total uint64
+		overflow := false
+		for _, c := range counts {
+			if total+c < total {
+				overflow = true
+				break
+			}
+			total += c
 		}
-		set, ok := appLabels(service, p.Attributes())
-		if !ok {
-			drops[reasonLabelBudget]++
+		if overflow || p.Count() != total {
+			drops[reasonInvalidValue]++
 			continue
 		}
-		pd := desc
-		pd.Bounds = p.ExplicitBounds().AsRaw()
+		bounds := p.ExplicitBounds().AsRaw()
 		var lo, hi *float64
 		if p.HasMin() {
 			v := p.Min()
@@ -331,9 +341,47 @@ func (d *deriver) aggregateAppMetric(service string, desc aggregate.Desc, m pmet
 			v := p.Max()
 			hi = &v
 		}
+		if !validHistogramPoint(bounds, p.Sum(), lo, hi) {
+			drops[reasonInvalidValue]++
+			continue
+		}
+		if total == 0 && p.Sum() == 0 {
+			continue // an empty delta observed nothing
+		}
+		set, ok := appLabels(service, p.Attributes())
+		if !ok {
+			drops[reasonLabelBudget]++
+			continue
+		}
+		pd := desc
+		pd.Bounds = bounds
 		count(d.agg.Merge(pd, set, counts, p.Sum(), lo, hi))
 	}
 	return aggregated
+}
+
+// validHistogramPoint reports whether bounds are finite and strictly
+// increasing and sum, min, and max are finite with min <= max.
+func validHistogramPoint(bounds []float64, sum float64, min, max *float64) bool {
+	finite := func(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+	for i, b := range bounds {
+		if !finite(b) || (i > 0 && b <= bounds[i-1]) {
+			return false
+		}
+	}
+	if !finite(sum) {
+		return false
+	}
+	if min != nil && !finite(*min) {
+		return false
+	}
+	if max != nil && !finite(*max) {
+		return false
+	}
+	if min != nil && max != nil && *min > *max {
+		return false
+	}
+	return true
 }
 
 // deltaOnly returns the reason a temporality is refused, or "".

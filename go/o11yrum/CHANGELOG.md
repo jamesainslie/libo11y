@@ -10,6 +10,17 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Incompatible metric definitions for the same scope and metric name from
+  different apps now emit in distinct `ScopeMetrics` keyed by the owner's
+  `service.name` scope attribute, so no `ScopeMetrics` carries duplicate
+  metric names.
+- App histogram ingestion now validates that `count` matches the sum of
+  `bucket_counts` without overflow and that `len(bucket_counts)` equals
+  `len(explicit_bounds) + 1`, rejecting inconsistent deltas as
+  `invalid_value`.
+- App sum and histogram ingestion now ignore data points carrying the
+  OpenTelemetry `NoRecordedValue` flag without aggregating stale values or
+  consuming a `max_metrics_per_app` slot.
 - Cumulative histogram merging now tracks `min` and `max` availability
   independently across every nonempty delta, omitting either extremum when
   any merged delta lacked it instead of fabricating or retaining stale values.

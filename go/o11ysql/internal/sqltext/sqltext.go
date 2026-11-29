@@ -216,6 +216,7 @@ func Summarize(sanitized string, dialect Dialect) (operation, collection string)
 		return operation, ""
 	}
 	var subquery []bool // per open parenthesis: whether it holds a subquery
+	seenJoin := false   // top-level JOIN seen, so a later USING (col, ...) can be a join column list
 	for k := 0; k < len(toks)-1; k++ {
 		switch toks[k] {
 		case "(":
@@ -232,8 +233,11 @@ func Summarize(sanitized string, dialect Dialect) (operation, collection string)
 			continue // inside a call or a column list
 		}
 		keyword := strings.ToUpper(toks[k])
-		if !namesTable(operation, keyword, toks, k, len(subquery) > 0) {
+		if !namesTable(operation, keyword, toks, k, len(subquery) > 0, seenJoin, sqlite) {
 			continue
+		}
+		if keyword == "JOIN" && len(subquery) == 0 {
+			seenJoin = true
 		}
 		j := k + 1
 		if keyword == "TABLE" {
@@ -456,7 +460,7 @@ func skipSQLiteIndexHint(toks []string, i int) int {
 
 // namesTable reports whether keyword, the upper-cased toks[k], is followed
 // by a table name (or derived source such as MERGE/DELETE ... USING (...)).
-func namesTable(operation, keyword string, toks []string, k int, inSubquery bool) bool {
+func namesTable(operation, keyword string, toks []string, k int, inSubquery, seenJoin, sqlite bool) bool {
 	prev := ""
 	if k > 0 {
 		prev = strings.ToUpper(toks[k-1])
@@ -473,21 +477,46 @@ func namesTable(operation, keyword string, toks []string, k int, inSubquery bool
 			return false
 		}
 		if k+1 < len(toks) && toks[k+1] == "(" {
-			// Distinguish JOIN ... USING (col, ...) from derived sources
-			// such as MERGE/DELETE ... USING (VALUES|SELECT|WITH|TABLE ...).
-			p := k + 1
-			for p < len(toks) && toks[p] == "(" {
-				p++
-			}
-			if p >= len(toks) {
-				return true // fail closed on a truncated USING (
-			}
-			next := strings.ToUpper(toks[p])
-			return next == "SELECT" || next == "WITH" || next == "VALUES" || next == "TABLE"
+			// A top-level USING (...) in DELETE or MERGE can only be a
+			// JOIN ... USING (col, ...) column list after a top-level JOIN
+			// and when the parenthesized group is a closed flat identifier
+			// list. Any other parenthesized USING source (parenthesized
+			// table, parenthesized join, VALUES, SELECT, WITH, TABLE, or
+			// truncated group) names a table source so Summarize fails closed.
+			return !seenJoin || !isFlatColumnList(toks, k+1, sqlite)
 		}
 		return true
 	}
 	return false
+}
+
+// isFlatColumnList reports whether toks[openIdx:] starts with a closed,
+// non-empty flat identifier list of the form "(" name ("," name)* ")".
+func isFlatColumnList(toks []string, openIdx int, sqlite bool) bool {
+	if openIdx >= len(toks) || toks[openIdx] != "(" {
+		return false
+	}
+	i := openIdx + 1
+	for {
+		if i >= len(toks) || !isName(toks[i], sqlite) {
+			return false
+		}
+		switch strings.ToUpper(toks[i]) {
+		case "SELECT", "WITH", "VALUES", "TABLE":
+			return false
+		}
+		i++
+		if i >= len(toks) {
+			return false
+		}
+		if toks[i] == ")" {
+			return true
+		}
+		if toks[i] != "," {
+			return false
+		}
+		i++
+	}
 }
 
 // skipIfExists returns the index past IF EXISTS or IF NOT EXISTS at

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -369,7 +370,17 @@ func TestAppMetricsAreAppScoped(t *testing.T) {
 	if err := resp.UnmarshalJSON(w.Body.Bytes()); err != nil || w.Code != 200 || resp.PartialSuccess().RejectedDataPoints() != 0 {
 		t.Fatalf("%d %v %s", w.Code, err, resp.PartialSuccess().ErrorMessage())
 	}
-	got := flatten(collect(t, r))
+	collected := collect(t, r)
+	for _, sm := range collected {
+		seenNames := map[string]bool{}
+		for _, m := range sm.Metrics {
+			if seenNames[m.Name] {
+				t.Fatalf("ScopeMetrics %+v emitted duplicate metric name %q", sm.Scope, m.Name)
+			}
+			seenNames[m.Name] = true
+		}
+	}
+	got := flatten(collected)
 	if got["cart.adds{service.name=shop-web}"] != 1 || got["cart.adds{service.name=shop-mobile}#count"] != 1 {
 		t.Fatalf("%v", got)
 	}
@@ -659,5 +670,90 @@ func TestAppMetricLimitIsAtomicUnderConcurrency(t *testing.T) {
 		if len(got) != limit {
 			t.Fatalf("registered %d metrics under concurrency, want exactly %d: %v", len(got), limit, got)
 		}
+	}
+}
+
+func TestAppMetricHistogramCountMismatchRejected(t *testing.T) {
+	p := NewMetricProducer()
+	r := newManualReader(t, p)
+	cfg, err := ParseConfig([]byte("aggregation: {max_metrics_per_app: 1}\n" + testConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(WithConfig(cfg), WithMetricProducer(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	md, ms := appMetricsBatch()
+	m1 := addDeltaHistogram(ms, "shop.bad_count", []float64{1}, []uint64{1, 0}, 0.5)
+	m1.Histogram().DataPoints().At(0).SetCount(2) // disagrees with sum([1, 0]) == 1
+	m2 := addDeltaHistogram(ms, "shop.bad_empty", []float64{1}, []uint64{0, 0}, 0)
+	m2.Histogram().DataPoints().At(0).SetCount(2) // disagrees with empty buckets
+	m3 := addDeltaHistogram(ms, "shop.bad_len", []float64{1}, []uint64{}, 0)
+	m3.Histogram().DataPoints().At(0).SetCount(0) // wrong bucket count length for 1 bound
+	m4 := addDeltaHistogram(ms, "shop.bad_overflow", []float64{1}, []uint64{math.MaxUint64, 1}, 1)
+	m4.Histogram().DataPoints().At(0).SetCount(0) // bucket sum overflows uint64
+	addDeltaHistogram(ms, "shop.bad_empty_bounds", []float64{2, 1}, []uint64{0, 0, 0}, 0)
+	m6 := addDeltaHistogram(ms, "shop.bad_empty_minmax", []float64{1}, []uint64{0, 0}, 0)
+	m6.Histogram().DataPoints().At(0).SetMin(5)
+	m6.Histogram().DataPoints().At(0).SetMax(1)
+	addDeltaHistogram(ms, "shop.good", []float64{1}, []uint64{1, 0}, 0.5)
+
+	code, resp := postMetrics(t, h, md, "203.0.113.5:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 6 || !strings.Contains(resp.PartialSuccess().ErrorMessage(), "invalid_value=6") {
+		t.Fatalf("code=%d rejected=%d msg=%q, want 200 with invalid_value=6", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+	got := flatten(collect(t, r))
+	if len(got) != 1 || got["shop.good{service.name=shop-web}#count"] != 1 {
+		t.Fatalf("collected = %v, want only shop.good", got)
+	}
+}
+
+func TestAppMetricNoRecordedValuePointsIgnored(t *testing.T) {
+	p := NewMetricProducer()
+	r := newManualReader(t, p)
+	cfg, err := ParseConfig([]byte("aggregation: {max_metrics_per_app: 1}\n" + testConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(WithConfig(cfg), WithMetricProducer(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	md, ms := appMetricsBatch()
+	s := addDeltaSum(ms, "shop.stale_sum", 9, nil)
+	s.Sum().DataPoints().At(0).SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+	// OTLP wire shape for NoRecordedValue: unset sum value and unset histogram sum/buckets.
+	unsetSum := ms.AppendEmpty()
+	unsetSum.SetName("shop.unset_sum")
+	unsetSum.SetUnit("{item}")
+	us := unsetSum.SetEmptySum()
+	us.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	us.SetIsMonotonic(true)
+	us.DataPoints().AppendEmpty().SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+	unsetHist := ms.AppendEmpty()
+	unsetHist.SetName("shop.unset_hist")
+	unsetHist.SetUnit("s")
+	uh := unsetHist.SetEmptyHistogram()
+	uh.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	uh.DataPoints().AppendEmpty().SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+	hm := addDeltaHistogram(ms, "shop.stale_hist", []float64{1}, []uint64{1, 0}, 0.5)
+	hm.Histogram().DataPoints().At(0).SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+	live := addDeltaSum(ms, "shop.live", 3, nil) // must still fit in the single slot
+	staleDP := live.Sum().DataPoints().AppendEmpty()
+	staleDP.SetIntValue(100)
+	staleDP.SetFlags(pmetric.DefaultDataPointFlags.WithNoRecordedValue(true))
+
+	code, resp := postMetrics(t, h, md, "203.0.113.5:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 0 {
+		t.Fatalf("code=%d rejected=%d msg=%q, want 200 with 0 rejected", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+	got := flatten(collect(t, r))
+	if len(got) != 1 || got["shop.live{service.name=shop-web}"] != 3 {
+		t.Fatalf("collected = %v, want only shop.live=3", got)
 	}
 }
