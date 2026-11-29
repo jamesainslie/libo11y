@@ -61,9 +61,10 @@ pub const Link = struct {
 /// Span limits. A null limit is unlimited. The defaults are the
 /// OpenTelemetry defaults.
 pub const Limits = struct {
-    /// The longest string attribute value kept, in Unicode code points.
+    /// The longest string span attribute value kept, in Unicode code points.
     /// Longer values keep their first `attribute_value_length` valid code
-    /// points, matching Go's `sdk/trace`.
+    /// points, matching Go's `sdk/trace` (event and link attributes are not
+    /// truncated by this limit, matching Go OTel SDK v1.47.0).
     attribute_value_length: ?usize = null,
     attribute_count: ?u32 = 128,
     event_count: ?u32 = 128,
@@ -289,7 +290,7 @@ pub const SpanData = struct {
     fn addEventLocked(data: *SpanData, name: []const u8, time: u64, attr_lists: []const []const KeyValue) void {
         const lim = data.limits();
         const arena = data.arena.allocator();
-        const copied = copyAttributes(arena, attr_lists, lim.attribute_value_length, lim.attributes_per_event) catch {
+        const copied = copyAttributes(arena, attr_lists, null, lim.attributes_per_event) catch {
             data.dropped_events_count +|= 1;
             return;
         };
@@ -339,7 +340,7 @@ pub const SpanData = struct {
         if (!link.span_context.isValid() and link.attributes.len == 0 and link.span_context.trace_state.header.len == 0) return;
         const lim = data.limits();
         const arena = data.arena.allocator();
-        const copied = copyAttributes(arena, &.{link.attributes}, lim.attribute_value_length, lim.attributes_per_link) catch {
+        const copied = copyAttributes(arena, &.{link.attributes}, null, lim.attributes_per_link) catch {
             data.dropped_links_count +|= 1;
             return;
         };

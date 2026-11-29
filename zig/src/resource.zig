@@ -325,9 +325,10 @@ fn environmentAllowed(value: []const u8, extra: []const []const u8) bool {
     for (spec.environment_values) |v| {
         if (std.mem.eql(u8, v, value)) return true;
     }
+    // Match Go's WithEnvironmentValues: extra environment entries are matched
+    // verbatim without trimming.
     for (extra) |v| {
-        const trimmed = trimUnicodeSpace(v);
-        if (trimmed.len > 0 and std.mem.eql(u8, trimmed, value)) return true;
+        if (std.mem.eql(u8, v, value)) return true;
     }
     return false;
 }
@@ -337,12 +338,10 @@ fn formatInvalidEnvDiag(gpa: Allocator, d: *Diagnostic, env_val: []const u8, ext
     defer list.deinit(gpa);
     for (spec.environment_values) |v| list.append(gpa, v) catch {};
     for (extra) |v| {
-        const t = trimUnicodeSpace(v);
-        if (t.len == 0) continue;
         const dup = for (list.items) |e| {
-            if (std.mem.eql(u8, e, t)) break true;
+            if (std.mem.eql(u8, e, v)) break true;
         } else false;
-        if (!dup) list.append(gpa, t) catch {};
+        if (!dup) list.append(gpa, v) catch {};
     }
     std.mem.sort([]const u8, list.items, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
@@ -684,18 +683,26 @@ test "enforceIdentity validates exported deployment.environment.name without tri
 
     // Padded deployment.environment.name in resource_attributes is rejected so
     // an out-of-set padded value cannot pass validation and leak onto the wire.
+    // extra_environments values are matched and formatted verbatim (matching
+    // Go's WithEnvironmentValues).
     var diag: Diagnostic = .{};
     try testing.expectError(error.InvalidEnvironment, build(testing.allocator, testing.io, .{
         .env = .hermetic,
         .sdk_version = "0.1.0",
         .service_name = "env-svc",
         .resource_attributes = &.{attribute.kv(spec.Environment.key, "production\u{00A0}")},
-        .extra_environments = &.{ "\u{00A0}", "\u{00A0}canary\u{00A0}" },
+        .extra_environments = &.{"qa"},
         .diagnostic = &diag,
     }, &policy, &counts));
-    // Diagnostic trims extra_environments with trimUnicodeSpace, dropping blank NBSP
-    // entries and rendering "canary" without NBSP padding.
-    try testing.expect(std.mem.indexOf(u8, diag.message(), "canary") != null);
-    try testing.expect(std.mem.indexOf(u8, diag.message(), "\u{00A0}canary") == null);
-    try testing.expect(std.mem.indexOf(u8, diag.message(), "(allowed: \u{00A0}") == null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "qa") != null);
+
+    // Extra environment entry with surrounding whitespace does NOT match an
+    // untrimmed value unless it matches verbatim, matching Go.
+    try testing.expectError(error.InvalidEnvironment, build(testing.allocator, testing.io, .{
+        .env = .hermetic,
+        .sdk_version = "0.1.0",
+        .service_name = "env-svc",
+        .environment = "canary",
+        .extra_environments = &.{"\u{00A0}canary\u{00A0}"},
+    }, &policy, &counts));
 }

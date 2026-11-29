@@ -176,7 +176,10 @@ pub const Server = struct {
         attr_n += 1;
         attrs_buf[attr_n] = o11y.kv("url.path", decoded_path);
         attr_n += 1;
-        if (sreq.header("host")) |host_hdr| {
+        // Prefer absolute-form request-target authority over Host (RFC 9112
+        // Section 3.2.2 and Go's net/http Request.Host).
+        const effective_host: ?[]const u8 = if (parts.authority.len > 0) parts.authority else sreq.header("host");
+        if (effective_host) |host_hdr| {
             const hp = common.parseHostPort(host_hdr, common.defaultPortForScheme(self.options.scheme));
             if (hp.address.len > 0) {
                 attrs_buf[attr_n] = o11y.kv("server.address", hp.address);

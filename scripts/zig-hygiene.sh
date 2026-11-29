@@ -3,8 +3,9 @@
 # the Zig sources: @panic, std.debug.panic, std.debug.print, and catch or
 # orelse followed by unreachable. A catch may carry an error capture, and
 # unreachable may start the next line. Any debug.print or debug.panic
-# token counts, so `const debug = std.debug;` aliases are caught, and so
-# is an alias of std.debug.print itself.
+# token counts, and file-local aliases of @import("std") and std.debug
+# (such as `const dbg = std.debug;`, `const dbg = @import("std").debug;`,
+# or `const s = @import("std"); const dbg = s.debug;`) are tracked too.
 #
 # Usage: zig-hygiene.sh [PATH...]
 #
@@ -63,7 +64,15 @@ fi
 
 # Written for POSIX awk, so it runs the same with the BSD awk on macOS.
 violations="$(awk '
-	FNR == 1 { in_test = 0; indent = ""; pending = "" }
+	FNR == 1 {
+		in_test = 0
+		indent = ""
+		pending = ""
+		split("", std_alias)
+		split("", debug_alias)
+		std_alias["std"] = 1
+		debug_alias["debug"] = 1
+	}
 	{
 		line = $0
 		if (in_test) {
@@ -82,6 +91,7 @@ violations="$(awk '
 		if (code ~ /^[ \t]*$/) next
 		text = line
 		sub(/^[ \t]+/, "", text)
+		track_aliases(line)
 		if (code ~ /@panic[(]/) report("@panic")
 		if (code ~ /(^|[^A-Za-z0-9_])catch[ \t]+(\|[^|]*\|[ \t]*)?unreachable/) report("catch unreachable")
 		if (code ~ /(^|[^A-Za-z0-9_])orelse[ \t]+unreachable/) report("orelse unreachable")
@@ -92,9 +102,80 @@ violations="$(awk '
 		if (code ~ /(^|[^A-Za-z0-9_])catch([ \t]+\|[^|]*\|)?[ \t]*$/) pending = "catch"
 		if (code ~ /(^|[^A-Za-z0-9_])orelse[ \t]*$/) pending = "orelse"
 		# std.debug.print and std.debug.panic, qualified, aliased through
-		# `const debug = std.debug;`, or aliased themselves.
-		if (code ~ /(^|[^A-Za-z0-9_])debug\.print([^A-Za-z0-9_]|$)/) report("std.debug.print")
-		if (code ~ /(^|[^A-Za-z0-9_])debug\.panic([^A-Za-z0-9_]|$)/) report("std.debug.panic")
+		# std or std.debug (including renamed aliases), or aliased themselves.
+		reported_print = 0
+		reported_panic = 0
+		for (alias in debug_alias) {
+			if (!reported_print && code ~ ("(^|[^A-Za-z0-9_])" alias "\\.print([^A-Za-z0-9_]|$)")) {
+				report("std.debug.print")
+				reported_print = 1
+			}
+			if (!reported_panic && code ~ ("(^|[^A-Za-z0-9_])" alias "\\.panic([^A-Za-z0-9_]|$)")) {
+				report("std.debug.panic")
+				reported_panic = 1
+			}
+		}
+	}
+	# strip_comments(line) removes // comments outside string/char literals
+	# while preserving string contents so @import("std") stays visible.
+	function strip_comments(line,    out, i, n, c, quote) {
+		if (line !~ /["\047]/) {
+			sub(/\/\/.*/, "", line)
+			return line
+		}
+		out = ""
+		quote = ""
+		n = length(line)
+		for (i = 1; i <= n; i++) {
+			c = substr(line, i, 1)
+			if (quote != "") {
+				out = out c
+				if (c == "\\") {
+					i++
+					if (i <= n) out = out substr(line, i, 1)
+				} else if (c == quote) {
+					quote = ""
+				}
+				continue
+			}
+			if (c == "\"" || c == "\047") {
+				quote = c
+			} else if (c == "/" && substr(line, i + 1, 1) == "/") {
+				break
+			}
+			out = out c
+		}
+		return out
+	}
+	# track_aliases(line) records renamed aliases of @import("std") and
+	# std.debug within the current file.
+	function track_aliases(line,    raw, decl, lhs, rhs, parts, n_parts) {
+		raw = strip_comments(line)
+		while (match(raw, /(^|[^A-Za-z0-9_])(const|var)[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*[^;]+;/)) {
+			decl = substr(raw, RSTART, RLENGTH)
+			raw = substr(raw, RSTART + RLENGTH)
+			sub(/^[^A-Za-z_]*/, "", decl)
+			sub(/^(const|var)[ \t]+/, "", decl)
+			sub(/;$/, "", decl)
+			match(decl, /^[A-Za-z_][A-Za-z0-9_]*/)
+			lhs = substr(decl, 1, RLENGTH)
+			rhs = substr(decl, RLENGTH + 1)
+			sub(/^[ \t]*=[ \t]*/, "", rhs)
+			sub(/[ \t]*$/, "", rhs)
+			if (rhs ~ /^@import[ \t]*\([ \t]*"std"[ \t]*\)$/) {
+				std_alias[lhs] = 1
+			} else if (rhs ~ /^@import[ \t]*\([ \t]*"std"[ \t]*\)\.debug$/) {
+				debug_alias[lhs] = 1
+			} else if (rhs ~ /^[A-Za-z_][A-Za-z0-9_]*\.debug$/) {
+				n_parts = split(rhs, parts, ".")
+				if (n_parts == 2 && (parts[1] in std_alias)) {
+					debug_alias[lhs] = 1
+				}
+			} else if (rhs ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+				if (rhs in std_alias) std_alias[lhs] = 1
+				if (rhs in debug_alias) debug_alias[lhs] = 1
+			}
+		}
 	}
 	# strip(line) returns the code on a line: the text of each string and
 	# character literal is removed, leaving its quotes, and a // comment

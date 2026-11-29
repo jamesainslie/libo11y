@@ -69,8 +69,11 @@ pub const Logger = struct {
         ) orelse return;
         defer data.release();
         if (required_attr) |req| {
-            const got = log_record.find(data.attributes, req.key) orelse return;
-            if (!got.eql(req.value)) return;
+            const got = log_record.find(data.attributes, req.key);
+            if (got == null or !got.?.eql(req.value)) {
+                provider.on_error.handle("logger", error.ExportFailed, "dropped event on OTLP leg: required attribute did not survive log record limits");
+                return;
+            }
         }
         const sc = ctx.span_context;
         if (sc.isValid()) {
@@ -98,6 +101,7 @@ pub const LoggerProvider = struct {
     limits: log_record.Limits,
     processors: []const log_processor.LogProcessor,
     policy: policy_mod.AttributePolicy,
+    on_error: processor.ErrorHandler = .ignore,
     mutex: Io.Mutex = .init,
     loggers: std.ArrayList(*Logger) = .empty,
     is_shutdown: std.atomic.Value(bool) = .init(false),
@@ -118,6 +122,7 @@ pub const LoggerProvider = struct {
         /// Copied; the processors themselves must outlive the provider.
         processors: []const log_processor.LogProcessor = &.{},
         policy: policy_mod.AttributePolicy = .noop,
+        on_error: processor.ErrorHandler = .ignore,
     };
 
     /// Creates a provider.
@@ -131,6 +136,7 @@ pub const LoggerProvider = struct {
             .limits = options.limits,
             .processors = try gpa.dupe(log_processor.LogProcessor, options.processors),
             .policy = options.policy,
+            .on_error = options.on_error,
         };
         return p;
     }
