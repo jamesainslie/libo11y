@@ -405,7 +405,7 @@ export interface SummaryView {
 }
 
 // @public
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 
 // @public (undocumented)
 export type ViewEvent = {

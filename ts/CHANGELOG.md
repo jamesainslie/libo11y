@@ -11,14 +11,24 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-29
+
+This release ships the `@libo11y/rum-react-native` preview (with its `./expo`
+entry point) alongside comprehensive consent-revocation, shutdown,
+redaction, remote-configuration, retention-buffer, session-replay, and
+cross-runtime spec parity fixes across all fourteen lockstep packages from
+the TypeScript council review program. `@libo11y/rum-react-native` is
+attached as a packed tarball to the `ts/v0.5.0` GitHub Release until its
+first manual npm publish sets up trusted publishing.
+
 ### Added
 
 - `@libo11y/rum-react-native`, RUM for React Native apps on Hermes over
-  `@libo11y/react-native`. In development: it is not released and not on
-  npm, and first ships in the next TypeScript release.
-  `setupRumReactNative` returns the same `Rum` handle as the browser's
-  `setupRum`, so `@libo11y/rum-react` and `@libo11y/rum-connect` work with
-  it unchanged. Every view is a screen, named `rum.initialViewName`
+  `@libo11y/react-native`. A preview that first ships in `ts/v0.5.0`
+  (attached as a tarball on the GitHub Release until its first npm
+  publish). `setupRumReactNative` returns the same `Rum` handle as the
+  browser's `setupRum`, so `@libo11y/rum-react` and `@libo11y/rum-connect`
+  work with it unchanged. Every view is a screen, named `rum.initialViewName`
   (default `"app"`) until a router adapter or `rum.setViewName` names it.
   The session, the retention buffer of sessions not yet kept and the
   remote configuration cache live in the app's key-value storage, written
@@ -1099,7 +1109,8 @@ with the exact `npm install` URLs. Every package now implements spec
   protobuf. `decodeOtlpProtobuf` and `normalizeOtlp` decode and compare
   bodies directly.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/ts/v0.4.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/ts/v0.5.0...HEAD
+[0.5.0]: https://github.com/libo11y/libo11y/compare/ts/v0.4.0...ts/v0.5.0
 [0.4.0]: https://github.com/libo11y/libo11y/compare/ts/v0.3.0...ts/v0.4.0
 [0.3.0]: https://github.com/libo11y/libo11y/compare/ts/v0.2.1...ts/v0.3.0
 [0.2.1]: https://github.com/libo11y/libo11y/compare/ts/v0.2.0...ts/v0.2.1

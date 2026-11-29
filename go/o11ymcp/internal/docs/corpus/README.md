@@ -99,7 +99,7 @@ introduces it.
 | `@libo11y/rum-connect` | Names the fetch spans of Connect and gRPC-Web calls by service and method | [`ts/packages/rum-connect`](ts/packages/rum-connect) | `ts/v0.3.0` |
 | `@libo11y/rum-replay` | Session replay with rrweb behind libo11y's scrubber, which masks all text by default and never records input values | [`ts/packages/rum-replay`](ts/packages/rum-replay) | `ts/v0.4.0` |
 | `@libo11y/sourcemaps` | Uploads source maps to the gateway, which uses them to symbolicate error stacks | [`ts/packages/sourcemaps`](ts/packages/sourcemaps) | `ts/v0.3.0` |
-| `@libo11y/rum-react-native` | RUM for React Native apps on Hermes, over `@libo11y/react-native` | [`ts/packages/rum-react-native`](ts/packages/rum-react-native) | In development |
+| `@libo11y/rum-react-native` | RUM for React Native apps on Hermes, over `@libo11y/react-native` | [`ts/packages/rum-react-native`](ts/packages/rum-react-native) | `ts/v0.5.0` |
 | `o11yrum-gateway` | Receives RUM OTLP, validates and enriches it, derives the RUM metrics, stores replay, and forwards the rest to your collector | [`go/o11yrum`](go/o11yrum) | `go/o11yrum/v0.1.0` |
 | RUM ops pack | Grafana dashboards and Prometheus recording and alert rules for the gateway's metrics, with a session explorer over Loki and Tempo | [`ops/`](ops/) | `ops/v0.1.0` |
 
@@ -129,7 +129,7 @@ telemetry.consent.grant();
 token for it. `@libo11y/rum`, its adapters, `@libo11y/rum-replay`, and
 `@libo11y/sourcemaps` install directly from npm (and are also attached as
 tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)).
 The gateway installs with `go install` or as the
 `ghcr.io/libo11y/o11yrum-gateway` image, as
 [Installation (Go)](#installation-go) shows. Every RUM group in the
@@ -209,7 +209,7 @@ Grafana, provision them, or install the whole pack with kustomize from the
 
 The latest Go release, `go/v0.5.1`, implements spec 1.3.0 and stamps that
 version's schema URL on every resource. The TypeScript packages at
-`ts/v0.4.0` implement spec 1.3.0 too.
+`ts/v0.5.0` implement spec 1.3.0 too.
 
 ## Quick start (Go)
 
@@ -290,7 +290,7 @@ npm install @libo11y/rum-tanstack-router
 npm install @libo11y/rum-connect
 npm install @libo11y/rum-replay      # session replay for RUM
 npm install @libo11y/react-native    # React Native apps (preview)
-npm install @libo11y/rum-react-native # RUM for React Native apps (in development)
+npm install @libo11y/rum-react-native # RUM for React Native apps (preview)
 npm install --save-dev @libo11y/sourcemaps # uploads source maps to the RUM gateway
 ```
 
@@ -303,12 +303,12 @@ by default they record nothing until the application grants consent.
 `@libo11y/rum-tanstack-router` and `@libo11y/rum-connect`, and
 `@libo11y/sourcemaps` first ship in `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native`, the platform for React
 Native apps on Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native`
-is a preview whose API can change in a minor release. All thirteen shipped
-packages are published on npm at `0.4.0` (and attached as tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
-`@libo11y/rum-react-native`, RUM for React Native apps over
-`@libo11y/react-native`, is in development and has not shipped yet. It
-first ships in the next TypeScript release.
+is a preview whose API can change in a minor release. `@libo11y/rum-react-native`,
+RUM for React Native apps over `@libo11y/react-native`, is a preview that
+first ships in `ts/v0.5.0`. Thirteen packages are published on npm at
+`0.5.0`, and all fourteen are attached as tarballs to the
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)
+(including `@libo11y/rum-react-native` until its first manual npm publish).
 
 ## Quick start (TypeScript)
 

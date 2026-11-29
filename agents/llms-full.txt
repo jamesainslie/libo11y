@@ -107,7 +107,7 @@ introduces it.
 | `@libo11y/rum-connect` | Names the fetch spans of Connect and gRPC-Web calls by service and method | [`ts/packages/rum-connect`](ts/packages/rum-connect) | `ts/v0.3.0` |
 | `@libo11y/rum-replay` | Session replay with rrweb behind libo11y's scrubber, which masks all text by default and never records input values | [`ts/packages/rum-replay`](ts/packages/rum-replay) | `ts/v0.4.0` |
 | `@libo11y/sourcemaps` | Uploads source maps to the gateway, which uses them to symbolicate error stacks | [`ts/packages/sourcemaps`](ts/packages/sourcemaps) | `ts/v0.3.0` |
-| `@libo11y/rum-react-native` | RUM for React Native apps on Hermes, over `@libo11y/react-native` | [`ts/packages/rum-react-native`](ts/packages/rum-react-native) | In development |
+| `@libo11y/rum-react-native` | RUM for React Native apps on Hermes, over `@libo11y/react-native` | [`ts/packages/rum-react-native`](ts/packages/rum-react-native) | `ts/v0.5.0` |
 | `o11yrum-gateway` | Receives RUM OTLP, validates and enriches it, derives the RUM metrics, stores replay, and forwards the rest to your collector | [`go/o11yrum`](go/o11yrum) | `go/o11yrum/v0.1.0` |
 | RUM ops pack | Grafana dashboards and Prometheus recording and alert rules for the gateway's metrics, with a session explorer over Loki and Tempo | [`ops/`](ops/) | `ops/v0.1.0` |
 
@@ -137,7 +137,7 @@ telemetry.consent.grant();
 token for it. `@libo11y/rum`, its adapters, `@libo11y/rum-replay`, and
 `@libo11y/sourcemaps` install directly from npm (and are also attached as
 tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)).
 The gateway installs with `go install` or as the
 `ghcr.io/libo11y/o11yrum-gateway` image, as
 [Installation (Go)](#installation-go) shows. Every RUM group in the
@@ -217,7 +217,7 @@ Grafana, provision them, or install the whole pack with kustomize from the
 
 The latest Go release, `go/v0.5.1`, implements spec 1.3.0 and stamps that
 version's schema URL on every resource. The TypeScript packages at
-`ts/v0.4.0` implement spec 1.3.0 too.
+`ts/v0.5.0` implement spec 1.3.0 too.
 
 ## Quick start (Go)
 
@@ -298,7 +298,7 @@ npm install @libo11y/rum-tanstack-router
 npm install @libo11y/rum-connect
 npm install @libo11y/rum-replay      # session replay for RUM
 npm install @libo11y/react-native    # React Native apps (preview)
-npm install @libo11y/rum-react-native # RUM for React Native apps (in development)
+npm install @libo11y/rum-react-native # RUM for React Native apps (preview)
 npm install --save-dev @libo11y/sourcemaps # uploads source maps to the RUM gateway
 ```
 
@@ -311,12 +311,12 @@ by default they record nothing until the application grants consent.
 `@libo11y/rum-tanstack-router` and `@libo11y/rum-connect`, and
 `@libo11y/sourcemaps` first ship in `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native`, the platform for React
 Native apps on Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native`
-is a preview whose API can change in a minor release. All thirteen shipped
-packages are published on npm at `0.4.0` (and attached as tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
-`@libo11y/rum-react-native`, RUM for React Native apps over
-`@libo11y/react-native`, is in development and has not shipped yet. It
-first ships in the next TypeScript release.
+is a preview whose API can change in a minor release. `@libo11y/rum-react-native`,
+RUM for React Native apps over `@libo11y/react-native`, is a preview that
+first ships in `ts/v0.5.0`. Thirteen packages are published on npm at
+`0.5.0`, and all fourteen are attached as tarballs to the
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)
+(including `@libo11y/rum-react-native` until its first manual npm publish).
 
 ## Quick start (TypeScript)
 
@@ -4583,7 +4583,7 @@ capabilities row by row. All three pass the full shared `conformance/` suite
 (instance-id, endpoint-sanitize, PII hash, and all 46 application registry
 cases).
 
-The matrix describes the latest releases: `go/v0.5.1`, `ts/v0.4.0`,
+The matrix describes the latest releases: `go/v0.5.1`, `ts/v0.5.0`,
 `zig/v0.1.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.2.0`.
 
 A status describes how a capability is designed and built. It does not say
@@ -4905,64 +4905,6 @@ or Spring Boot shape a deliberately different form or leave a gap.
 
 These are places where a release breaks a rule of the design contract.
 Each one is a defect to fix, not a decision.
-
-`ts/v0.4.0` has these known defects across its thirteen released packages
-(`spec`, `core`, `server`, `test`, `web`, `webext`, `rum`, `rum-react`,
-`rum-tanstack-router`, `rum-connect`, `rum-replay`, `react-native` and
-`sourcemaps`). The TypeScript council reviews found them on 2026-11-28 and
-2026-11-29, and the next TypeScript release (`ts/v0.5.0`) fixes them;
-[`ts/CHANGELOG.md`](../ts/CHANGELOG.md) describes each fix under
-`Unreleased`.
-
-- Consent revocation did not invalidate the active grant epoch on spans,
-  in-flight fetch/XHR duration metrics and propagation headers (browser
-  and React Native), injected span/log exporters and metric readers,
-  buffered exemplars, cumulative metrics, in-flight delivery retries or
-  extension worker batch acceptance; a denied start did not clear an
-  existing offline queue, and `delivery.clear()` waited on in-flight
-  network sends before clearing durable storage.
-- `OTEL_SDK_DISABLED=true` did not install a no-op tracer provider, did
-  not shut down discarded injected exporters/processors, and still allowed
-  platform retry-queue drains and webext worker batch acceptance.
-- `shutdown({ timeoutMillis })` did not bound web/webext/React Native
-  delivery drains or lease rescheduling by the caller's deadline, and a
-  failed `setupWith` could flush buffered records or wait on hung
-  exporters.
-- Log sensitivity could expand an `Error` under a classified key into
-  `exception.*`, `attrReplacer` could add top-level `trace_id`/`span_id`
-  or drop `event.name`, direct `LoggerProvider` records omitted default
-  `severityNumber`, `severityText` and empty-string `body`, an injected
-  `logProcessor` disabled the platform OTLP log exporter,
-  `WideRecord.max(NaN)` overwrote finite maxima, and `assertCorrelated`
-  did not check `span_id`.
-- `instrumentServe` sent an all-zero `Server-Timing` traceparent on
-  invalid span contexts and did not normalize method prefixes or slashless
-  route templates to match Go's `o11yhttp`; server `instrumentFetch` did
-  not redact presigned-URL signature query keys; browser fetch/XHR
-  instrumentation could fail requests on telemetry errors; and
-  `@libo11y/webext` did not remove traced `onMessage` listeners on
-  shutdown.
-- Compiled app registries were not validated at setup, `buildResource` did
-  not fall back on blank `service.version` overrides or whitespace-only
-  `service.version`/`service.instance.id`, exemplar series did not
-  preserve attribute value types or renamed metric views, integer
-  `OTEL_*` variables accepted trailing junk, and OTLP endpoint/protocol
-  precedence and strict `http/json` validation diverged from the contract.
-- `@libo11y/rum`: holding exporters could export pre-revoke batches under
-  a later grant or overlap across timeouts; retention flushes could hand
-  pre-revoke batches to delivery after revoke+regrant or starve concurrent
-  sessions' flushes; `@libo11y/rum/webext` metrics ignored the consent
-  gate and `setupRumExtension` did not memoize `shutdown()`; remote config
-  lookups could mutate live state on misses, overwrite shared docs/pin
-  order across tabs, or fall back to code defaults instead of the newest
-  cached document when a resumed session's version was missing.
-- `@libo11y/rum-replay`: segment numbers could be allocated after a revoke
-  or fail to clear across tabs, retries did not re-check session
-  eligibility, `maxQueue` was not unified across pre-compression and
-  compressed segments, and `replay().clear()` touched host-page storage in
-  extension content scripts.
-- `@libo11y/sourcemaps`: `--delete` could delete a symlink-shared source
-  map whose upload for another script had failed.
 
 `dotnet/v0.1.0` has these known defects. The first council review found
 them on 2026-11-28, and the next .NET release fixes them.
@@ -9623,33 +9565,33 @@ libo11y's own HTTP transport). They release together at one
 version from a `ts/vX.Y.Z` tag, and [CHANGELOG.md](CHANGELOG.md) lists
 each release.
 
-| Package                                                        | What it holds                                                                                                                                                                                                                                                                               |
-| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`@libo11y/spec`](packages/spec)                               | the spec constants and tables generated from `spec/registry`, the application registry validator, and the `libo11y` bin. It also runs in browsers                                                                                                                                           |
-| [`@libo11y/core`](packages/core)                               | the platform-neutral core: configuration, identity, the sensitivity policy, the logger, events, exemplars and the signal pipelines                                                                                                                                                          |
-| [`@libo11y/server`](packages/server)                           | the Bun and Node platform: `setup`, the `AsyncLocalStorage` context manager, resource detection, OTLP exporters, runtime metrics, `instrumentServe` and `instrumentFetch`                                                                                                                   |
-| [`@libo11y/test`](packages/test)                               | the hermetic recorder, its assertions, and an in-process OTLP/HTTP sink                                                                                                                                                                                                                     |
-| [`@libo11y/web`](packages/web)                                 | the browser platform: `setup` with a pluggable context manager, the browser resource, the OTLP/HTTP JSON transport with an IndexedDB retry queue, the consent gate, and `fetch`, XHR and document-load spans                                                                                |
-| [`@libo11y/webext`](packages/webext)                           | the Manifest V3 extension platform: `setupWorker` for the service worker, `setupContentScript` for content scripts and extension pages, and traced runtime messaging                                                                                                                        |
-| [`@libo11y/rum`](packages/rum)                                 | browser RUM over `@libo11y/web`: `setupRum`, sessions shared across tabs, session sampling with a retention buffer, and per-view summaries                                                                                                                                                  |
-| [`@libo11y/sourcemaps`](packages/sourcemaps)                   | the `libo11y-sourcemaps` command and `uploadSourceMaps`, which upload source maps to the RUM gateway (`go/o11yrum`) for symbolication                                                                                                                                                       |
-| [`@libo11y/rum-react`](packages/rum-react)                     | the React adapter for `@libo11y/rum`: `RumProvider`, `useRum` and `RumErrorBoundary`, which records render errors with the component stack                                                                                                                                                  |
-| [`@libo11y/rum-tanstack-router`](packages/rum-tanstack-router) | the TanStack Router adapter for `@libo11y/rum`: `instrumentTanStackRouter` names views by route template and times soft navigations                                                                                                                                                         |
-| [`@libo11y/rum-connect`](packages/rum-connect)                 | the Connect adapter for `@libo11y/rum`: `connectRequestNaming` names the fetch spans of Connect RPCs by service and method                                                                                                                                                                  |
-| [`@libo11y/rum-replay`](packages/rum-replay)                   | privacy-first session replay for `@libo11y/rum`. `replay()` records with rrweb behind libo11y's scrubber, masks text by default, never records input values and loads rrweb only to record                                                                                                  |
-| [`@libo11y/react-native`](packages/react-native)               | the React Native platform: `setupReactNative`, the mobile resource, a retry queue that saves each batch on device storage before sending, AppState flushing, consent, and `fetch` and XHR spans. `./expo` adds `setupExpo`. A preview                                                       |
-| [`@libo11y/rum-react-native`](packages/rum-react-native)       | RUM for React Native over `@libo11y/react-native`: `setupRumReactNative`, sessions that survive a relaunch, screens, the `app_load` span and per-screen summaries, with the `Rum` handle `@libo11y/rum-react` and `@libo11y/rum-connect` take. `./expo` adds `setupRumExpo`. In development |
+| Package                                                        | What it holds                                                                                                                                                                                                                                                                          |
+| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`@libo11y/spec`](packages/spec)                               | the spec constants and tables generated from `spec/registry`, the application registry validator, and the `libo11y` bin. It also runs in browsers                                                                                                                                      |
+| [`@libo11y/core`](packages/core)                               | the platform-neutral core: configuration, identity, the sensitivity policy, the logger, events, exemplars and the signal pipelines                                                                                                                                                     |
+| [`@libo11y/server`](packages/server)                           | the Bun and Node platform: `setup`, the `AsyncLocalStorage` context manager, resource detection, OTLP exporters, runtime metrics, `instrumentServe` and `instrumentFetch`                                                                                                              |
+| [`@libo11y/test`](packages/test)                               | the hermetic recorder, its assertions, and an in-process OTLP/HTTP sink                                                                                                                                                                                                                |
+| [`@libo11y/web`](packages/web)                                 | the browser platform: `setup` with a pluggable context manager, the browser resource, the OTLP/HTTP JSON transport with an IndexedDB retry queue, the consent gate, and `fetch`, XHR and document-load spans                                                                           |
+| [`@libo11y/webext`](packages/webext)                           | the Manifest V3 extension platform: `setupWorker` for the service worker, `setupContentScript` for content scripts and extension pages, and traced runtime messaging                                                                                                                   |
+| [`@libo11y/rum`](packages/rum)                                 | browser RUM over `@libo11y/web`: `setupRum`, sessions shared across tabs, session sampling with a retention buffer, and per-view summaries                                                                                                                                             |
+| [`@libo11y/sourcemaps`](packages/sourcemaps)                   | the `libo11y-sourcemaps` command and `uploadSourceMaps`, which upload source maps to the RUM gateway (`go/o11yrum`) for symbolication                                                                                                                                                  |
+| [`@libo11y/rum-react`](packages/rum-react)                     | the React adapter for `@libo11y/rum`: `RumProvider`, `useRum` and `RumErrorBoundary`, which records render errors with the component stack                                                                                                                                             |
+| [`@libo11y/rum-tanstack-router`](packages/rum-tanstack-router) | the TanStack Router adapter for `@libo11y/rum`: `instrumentTanStackRouter` names views by route template and times soft navigations                                                                                                                                                    |
+| [`@libo11y/rum-connect`](packages/rum-connect)                 | the Connect adapter for `@libo11y/rum`: `connectRequestNaming` names the fetch spans of Connect RPCs by service and method                                                                                                                                                             |
+| [`@libo11y/rum-replay`](packages/rum-replay)                   | privacy-first session replay for `@libo11y/rum`. `replay()` records with rrweb behind libo11y's scrubber, masks text by default, never records input values and loads rrweb only to record                                                                                             |
+| [`@libo11y/react-native`](packages/react-native)               | the React Native platform: `setupReactNative`, the mobile resource, a retry queue that saves each batch on device storage before sending, AppState flushing, consent, and `fetch` and XHR spans. `./expo` adds `setupExpo`. A preview                                                  |
+| [`@libo11y/rum-react-native`](packages/rum-react-native)       | RUM for React Native over `@libo11y/react-native`: `setupRumReactNative`, sessions that survive a relaunch, screens, the `app_load` span and per-screen summaries, with the `Rum` handle `@libo11y/rum-react` and `@libo11y/rum-connect` take. `./expo` adds `setupRumExpo`. A preview |
 
 `@libo11y/web` and `@libo11y/webext` first ship in `ts/v0.2.1`.
 `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
 `@libo11y/rum-connect` and `@libo11y/sourcemaps` first ship in
 `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native` first ship
-in `ts/v0.4.0`. `@libo11y/react-native` is a preview: its API can change
-in a minor release. All thirteen shipped packages are published on npm at
-`0.4.0` (and attached as tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
-`@libo11y/rum-react-native` is in development and has not shipped yet.
-It first ships in the next TypeScript release.
+in `ts/v0.4.0`, and `@libo11y/rum-react-native` first ships in `ts/v0.5.0`.
+`@libo11y/react-native` and `@libo11y/rum-react-native` are previews: their
+APIs can change in a minor release. Thirteen packages are published on npm
+at `0.5.0`, and all fourteen are attached as tarballs to the
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)
+(including `@libo11y/rum-react-native` until its first manual npm publish).
 Every package implements spec 1.3.0.
 [docs/PARITY.md](../docs/PARITY.md) compares every capability with Go.
 
@@ -10330,10 +10272,9 @@ imports none of them. Tested on Expo SDK 58 only.
 ## Status
 
 A preview. The package first ships in `ts/v0.4.0`, is published on npm at
-`0.4.0` (and attached as a tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)),
-and its API can change in a minor release until the RUM package for React
-Native, `@libo11y/rum-react-native`, ships on top of it:
+`0.5.0` (and attached as a tarball to the
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)),
+and its API can change in a minor release:
 
 ```sh
 npm install @libo11y/react-native
@@ -10363,9 +10304,9 @@ and 2.x transports.
 ## Status
 
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
-the same version, and is published on npm at `0.4.0` (also attached as a
+the same version, and is published on npm at `0.5.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)).
 
 ## Usage
 
@@ -10529,9 +10470,11 @@ not that tap's child.
 
 ## Status
 
-In development. The package has no installable release yet and first
-ships in the next TypeScript release, after `ts/v0.4.0`. Errors, taps
-and the Expo Router adapter come in later steps.
+A preview. The package first ships in `ts/v0.5.0` (attached as a tarball
+to the
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)
+until its first manual npm publish), and its API can change in a minor
+release. Errors, taps and the Expo Router adapter come in later steps.
 
 ---
 
@@ -10554,9 +10497,9 @@ It needs React 18.3 or 19 as a peer dependency.
 ## Status
 
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
-the same version, and is published on npm at `0.4.0` (also attached as a
+the same version, and is published on npm at `0.5.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)).
 
 ## Usage
 
@@ -10650,9 +10593,9 @@ npm install @libo11y/rum @libo11y/rum-replay
 ## Status
 
 The package first ships in `ts/v0.4.0`, releases with `@libo11y/rum` at
-the same version, and is published on npm at `0.4.0` (also attached as a
+the same version, and is published on npm at `0.5.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)).
 
 The RUM gateway stores what it uploads from `go/o11yrum/v0.2.0` on, once
 an app enables replay; see
@@ -10872,9 +10815,9 @@ Its tests run against `@tanstack/router-core` 1.171 and
 ## Status
 
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
-the same version, and is published on npm at `0.4.0` (also attached as a
+the same version, and is published on npm at `0.5.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)).
 
 ## Usage
 
@@ -10957,9 +10900,9 @@ npm install @libo11y/rum
 
 ## Status
 
-The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
+The package first ships in `ts/v0.3.0` and is published on npm at `0.5.0`
 (also attached as a tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)).
 
 The package has the core (sessions, consent, sampling, the retention
 buffer and view summaries), the `views()`, `actions()`, `errors()`,
@@ -11812,9 +11755,9 @@ fingerprint. It runs on Bun 1.3.13 and Node 24.
 npm install --save-dev @libo11y/sourcemaps
 ```
 
-The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
+The package first ships in `ts/v0.3.0` and is published on npm at `0.5.0`
 (also attached as a tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)).
 
 The gateway stores each map under the app's `service.name`, the release's
 `service.version`, the over-the-air update ID when there is one, and the
