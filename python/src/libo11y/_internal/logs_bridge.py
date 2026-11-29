@@ -337,11 +337,13 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
         policy: SensitivityPolicy,
         error_handler: ErrorHandler | None = None,
         *,
+        resource: Resource,
         max_value_len: int | None = None,
     ) -> None:
         super().__init__()
         self._policy = policy
         self._error_handler: ErrorHandler | None = error_handler
+        self._resource = resource
         self._max_value_len = max_value_len
         self._closed = False
 
@@ -391,6 +393,7 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
         rewritten_tokens: dict[tuple[str, ...], frozenset[str]],
     ) -> dict[tuple[str, ...], frozenset[str]]:
         """Re-apply SensitivityPolicy after a user processor mutates log_record."""
+        log_record.resource = self._resource
         rec = log_record.log_record
         if rec.body is not None and not isinstance(
             rec.body, (bool, int, float, str, bytes, bytearray)
@@ -432,6 +435,7 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
         processors = self._log_record_processors
         if not processors:
             return
+        log_record.resource = self._resource
         rec = log_record.log_record
         already = _CLASSIFIED_RECORD.get() is rec
         rewritten_paths: set[tuple[str, ...]] = set()
@@ -514,6 +518,7 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
         rewritten_tokens = _extract_rewritten_tokens(
             cast(Mapping[str, Any] | None, rec.attributes), rewritten_paths
         )
+        correlation = rec.trace_id, rec.span_id, rec.trace_flags
         reset_tok = _CLASSIFIED_RECORD.set(None) if already else None
         reset_rewritten = _REWRITTEN_PII_PATHS.set(frozenset()) if already else None
         reset_raw = _RAW_COMPOSITES.set(None)
@@ -539,11 +544,17 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
                     except Exception as exc:
                         self._report(exc)
                 else:
+                    writable_attrs = log_record.log_record.attributes
+                    if isinstance(writable_attrs, BoundedAttributes):
+                        # Policy applies the length limit after it hashes newly added values.
+                        writable_attrs.max_value_len = None
                     try:
                         processor.on_emit(log_record)
                     except Exception as exc:
                         self._report(exc)
                     finally:
+                        rec = log_record.log_record
+                        rec.trace_id, rec.span_id, rec.trace_flags = correlation
                         rewritten_tokens = self._reenforce_after_processor(
                             log_record, rewritten_tokens
                         )
@@ -815,7 +826,7 @@ def build_logger_provider(
         resource=resource,
         shutdown_on_exit=False,
         multi_log_record_processor=_PolicyLogRecordProcessors(
-            policy, error_handler=opts.error_handler, max_value_len=max_value_len
+            policy, error_handler=opts.error_handler, resource=resource, max_value_len=max_value_len
         ),
         log_record_limits=log_limits,
     )
