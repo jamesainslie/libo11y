@@ -281,3 +281,56 @@ def test_quoted_postponed_annotations_still_redact_and_validate() -> None:
         @dataclasses.dataclass
         class _QuotedUnresolved:
             token: "Annotated[str, UNDEFINED_TAG_NAME]"  # type: ignore[name-defined]  # noqa: F821, UP037
+
+
+type _ModuleProtected = Annotated[str, "secret"]
+type _ModuleChained = _ModuleProtected
+type _ModuleGenericBox[T] = Annotated[T, "mask"]
+type _ModuleBadTag = Annotated[str, "not-a-valid-tag"]
+type _ModuleCyclic = _ModuleCyclic  # type: ignore[misc]
+
+
+def test_pep695_type_aliases_redact_and_validate_tags() -> None:
+    import dataclasses
+
+    from libo11y.redact import REDACTED, to_redacted_dict
+
+    @redacted
+    @dataclasses.dataclass
+    class _WithAliases:
+        secret_field: _ModuleProtected
+        chained_field: _ModuleChained
+        generic_field: _ModuleGenericBox[str]
+        wrapped_field: Annotated[_ModuleProtected, "mask"]
+
+    obj = _WithAliases(
+        secret_field="raw-secret",
+        chained_field="raw-chained",
+        generic_field="1234",
+        wrapped_field="raw-wrapped",
+    )
+    assert to_redacted_dict(obj) == {
+        "secret_field": REDACTED,
+        "chained_field": REDACTED,
+        "generic_field": "XXXX",
+        "wrapped_field": REDACTED,
+    }
+    rendered = repr(obj)
+    assert "raw-secret" not in rendered
+    assert "raw-chained" not in rendered
+    assert "1234" not in rendered
+    assert "raw-wrapped" not in rendered
+
+    with pytest.raises(TypeError, match="unknown redaction tag"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _WithBadAlias:
+            token: _ModuleBadTag
+
+    with pytest.raises(TypeError, match="cyclic type alias"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _WithCyclicAlias:
+            token: _ModuleCyclic

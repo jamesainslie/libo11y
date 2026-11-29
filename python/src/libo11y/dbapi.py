@@ -267,7 +267,11 @@ class WrappedCursor:
         self._cursor.close()
 
     def __iter__(self) -> Iterator[Any]:
-        return iter(self._cursor)
+        it = iter(self._cursor)
+        return self if it is self._cursor else it
+
+    def __next__(self) -> Any:
+        return next(self._cursor)
 
     def __enter__(self) -> WrappedCursor:
         enter = getattr(self._cursor, "__enter__", None)
@@ -289,6 +293,18 @@ class WrappedCursor:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._cursor, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("_cursor", "_ins"):
+            object.__setattr__(self, name, value)
+            return
+        setattr(self._cursor, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in ("_cursor", "_ins"):
+            object.__delattr__(self, name)
+            return
+        delattr(self._cursor, name)
 
 
 class WrappedConnection:
@@ -359,6 +375,18 @@ class WrappedConnection:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._conn, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("_conn", "_ins"):
+            object.__setattr__(self, name, value)
+            return
+        setattr(self._conn, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in ("_conn", "_ins"):
+            object.__delattr__(self, name)
+            return
+        delattr(self._conn, name)
 
 
 def wrap(

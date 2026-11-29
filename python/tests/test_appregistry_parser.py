@@ -137,3 +137,44 @@ def test_depth_error_in_second_document_loses_to_first_document_problem(
     monkeypatch.setattr(yamlv3, "MAX_DEPTH", _TEST_DEPTH)
     text = "schema: x\nbogus: 1\n---\n" + _flow_sequences("a", _TEST_DEPTH + 1)
     assert _parse_kind(text) == "unknown-key"
+
+
+def test_explicit_merge_tag_on_quoted_key_merges_and_plain_quoted_stays_string() -> None:
+    from libo11y.spec.appregistry import parse_app_registry
+
+    merged_doc = (
+        "schema: libo11y.app-registry/v1\n"
+        "namespace: shop\n"
+        "attributes:\n"
+        "  shop.order.id:\n"
+        '    !!merge "<<": {type: string, sensitivity: internal, cardinality: unbounded}\n'
+    )
+    reg = parse_app_registry(merged_doc)
+    assert reg.namespace == "shop"
+    assert reg.attributes["shop.order.id"].sensitivity == "internal"
+
+    quoted_doc = (
+        "schema: libo11y.app-registry/v1\n"
+        "namespace: shop\n"
+        "attributes:\n"
+        "  shop.order.id:\n"
+        '    "<<": {type: string, sensitivity: internal, cardinality: unbounded}\n'
+    )
+    assert _parse_kind(quoted_doc) == "unknown-key"
+
+
+def test_deeply_nested_merge_chain_decodes_without_recursion_error() -> None:
+    from libo11y.spec.appregistry import parse_app_registry
+
+    depth = 1200
+    inner = "{type: string, sensitivity: internal, cardinality: unbounded}"
+    merged = ("{<<: " * depth) + inner + ("}" * depth)
+    doc = (
+        "schema: libo11y.app-registry/v1\n"
+        "namespace: shop\n"
+        "attributes:\n"
+        f"  shop.order.id: {merged}\n"
+    )
+    reg = parse_app_registry(doc)
+    assert reg.namespace == "shop"
+    assert reg.attributes["shop.order.id"].type == "string"
