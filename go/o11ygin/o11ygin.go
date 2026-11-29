@@ -159,10 +159,11 @@ func Middleware(operation string, opts ...Option) gin.HandlerFunc {
 	}
 	// Filters are evaluated once below, before either timingWriter or otelgin
 	// modifies the request context, so otelgin receives no filters of its own.
+	// Every instrumented path copies MultipartForm back to the original
+	// *http.Request on exit (including panics) because otelgin and timingWriter
+	// run handlers on request clones made via WithContext, and net/http cleans
+	// up temporary upload files through the original request.
 	instrumented := otelgin.Middleware(operation, ginOpts...)
-	if !cfg.serverTiming && len(cfg.filters) == 0 {
-		return instrumented
-	}
 	return func(c *gin.Context) {
 		for _, allow := range cfg.filters {
 			if !allow(c.Request) {
@@ -170,14 +171,20 @@ func Middleware(operation string, opts ...Option) gin.HandlerFunc {
 				return
 			}
 		}
+		origReq := c.Request
+		defer func() {
+			if c.Request != nil && c.Request != origReq && c.Request.MultipartForm != nil {
+				origReq.MultipartForm = c.Request.MultipartForm
+			}
+		}()
 		if !cfg.serverTiming {
 			instrumented(c)
 			return
 		}
-		savedWriter, savedCtx := c.Writer, c.Request.Context()
+		savedWriter, savedCtx := c.Writer, origReq.Context()
 		w := &timingWriter{ResponseWriter: savedWriter}
 		c.Writer = w
-		c.Request = c.Request.WithContext(context.WithValue(savedCtx, timingKey{}, w))
+		c.Request = origReq.WithContext(context.WithValue(savedCtx, timingKey{}, w))
 		defer func() {
 			c.Writer = savedWriter
 			c.Request = c.Request.WithContext(savedCtx)

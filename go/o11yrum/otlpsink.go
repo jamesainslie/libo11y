@@ -128,7 +128,7 @@ func NewOTLPSink(cfg OTLPSinkConfig) (*OTLPSink, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return nil, errors.New("o11yrum: otlp sink: endpoint must be an http or https URL")
 	}
-	if u.RawQuery != "" || u.Fragment != "" || u.User != nil || u.ForceQuery || u.Opaque != "" {
+	if u.RawQuery != "" || u.Fragment != "" || strings.Contains(cfg.Endpoint, "#") || u.User != nil || u.ForceQuery || u.Opaque != "" {
 		return nil, errors.New("o11yrum: otlp sink: endpoint must not carry a query, fragment or userinfo")
 	}
 	if port := u.Port(); port != "" {
@@ -213,7 +213,7 @@ func grpcTarget(raw string) (target, tlsServerName string, secure bool, err erro
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return "", "", false, errors.New("o11yrum: otlp sink: endpoint must be an http or https URL")
 	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil || u.ForceQuery || u.Opaque != "" {
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || strings.Contains(raw, "#") || u.User != nil || u.ForceQuery || u.Opaque != "" {
 		return "", "", false, errors.New("o11yrum: otlp sink: grpc endpoint must not carry a path, query, fragment or userinfo")
 	}
 	port := u.Port()
