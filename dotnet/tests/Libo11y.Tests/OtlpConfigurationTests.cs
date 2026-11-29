@@ -554,11 +554,7 @@ public sealed class OtlpConfigurationTests
 
             const string message = "scheduled log record";
             telemetry.Log(LogLevel.Information, message);
-            var elapsed = Stopwatch.StartNew();
-            while (receiver.LogRequests.Count == 0 && elapsed.Elapsed < TimeSpan.FromSeconds(4))
-            {
-                await Task.Delay(20);
-            }
+            await WaitForLogRequestAsync(receiver);
 
             Assert.Contains(receiver.LogRequests, request =>
                 Encoding.UTF8.GetString(request.Body).Contains(message, StringComparison.Ordinal));
@@ -567,6 +563,38 @@ public sealed class OtlpConfigurationTests
         {
             System.Environment.SetEnvironmentVariable(delayVariable, originalDelay);
             System.Environment.SetEnvironmentVariable(batchVariable, originalBatchSize);
+        }
+    }
+
+    [Fact]
+    public async Task ForceFlush_TriggersExportOfQueuedOtlpLogs()
+    {
+        using var receiver = new OtlpHttpReceiver();
+        var env = new Dictionary<string, string>
+        {
+            ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+            ["OTEL_TRACES_EXPORTER"] = "none",
+            ["OTEL_METRICS_EXPORTER"] = "none",
+            ["OTEL_BLRP_SCHEDULE_DELAY"] = "60000",
+        };
+        using var telemetry = O11y.Init(OtlpOptions("otlp-flush-logs", env));
+        const string message = "queued log flush marker";
+        telemetry.Log(LogLevel.Information, message);
+
+        Assert.True(telemetry.ForceFlush());
+        // OpenTelemetry 1.21 can finish flushing once the batch has been dequeued.
+        await WaitForLogRequestAsync(receiver);
+
+        Assert.Contains(message, Encoding.UTF8.GetString(Assert.Single(receiver.LogRequests).Body));
+        Assert.NotNull(telemetry.LoggerProvider);
+    }
+
+    private static async Task WaitForLogRequestAsync(OtlpHttpReceiver receiver)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (receiver.LogRequests.Count == 0 && elapsed.Elapsed < TimeSpan.FromSeconds(4))
+        {
+            await Task.Delay(20);
         }
     }
 
