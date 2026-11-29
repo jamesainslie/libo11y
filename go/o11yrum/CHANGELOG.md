@@ -66,6 +66,9 @@ HTTP/gRPC sink hardening. It still requires
 - Shared the per-frame resolve and caller-name pass between the gateway
   and `Symbolicator`, removed a dead `sourcemap.Parse` reference, and
   updated `README.md` for `v0.3.0` and the exported `Symbolicator` API.
+- Gateway symbolication batch budgets now count every cache-miss store read
+  against the per-batch load limit and the batch deadline instead of
+  exempting repeated uncacheable keys.
 
 ## [0.3.0] - 2026-11-28
 

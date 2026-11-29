@@ -98,7 +98,7 @@ const (
 // thousands of store reads on the request's goroutine. Maps already in
 // memory cost nothing against it.
 const (
-	maxLoadsPerBatch   = 16              // distinct maps one batch may read from the store
+	maxLoadsPerBatch   = 16              // cache-miss store reads one batch may start
 	defaultBatchBudget = 2 * time.Second // after this, no new read starts
 	storeReadTimeout   = 2 * time.Second // bounds one read
 )
@@ -148,25 +148,24 @@ func newSymbolicator(store ObjectStore, cfg SymbolicationConfig, d symbolicatorD
 
 // loadBudget is one batch's allowance of store reads.
 type loadBudget struct {
-	loaded   map[string]bool
+	loads    int
 	deadline time.Time
 }
 
 func (s *symbolicator) newBudget() *loadBudget {
 	// Wall time, not the handler's clock: the budget bounds real latency.
-	return &loadBudget{loaded: map[string]bool{}, deadline: time.Now().Add(s.batchBudget)}
+	return &loadBudget{deadline: time.Now().Add(s.batchBudget)}
 }
 
-// allow reports whether key may be read from the store. A key the batch
-// already read is always allowed, because the cache now answers it.
-func (b *loadBudget) allow(key string) bool {
-	if b.loaded[key] {
-		return true
-	}
-	if len(b.loaded) >= maxLoadsPerBatch || !time.Now().Before(b.deadline) {
+// allow reports whether another cache-miss store read may start in this
+// batch. Cache hits bypass the budget before allow is called, so every call
+// here is an actual store read, including repeated reads of a map too large
+// to stay in the cache.
+func (b *loadBudget) allow() bool {
+	if b.loads >= maxLoadsPerBatch || !time.Now().Before(b.deadline) {
 		return false
 	}
-	b.loaded[key] = true
+	b.loads++
 	return true
 }
 
@@ -330,7 +329,7 @@ func resolveTrace(
 		if !cached {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				err = ctxErr
-			} else if budget != nil && !budget.allow(key) {
+			} else if budget != nil && !budget.allow() {
 				if tally != nil {
 					tally[frameSkipped]++
 				}

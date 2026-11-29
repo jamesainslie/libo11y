@@ -490,6 +490,53 @@ func TestSymbolicateBatchDeadline(t *testing.T) {
 	}
 }
 
+// TestSymbolicateBatchBudgetCapsUncacheableRepeatedKey verifies that a map
+// too large to stay in the cache cannot bypass maxLoadsPerBatch or the batch
+// deadline when repeated across frames in one batch.
+func TestSymbolicateBatchBudgetCapsUncacheableRepeatedKey(t *testing.T) {
+	raw := fixtureMap(t)
+	key := sourcemapKey("shop-web", "1.4.2", "", "/assets/app.js")
+	sameScriptStack := func(n int) string {
+		var b strings.Builder
+		b.WriteString("Error: x")
+		for range n {
+			b.WriteString("\n    at u (https://shop.example/assets/app.js:1:1)")
+		}
+		return b.String()
+	}
+
+	t.Run("load count cap", func(t *testing.T) {
+		store := newMemStore()
+		_ = store.Put(context.Background(), key, raw)
+		cfg := testSymCfg
+		cfg.CacheBytes = 1 // every valid parsed map is uncacheable
+		s := newSymbolicator(store, cfg, symbolicatorDeps{now: time.Now})
+		ld, _ := errorLogs("Error", "x", sameScriptStack(maxLoadsPerBatch+9))
+		s.logs(context.Background(), "shop-web", "shop-web", ld)
+		if got := totalReads(store); got != maxLoadsPerBatch {
+			t.Fatalf("store reads = %d, want %d", got, maxLoadsPerBatch)
+		}
+	})
+
+	t.Run("batch deadline", func(t *testing.T) {
+		store := newMemStore()
+		_ = store.Put(context.Background(), key, raw)
+		cfg := testSymCfg
+		cfg.CacheBytes = 1
+		s := newSymbolicator(slowStore{memStore: store, delay: 40 * time.Millisecond}, cfg, symbolicatorDeps{now: time.Now})
+		s.batchBudget = 100 * time.Millisecond
+		ld, _ := errorLogs("Error", "x", sameScriptStack(10))
+		start := time.Now()
+		s.logs(context.Background(), "shop-web", "shop-web", ld)
+		if got := totalReads(store); got > 4 {
+			t.Fatalf("store reads = %d past 100ms budget of 40ms reads", got)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("the batch took %v", d)
+		}
+	})
+}
+
 func TestCachePositiveTTL(t *testing.T) {
 	store := newMemStore()
 	_ = store.Put(context.Background(), "k", fixtureMap(t))

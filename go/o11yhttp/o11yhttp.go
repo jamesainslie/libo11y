@@ -153,7 +153,7 @@ func NewMiddleware(operation string, opts ...Option) func(http.Handler) http.Han
 		if cfg.serverTiming {
 			instrumented = cfg.wrapServerTiming(instrumented)
 		}
-		instrumented = otel(cfg.finishSpan(instrumented))
+		instrumented = otel(cfg.finishSpan(operation, instrumented))
 		if len(cfg.filters) == 0 {
 			return instrumented
 		}
@@ -225,13 +225,14 @@ func restoreRequest(outer, clone *http.Request) {
 // span and labels the duration metric from that pattern but reads it for
 // the span's attributes before the mux has run.
 //
-// It marks the span as failed when the handler panics, then re-panics so
-// net/http's own recovery still runs. otelhttp has no recover of its own,
-// so without this a panicking request ends with an Unset span status. The
-// exception event itself is not recorded here: the SDK span's End,
-// deferred by otelhttp, already records one for an in-flight panic, and a
-// second would duplicate it.
-func (c *config) finishSpan(next http.Handler) http.Handler {
+// It marks the span as failed when the handler panics, renames it from the
+// matched pattern (because otelhttp skips its post-handler rename on panic),
+// and re-panics so net/http's own recovery still runs. otelhttp has no
+// recover of its own, so without this a panicking request ends with an Unset
+// span status and a method-only span name. The exception event itself is not
+// recorded here: the SDK span's End, deferred by otelhttp, already records
+// one for an in-flight panic, and a second would duplicate it.
+func (c *config) finishSpan(operation string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			span := trace.SpanFromContext(r.Context())
@@ -240,6 +241,9 @@ func (c *config) finishSpan(next http.Handler) http.Handler {
 			}
 			if p := recover(); p != nil {
 				span.SetStatus(codes.Error, "panic")
+				if r.Pattern != "" {
+					span.SetName(c.nameFormatter(operation, r))
+				}
 				panic(p)
 			}
 		}()
