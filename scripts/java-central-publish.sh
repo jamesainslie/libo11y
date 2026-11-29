@@ -53,6 +53,9 @@ if [[ -z "${MAVEN_CENTRAL_USERNAME:-}" || -z "${MAVEN_CENTRAL_PASSWORD:-}" ]]; t
 fi
 poll_seconds="${JAVA_CENTRAL_POLL_SECONDS:-15}"
 max_polls="${JAVA_CENTRAL_MAX_POLLS:-120}"
+connect_timeout="${JAVA_CENTRAL_CONNECT_TIMEOUT:-15}"
+request_timeout="${JAVA_CENTRAL_REQUEST_TIMEOUT:-60}"
+upload_timeout="${JAVA_CENTRAL_UPLOAD_TIMEOUT:-300}"
 
 portal="https://central.sonatype.com/api/v1/publisher"
 pom_url="https://repo1.maven.org/maven2/ing/o11y/libo11y/$plain/libo11y-$plain.pom"
@@ -62,7 +65,8 @@ trap 'rm -rf -- "$work"' EXIT
 
 # Only a 404 means the version is free. Any other answer than 200 leaves the
 # question open, and uploading on a guess could fail halfway.
-code="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "$pom_url")" ||
+code="$(curl --silent --show-error --connect-timeout "$connect_timeout" --max-time "$request_timeout" \
+	--output /dev/null --write-out '%{http_code}' "$pom_url")" ||
 	fail "could not ask Maven Central whether $plain exists"
 case "$code" in
 200)
@@ -92,15 +96,17 @@ fi
 # drop_deployment ID: remove a deployment that was only uploaded to be
 # validated. The Portal accepts this for a validated or failed deployment.
 drop_deployment() {
-	curl --silent --show-error --fail-with-body --request DELETE \
-		--header "@$header" "$portal/deployment/$1" >/dev/null ||
+	curl --silent --show-error --fail-with-body \
+		--connect-timeout "$connect_timeout" --max-time "$request_timeout" \
+		--request DELETE --header "@$header" "$portal/deployment/$1" >/dev/null ||
 		fail "could not drop deployment $1; drop it at https://central.sonatype.com/publishing/deployments"
 	echo "java-central-publish: dropped deployment $1"
 }
 
 upload_status=0
-deployment="$(curl --silent --show-error --fail-with-body --request POST \
-	--header "@$header" --form "bundle=@$bundle" \
+deployment="$(curl --silent --show-error --fail-with-body \
+	--connect-timeout "$connect_timeout" --max-time "$upload_timeout" \
+	--request POST --header "@$header" --form "bundle=@$bundle" \
 	"$portal/upload?name=libo11y-java-$plain&publishingType=$publishing_type")" || upload_status=$?
 if [[ "$upload_status" -ne 0 ]]; then
 	echo "$deployment" >&2
@@ -110,10 +116,32 @@ deployment="$(tr -d '[:space:]' <<<"$deployment")"
 [[ -n "$deployment" ]] || fail "the Portal returned no deployment ID"
 echo "java-central-publish: uploaded deployment $deployment"
 
+poll_budget=$((max_polls * poll_seconds))
+if [[ "$poll_budget" -gt 0 ]]; then
+	poll_deadline=$((SECONDS + poll_budget))
+else
+	poll_deadline=0
+fi
+
 state=""
 for ((poll = 1; poll <= max_polls; poll++)); do
-	body="$(curl --silent --show-error --fail-with-body --request POST \
-		--header "@$header" "$portal/status?id=$deployment")" ||
+	status_max_time="$request_timeout"
+	if [[ "$poll_deadline" -gt 0 ]]; then
+		remaining=$((poll_deadline - SECONDS))
+		if [[ "$remaining" -le 0 ]]; then
+			break
+		fi
+		if [[ "$remaining" -lt "$status_max_time" ]]; then
+			status_max_time="$remaining"
+		fi
+	fi
+	status_connect="$connect_timeout"
+	if [[ "$status_connect" -gt "$status_max_time" ]]; then
+		status_connect="$status_max_time"
+	fi
+	body="$(curl --silent --show-error --fail-with-body \
+		--connect-timeout "$status_connect" --max-time "$status_max_time" \
+		--request POST --header "@$header" "$portal/status?id=$deployment")" ||
 		fail "could not read the status of deployment $deployment"
 	state="$(sed -nE 's/.*"deploymentState"[[:space:]]*:[[:space:]]*"([A-Z_]+)".*/\1/p' <<<"$body" | head -n 1)"
 	case "$state" in

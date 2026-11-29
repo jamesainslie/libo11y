@@ -355,6 +355,10 @@ public final class PolicyBridges {
             return guardedStops;
         }
 
+        public SensitivityPolicy policy() {
+            return policy;
+        }
+
         @Override
         public void onStart(Context parentContext, ReadWriteSpan span) {
             delegate.onStart(parentContext, span);
@@ -515,6 +519,10 @@ public final class PolicyBridges {
 
         public List<GuardedStop> guardedStops() {
             return guardedStops;
+        }
+
+        public SensitivityPolicy policy() {
+            return policy;
         }
 
         /**

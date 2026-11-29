@@ -93,6 +93,11 @@ class AttachModeTest {
                 opts);
 
         try {
+            assertEquals("off", telemetry.effectiveConfig().get("o11y.config.console"));
+            assertEquals("INFO", telemetry.effectiveConfig().get("o11y.config.level"));
+            assertEquals("hash", telemetry.effectiveConfig().get("o11y.config.pii_mode"));
+            assertNotNull(telemetry.effectiveConfig().get("o11y.config.propagators"));
+
             Span span = telemetry
                     .tracer("attach-test")
                     .spanBuilder("op")
@@ -234,6 +239,83 @@ class AttachModeTest {
             badLogger.shutdown();
             meterProvider2.shutdown();
         }
+
+        // Front created by a different O11yPolicy instance must be rejected.
+        O11yPolicy otherPolicy = O11y.createPolicy(opts);
+        SpanProcessor foreignSpanFront = otherPolicy.wrapSpanProcessors(List.of());
+        SdkTracerProvider foreignTracer = SdkTracerProvider.builder()
+                .setResource(resource)
+                .addSpanProcessor(foreignSpanFront)
+                .build();
+        SdkLoggerProvider okLogger = SdkLoggerProvider.builder()
+                .setResource(resource)
+                .addLogRecordProcessor(logFront)
+                .build();
+        SdkMeterProvider okMeter =
+                SdkMeterProvider.builder().setResource(resource).build();
+        try {
+            O11yException ex = assertThrows(
+                    O11yException.class,
+                    () -> O11y.attach(
+                            O11y.Attachment.builder()
+                                    .sdkTracerProvider(foreignTracer)
+                                    .sdkMeterProvider(okMeter)
+                                    .sdkLoggerProvider(okLogger)
+                                    .propagators(ContextPropagators.noop())
+                                    .resource(resource)
+                                    .policy(policy)
+                                    .spanFront(foreignSpanFront)
+                                    .logFront(logFront)
+                                    .runCanary(false)
+                                    .build(),
+                            opts));
+            assertEquals(O11yException.ErrorCode.INVALID_OPTION, ex.code());
+        } finally {
+            foreignTracer.shutdown();
+            okLogger.shutdown();
+            okMeter.shutdown();
+        }
+
+        // Spoofing ", spanProcessor=<front>" inside a Resource attribute must not bypass front verification.
+        Resource spoofedResource = resource.merge(Resource.create(
+                Attributes.of(AttributeKey.stringKey("app.note"), ", spanProcessor=" + spanFront + "}")));
+        SdkTracerProvider spoofedTracer = SdkTracerProvider.builder()
+                .setResource(spoofedResource)
+                .addSpanProcessor(new TestParts.StoppableSpanProcessor())
+                .build();
+        SdkLoggerProvider okLogger2 = SdkLoggerProvider.builder()
+                .setResource(spoofedResource)
+                .addLogRecordProcessor(logFront)
+                .build();
+        SdkMeterProvider okMeter2 =
+                SdkMeterProvider.builder().setResource(spoofedResource).build();
+        try {
+            O11yException ex = assertThrows(
+                    O11yException.class,
+                    () -> O11y.attach(
+                            O11y.Attachment.builder()
+                                    .sdkTracerProvider(spoofedTracer)
+                                    .sdkMeterProvider(okMeter2)
+                                    .sdkLoggerProvider(okLogger2)
+                                    .propagators(ContextPropagators.noop())
+                                    .resource(spoofedResource)
+                                    .policy(policy)
+                                    .spanFront(spanFront)
+                                    .logFront(logFront)
+                                    .runCanary(false)
+                                    .build(),
+                            opts));
+            assertEquals(O11yException.ErrorCode.INVALID_OPTION, ex.code());
+        } finally {
+            spoofedTracer.shutdown();
+            okLogger2.shutdown();
+            okMeter2.shutdown();
+        }
+
+        // O11yPolicy.explicitBucketAggregation rejects invalid boundaries with INVALID_OPTION.
+        O11yException badBucket = assertThrows(
+                O11yException.class, () -> O11yPolicy.explicitBucketAggregation("http.latency", List.of(1.0, 0.5)));
+        assertEquals(O11yException.ErrorCode.INVALID_OPTION, badBucket.code());
     }
 
     @Test

@@ -849,10 +849,13 @@ class LifecycleDeadlineTest {
         assertFalse(output.contains(rawSecret), "close() leaked raw secret: " + output);
         assertTrue(output.contains(Redact.REDACTED), "close() should report REDACTED: " + output);
 
-        // Programmatic shutdown() still preserves the original throwable while toException() scrubs the summary.
+        // Programmatic shutdown() still preserves the original throwable while toException() and
+        // toString() both scrub the summary.
         Telemetry t2 = O11y.init(options().addSpanProcessor(secretFail).build());
         ShutdownReport report = t2.shutdown(Duration.ofSeconds(2));
         assertInstanceOf(SecretShutdownException.class, report.traceError());
+        assertFalse(report.toString().contains(rawSecret), "ShutdownReport.toString() leaked: " + report);
+        assertTrue(report.toString().contains(Redact.REDACTED), "ShutdownReport.toString(): " + report);
         O11yException ex = report.toException();
         assertNotNull(ex);
         assertFalse(ex.getMessage().contains(rawSecret), ex.getMessage());

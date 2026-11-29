@@ -132,4 +132,59 @@ if ! grep -q "which the layout does not hold" "$err_file"; then
 fi
 pass=$((pass + 1))
 
+# Fake gpg for signing loop fixtures.
+sign_bin="$tmp/sign-bin"
+mkdir -p "$sign_bin"
+cat >"$sign_bin/gpg" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+prev=""
+for arg in "$@"; do
+	if [[ "$prev" == "--output" ]]; then
+		out="$arg"
+	fi
+	prev="$arg"
+done
+if [[ -n "$out" ]]; then
+	printf 'FAKE-SIG\n' >"$out"
+fi
+EOF
+chmod +x "$sign_bin/gpg"
+
+# 9. Signing loop signs and verifies staged artifacts and skips checksum/asc files.
+mkdir -p "$tmp/sign-ok/ing/o11y/libo11y/0.2.0"
+printf 'jar-bytes' >"$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar"
+printf 'md5-bytes' >"$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar.md5"
+MAVEN_GPG_PRIVATE_KEY="FAKE-KEY" PATH="$sign_bin:$PATH" \
+	"$script" --sign-staged-only "$tmp/sign-ok" >/dev/null ||
+	fail_test "signing loop should succeed on valid staged artifacts"
+[[ -f "$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar.asc" ]] ||
+	fail_test "signing loop did not write .asc file"
+[[ ! -f "$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar.md5.asc" ]] ||
+	fail_test "signing loop should not sign .md5 files"
+pass=$((pass + 1))
+
+# 10. Signing loop fails closed when find exits non-zero after partial output.
+err_file="$tmp/sign-partial.err"
+status=0
+FAKE_FIND_FILE="$tmp/sign-ok/ing/o11y/libo11y/0.2.0/libo11y-0.2.0.jar" \
+	MAVEN_GPG_PRIVATE_KEY="FAKE-KEY" PATH="$partial_bin:$sign_bin:$PATH" \
+	"$script" --sign-staged-only "$tmp/sign-ok" >/dev/null 2>"$err_file" || status=$?
+if [[ "$status" -ne 1 ]] || ! grep -q "failed to scan staged artifacts for signing" "$err_file"; then
+	fail_test "partial find in signing loop exited $status (stderr: $(cat "$err_file"))"
+fi
+pass=$((pass + 1))
+
+# 11. Signing loop fails closed when no artifacts are signed (signed == 0).
+mkdir -p "$tmp/sign-empty"
+err_file="$tmp/sign-empty.err"
+status=0
+MAVEN_GPG_PRIVATE_KEY="FAKE-KEY" PATH="$sign_bin:$PATH" \
+	"$script" --sign-staged-only "$tmp/sign-empty" >/dev/null 2>"$err_file" || status=$?
+if [[ "$status" -ne 1 ]] || ! grep -q "found no staged artifacts to sign" "$err_file"; then
+	fail_test "empty signing stage exited $status (stderr: $(cat "$err_file"))"
+fi
+pass=$((pass + 1))
+
 echo "java-release-check_test: $pass cases passed"

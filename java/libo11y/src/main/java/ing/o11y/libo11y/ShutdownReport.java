@@ -95,4 +95,20 @@ public record ShutdownReport(
         }
         return ex;
     }
+
+    /**
+     * Returns a scrubbed textual representation of this report so logging or formatting a {@code
+     * ShutdownReport} directly never discloses protected exception text or throws from a broken
+     * {@code getMessage()}.
+     */
+    @Override
+    public String toString() {
+        return "ShutdownReport[traceError="
+                + (traceError == null ? "null" : safeSummary(traceError))
+                + ", metricError="
+                + (metricError == null ? "null" : safeSummary(metricError))
+                + ", logError="
+                + (logError == null ? "null" : safeSummary(logError))
+                + "]";
+    }
 }
