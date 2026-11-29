@@ -4,7 +4,9 @@ require "opentelemetry"
 
 module Libo11y
   # Child-process environment and framed-map propagation (TRACEPARENT/TRACESTATE only; never baggage).
-  module Proc
+  # Go names its package o11yproc. The Ruby name is not Proc, which inside
+  # this namespace would hide Ruby's own Proc.
+  module ChildProcess
     TRACEPARENT_ENV = "TRACEPARENT"
     TRACESTATE_ENV = "TRACESTATE"
 
@@ -38,13 +40,21 @@ module Libo11y
 
     def inject_frame(frame = {}, telemetry: nil, context: OpenTelemetry::Context.current)
       propagator = telemetry ? telemetry.propagator : OpenTelemetry.propagation
-      propagator.inject(frame, context: context)
+      staged = {}
+      propagator.inject(staged, context: context)
+      staged.each { |key, value| frame[key] = value }
+      frame
+    rescue StandardError => e
+      OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in inject")
       frame
     end
 
     def extract_frame(frame, telemetry: nil, context: OpenTelemetry::Context.current)
       propagator = telemetry ? telemetry.propagator : OpenTelemetry.propagation
       propagator.extract(frame, context: context)
+    rescue StandardError => e
+      OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in extract")
+      context
     end
   end
 end

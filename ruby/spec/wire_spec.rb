@@ -36,6 +36,84 @@ RSpec.describe "What reaches the wire and the SDK" do
         receiver.stop
       end
     end
+
+    it "fills omitted body and normalizes out-of-range and sub-level severities on the OpenTelemetry Logs API" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      begin
+        tel = Libo11y.init(
+          service_name: "wire", environment: "test",
+          env: { "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint, "OTEL_TRACES_EXPORTER" => "none", "OTEL_METRICS_EXPORTER" => "none" },
+          console_enabled: false, runtime_metrics: false
+        )
+        otel_logger = tel.logger_provider.logger(name: "direct")
+        otel_logger.on_emit(attributes: { "case" => "nobody" })
+        otel_logger.on_emit(body: "high", severity_number: 25, attributes: { "case" => "high" })
+        otel_logger.on_emit(body: "sub", severity_number: 18, attributes: { "case" => "sub" })
+        expect(tel.shutdown(timeout: 5)).to be_ok
+
+        records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        by_case = records.to_h do |rec|
+          tag = rec.attributes.find { |kv| kv.key == "case" }&.value&.string_value
+          [tag, [rec.body&.value, rec.body&.string_value, rec.severity_number, rec.severity_text]]
+        end
+        expect(by_case["nobody"]).to eq([:string_value, "", :SEVERITY_NUMBER_INFO, "INFO"])
+        expect(by_case["high"]).to eq([:string_value, "high", :SEVERITY_NUMBER_INFO, "INFO"])
+        expect(by_case["sub"]).to eq([:string_value, "sub", :SEVERITY_NUMBER_ERROR2, "ERROR2"])
+      ensure
+        receiver.stop
+      end
+    end
+
+    it "cuts the PII token under a log record limit below 44 on both Telemetry#logger and the OpenTelemetry Logs API" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      begin
+        tel = Libo11y.init(
+          service_name: "wire", environment: "test", pii_mode: :hash, pii_hash_key: "k" * 32,
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_TRACES_EXPORTER" => "none", "OTEL_METRICS_EXPORTER" => "none",
+            "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "32"
+          },
+          console_enabled: false, runtime_metrics: false
+        )
+        tel.logger.info("structured", { "host.ip" => "203.0.113.7" })
+        tel.logger_provider.logger(name: "direct").on_emit(body: "native", attributes: { "host.ip" => "203.0.113.7" })
+        expect(tel.shutdown(timeout: 5)).to be_ok
+
+        records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        values = records.to_h do |rec|
+          ip = rec.attributes.find { |kv| kv.key == "host.ip" }&.value&.string_value
+          [rec.body.string_value, ip]
+        end
+        expect(values["structured"].length).to eq(32)
+        expect(values["native"].length).to eq(32)
+        expect(values.values).to all(start_with("hmac-sha256:").and(end_with("...")))
+      ensure
+        receiver.stop
+      end
+    end
+  end
+
+  describe "a metric exemplar" do
+    it "reaches OTLP with the ids of the span the measurement was made in" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      begin
+        tel = Libo11y.init(service_name: "wire", environment: "test", env: { "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint },
+                           console_enabled: false, runtime_metrics: false)
+        context = nil
+        tel.tracer("t").in_span("s") do |span|
+          context = span.context
+          tel.meter("m").create_counter("jobs").add(1)
+        end
+        expect(tel.shutdown(timeout: 5)).to be_ok
+
+        metrics = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).flat_map(&:metrics)
+        exemplars = metrics.find { |m| m.name == "jobs" }.sum.data_points.flat_map(&:exemplars)
+        expect(exemplars.map { |ex| [ex.trace_id, ex.span_id] }).to include([context.trace_id, context.span_id])
+      ensure
+        receiver.stop
+      end
+    end
   end
 
   describe "histogram boundaries" do
@@ -64,6 +142,181 @@ RSpec.describe "What reaches the wire and the SDK" do
   end
 
   describe "the views option" do
+    let(:secret_and_plain) { { "http.request.header.cookie" => "sid=placeholder", "tier" => "gold" } }
+
+    def rack_call(rec)
+      Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry).call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+    end
+
+    it "classifies the attributes a view adds to every measurement, from the option and from add_view" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      view = { type: :histogram, aggregation: aggregation, attribute_keys: secret_and_plain }
+      attributes = lambda do |rec|
+        rec.telemetry.meter("m").create_histogram("payload.size").record(1)
+        rec.metrics.find { |m| m.name == "payload.size" }.data_points.first.attributes
+      end
+
+      Libo11y::Testing.start_recorder(views: [view.merge(name: "payload.size")]) do |rec|
+        expect(attributes.call(rec)).to eq("tier" => "gold")
+      end
+      Libo11y::Testing.start_recorder do |rec|
+        rec.telemetry.meter_provider.add_view("payload.size", **view)
+        expect(attributes.call(rec)).to eq("tier" => "gold")
+      end
+    end
+
+    it "classifies view attributes given as anything that converts to a Hash, and refuses the rest" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      hash_like = Class.new do
+        def initialize(hash) = @hash = hash
+        def to_hash = @hash
+      end.new(secret_and_plain)
+
+      Libo11y::Testing.start_recorder(views: [{ name: "payload.size", aggregation: aggregation, attribute_keys: hash_like }]) do |rec|
+        rec.telemetry.meter("m").create_histogram("payload.size").record(1)
+        expect(rec.metrics.find { |m| m.name == "payload.size" }.data_points.first.attributes).to eq("tier" => "gold")
+      end
+      Libo11y::Testing.start_recorder do |rec|
+        provider = rec.telemetry.meter_provider
+        expect { provider.add_view("x", aggregation: aggregation, attribute_keys: %w[tier]) }.to raise_error(ArgumentError, /attribute_keys/)
+        expect { provider.add_view("x") }.to raise_error(ArgumentError, /aggregation/)
+        expect { provider.add_view("x", aggregation: :histogram) }.to raise_error(ArgumentError, /aggregation/)
+      end
+      expect { Libo11y::Testing::Recorder.new(views: [{ name: "x", aggregation: "explicit" }]) }.to raise_error(ArgumentError, /aggregation/)
+    end
+
+    it "replaces the built-in view with one that selects the histogram by libo11y's own meter, version and unit" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      view = { name: "http.server.request.duration", meter_name: Libo11y::Rack::SCOPE_NAME, meter_version: Libo11y::VERSION, unit: "s",
+               type: :histogram, aggregation: aggregation }
+      Libo11y::Testing.start_recorder(views: [view]) do |rec|
+        rack_call(rec)
+
+        streams = rec.metrics.select { |m| m.name == "http.server.request.duration" }
+        expect(streams.map { |m| m.data_points.first.explicit_bounds }).to eq([[1, 2]])
+      end
+    end
+
+    it "falls back to the view's name when the SDK's selector cannot be asked, and says so" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      buckets = Libo11y::Internal::HistogramBuckets
+      allow_any_instance_of(OpenTelemetry::SDK::Metrics::View::RegisteredView).to receive(:match_instrument?).and_raise(NoMethodError)
+
+      expect(buckets.selected_by?({ name: "http.server.*", aggregation: aggregation }, "http.server.request.duration")).to be(true)
+      expect(buckets.selected_by?({ name: "db.*", aggregation: aggregation }, "http.server.request.duration")).to be(false)
+      expect(otel_log).to include("libo11y: could not ask the SDK whether a view selects http.server.request.duration")
+    end
+
+    it "refuses a view added to the handle's meter provider that selects a histogram libo11y already has a view for" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      Libo11y::Testing.start_recorder(histogram_buckets: { "payload.size" => [10, 100] }) do |rec|
+        provider = rec.telemetry.meter_provider
+
+        ["http.server.request.duration", "db.client.*", "payload.size"].each do |name|
+          expect { provider.add_view(name, type: :histogram, aggregation: aggregation) }
+            .to raise_error(ArgumentError, /views.*histogram_buckets/), name
+        end
+        expect { provider.add_view(nil, type: :histogram, aggregation: aggregation) }.to raise_error(ArgumentError, /views.*histogram_buckets/)
+        provider.add_view("orders.size", type: :histogram, aggregation: aggregation)
+        provider.add_view("payload.size", type: :counter, aggregation: OpenTelemetry::SDK::Metrics::Aggregation::Sum.new)
+        provider.add_view("http.server.request.duration", meter_name: "orders", aggregation: aggregation)
+      end
+    end
+
+    it "refuses views that add attributes and may select one instrument together, which the SDK would mix up" do
+      sum = -> { OpenTelemetry::SDK::Metrics::Aggregation::Sum.new }
+      one = { name: "jobs", aggregation: sum.call, attribute_keys: { "stream.one" => "1" } }
+      overlapping = [{ name: "jobs", aggregation: sum.call, attribute_keys: { "stream.two" => "2" } }, { name: "job*", aggregation: sum.call },
+                     { name: nil, type: :counter, aggregation: sum.call }]
+
+      overlapping.each do |other|
+        expect { Libo11y::Testing::Recorder.new(views: [one, other.merge(name: other[:name] || "*")]) }
+          .to raise_error(ArgumentError, /attribute_keys/), other.inspect
+      end
+      Libo11y::Testing.start_recorder(views: [one, { name: "tasks", aggregation: sum.call, attribute_keys: { "stream.two" => "2" } }]) do |rec|
+        rec.telemetry.meter("m").create_counter("jobs").add(1)
+        rec.telemetry.meter("m").create_counter("tasks").add(1)
+        points = rec.metrics.select { |m| %w[jobs tasks].include?(m.name) }.to_h { |m| [m.name, m.data_points.first.attributes] }
+
+        expect(points).to eq("jobs" => { "stream.one" => "1" }, "tasks" => { "stream.two" => "2" })
+        expect { rec.telemetry.meter_provider.add_view("jobs", aggregation: sum.call) }.to raise_error(ArgumentError, /attribute_keys/)
+        rec.telemetry.meter_provider.add_view("others", aggregation: sum.call, attribute_keys: { "x" => "1" })
+      end
+    end
+
+    it "does not keep a failed view when the SDK rejects add_view" do
+      sum = OpenTelemetry::SDK::Metrics::Aggregation::Sum.new
+      Libo11y::Testing.start_recorder do |rec|
+        provider = rec.telemetry.meter_provider
+        calls = 0
+        allow(OpenTelemetry::SDK::Metrics::View::RegisteredView).to receive(:new).and_wrap_original do |original, *args, **kwargs|
+          raise ArgumentError, "rejected by sdk" if (calls += 1) == 1
+
+          original.call(*args, **kwargs)
+        end
+
+        expect { provider.add_view("widgets", aggregation: sum, attribute_keys: { "tier" => "a" }) }
+          .to raise_error(ArgumentError, "rejected by sdk")
+        provider.add_view("widgets", aggregation: sum, attribute_keys: { "tier" => "b" })
+      end
+    end
+
+    it "leaves a histogram of the same name in another meter to the caller's view alone" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      view = { name: "http.server.request.duration", meter_name: "orders", aggregation: aggregation }
+      Libo11y::Testing.start_recorder(views: [view]) do |rec|
+        rec.telemetry.meter("orders").create_histogram("http.server.request.duration", unit: "s").record(0.3)
+        rack_call(rec)
+
+        streams = rec.metrics.select { |m| m.name == "http.server.request.duration" }
+        expect(streams.map { |m| [m.instrumentation_scope.name, m.data_points.first.explicit_bounds] })
+          .to contain_exactly(["orders", [1, 2]], ["libo11y.rack", Libo11y::Rack::HTTP_DURATION_BUCKETS])
+      end
+    end
+
+    it "keeps the built-in boundaries when a view of that name selects another meter, unit or kind" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      elsewhere = [{ meter_name: "another.meter" }, { unit: "ms" }, { type: :counter }, { meter_version: "0.0.0" }]
+      elsewhere.each do |selector|
+        view = { name: "http.server.request.duration", aggregation: aggregation }.merge(selector)
+        Libo11y::Testing.start_recorder(views: [view]) do |rec|
+          rack_call(rec)
+
+          expect(bounds(rec, "http.server.request.duration")).to eq(Libo11y::Rack::HTTP_DURATION_BUCKETS), selector.inspect
+        end
+      end
+    end
+
+    it "refuses a view that names no aggregation, through which the SDK would record nothing" do
+      expect { Libo11y::Testing::Recorder.new(views: [{ name: "http.server.*", attribute_keys: { "tier" => "gold" } }]) }
+        .to raise_error(ArgumentError, /:aggregation/)
+    end
+
+    it "replaces the built-in view of a duration histogram that its pattern matches" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      Libo11y::Testing.start_recorder(views: [{ name: "http.server.*", type: :histogram, aggregation: aggregation }]) do |rec|
+        Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry)
+                                 .call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+
+        streams = rec.metrics.select { |m| m.name == "http.server.request.duration" }
+        expect(streams.length).to eq(1)
+        expect(streams.first.data_points.first.explicit_bounds).to eq([1, 2])
+      end
+    end
+
+    it "replaces the built-in view of a duration histogram it names" do
+      aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [1, 2])
+      view = { name: "http.server.request.duration", type: :histogram, aggregation: aggregation }
+      Libo11y::Testing.start_recorder(views: [view]) do |rec|
+        Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] }, telemetry: rec.telemetry)
+                                 .call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+
+        streams = rec.metrics.select { |m| m.name == "http.server.request.duration" }
+        expect(streams.length).to eq(1)
+        expect(streams.first.data_points.first.explicit_bounds).to eq([1, 2])
+      end
+    end
+
     it "registers each view with the meter provider" do
       aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: [5, 50])
       Libo11y::Testing.start_recorder(views: [{ name: "payload.size", type: :histogram, aggregation: aggregation }]) do |rec|
@@ -144,6 +397,57 @@ RSpec.describe "What reaches the wire and the SDK" do
         expect(files).to all(eq([nil, nil]))
         expect(Libo11y::Internal::Env.signal_tls({ "OTEL_EXPORTER_OTLP_CERTIFICATE" => "/given/ca.pem" }, "OTEL_EXPORTER_OTLP_TRACES"))
           .to eq(certificate_file: "/given/ca.pem", client_certificate_file: nil, client_key_file: nil)
+      end
+    end
+  end
+
+  describe "OTLP log snapshot isolation" do
+    it "prevents a later application log processor from mutating a record already queued for OTLP" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      mutator = Class.new do
+        def on_emit(log_record, _context)
+          log_record.attributes["http.request.header.authorization"] = "Bearer mutated-secret"
+          log_record.attributes["tags"] << "mutated" if log_record.attributes["tags"].is_a?(Array)
+        end
+
+        def force_flush(**) = 0
+        def shutdown(**) = 0
+      end.new
+
+      begin
+        tel = Libo11y.init(
+          service_name: "wire-snap",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_TRACES_EXPORTER" => "none",
+            "OTEL_METRICS_EXPORTER" => "none",
+            "OTEL_BLRP_SCHEDULE_DELAY" => "60000"
+          }
+        )
+        begin
+          tel.logger_provider.add_log_record_processor(mutator)
+          tel.logger_provider.logger(name: "app").on_emit(
+            body: "queued",
+            attributes: { "ok" => "yes", "tags" => ["clean"] }
+          )
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(records.length).to eq(1)
+        attrs = records.first.attributes.to_h do |kv|
+          val = kv.value.value == :array_value ? kv.value.array_value.values.map(&:string_value) : kv.value.string_value
+          [kv.key, val]
+        end
+        expect(attrs).to eq("ok" => "yes", "tags" => ["clean"])
+      ensure
+        receiver.stop
       end
     end
   end

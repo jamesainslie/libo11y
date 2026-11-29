@@ -40,7 +40,7 @@ Naming/MethodParameterName:
 # force_flush return a status, and the recorder's assertions end in a bang.
 Naming/PredicateMethod:
   AllowBangMethods: true
-  AllowedMethods: [call, add, force_flush]
+  AllowedMethods: [call, add, log_with_attrs, force_flush]
 
 # Ports of Go code and of yaml.v3's rules. Each keeps the shape of its
 # source, one function per function, so the two can be read side by side,

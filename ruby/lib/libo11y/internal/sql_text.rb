@@ -19,6 +19,13 @@ module Libo11y
       ).freeze
       UPDATE_CLAUSE = Set.new(%w[FOR KEY DO THEN OR BEFORE AFTER OF]).freeze
       TABLE_MODIFIERS = Set.new(%w[ONLY LOW_PRIORITY IGNORE]).freeze
+      # Clause keywords, which cannot be a table alias written without AS.
+      CLAUSE_KEYWORDS = Set.new(
+        %w[
+          WHERE JOIN INNER LEFT RIGHT FULL CROSS NATURAL OUTER ON USING GROUP ORDER HAVING LIMIT OFFSET FETCH FOR
+          UNION INTERSECT EXCEPT SET VALUES SELECT RETURNING WINDOW INTO FROM TABLESAMPLE
+        ]
+      ).freeze
 
       QUOTE = "'".ord
       DQUOTE = '"'.ord
@@ -47,10 +54,21 @@ module Libo11y
 
       module_function
 
-      # Returns query with every literal replaced by "?" and every comment by
-      # one space. Names, placeholders and operators stay. The result has the
-      # encoding of query, and bytes that are not UTF-8 pass through as part
-      # of a name.
+      # Returns [text, safe]. The text is query with every literal replaced
+      # by "?" and every comment by one space. Names, placeholders and
+      # operators stay. The text has the encoding of query, and bytes that
+      # are not UTF-8 pass through as part of a name.
+      #
+      # safe is false when the statement holds a construct whose literal or
+      # comment boundaries depend on server settings or a server version the
+      # client cannot see. Sanitizing then fails closed: the text ends at
+      # that construct, and the caller records no db.query.text. Those are:
+      #
+      # - an odd run of backslashes before a quote in a plain PostgreSQL
+      #   '...' string (standard_conforming_strings) or a MySQL '...' or
+      #   "..." string (NO_BACKSLASH_ESCAPES, ANSI_QUOTES)
+      # - a MySQL /*! ... */ or MariaDB /*M! ... */ versioned comment, whose
+      #   body a server runs as SQL or skips, depending on its version
       def sanitize(query, dialect = :standard)
         raise ArgumentError, "libo11y: unknown SQL dialect #{dialect.inspect}" unless DIALECTS.include?(dialect)
 
@@ -59,20 +77,21 @@ module Libo11y
         mysql = dialect == :mysql
         sqlite = dialect == :sqlite
         pg = !mysql && !sqlite
-        in_versioned = false # inside a MySQL /*! ... */ comment, whose body is SQL
         i = 0
         n = s.bytesize
         while i < n
           c = s.getbyte(i)
           nx = s.getbyte(i + 1)
-          if c == QUOTE
-            i, = skip_quoted(s, i, QUOTE, mysql)
+          if c == QUOTE || (c == DQUOTE && !pg)
             out << "?"
-          elsif pg && [69, 101].include?(c) && nx == QUOTE # E'...' escape string
+            if sqlite
+              i, = skip_quoted(s, i, c, false)
+            else
+              i, ambiguous = skip_quoted_checked(s, i, c)
+              return [out.force_encoding(query.encoding), false] if ambiguous
+            end
+          elsif pg && [69, 101].include?(c) && nx == QUOTE # E'...' always uses backslash escapes
             i, = skip_quoted(s, i + 1, QUOTE, true)
-            out << "?"
-          elsif c == DQUOTE && !pg
-            i, = skip_quoted(s, i, DQUOTE, mysql)
             out << "?"
           elsif c == DQUOTE || (c == BACKTICK && !pg) || (c == LBRACKET && sqlite)
             finish, closed = skip_quoted_name(s, i)
@@ -83,18 +102,10 @@ module Libo11y
             i = skip_line(s, i)
             out << " "
           elsif c == SLASH && nx == STAR
-            finish = mysql ? skip_versioned_open(s, i) : nil
-            if finish
-              in_versioned = true
-              i = finish
-            else
-              i = skip_block(s, i, pg)
-            end
             out << " "
-          elsif in_versioned && c == STAR && nx == SLASH
-            in_versioned = false
-            i += 2
-            out << " "
+            return [out.force_encoding(query.encoding), false] if mysql && versioned_comment?(s, i)
+
+            i = skip_block(s, i, pg)
           elsif pg && c == DOLLAR
             finish = skip_dollar_quoted(s, i)
             if finish
@@ -130,16 +141,19 @@ module Libo11y
             i += 1
           end
         end
-        out.force_encoding(query.encoding)
+        [out.force_encoding(query.encoding), true]
       end
 
       # Returns [operation, collection] for sanitized statement text. The
       # operation is the first keyword, upper case, when it is a known one.
-      # The collection is the one table the statement names, and is empty for
-      # a join of different tables, a subquery, or a table function. Both are
-      # empty when the statement starts with anything else.
-      def summarize(sanitized)
-        toks = tokenize(sanitized.b)
+      # The collection is the one table the statement names, without quotes,
+      # SQLite's [brackets] included under :sqlite. It is empty for a join of
+      # different tables, a list of tables with or without aliases, a
+      # subquery, or a table function. Both are empty when the statement
+      # starts with anything else.
+      def summarize(sanitized, dialect = :standard)
+        sqlite = dialect == :sqlite
+        toks = tokenize(sanitized.b, sqlite)
         return ["", ""] if toks.empty?
 
         operation = toks[0].upcase.force_encoding(Encoding::UTF_8)
@@ -149,7 +163,8 @@ module Libo11y
         subquery = [] # per open parenthesis: whether it holds a subquery
         collection = ""
         last = toks.length
-        (0...(last - 1)).each do |k|
+        k = -1
+        while (k += 1) < last - 1
           tok = toks[k]
           if tok == "("
             subquery << %w[SELECT WITH].include?(toks[k + 1].upcase)
@@ -161,25 +176,173 @@ module Libo11y
           next if !subquery.empty? && !subquery.last # inside a call or a column list
 
           keyword = tok.upcase
-          next unless names_table?(keyword, toks, k)
+          next unless names_table?(operation, keyword, toks, k)
 
           j = k + 1
           j = skip_if_exists(toks, j) if keyword == "TABLE"
-          j += 2 if keyword == "UPDATE" && toks[j].casecmp?("OR") # SQLite's UPDATE OR IGNORE t
+          j += 2 if keyword == "UPDATE" && j < last && toks[j].casecmp?("OR") # SQLite's UPDATE OR IGNORE t
           j += 1 while j < last && TABLE_MODIFIERS.include?(toks[j].upcase)
           # A subquery or something unrecognized.
-          return [operation, ""] if j >= last || !name_start?(toks[j].getbyte(0))
-          # A list of tables, or a table function.
-          return [operation, ""] if j + 1 < last && (toks[j + 1] == "," || (toks[j + 1] == "(" && %w[FROM JOIN].include?(keyword)))
+          return [operation, ""] if j >= last || !name?(toks[j], sqlite)
 
-          name = unquote_name(toks[j])
+          after, several = table_follower(keyword, toks, j, sqlite)
+          # A list of tables, or a table function.
+          return [operation, ""] if several
+
+          name = unquote_name(toks[j], sqlite)
           return [operation, ""] if !collection.empty? && collection != name
 
           collection = name
+          k = after - 1 if after > k
         end
         return [operation, ""] if collection.bytesize > MAX_COLLECTION_BYTES
 
         [operation, String.new(collection, encoding: Encoding::UTF_8).scrub]
+      end
+
+      # Looks past the table name at toks[j] for the comma of a list of
+      # tables, directly or after an alias, column alias list, SQLite
+      # INDEXED BY / NOT INDEXED hint, MySQL index hint, or TABLESAMPLE
+      # clause, and for the parenthesis of a table function. Returns the
+      # index past the skipped tokens, which keeps summarize linear, and
+      # whether the table is one of several or a table function.
+      def table_follower(keyword, toks, j, sqlite)
+        last = toks.length
+        nxt = j + 1
+        return [nxt, false] if nxt >= last
+        return [nxt, true] if toks[nxt] == "," # a list of tables
+
+        table_clause = %w[FROM JOIN USING].include?(keyword)
+        return [nxt, true] if toks[nxt] == "(" && table_clause # a table function
+        return [nxt, false] unless table_clause || keyword == "UPDATE"
+
+        after, unclosed = skip_table_hints(toks, nxt, sqlite)
+        return [last, true] if unclosed
+        return [after, after < last && toks[after] == ","] if after != nxt
+
+        after_alias = skip_table_alias(toks, nxt, sqlite)
+        return [nxt, false] if after_alias.nil?
+
+        nxt = after_alias
+
+        if nxt < last && toks[nxt] == "(" && table_clause
+          # A flat list of column aliases: FROM users u(a, b), orders o
+          close = nxt + 1
+          close += 1 while close < last && toks[close] != ")" && toks[close] != "("
+          nxt = close + 1 if close < last && toks[close] == ")"
+        end
+        nxt, unclosed = skip_table_hints(toks, nxt, sqlite)
+        return [last, true] if unclosed
+
+        [nxt, nxt < last && toks[nxt] == ","]
+      end
+
+      # Advances past SQLite index hints, MySQL index hints, and TABLESAMPLE
+      # clauses between a table name (or its alias) and a table-list comma.
+      def skip_table_hints(toks, idx, sqlite)
+        loop do
+          prev = idx
+          idx = skip_sqlite_index_hint(toks, idx) if sqlite
+          idx, unclosed = skip_mysql_index_hints(toks, idx)
+          return [toks.length, true] if unclosed
+
+          idx, unclosed = skip_table_sample(toks, idx)
+          return [toks.length, true] if unclosed
+
+          return [idx, false] if idx == prev
+        end
+      end
+
+      def skip_mysql_index_hints(toks, idx)
+        last = toks.length
+        while idx + 2 < last
+          break unless %w[USE FORCE IGNORE].include?(toks[idx].upcase)
+          break unless %w[INDEX KEY].include?(toks[idx + 1].upcase)
+
+          pos = skip_mysql_hint_scope(toks, idx + 2)
+          return [idx, false] if pos.nil?
+
+          after, unclosed = skip_balanced_parens(toks, pos)
+          return [last, true] if unclosed
+          return [idx, false] if after == pos
+
+          idx = after
+        end
+        [idx, false]
+      end
+
+      def skip_mysql_hint_scope(toks, pos)
+        last = toks.length
+        return pos unless pos < last && toks[pos].casecmp?("FOR")
+
+        pos += 1
+        return pos + 1 if pos < last && toks[pos].casecmp?("JOIN")
+        return pos + 2 if pos + 1 < last && %w[ORDER GROUP].include?(toks[pos].upcase) && toks[pos + 1].casecmp?("BY")
+
+        nil
+      end
+
+      def skip_table_sample(toks, idx)
+        last = toks.length
+        return [idx, false] if idx + 2 >= last || !toks[idx].casecmp?("TABLESAMPLE")
+
+        pos = idx + 1
+        pos += 1 if name?(toks[pos], false)
+        after, unclosed = skip_balanced_parens(toks, pos)
+        return [last, true] if unclosed
+        return [idx, false] if after == pos
+
+        pos = after
+        if pos < last && toks[pos].casecmp?("REPEATABLE")
+          rep, rep_unclosed = skip_balanced_parens(toks, pos + 1)
+          return [last, true] if rep_unclosed
+
+          pos = rep if rep > pos + 1
+        end
+        [pos, false]
+      end
+
+      def skip_balanced_parens(toks, pos)
+        last = toks.length
+        return [pos, false] if pos >= last || toks[pos] != "("
+
+        depth = 1
+        idx = pos + 1
+        while idx < last
+          depth += 1 if toks[idx] == "("
+          depth -= 1 if toks[idx] == ")"
+          return [idx + 1, false] if depth.zero?
+
+          idx += 1
+        end
+        [last, true]
+      end
+
+      # Under :sqlite, sanitize replaces double-quoted tokens (including
+      # double-quoted table aliases) with ?, and a bind parameter cannot
+      # follow a table name in FROM/JOIN/UPDATE.
+      def alias_token?(tok, sqlite)
+        name?(tok, sqlite) || (sqlite && tok == "?")
+      end
+
+      def skip_table_alias(toks, nxt, sqlite)
+        if toks[nxt].casecmp?("AS")
+          return nil if nxt + 1 >= toks.length || !alias_token?(toks[nxt + 1], sqlite)
+
+          nxt + 2
+        elsif alias_token?(toks[nxt], sqlite) && !CLAUSE_KEYWORDS.include?(toks[nxt].upcase)
+          nxt + 1
+        end
+      end
+
+      # Advances past a SQLite INDEXED BY <name|?> or NOT INDEXED clause at
+      # toks[idx], returning idx unchanged when neither is present.
+      def skip_sqlite_index_hint(toks, idx)
+        last = toks.length
+        return idx + 3 if idx + 2 < last && toks[idx].casecmp?("INDEXED") && toks[idx + 1].casecmp?("BY") && alias_token?(toks[idx + 2], true)
+        return idx + 2 if idx + 1 < last && toks[idx].casecmp?("NOT") && toks[idx + 1].casecmp?("INDEXED")
+
+        idx
       end
 
       # Returns the longest prefix of text that has at most max_bytes bytes
@@ -193,12 +356,13 @@ module Libo11y
         text.byteslice(0, cut)
       end
 
-      def names_table?(keyword, toks, k)
+      def names_table?(operation, keyword, toks, k)
         prev = k.positive? ? toks[k - 1].upcase : ""
         case keyword
         when "JOIN", "INTO", "TABLE" then true
         when "FROM" then prev != "DISTINCT" # a IS DISTINCT FROM b compares values
         when "UPDATE" then !UPDATE_CLAUSE.include?(prev)
+        when "USING" then %w[DELETE MERGE].include?(operation) && k + 1 < toks.length && toks[k + 1] != "("
         else false
         end
       end
@@ -214,28 +378,31 @@ module Libo11y
         last
       end
 
-      def unquote_name(tok)
-        return tok.dup unless tok.include?('"') || tok.include?("`")
+      # Removes the quotes around each part of a name and turns a doubled
+      # quote inside them back into one. With sqlite, [brackets] go too.
+      def unquote_name(tok, sqlite)
+        return tok.dup unless tok.include?('"') || tok.include?("`") || tok.include?("[")
 
         out = +"".b
         i = 0
         n = tok.bytesize
         while i < n
           q = tok.getbyte(i)
-          if q != DQUOTE && q != BACKTICK
+          bracket = q == LBRACKET && sqlite
+          unless bracket || q == DQUOTE || q == BACKTICK
             out << q.chr
             i += 1
             next
           end
-          finish, closed = skip_quoted(tok, i, q, false)
+          finish, closed = bracket ? skip_quoted_name(tok, i) : skip_quoted(tok, i, q, false)
           inner = tok.byteslice(i + 1, (closed ? finish - 1 : finish) - (i + 1))
-          out << inner.gsub(q.chr * 2, q.chr)
+          out << (bracket ? inner : inner.gsub(q.chr * 2, q.chr))
           i = finish
         end
         out
       end
 
-      def tokenize(s)
+      def tokenize(s, sqlite)
         toks = []
         i = 0
         n = s.bytesize
@@ -243,8 +410,8 @@ module Libo11y
           c = s.getbyte(i)
           if [SPACE, 9, 10, 13].include?(c)
             i += 1
-          elsif name_start?(c)
-            finish = skip_name(s, i)
+          elsif name_start?(c, sqlite)
+            finish = skip_name(s, i, sqlite)
             toks << s.byteslice(i, finish - i)
             i = finish
           else
@@ -255,23 +422,29 @@ module Libo11y
         toks
       end
 
-      def skip_name(s, i)
+      # The end of a name that may be qualified and quoted, such as users,
+      # "Users", public."Users", or SQLite's [users].
+      def skip_name(s, i, sqlite)
         n = s.bytesize
         loop do
           c = s.getbyte(i)
-          i = if [DQUOTE, BACKTICK].include?(c)
-                skip_quoted(s, i, c, false).first
+          i = if c == DQUOTE || c == BACKTICK || (sqlite && c == LBRACKET)
+                skip_quoted_name(s, i).first
               else
                 skip_ident(s, i)
               end
-          return i unless i + 1 < n && s.getbyte(i) == DOT && name_start?(s.getbyte(i + 1))
+          return i unless i + 1 < n && s.getbyte(i) == DOT && name_start?(s.getbyte(i + 1), sqlite)
 
           i += 1
         end
       end
 
-      def name_start?(c)
-        ident_start?(c) || c == DQUOTE || c == BACKTICK
+      def name?(tok, sqlite)
+        !tok.empty? && name_start?(tok.getbyte(0), sqlite)
+      end
+
+      def name_start?(c, sqlite)
+        ident_start?(c) || c == DQUOTE || c == BACKTICK || (sqlite && c == LBRACKET)
       end
 
       def ident_start?(c)
@@ -307,6 +480,33 @@ module Libo11y
         n = s.bytesize
         i += 1 while i < n && digit?(s.getbyte(i))
         i
+      end
+
+      # Scans a string whose closing quote a server setting can move
+      # (standard_conforming_strings, NO_BACKSLASH_ESCAPES, ANSI_QUOTES).
+      # Returns the index after the string and false, or the end of the text
+      # and true when an odd run of backslashes stands before a quote: the
+      # two server modes then disagree on where the string ends.
+      def skip_quoted_checked(s, i, quote)
+        n = s.bytesize
+        slashes = 0
+        j = i + 1
+        while j < n
+          c = s.getbyte(j)
+          if c == BACKSLASH
+            slashes += 1
+          elsif c == quote
+            return [n, true] if slashes.odd?
+            return [j + 1, false] unless j + 1 < n && s.getbyte(j + 1) == quote
+
+            j += 1
+            slashes = 0
+          else
+            slashes = 0
+          end
+          j += 1
+        end
+        [n, false]
       end
 
       # Returns the index after the literal that opens at i, and whether it
@@ -369,14 +569,12 @@ module Libo11y
         n
       end
 
-      # Returns the index after a MySQL /*!12345 or MariaDB /*M!12345 opener,
-      # or nil when the comment at i is an ordinary one.
-      def skip_versioned_open(s, i)
+      # Whether the comment at i opens a MySQL /*! or a MariaDB /*M!
+      # versioned comment.
+      def versioned_comment?(s, i)
         j = i + 2
         j += 1 if s.getbyte(j) == 77
-        return nil unless s.getbyte(j) == BANG
-
-        skip_digits(s, j + 1)
+        s.getbyte(j) == BANG
       end
 
       # Returns the index after the dollar-quoted string that opens at i, or

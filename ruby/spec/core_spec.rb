@@ -304,7 +304,7 @@ RSpec.describe "Libo11y core" do
       OpenTelemetry::Context.with_current(ctx) do
         rec.telemetry.tracer("t").in_span("origin") do
           carrier = Libo11y::Detached.capture(telemetry: rec.telemetry)
-          child_env = Libo11y::Proc.child_env({ "EXISTING" => "1" })
+          child_env = Libo11y::ChildProcess.child_env({ "EXISTING" => "1" })
         end
       end
 
@@ -320,7 +320,7 @@ RSpec.describe "Libo11y core" do
       expect(child_env["TRACEPARENT"]).to match(/\A00-[0-9a-f]{32}-[0-9a-f]{16}-01\z/)
       expect(child_env).not_to have_key("BAGGAGE")
 
-      extracted = Libo11y::Proc.extract_env(child_env)
+      extracted = Libo11y::ChildProcess.extract_env(child_env)
       expect(OpenTelemetry::Trace.current_span(extracted).context).to be_valid
 
       job_span = rec.spans.find { |s| s.name == "job.run" }

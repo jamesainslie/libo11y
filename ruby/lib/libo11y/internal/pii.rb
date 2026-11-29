@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "openssl"
+require_relative "../redact"
 
 module Libo11y
   module Internal
@@ -9,6 +10,8 @@ module Libo11y
       MAX_COMPOSITE_NODES = 2048
       CANONICAL_TRUNCATED = "truncated"
       MIN_PII_HASH_KEY_LEN = 32
+      # The length of a PII token: "hmac-sha256:" and 32 hex digits.
+      TOKEN_LENGTH = 44
 
       class Walk
         def initialize
@@ -21,6 +24,10 @@ module Libo11y
 
           @remaining -= 1
           true
+        end
+
+        def budget_remaining?
+          @remaining.positive?
         end
 
         def enter?(obj)
@@ -59,17 +66,17 @@ module Libo11y
         if mant.include?(".")
           int_part, frac_part = mant.split(".", 2)
           digits_raw = int_part + frac_part
-          stripped = digits_raw.sub(/\A0+/, "")
+          stripped = strip_leading_zeros(digits_raw)
           leading_zeros = digits_raw.length - stripped.length
           if int_part == "0"
             exp -= leading_zeros
           else
             exp += int_part.length - 1
           end
-          digits = stripped.sub(/0+\z/, "")
+          digits = strip_trailing_zeros(stripped)
         else
           exp += mant.length - 1
-          digits = mant.sub(/0+\z/, "")
+          digits = strip_trailing_zeros(mant)
         end
 
         return neg ? "-0" : "0" if digits.empty?
@@ -93,35 +100,98 @@ module Libo11y
         end
       end
 
+      # Encodes str as a JSON string matching Go's encoding/json: HTML characters
+      # (<, >, &) and U+2028/U+2029 are escaped, valid UTF-8 sequences (including
+      # a literal U+FFFD) pass through verbatim, and each invalid UTF-8 byte
+      # becomes the ASCII escape \ufffd.
       def encode_json_string(str)
-        out = +"\""
-        str.each_char do |ch|
-          cp = ch.ord
-          out << case ch
-                 when "\"" then "\\\""
-                 when "\\" then "\\\\"
-                 when "\b" then "\\b"
-                 when "\f" then "\\f"
-                 when "\n" then "\\n"
-                 when "\r" then "\\r"
-                 when "\t" then "\\t"
-                 when "<" then "\\u003c"
-                 when ">" then "\\u003e"
-                 when "&" then "\\u0026"
-                 else
-                   if cp == 0x2028
-                     "\\u2028"
-                   elsif cp == 0x2029
-                     "\\u2029"
-                   elsif cp < 0x20
-                     format("\\u%04x", cp)
-                   else
-                     ch
-                   end
-                 end
+        text = utf8_or_binary_bytes(str)
+        len = text.bytesize
+        out = +"\"".b
+        idx = 0
+        while idx < len
+          byte = text.getbyte(idx)
+          if byte < 0x80
+            out << encode_ascii_byte(byte)
+            idx += 1
+          else
+            width = utf8_char_width(text, idx, len)
+            if width.zero?
+              out << "\\ufffd"
+              idx += 1
+            elsif width == 3 && byte == 0xE2 && text.getbyte(idx + 1) == 0x80 && text.getbyte(idx + 2) == 0xA8
+              out << "\\u2028"
+              idx += 3
+            elsif width == 3 && byte == 0xE2 && text.getbyte(idx + 1) == 0x80 && text.getbyte(idx + 2) == 0xA9
+              out << "\\u2029"
+              idx += 3
+            else
+              out << text.byteslice(idx, width)
+              idx += width
+            end
+          end
         end
         out << "\""
-        out
+        out.force_encoding(Encoding::UTF_8)
+      end
+
+      def utf8_or_binary_bytes(str)
+        return str.b if [Encoding::UTF_8, Encoding::BINARY].include?(str.encoding)
+
+        str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace).b
+      end
+
+      def encode_ascii_byte(byte)
+        case byte
+        when 0x22 then "\\\""
+        when 0x5C then "\\\\"
+        when 0x08 then "\\b"
+        when 0x0C then "\\f"
+        when 0x0A then "\\n"
+        when 0x0D then "\\r"
+        when 0x09 then "\\t"
+        when 0x3C then "\\u003c"
+        when 0x3E then "\\u003e"
+        when 0x26 then "\\u0026"
+        else
+          byte < 0x20 ? format("\\u%04x", byte) : byte.chr
+        end
+      end
+
+      def utf8_char_width(bytes, idx, len)
+        lead = bytes.getbyte(idx)
+        return 0 if idx + 1 >= len
+
+        second = bytes.getbyte(idx + 1)
+        return (second & 0xC0) == 0x80 ? 2 : 0 if lead.between?(0xC2, 0xDF)
+        return 0 if idx + 2 >= len
+
+        third = bytes.getbyte(idx + 2)
+        return utf8_three_byte?(lead, second, third) ? 3 : 0 if lead.between?(0xE0, 0xEF)
+        return 0 if idx + 3 >= len || !lead.between?(0xF0, 0xF4)
+
+        fourth = bytes.getbyte(idx + 3)
+        utf8_four_byte?(lead, second, third, fourth) ? 4 : 0
+      end
+
+      def utf8_three_byte?(lead, second, third)
+        return false unless (third & 0xC0) == 0x80
+
+        case lead
+        when 0xE0 then second.between?(0xA0, 0xBF)
+        when 0xED then second.between?(0x80, 0x9F)
+        else (second & 0xC0) == 0x80
+        end
+      end
+
+      def utf8_four_byte?(lead, second, third, fourth)
+        return false unless (third & 0xC0) == 0x80 && (fourth & 0xC0) == 0x80
+
+        case lead
+        when 0xF0 then second.between?(0x90, 0xBF)
+        when 0xF4 then second.between?(0x80, 0x8F)
+        else (second & 0xC0) == 0x80
+        end
       end
 
       def render_json_node(node)
@@ -138,59 +208,112 @@ module Libo11y
         end
       end
 
-      def build_node(value, depth, walk)
+      def build_node(value, depth, walk, floor = :passthrough)
         return CANONICAL_TRUNCATED if depth > MAX_COMPOSITE_DEPTH || !walk.spend?
+        return Redact::REDACTED if floor == :redact
 
         case value
-        when true then "true"
-        when false then "false"
-        when Float then canonical_float(value)
+        when nil then ""
+        when Redact::Secret then Redact::REDACTED
+        when Redact::Masked then value.to_s
+        when true then apply_floor("true", floor)
+        when false then apply_floor("false", floor)
+        when Float then apply_floor(canonical_float(value), floor)
         when String
-          if value.encoding == Encoding::BINARY
-            [value].pack("m0")
-          else
-            value
-          end
+          text = value.encoding == Encoding::BINARY ? [value].pack("m0") : value
+          apply_floor(text, floor)
+        when Redact::Fields
+          build_fields_node(value, depth, walk, floor)
         when Hash
-          return CANONICAL_TRUNCATED unless walk.enter?(value)
-
-          begin
-            pairs = value.map do |k, v|
-              ks = k.is_a?(String) ? k : k.to_s
-              [ks.encode(Encoding::UTF_8, invalid: :replace, undef: :replace).b, ks, v]
-            end
-            pairs.sort_by!(&:first)
-            obj = {}
-            pairs.each do |_, ks, v|
-              obj[ks] = build_node(v, depth + 1, walk)
-            end
-            obj
-          ensure
-            walk.leave(value)
-          end
+          build_hash_node(value, depth, walk, floor)
         when Array
-          return CANONICAL_TRUNCATED unless walk.enter?(value)
-
-          begin
-            value.map { |el| build_node(el, depth + 1, walk) }
-          ensure
-            walk.leave(value)
-          end
+          build_array_node(value, depth, walk, floor)
         else
-          value.to_s
+          apply_floor(value.to_s, floor)
         end
       end
 
-      def canonical_value(value)
-        node = build_node(value, 0, Walk.new)
+      def apply_floor(text, floor)
+        floor == :mask ? Redact.mask_string(text) : text
+      end
+
+      def build_fields_node(value, depth, walk, floor)
+        return CANONICAL_TRUNCATED unless walk.enter?(value)
+
+        begin
+          specs = Redact.field_specs(value, floor).map do |name, next_floor|
+            ks = name.to_s
+            [utf8_or_binary_bytes(ks), ks, name, next_floor]
+          end
+          specs.sort_by!(&:first)
+          obj = {}
+          specs.each do |_, ks, name, next_floor|
+            if depth + 1 > MAX_COMPOSITE_DEPTH || !walk.budget_remaining?
+              obj[ks] = CANONICAL_TRUNCATED
+            elsif next_floor == :redact
+              walk.spend?
+              obj[ks] = Redact::REDACTED
+            else
+              obj[ks] = build_node(Redact.read_field(value, name), depth + 1, walk, next_floor)
+            end
+          end
+          obj
+        ensure
+          walk.leave(value)
+        end
+      end
+
+      def build_hash_node(value, depth, walk, floor)
+        return CANONICAL_TRUNCATED unless walk.enter?(value)
+
+        begin
+          pairs = value.map do |k, v|
+            ks = k.is_a?(String) ? k : k.to_s
+            [utf8_or_binary_bytes(ks), ks, v]
+          end
+          pairs.sort_by!(&:first)
+          obj = {}
+          pairs.each do |_, ks, v|
+            obj[ks] = build_node(v, depth + 1, walk, floor)
+          end
+          obj
+        ensure
+          walk.leave(value)
+        end
+      end
+
+      def build_array_node(value, depth, walk, floor)
+        return CANONICAL_TRUNCATED unless walk.enter?(value)
+
+        begin
+          value.map { |el| build_node(el, depth + 1, walk, floor) }
+        ensure
+          walk.leave(value)
+        end
+      end
+
+      def strip_leading_zeros(str)
+        idx = 0
+        idx += 1 while idx < str.bytesize && str.getbyte(idx) == 48
+        str.byteslice(idx, str.bytesize - idx)
+      end
+
+      def strip_trailing_zeros(str)
+        stop = str.bytesize
+        stop -= 1 while stop.positive? && str.getbyte(stop - 1) == 48
+        str.byteslice(0, stop)
+      end
+
+      def canonical_value(value, floor: :passthrough)
+        node = build_node(value, 0, Walk.new, floor)
         return node if node.is_a?(String)
 
         render_json_node(node)
       end
 
-      def token(key, value)
-        canonical = canonical_value(value)
-        digest = OpenSSL::HMAC.digest("SHA256", key, canonical.encode(Encoding::UTF_8).b)
+      def token(key, value, floor: :passthrough)
+        canonical = canonical_value(value, floor: floor)
+        digest = OpenSSL::HMAC.digest("SHA256", key, utf8_or_binary_bytes(canonical))
         "hmac-sha256:#{digest.byteslice(0, 16).unpack1("H*")}"
       end
     end

@@ -3,9 +3,7 @@
 require "json"
 require "stringio"
 require "zlib"
-require "opentelemetry/sdk"
-require "opentelemetry-metrics-sdk"
-require "opentelemetry-logs-sdk"
+require_relative "internal/sdk_load"
 require "opentelemetry/exporter/otlp"
 require "opentelemetry/exporter/otlp_metrics"
 require "opentelemetry/exporter/otlp_logs"
@@ -20,24 +18,26 @@ module Libo11y
     class Recorder
       attr_reader :telemetry, :span_exporter, :metric_reader, :log_exporter, :console_io
 
+      # The options the recorder sets itself. Its queries and assertions read
+      # the sinks it created, and it is hermetic by contract.
+      RESERVED_OPTIONS = %i[env span_exporter metric_reader log_exporter console_writer].freeze
+
       def initialize(
         service_name: "test-service",
         environment: Spec::Environment::TEST,
         version: "1.0.0",
         **extra_opts
       )
+        reserved = extra_opts.keys & RESERVED_OPTIONS
+        raise ArgumentError, "libo11y: the recorder sets #{reserved.join(", ")} itself" unless reserved.empty?
+
         @span_exporter = OpenTelemetry::SDK::Trace::Export::InMemorySpanExporter.new
         @metric_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
-        @metric_reader.define_singleton_method(:shutdown) do |timeout: nil|
-          _ = timeout
-          0
-        end
-        @metric_reader.define_singleton_method(:force_flush) do |timeout: nil|
-          _ = timeout
-          0
-        end
         @log_exporter = OpenTelemetry::SDK::Logs::Export::InMemoryLogRecordExporter.new
         @console_io = StringIO.new
+        # nil for an option means its default, here as in Options.
+        given = extra_opts.compact
+        @console_enabled = given.fetch(:console_enabled, true)
 
         @telemetry = Libo11y.init(
           service_name: service_name,
@@ -48,8 +48,8 @@ module Libo11y
           metric_reader: @metric_reader,
           log_exporter: @log_exporter,
           console_writer: @console_io,
-          runtime_metrics: extra_opts.fetch(:runtime_metrics, false),
-          **extra_opts.except(:runtime_metrics)
+          runtime_metrics: given.fetch(:runtime_metrics, false),
+          **given.except(:runtime_metrics)
         )
       end
 
@@ -72,14 +72,22 @@ module Libo11y
         end
       end
 
+      # The metrics as they stand now: what this collection returns, each
+      # metric once, with its current cumulative value. The pull exporter
+      # also keeps every earlier collection, which this leaves out.
       def metrics
+        collected = @metric_reader.metric_snapshots.length
         @metric_reader.pull
-        @metric_reader.metric_snapshots
+        @metric_reader.metric_snapshots.drop(collected)
       end
 
+      # The exemplars recorded so far, with their metric and data point. The
+      # SDK hands an exemplar out in one collection only, so this reads every
+      # collection.
       def exemplars(metric_name = nil)
+        metrics
         out = []
-        metrics.each do |m|
+        @metric_reader.metric_snapshots.each do |m|
           next if metric_name && m.name != metric_name
 
           Array(m.data_points).each do |dp|
@@ -113,7 +121,8 @@ module Libo11y
         true
       end
 
-      # Assert at least one log record shares trace_id and span_id with a finished span.
+      # Asserts that an OTLP log record shares its trace_id and span_id with a
+      # finished span, and a console record too when the console is on.
       def assert_correlated!
         span_pairs = spans.map { |s| [s.hex_trace_id, s.hex_span_id] }
         raise AssertionError, "no finished spans recorded" if span_pairs.empty?
@@ -121,7 +130,8 @@ module Libo11y
         matched_log = logs.any? { |lr| span_pairs.include?([hex(lr.trace_id), hex(lr.span_id)]) }
         raise AssertionError, "no OTLP log record correlated with any recorded span" unless matched_log
 
-        matched_console = console_records.any? do |rec|
+        # A recorder whose console is off has no console records to match.
+        matched_console = !@console_enabled || console_records.any? do |rec|
           span_pairs.include?([rec["trace_id"], rec["span_id"]])
         end
         raise AssertionError, "no console log record correlated with any recorded span" unless matched_console
@@ -194,8 +204,10 @@ module Libo11y
           Array(metric.data_points).each { |dp| surfaces << ["metric #{metric.name.inspect}", dp.attributes] }
         end
 
+        # The handle's policy knows the application registries' keys too.
+        policy = @telemetry.policy
         surfaces.flat_map do |surface, attributes|
-          (attributes || {}).keys.select { |key| Spec::SENSITIVITY_OF[key.to_s] == Spec::Sensitivity::SECRET }
+          (attributes || {}).keys.select { |key| policy.lookup(key.to_s) == Spec::Sensitivity::SECRET }
                             .map { |key| "#{surface} carries secret-classified attribute #{key.to_s.inspect} in the clear" }
         end
       end

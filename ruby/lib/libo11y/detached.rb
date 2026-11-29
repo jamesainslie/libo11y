@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "opentelemetry"
+require "uri"
 require_relative "errors"
 
 module Libo11y
@@ -32,7 +33,7 @@ module Libo11y
         end
 
         fields = Query.parse(text)
-        context = new(fields["traceparent"].to_s, fields["tracestate"].to_s, "").span_context
+        context = extract_span_context(fields["traceparent"].to_s, fields["tracestate"].to_s)
         raise InvalidCarrier, "o11y: invalid carrier: no valid traceparent" unless context.valid?
 
         from_span_context(context, Baggage.valid_members(fields["baggage"].to_s))
@@ -47,16 +48,37 @@ module Libo11y
         context = OpenTelemetry::Trace.context_with_span(span, parent_context: OpenTelemetry::Context.empty)
         OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator.inject(headers, context: context)
 
-        carrier = new(headers["traceparent"].to_s, headers["tracestate"].to_s, baggage.to_s)
-        carrier = new(carrier.traceparent, "", carrier.baggage) if carrier.marshal_text.bytesize > MAX_CARRIER_BYTES
-        carrier = new(carrier.traceparent, "", "") if carrier.marshal_text.bytesize > MAX_CARRIER_BYTES
-        carrier
+        tp = headers["traceparent"].to_s
+        ts = headers["tracestate"].to_s
+        bag = baggage.to_s
+        ts = "" if encode_text(tp, ts, bag).bytesize > MAX_CARRIER_BYTES
+        bag = "" if encode_text(tp, ts, bag).bytesize > MAX_CARRIER_BYTES
+        new(tp, ts, bag)
       end
 
+      def self.extract_span_context(traceparent, tracestate)
+        headers = { "traceparent" => traceparent, "tracestate" => tracestate }.reject { |_, v| v.empty? }
+        context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator.extract(headers, context: OpenTelemetry::Context.empty)
+        OpenTelemetry::Trace.current_span(context).context
+      end
+
+      def self.encode_text(traceparent, tracestate, baggage)
+        return "" if traceparent.empty?
+
+        fields = { "baggage" => baggage, "traceparent" => traceparent, "tracestate" => tracestate }
+        fields.reject { |_, value| value.empty? }.map { |key, value| "#{key}=#{Query.escape(value)}" }.join("&")
+      end
+      private_class_method :extract_span_context, :encode_text
+
       def initialize(traceparent, tracestate, baggage)
-        @traceparent = traceparent.dup.freeze
-        @tracestate = tracestate.dup.freeze
-        @baggage = baggage.dup.freeze
+        @traceparent = traceparent.to_s.dup.freeze
+        @tracestate = tracestate.to_s.dup.freeze
+        @baggage = baggage.to_s.dup.freeze
+        encoded_size = marshal_text.bytesize
+        if encoded_size > MAX_CARRIER_BYTES
+          raise InvalidCarrier, "o11y: invalid carrier: #{encoded_size} bytes exceeds the #{MAX_CARRIER_BYTES} byte limit"
+        end
+
         freeze
       end
 
@@ -67,17 +89,12 @@ module Libo11y
 
       # The captured span context. It is invalid for the zero carrier.
       def span_context
-        headers = { "traceparent" => @traceparent, "tracestate" => @tracestate }.reject { |_, v| v.empty? }
-        context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator.extract(headers, context: OpenTelemetry::Context.empty)
-        OpenTelemetry::Trace.current_span(context).context
+        self.class.send(:extract_span_context, @traceparent, @tracestate)
       end
 
       # The text form: a URL-encoded query with its keys in order.
       def marshal_text
-        return "" if zero?
-
-        fields = { "baggage" => @baggage, "traceparent" => @traceparent, "tracestate" => @tracestate }
-        fields.reject { |_, value| value.empty? }.map { |key, value| "#{key}=#{Query.escape(value)}" }.join("&")
+        self.class.send(:encode_text, @traceparent, @tracestate, @baggage)
       end
       alias to_s marshal_text
 
@@ -116,32 +133,105 @@ module Libo11y
           next if pair.empty?
 
           key, value = pair.split("=", 2)
-          fields[unescape(key)] ||= unescape(value.to_s)
+          # Every value is unescaped, so a bad escape in a repeated field is
+          # refused, as Go's url.ParseQuery refuses it.
+          unescaped = unescape(value.to_s)
+          fields[unescape(key)] ||= unescaped
         end
       end
     end
     private_constant :Query
 
-    # W3C baggage header values.
+    # W3C baggage header values, read as Go's validBaggage reads them.
     module Baggage
-      MEMBER = /\A\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+\s*=\s*[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*\s*(;.*)?\z/
-      private_constant :MEMBER
+      MAX_BYTES = 8192
+      MAX_MEMBERS = 64
+      KEY = /\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
+      VALUE = /\A[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*\z/
+      BAD_PERCENT = /%(?![0-9A-Fa-f]{2})/
+      private_constant :KEY, :VALUE, :BAD_PERCENT
 
       module_function
 
+      # W3C optional whitespace is a space or a tab. String#strip would also
+      # take a newline or a NUL, and so let one into a member.
+      def trim_ows(text)
+        start = 0
+        stop = text.bytesize
+        start += 1 while start < stop && [32, 9].include?(text.getbyte(start))
+        stop -= 1 while stop > start && [32, 9].include?(text.getbyte(stop - 1))
+        text.byteslice(start, stop - start)
+      end
+
       # The members of a baggage value that are valid on their own, in
-      # order, the first of each key.
+      # order. A value over 8192 bytes is dropped whole, as the W3C baggage
+      # propagator drops it. A header whose members are all valid and within
+      # the 64-member and 8192-byte limits is returned unchanged, matching
+      # Go's validBaggage. When any member is invalid or the limits are
+      # exceeded, valid members are kept with the last of duplicate keys
+      # winning, up to 64 members and 8192 bytes.
       def valid_members(header)
-        seen = {}
-        kept = header.split(",").select do |member|
-          next false unless MEMBER.match?(member)
+        return "" if header.empty? || header.bytesize > MAX_BYTES
 
-          key = member.split("=", 2).first.strip
-          next false if seen[key]
+        segments = header.split(",", -1)
+        keys = segments.map { |raw| member_key(raw) }
+        return header if segments.length <= MAX_MEMBERS && keys.none?(&:nil?)
 
-          seen[key] = true
+        members = segments.zip(keys).filter_map { |raw, key| key && [key, raw] }
+        last = {}
+        members.each_with_index { |(key, _), index| last[key] = index }
+
+        kept = []
+        bytes = 0
+        members.each_with_index do |(key, raw), index|
+          next unless last[key] == index
+          break if kept.length >= MAX_MEMBERS
+
+          bytes += raw.bytesize + (kept.empty? ? 0 : 1)
+          break if bytes > MAX_BYTES
+
+          kept << raw
         end
         kept.join(",")
+      end
+
+      # Restores valid baggage members into context under the same W3C limits
+      # and last-duplicate-wins rules as unmarshal_text and Go's restoreBaggage.
+      def restore(header, context)
+        normalized = valid_members(header)
+        return context if normalized.empty?
+
+        OpenTelemetry::Baggage.build(context: context) do |builder|
+          normalized.split(",").each do |raw|
+            pair, meta = raw.split(";", 2)
+            key, value = pair.to_s.split("=", 2)
+            next if value.nil?
+
+            builder.set_value(trim_ows(key), URI.decode_uri_component(trim_ows(value)), metadata: meta)
+          end
+        end
+      end
+
+      # The key of one list member, or nil when the member is not W3C baggage.
+      def member_key(raw)
+        pair, *properties = raw.split(";", -1)
+        key, value = pair.to_s.split("=", 2)
+        return nil if value.nil?
+
+        key = trim_ows(key)
+        value = trim_ows(value)
+        return nil unless KEY.match?(key) && VALUE.match?(value) && !BAD_PERCENT.match?(value)
+        return nil unless properties.all? { |property| valid_property?(trim_ows(property)) }
+
+        key
+      end
+
+      # A property is a key, or a key and a value.
+      def valid_property?(property)
+        key, value = property.split("=", 2)
+        return false if key.nil? || !KEY.match?(trim_ows(key))
+
+        value.nil? || VALUE.match?(trim_ows(value))
       end
     end
     private_constant :Baggage
@@ -157,9 +247,16 @@ module Libo11y
       span_context = OpenTelemetry::Trace.current_span(context).context
       return Carrier::ZERO unless span_context.valid?
 
-      headers = {}
-      propagator(telemetry).inject(headers, context: context)
-      Carrier.from_span_context(span_context, headers["baggage"].to_s)
+      staged = {}
+      prop = propagator(telemetry)
+      baggage = begin
+        prop.inject(staged, context: context)
+        staged["baggage"].to_s
+      rescue StandardError => e
+        OpenTelemetry.handle_error(exception: e, message: "libo11y: #{prop.class} raised in inject")
+        ""
+      end
+      Carrier.from_span_context(span_context, baggage)
     end
 
     # Returns context with the carrier's baggage merged over its own. The
@@ -167,7 +264,7 @@ module Libo11y
     def restore_baggage(carrier, context: OpenTelemetry::Context.current)
       return context if carrier.baggage.empty?
 
-      OpenTelemetry::Baggage::Propagation.text_map_propagator.extract({ "baggage" => carrier.baggage }, context: context)
+      Baggage.restore(carrier.baggage, context)
     end
 
     # Starts a new root span linked to the carrier's span, with the carrier's
@@ -185,7 +282,7 @@ module Libo11y
 
       provider = telemetry ? telemetry.tracer_provider : OpenTelemetry.tracer_provider
       OpenTelemetry::Context.with_current(context) do
-        provider.tracer(tracer_name, Libo11y::VERSION).in_span(span_name, links: links, kind: kind, attributes: attributes, &)
+        provider.tracer(name: tracer_name, version: Libo11y::VERSION).in_span(span_name, links: links, kind: kind, attributes: attributes, &)
       end
     end
 

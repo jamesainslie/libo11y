@@ -106,6 +106,532 @@ RSpec.describe "Telemetry lifecycle" do
     end
   end
 
+  describe "injected components" do
+    let(:part) do
+      Class.new do
+        attr_reader :shutdowns
+
+        def initialize(error = nil)
+          @error = error
+          @shutdowns = 0
+        end
+
+        def shutdown(**)
+          @shutdowns += 1
+          raise @error if @error
+
+          0
+        end
+
+        def force_flush(**) = 0
+        def export(*, **) = 0
+        def on_emit(*) = nil
+        def on_start(*) = nil
+        def on_finish(*) = nil
+      end
+    end
+
+    def init(**)
+      Libo11y.init(service_name: "s", environment: "test", console_enabled: false, runtime_metrics: false, **)
+    end
+
+    it "all get their shutdown when one log processor's shutdown raises, and the report names that error" do
+      failing = part.new(IOError.new("disk full"))
+      later = part.new
+      tel = init(env: Libo11y::HERMETIC, log_processors: [failing, later])
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([failing.shutdowns, later.shutdowns]).to eq([1, 1])
+      expect(report.errors.keys).to eq([:logs])
+      expect(report.logs_error.message).to include("disk full")
+      expect(report.logs_error.cause).to be_a(IOError)
+    end
+
+    it "all get their shutdown when the span exporter's shutdown raises" do
+      exporter = part.new(IOError.new("span exporter gone"))
+      processor = part.new
+      tel = init(env: Libo11y::HERMETIC, span_exporter: exporter, span_processors: [processor])
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([exporter.shutdowns, processor.shutdowns]).to eq([1, 1])
+      expect(report.traces_error.message).to include("span exporter gone")
+    end
+
+    it "all get their shutdown when the log exporter's shutdown raises" do
+      exporter = part.new(IOError.new("exporter gone"))
+      processor = part.new
+      tel = init(env: Libo11y::HERMETIC, log_exporter: exporter, log_processors: [processor])
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([exporter.shutdowns, processor.shutdowns]).to eq([1, 1])
+      expect(report.logs_error.message).to include("exporter gone")
+    end
+
+    it "include the SDK's in-memory metric reader, whose shutdown takes no timeout" do
+      reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      tel = init(env: Libo11y::HERMETIC, metric_reader: reader)
+      tel.meter("m").create_counter("jobs").add(1)
+
+      expect(tel.force_flush(timeout: 2)).to be(true)
+      expect(tel.shutdown(timeout: 2)).to be_ok
+    end
+
+    it "get a last flush before the shutdown, so a reader that has not collected yet still exports" do
+      calls = []
+      reader = OpenTelemetry::SDK::Metrics::Export::MetricReader.new
+      reader.define_singleton_method(:force_flush) { |timeout: nil| (calls << [:force_flush, timeout.is_a?(Numeric)]) && 0 }
+      reader.define_singleton_method(:shutdown) { |timeout: nil| (calls << [:shutdown, timeout.is_a?(Numeric)]) && 0 }
+      tel = init(env: Libo11y::HERMETIC, metric_reader: reader)
+
+      expect(tel.shutdown(timeout: 2)).to be_ok
+      expect(calls).to eq([[:force_flush, true], [:shutdown, true]])
+    end
+
+    it "are each shut down when the start fails before a provider took them, whatever another one of them does" do
+      stuck = part.new
+      stuck.define_singleton_method(:shutdown) { |**| sleep 5 }
+      logs = part.new
+      reader = part.new
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      expect do
+        Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                     pii_mode: :hash, pii_hash_key: "short", span_processors: [stuck], metric_reader: reader, log_processors: [logs])
+      end.to raise_error(Libo11y::PIIHashKey)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.5
+      expect([reader.shutdowns, logs.shutdowns]).to eq([1, 1])
+    end
+
+    it "are each shut down after a failed start, whatever another one of them does" do
+      stuck = part.new
+      stuck.define_singleton_method(:shutdown) { |**| sleep 5 }
+      logs = part.new
+      rejecting = ->(_record) { raise IOError, "sink down" }
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      expect do
+        Libo11y.setup(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                      span_processors: [stuck], log_processors: [logs], extra_log_sinks: [rejecting])
+      end.to raise_error(Libo11y::CanaryRejected)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.5
+      expect(logs.shutdowns).to eq(1)
+    end
+
+    it "are each shut down when one added to the handle's providers later raises" do
+      reader = part.new(IOError.new("reader gone"))
+      late_reader = part.new
+      late_logs = [part.new(IOError.new("late log processor gone")), part.new]
+      [reader, late_reader].each do |fake|
+        fake.define_singleton_method(:metric_store) { @metric_store ||= OpenTelemetry::SDK::Metrics::State::MetricStore.new }
+        fake.define_singleton_method(:collect) { [] }
+      end
+      tel = init(env: Libo11y::HERMETIC, metric_reader: reader)
+      tel.meter_provider.add_metric_reader(late_reader)
+      late_logs.each { |processor| tel.logger_provider.add_log_record_processor(processor) }
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([reader.shutdowns, late_reader.shutdowns]).to eq([1, 1])
+      expect(late_logs.map(&:shutdowns)).to eq([1, 1])
+      expect(report.metrics_error.message).to include("reader gone")
+      expect(report.logs_error.message).to include("late log processor gone")
+    end
+
+    it "keeps an already-owned metric reader running when a second start tries to take it" do
+      exported = []
+      exporter_shutdowns = 0
+      exporter = Class.new do
+        define_method(:export) do |metrics, **|
+          return 1 if exporter_shutdowns.positive?
+
+          exported.concat(metrics)
+          0
+        end
+        def force_flush(**) = 0
+        define_method(:shutdown) do |**|
+          exporter_shutdowns += 1
+          0
+        end
+      end.new
+      reader = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(exporter: exporter, export_interval_millis: 60_000)
+      first = init(env: Libo11y::HERMETIC, metric_reader: reader)
+
+      expect { init(env: Libo11y::HERMETIC, metric_reader: reader) }.to raise_error(ArgumentError)
+      expect(exporter_shutdowns).to eq(0)
+
+      first.meter("m").create_counter("still.running").add(1)
+      expect(first.force_flush(timeout: 2)).to be(true)
+      expect(exported.map(&:name)).to include("still.running")
+      expect(first.shutdown(timeout: 2)).to be_ok
+      expect(exporter_shutdowns).to eq(1)
+    end
+
+    it "registers a metric reader once on a provider and refuses a duck-typed reader owned by another" do
+      reader = part.new
+      reader.define_singleton_method(:metric_store) { @metric_store ||= OpenTelemetry::SDK::Metrics::State::MetricStore.new }
+      reader.define_singleton_method(:collect) { [] }
+      first = init(env: Libo11y::HERMETIC, metric_reader: reader)
+      second = init(env: Libo11y::HERMETIC)
+
+      first.meter_provider.add_metric_reader(reader)
+      expect { second.meter_provider.add_metric_reader(reader) }.to raise_error(ArgumentError)
+      expect { init(env: Libo11y::HERMETIC, metric_reader: reader) }.to raise_error(ArgumentError)
+      expect(reader.shutdowns).to eq(0)
+
+      expect(second.shutdown(timeout: 2)).to be_ok
+      expect(first.shutdown(timeout: 2)).to be_ok
+      expect(reader.shutdowns).to eq(1)
+    end
+
+    it "shuts down an injected reader whose own register_meter_provider raises ArgumentError" do
+      reader = part.new
+      reader.define_singleton_method(:metric_store) { @metric_store ||= OpenTelemetry::SDK::Metrics::State::MetricStore.new }
+      reader.define_singleton_method(:collect) { [] }
+      reader.define_singleton_method(:register_meter_provider) { |_provider| raise ArgumentError, "boom" }
+
+      expect { init(env: Libo11y::HERMETIC, metric_reader: reader) }.to raise_error(ArgumentError, "boom")
+      expect(reader.shutdowns).to eq(1)
+    end
+
+    it "are shut down when the last metric flush raises, and the report names that error" do
+      calls = []
+      reader = OpenTelemetry::SDK::Metrics::Export::MetricReader.new
+      reader.define_singleton_method(:force_flush) { |timeout: nil| (calls << [:force_flush, timeout.class]) && raise(IOError, "flush failed") }
+      reader.define_singleton_method(:shutdown) { |timeout: nil| (calls << [:shutdown, timeout.class]) && 0 }
+      tel = init(env: Libo11y::HERMETIC, metric_reader: reader)
+
+      report = tel.shutdown(timeout: 2)
+
+      expect(calls.map(&:first)).to eq(%i[force_flush shutdown])
+      expect(report.metrics_error.message).to include("flush failed")
+    end
+
+    it "are registered once when the options list one twice" do
+      twice = part.new
+      finished = 0
+      twice.define_singleton_method(:on_finish) { |_span| finished += 1 }
+      emitted = 0
+      logs = part.new
+      logs.define_singleton_method(:on_emit) { |*| emitted += 1 }
+      tel = init(env: Libo11y::HERMETIC, span_processors: [twice, twice], log_processors: [logs, logs])
+      tel.tracer("t").in_span("work") { tel.logger.info("x") }
+
+      expect(tel.shutdown(timeout: 2)).to be_ok
+      expect([finished, emitted, twice.shutdowns, logs.shutdowns]).to eq([1, 1, 1, 1])
+    end
+
+    it "do not hold a failed start up when one of them ignores its timeout" do
+      stuck = part.new
+      stuck.define_singleton_method(:shutdown) { |**| sleep 5 }
+      env = { "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://127.0.0.1:9", "OTEL_LOGS_EXPORTER" => "prometheus" }
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      expect { init(env: env, span_processors: [stuck]) }.to raise_error(Libo11y::UnsupportedProtocol)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 2.5
+    end
+
+    it "report a timeout an injected processor answers with as a Timeout::Error" do
+      timing_out = part.new
+      timing_out.define_singleton_method(:shutdown) { |**| OpenTelemetry::SDK::Trace::Export::TIMEOUT }
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_processors: [timing_out])
+
+      error = tel.shutdown(timeout: 2).errors.fetch(:traces)
+      dropped = console.string.lines.map { |line| JSON.parse(line) }.select { |rec| rec["event.name"] == "o11y.telemetry.dropped" }
+
+      expect(error.cause).to be_a(Timeout::Error)
+      expect(dropped.map { |rec| rec["error.type"] }).to eq(["Timeout::Error"])
+    end
+
+    it "are shut down once under OTEL_SDK_DISABLED when one is listed twice, and a timeout it answers with is reported" do
+      twice = part.new
+      timing_out = part.new
+      timing_out.define_singleton_method(:shutdown) do |**|
+        @shutdowns += 1
+        OpenTelemetry::SDK::Trace::Export::TIMEOUT
+      end
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" }, span_processors: [twice, twice], log_processors: [timing_out])
+
+      report = tel.shutdown(timeout: 2)
+
+      expect([twice.shutdowns, timing_out.shutdowns]).to eq([1, 1])
+      expect(report.errors.keys).to eq([:logs])
+      expect(report.logs_error.cause).to be_a(Timeout::Error)
+    end
+
+    it "report every error of the parts no provider took, not only the first" do
+      parts = [part.new(IOError.new("first gone")), part.new(IOError.new("second gone"))]
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" }, span_processors: parts)
+
+      report = tel.shutdown(timeout: 2)
+
+      expect(parts.map(&:shutdowns)).to eq([1, 1])
+      expect(report.traces_error.message).to include("first gone", "second gone")
+    end
+
+    it "are called without a keyword when their shutdown takes its timeout by position" do
+      positional = Class.new do
+        attr_reader :got
+
+        def shutdown(timeout = :none)
+          @got = timeout
+          0
+        end
+      end.new
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" }, span_processors: [positional])
+
+      expect(tel.shutdown(timeout: 2)).to be_ok
+      expect(positional.got).to eq(:none)
+    end
+
+    it "cannot switch a disabled SDK back on through the handle's providers" do
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" })
+      reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      processor = part.new
+      emitted = []
+      processor.define_singleton_method(:on_emit) { |record, _context| emitted << record.body }
+
+      tel.meter_provider.add_metric_reader(reader)
+      tel.logger_provider.add_log_record_processor(processor)
+      tel.meter("m").create_counter("jobs").add(1)
+      tel.logger.info("x")
+      reader.pull
+
+      expect(reader.metric_snapshots).to be_empty
+      expect(emitted).to be_empty
+      tel.shutdown
+    end
+
+    it "are shut down once when OTEL_SDK_DISABLED leaves them unused" do
+      reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      reader_shutdowns = 0
+      reader.define_singleton_method(:shutdown) do
+        reader_shutdowns += 1
+        super()
+      end
+      parts = Array.new(4) { part.new }
+      tel = init(env: { "OTEL_SDK_DISABLED" => "true" }, span_exporter: parts[0], span_processors: [parts[1]], log_exporter: parts[2],
+                 log_processors: [parts[3]], metric_reader: reader)
+
+      expect(tel.shutdown(timeout: 2)).to be_ok
+      tel.shutdown
+
+      expect(parts.map(&:shutdowns)).to eq([1, 1, 1, 1])
+      expect(reader_shutdowns).to eq(1)
+    end
+
+    it "are shut down when the start fails before a provider takes them" do
+      exporter = part.new
+      env = { "OTEL_EXPORTER_OTLP_ENDPOINT" => "http://127.0.0.1:9", "OTEL_TRACES_EXPORTER" => "prometheus" }
+
+      expect { init(env: env, log_exporter: exporter) }.to raise_error(Libo11y::UnsupportedProtocol)
+      expect(exporter.shutdowns).to eq(1)
+    end
+  end
+
+  describe "the dropped-telemetry event" do
+    it "goes to the console and the extra sinks, and not back into the log pipeline that is shutting down" do
+      emitted = []
+      processor = Class.new do
+        def initialize(emitted) = @emitted = emitted
+        def on_emit(record, _context) = @emitted << record.body
+        def force_flush(**) = 0
+        def shutdown(**) = raise(IOError, "stuck")
+      end.new(emitted)
+      extra = []
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         log_processors: [processor], extra_log_sinks: [->(record) { extra << record[:event_name] }])
+
+      tel.shutdown(timeout: 2)
+
+      expect(emitted).not_to include("o11y.telemetry.dropped")
+      expect(extra).to include("o11y.telemetry.dropped")
+      expect(console.string).to include("o11y.telemetry.dropped")
+    end
+
+    it "is not written to a console that was busy until the deadline had passed" do
+      gate = Queue.new
+      entered = Queue.new
+      console = Class.new do
+        attr_reader :lines
+
+        def initialize(gate, entered)
+          @gate = gate
+          @entered = entered
+          @lines = []
+        end
+
+        def write(line)
+          if line.include?("hold")
+            @entered << true
+            @gate.pop
+          end
+          @lines << line
+        end
+      end.new(gate, entered)
+      slow = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+
+        def shutdown(**)
+          (sleep 1
+           0)
+        end
+      end.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_exporter: slow)
+      holder = Thread.new { tel.logger.info("hold") }
+      entered.pop
+
+      tel.shutdown(timeout: 0.2)
+      gate << true
+      holder.join(2)
+      sleep 0.1
+
+      expect(console.lines.join).not_to include("o11y.telemetry.dropped")
+    end
+
+    it "is not handed to another sink once the shutdown's deadline has passed" do
+      release = Queue.new
+      late = []
+      blocking = ->(record) { release.pop if record[:event_name] == "o11y.telemetry.dropped" }
+      second = ->(record) { late << record[:event_name] if record[:event_name] == "o11y.telemetry.dropped" }
+      slow = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+
+        def shutdown(**)
+          (sleep 1
+           0)
+        end
+      end.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                         span_exporter: slow, extra_log_sinks: [blocking, second])
+
+      report = tel.shutdown(timeout: 0.2)
+      release << true
+      sleep 0.2
+
+      expect(report.errors.keys).to eq([:traces])
+      expect(late).to be_empty
+    end
+
+    it "names the error that failed the signal, which the report's error wraps" do
+      raising = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+        def shutdown(**) = raise(IOError, "socket closed")
+      end.new
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_exporter: raising)
+      tel.tracer("t").in_span("work") { nil }
+
+      error = tel.shutdown(timeout: 2).errors.fetch(:traces)
+      dropped = console.string.lines.map { |line| JSON.parse(line) }.select { |rec| rec["event.name"] == "o11y.telemetry.dropped" }
+
+      expect(error).to be_a(Libo11y::ExporterError)
+      expect(error.message).to include("shutdown traces", "socket closed")
+      expect(error.cause).to be_a(IOError)
+      expect(dropped.map { |rec| rec["error.type"] }).to eq(["IOError"])
+    end
+  end
+
+  describe "an error of a class that has no name" do
+    let(:anonymous) { Class.new(IOError) }
+
+    it "is reported as the nearest class that has one, on the dropped event, a Rack body and the HTTP client" do
+      error_class = anonymous
+      raising = Class.new do
+        define_method(:shutdown) { |**| raise error_class, "gone" }
+        def export(*, **) = 0
+        def force_flush(**) = 0
+      end.new
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_exporter: raising)
+      tel.shutdown(timeout: 2)
+      dropped = console.string.lines.map { |line| JSON.parse(line) }.select { |rec| rec["event.name"] == "o11y.telemetry.dropped" }
+      expect(dropped.map { |rec| rec["error.type"] }).to eq(["IOError"])
+
+      Libo11y::Testing.start_recorder do |rec|
+        body = Class.new do
+          define_method(:each) { |&_block| raise error_class, "gone" }
+        end.new
+        _status, _headers, served = Libo11y::Rack::Middleware.new(->(_env) { [200, {}, body] }, telemetry: rec.telemetry)
+                                                             .call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+        expect { served.each { |_chunk| nil } }.to raise_error(error_class)
+        served.close
+
+        span = rec.spans.first
+        expect(span.attributes["error.type"]).to eq("IOError")
+        expect(span.status.code).to eq(OpenTelemetry::Trace::Status::ERROR)
+
+        allow(Net::HTTP).to receive(:new).and_raise(error_class.new("no route"))
+        expect { Libo11y::HttpClient.new(telemetry: rec.telemetry).request(:get, "http://127.0.0.1:9/") }.to raise_error(error_class)
+        expect(rec.spans.last.attributes["error.type"]).to eq("IOError")
+      end
+    end
+  end
+
+  describe "a signal that misses the deadline" do
+    it "is reported with a Timeout::Error as its cause, which the dropped event names" do
+      slow = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+
+        def shutdown(**)
+          (sleep 1
+           0)
+        end
+      end.new
+      console = StringIO.new
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_writer: console, runtime_metrics: false,
+                         span_exporter: slow)
+      # The event is written in the reserve, which is 100 ms at most. A
+      # loaded machine can take longer to schedule the write, so this
+      # example gives it a third of a second.
+      allow(tel).to receive(:dropped_event_reserve).and_return(0.3)
+
+      error = tel.shutdown(timeout: 0.5).errors.fetch(:traces)
+      dropped = console.string.lines.map { |line| JSON.parse(line) }.select { |rec| rec["event.name"] == "o11y.telemetry.dropped" }
+
+      expect(error).to be_a(Libo11y::ExporterError)
+      expect(error.message).to include("timed out after 0.5s")
+      expect(error.cause).to be_a(Timeout::Error)
+      expect(dropped.map { |rec| rec["error.type"] }).to eq(["Timeout::Error"])
+    end
+  end
+
+  describe "the derived service.instance.id" do
+    it "is one random id for every handle of the process, and a new one in a forked child" do
+      ids = Array.new(2) do
+        tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+        tel.shutdown
+        tel.resource.attributes["service.instance.id"]
+      end
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        writer.write(Libo11y::Internal::Identity.random_instance_id)
+        exit!(0)
+      end
+      writer.close
+      child = reader.read
+      Process.wait(pid)
+
+      expect(ids.uniq.length).to eq(1)
+      expect(ids.first).to match(/\A\h{8}-\h{4}-4\h{3}-[89ab]\h{3}-\h{12}\z/)
+      expect(child).to match(/\A\h{8}-/)
+      expect(child).not_to eq(ids.first)
+    end
+  end
+
   describe "#force_flush" do
     it "returns true when every export succeeds and false when the collector rejects one" do
       receiver = Libo11y::Testing::OtlpHttpReceiver.new
@@ -177,11 +703,204 @@ RSpec.describe "Telemetry lifecycle" do
         first.value.shutdown
       end
     end
+
+    it "shuts down the second caller's unowned injected parts when setup raises AlreadySetup" do
+      counting_exporter = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(*, **) = @shutdowns.positive? ? 1 : 0
+        def force_flush(**) = 0
+        def shutdown(**) = (@shutdowns += 1) && 0
+      end
+      owned_span = counting_exporter.new
+      owned_log = counting_exporter.new
+      owned_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      owned_shutdowns = 0
+      owned_reader.define_singleton_method(:shutdown) do
+        owned_shutdowns += 1
+        super()
+      end
+      first = setup_with(span_exporter: owned_span, log_exporter: owned_log, metric_reader: owned_reader)
+      fresh_span = counting_exporter.new
+      fresh_log = counting_exporter.new
+      fresh_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      fresh_reader_shutdowns = 0
+      fresh_reader.define_singleton_method(:shutdown) do
+        fresh_reader_shutdowns += 1
+        super()
+      end
+
+      begin
+        expect do
+          setup_with(span_exporter: fresh_span, log_exporter: fresh_log, metric_reader: fresh_reader)
+        end.to raise_error(Libo11y::AlreadySetup)
+        expect([fresh_span.shutdowns, fresh_log.shutdowns, fresh_reader_shutdowns]).to eq([1, 1, 1])
+
+        expect do
+          setup_with(span_exporter: owned_span, log_exporter: owned_log, metric_reader: owned_reader)
+        end.to raise_error(Libo11y::AlreadySetup)
+        expect([owned_span.shutdowns, owned_log.shutdowns, owned_shutdowns]).to eq([0, 0, 0])
+
+        first.tracer("t").in_span("still.active") { first.logger.info("still.active") }
+        expect(first.force_flush(timeout: 2)).to be(true)
+      ensure
+        first.shutdown
+      end
+      expect([owned_span.shutdowns, owned_log.shutdowns, owned_shutdowns]).to eq([1, 1, 1])
+    end
+
+    it "refuses already-owned exporters, late-added processors, and raw SDK readers without shutting them down" do
+      counting_part = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(*, **) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+        def on_start(*, **) = nil
+        def on_finish(*) = nil
+        def on_emit(*, **) = nil
+        def force_flush(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+
+        def shutdown(**)
+          @shutdowns += 1
+          OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end
+
+      owned_span = counting_part.new
+      late_log_proc = counting_part.new
+      late_span_proc = counting_part.new
+      fresh_log = counting_part.new
+      raw_provider = OpenTelemetry::SDK::Metrics::MeterProvider.new
+      raw_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      raw_reader_shutdowns = 0
+      raw_reader.define_singleton_method(:shutdown) do |**|
+        raw_reader_shutdowns += 1
+        super()
+      end
+      raw_provider.add_metric_reader(raw_reader)
+      init_with = ->(**extra) { Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false, **extra) }
+
+      first = setup_with(span_exporter: owned_span)
+      first.logger_provider.add_log_record_processor(late_log_proc)
+      first.tracer_provider.add_span_processor(late_span_proc)
+      begin
+        expect do
+          init_with.call(span_exporter: owned_span, log_exporter: fresh_log, log_level: :bogus)
+        end.to raise_error(ArgumentError, /already owned/)
+        expect(owned_span.shutdowns).to eq(0)
+        expect(fresh_log.shutdowns).to eq(1)
+
+        expect { setup_with(log_processors: [late_log_proc], span_processors: [late_span_proc]) }.to raise_error(Libo11y::AlreadySetup)
+        expect([late_log_proc.shutdowns, late_span_proc.shutdowns]).to eq([0, 0])
+
+        expect { init_with.call(log_processors: [late_log_proc]) }.to raise_error(ArgumentError, /already owned/)
+        expect(late_log_proc.shutdowns).to eq(0)
+
+        expect { setup_with(metric_reader: raw_reader) }.to raise_error(Libo11y::AlreadySetup)
+        expect { init_with.call(metric_reader: raw_reader) }.to raise_error(ArgumentError, /more than one MeterProvider/)
+        expect(raw_reader_shutdowns).to eq(0)
+      ensure
+        first.shutdown
+        raw_provider.shutdown
+      end
+      expect([owned_span.shutdowns, late_log_proc.shutdowns, late_span_proc.shutdowns, raw_reader_shutdowns]).to eq([1, 1, 1, 1])
+    end
+
+    it "rejects cross-provider late registration for processors and duck-typed raw SDK readers while keeping same-provider duplicates idempotent" do
+      counting_part = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def on_start(*, **) = nil
+        def on_finish(*) = nil
+        def on_emit(*, **) = nil
+        def force_flush(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+
+        def shutdown(**)
+          @shutdowns += 1
+          OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end
+      duck_reader = Class.new do
+        attr_reader :shutdowns, :metric_store
+
+        def initialize
+          @shutdowns = 0
+          @metric_store = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+        end
+
+        def collect = []
+        def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+
+        def shutdown(**)
+          @shutdowns += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new
+
+      log_proc = counting_part.new
+      span_proc = counting_part.new
+      raw_mp = OpenTelemetry::SDK::Metrics::MeterProvider.new
+      raw_mp.add_metric_reader(duck_reader)
+
+      init_with = ->(**extra) { Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false, **extra) }
+      h1 = init_with.call
+      h2 = init_with.call
+      begin
+        h1.logger_provider.add_log_record_processor(log_proc)
+        h1.logger_provider.add_log_record_processor(log_proc) # idempotent on same provider
+        h1.tracer_provider.add_span_processor(span_proc)
+        h1.tracer_provider.add_span_processor(span_proc)
+
+        expect { h2.logger_provider.add_log_record_processor(log_proc) }.to raise_error(ArgumentError, /already owned/)
+        expect { h2.tracer_provider.add_span_processor(span_proc) }.to raise_error(ArgumentError, /already owned/)
+        expect { h2.meter_provider.add_metric_reader(duck_reader) }.to raise_error(ArgumentError, /more than one MeterProvider/)
+
+        h2.shutdown
+        expect([log_proc.shutdowns, span_proc.shutdowns, duck_reader.shutdowns]).to eq([0, 0, 0])
+      ensure
+        h1.shutdown
+        raw_mp.shutdown
+      end
+      expect([log_proc.shutdowns, span_proc.shutdowns, duck_reader.shutdowns]).to eq([1, 1, 1])
+    end
+
+    it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
+      mp = OpenTelemetry::SDK::Metrics::MeterProvider
+      expect(mp.const_defined?(:READER_OWNERS, false)).to be(true)
+      expect(mp.const_defined?(:READER_OWNERS_MUTEX, false)).to be(true)
+      expect(Libo11y::Telemetry.public_instance_methods(false)).not_to include(:emit_event_with_origins)
+    end
   end
 
   describe "a failed start" do
     def worker_threads
       Thread.list.count(&:alive?)
+    end
+
+    it "frees the global claim when the injected parts cannot be listed" do
+      setup = lambda do
+        Libo11y.setup(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+      end
+      allow(Libo11y::Internal::InjectedParts).to receive(:new).and_raise(TypeError, "no list")
+      expect { setup.call }.to raise_error(TypeError, "no list")
+
+      allow(Libo11y::Internal::InjectedParts).to receive(:new).and_call_original
+      setup.call.shutdown
+    end
+
+    it "cleans up when the start is interrupted by something that is not a StandardError" do
+      before = worker_threads
+      interrupting = ->(_record) { raise Interrupt }
+
+      setup = lambda do |**options|
+        Libo11y.setup(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false, **options)
+      end
+
+      expect { setup.call(extra_log_sinks: [interrupting]) }.to raise_error(Interrupt)
+      expect(worker_threads).to eq(before)
+      setup.call.shutdown
     end
 
     it "stops the workers it had started" do

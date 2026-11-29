@@ -319,15 +319,17 @@ module Libo11y
       end
 
       def parse(text)
-        docs = YamlV3.parse_documents(text)
+        docs, later_syntax = YamlV3.parse_documents(text)
         raise ParseError, "empty" if docs.empty?
 
         first = docs[0]
         decoder = Decoder.new(first.aliases)
         decoder.count
         reg = decoder.decode_registry(first.root)
+        # A problem in the first document wins over anything in a later one.
         problem = decoder.problem
         raise ParseError, problem unless problem.nil?
+        raise ParseError.new("syntax", later_syntax.message) if later_syntax
         raise ParseError, "second-document" if docs.length > 1
 
         reg

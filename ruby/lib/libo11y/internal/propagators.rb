@@ -63,20 +63,43 @@ module Libo11y
       end
 
       class CompositePropagator
+        # The header names the propagators own, read once here. A propagator
+        # whose fields raises is reported and counted as owning none, so it
+        # can fail neither the start nor a later call.
+        attr_reader :fields
+
         def initialize(propagators)
           @propagators = propagators
+          @fields = propagators.flat_map do |propagator|
+            propagator.respond_to?(:fields) ? Array(propagator.fields).map(&:to_s) : []
+          rescue StandardError => e
+            OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in fields")
+            []
+          end.uniq.freeze
         end
 
+        # A propagator that raises is reported to OpenTelemetry's error
+        # handler and skipped, as OpenTelemetry's own composite propagator
+        # does: a fault in telemetry must not fail the request or the call
+        # it rides on.
         def inject(carrier, context: OpenTelemetry::Context.current, setter: OpenTelemetry::Context::Propagation.text_map_setter)
-          @propagators.each { |p| p.inject(carrier, context: context, setter: setter) }
+          @propagators.each do |propagator|
+            staged = {}
+            propagator.inject(staged, context: context, setter: OpenTelemetry::Context::Propagation.text_map_setter)
+            staged.each { |key, value| setter.set(carrier, key, value) }
+          rescue StandardError => e
+            OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in inject")
+          end
+          nil
         end
 
         def extract(carrier, context: OpenTelemetry::Context.current, getter: OpenTelemetry::Context::Propagation.text_map_getter)
-          @propagators.reduce(context) { |ctx, p| p.extract(carrier, context: ctx, getter: getter) }
-        end
-
-        def fields
-          @propagators.flat_map { |p| p.respond_to?(:fields) ? p.fields : [] }.uniq
+          @propagators.reduce(context) do |extracted, propagator|
+            propagator.extract(carrier, context: extracted, getter: getter)
+          rescue StandardError => e
+            OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in extract")
+            extracted
+          end
         end
       end
     end

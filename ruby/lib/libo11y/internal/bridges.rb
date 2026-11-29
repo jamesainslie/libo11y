@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-require "opentelemetry/sdk"
-require "opentelemetry-metrics-sdk"
-require "opentelemetry-logs-sdk"
+require "delegate"
+require "timeout"
+require_relative "sdk_load"
 require "opentelemetry/exporter/otlp"
 require "opentelemetry/exporter/otlp_metrics"
 require "opentelemetry/exporter/otlp_logs"
@@ -11,6 +11,7 @@ require_relative "../options"
 require_relative "../spec"
 require_relative "env"
 require_relative "policy"
+require_relative "quiet_inspect"
 
 module Libo11y
   module Internal
@@ -19,6 +20,8 @@ module Libo11y
       # nothing and mint no trace identity, and an inbound trace context still
       # passes through them.
       class NoopTracerProvider < OpenTelemetry::Trace::TracerProvider
+        include QuietInspect
+
         def add_span_processor(_processor); end
 
         def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
@@ -59,6 +62,8 @@ module Libo11y
       # Wraps a span, metric or log record exporter and records every export
       # that fails, times out or raises.
       class ObservedExporter
+        include QuietInspect
+
         SUCCESS = OpenTelemetry::SDK::Trace::Export::SUCCESS
         TIMEOUT = OpenTelemetry::SDK::Trace::Export::TIMEOUT
 
@@ -70,9 +75,11 @@ module Libo11y
 
         def export(data, timeout: nil)
           result = @inner.export(data, timeout: timeout)
-          unless result == SUCCESS
-            outcome = result == TIMEOUT ? "timed out" : "failed"
-            @failures.record(ExporterError.new("the #{@signal} export #{outcome}"))
+          if result == TIMEOUT
+            # Named as a timeout, so that error.type tells it from a rejection.
+            @failures.record(Timeout::Error.new("the #{@signal} export timed out"))
+          elsif result != SUCCESS
+            @failures.record(ExporterError.new("the #{@signal} export failed"))
           end
           result
         rescue StandardError => e
@@ -91,6 +98,8 @@ module Libo11y
 
       # Wraps any span exporter so span, event, and link attributes pass through SensitivityPolicy once.
       class PolicySpanExporter
+        include QuietInspect
+
         def initialize(inner, policy)
           @inner = inner
           @policy = policy
@@ -136,44 +145,133 @@ module Libo11y
 
           return sd unless attrs_changed || events_changed || links_changed
 
-          OpenTelemetry::SDK::Trace::SpanData.new(
-            sd.name,
-            sd.kind,
-            sd.status,
-            sd.parent_span_id,
-            sd.total_recorded_attributes,
-            sd.total_recorded_events,
-            sd.total_recorded_links,
-            sd.start_timestamp,
-            sd.end_timestamp,
-            attrs,
-            new_links,
-            new_events,
-            sd.resource,
-            sd.instrumentation_scope,
-            sd.span_id,
-            sd.trace_id,
-            sd.trace_flags,
-            sd.tracestate,
-            sd.parent_span_is_remote
-          )
+          # A copy with the three members set, so every other member stays,
+          # also one a later SDK release adds to the struct.
+          redacted = sd.dup
+          redacted.attributes = attrs
+          redacted.events = new_events
+          redacted.links = new_links
+          redacted
         end
       end
 
-      # Wraps an injected SpanProcessor so on_finish receives redacted span data.
-      class PolicySpanProcessor
-        def initialize(inner, policy)
-          @inner = inner
-          @policy = policy
+      # Hands the injected span processors each finished span as a redacted
+      # snapshot. on_start gets the live span. The span is classified once,
+      # before any processor sees it, so its violations are counted once
+      # whichever processor reads it.
+      # Calls a list of injected processors so that one that raises does not
+      # keep the others from running, as the SDK's tracer provider does for
+      # its own. A shutdown or a flush gives each the time that is left.
+      module ProcessorFanOut
+        private
+
+        # Calls the block with each processor and the seconds left, or nil
+        # without a timeout. An error is kept for the signal's report, sent
+        # to OpenTelemetry's error handler, and counted as a failure.
+        def each_processor(action, timeout = nil)
+          deadline = timeout && (Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout)
+          @processors.map do |processor|
+            yield processor, deadline && [deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max
+          rescue StandardError => e
+            @failures&.record(e)
+            OpenTelemetry.handle_error(exception: e, message: "libo11y: #{processor.class} raised in #{action}")
+            OpenTelemetry::SDK::Trace::Export::FAILURE
+          end
+        end
+
+        def worst(results)
+          results.grep(Integer).max || OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end
+
+      # One span processor of libo11y's own, the one that exports, behind
+      # the same isolation. The SDK's tracer provider stops at the first
+      # processor whose shutdown or flush raises, which would leave the
+      # injected processors after it running.
+      class IsolatedSpanProcessor
+        include ProcessorFanOut
+        include QuietInspect
+
+        def initialize(processor, failures)
+          @processors = [processor]
+          @failures = failures
         end
 
         def on_start(span, parent_context)
-          @inner.on_start(span, parent_context)
+          each_processor("on_start") { |processor, _| processor.on_start(span, parent_context) }
         end
 
         def on_finish(span)
-          redacted = RedactedSpanView.new(span, @policy)
-          @inner.on_finish(redacted)
+          each_processor("on_finish") { |processor, _| processor.on_finish(span) }
+        end
+
+        def force_flush(timeout: nil)
+          worst(each_processor("force_flush", timeout) { |processor, left| processor.force_flush(timeout: left) })
+        end
+
+        def shutdown(timeout: nil)
+          worst(each_processor("shutdown", timeout) { |processor, left| processor.shutdown(timeout: left) })
+        end
+      end
+
+      # The injected log record processors, behind one processor the SDK
+      # calls. The SDK's logger provider stops at the first processor whose
+      # shutdown raises, which would leave the others running.
+      class IsolatedLogProcessors
+        include ProcessorFanOut
+        include QuietInspect
+
+        def initialize(processors, failures)
+          @processors = processors
+          @failures = failures
+        end
+
+        # Adds a processor to the group, once. The list is replaced and not
+        # changed, since records are emitted on other threads.
+        def add(processor)
+          @processors = [*@processors, processor] unless include?(processor)
+        end
+
+        def include?(processor)
+          @processors.any? { |known| known.equal?(processor) }
+        end
+
+        def on_emit(log_record, context)
+          each_processor("on_emit") { |processor, _| processor.on_emit(log_record, context) }
+        end
+
+        def force_flush(timeout: nil)
+          worst(each_processor("force_flush", timeout) { |processor, left| processor.force_flush(timeout: left) })
+        end
+
+        def shutdown(timeout: nil)
+          worst(each_processor("shutdown", timeout) { |processor, left| processor.shutdown(timeout: left) })
+        end
+      end
+
+      # Wraps an export log processor so it receives a deep-copied LogRecordData
+      # snapshot at handoff. A later application processor that enriches or
+      # mutates the mutable LogRecord cannot alter a record already queued for
+      # OTLP export.
+      class SnapshotLogRecordProcessor
+        include QuietInspect
+
+        Snapshot = Struct.new(:data) do
+          def to_log_record_data = data
+        end
+        private_constant :Snapshot
+
+        def initialize(inner)
+          @inner = inner
+        end
+
+        def on_emit(log_record, context)
+          detached = log_record.to_log_record_data.dup
+          detached.severity_text = deep_copy(detached.severity_text)
+          detached.body = deep_copy(detached.body)
+          detached.attributes = deep_copy(detached.attributes)
+          detached.event_name = deep_copy(detached.event_name)
+          @inner.on_emit(Snapshot.new(detached), context)
         end
 
         def force_flush(timeout: nil)
@@ -183,39 +281,112 @@ module Libo11y
         def shutdown(timeout: nil)
           @inner.shutdown(timeout: timeout)
         end
+
+        private
+
+        def deep_copy(value, active = {}.compare_by_identity)
+          case value
+          when Hash
+            return value if active.key?(value)
+
+            active[value] = true
+            begin
+              value.each_with_object({}) { |(k, v), out| out[k.is_a?(String) ? k.dup : k] = deep_copy(v, active) }
+            ensure
+              active.delete(value)
+            end
+          when Array
+            return value if active.key?(value)
+
+            active[value] = true
+            begin
+              value.map { |el| deep_copy(el, active) }
+            ensure
+              active.delete(value)
+            end
+          when String then value.dup
+          else value
+          end
+        end
       end
 
-      # A finished span as an injected processor sees it. Every accessor that
-      # carries attributes (attributes, events, links, to_span_data) returns
-      # the redacted values, and the rest delegate to the span.
-      class RedactedSpanView
-        def initialize(span, policy)
-          @span = span
+      class PolicySpanProcessor
+        include ProcessorFanOut
+        include QuietInspect
+
+        def initialize(processors, policy, failures = nil)
+          @processors = processors
           @policy = policy
+          @failures = failures
+        end
+
+        # Adds a processor to the group, once. The list is replaced and not
+        # changed, since spans are finishing on other threads.
+        def add(processor)
+          @processors = [*@processors, processor] unless include?(processor)
+        end
+
+        def include?(processor)
+          @processors.any? { |known| known.equal?(processor) }
+        end
+
+        def on_start(span, parent_context)
+          each_processor("on_start") { |processor, _| processor.on_start(span, parent_context) }
+        end
+
+        # The SDK calls this, when a processor defines it, as a span is about
+        # to end. Like on_start it gets the live span, which the policy has
+        # not classified yet.
+        def on_finishing(span)
+          each_processor("on_finishing") { |processor, _| processor.on_finishing(span) if processor.respond_to?(:on_finishing) }
+        end
+
+        def on_finish(span)
+          finished = FinishedSpan.new(PolicySpanExporter.redact_span_data(span.to_span_data, @policy), span.context)
+          each_processor("on_finish") { |processor, _| processor.on_finish(finished) }
+        end
+
+        def force_flush(timeout: nil)
+          worst(each_processor("force_flush", timeout) { |processor, left| processor.force_flush(timeout: left) })
+        end
+
+        def shutdown(timeout: nil)
+          worst(each_processor("shutdown", timeout) { |processor, left| processor.shutdown(timeout: left) })
+        end
+      end
+
+      # A finished span as an injected processor sees it: the redacted span
+      # data and the span context, and nothing else. It holds neither the
+      # live span nor the policy, so inspecting it shows no value the policy
+      # removed.
+      class FinishedSpan
+        attr_reader :context
+
+        def initialize(span_data, context)
+          @span_data = span_data
+          @context = context
         end
 
         def to_span_data
-          @to_span_data ||= PolicySpanExporter.redact_span_data(@span.to_span_data, @policy)
+          @span_data
         end
 
-        def attributes
-          to_span_data.attributes
+        def recording?
+          false
         end
 
-        def events
-          to_span_data.events
+        def inspect
+          "#<#{self.class.name} name=#{@span_data.name.inspect} trace_id=#{@context.hex_trace_id} span_id=#{@context.hex_span_id}>"
         end
 
-        def links
-          to_span_data.links
-        end
-
+        # The readers of a span: name, kind, status, attributes, events, links,
+        # the timestamps, resource and instrumentation_scope.
         def method_missing(name, ...)
-          @span.public_send(name, ...)
+          @span_data.respond_to?(name) ? @span_data.public_send(name, ...) : super
         end
 
         def respond_to_missing?(name, include_private = false)
-          @span.respond_to?(name, include_private)
+          @span_data.respond_to?(name, include_private) || super
         end
       end
 
@@ -225,11 +396,45 @@ module Libo11y
       # classified record. A record from the libo11y logger is already
       # classified and counted, and its context says so.
       class PolicyLogRecordProcessor
-        CLASSIFIED_KEY = OpenTelemetry::Context.create_key("libo11y-log-classified")
+        include QuietInspect
 
-        # Returns context marked as carrying a record the libo11y logger classified.
-        def self.mark_classified(context)
-          context.set_value(CLASSIFIED_KEY, true)
+        CLASSIFIED_FIBER_KEY = :libo11y_log_classified
+        ORIGINAL_ATTRS_FIBER_KEY = :libo11y_original_log_attrs
+        private_constant :CLASSIFIED_FIBER_KEY, :ORIGINAL_ATTRS_FIBER_KEY
+
+        # Marks a single synchronous emission from Telemetry#logger as already
+        # classified, without attaching any bypass marker to OpenTelemetry::Context.
+        #
+        # @api private
+        def self.with_classified
+          previous = Thread.current[CLASSIFIED_FIBER_KEY]
+          Thread.current[CLASSIFIED_FIBER_KEY] = true
+          yield
+        ensure
+          Thread.current[CLASSIFIED_FIBER_KEY] = previous
+        end
+
+        # @api private
+        def self.take_classified?
+          classified = Thread.current[CLASSIFIED_FIBER_KEY]
+          Thread.current[CLASSIFIED_FIBER_KEY] = false
+          classified ? true : false
+        end
+
+        # @api private
+        def self.with_original_attrs(source)
+          previous = Thread.current[ORIGINAL_ATTRS_FIBER_KEY]
+          Thread.current[ORIGINAL_ATTRS_FIBER_KEY] = source
+          yield
+        ensure
+          Thread.current[ORIGINAL_ATTRS_FIBER_KEY] = previous
+        end
+
+        # @api private
+        def self.take_original_attrs
+          source = Thread.current[ORIGINAL_ATTRS_FIBER_KEY]
+          Thread.current[ORIGINAL_ATTRS_FIBER_KEY] = nil
+          source
         end
 
         def initialize(policy)
@@ -237,10 +442,16 @@ module Libo11y
         end
 
         def on_emit(log_record, context)
-          return if context&.value(CLASSIFIED_KEY)
+          classified = self.class.take_classified?
+          seen = self.class.take_original_attrs
+          take_identity_from(log_record, context)
+          fill_required_fields(log_record)
+          return if classified
 
           attrs = log_record.attributes
-          log_record.attributes = @policy.classify_log_attributes(attrs) unless attrs.nil? || attrs.empty?
+          return if attrs.nil? || attrs.empty?
+
+          log_record.attributes = @policy.classify_log_attributes(attrs, seen: seen)
         end
 
         def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
@@ -250,16 +461,265 @@ module Libo11y
         def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
           OpenTelemetry::SDK::Logs::Export::SUCCESS
         end
+
+        private
+
+        SEVERITY_TEXT = %w[TRACE DEBUG INFO WARN ERROR FATAL].freeze
+        SEVERITY_NUMBERS = {
+          "TRACE" => 1, "DEBUG" => 5, "INFO" => 9, "WARN" => 13, "WARNING" => 13, "ERROR" => 17, "FATAL" => 21
+        }.freeze
+        SEVERITY_PATTERN = /\A(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)([2-4])?\z/
+        INFO_NUMBER = 9
+        private_constant :SEVERITY_TEXT, :SEVERITY_NUMBERS, :SEVERITY_PATTERN, :INFO_NUMBER
+
+        # Every exported record carries a timestamp, a body, and a severity
+        # number (1..24) and text. The OpenTelemetry log API lets a caller
+        # leave them out. A record without them is an INFO record of the
+        # moment it was observed with an empty string body, matching Go's
+        # fillRequiredFields. Sub-level numbers format as OpenTelemetry short
+        # names (INFO2, ERROR2, and so on).
+        def fill_required_fields(log_record)
+          log_record.timestamp ||= log_record.observed_timestamp || Time.now
+          log_record.body = "" if log_record.body.nil?
+          text = log_record.severity_text
+          text = nil if text.nil? || text.to_s.strip.empty?
+          number = log_record.severity_number
+          unless number.is_a?(Integer) && number.between?(1, 24)
+            number = severity_number_for(text)
+            log_record.severity_number = number
+          end
+          log_record.severity_text = severity_text_for(number) if text.nil?
+        end
+
+        def severity_number_for(text)
+          return INFO_NUMBER if text.nil?
+
+          up = text.to_s.strip.upcase
+          return SEVERITY_NUMBERS[up] if SEVERITY_NUMBERS.key?(up)
+
+          match = SEVERITY_PATTERN.match(up)
+          return INFO_NUMBER unless match
+
+          SEVERITY_NUMBERS.fetch(match[1]) + (match[2] ? match[2].to_i - 1 : 0)
+        end
+
+        def severity_text_for(number)
+          clamped = number.clamp(1, 24)
+          base = SEVERITY_TEXT[(clamped - 1) / 4]
+          offset = (clamped - 1) % 4
+          offset.zero? ? base : "#{base}#{offset + 1}"
+        end
+
+        # A record's trace identity is the active span's and nothing else.
+        # The OpenTelemetry log API lets a caller pass trace and span ids of
+        # its own, which the specification reserves for the context.
+        def take_identity_from(log_record, context)
+          span_context = OpenTelemetry::Trace.current_span(context || OpenTelemetry::Context.current).context
+          valid = span_context.valid?
+          log_record.trace_id = valid ? span_context.trace_id : nil
+          log_record.span_id = valid ? span_context.span_id : nil
+          log_record.trace_flags = valid ? span_context.trace_flags : nil
+        end
+      end
+
+      # A metric reader as the handle's meter provider registers it. Its
+      # shutdown and force_flush take the timeout the provider passes, also
+      # when the reader's own take none, as the SDK's in-memory pull
+      # exporter's do not. An error either raises is kept for the report and
+      # answered with the SDK's failure code: the SDK's provider stops at
+      # the first reader that raises, which would leave the others running.
+      class IsolatedReader < SimpleDelegator
+        include QuietInspect
+
+        def initialize(reader, failures)
+          super(reader)
+          @failures = failures
+        end
+
+        def shutdown(timeout: nil)
+          forward(:shutdown, timeout)
+        end
+
+        def force_flush(timeout: nil)
+          forward(:force_flush, timeout)
+        end
+
+        private
+
+        def forward(name, timeout)
+          reader = __getobj__
+          return OpenTelemetry::SDK::Metrics::Export::SUCCESS unless reader.respond_to?(name)
+
+          Bridges.takes_timeout?(reader, name) ? reader.public_send(name, timeout: timeout) : reader.public_send(name)
+        rescue StandardError => e
+          @failures&.record(e)
+          OpenTelemetry.handle_error(exception: e, message: "libo11y: #{reader.class} raised in #{name}")
+          OpenTelemetry::SDK::Metrics::Export::FAILURE
+        end
+      end
+
+      # The handle's tracer provider. A span processor added to it, at the
+      # start from the span_processors option or later by the application,
+      # joins one group behind the policy: each gets a finished span that
+      # holds classified data only, and a span's violations are counted once
+      # however many processors there are.
+      class PolicyTracerProvider < OpenTelemetry::SDK::Trace::TracerProvider
+        include QuietInspect
+
+        # @param failures [ExportFailures] where a processor's error is kept
+        #   for the shutdown report
+        def initialize(policy:, failures:, owner: nil, **)
+          super(**)
+          @group_policy = policy
+          @failures = failures
+          @owner = owner || self
+          @group = nil
+          @closed = false
+          @group_lock = Mutex.new
+          @owned_processors = []
+        end
+
+        # Registers a processor of libo11y's own, which classifies for itself.
+        #
+        # @api private
+        def register(processor)
+          OpenTelemetry::SDK::Trace::TracerProvider.instance_method(:add_span_processor).bind_call(self, processor)
+        end
+
+        # Says that the export path counts a span's violations, so the group
+        # of injected processors does not count them again.
+        #
+        # @api private
+        def export_path_counts!
+          @group_lock.synchronize { @group_policy = @group_policy.silent }
+        end
+
+        # A processor added after the shutdown is refused with a warning,
+        # as the SDK's provider refuses it: nothing would shut it down.
+        def add_span_processor(processor)
+          @group_lock.synchronize do
+            next OpenTelemetry.logger.warn("libo11y: add_span_processor after shutdown, the processor is not added") if @closed
+            next if @group&.include?(processor)
+
+            claimed = Bridges.claim_part!(processor, @owner)
+            if @group.nil?
+              @group = PolicySpanProcessor.new([], @group_policy, @failures)
+              register(@group)
+            end
+            @group.add(processor)
+            @owned_processors << processor if claimed
+          end
+          nil
+        end
+
+        def shutdown(timeout: nil)
+          @group_lock.synchronize { @closed = true }
+          super
+        ensure
+          Bridges.release_parts(@owned_processors, @owner)
+        end
+      end
+
+      # The handle's logger provider. A log record processor added to it, at
+      # the start or later by the application, joins one group that calls
+      # each whatever another does: the SDK's provider stops a shutdown at
+      # the first processor that raises.
+      class QuietLoggerProvider < OpenTelemetry::SDK::Logs::LoggerProvider
+        include QuietInspect
+
+        # @param failures [ExportFailures] where a processor's error is kept
+        #   for the shutdown report
+        def initialize(failures: nil, owner: nil, **)
+          super(**)
+          @failures = failures
+          @owner = owner || self
+          @group = nil
+          @closed = false
+          @group_lock = Mutex.new
+          @owned_processors = []
+        end
+
+        # Registers a processor of libo11y's own, outside the group.
+        #
+        # @api private
+        def register(processor)
+          OpenTelemetry::SDK::Logs::LoggerProvider.instance_method(:add_log_record_processor).bind_call(self, processor)
+        end
+
+        # A processor added after the shutdown is refused with a warning,
+        # as the SDK's provider refuses it.
+        def add_log_record_processor(processor)
+          @group_lock.synchronize do
+            next OpenTelemetry.logger.warn("libo11y: add_log_record_processor after shutdown, the processor is not added") if @closed
+            next if @group&.include?(processor)
+
+            claimed = Bridges.claim_part!(processor, @owner)
+            if @group.nil?
+              @group = IsolatedLogProcessors.new([], @failures)
+              register(@group)
+            end
+            @group.add(processor)
+            @owned_processors << processor if claimed
+          end
+          nil
+        end
+
+        def shutdown(timeout: nil)
+          @group_lock.synchronize { @closed = true }
+          super
+        ensure
+          Bridges.release_parts(@owned_processors, @owner)
+        end
+
+        # Copies the caller's attributes before the SDK builds a LogRecord:
+        # the SDK retains a plain Hash via to_h and trims it in place, which
+        # mutates reusable hashes and raises FrozenError on frozen ones.
+        # Carries the original hash identity via a private fiber-local so
+        # cycle detection cuts self-referential top-level hashes without
+        # exposing raw attributes in OpenTelemetry::Context or breaking
+        # callers that pass context: nil.
+        def on_emit(attributes: nil, context: OpenTelemetry::Context.current, **)
+          source = !attributes.nil? && attributes.respond_to?(:to_h) ? attributes.to_h : nil
+          copied = source ? source.dup : attributes
+          PolicyLogRecordProcessor.with_original_attrs(source) do
+            super(attributes: copied, context: context, **)
+          end
+        end
+      end
+
+      # The log provider of a handle that OTEL_SDK_DISABLED switched off. A
+      # processor added to it later is not registered, so nothing can switch
+      # the export back on.
+      class DisabledLoggerProvider < QuietLoggerProvider
+        def add_log_record_processor(_processor)
+          nil
+        end
       end
 
       # Policy-enforcing MeterProvider wrapper: classifies attributes before SDK recording so
       # every derived View stream and every Exemplar receives filtered attributes (PII always dropped).
       class PolicyMeterProvider
-        def initialize(inner, policy)
+        include QuietInspect
+
+        # @param disabled [Boolean] OTEL_SDK_DISABLED switched the SDK off,
+        #   so a reader added later is not registered
+        # @param bucketed [Array<String>] the histograms libo11y has
+        #   registered a view for
+        # @param views [Array<Hash>] the views of the views option
+        # @param failures [ExportFailures] where a reader's error is kept
+        #   for the shutdown report
+        def initialize(inner, policy, disabled: false, bucketed: [], views: [], failures: nil, owner: nil)
           @inner = inner
           @policy = policy
+          @disabled = disabled
+          @bucketed = bucketed
+          @views = views.dup
+          @failures = failures
+          @owner = owner || self
           @mutex = Mutex.new
           @meters = {}
+          @readers = {}.compare_by_identity
+          @closed = false
         end
 
         def meter(name, version: nil, attributes: nil)
@@ -270,11 +730,54 @@ module Libo11y
         end
 
         def add_metric_reader(reader)
-          @inner.add_metric_reader(reader)
+          return nil if @disabled
+
+          raw = Bridges.unwrap_reader(reader)
+          @mutex.synchronize do
+            if @closed
+              OpenTelemetry.logger.warn("libo11y: add_metric_reader after shutdown, the reader is not added")
+              return nil
+            end
+            return nil if @readers[raw]
+
+            Bridges.claim_reader(raw, self, part_owner: @owner)
+            begin
+              @inner.add_metric_reader(Bridges.reader_for_provider(raw, @failures))
+            rescue StandardError
+              Bridges.release_reader(raw, self)
+              raise
+            end
+            @readers[raw] = true
+          end
+          nil
         end
 
-        def add_view(*, **)
-          @inner.add_view(*, **)
+        # Adds a view, under the rules of the views option. The SDK adds a
+        # view's attribute_keys to every measurement of the instruments it
+        # matches, after the meter has classified them, so they are
+        # classified here.
+        #
+        # @raise [ArgumentError] for a view without one of the SDK's
+        #   aggregations, and for one that selects a histogram libo11y has
+        #   registered a view for. The SDK cannot take that view back, and
+        #   would write the histogram as two streams. Also for one that
+        #   Bridges.refuse_mixed_views refuses.
+        def add_view(name, **)
+          options = Bridges.classified_view({ ** }, @policy)
+          # The name as the SDK will get it: nil selects by the other fields alone.
+          taken = @bucketed.select { |histogram| HistogramBuckets.selected_by?(options.merge(name: name), histogram) }
+          unless taken.empty?
+            raise ArgumentError,
+                  "libo11y: #{taken.join(", ")} has a view already. Give this one in the views option, or its boundaries in histogram_buckets"
+          end
+
+          named = options.merge(name: name)
+          @mutex.synchronize do
+            Bridges.refuse_mixed_views(named, @views)
+            @inner.add_view(name, **options)
+            @views << named
+          end
+          nil
         end
 
         def resource
@@ -290,65 +793,54 @@ module Libo11y
         end
 
         def shutdown(timeout: nil)
+          @mutex.synchronize { @closed = true }
           @inner.shutdown(timeout: timeout)
         end
 
         def force_flush(timeout: nil)
           @inner.force_flush(timeout: timeout)
         end
-
-        def sdk_provider
-          @inner
-        end
       end
 
       class PolicyMeter
+        include QuietInspect
+
         def initialize(inner, policy)
           @inner = inner
           @policy = policy
         end
 
-        def create_counter(name, unit: nil, description: nil)
-          PolicySyncInstrument.new(@inner.create_counter(name, unit: unit, description: description), @policy)
+        # The factories take what the SDK meter's take and pass it on, so
+        # that OpenTelemetry can upgrade an instrument that was created on
+        # its proxy before setup: it calls them with exemplar_filter,
+        # exemplar_reservoir and advisory.
+        %i[create_counter create_up_down_counter create_gauge].each do |factory|
+          define_method(factory) do |name, **options|
+            PolicySyncInstrument.new(@inner.public_send(factory, name, **options), @policy)
+          end
         end
 
-        def create_up_down_counter(name, unit: nil, description: nil)
-          PolicySyncInstrument.new(@inner.create_up_down_counter(name, unit: unit, description: description), @policy)
+        # explicit_bucket_boundaries is shorthand for the advisory of that name.
+        # Public on the SDK's meter, though not part of the OpenTelemetry
+        # API. What it returns is wrapped as a factory's result is.
+        def create_instrument(kind, ...)
+          instrument = @inner.create_instrument(kind, ...)
+          wrapper = kind.to_s.start_with?("observable") ? PolicyAsyncInstrument : PolicySyncInstrument
+          wrapper.new(instrument, @policy)
         end
 
-        def create_histogram(name, unit: nil, description: nil, explicit_bucket_boundaries: nil)
-          inst = if explicit_bucket_boundaries
-                   @inner.create_histogram(
-                     name,
-                     unit: unit,
-                     description: description,
-                     advisory: { explicit_bucket_boundaries: explicit_bucket_boundaries }
-                   )
-                 else
-                   @inner.create_histogram(name, unit: unit, description: description)
-                 end
-          PolicySyncInstrument.new(inst, @policy)
-        end
-
-        def create_gauge(name, unit: nil, description: nil)
-          PolicySyncInstrument.new(@inner.create_gauge(name, unit: unit, description: description), @policy)
+        def create_histogram(name, explicit_bucket_boundaries: nil, **options)
+          options[:advisory] = (options[:advisory] || {}).merge(explicit_bucket_boundaries: explicit_bucket_boundaries) if explicit_bucket_boundaries
+          PolicySyncInstrument.new(@inner.create_histogram(name, **options), @policy)
         end
 
         # An observable instrument's callbacks take no argument and return a
         # number, so its attributes come only through add_attributes and
         # observe, which the wrapper classifies.
-        def create_observable_counter(name, callback: nil, unit: nil, description: nil)
-          PolicyAsyncInstrument.new(@inner.create_observable_counter(name, callback: callback, unit: unit, description: description), @policy)
-        end
-
-        def create_observable_up_down_counter(name, callback: nil, unit: nil, description: nil)
-          PolicyAsyncInstrument.new(
-            @inner.create_observable_up_down_counter(name, callback: callback, unit: unit, description: description), @policy
-          )
-        end
-
-        def create_observable_gauge(name, callback: nil, unit: nil, description: nil)
-          PolicyAsyncInstrument.new(@inner.create_observable_gauge(name, callback: callback, unit: unit, description: description), @policy)
+        %i[create_observable_counter create_observable_up_down_counter create_observable_gauge].each do |factory|
+          define_method(factory) do |name, **options|
+            PolicyAsyncInstrument.new(@inner.public_send(factory, name, **options), @policy)
+          end
         end
 
         def method_missing(name, ...)
@@ -363,6 +855,8 @@ module Libo11y
       # Wraps an observable instrument so the attributes it is given are
       # classified before the SDK records them.
       class PolicyAsyncInstrument
+        include QuietInspect
+
         def initialize(inner, policy)
           @inner = inner
           @policy = policy
@@ -386,6 +880,8 @@ module Libo11y
       end
 
       class PolicySyncInstrument
+        include QuietInspect
+
         def initialize(inner, policy)
           @inner = inner
           @policy = policy
@@ -410,40 +906,214 @@ module Libo11y
 
       module_function
 
-      def build_sampler(opt_sampler, env_map)
-        return opt_sampler unless opt_sampler.nil?
+      # A view's options, checked, with its attribute_keys classified as
+      # metric attributes are: a secret or PII key is dropped. The SDK adds
+      # those attributes to every measurement the view matches, after the
+      # meter has classified the measurement's own.
+      #
+      # @raise [ArgumentError] for an aggregation that is not one of the
+      #   SDK's, through which the SDK would record nothing, and for
+      #   attribute_keys that do not convert to a Hash
+      def classified_view(options, policy)
+        aggregation = options[:aggregation]
+        unless aggregation.class.name.to_s.rpartition("::").first == "OpenTelemetry::SDK::Metrics::Aggregation"
+          raise ArgumentError, "libo11y: a view needs an :aggregation from OpenTelemetry::SDK::Metrics::Aggregation, got #{aggregation.inspect}"
+        end
+        return options if options[:attribute_keys].nil?
 
-        raw = env_map["OTEL_TRACES_SAMPLER"]
-        return OpenTelemetry::SDK::Trace::Samplers.parent_based(root: OpenTelemetry::SDK::Trace::Samplers::ALWAYS_ON) if raw.nil? || raw.strip.empty?
+        # The SDK takes anything that converts to a Hash.
+        keys = Hash.try_convert(options[:attribute_keys])
+        raise ArgumentError, "libo11y: a view's attribute_keys must be a Hash, got #{options[:attribute_keys].class}" if keys.nil?
 
-        arg = env_map["OTEL_TRACES_SAMPLER_ARG"].to_s.strip
-        case raw.strip.downcase
-        when "always_on"
-          OpenTelemetry::SDK::Trace::Samplers::ALWAYS_ON
-        when "always_off"
-          OpenTelemetry::SDK::Trace::Samplers::ALWAYS_OFF
-        when "traceidratio"
-          OpenTelemetry::SDK::Trace::Samplers.trace_id_ratio_based(parse_ratio(arg))
-        when "parentbased_always_on"
-          OpenTelemetry::SDK::Trace::Samplers.parent_based(root: OpenTelemetry::SDK::Trace::Samplers::ALWAYS_ON)
-        when "parentbased_always_off"
-          OpenTelemetry::SDK::Trace::Samplers.parent_based(root: OpenTelemetry::SDK::Trace::Samplers::ALWAYS_OFF)
-        when "parentbased_traceidratio"
-          OpenTelemetry::SDK::Trace::Samplers.parent_based(
-            root: OpenTelemetry::SDK::Trace::Samplers.trace_id_ratio_based(parse_ratio(arg))
-          )
-        else
-          raise ExporterError, "o11y: unsupported trace sampler #{raw.inspect}"
+        options.merge(attribute_keys: policy.classify_metric_attrs(keys))
+      end
+
+      # Whether an object's method takes a timeout keyword. Most shutdown
+      # and force_flush methods do. The SDK's in-memory pull exporter is one
+      # whose do not.
+      def takes_timeout?(object, name)
+        # A keyword, not a positional parameter that happens to be named timeout.
+        object.method(name).parameters.any? { |kind, parameter| kind == :keyrest || (%i[key keyreq].include?(kind) && parameter == :timeout) }
+      end
+
+      READER_OWNERSHIP_ERROR = "MetricReader cannot be registered with more than one MeterProvider"
+      READER_OWNERS = ObjectSpace::WeakMap.new
+      READER_OWNERS_MUTEX = Mutex.new
+      PART_OWNERS = ObjectSpace::WeakMap.new
+      PART_OWNERS_MUTEX = Mutex.new
+      private_constant :READER_OWNERS, :READER_OWNERS_MUTEX, :PART_OWNERS, :PART_OWNERS_MUTEX
+
+      # A metric reader as the SDK's meter provider gets it from libo11y.
+      def reader_for_provider(reader, failures)
+        reader.is_a?(IsolatedReader) ? reader : IsolatedReader.new(reader, failures)
+      end
+
+      def unwrap_reader(reader)
+        reader.is_a?(IsolatedReader) ? reader.__getobj__ : reader
+      end
+
+      def reader_owned?(reader)
+        raw = unwrap_reader(reader)
+        return true if READER_OWNERS_MUTEX.synchronize { !READER_OWNERS[raw].nil? }
+
+        upstream_reader_owned?(raw)
+      end
+
+      # Checks whether a plain OpenTelemetry::SDK::Metrics::MeterProvider
+      # already owns raw (both MetricReader subclasses and duck-typed readers).
+      def upstream_reader_owned?(raw)
+        mp = OpenTelemetry::SDK::Metrics::MeterProvider
+        if mp.const_defined?(:READER_OWNERS, false)
+          owners = mp.const_get(:READER_OWNERS)
+          mutex = mp.const_defined?(:READER_OWNERS_MUTEX, false) ? mp.const_get(:READER_OWNERS_MUTEX) : nil
+          owned = mutex ? mutex.synchronize { !owners[raw].nil? } : !owners[raw].nil?
+          return true if owned
+        end
+        !raw.instance_variable_get(:@meter_provider).nil?
+      end
+
+      def claim_reader(reader, owner, part_owner: nil)
+        raw = unwrap_reader(reader)
+        PART_OWNERS_MUTEX.synchronize do
+          existing_part = PART_OWNERS[raw]
+          raise ArgumentError, READER_OWNERSHIP_ERROR if !existing_part.nil? && !existing_part.equal?(part_owner)
+
+          READER_OWNERS_MUTEX.synchronize do
+            existing = READER_OWNERS[raw]
+            raise ArgumentError, READER_OWNERSHIP_ERROR if existing && !existing.equal?(owner)
+            raise ArgumentError, READER_OWNERSHIP_ERROR if existing.nil? && upstream_reader_owned?(raw)
+
+            READER_OWNERS[raw] = owner
+          end
         end
       end
 
-      def parse_ratio(arg)
-        val = Float(arg)
-        raise ExporterError, "o11y: invalid trace ratio #{arg.inspect}" if val.nan? || val.negative? || val > 1.0
+      def release_reader(reader, owner)
+        raw = unwrap_reader(reader)
+        READER_OWNERS_MUTEX.synchronize do
+          READER_OWNERS.delete(raw) if READER_OWNERS[raw].equal?(owner)
+        end
+      end
 
-        val
-      rescue ArgumentError
-        raise ExporterError, "o11y: invalid trace ratio #{arg.inspect}"
+      def part_owned_by_other?(part, owner, signal: nil)
+        return true if signal == :metrics && reader_owned?(part)
+
+        PART_OWNERS_MUTEX.synchronize do
+          existing = PART_OWNERS[part]
+          !existing.nil? && !existing.equal?(owner)
+        end
+      end
+
+      # Atomically verifies that none of parts_by_signal are owned by another
+      # active handle or provider, and claims them for owner. Raises
+      # ArgumentError without mutating ownership on conflict.
+      def reserve_parts!(parts_by_signal, owner)
+        PART_OWNERS_MUTEX.synchronize do
+          parts_by_signal.each do |signal, list|
+            list.each do |part|
+              raise ArgumentError, READER_OWNERSHIP_ERROR if signal == :metrics && reader_owned?(part)
+
+              existing = PART_OWNERS[part]
+              if !existing.nil? && !existing.equal?(owner)
+                raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle"
+              end
+            end
+          end
+          parts_by_signal.each_value do |list|
+            list.each { |part| PART_OWNERS[part] = owner }
+          end
+        end
+      end
+
+      # Claims part for owner during late provider registration. Returns false
+      # if owner already holds part, raises ArgumentError if another active
+      # handle holds part, and returns true when newly claimed.
+      def claim_part!(part, owner)
+        PART_OWNERS_MUTEX.synchronize do
+          existing = PART_OWNERS[part]
+          return false if existing.equal?(owner)
+
+          raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle" unless existing.nil?
+
+          PART_OWNERS[part] = owner
+          true
+        end
+      end
+
+      def release_parts(parts, owner)
+        PART_OWNERS_MUTEX.synchronize do
+          parts.each { |part| PART_OWNERS.delete(part) if PART_OWNERS[part].equal?(owner) }
+        end
+      end
+
+      # Whether two views, each the arguments of add_view with its :name,
+      # may select one instrument together. Only what is certain says no:
+      # two different names without a pattern, a name its pattern does not
+      # match, or a kind, unit or meter both give and give differently.
+      def may_select_together?(one, other)
+        return false if %i[type unit meter_name meter_version].any? { |field| one[field] && other[field] && one[field] != other[field] }
+
+        names = [one[:name], other[:name]]
+        return true if names.any?(&:nil?)
+
+        patterns, plain = names.map(&:to_s).partition { |name| name.match?(/[*?]/) }
+        case plain.length
+        when 2 then plain.first == plain.last
+        when 1 then OpenTelemetry::SDK::Metrics::View::RegisteredView.new(patterns.first).name_match(plain.first)
+        else true
+        end
+      end
+
+      # Refuses a view that adds attributes when another view may select
+      # the same instrument. The SDK adds a view's attribute_keys to the
+      # measurement itself, so the next view of that instrument gets them
+      # too, and a point already recorded can change under them.
+      #
+      # @raise [ArgumentError]
+      def refuse_mixed_views(view, others)
+        clash = others.find do |other|
+          may_select_together?(view, other) && [view, other].any? { |each| !each[:attribute_keys].to_h.empty? }
+        end
+        return if clash.nil?
+
+        raise ArgumentError,
+              "libo11y: the views #{view[:name].inspect} and #{clash[:name].inspect} may select one instrument and one of them has attribute_keys, " \
+              "which the OpenTelemetry Ruby SDK would add to both streams"
+      end
+
+      # The sampler: the option, else the one OTEL_TRACES_SAMPLER names. A
+      # name libo11y does not know gives the default with a warning, as the
+      # OpenTelemetry Go SDK and the Go and Python implementations do, so a
+      # typo in a standard variable does not stop the service.
+      def build_sampler(opt_sampler, env_map)
+        return opt_sampler unless opt_sampler.nil?
+
+        raw = Env.value(env_map, "OTEL_TRACES_SAMPLER")
+        name = Env.sampler_name(env_map)
+        OpenTelemetry.logger.warn("libo11y: OTEL_TRACES_SAMPLER=#{raw.inspect} names no sampler, using #{name}") if raw && raw.strip.downcase != name
+
+        samplers = OpenTelemetry::SDK::Trace::Samplers
+        ratio = -> { samplers.trace_id_ratio_based(parse_ratio(env_map["OTEL_TRACES_SAMPLER_ARG"].to_s.strip)) }
+        case name
+        when "always_on" then samplers::ALWAYS_ON
+        when "always_off" then samplers::ALWAYS_OFF
+        when "traceidratio" then ratio.call
+        when "parentbased_always_off" then samplers.parent_based(root: samplers::ALWAYS_OFF)
+        when "parentbased_traceidratio" then samplers.parent_based(root: ratio.call)
+        else samplers.parent_based(root: samplers::ALWAYS_ON)
+        end
+      end
+
+      # The ratio of a ratio sampler. With no argument, or one that is not a
+      # number from 0 to 1, it is 1, as in the OpenTelemetry Go SDK.
+      def parse_ratio(arg)
+        return 1.0 if arg.empty?
+
+        ratio = Float(arg, exception: false)
+        return ratio if ratio && !ratio.nan? && ratio.between?(0.0, 1.0)
+
+        OpenTelemetry.logger.warn("libo11y: OTEL_TRACES_SAMPLER_ARG=#{arg.inspect} is not a ratio from 0 to 1, using 1")
+        1.0
       end
 
       def configure_exemplar_filter(meter_provider, filter_sym)
@@ -485,7 +1155,19 @@ module Libo11y
         exporter
       end
 
+      # Builds an OTLP exporter. A certificate or key file that cannot be
+      # read or parsed is reported as an exporter error that names the signal.
+      def otlp_exporter(signal)
+        yield
+      rescue SystemCallError, IOError, OpenSSL::OpenSSLError => e
+        raise ExporterError, "o11y: #{signal} exporter: #{e.message}"
+      end
+
       def build_otlp_trace_exporter(env_map)
+        otlp_exporter(:traces) { new_otlp_trace_exporter(env_map) }
+      end
+
+      def new_otlp_trace_exporter(env_map)
         Env.parse_protocol(env_map, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
         tls = Env.signal_tls(env_map, "OTEL_EXPORTER_OTLP_TRACES")
         exporter = OpenTelemetry::Exporter::OTLP::Exporter.new(
@@ -500,6 +1182,10 @@ module Libo11y
       end
 
       def build_otlp_metric_exporter(env_map)
+        otlp_exporter(:metrics) { new_otlp_metric_exporter(env_map) }
+      end
+
+      def new_otlp_metric_exporter(env_map)
         Env.parse_protocol(env_map, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
         tls = Env.signal_tls(env_map, "OTEL_EXPORTER_OTLP_METRICS")
         exporter = OpenTelemetry::Exporter::OTLP::Metrics::MetricsExporter.new(
@@ -508,12 +1194,26 @@ module Libo11y
           compression: Env.signal_compression(env_map, "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION"),
           timeout: Env.signal_timeout(env_map, "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT"),
           ssl_verify_mode: Env.ssl_verify_mode(env_map),
+          default_aggregation: { histogram: histogram_aggregation(env_map) },
           **tls
         )
         stamp_schema_url(exporter, Opentelemetry::Proto::Collector::Metrics::V1::ExportMetricsServiceRequest, :resource_metrics)
       end
 
+      # The histogram aggregation OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
+      # selects in env_map. It is always passed, because the exporter's own
+      # default reads the process environment.
+      def histogram_aggregation(env_map)
+        aggregation = OpenTelemetry::SDK::Metrics::Aggregation
+        name = Env.value(env_map, "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION").to_s.strip.downcase
+        name == "base2_exponential_bucket_histogram" ? aggregation::ExponentialBucketHistogram : aggregation::ExplicitBucketHistogram
+      end
+
       def build_otlp_log_exporter(env_map)
+        otlp_exporter(:logs) { new_otlp_log_exporter(env_map) }
+      end
+
+      def new_otlp_log_exporter(env_map)
         Env.parse_protocol(env_map, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL")
         tls = Env.signal_tls(env_map, "OTEL_EXPORTER_OTLP_LOGS")
         exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(

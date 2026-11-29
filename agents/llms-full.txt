@@ -3614,8 +3614,9 @@ container (`O11Y_PG_TEST_DSN`).
 The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 (`opentelemetry-sdk`, `opentelemetry-metrics-sdk` and
 `opentelemetry-logs-sdk`) and uses Bundler with a committed
-`ruby/Gemfile.lock`. CI installs Ruby with `ruby/setup-ruby` and runs
-`make ruby-check` on Linux and macOS across Ruby 3.3 and 3.4.
+`ruby/Gemfile.lock`. CI installs Ruby with `ruby/setup-ruby`, pinned by
+commit, and runs `make ruby-check` on Linux and macOS across Ruby 3.3 and
+3.4.
 
 - **Linting.** `bundle exec rubocop` enforces the rules in
   `ruby/.rubocop.yml` with zero offenses. It skips the generated files
@@ -3623,10 +3624,12 @@ The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 - **Tests.** `bundle exec rspec` runs the unit, shared `conformance/`,
   integration and OTLP/HTTP wire suites.
 - **Hygiene gate.** `scripts/ruby-hygiene.sh` (tested by
-  `make ruby-hygiene-test`) rejects `puts`, `pp`, `binding.pry`,
-  `binding.irb`, `debugger`, `byebug` and `rescue Exception` under
-  `ruby/lib`, outside the generated files. It reads the files with Ruby's
-  lexer, so a word in a comment or a string is not a finding.
+  `make ruby-hygiene-test`) rejects `puts`, `print`, `pp`, `p` as a call,
+  `binding.pry`, `binding.irb`, `binding.break`, `binding.b`, `debugger`,
+  `byebug` and `rescue Exception` under `ruby/lib`, outside the generated
+  files. It reads the files with Ruby's lexer and parser, so a word in a
+  comment or a string, a local variable named `p` and a method defined
+  with one of the names are not findings.
 - **Packaging.** The gem ships `lib/`, `exe/libo11y`, `LICENSE`,
   `README.md` and `CHANGELOG.md`. `ruby/LICENSE` is a copy of the
   repository's `LICENSE`. The gem version comes from
@@ -3636,6 +3639,7 @@ The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 - **Prose and commits.** Never use the em dash character anywhere in Ruby
   sources, docs, or commit messages. Commits use
   `ruby: <type>: <description>` and release tags use `ruby/vX.Y.Z`.
+
 ## Java toolchain
 
 The Java reactor in `java/` targets Java 21 and builds by default through
@@ -4543,7 +4547,7 @@ The Rust columns describe the eleven-crate `rust/` workspace (`rust/v0.1.0`:
 Ruby (`ruby/`, `ruby/v0.2.0`) targets Ruby 3.3+ over
 OpenTelemetry Ruby (`opentelemetry-sdk`, `opentelemetry-metrics-sdk`,
 `opentelemetry-logs-sdk`), shipping Rack, `Net::HTTP`, DB, `Detached`,
-`Proc`, `Redact`, `exe/libo11y`, and `Libo11y::Testing` (`Recorder` and
+`ChildProcess`, `Redact`, `exe/libo11y`, and `Libo11y::Testing` (`Recorder` and
 `OtlpHttpReceiver`). The "Ruby status" section lists its capabilities row
 by row. .NET (`dotnet/`, `dotnet/v0.1.0`)
 targets .NET 10 over `OpenTelemetry` 1.21.0 (`Activity`, `Meter`, `ILogger`),
@@ -4711,26 +4715,26 @@ are the capabilities of the matrix above, in the same order.
 |---|---|---|
 | Three OTLP signals (traces, metrics, logs) | full | all three on by default, over `http/protobuf` |
 | Explicit init returning an owned handle, typed init errors | full | `Libo11y.setup`/`Libo11y.init` -> `Libo11y::Telemetry`, and with a block the handle shuts down when the block ends. `Libo11y::Error` subclasses name the failure (`AlreadySetup`, `NoServiceName`, `NoEnvironment`, `InvalidEnvironment`, `PIIHashKey`, `InvalidAppRegistry`, `CanaryRejected`, `UnsupportedProtocol`, `ExporterError`), with Go's messages |
-| Idempotent bounded shutdown, per-signal errors | full | `Telemetry#shutdown(timeout:)` runs once, stops logs, metrics and traces on threads under one deadline (5 s default) and returns a `ShutdownReport` with one error per signal. A signal whose final export the collector rejects is in the report, and `o11y.telemetry.dropped` goes to the console and the extra sinks. Later and concurrent callers get the same report |
+| Idempotent bounded shutdown, per-signal errors | full | `Telemetry#shutdown(timeout:)` runs once, stops logs, metrics and traces on threads under one deadline (5 s default) and returns a `ShutdownReport` with one error per signal. A signal whose final export the collector rejects is in the report, and `o11y.telemetry.dropped` goes to the console and the extra sinks. A later caller gets the same report. A caller that waits on a shutdown in progress gets that report too, or one that says the shutdown is still in progress when its own deadline comes first |
 | One trace identity across logs/spans/wire | full | the logger reads the active span of `OpenTelemetry::Context.current` at emission, W3C injected on egress and adopted on ingress |
-| Propagation independent of process globals | full | `init`-built handles propagate without globals. `Rack::Middleware`, `HttpClient`, `DB::Client`, `Detached` and `Proc` take `telemetry:` |
+| Propagation independent of process globals | full | `init`-built handles propagate without globals. `Rack::Middleware`, `HttpClient`, `DB::Client`, `Detached` and the frame functions of `ChildProcess` take `telemetry:`. Its environment functions always write W3C TraceContext |
 | W3C TraceContext + Baggage default propagator | full | composite, replaceable through the `propagators` option. The baggage egress filter still wraps a replacement |
 | Baggage egress filter | full | inject-only filter around every configured propagator. It allows every key by default, and the `baggage_egress_allow` option takes a predicate. A member's metadata is kept |
-| Standard env interop (OTEL_*) | full | reads `ENV` by default or a Hash given as `env:`. Honors `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_*_EXPORTER` (`otlp`, `console`, `none`), `OTEL_EXPORTER_OTLP_*` (protocol, endpoint, headers, timeout, compression, TLS), `OTEL_TRACES_SAMPLER` with `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_*`, `OTEL_BLRP_*`, `OTEL_METRIC_EXPORT_*` and the attribute limit variables. `OTEL_PROPAGATORS` is not read yet, so propagators are set with `propagators`. An unsupported exporter or protocol raises `UnsupportedProtocol`. No proprietary variables |
-| Hermetic mode independent of OTEL_* | idiom | `env: Libo11y::HERMETIC`: options and library defaults only, and a signal with nothing injected is off. Two reads inside the upstream metrics SDK have no override (see the Ruby-only rows) |
-| Init canary (sink-verified startup) | full | `setup` forces `o11y.telemetry.configured` through the log pipeline before it installs any global. A sink that raises, or a log exporter that answers with a failure, fails setup with `CanaryRejected`. `init` runs no canary |
+| Standard env interop (OTEL_*) | full | reads `ENV` by default or a Hash given as `env:`. Honors `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_*_EXPORTER` (`otlp`, `console`, `none`), `OTEL_EXPORTER_OTLP_*` (protocol, endpoint, headers, timeout, compression, TLS), `OTEL_TRACES_SAMPLER` with `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_*`, `OTEL_BLRP_*`, `OTEL_METRIC_EXPORT_*` and the attribute limit variables, except a limit the upstream SDK refuses (see the Ruby-only rows). `OTEL_PROPAGATORS` is not read yet, so propagators are set with `propagators`. An unsupported exporter or protocol raises `UnsupportedProtocol`. A sampler name, a sampler ratio or an exemplar filter that is not valid gives the default with a warning, as in Go. No proprietary variables |
+| Hermetic mode independent of OTEL_* | idiom | `env: Libo11y::HERMETIC`: options and library defaults only, and a signal with nothing injected is off. One read inside the upstream metrics SDK has no override (see the Ruby-only rows) |
+| Init canary (sink-verified startup) | full | `setup` forces `o11y.telemetry.configured` through the log pipeline before it installs any global. A sink that rejects it as it is emitted fails setup with `CanaryRejected`: a console or extra sink that raises, or a log exporter that fails behind a processor that exports each record as it arrives. The default OTLP processor batches, so it queues the event and setup does not wait for the collector to accept it. `init` runs no canary |
 | Effective-config line | full | the startup event's `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) and `Telemetry#effective_config` |
 | Always-emit mechanism for audit records | full | `Libo11y.force_emit { ... }` lets the records logged in the block pass the logger's level on every sink |
 | Attribute replacer across all slog sinks | full | the `attr_replacer` option, applied on the console, OTLP and extra sinks before classification. Records from the OpenTelemetry Logs API do not pass through it |
 | Capture-time redaction | idiom | `Libo11y::Redact::Secret`, `Masked`, and the `Fields` mixin with `redact_field :name, :mask` (`mask`, `redact`, `omit`, `confidential`, `secret`). An unknown tag raises `ArgumentError` when the class is defined. They guard `to_s`, `inspect`, `to_json` and the logger, and the strictest protection wins through nesting |
-| Middleware: HTTP server | full | `Libo11y::Rack::Middleware` with route-aware names, stable HTTP semconv, `http.server.request.duration` with exemplars, `public_endpoint`, `ignore_paths`, `filter`, `server_timing` (HTML responses) and `canonical_line` |
+| Middleware: HTTP server | full | `Libo11y::Rack::Middleware` with route-aware names, stable HTTP semconv, `http.server.request.duration` with exemplars, `public_endpoint`, `ignore_paths`, `filter`, `server_timing` (HTML responses) and `canonical_line`. A response body that is not an Array is wrapped: it is produced in the request's context, the span, the duration and the canonical line end when the server closes it, and an error it raises is recorded |
 | Middleware: HTTP client | idiom | `Libo11y::HttpClient#request` sends through `Net::HTTP` and patches nothing globally. W3C injection, URL credentials removed from `url.full`, `propagate_fn`, `peer_service`, and `http.client.request.duration` with exemplars |
 | Middleware: gRPC | planned | no gRPC instrumentation yet |
 | Middleware: alternative web framework | idiom | no per-framework package. The Rack middleware covers Rails, Sinatra, Hanami and Roda, reads the Rails and Sinatra route, and `Libo11y::Rack.set_route` sets `http.route` for any other router |
 | Middleware: Connect RPC | excluded | no Connect RPC implementation exists for Ruby |
-| Database client instrumentation | idiom | `Libo11y::DB::Client#execute(sql) { ... }` wraps one call of any driver: parent-gated client spans, `db.client.operation.duration` with exemplars, and sanitized `db.query.text` for `postgresql`, `sqlite`, `mysql` and `mariadb` with the lexer of `go/o11ysql`. No pool metrics |
+| Database client instrumentation | idiom | `Libo11y::DB::Client#execute(sql) { ... }` wraps one call of any driver: parent-gated client spans, `db.client.operation.duration` with exemplars, and sanitized `db.query.text` for `postgresql`, `sqlite`, `mysql` and `mariadb` with the lexer of `go/o11ysql`, which records no text for a statement whose literal or comment boundaries depend on a server setting or version. No pool metrics |
 | Detached work (jobs, queues) | full | `Libo11y::Detached`: `Carrier` with Go's text form (at most 32 KiB, egress-filtered baggage), `capture`, `restore_baggage`, and `start_linked`, which starts a linked root span and merges the carrier's baggage |
-| Child-process and framed-socket propagation | full | `Libo11y::Proc`: `child_env` and `extract_env` for `TRACEPARENT`/`TRACESTATE` (never baggage), and `inject_frame`/`extract_frame` over Hashes |
+| Child-process and framed-socket propagation | full | `Libo11y::ChildProcess`: `child_env` and `extract_env` for `TRACEPARENT`/`TRACESTATE` (never baggage), and `inject_frame`/`extract_frame` over Hashes |
 | Application attribute registry at runtime | full | the `app_registries` option (a path, YAML text or a compiled registry): strict YAML parser and Go-compatible validator passing all 46 conformance cases, keys classified like spec keys on every signal. Sensitivity only, not cardinality |
 | Ignore lists for noise endpoints | full | `ignore_paths` patterns on the Rack middleware, matched like Go `path.Match` against the decoded path, and `filter` |
 | Resource: host/process detectors | full | telemetry SDK, `process.runtime.*` (`ruby`) and `host.name`. Never the command line, the pid or `host.id` |
@@ -4738,7 +4742,7 @@ are the capabilities of the matrix above, in the same order.
 | Resource: Kubernetes identity | idiom | via Downward API + `OTEL_RESOURCE_ATTRIBUTES`, as in Go |
 | Resource: build info | idiom | the `build_info` option takes a Hash or the path of a JSON file written at build time (`version`, `vcs_revision`, `build_time`, `build_modified`). `build_info_enabled: false` turns it off |
 | Runtime metrics | idiom | a collector with no dependency (`ruby.gc.count`, `ruby.gc.heap_live_slots`, `process.thread.count`, `process.cpu.time`, and on Linux `process.memory.usage` and `process.unix.file_descriptor.count`), on by default. `runtime_metrics: false` turns it off |
-| Histogram bucket control | full | the `histogram_buckets` and `views` options |
+| Histogram bucket control | full | the `histogram_buckets` and `views` options. A view that selects one of libo11y's duration histograms, by the SDK's own rules, replaces the built-in view. A view must name one of the SDK's aggregations, because the SDK records nothing through one that does not |
 | Exemplars (metric-to-trace reconciliation) | full | on by default (trace-based) through the SDK. The `exemplar_filter` option + `OTEL_METRICS_EXEMPLAR_FILTER`. `Recorder#exemplars` and `assert_triangle!` for consumer assertions |
 | Sampler configuration | full | `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` + the `sampler` option |
 | TLS for exporters | full | standard `OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` and `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` (and per-signal forms), passed to the OTLP/HTTP exporters |
@@ -4753,10 +4757,10 @@ are the capabilities of the matrix above, in the same order.
 | Sensitivity: slog sinks | idiom | the libo11y logger is a `::Logger`. It classifies each record once and writes the same attributes to the console, OTLP and the extra sinks. Nested Hashes and Arrays are walked with cycle detection and a 2048-node budget, failing closed |
 | Sensitivity: OTLP log processor | full | the first processor on the logger provider classifies every record from the OpenTelemetry Logs API, in place, before any injected processor sees it. Record bodies are not classified |
 | Sensitivity: span redaction | full | exporter wrapper redacts span, event and link attributes. Each violation counted once |
-| Sensitivity: span processor wrapping | full | an injected processor gets a redacted view at `on_finish` (`attributes`, `events`, `links`, `to_span_data`). `on_start` sees the live span |
+| Sensitivity: span processor wrapping | full | an injected processor gets a finished span that holds classified data only at `on_finish` (`attributes`, `events`, `links`, `to_span_data`). `on_start` and `on_finishing` see the live span. One processor that raises does not keep the others from running. A processor added to the handle's tracer provider after the start is treated the same |
 | Sensitivity: resource classification | full | resource classified at construction. No environment shadowing is needed, because the providers get libo11y's resource and merge nothing from the environment |
-| Sensitivity: metric classification | idiom | a meter wrapper classifies the attributes of synchronous measurements and of observable instruments before the SDK records them, so every view stream and exemplar holds classified attributes. PII is dropped even under `PIIMode::HASH`. Meters taken from the raw SDK provider are not classified |
-| Event API and wide events | full | `Telemetry#event`, `Libo11y.start_record`/`current_record` wide records, and `canonical_line` on the Rack middleware |
+| Sensitivity: metric classification | idiom | a meter wrapper classifies the attributes of synchronous measurements and of observable instruments before the SDK records them, so every view stream and exemplar holds classified attributes. PII is dropped even under `PIIMode::HASH`. The attributes a view adds to every measurement are classified too. The SDK's own meter provider is not exposed, and a meter of a provider the application builds itself is not classified. A meter taken from the global provider before `setup` is classified once `setup` installs the provider, with every instrument option the OpenTelemetry API passes on |
+| Event API and wide events | full | `Telemetry#event`, `Libo11y.start_record`/`current_record` wide records with `set`, `add` and `max`, and `canonical_line` on the Rack middleware |
 | Emit-time span validator | planned | as in Go |
 | Cross-language OTLP conformance (golden corpus) | planned | the shared vectors under `conformance/` cover the instance ID, the PII token, endpoint sanitizing and the application registry cases |
 | Log/span event deduplication | excluded | as in Go. The libo11y logger writes each record once per sink |
@@ -4773,8 +4777,12 @@ a deliberately different form or leave a gap.
 | OTLP over `http/protobuf` only | idiom | `grpc` and `http/json` for any signal exported over OTLP fail `setup` and `init` with `UnsupportedProtocol`. The upstream exporter gems that libo11y depends on speak `http/protobuf` |
 | Schema URL added as the request is sent | idiom | the upstream OTLP exporters write no resource schema URL. Each builds its request and passes the bytes to one private method, and libo11y sets the URL there for all three signals. A wire test fails if an upstream release changes that method |
 | Histogram boundaries through views | idiom | `opentelemetry-metrics-sdk` 0.22 accepts the boundaries an instrument advises and does not apply them. libo11y registers a view for each of its duration histograms, and `histogram_buckets` replaces one by name |
-| Hermetic mode upstream SDK reads | gap | with `env: Libo11y::HERMETIC` or an explicit `env` libo11y passes every setting it can. Two reads inside `opentelemetry-metrics-sdk` and the metrics exporter have no constructor argument: `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` and `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION` |
-| Fiber-local scopes | idiom | `Libo11y.force_emit`, `Libo11y.start_record` and `Libo11y::Rack.set_route` keep their state in `Thread.current[]`, which Ruby scopes to the fiber, as OpenTelemetry Ruby scopes its context. A new thread or fiber starts without them. Each takes a block, so its scope always closes |
+| Certificate verification switch | idiom | `OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE` turns verification off only when it is `true`, for all three signals. The upstream trace and metric exporters turn it off when the variable is set to anything, `false` included |
+| Limits the upstream SDK refuses | gap | the upstream SDK refuses a span or log record count limit that is not positive and a value length limit under 32. libo11y uses the default of 128 for the first, as for `OTEL_*_COUNT_LIMIT=0`. For the second it applies no limit, where Go and Python cut the value. It warns of each at the start |
+| PII tokens of cut span and log values | gap | a span is classified on the export path, as in Go, and an OpenTelemetry Logs API record is classified by the first log processor, in both cases after the SDK has applied a value length limit. Under `PIIMode::HASH` a value longer than the limit gets a token of what the SDK left, which is not the token `Telemetry#logger` or the console carries for it (issue 228). On log records (both `Telemetry#logger` and the OpenTelemetry Logs API) a limit under 44 characters also cuts the 44-character token itself. The upstream Ruby SDK ends a cut value in `...`, so the pre-cut token also differs from the one Go writes on spans. libo11y warns at the start |
+| Views that add attributes | gap | `opentelemetry-metrics-sdk` 0.22 adds a view's `attribute_keys` to the measurement itself, so a second view of the same instrument gets them too. libo11y refuses two views that may select one instrument when either has `attribute_keys` |
+| Hermetic mode upstream SDK reads | gap | with `env: Libo11y::HERMETIC` or an explicit `env` libo11y passes every setting it can. One read inside `opentelemetry-metrics-sdk` has no constructor argument that libo11y can reach: `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` |
+| Fiber-local scopes | idiom | `Libo11y.force_emit`, `Libo11y.start_record` and `Libo11y::Rack.set_route` keep their state in `Thread.current[]`, which Ruby scopes to the fiber, as OpenTelemetry Ruby scopes its context. A new thread or fiber starts without them. `force_emit` and `start_record` take a block, and the Rack middleware clears the route when the request ends, so each scope always closes |
 | Test receiver on WEBrick | idiom | `OtlpHttpReceiver` serves through WEBrick, which the gem does not depend on, so a production bundle carries no web server. A consumer adds `webrick` to its test group |
 
 ## Java status
@@ -9181,7 +9189,7 @@ Libo11y.setup(
 end
 ```
 
-`Libo11y.setup` installs the global tracer, meter, and logger providers, installs the W3C TraceContext + Baggage propagator wrapped in the baggage egress filter, and runs the startup canary (`o11y.telemetry.configured`). Passing a block guarantees bounded concurrent shutdown across all three signals when the block exits.
+`Libo11y.setup` installs the global tracer, meter, and logger providers, installs the W3C TraceContext + Baggage propagator wrapped in the baggage egress filter, and runs the startup canary (`o11y.telemetry.configured`). The canary fails setup when a sink rejects the event as it is emitted. The default OTLP log processor batches, so setup does not wait for a collector to accept the event, and a collector that is down shows up in the shutdown report. Passing a block guarantees bounded concurrent shutdown across all three signals when the block exits.
 
 `tel.shutdown(timeout: 5)` runs once and returns a `ShutdownReport`. `report.ok?` is false, and `report.errors` names the signal, when a signal fails, misses the deadline, or has its final export rejected by the collector. Each such signal also gets an `o11y.telemetry.dropped` event on the console and the extra sinks. `tel.force_flush` returns `false` on the same failures.
 
@@ -9205,19 +9213,88 @@ bundle exec libo11y registry check o11y-registry.yaml
 |---|---|
 | `Libo11y::Rack::Middleware` | Rack 3 middleware (Rails, Sinatra, Hanami); route templates (`set_route`, Sinatra/Rails keys), `http.server.request.duration` with exemplars, `public_endpoint`, `ignore_paths`, `filter`, `server_timing` (HTML responses), `canonical_line` (needs `telemetry:`). A method outside the standard set is recorded as `_OTHER` |
 | `Libo11y::HttpClient` | Instrumented `Net::HTTP` client (no global monkey-patching); W3C injection, URL credential stripping, `propagate_fn`, `peer_service`, `http.client.request.duration` with exemplars |
-| `Libo11y::DB::Client` | Parent-gated DB client spans named after the operation and table, `db.client.operation.duration` with exemplars, and sanitized `db.query.text` for `postgresql`, `sqlite`, `mysql` and `mariadb` only, capped at 4096 bytes (`query_text: false` turns it off). A failed call sets `error.type` to the SQLSTATE or the error class and never records the driver's message |
+| `Libo11y::DB::Client` | Parent-gated DB client spans named after the operation and table, `db.client.operation.duration` with exemplars, and sanitized `db.query.text` for `postgresql`, `sqlite`, `mysql` and `mariadb` only, capped at 4096 bytes (`query_text: false` turns it off). A statement whose literal or comment boundaries depend on a server setting or version gets no text: a backslash before a quote in a plain PostgreSQL or MySQL string, or a MySQL or MariaDB versioned comment. A failed call sets `error.type` to the SQLSTATE or the error class and never records the driver's message |
 | `Libo11y::Detached` | `Carrier` with the URL-encoded text form every libo11y implementation reads (at most 32 KiB, the trace state and then the baggage dropped to fit), egress-filtered baggage, `capture`, `restore_baggage`, and `start_linked`, which starts a linked root span and merges the carrier's baggage into the caller's |
-| `Libo11y::Proc` | `TRACEPARENT`/`TRACESTATE` env carriers (never baggage) and framed map `inject_frame`/`extract_frame`. Pass `Libo11y::Proc.child_env` as the environment argument of `Process.spawn`: it adds the current trace and removes a stale one the child would inherit |
+| `Libo11y::ChildProcess` | `TRACEPARENT`/`TRACESTATE` env carriers (never baggage) and framed map `inject_frame`/`extract_frame`. Pass `Libo11y::ChildProcess.child_env` as the environment argument of `Process.spawn`: it adds the current trace and removes a stale one the child would inherit |
 | `Libo11y::Redact` | `Secret`, `Masked`, and `Fields` mixin (`mask`, `redact`, `omit`, `confidential`, `secret`) |
 | `Libo11y::Testing` | Hermetic `Recorder` (`assert_conforms!`, `assert_correlated!`, `assert_triangle!`) and in-process `OtlpHttpReceiver`. The receiver serves through WEBrick, which the gem does not depend on, so add `gem "webrick"` to your test group to use it |
 
+## Wide events
+
+A wide event is one log record that carries everything a unit of work learned about itself. `Libo11y.start_record` opens a `Libo11y::Record` for the block, and `Libo11y.current_record` returns it from anywhere inside.
+
+```ruby
+Libo11y.start_record do |record|
+  record.set("order.id", order.id)          # a value
+  record.add("db.queries", 1)               # a count that adds up
+  record.max("db.slowest_seconds", elapsed) # the largest value seen
+  record.emit_event(tel, "order.placed")    # one event with all of it
+end
+```
+
+The Rack middleware opens a record for each request. With `canonical_line: true` it writes the record as the `o11y.request.summary` event when the request ends, beside the method, the route, the status and the duration:
+
+```ruby
+use Libo11y::Rack::Middleware, telemetry: tel, canonical_line: true
+
+# anywhere in the request
+Libo11y.current_record&.set("tenant.plan", plan)
+```
+
+The record's attributes are classified as any log attributes are.
+
+## Options
+
+Every option is a keyword of `Libo11y.setup` and `Libo11y.init`, and a member of `Libo11y::Options`. `nil` for an option means its default. A keyword that is not an option raises `ArgumentError`.
+
+| Option | Type | Default | Notes |
+|---|---|---|---|
+| `service_name` | String | none | Required, here or in `OTEL_SERVICE_NAME`. Missing raises `NoServiceName` |
+| `version` | String | `build_info`, else `0.0.0-unknown` | `service.version` |
+| `environment` | String | none | `production`, `staging`, `development`, `test` or one of `extra_environments`. Missing raises `NoEnvironment`, another value `InvalidEnvironment` |
+| `service_namespace` | String | none | `service.namespace` |
+| `service_instance_id` | String | Kubernetes pod, else one random UUID per process | `service.instance.id` |
+| `extra_environments` | Array of String | `[]` | Environment names allowed beside the four |
+| `strict_identity` | Boolean | `true` | `false` starts without a name or an allowed environment and counts a violation for each |
+| `resource_attributes` | Hash | `{}` | Beat `OTEL_RESOURCE_ATTRIBUTES`, lose to the named options |
+| `build_info` | Hash, String or Pathname | none | `version`, `vcs_revision`, `build_time`, `build_modified`, or the path of a JSON file with them |
+| `build_info_enabled` | Boolean | `true` | `false` ignores `build_info` |
+| `env` | Hash or `Libo11y::HERMETIC` | the process environment | Where `OTEL_*` settings come from. Under `HERMETIC` a signal with nothing injected is off |
+| `pii_mode` | `PIIMode::DROP`, `HASH`, `ALLOW` | `DROP` | `DROP` removes PII from the resource, spans, logs and metrics. `HASH` puts an HMAC token in its place on the resource, spans and logs, and removes it from metrics. `ALLOW` keeps it on all four. Secrets are removed whatever the mode |
+| `pii_hash_key` | String of 32 bytes or more | none | Required for `HASH`. Too short raises `PIIHashKey` |
+| `app_registries` | Array of YAML text, path or compiled registry | none | A bad one raises `InvalidAppRegistry` |
+| `attr_replacer` | callable `(groups, key, value)` | none | Runs on log attributes before the policy. Returns `[key, value]`, or `nil` to drop |
+| `propagators` | propagator or Array | W3C TraceContext and Baggage | `OTEL_PROPAGATORS` is not read |
+| `baggage_egress_allow` | callable `(key)` | all members leave | Only members it returns true for leave the process |
+| `sampler` | OpenTelemetry sampler | `OTEL_TRACES_SAMPLER`, else parent-based always-on | |
+| `exemplar_filter` | `ExemplarFilter::TRACE_BASED`, `ALWAYS_ON`, `ALWAYS_OFF` | `OTEL_METRICS_EXEMPLAR_FILTER`, else `TRACE_BASED` | |
+| `histogram_buckets` | Hash of name to boundaries | libo11y's latency boundaries | An entry for a duration histogram replaces its boundaries |
+| `views` | Array of Hash | none | The arguments of the SDK's `add_view` with a `:name`. Each needs an `:aggregation` of the SDK. One that selects a libo11y duration histogram replaces its built-in view. Its `:attribute_keys` are classified. Two views that may select one instrument are refused when either has `:attribute_keys` |
+| `runtime_metrics` | Boolean | `true` | Ruby runtime metrics |
+| `console_writer` | responds to `write` | `$stdout` | Where the JSON console lines go |
+| `console_enabled` | Boolean | `true` | |
+| `log_level` | `Logger` constant or name | `INFO` | The level of `Telemetry#logger`. Gates every sink |
+| `extra_log_sinks` | Array of callables | `[]` | Each gets the classified record |
+| `span_exporter` | span exporter | none | With one, traces are not exported from the environment's settings |
+| `span_processors` | Array | `[]` | Get classified finished spans, and own the trace export path |
+| `metric_reader` | metric reader | none | With one, metrics are not exported from the environment's settings |
+| `log_exporter` | log record exporter | none | With one, logs are not exported from the environment's settings |
+| `log_processors` | Array | `[]` | See classified records, and own the log export path |
+| `shutdown_timeout` | Numeric, seconds | `5` | For `shutdown` and `force_flush` called without a timeout |
+
+libo11y owns an injected exporter, processor or reader from the start and shuts it down once, also under `OTEL_SDK_DISABLED=true` and after a start that fails.
+
+### Upstream internals
+
+libo11y uses two parts of the OpenTelemetry Ruby gems that those gems call internal: the OTLP exporters' private send method, where it adds the resource schema URL, and the metrics SDK's view selector, with which it decides whether a view replaces a built-in one. So the gemspec holds the three OTLP exporters, the metrics SDK and the logs SDK to the minor versions the suite runs against. A newer minor version needs a libo11y release.
+
 ## Per-signal guarantees and caveats
 
-- **Traces:** `PolicySpanExporter` and `PolicySpanProcessor` classify span, event, and link attributes before leaving the process. An injected span processor receives a redacted view at `on_finish` (`attributes`, `events`, `links`, `to_span_data`) and the live span at `on_start`.
-- **Metrics:** `PolicyMeterProvider` classifies the attributes of synchronous measurements and of observable instruments (`add_attributes`, `observe`) before SDK recording (covering derived Views and exemplars). PII is always dropped on metrics even in `PIIMode::HASH`. Trace-based exemplars are on by default.
-- **Logs:** `tel.logger` is a `::Logger`. Its `level`, first set by the `log_level` option (`Logger::INFO` by default), gates the console, OTLP and the extra sinks alike. `Libo11y.force_emit { ... }` and `tel.event` pass it. `StructuredLogger` applies capture-time redaction, user `attr_replacer`, and `SensitivityPolicy` once per record, and writes the same classified attributes to console JSON, OTLP logs, and extra sinks. Nested values are walked to a depth of 16 within a budget of 2048 nodes, and what the walk did not examine, a cycle included, is dropped. A record from the OpenTelemetry Logs API is classified by the first processor on the logger provider, before any injected processor sees it.
-- **Policy scope (shared across all languages):** Key-based classification does not inspect log message bodies, span names, span status descriptions, instrumentation scope attributes, map-valued span/metric members, attributes read at `on_start`, or baggage. Use `Libo11y::Redact` for values under unclassified keys.
-- **Environment:** With `env: Libo11y::HERMETIC` or an explicit `env`, libo11y passes every setting it can to the SDK, so the process environment does not set limits, batch settings or certificate verification. Two variables remain that the upstream metrics SDK reads directly: `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` and `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION`.
+- **Traces:** Span, event, and link attributes are classified before they leave the process, on the export path and for injected processors, also for one added to the handle's tracer provider after the start. An injected span processor receives a redacted view at `on_finish` (`attributes`, `events`, `links`, `to_span_data`) and the live span at `on_start` and `on_finishing`.
+- **Metrics:** The handle's meter provider classifies the attributes of synchronous measurements and of observable instruments (`add_attributes`, `observe`) before SDK recording (covering derived Views and exemplars). PII is dropped on metrics under `PIIMode::DROP` and `HASH`, and kept under `ALLOW`. Trace-based exemplars are on by default.
+- **Logs:** `tel.logger` is a `::Logger`. Its `level`, first set by the `log_level` option (`Logger::INFO` by default), gates the console, OTLP and the extra sinks alike. `Libo11y.force_emit { ... }` and `tel.event` pass it. The logger applies capture-time redaction, user `attr_replacer`, and the sensitivity policy once per record, and writes the same classified attributes to console JSON, OTLP logs, and extra sinks. Nested values are walked to a depth of 16 within a budget of 2048 nodes, and what the walk did not examine, a cycle included, is dropped. A record from the OpenTelemetry Logs API is classified by the first processor on the logger provider, before any injected processor sees it.
+- **Policy scope (shared across all languages):** Key-based classification does not inspect log message bodies, span names, span status descriptions, span event names, instrumentation scope attributes, map-valued span/metric members, attributes read at `on_start`, or baggage. A measurement made on a meter taken from the SDK's own `MeterProvider`, and not from the handle, is not classified. Use `Libo11y::Redact` for values under unclassified keys.
+- **Environment:** With `env: Libo11y::HERMETIC` or an explicit `env`, libo11y passes every setting it can to the SDK, so the process environment does not set limits, batch settings or certificate verification. One variable remains that the upstream metrics SDK reads directly: `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`. An `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` or `OTEL_METRICS_EXEMPLAR_FILTER` that is not valid gives the default with a warning and does not stop the service. `OTEL_RUBY_EXPORTER_OTLP_SSL_VERIFY_NONE` turns certificate verification off only when it is `true`. The OpenTelemetry Ruby SDK accepts no count limit under 1 and no value length limit under 32. For such a count limit the default of 128 applies. For such a length limit no limit applies, where Go and Python cut the value. libo11y warns of each at the start. The SDK also refuses such a variable while it loads, so libo11y loads the SDK without it and puts it back. Under `PIIMode::HASH` a value length limit changes the tokens, and libo11y warns of it at the start. On spans, span events and OpenTelemetry Logs API records the SDK cuts a longer value first and libo11y hashes what is left, as Go does on spans. The Ruby SDK ends a cut value in `...`, so that token differs from `Telemetry#logger`, console output, and Go. On log records (both `Telemetry#logger` and the OpenTelemetry Logs API) a limit under 44 characters also cuts the 44-character token itself when the SDK writes the record's attributes. A collector that answers an export with HTTP 200 and a partial success is not reported as a failure, because the upstream exporters do not read that answer. Under `OTEL_SDK_DISABLED=true` a reader or a log processor added to the handle's providers later is not registered. The query of an OTLP endpoint URL is not sent: the upstream exporters request the URL's path only, as the OpenTelemetry Go exporters do.
 - **Protocol support:** OTLP over `http/protobuf` is supported (gRPC and Prometheus exporters raise `Libo11y::UnsupportedProtocol`).
 
 ---

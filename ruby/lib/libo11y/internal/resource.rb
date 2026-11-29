@@ -1,8 +1,9 @@
 # frozen_string_literal: true
 
 require "json"
+require "pathname"
 require "socket"
-require "opentelemetry/sdk"
+require_relative "sdk_load"
 require_relative "../errors"
 require_relative "../spec"
 require_relative "env"
@@ -12,35 +13,116 @@ module Libo11y
   module Internal
     module ResourceBuilder
       UNKNOWN_VERSION = "0.0.0-unknown"
-      CGROUP_ID_RE = /\b([0-9a-f]{64})\b/i
+      # A container ID: 64 lower-case hex digits, and nothing beside them.
+      CONTAINER_ID = /\A[0-9a-f]{64}\z/
 
       Result = Data.define(:resource, :attributes, :service_name, :environment, :service_version, :instance_id, :version_fallback)
 
       module_function
 
-      def detect_container_id
-        return nil unless File.readable?("/proc/self/cgroup")
+      # The container ID of this process, or nil outside a container. The
+      # cgroup file names it under cgroup v1 and under cgroup v2 with
+      # systemd. Under cgroup v2 with a cgroup namespace that file shows
+      # only the namespace's root, and the mount table still names it. The
+      # rules are those of the Python implementation.
+      #
+      # @param read [#call, nil] reads a file under /proc and returns its
+      #   text, or nil. Without one the files of this process are read, on
+      #   Linux only.
+      def detect_container_id(read = nil)
+        if read.nil?
+          return nil unless RUBY_PLATFORM.include?("linux")
 
-        File.foreach("/proc/self/cgroup") do |line|
-          m = CGROUP_ID_RE.match(line)
-          return m[1].downcase if m
+          read = method(:read_proc)
         end
-        nil
-      rescue StandardError
+        cgroup = read.call("/proc/self/cgroup")
+        found = container_id_from_cgroup(cgroup) if cgroup
+        return found if found
+
+        mountinfo = read.call("/proc/self/mountinfo")
+        container_id_from_mountinfo(mountinfo) if mountinfo
+      end
+
+      def read_proc(path)
+        File.read(path, encoding: Encoding::UTF_8).scrub
+      rescue SystemCallError, IOError
         nil
       end
 
-      def load_build_info(opt)
-        return {} if opt.nil?
-        return opt.transform_keys(&:to_s) if opt.is_a?(Hash)
+      # The container ID in the text of /proc/self/cgroup. Each line is
+      # hierarchy:controllers:path, for cgroup v1 and v2 alike. The ID is the
+      # innermost path segment that names one, on the first line that has
+      # one. A run of 64 hex digits inside a longer segment is not an ID.
+      def container_id_from_cgroup(text)
+        text.each_line do |line|
+          parts = line.split(":", 3)
+          next unless parts.length == 3
 
-        if opt.is_a?(String) && File.file?(opt)
-          JSON.parse(File.read(opt))
-        else
-          {}
+          parts[2].strip.split("/").reverse_each do |segment|
+            found = container_id_in_segment(segment)
+            return found if found
+          end
         end
+        nil
+      end
+
+      # The container ID a cgroup path segment names, if it names one: the
+      # bare ID, or a runtime prefix joined to it by a dash or a colon
+      # (docker-, crio-, libpod-, cri-containerd-, cri-containerd:), each
+      # with or without systemd's .scope suffix.
+      def container_id_in_segment(segment)
+        candidate = segment.delete_suffix(".scope")
+        cut = [candidate.rindex("-") || -1, candidate.rindex(":") || -1].max
+        candidate = candidate[(cut + 1)..]
+        CONTAINER_ID.match?(candidate) ? candidate : nil
+      end
+
+      # The container ID in the text of /proc/self/mountinfo. A container
+      # runtime bind-mounts /etc/hostname from a directory named after the
+      # container. Only that mount is read: overlay layers and volumes have
+      # 64-digit IDs of their own.
+      def container_id_from_mountinfo(text)
+        text.each_line do |line|
+          fields = line.split
+          next if fields.length < 5 || fields[4] != "/etc/hostname"
+
+          found = fields[3].split("/").find { |segment| CONTAINER_ID.match?(segment) }
+          return found if found
+        end
+        nil
+      end
+
+      # The build info: a Hash, or the JSON object in the file a String or a
+      # Pathname names. Anything else, and a file that cannot be read or
+      # holds no JSON object, gives no build info.
+      def load_build_info(opt)
+        return opt.transform_keys(&:to_s) if opt.is_a?(Hash)
+        return {} unless opt.is_a?(String) || opt.is_a?(Pathname)
+        return {} unless File.file?(opt)
+
+        parsed = JSON.parse(File.read(opt))
+        parsed.is_a?(Hash) ? parsed : {}
       rescue StandardError
         {}
+      end
+
+      # A build info boolean: true, false, or the text of either. Anything
+      # else is nil, because the registry declares the attribute a boolean.
+      def build_flag(value)
+        return value if [true, false].include?(value)
+        return nil unless value.is_a?(String)
+
+        { "true" => true, "false" => false }[value.strip.downcase]
+      end
+
+      # A build info value as text, or nil when it is missing or blank.
+      def build_value(build_info, key)
+        text = build_info[key].to_s.strip
+        text.empty? ? nil : text
+      end
+
+      def build_version(build_info)
+        build_value(build_info, "version") || build_value(build_info, "service.version")
       end
 
       # Composes, validates and classifies the resource. Precedence, lowest to
@@ -67,7 +149,9 @@ module Libo11y
           text = option.to_s.strip
           attrs[key] = text unless text.empty?
         end
-        attrs["service.version"] ||= build_info["version"] || build_info["service.version"]
+        # A blank version, from the environment or resource_attributes, is
+        # no version, so the build info still gives one.
+        attrs["service.version"] = build_version(build_info) if attrs["service.version"].to_s.strip.empty?
 
         enforce_identity(attrs, options, recorder)
 
@@ -126,9 +210,12 @@ module Libo11y
         attrs["host.name"] = hostname if hostname
         cid = detect_container_id
         attrs["container.id"] = cid if cid
-        attrs["vcs.ref.head.revision"] = build_info["vcs_revision"].to_s if build_info["vcs_revision"]
-        attrs[Spec::ATTR_BUILD_TIME] = build_info["build_time"].to_s if build_info["build_time"]
-        attrs[Spec::ATTR_BUILD_MODIFIED] = build_info["build_modified"] unless build_info["build_modified"].nil?
+        revision = build_value(build_info, "vcs_revision")
+        attrs["vcs.ref.head.revision"] = revision if revision
+        build_time = build_value(build_info, "build_time")
+        attrs[Spec::ATTR_BUILD_TIME] = build_time if build_time
+        modified = build_flag(build_info["build_modified"])
+        attrs[Spec::ATTR_BUILD_MODIFIED] = modified unless modified.nil?
         attrs
       end
 
@@ -170,11 +257,20 @@ module Libo11y
         attrs["deployment.environment.name"] = environment
       end
 
+      # An attribute value OpenTelemetry accepts. A list of strings, of
+      # booleans or of numbers keeps its type, and any other list becomes
+      # strings.
       def normalize_otel_value(v)
         case v
         when String, Integer, Float, TrueClass, FalseClass then v
-        when Array then v.map(&:to_s)
+        when Array then typed_list?(v) ? v : v.map(&:to_s)
         else v.to_s
+        end
+      end
+
+      def typed_list?(list)
+        [[String], [Integer, Float], [TrueClass, FalseClass]].any? do |types|
+          list.all? { |element| types.any? { |type| element.is_a?(type) } }
         end
       end
     end

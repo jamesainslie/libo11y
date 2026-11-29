@@ -2,6 +2,7 @@
 
 require "json"
 require "open3"
+require "rbconfig"
 require "spec_helper"
 
 RSpec.describe "Cross-language conformance" do
@@ -65,17 +66,17 @@ RSpec.describe "Cross-language conformance" do
 
     it "exits 0 on valid registry, 1 on policy violation, 2 on parse error" do
       valid = File.join(conformance_dir, "appregistry", "valid.yaml")
-      out, _err, status = Open3.capture3("ruby", "-I", File.expand_path("../lib", __dir__), cli, "registry", "check", valid)
+      out, _err, status = Open3.capture3(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), cli, "registry", "check", valid)
       expect(status.exitstatus).to eq(0)
       expect(out).to include(": ok (")
 
       invalid = File.join(conformance_dir, "appregistry", "namespace-reserved.yaml")
-      out, _err, status = Open3.capture3("ruby", "-I", File.expand_path("../lib", __dir__), cli, "registry", "check", invalid)
+      out, _err, status = Open3.capture3(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), cli, "registry", "check", invalid)
       expect(status.exitstatus).to eq(1)
       expect(out).to include("libo11y_app_namespace_reserved")
 
       broken = File.join(conformance_dir, "appregistry", "empty.yaml")
-      _out, err, status = Open3.capture3("ruby", "-I", File.expand_path("../lib", __dir__), cli, "registry", "check", broken)
+      _out, err, status = Open3.capture3(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), cli, "registry", "check", broken)
       expect(status.exitstatus).to eq(2)
       expect(err).to include("parsing application registry:")
     end

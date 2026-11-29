@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "opentelemetry"
+require_relative "internal/error_type"
+require_relative "internal/quiet_inspect"
 require_relative "internal/histogram_buckets"
 require_relative "internal/sql_text"
 
@@ -12,7 +14,7 @@ module Libo11y
   # statement values.
   module DB
     DB_DURATION_BUCKETS = Internal::HistogramBuckets::DB
-    SCOPE_NAME = "libo11y.db"
+    SCOPE_NAME = Internal::HistogramBuckets::DB_SCOPE
 
     # The lexer for a db.system.name value, and whether that lexer is known to
     # find every literal the database reads. An unknown system gets the
@@ -35,17 +37,22 @@ module Libo11y
       state = error.sqlstate if error.respond_to?(:sqlstate)
       return state if state.is_a?(String) && !state.empty?
 
-      error.class.name || error.class.to_s
+      Internal::ErrorType.of(error)
     end
 
     # Wraps database calls. One client describes one database, so it is safe
     # to share between threads.
     class Client
+      include Internal::QuietInspect
+
       # @param db_system [String] the db.system.name value, such as "postgresql"
       # @param db_namespace [String, nil] the database name
       # @param query_text [Boolean] record the sanitized statement as
       #   db.query.text. It is recorded only for postgresql, sqlite, mysql and
-      #   mariadb, whose literals the sanitizer knows.
+      #   mariadb, whose literals the sanitizer knows, and not for a statement
+      #   whose literal or comment boundaries depend on a server setting or
+      #   version: a backslash before a quote in a plain PostgreSQL or MySQL
+      #   string, or a MySQL or MariaDB versioned comment.
       # @param telemetry [Libo11y::Telemetry, nil] the handle to record
       #   through. Without one the client uses the global providers.
       def initialize(db_system:, db_namespace: nil, server_address: nil, server_port: nil, query_text: true, telemetry: nil)
@@ -58,6 +65,7 @@ module Libo11y
         @query_text = query_text && known
         @mutex = Mutex.new
         @duration = nil
+        @duration_provider = nil
       end
 
       # Runs the block as one database call and returns its value.
@@ -110,13 +118,15 @@ module Libo11y
         unless sql.nil?
           # OTLP sends attribute values as protobuf strings, which must be
           # valid UTF-8, and one invalid value fails the whole export batch.
-          sanitized = Internal::SqlText.sanitize(sql.to_s, @dialect).dup.force_encoding(Encoding::UTF_8).scrub("�")
-          found_operation, found_collection = Internal::SqlText.summarize(sanitized)
+          raw, safe = Internal::SqlText.sanitize(sql.to_s, @dialect)
+          sanitized = raw.dup.force_encoding(Encoding::UTF_8).scrub("�")
+          found_operation, found_collection = Internal::SqlText.summarize(sanitized, @dialect)
           if operation.nil?
             operation = found_operation
             collection ||= found_collection
           end
-          text = Internal::SqlText.truncate(sanitized) if @query_text
+          # No text for a statement the lexer could not read with certainty.
+          text = Internal::SqlText.truncate(sanitized) if @query_text && safe
         end
         name, attrs = named(operation.to_s, collection.to_s)
         [name, attrs, text]
@@ -141,19 +151,21 @@ module Libo11y
 
       def tracer
         provider = @telemetry ? @telemetry.tracer_provider : OpenTelemetry.tracer_provider
-        provider.tracer(SCOPE_NAME, Libo11y::VERSION)
+        provider.tracer(name: SCOPE_NAME, version: Libo11y::VERSION)
       end
 
       def duration
+        provider = @telemetry ? @telemetry.meter_provider : OpenTelemetry.meter_provider
         @mutex.synchronize do
-          @duration ||= begin
-            provider = @telemetry ? @telemetry.meter_provider : OpenTelemetry.meter_provider
-            provider.meter(SCOPE_NAME, version: Libo11y::VERSION).create_histogram(
+          unless @duration_provider.equal?(provider)
+            @duration = provider.meter(SCOPE_NAME, version: Libo11y::VERSION).create_histogram(
               "db.client.operation.duration",
               unit: "s",
               description: "Duration of database client operations."
             )
+            @duration_provider = provider
           end
+          @duration
         end
       end
     end

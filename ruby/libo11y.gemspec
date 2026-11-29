@@ -29,12 +29,16 @@ Gem::Specification.new do |spec|
   spec.add_dependency "logger", "~> 1.6"
   spec.add_dependency "opentelemetry-api", "~> 1.11"
   spec.add_dependency "opentelemetry-common", "~> 0.25"
-  spec.add_dependency "opentelemetry-exporter-otlp", "~> 0.37"
-  spec.add_dependency "opentelemetry-exporter-otlp-logs", "~> 0.7"
-  spec.add_dependency "opentelemetry-exporter-otlp-metrics", "~> 0.15"
   spec.add_dependency "opentelemetry-logs-api", "~> 0.7"
-  spec.add_dependency "opentelemetry-logs-sdk", "~> 0.8"
   spec.add_dependency "opentelemetry-metrics-api", "~> 0.10"
-  spec.add_dependency "opentelemetry-metrics-sdk", "~> 0.22"
   spec.add_dependency "opentelemetry-sdk", "~> 1.13"
+  # These five are 0.x gems, and libo11y uses parts of them that they call
+  # internal: the exporters' private send method, to add the resource
+  # schema URL, and the metrics SDK's view selector. So each is held to
+  # the minor version the suite runs against.
+  spec.add_dependency "opentelemetry-exporter-otlp", ">= 0.37.0", "< 0.38"
+  spec.add_dependency "opentelemetry-exporter-otlp-logs", ">= 0.7.0", "< 0.8"
+  spec.add_dependency "opentelemetry-exporter-otlp-metrics", ">= 0.15.0", "< 0.16"
+  spec.add_dependency "opentelemetry-logs-sdk", ">= 0.8.1", "< 0.9"
+  spec.add_dependency "opentelemetry-metrics-sdk", ">= 0.22.0", "< 0.23"
 end

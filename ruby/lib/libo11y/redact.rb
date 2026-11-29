@@ -59,6 +59,11 @@ module Libo11y
         REDACTED.inspect
       end
 
+      # pp prints a Struct member by member unless the class says otherwise.
+      def pretty_print(printer)
+        printer.text(inspect)
+      end
+
       def to_json(*)
         REDACTED.to_json(*)
       end
@@ -89,6 +94,11 @@ module Libo11y
 
       def inspect
         to_s.inspect
+      end
+
+      # pp prints a Struct member by member unless the class says otherwise.
+      def pretty_print(printer)
+        printer.text(inspect)
       end
 
       def to_json(*)
@@ -156,6 +166,11 @@ module Libo11y
         "#<#{self.class.name || "struct"} #{redacted_hash.map { |k, v| "#{k}=#{v.inspect}" }.join(" ")}>"
       end
 
+      # pp prints a Struct member by member unless the class says otherwise.
+      def pretty_print(printer)
+        printer.text(inspect)
+      end
+
       def to_json(*)
         redacted_hash.to_json(*)
       end
@@ -169,11 +184,38 @@ module Libo11y
       value.is_a?(Secret) || value.is_a?(Masked) || value.is_a?(Fields)
     end
 
+    # Returns [name, floor_tag] pairs for the non-omitted fields of a Fields
+    # object under floor (:passthrough, :mask, or :redact), without invoking
+    # any field getter.
+    #
+    # @api private
+    def self.field_specs(value, floor = :passthrough)
+      floor_level = floor == :passthrough ? PASSTHROUGH : LEVELS.fetch(floor)
+      levels = value.class.o11y_redact_levels
+      names = value.respond_to?(:members) ? value.members : value.instance_variables.map { |iv| iv.to_s.delete_prefix("@").to_sym }
+      names.filter_map do |name|
+        level = [levels.fetch(name.to_sym, PASSTHROUGH), floor_level].max
+        next if level == OMIT
+
+        [name, TAG_OF.fetch(level, :passthrough)]
+      end
+    end
+
+    # Reads one field of a Fields object by name.
+    #
+    # @api private
+    def self.read_field(value, name)
+      value.respond_to?(name) ? value.public_send(name) : value.instance_variable_get(:"@#{name}")
+    end
+
     # Returns value with every Secret, Masked and Fields object inside it
     # rendered. Hashes and Arrays are walked. Nesting past MAX_DEPTH and a
-    # reference back into the value being walked render as REDACTED.
-    def self.render(value)
-      protect(value, PASSTHROUGH, 0, {}.compare_by_identity)
+    # reference back into the value being walked (or any active ancestor
+    # passed in active) render as REDACTED.
+    def self.render(value, active: nil)
+      seen = {}.compare_by_identity
+      active&.each_key { |obj| seen[obj] = true }
+      protect(value, PASSTHROUGH, 0, seen)
     end
 
     # floor is the strictest protection of the fields that hold value.

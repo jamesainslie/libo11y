@@ -116,6 +116,34 @@ func (m *model) rbEnums() ([]rbEnum, error) {
 	return enums, nil
 }
 
+// rbFixedConsts returns the constants genRbSpec always writes into
+// Libo11y::Spec, whatever the registry holds, as name and value in the
+// order they are written. genRbSpec writes them from this list and reserves
+// their names from it, so a registry name can never generate a second
+// constant of one of these names.
+func rbFixedConsts(m *model) [][2]string {
+	return [][2]string{
+		{"SCHEMA_URL", m.schemaURL},
+		{"SPEC_VERSION", m.specVersion},
+		{"SEMCONV_VERSION", m.semconvVersion},
+		{"EVENT_NAME_KEY", "event.name"},
+	}
+}
+
+// rbTableConsts are the constants the other generated Ruby files define at
+// the top of Libo11y::Spec: tables.rb (genRbTables) and goprint.rb
+// (genRbGoPrint). genRbSpec refuses a registry name that would generate one
+// of them, as it refuses its own fixed constants. A test reads the output of
+// both generators and requires every such constant to be listed here.
+var rbTableConsts = map[string]bool{
+	"RESOURCE": true, "REQUIRED_TIER0": true, "ENVIRONMENT_VALUES": true,
+	"SENSITIVITY_OF": true, "CARDINALITY_OF": true, "LEGACY_KEYS": true,
+	"METRIC_RESOURCE_LABELS": true, "EVENTS": true, "METRICS": true,
+	"SPAN_REQUIRED": true, "RUM_SPAN_REQUIRED": true,
+	"APP_REGISTRY_SCHEMA": true, "APP_RESERVED_NAMESPACES": true,
+	"GO_PRINT_RANGES": true,
+}
+
 // genRbSpec renders ruby/lib/libo11y/spec/generated/spec.rb.
 func genRbSpec(m *model) (string, error) {
 	enums, err := m.rbEnums()
@@ -125,10 +153,11 @@ func genRbSpec(m *model) (string, error) {
 	var b strings.Builder
 	rbHeader(&b, m)
 	b.WriteString("module Libo11y\n  module Spec\n")
-	fmt.Fprintf(&b, "    SCHEMA_URL = %s\n", rbQuote(m.schemaURL))
-	fmt.Fprintf(&b, "    SPEC_VERSION = %s\n", rbQuote(m.specVersion))
-	fmt.Fprintf(&b, "    SEMCONV_VERSION = %s\n", rbQuote(m.semconvVersion))
-	fmt.Fprintf(&b, "    EVENT_NAME_KEY = %s\n", rbQuote("event.name"))
+	fixed := map[string]bool{}
+	for _, c := range rbFixedConsts(m) {
+		fixed[c[0]] = true
+		fmt.Fprintf(&b, "    %s = %s\n", c[0], rbQuote(c[1]))
+	}
 
 	for _, e := range enums {
 		fmt.Fprintf(&b, "\n    module %s\n", e.typeName)
@@ -145,6 +174,9 @@ func genRbSpec(m *model) (string, error) {
 		name := prefix + rbConstName(raw)
 		if !rbConstPattern.MatchString(name) {
 			return fmt.Errorf("%w: %s: %q is not a Ruby constant name", errRbName, raw, name)
+		}
+		if fixed[name] || rbTableConsts[name] {
+			return fmt.Errorf("%w: %s: constant %s would collide with a constant the generated Ruby files always define", errRbName, raw, name)
 		}
 		if other, dup := seen[name]; dup {
 			return fmt.Errorf("%w: %s and %s both become constant %s", errRbName, other, raw, name)

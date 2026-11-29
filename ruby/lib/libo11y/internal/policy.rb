@@ -91,7 +91,12 @@ module Libo11y
 
       def initialize(pii_mode: PIIMode::DROP, pii_hash_key: nil, app_classes: nil, recorder: nil)
         mode = pii_mode.is_a?(Symbol) ? pii_mode : pii_mode.to_s.to_sym
-        raise Error, "o11y: invalid pii_mode #{pii_mode.inspect}" unless PIIMode::ALL.include?(mode)
+        raise ArgumentError, "libo11y: pii_mode must be one of #{PIIMode::ALL.join(", ")}, got #{pii_mode.inspect}" unless PIIMode::ALL.include?(mode)
+        # The class and not the value, which is a secret.
+        unless pii_hash_key.nil? || pii_hash_key.is_a?(String)
+          raise ArgumentError,
+                "libo11y: pii_hash_key must be a String, got #{pii_hash_key.class}"
+        end
 
         key_bytes = pii_hash_key.nil? ? "".b : pii_hash_key.b
         raise PIIHashKey if mode == PIIMode::HASH && key_bytes.bytesize < PII::MIN_PII_HASH_KEY_LEN
@@ -100,6 +105,15 @@ module Libo11y
         @key = key_bytes
         @app = app_classes ? app_classes.dup.freeze : {}.freeze
         @recorder = recorder
+      end
+
+      # The hash key is a secret, so inspecting the policy does not show it.
+      def inspect
+        "#<#{self.class.name} pii_mode=#{@pii_mode.inspect} app_keys=#{@app.size}>"
+      end
+
+      def pretty_print(printer)
+        printer.text(inspect)
       end
 
       def silent
@@ -140,8 +154,8 @@ module Libo11y
         true
       end
 
-      def tokenize(value)
-        PII.token(@key, value)
+      def tokenize(value, floor: :passthrough)
+        PII.token(@key, value, floor: floor)
       end
 
       def classify_flat(signal, attrs)
@@ -151,16 +165,16 @@ module Libo11y
         out = {}
         attrs.each do |raw_k, raw_v|
           k = raw_k.to_s
-          v = render(raw_v)
-          changed = true unless v.equal?(raw_v)
           act = decide(signal, k)
           if act == :drop
             changed = true
             next
           elsif act == :rewrite
             changed = true
-            out[k] = tokenize(v)
+            out[k] = tokenize(raw_v)
           else
+            v = render(raw_v)
+            changed = true unless v.equal?(raw_v)
             out[k] = v
           end
         end
@@ -189,16 +203,25 @@ module Libo11y
       # entered. A reference back into the value being walked, the attributes
       # themselves included, is cut. What the walk did not examine is dropped,
       # and so is a Hash or Array that classification emptied.
-      def classify_log_attributes(attrs, replacer: nil)
+      def classify_log_attributes(attrs, replacer: nil, seen: nil, key_origins: nil)
         return {} if attrs.nil? || attrs.empty?
 
-        walk = LogWalk.new(PII::MAX_COMPOSITE_NODES, { attrs => true }.compare_by_identity, replacer)
-        walk_hash(attrs, [], walk).first
+        # Set identity comparison before inserting attrs so a value whose
+        # #hash raises cannot abort classification before the walk drops it.
+        active = {}.compare_by_identity
+        active[attrs] = true
+        if seen.is_a?(Array)
+          seen.each { |origin| active[origin] = true unless origin.nil? }
+        elsif !seen.nil?
+          active[seen] = true
+        end
+        walk = LogWalk.new(PII::MAX_COMPOSITE_NODES, active, replacer, key_origins)
+        walk_hash(attrs, [], walk, :passthrough).first
       end
 
       private
 
-      LogWalk = Struct.new(:budget, :active, :replacer) do
+      LogWalk = Struct.new(:budget, :active, :replacer, :key_origins) do
         # Takes one node from the budget and reports whether any remained.
         def spend?
           return false if budget <= 0
@@ -220,51 +243,92 @@ module Libo11y
 
       # Classifies one Hash's members. Returns what survives, and whether any
       # member was dropped.
-      def walk_hash(mapping, groups, walk)
+      def walk_hash(mapping, groups, walk, floor = :passthrough)
         out = {}
         changed = false
         mapping.each do |raw_k, raw_v|
           return [out, true] unless walk.spend? # the budget is spent: drop the remaining members
 
           k = raw_k.to_s
-          # Capture-time redaction first, so the replacer never sees a raw Secret or Masked.
-          val = Redact.redactable?(raw_v) ? Redact.render(raw_v) : raw_v
-
-          if walk.replacer
-            replaced = walk.replacer.call(groups, k, val)
-            k, val = replaced
-            k = k.to_s
-            if replaced.nil? || k.empty?
-              changed = true
-              next
-            end
-          end
-
-          case decide(Spec::Signal::LOGS, (groups + [k]).join("."))
-          when :drop
-            changed = true
-          when :rewrite
-            out[k] = tokenize(val)
-          else
-            member, keep, member_changed = walk_value(val, groups + [k], 0, walk)
-            changed ||= member_changed
-            out[k] = member if keep
-          end
+          origin = groups.empty? ? walk.key_origins&.[](k) : nil
+          changed = walk_member(out, groups, walk, key: k, raw_v: raw_v, floor: floor, origin: origin) || changed
         end
         [out, changed]
       end
 
+      # Walks a Redact::Fields object lazily under the shared depth and node
+      # budget, spending one node before invoking each field getter.
+      def walk_fields(fields, groups, walk, floor)
+        out = {}
+        changed = false
+        Redact.field_specs(fields, floor).each do |name, next_floor|
+          return [out, true] unless walk.spend?
+
+          raw = next_floor == :redact ? Redact::REDACTED : Redact.read_field(fields, name)
+          changed = walk_member(out, groups, walk, key: name.to_s, raw_v: raw, floor: next_floor, origin: nil) || changed
+        end
+        [out, changed]
+      end
+
+      def walk_member(out, groups, walk, key:, raw_v:, floor:, origin:)
+        with_origin(walk.active, origin) do
+          # Capture-time redaction for O(1) leaf wrappers first so a replacer
+          # never sees a raw Secret or Masked, without eagerly traversing Fields.
+          val = case raw_v
+                when Redact::Secret then Redact::REDACTED
+                when Redact::Masked then raw_v.to_s
+                else raw_v
+                end
+
+          if walk.replacer
+            replaced = walk.replacer.call(groups, key, val)
+            key, val = replaced
+            key = key.to_s
+            return true if replaced.nil? || key.empty?
+          end
+
+          case decide(Spec::Signal::LOGS, (groups + [key]).join("."))
+          when :drop
+            true
+          when :rewrite
+            out[key] = tokenize(val, floor: floor)
+            false
+          else
+            member, keep, member_changed = walk_value(val, groups + [key], 0, walk, floor)
+            out[key] = member if keep
+            member_changed
+          end
+        end
+      end
+
+      def with_origin(active, origin)
+        return yield if origin.nil? || active.key?(origin)
+
+        active[origin] = true
+        begin
+          yield
+        ensure
+          active.delete(origin)
+        end
+      end
+
       # Classifies one value held under the effective key path. Returns the
       # classified value, whether to keep it, and whether classification
-      # dropped anything. depth counts Array nesting, and a Hash member starts
-      # again at zero, so a Hash is bounded by the length of its effective key
-      # and an Array by its nesting.
-      def walk_value(value, path, depth, walk)
-        value = Redact.render(value) if Redact.redactable?(value)
+      # dropped anything. depth counts Array nesting, and a Hash or Fields
+      # member starts again at zero, so a Hash/Fields is bounded by the length
+      # of its effective key and an Array by its nesting.
+      def walk_value(value, path, depth, walk, floor = :passthrough)
+        return [Redact::REDACTED, true, false] if floor == :redact
+
         case value
-        when nil, true, false, Integer, Float, String then return [value, true, false]
-        when Hash, Array then nil
-        else return [value.to_s, true, false]
+        when nil then return [nil, true, false]
+        when Redact::Secret then return [Redact::REDACTED, true, false]
+        when Redact::Masked then return [value.to_s, true, false]
+        when true, false, Integer, Float, String
+          return [floor == :mask ? Redact.mask_string(value) : value, true, false]
+        when Hash, Array, Redact::Fields then nil
+        else
+          return [floor == :mask ? Redact.mask_string(value) : value.to_s, true, false]
         end
 
         if depth >= PII::MAX_COMPOSITE_DEPTH || path.length > PII::MAX_COMPOSITE_DEPTH || !walk.spend? || walk.active.key?(value)
@@ -273,14 +337,18 @@ module Libo11y
 
         walk.active[value] = true
         begin
-          out, changed = value.is_a?(Hash) ? walk_hash(value, path, walk) : walk_array(value, path, depth, walk)
+          out, changed = case value
+                         when Hash then walk_hash(value, path, walk, floor)
+                         when Redact::Fields then walk_fields(value, path, walk, floor)
+                         else walk_array(value, path, depth, walk, floor)
+                         end
           [out, !out.empty? || !changed, changed]
         ensure
           walk.active.delete(value)
         end
       end
 
-      def walk_array(list, path, depth, walk)
+      def walk_array(list, path, depth, walk, floor = :passthrough)
         kept = []
         changed = false
         list.each do |el|
@@ -288,7 +356,7 @@ module Libo11y
             changed = true # the budget is spent: drop the remaining elements
             break
           end
-          member, keep, member_changed = walk_value(el, path, depth + 1, walk)
+          member, keep, member_changed = walk_value(el, path, depth + 1, walk, floor)
           changed ||= member_changed
           kept << member if keep
         end

@@ -87,4 +87,76 @@ RSpec.describe "The public API's edges" do
       expect(Libo11y::Internal::RuntimeMetrics::PAGE_SIZE).to eq(Etc.sysconf(Etc::SC_PAGESIZE))
     end
   end
+  it "defines no constant that hides a core class inside its namespace" do
+    hidden = Libo11y.constants.select { |name| Object.const_defined?(name) && !Libo11y.const_get(name).equal?(Object.const_get(name)) }
+
+    # Rack is the name the ecosystem gives a gem's Rack integration.
+    expect(hidden - [:Rack]).to be_empty
+  end
+  describe "Telemetry#tracer" do
+    it "takes the version and the scope attributes as keywords, as #meter does, and the version by position still" do
+      Libo11y::Testing.start_recorder do |rec|
+        rec.telemetry.tracer("billing", version: "2.1.0", attributes: { "team" => "payments" }).in_span("a") { nil }
+        rec.telemetry.tracer("billing", "1.0.0").in_span("b") { nil }
+
+        scopes = rec.spans.map(&:instrumentation_scope)
+        expect(scopes.map { |scope| [scope.name, scope.version] }).to eq([["billing", "2.1.0"], ["billing", "1.0.0"]])
+        expect(scopes.first.attributes).to eq("team" => "payments")
+        expect(otel_log).to be_empty
+      end
+    end
+  end
+
+  describe "a processor added to the handle's providers after the shutdown" do
+    it "is refused with a warning, as the SDK's providers refuse it, and joins no group" do
+      part = Class.new do
+        def shutdown(**) = 0
+        def force_flush(**) = 0
+        def on_start(*) = nil
+        def on_finish(*) = nil
+        def on_emit(*) = nil
+      end
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                         span_processors: [part.new], log_processors: [part.new])
+      bare = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false)
+      [tel, bare].each(&:shutdown)
+
+      [tel, bare].each do |handle|
+        handle.tracer_provider.add_span_processor(part.new)
+        handle.logger_provider.add_log_record_processor(part.new)
+      end
+
+      expect(otel_log.scan("add_span_processor after shutdown").length).to eq(2)
+      expect(otel_log.scan("add_log_record_processor after shutdown").length).to eq(2)
+    end
+  end
+
+  describe Libo11y::Record do
+    it "keeps the larger value under max, as Go's Record.Max does" do
+      record = described_class.new
+      record.max("db.slowest", 0.2).max("db.slowest", 0.9).max("db.slowest", 0.4)
+      record.max("kept", 12).max("kept", Float::NAN)
+      record.max("unset", Float::NAN)
+      record.max("nan_first", Float::NAN).max("nan_first", 5)
+      record.set("replaced", "text").max("replaced", 3)
+      record.max("whole", 7).max("whole", 2)
+
+      expect(record.attributes).to eq("db.slowest" => 0.9, "kept" => 12.0, "nan_first" => 5.0, "replaced" => 3.0, "whole" => 7.0)
+    end
+
+    it "replaces a value that is not a Float, as Go does, and leaves one that wins as it is" do
+      record = described_class.new
+      record.add("n", 10).max("n", 5)
+      record.set("big", (2**60) + 1).max("big", 1)
+      record.max("f", 2.5).max("f", 1)
+
+      expect(record.attributes).to eq("n" => 5.0, "big" => 1.0, "f" => 2.5)
+    end
+
+    it "refuses a max that is not a real number" do
+      expect { described_class.new.max("k", "9") }.to raise_error(ArgumentError, /max/)
+      expect { described_class.new.max("k", Complex(1, 2)) }.to raise_error(ArgumentError, /max/)
+      expect(described_class.new.set("k", Complex(1, 2)).max("k", 5).attributes).to eq("k" => 5.0)
+    end
+  end
 end

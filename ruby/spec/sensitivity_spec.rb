@@ -80,6 +80,37 @@ RSpec.describe "Sensitivity classification on every signal" do
     end
   end
 
+  describe "a span whose attributes the policy changes" do
+    it "keeps every other member of its data, whatever the SDK's struct holds" do
+      Libo11y::Testing.start_recorder do |rec|
+        rec.telemetry.tracer("t").in_span("work", attributes: { "http.request.header.cookie" => "sid=placeholder", "ok" => "1" },
+                                                  kind: :client) do |span|
+          span.add_event("step", attributes: { "http.request.header.cookie" => "sid=placeholder" })
+        end
+        exported = rec.spans.first
+        members = OpenTelemetry::SDK::Trace::SpanData.members - %i[attributes events links]
+
+        expect(exported.attributes).to eq("ok" => "1")
+        expect(exported.events.first.attributes).to eq({})
+        expect(members.reject { |member| exported[member].nil? }).to include(:name, :kind, :resource, :instrumentation_scope, :trace_id, :span_id,
+                                                                             :start_timestamp, :end_timestamp, :total_recorded_attributes)
+        expect(exported.kind).to eq(:client)
+      end
+    end
+  end
+
+  describe "an instrument made with the SDK meter's create_instrument" do
+    it "is classified like one made with a factory" do
+      Libo11y::Testing.start_recorder do |rec|
+        meter = rec.telemetry.meter("m")
+        counter = meter.create_instrument(:counter, "direct.count", nil, nil, nil, nil, nil, nil)
+        counter.add(1, attributes: { "http.request.header.cookie" => "sid=placeholder", "ok" => "1" })
+
+        expect(rec.metrics.find { |m| m.name == "direct.count" }.data_points.first.attributes).to eq("ok" => "1")
+      end
+    end
+  end
+
   describe "observable instruments" do
     it "classifies attributes added to the instrument" do
       Libo11y::Testing.start_recorder do |rec|
@@ -109,8 +140,9 @@ RSpec.describe "Sensitivity classification on every signal" do
         later.register_callback(-> { 3 })
         listed = meter.create_observable_up_down_counter("jobs.active", callback: [-> { 2 }])
 
-        expect(rec.metrics.find { |m| m.name == "jobs.done" }.data_points.map(&:value)).to eq([3])
-        expect(rec.metrics.find { |m| m.name == "jobs.active" }.data_points.map(&:value)).to eq([2])
+        metrics = rec.metrics
+        expect(metrics.find { |m| m.name == "jobs.done" }.data_points.map(&:value)).to eq([3])
+        expect(metrics.find { |m| m.name == "jobs.active" }.data_points.map(&:value)).to eq([2])
         expect(listed).to respond_to(:unregister)
       end
     end
@@ -179,6 +211,276 @@ RSpec.describe "Sensitivity classification on every signal" do
       attrs = { "ok" => 1 }
       attrs["self"] = attrs
       expect(classify(attrs)).to eq("ok" => 1)
+    end
+
+    it "drops a top-level self-referential hash carrying a secret on every public log path" do
+      extra = []
+      Libo11y::Testing.start_recorder(console_enabled: true, extra_log_sinks: [->(r) { extra << r }]) do |rec|
+        cyclic = { "http.request.header.authorization" => "Bearer s3cret", "ok" => "1" }
+        cyclic["self"] = cyclic
+        msg_cyclic = { "msg" => "hi", "http.request.header.authorization" => "Bearer s3cret", "ok" => "2" }
+        msg_cyclic["self"] = msg_cyclic
+        to_h_cyclic = Struct.new(:backing) { def to_h = backing }.new(cyclic)
+
+        rec.telemetry.logger.info("info", cyclic)
+        rec.telemetry.logger.info(msg_cyclic)
+        rec.telemetry.event("app.cyclic", cyclic)
+        rec.telemetry.logger_provider.logger(name: "direct").on_emit(body: "direct", attributes: cyclic)
+        rec.telemetry.logger_provider.logger(name: "direct-to-h").on_emit(body: "direct-to-h", attributes: to_h_cyclic)
+
+        expect(rec.console_io.string).not_to include("s3cret")
+        expect(extra.map { |r| r[:attributes] }.to_s).not_to include("s3cret")
+        expect(rec.logs.map(&:attributes).to_s).not_to include("s3cret")
+        expect(rec.logs.map { |r| r.attributes["ok"] }).to include("1", "2")
+      end
+    end
+
+    it "cuts self-referential hashes on Record#set_all, Record#emit_event, and Redact::Fields wrappers" do
+      extra_sink = []
+      holder_class = Struct.new(:payload, :ok) do
+        include Libo11y::Redact::Fields
+      end
+      Libo11y::Testing.start_recorder(console_enabled: true, extra_log_sinks: [->(r) { extra_sink << r }]) do |rec|
+        extra = { "http.request.header.authorization" => "Bearer wide-secret", "device.id" => "alice@example.com", "ok" => "extra" }
+        extra["loop"] = extra
+        record = Libo11y::Record.new
+        record.set("step", "one")
+        record.emit_event(rec.telemetry, "app.wide_extra", extra)
+
+        from_set_all = { "http.request.header.authorization" => "Bearer setall-secret", "ok" => "setall" }
+        from_set_all["loop"] = from_set_all
+        record2 = Libo11y::Record.new
+        record2.set_all(from_set_all)
+        record2.emit_event(rec.telemetry, "app.wide_set_all")
+
+        holder = holder_class.new(nil, "wrapped")
+        attrs = { "http.request.header.authorization" => "Bearer fields-secret", "holder" => holder }
+        holder.payload = attrs
+        rec.telemetry.logger.info("fields-cycle", attrs)
+
+        combined = [rec.console_io.string, extra_sink.map { |r| r[:attributes] }.to_s, rec.logs.map(&:attributes).to_s].join("\n")
+        expect(combined).not_to include("wide-secret", "setall-secret", "fields-secret", "alice@example.com")
+        expect(rec.logs.map { |r| r.attributes["ok"] }).to include("extra", "setall")
+      end
+    end
+
+    it "keeps non-cyclic nested hashes previously passed to Record#set_all or Record#emit_event" do
+      Libo11y::Testing.start_recorder do |rec|
+        ctx = { "tenant" => "acme", "region" => "eu" }
+        r1 = Libo11y::Record.new
+        r1.set_all(ctx)
+        r1.set("ctx", ctx)
+        r1.emit_event(rec.telemetry, "app.non_cyclic_set_all")
+
+        r2 = Libo11y::Record.new
+        r2.set("req", ctx)
+        r2.emit_event(rec.telemetry, "app.non_cyclic_extra", ctx)
+
+        expect(rec.logs[0].attributes).to include("tenant" => "acme", "ctx.tenant" => "acme", "ctx.region" => "eu")
+        expect(rec.logs[1].attributes).to include("tenant" => "acme", "req.tenant" => "acme", "req.region" => "eu")
+      end
+    end
+
+    it "cuts self-referential Record#set_all hashes on Rack canonical_line across every sink" do
+      extra_sink = []
+      Libo11y::Testing.start_recorder(console_enabled: true, extra_log_sinks: [->(r) { extra_sink << r }]) do |rec|
+        app = lambda do |_env|
+          cyclic = { "http.request.header.authorization" => "Bearer rack-secret", "device.id" => "rack-pii", "ok" => "rack" }
+          cyclic["self"] = cyclic
+          Libo11y.current_record.set_all(cyclic)
+          [200, { "content-type" => "text/plain" }, ["ok"]]
+        end
+        mw = Libo11y::Rack::Middleware.new(app, telemetry: rec.telemetry, canonical_line: true)
+        mw.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/orders")
+
+        combined = [rec.console_io.string, extra_sink.map { |r| r[:attributes] }.to_s, rec.logs.map(&:attributes).to_s].join("\n")
+        expect(combined).not_to include("rack-secret", "rack-pii")
+        expect(rec.logs.last.attributes).to include("ok" => "rack", "url.path" => "/orders")
+      end
+    end
+
+    it "does not let a reused OpenTelemetry context exempt a later log record from classification" do
+      captured_ctx = nil
+      capturer = Class.new do
+        def initialize(cb)
+          @cb = cb
+        end
+
+        def on_emit(_log_record, context) = @cb.call(context)
+        def force_flush(**) = 0
+        def shutdown(**) = 0
+      end.new(->(ctx) { captured_ctx ||= ctx })
+
+      Libo11y::Testing.start_recorder(log_processors: [capturer]) do |rec|
+        rec.telemetry.logger.info("first", { "ok" => "1" })
+        expect(captured_ctx).not_to be_nil
+
+        rec.telemetry.logger_provider.logger(name: "native").on_emit(
+          body: "second",
+          attributes: { "http.request.header.authorization" => "Bearer reused-ctx-secret", "ok" => "2" },
+          context: captured_ctx
+        )
+
+        second = rec.logs.find { |r| r.body == "second" }
+        expect(second.attributes).to eq("ok" => "2")
+      end
+    end
+
+    it "bounds Redact::Fields getters under the 2048-node budget on logs and PII hash mode" do
+      calls = 0
+      item_class = Class.new do
+        include Libo11y::Redact::Fields
+
+        def initialize(counter)
+          @counter = counter
+          @val = "v"
+        end
+
+        def val
+          @counter.call
+          @val
+        end
+      end
+      wrapper_class = Struct.new(:items) do
+        include Libo11y::Redact::Fields
+      end
+
+      items = Array.new(2051) { item_class.new(-> { calls += 1 }) }
+      wrapped = wrapper_class.new(items)
+
+      Libo11y::Testing.start_recorder(pii_mode: :hash, pii_hash_key: "k" * 32) do |rec|
+        rec.telemetry.logger.info("bounded-log", { "wrap" => wrapped })
+        log_calls = calls
+        expect(log_calls).to be < 2051
+
+        calls = 0
+        rec.telemetry.logger.info("bounded-pii", { "device.id" => wrapped })
+        expect(calls).to be < 2051
+        expect(rec.logs.last.attributes["device.id"]).to start_with("hmac-sha256:")
+      end
+    end
+
+    it "scrubs unclassified invalid UTF-8 strings on Telemetry#logger without dropping console or poisoning OTLP batches" do
+      bad = "bad\xffbyte".dup.force_encoding(Encoding::UTF_8)
+      Libo11y::Testing.start_recorder(console_enabled: true) do |rec|
+        rec.telemetry.logger.info("msg #{bad}", { "note" => bad, "list" => [bad], "nested" => { "k" => bad } })
+        rec.telemetry.logger.info("healthy", { "ok" => "yes" })
+
+        expect(rec.console_records.length).to eq(2)
+        expect(rec.console_records[0]["note"]).to eq("bad\uFFFDbyte")
+        expect(rec.logs.length).to eq(2)
+        expect(rec.logs[0].attributes["note"]).to eq("bad\uFFFDbyte")
+        expect(rec.logs[1].body).to eq("healthy")
+      end
+    end
+
+    it "sorts PII map keys by UTF-8 bytes regardless of Ruby source encoding" do
+      key = "k" * 32
+      iso_e = "é".encode(Encoding::ISO_8859_1)
+      utf_e = "é"
+      utf_y = "ÿ"
+      utf_euro = "€"
+
+      expect(Libo11y::Internal::PII.token(key, { iso_e => "1", utf_y => "2" }))
+        .to eq(Libo11y::Internal::PII.token(key, { utf_e => "1", utf_y => "2" }))
+      expect(Libo11y::Internal::PII.token(key, { iso_e => "1", utf_euro => "2" }))
+        .to eq(Libo11y::Internal::PII.token(key, { utf_e => "1", utf_euro => "2" }))
+    end
+
+    it "does not expose raw attributes in context to downstream log processors and accepts context: nil" do
+      seen_contexts = []
+      inspector = Class.new do
+        def initialize(seen)
+          @seen = seen
+        end
+
+        def on_emit(log_record, context)
+          @seen << { attrs: log_record.attributes.dup, ctx_inspect: context.inspect, ctx_nil: context.nil? }
+        end
+
+        def force_flush(**) = 0
+        def shutdown(**) = 0
+      end.new(seen_contexts)
+
+      Libo11y::Testing.start_recorder(log_processors: [inspector]) do |rec|
+        logger = rec.telemetry.logger_provider.logger(name: "direct")
+        logger.on_emit(
+          body: "secret-check",
+          attributes: { "http.request.header.authorization" => "Bearer top-secret-ctx", "device.id" => "bob@example.com", "ok" => "1" }
+        )
+        expect do
+          logger.on_emit(body: "nil-ctx", attributes: { "ok" => "2" }, context: nil)
+        end.not_to raise_error
+
+        expect(seen_contexts.length).to eq(2)
+        expect(seen_contexts[0][:attrs]).to eq("ok" => "1")
+        expect(seen_contexts[0][:ctx_inspect]).not_to include("top-secret-ctx", "bob@example.com")
+        expect(seen_contexts[1][:attrs]).to eq("ok" => "2")
+        expect(seen_contexts[1][:ctx_nil]).to be(true)
+      end
+    end
+
+    it "does not abort logging when a value under a secret key raises in #hash" do
+      unhashable = Class.new do
+        def hash
+          raise "do not hash me"
+        end
+      end.new
+
+      Libo11y::Testing.start_recorder do |rec|
+        expect do
+          rec.telemetry.logger.info("safe", { "http.request.header.authorization" => unhashable, "ok" => "yes" })
+        end.not_to raise_error
+        expect(rec.logs.first.attributes).to eq("ok" => "yes")
+      end
+    end
+
+    it "matches Go PII tokens for invalid UTF-8 scalars, arrays, map keys, valid U+FFFD, and #to_s objects" do
+      key = "k" * 32
+      scalar_ff = "ab\xffcd".dup.force_encoding(Encoding::UTF_8)
+      placeholder_ff = "placeholder\xff".dup.force_encoding(Encoding::UTF_8)
+      e282x = "\xe2\x82x".dup.force_encoding(Encoding::UTF_8)
+      valid_fffd = "\xef\xbf\xbd".dup.force_encoding(Encoding::UTF_8)
+      mixed = "\xef\xbf\xbd\xe2\x82x".dup.force_encoding(Encoding::UTF_8)
+      bad_key = "k\xff".dup.force_encoding(Encoding::UTF_8)
+      bad_val = "v\xfe".dup.force_encoding(Encoding::UTF_8)
+      bad_stringer = Struct.new(:raw) { def to_s = raw }
+
+      expect(Libo11y::Internal::PII.token(key, scalar_ff)).to eq("hmac-sha256:13112d51230a340eb220aea0362eba6e")
+      expect(Libo11y::Internal::PII.token(key, [placeholder_ff])).to eq("hmac-sha256:2260495002dcfbbb99c3987f4ae426c8")
+      expect(Libo11y::Internal::PII.token(key, [e282x])).to eq("hmac-sha256:7408d2226b7f11e4b7c9e9330d2d3561")
+      expect(Libo11y::Internal::PII.token(key, [valid_fffd])).to eq("hmac-sha256:d1f1152d1da84490e0bc9c7d3d54ecf9")
+      expect(Libo11y::Internal::PII.token(key, [mixed])).to eq("hmac-sha256:a05892076b3bf314d91626b87df3d191")
+      expect(Libo11y::Internal::PII.token(key, { bad_key => bad_val })).to eq("hmac-sha256:5d442063fe98b2609d14c9c40b6ffc6b")
+      expect(Libo11y::Internal::PII.token(key, { "a" => e282x })).to eq("hmac-sha256:bbe109cb4f68ae8486f47212072d68d9")
+      expect(Libo11y::Internal::PII.token(key, bad_stringer.new(scalar_ff))).to eq("hmac-sha256:13112d51230a340eb220aea0362eba6e")
+      expect(Libo11y::Internal::PII.token(key, [bad_stringer.new(e282x)])).to eq("hmac-sha256:7408d2226b7f11e4b7c9e9330d2d3561")
+    end
+
+    it "produces the same PII hash token for nested Redact::Fields and keeps truncated canonicalization for plain cycles" do
+      key = "k" * 32
+      acct = Struct.new(:id, :token) do
+        include Libo11y::Redact::Fields
+
+        redact_field :token, :secret
+      end.new(7, "topsecret")
+      plain_cycle = { "a" => 1 }
+      plain_cycle["self"] = plain_cycle
+
+      Libo11y::Testing.start_recorder(pii_mode: :hash, pii_hash_key: key) do |rec|
+        rec.telemetry.logger.info("log", { "device.id" => [acct] })
+        span_attrs, = rec.telemetry.policy.classify_flat(Libo11y::Spec::Signal::TRACES, { "device.id" => [acct] })
+        log_token = rec.logs.first.attributes["device.id"]
+
+        expect(log_token).to eq(span_attrs["device.id"])
+        expect(log_token).to start_with("hmac-sha256:")
+
+        rec.telemetry.logger.info("cycle", { "device.id" => plain_cycle })
+        cycle_span, = rec.telemetry.policy.classify_flat(Libo11y::Spec::Signal::TRACES, { "device.id" => plain_cycle })
+        expected_cycle_token = Libo11y::Internal::PII.token(key, plain_cycle)
+        expect(rec.logs.last.attributes["device.id"]).to eq(expected_cycle_token)
+        expect(cycle_span["device.id"]).to eq(expected_cycle_token)
+      end
     end
 
     it "does not enter a mapping whose key has more than 16 parts" do
@@ -316,6 +618,63 @@ RSpec.describe "Sensitivity classification on every signal" do
         expect(rec.console_records.last).not_to include("trace_id", "span_id")
         expect(rec.logs.last.attributes).to eq("ok" => 1)
       end
+    end
+  end
+end
+
+RSpec.describe "Injected span processors" do
+  let(:failing) do
+    Class.new do
+      def on_start(*) = raise("start failed")
+      def on_finish(*) = raise("finish failed")
+      def force_flush(**) = raise("flush failed")
+      def shutdown(**) = raise("shutdown failed")
+    end.new
+  end
+  let(:recording) do
+    Class.new do
+      attr_reader :started, :finished
+
+      def initialize
+        @started = []
+        @finished = []
+      end
+
+      def on_start(span, _context) = @started << span.name
+      def on_finish(span) = @finished << span.name
+      def force_flush(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+      def shutdown(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+    end.new
+  end
+
+  it "get on_finishing with the live span, when they define it" do
+    seen = []
+    processor = recording
+    processor.define_singleton_method(:on_finishing) { |span| seen << [span.name, span.recording?] }
+    tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                       span_processors: [processor])
+    tel.tracer("t").in_span("work") { nil }
+    tel.shutdown
+
+    expect(seen).to eq([["work", true]])
+  end
+
+  it "are isolated from one another, as the SDK isolates its processors" do
+    errors = []
+    previous = OpenTelemetry.error_handler
+    OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+    begin
+      tel = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+                         span_processors: [failing, recording])
+      tel.tracer("t").in_span("work") { nil }
+
+      expect(recording.started).to eq(["work"])
+      expect(recording.finished).to eq(["work"])
+      expect(tel.force_flush(timeout: 1)).to be(false)
+      expect(tel.shutdown(timeout: 1).errors.keys).to eq([:traces])
+      expect(errors).to include("start failed", "finish failed")
+    ensure
+      OpenTelemetry.error_handler = previous
     end
   end
 end
