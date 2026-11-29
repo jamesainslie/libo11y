@@ -45,31 +45,43 @@ class MeterRemovalTest {
 
     @Test
     void removedGaugeIsNotSampled() {
-        assertRemovalStopsSampling("g", (name, r) -> Gauge.builder(name, this, MeterRemovalTest::sample).register(r));
+        assertRemovalStopsSampling(
+                "g",
+                (name, r) -> Gauge.builder(name, this, MeterRemovalTest::sample).register(r));
     }
 
     @Test
     void removedTimeGaugeIsNotSampled() {
-        assertRemovalStopsSampling("tg", (name, r) ->
-                TimeGauge.builder(name, this, TimeUnit.SECONDS, MeterRemovalTest::sample).register(r));
+        assertRemovalStopsSampling(
+                "tg",
+                (name, r) -> TimeGauge.builder(name, this, TimeUnit.SECONDS, MeterRemovalTest::sample)
+                        .register(r));
     }
 
     @Test
     void removedFunctionCounterIsNotSampled() {
-        assertRemovalStopsSampling("fc", (name, r) ->
-                FunctionCounter.builder(name, this, MeterRemovalTest::sample).register(r));
+        assertRemovalStopsSampling(
+                "fc",
+                (name, r) -> FunctionCounter.builder(name, this, MeterRemovalTest::sample)
+                        .register(r));
     }
 
     @Test
     void removedFunctionTimerIsNotSampled() {
-        assertRemovalStopsSampling("ft", (name, r) -> FunctionTimer.builder(
-                name, this, t -> (long) t.sample(), MeterRemovalTest::sample, TimeUnit.SECONDS).register(r));
+        assertRemovalStopsSampling(
+                "ft",
+                (name, r) -> FunctionTimer.builder(
+                                name, this, t -> (long) t.sample(), MeterRemovalTest::sample, TimeUnit.SECONDS)
+                        .register(r));
     }
 
     @Test
     void removedGenericMeterIsNotSampled() {
-        assertRemovalStopsSampling("m", (name, r) -> Meter.builder(name, Meter.Type.GAUGE,
-                List.of(new Measurement(this::sample, Statistic.VALUE))).register(r));
+        assertRemovalStopsSampling(
+                "m",
+                (name, r) -> Meter.builder(
+                                name, Meter.Type.GAUGE, List.of(new Measurement(this::sample, Statistic.VALUE)))
+                        .register(r));
     }
 
     @Test
@@ -109,7 +121,10 @@ class MeterRemovalTest {
 
         CollectedMetrics after = CollectedMetrics.collect(rec);
         assertEquals(0, samples.get(), "removed meter " + name + " is still sampled");
-        assertTrue(after.named(name).isEmpty() && after.named(name + ".count").isEmpty()
-                && after.named(name + ".value").isEmpty(), "removed meter " + name + " still exports");
+        assertTrue(
+                after.named(name).isEmpty()
+                        && after.named(name + ".count").isEmpty()
+                        && after.named(name + ".value").isEmpty(),
+                "removed meter " + name + " still exports");
     }
 }

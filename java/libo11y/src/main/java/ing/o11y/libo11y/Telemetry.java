@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -84,7 +85,7 @@ public final class Telemetry implements AutoCloseable {
     private final Map<Spec.Signal, List<Supplier<CompletableResultCode>>> unownedParts;
     private final @Nullable Consumer<Telemetry> onShutdownComplete;
 
-    private final AtomicReference<CompletableFuture<ShutdownReport>> shutdownFuture = new AtomicReference<>();
+    private final AtomicReference<@Nullable CompletableFuture<ShutdownReport>> shutdownFuture = new AtomicReference<>();
 
     Telemetry(Parts parts) {
         this.sdkTracerProvider = parts.sdkTracerProvider();
@@ -101,9 +102,8 @@ public final class Telemetry implements AutoCloseable {
         this.logger = parts.logger();
         this.effectiveConfig = Collections.unmodifiableMap(new LinkedHashMap<>(parts.effectiveConfig()));
         this.runtimeMetrics = parts.runtimeMetrics();
-        this.defaultShutdownTimeout = parts.defaultShutdownTimeout() == null
-                ? DEFAULT_TIMEOUT
-                : parts.defaultShutdownTimeout();
+        this.defaultShutdownTimeout =
+                parts.defaultShutdownTimeout() == null ? DEFAULT_TIMEOUT : parts.defaultShutdownTimeout();
         this.spanFailures = parts.spanFailures();
         this.metricFailures = parts.metricFailures();
         this.logFailures = parts.logFailures();
@@ -401,12 +401,11 @@ public final class Telemetry implements AutoCloseable {
                 runtimeErr = ex;
             }
         }
-        CompletableFuture<Throwable> traces = startShutdown(
-                Spec.Signal.TRACES, sdkTracerProvider::shutdown, spanFailures);
-        CompletableFuture<Throwable> metrics = startShutdown(
-                Spec.Signal.METRICS, sdkMeterProvider::shutdown, metricFailures);
-        CompletableFuture<Throwable> logs = startShutdown(
-                Spec.Signal.LOGS, sdkLoggerProvider::shutdown, logFailures);
+        CompletableFuture<Throwable> traces =
+                startShutdown(Spec.Signal.TRACES, sdkTracerProvider::shutdown, spanFailures);
+        CompletableFuture<Throwable> metrics =
+                startShutdown(Spec.Signal.METRICS, sdkMeterProvider::shutdown, metricFailures);
+        CompletableFuture<Throwable> logs = startShutdown(Spec.Signal.LOGS, sdkLoggerProvider::shutdown, logFailures);
 
         Throwable traceErr = await(Spec.Signal.TRACES, traces, deadlineNanos);
         Throwable metricErr = combine(runtimeErr, await(Spec.Signal.METRICS, metrics, deadlineNanos));
@@ -474,7 +473,8 @@ public final class Telemetry implements AutoCloseable {
         try {
             return running.get(Math.max(0L, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (TimeoutException ex) {
-            return new ShutdownReport(waited(Spec.Signal.TRACES), waited(Spec.Signal.METRICS), waited(Spec.Signal.LOGS));
+            return new ShutdownReport(
+                    waited(Spec.Signal.TRACES), waited(Spec.Signal.METRICS), waited(Spec.Signal.LOGS));
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             return new ShutdownReport(ex, ex, ex);
@@ -508,6 +508,8 @@ public final class Telemetry implements AutoCloseable {
     }
 
     /** Returns {@code first}, with {@code next} suppressed onto it, or whichever is not {@code null}. */
+    // Identity on purpose: Throwable.addSuppressed rejects the throwable itself.
+    @SuppressWarnings("ReferenceEquality")
     private static @Nullable Throwable combine(@Nullable Throwable first, @Nullable Throwable next) {
         if (first == null) {
             return next;
@@ -539,7 +541,10 @@ public final class Telemetry implements AutoCloseable {
 
     /** Writes a failed shutdown where an operator will see it. */
     void reportFailure(ShutdownReport report) {
-        reportProblem(report.toException().getMessage());
+        O11yException failure = report.toException();
+        if (failure != null) {
+            reportProblem(Objects.requireNonNullElse(failure.getMessage(), "telemetry shutdown failed"));
+        }
     }
 
     /**
@@ -579,7 +584,8 @@ public final class Telemetry implements AutoCloseable {
         unownedParts.values().forEach(stops::addAll);
         for (Supplier<CompletableResultCode> stop : stops) {
             try {
-                stop.get();
+                // Abandon stops without waiting, so the result is not read.
+                CompletableResultCode unused = stop.get();
             } catch (RuntimeException ex) {
                 primary.addSuppressed(ex);
             }

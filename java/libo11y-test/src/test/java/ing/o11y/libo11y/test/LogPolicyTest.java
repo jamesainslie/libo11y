@@ -114,7 +114,9 @@ class LogPolicyTest {
                 KeyValue.of("card_cvv", Value.of("999")),
                 KeyValue.of("customer_email", Value.of(EMAIL)),
                 KeyValue.of("plan", Value.of("pro")));
-        t.loggerProvider().get("other.bridge").logRecordBuilder()
+        t.loggerProvider()
+                .get("other.bridge")
+                .logRecordBuilder()
                 .setBody("charged")
                 .setAttribute(AUTH, "Bearer topsecret")
                 .setAttribute(CVV, "999")
@@ -137,7 +139,8 @@ class LogPolicyTest {
 
     private static LogRecordData exported(O11yRecorder rec, String body) {
         return rec.logs().stream()
-                .filter(l -> body.equals(l.getBodyValue() == null ? null : l.getBodyValue().asString()))
+                .filter(l -> body.equals(
+                        l.getBodyValue() == null ? null : l.getBodyValue().asString()))
                 .findFirst()
                 .orElseThrow();
     }
@@ -226,7 +229,10 @@ class LogPolicyTest {
             for (int i = 0; i < 20; i++) {
                 deep = Value.of(KeyValue.of("n", deep));
             }
-            rec.telemetry().loggerProvider().get("other.bridge").logRecordBuilder()
+            rec.telemetry()
+                    .loggerProvider()
+                    .get("other.bridge")
+                    .logRecordBuilder()
                     .setBody("nested")
                     .setAttribute(AttributeKey.valueKey("http.request.header"), list)
                     .setAttribute(AttributeKey.valueKey("app.deep"), deep)
@@ -247,11 +253,13 @@ class LogPolicyTest {
 
     @Test
     void violationsAreCountedOncePerRecordWhateverTheProcessorCount() {
-        try (O11yRecorder rec = recorder(PiiMode.DROP, b -> b
-                .addLogRecordProcessor(new Capture())
-                .addLogRecordProcessor(new Capture()))) {
+        try (O11yRecorder rec = recorder(
+                PiiMode.DROP, b -> b.addLogRecordProcessor(new Capture()).addLogRecordProcessor(new Capture()))) {
             long before = violations(rec);
-            rec.telemetry().loggerProvider().get("other.bridge").logRecordBuilder()
+            rec.telemetry()
+                    .loggerProvider()
+                    .get("other.bridge")
+                    .logRecordBuilder()
                     .setBody("one secret")
                     .setAttribute(AUTH, "Bearer topsecret")
                     .emit();
@@ -267,12 +275,16 @@ class LogPolicyTest {
         Capture first = new Capture();
         Capture second = new Capture();
         List<StructuredLogger.LogEntry> extra = new CopyOnWriteArrayList<>();
-        try (O11yRecorder rec = recorder(PiiMode.HASH, b -> b
-                .addLogRecordProcessor(first)
-                .addLogRecordProcessor(second)
-                .addExtraLogSink(extra::add))) {
+        try (O11yRecorder rec = recorder(
+                PiiMode.HASH,
+                b -> b.addLogRecordProcessor(first)
+                        .addLogRecordProcessor(second)
+                        .addExtraLogSink(extra::add))) {
             Telemetry t = rec.telemetry();
-            Span span = t.tracer("test").spanBuilder("op").setAttribute(EMAIL_KEY, EMAIL).startSpan();
+            Span span = t.tracer("test")
+                    .spanBuilder("op")
+                    .setAttribute(EMAIL_KEY, EMAIL)
+                    .startSpan();
             try (Scope ignored = span.makeCurrent()) {
                 t.logger().info("signed up", Map.of(EMAIL_KEY.getKey(), EMAIL));
             } finally {
@@ -304,7 +316,8 @@ class LogPolicyTest {
     }
 
     private static String field(String line, String key) {
-        Matcher m = Pattern.compile(Pattern.quote("\"" + key + "\":\"") + "([^\"]*)\"").matcher(line);
+        Matcher m = Pattern.compile(Pattern.quote("\"" + key + "\":\"") + "([^\"]*)\"")
+                .matcher(line);
         return m.find() ? m.group(1) : null;
     }
 
@@ -413,14 +426,14 @@ class LogPolicyTest {
     @Test
     void aThrowingExtraSinkDoesNotReachTheCallerOrStopTheOtherSinks() {
         List<StructuredLogger.LogEntry> after = new ArrayList<>();
-        try (O11yRecorder rec = O11yRecorder.start(b -> b
-                .addExtraLogSink(e -> {
+        try (O11yRecorder rec = O11yRecorder.start(b -> b.addExtraLogSink(e -> {
                     throw new IllegalStateException("sink down");
                 })
                 .addExtraLogSink(after::add))) {
             assertDoesNotThrow(() -> rec.telemetry().logger().info("still flows"));
             assertEquals("still flows", after.get(0).message());
-            assertEquals("still flows", exported(rec, "still flows").getBodyValue().asString());
+            assertEquals(
+                    "still flows", exported(rec, "still flows").getBodyValue().asString());
         }
     }
 }

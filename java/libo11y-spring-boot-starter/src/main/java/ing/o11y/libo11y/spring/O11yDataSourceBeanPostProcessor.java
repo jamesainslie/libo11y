@@ -6,6 +6,7 @@ import java.lang.reflect.Modifier;
 import javax.sql.DataSource;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.aopalliance.intercept.MethodInvocation;
+import org.jspecify.annotations.Nullable;
 import org.springframework.aop.ProxyMethodInvocation;
 import org.springframework.aop.framework.Advised;
 import org.springframework.aop.framework.ProxyFactory;
@@ -39,8 +40,7 @@ public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor 
      *     {@code libo11y.jdbc.db-namespace}
      */
     public O11yDataSourceBeanPostProcessor(
-            ObjectProvider<Telemetry> telemetryProvider,
-            ObjectProvider<O11yProperties> propertiesProvider) {
+            ObjectProvider<Telemetry> telemetryProvider, ObjectProvider<O11yProperties> propertiesProvider) {
         this.telemetryProvider = telemetryProvider;
         this.propertiesProvider = propertiesProvider;
     }
@@ -82,14 +82,14 @@ public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor 
      * proxy's target, never the proxy itself, so the wrapper cannot call back into this interceptor.
      */
     private final class Interceptor implements MethodInterceptor {
-        private volatile DataSource instrumented;
+        private volatile @Nullable DataSource instrumented;
 
         @Override
-        public Object invoke(MethodInvocation invocation) throws Throwable {
-            Object[] args = invocation.getArguments();
+        public @Nullable Object invoke(MethodInvocation invocation) throws Throwable {
+            @Nullable Object[] args = invocation.getArguments();
             switch (invocation.getMethod().getName()) {
                 case "getConnection" -> {
-                    DataSource ds = instrumented((DataSource) invocation.getThis());
+                    DataSource ds = invocation.getThis() instanceof DataSource target ? instrumented(target) : null;
                     if (ds == null) {
                         return invocation.proceed();
                     }
@@ -112,12 +112,12 @@ public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor 
             return invocation.proceed();
         }
 
-        private Object proxy(MethodInvocation invocation) {
+        private @Nullable Object proxy(MethodInvocation invocation) {
             return invocation instanceof ProxyMethodInvocation pmi ? pmi.getProxy() : invocation.getThis();
         }
 
         /** Returns the instrumented view of the pool, or {@code null} while no telemetry exists. */
-        private DataSource instrumented(DataSource target) {
+        private @Nullable DataSource instrumented(DataSource target) {
             DataSource ds = instrumented;
             if (ds != null) {
                 return ds;

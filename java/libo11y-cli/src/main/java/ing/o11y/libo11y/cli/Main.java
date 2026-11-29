@@ -84,8 +84,10 @@ public final class Main {
             return 1;
         }
         int n = reg.attributes().size();
-        line(out, path + ": ok (" + n + " " + (n == 1 ? "attribute" : "attributes")
-                + " in namespace " + reg.namespace() + ")");
+        line(
+                out,
+                path + ": ok (" + n + " " + (n == 1 ? "attribute" : "attributes") + " in namespace " + reg.namespace()
+                        + ")");
         return 0;
     }
 

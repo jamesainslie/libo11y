@@ -11,6 +11,7 @@ import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
 import io.opentelemetry.sdk.logs.data.Body;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.resources.Resource;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The view of a log record that processors and exporters behind the policy see. The SDK's record
@@ -58,7 +59,7 @@ final class ClassifiedLogRecord implements ReadWriteLogRecord {
     }
 
     @Override
-    public <T> T getAttribute(AttributeKey<T> key) {
+    public <T> @Nullable T getAttribute(AttributeKey<T> key) {
         return getAttributes().get(key);
     }
 
@@ -74,7 +75,7 @@ final class ClassifiedLogRecord implements ReadWriteLogRecord {
     }
 
     @Override
-    public String getEventName() {
+    public @Nullable String getEventName() {
         return delegate.getEventName();
     }
 
@@ -104,12 +105,12 @@ final class ClassifiedLogRecord implements ReadWriteLogRecord {
     }
 
     @Override
-    public String getSeverityText() {
+    public @Nullable String getSeverityText() {
         return delegate.getSeverityText();
     }
 
     @Override
-    public Value<?> getBodyValue() {
+    public @Nullable Value<?> getBodyValue() {
         return delegate.getBodyValue();
     }
 
@@ -156,7 +157,7 @@ final class ClassifiedLogRecord implements ReadWriteLogRecord {
         }
 
         @Override
-        public String getSeverityText() {
+        public @Nullable String getSeverityText() {
             return raw.getSeverityText();
         }
 
@@ -167,7 +168,7 @@ final class ClassifiedLogRecord implements ReadWriteLogRecord {
         }
 
         @Override
-        public Value<?> getBodyValue() {
+        public @Nullable Value<?> getBodyValue() {
             return raw.getBodyValue();
         }
 
@@ -182,7 +183,7 @@ final class ClassifiedLogRecord implements ReadWriteLogRecord {
         }
 
         @Override
-        public String getEventName() {
+        public @Nullable String getEventName() {
             return raw.getEventName();
         }
     }

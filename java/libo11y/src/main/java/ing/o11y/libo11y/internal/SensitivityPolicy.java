@@ -20,18 +20,18 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import org.jspecify.annotations.Nullable;
 
 /** Key-based sensitivity classifier shared across resource, traces, metrics, and logs. */
 public final class SensitivityPolicy implements SensitivityClassifier {
     public static final int MAX_DEPTH = 16;
     public static final int MAX_NODES = 2048;
 
-    private static final AttributeKey<String> RULE_KEY =
-            AttributeKey.stringKey(Spec.Attributes.RULE.getKey());
-    private static final AttributeKey<String> SIGNAL_KEY =
-            AttributeKey.stringKey(Spec.Attributes.SIGNAL.getKey());
+    private static final AttributeKey<String> RULE_KEY = AttributeKey.stringKey(Spec.Attributes.RULE.getKey());
+    private static final AttributeKey<String> SIGNAL_KEY = AttributeKey.stringKey(Spec.Attributes.SIGNAL.getKey());
 
     /** Rule counted when a secret-classified attribute is dropped. */
     public static final String RULE_SECRET_ATTRIBUTE = "secret_attribute";
@@ -40,9 +40,10 @@ public final class SensitivityPolicy implements SensitivityClassifier {
 
     private final Map<String, SpecTables.Sensitivity> classes;
     private final PiiMode piiMode;
-    private final byte[] piiHashKey;
+    private final byte @Nullable [] piiHashKey;
     /** Shared with every {@link #silent()} copy; a silent copy never reads it. */
     private final AtomicReference<LongCounter> violationCounter;
+
     private final boolean counting;
 
     /**
@@ -51,8 +52,8 @@ public final class SensitivityPolicy implements SensitivityClassifier {
      * registry cannot reclassify the keys of an earlier one.
      */
     public SensitivityPolicy(
-            PiiMode piiMode,
-            byte[] piiHashKey,
+            @Nullable PiiMode piiMode,
+            byte @Nullable [] piiHashKey,
             List<AppRegistryValidator.CompiledAppRegistry> appRegistries) {
         this.piiMode = piiMode == null ? PiiMode.DROP : piiMode;
         if (this.piiMode == PiiMode.HASH) {
@@ -147,10 +148,10 @@ public final class SensitivityPolicy implements SensitivityClassifier {
         return sens == SpecTables.Sensitivity.SECRET ? RULE_SECRET_ATTRIBUTE : RULE_PII_ATTRIBUTE;
     }
 
-    public record Decision(boolean drop, Object value) {
+    public record Decision(boolean drop, @Nullable Object value) {
         static final Decision DROP = new Decision(true, null);
 
-        static Decision keep(Object value) {
+        static Decision keep(@Nullable Object value) {
             return new Decision(false, value);
         }
     }
@@ -161,7 +162,8 @@ public final class SensitivityPolicy implements SensitivityClassifier {
      * set and signal is not null. On metrics the rule of {@link #isMetricDisallowed} applies and
      * nothing is counted.
      */
-    public Decision classifyScalar(String key, Object value, Spec.Signal signal, boolean countViolation) {
+    public Decision classifyScalar(
+            String key, @Nullable Object value, Spec.@Nullable Signal signal, boolean countViolation) {
         if (signal == Spec.Signal.METRICS) {
             return isMetricDisallowed(key) ? Decision.DROP : Decision.keep(value);
         }
@@ -172,7 +174,8 @@ public final class SensitivityPolicy implements SensitivityClassifier {
         } else if (sens == SpecTables.Sensitivity.PII) {
             d = switch (piiMode) {
                 case DROP -> Decision.DROP;
-                case HASH -> Decision.keep(PiiTokenizer.token(piiHashKey, value));
+                case HASH ->
+                    Decision.keep(PiiTokenizer.token(Objects.requireNonNull(piiHashKey, "HASH mode has a key"), value));
                 case KEEP -> Decision.keep(value);
             };
             if (piiMode == PiiMode.KEEP) {
@@ -226,7 +229,7 @@ public final class SensitivityPolicy implements SensitivityClassifier {
     }
 
     @SuppressWarnings("unchecked")
-    private static void putTyped(AttributesBuilder builder, AttributeKey<?> key, Object value) {
+    private static void putTyped(AttributesBuilder builder, AttributeKey<?> key, @Nullable Object value) {
         if (value == null) {
             return;
         }
@@ -276,12 +279,10 @@ public final class SensitivityPolicy implements SensitivityClassifier {
         }
     }
 
-    private Object classifyLogValue(
-            String dottedKey,
-            Object value,
-            int depth,
-            LogWalk walk,
-            boolean countViolation) {
+    // Identity on purpose: the classifier returns the value it was given when it keeps it.
+    @SuppressWarnings("ReferenceEquality")
+    private @Nullable Object classifyLogValue(
+            String dottedKey, Object value, int depth, LogWalk walk, boolean countViolation) {
         if (depth > MAX_DEPTH || !walk.spend()) {
             return DROPPED_SENTINEL;
         }
@@ -328,12 +329,7 @@ public final class SensitivityPolicy implements SensitivityClassifier {
 
     /** Walks the elements of a collection or array (identity), judging each on the parent key. */
     private Object classifyLogSequence(
-            String dottedKey,
-            Object identity,
-            Iterable<?> elements,
-            int depth,
-            LogWalk walk,
-            boolean countViolation) {
+            String dottedKey, Object identity, Iterable<?> elements, int depth, LogWalk walk, boolean countViolation) {
         if (!walk.active.add(identity)) {
             return DROPPED_SENTINEL;
         }

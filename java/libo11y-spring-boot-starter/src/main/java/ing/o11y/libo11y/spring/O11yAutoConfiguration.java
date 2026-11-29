@@ -78,13 +78,14 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
  * While libo11y instruments HTTP servers or clients it switches off Spring's own HTTP observations
  * for that side, so each request has one SERVER span and each call one CLIENT span.
  */
-@AutoConfiguration(beforeName = {
-    "org.springframework.boot.micrometer.metrics.autoconfigure.CompositeMeterRegistryAutoConfiguration",
-    "org.springframework.boot.micrometer.metrics.autoconfigure.MetricsAutoConfiguration",
-    "org.springframework.boot.micrometer.tracing.autoconfigure.MicrometerTracingAutoConfiguration",
-    "org.springframework.boot.micrometer.tracing.opentelemetry.autoconfigure.OpenTelemetryTracingAutoConfiguration",
-    "org.springframework.boot.opentelemetry.autoconfigure.OpenTelemetryAutoConfiguration"
-})
+@AutoConfiguration(
+        beforeName = {
+            "org.springframework.boot.micrometer.metrics.autoconfigure.CompositeMeterRegistryAutoConfiguration",
+            "org.springframework.boot.micrometer.metrics.autoconfigure.MetricsAutoConfiguration",
+            "org.springframework.boot.micrometer.tracing.autoconfigure.MicrometerTracingAutoConfiguration",
+            "org.springframework.boot.micrometer.tracing.opentelemetry.autoconfigure.OpenTelemetryTracingAutoConfiguration",
+            "org.springframework.boot.opentelemetry.autoconfigure.OpenTelemetryAutoConfiguration"
+        })
 @ConditionalOnProperty(prefix = "libo11y", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(O11yProperties.class)
 public class O11yAutoConfiguration {
@@ -114,7 +115,8 @@ public class O11yAutoConfiguration {
             O11yProperties props,
             Environment springEnv,
             ResourceLoader resourceLoader,
-            ObjectProvider<O11yOptionsCustomizer> customizers) throws IOException {
+            ObjectProvider<O11yOptionsCustomizer> customizers)
+            throws IOException {
         O11yOptions.Builder builder = O11yOptions.builder();
 
         String serviceName = props.getServiceName();
@@ -299,7 +301,9 @@ public class O11yAutoConfiguration {
 
     /**
      * Records observation timers with trace exemplars. Ordered ahead of Boot's default meter
-     * handler, which Boot groups with it so only the first one runs.
+     * handler, which Boot groups with it so only the first one runs. Package-private, like the
+     * type it returns: the declared type lets Spring match the bean and its condition before it
+     * is created.
      *
      * @param meterRegistry the registry the timers are recorded in
      * @return the meter handler
@@ -307,7 +311,7 @@ public class O11yAutoConfiguration {
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE + 1)
     @ConditionalOnMissingBean(ExemplarPreservingMeterObservationHandler.class)
-    public ExemplarPreservingMeterObservationHandler libo11yMeterObservationHandler(MeterRegistry meterRegistry) {
+    ExemplarPreservingMeterObservationHandler libo11yMeterObservationHandler(MeterRegistry meterRegistry) {
         return new ExemplarPreservingMeterObservationHandler(meterRegistry);
     }
 
@@ -371,7 +375,11 @@ public class O11yAutoConfiguration {
      */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass(name = "ch.qos.logback.classic.LoggerContext")
-    @ConditionalOnProperty(prefix = "libo11y", name = "install-logback-appender", havingValue = "true", matchIfMissing = true)
+    @ConditionalOnProperty(
+            prefix = "libo11y",
+            name = "install-logback-appender",
+            havingValue = "true",
+            matchIfMissing = true)
     static class LogbackConfiguration {
         @Bean
         public LogbackAppenderRegistration libo11yLogbackAppenderRegistration(Telemetry telemetry) {
@@ -400,9 +408,11 @@ public class O11yAutoConfiguration {
         }
 
         private void detach() {
-            if (attached.compareAndSet(true, false)) {
-                root.detachAppender(appender);
-                appender.stop();
+            ch.qos.logback.classic.Logger r = root;
+            O11yLogbackAppender a = appender;
+            if (r != null && a != null && attached.compareAndSet(true, false)) {
+                r.detachAppender(a);
+                a.stop();
             }
         }
 
@@ -443,7 +453,8 @@ public class O11yAutoConfiguration {
         private final DefaultMeterObservationHandler delegate;
 
         ExemplarPreservingMeterObservationHandler(MeterRegistry meterRegistry) {
-            this.delegate = DefaultMeterObservationHandler.builder(meterRegistry).build();
+            this.delegate =
+                    DefaultMeterObservationHandler.builder(meterRegistry).build();
         }
 
         @Override
@@ -493,8 +504,7 @@ public class O11yAutoConfiguration {
         @Bean
         @ConditionalOnMissingBean(name = "libo11yServletFilterRegistration")
         public FilterRegistrationBean<O11yServletFilter> libo11yServletFilterRegistration(
-                Telemetry telemetry,
-                O11yProperties props) {
+                Telemetry telemetry, O11yProperties props) {
             FilterRegistrationBean<O11yServletFilter> reg = new FilterRegistrationBean<>();
             reg.setFilter(new O11yServletFilter(telemetry, props.getHttp()));
             reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
@@ -509,7 +519,8 @@ public class O11yAutoConfiguration {
             return new WebMvcConfigurer() {
                 @Override
                 public void configureAsyncSupport(AsyncSupportConfigurer configurer) {
-                    configurer.registerCallableInterceptors(new O11yServletFilter.ContextPropagatingCallableInterceptor());
+                    configurer.registerCallableInterceptors(
+                            new O11yServletFilter.ContextPropagatingCallableInterceptor());
                 }
             };
         }
@@ -524,7 +535,11 @@ public class O11yAutoConfiguration {
 
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass({RestClient.class, RestClientCustomizer.class})
-    @ConditionalOnProperty(prefix = "libo11y.http", name = "client-enabled", havingValue = "true", matchIfMissing = true)
+    @ConditionalOnProperty(
+            prefix = "libo11y.http",
+            name = "client-enabled",
+            havingValue = "true",
+            matchIfMissing = true)
     static class RestClientConfiguration {
         @Bean
         @ConditionalOnMissingBean
@@ -553,10 +568,11 @@ public class O11yAutoConfiguration {
          * 7.1; this goes when it does.
          */
         @Configuration(proxyBeanMethods = false)
-        @ConditionalOnClass(name = {
-            "org.springframework.web.client.RestTemplate",
-            "org.springframework.boot.restclient.RestTemplateCustomizer"
-        })
+        @ConditionalOnClass(
+                name = {
+                    "org.springframework.web.client.RestTemplate",
+                    "org.springframework.boot.restclient.RestTemplateCustomizer"
+                })
         @SuppressWarnings("removal")
         static class RestTemplateConfiguration {
             @Bean
@@ -573,8 +589,7 @@ public class O11yAutoConfiguration {
     static class JdbcConfiguration {
         @Bean
         public static O11yDataSourceBeanPostProcessor libo11yDataSourceBeanPostProcessor(
-                ObjectProvider<Telemetry> telemetryProvider,
-                ObjectProvider<O11yProperties> properties) {
+                ObjectProvider<Telemetry> telemetryProvider, ObjectProvider<O11yProperties> properties) {
             return new O11yDataSourceBeanPostProcessor(telemetryProvider, properties);
         }
     }

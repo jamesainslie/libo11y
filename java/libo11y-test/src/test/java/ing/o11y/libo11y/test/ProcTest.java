@@ -26,7 +26,8 @@ class ProcTest {
 
     private static Context sampledParent(TraceState state) {
         SpanContext sc = SpanContext.create(TRACE_ID, SPAN_ID, TraceFlags.getSampled(), state);
-        return Context.root().with(Span.wrap(sc))
+        return Context.root()
+                .with(Span.wrap(sc))
                 .with(Baggage.builder().put("tenant", "t1").put("user", "u1").build());
     }
 
@@ -123,7 +124,8 @@ class ProcTest {
         try (O11yRecorder rec = O11yRecorder.start()) {
             Map<String, String> frame = new LinkedHashMap<>();
             frame.put("TraceParent", TRACEPARENT);
-            SpanContext sc = Span.fromContext(Proc.extractFrame(rec.telemetry(), frame)).getSpanContext();
+            SpanContext sc =
+                    Span.fromContext(Proc.extractFrame(rec.telemetry(), frame)).getSpanContext();
             assertEquals(TRACE_ID, sc.getTraceId());
         }
     }

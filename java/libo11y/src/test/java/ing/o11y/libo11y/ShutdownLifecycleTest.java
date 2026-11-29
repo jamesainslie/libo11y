@@ -104,7 +104,8 @@ class ShutdownLifecycleTest {
     void aRejectedFinalBatchFailsTheReport() {
         TestParts.StoppableSpanExporter spans = new TestParts.StoppableSpanExporter(true);
         TestParts.StoppableLogExporter logs = new TestParts.StoppableLogExporter(true);
-        Telemetry t = O11y.init(options().spanExporter(spans).logRecordExporter(logs).build());
+        Telemetry t =
+                O11y.init(options().spanExporter(spans).logRecordExporter(logs).build());
         t.tracer("shutdown").spanBuilder("lost").startSpan().end();
         t.logger().info("lost record");
         ShutdownReport report = t.shutdown(Duration.ofSeconds(5));
@@ -136,7 +137,8 @@ class ShutdownLifecycleTest {
     void aFailedSignalEmitsTheDroppedEventToTheSurvivingSinks() {
         List<StructuredLogger.LogEntry> seen = new CopyOnWriteArrayList<>();
         TestParts.StoppableSpanExporter spans = new TestParts.StoppableSpanExporter(true);
-        Telemetry t = O11y.init(options().spanExporter(spans).addExtraLogSink(seen::add).build());
+        Telemetry t = O11y.init(
+                options().spanExporter(spans).addExtraLogSink(seen::add).build());
         t.tracer("dropped").spanBuilder("lost").startSpan().end();
         ShutdownReport report = t.shutdown(Duration.ofSeconds(5));
         assertNotNull(report.traceError());
@@ -145,14 +147,17 @@ class ShutdownLifecycleTest {
                 .toList();
         assertEquals(1, dropped.size(), "dropped events: " + dropped);
         assertEquals(Spec.Signal.TRACES.value(), dropped.get(0).attributes().get(Spec.Attributes.SIGNAL.getKey()));
-        assertEquals(report.traceError().getClass().getName(), dropped.get(0).attributes().get("error.type"));
+        assertEquals(
+                report.traceError().getClass().getName(),
+                dropped.get(0).attributes().get("error.type"));
     }
 
     @Test
     void closeWritesAFailedShutdownToTheConsole() {
         ByteArrayOutputStream console = new ByteArrayOutputStream();
         TestParts.StoppableSpanExporter spans = new TestParts.StoppableSpanExporter(true);
-        try (Telemetry t = O11y.init(options().consoleOutput(console).spanExporter(spans).build())) {
+        try (Telemetry t =
+                O11y.init(options().consoleOutput(console).spanExporter(spans).build())) {
             t.tracer("close").spanBuilder("lost").startSpan().end();
         }
         String out = console.toString(StandardCharsets.UTF_8);
@@ -160,6 +165,8 @@ class ShutdownLifecycleTest {
         assertTrue(out.contains(Spec.Events.TELEMETRY_DROPPED), out);
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void theShutdownHookBoundsBeforeShutdownByTheBudget() throws Exception {
         TestParts.StoppableReader reader = new TestParts.StoppableReader();
@@ -182,11 +189,14 @@ class ShutdownLifecycleTest {
         }
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void aFailingBeforeShutdownIsReportedAndTelemetryStillShutsDown() {
         ByteArrayOutputStream console = new ByteArrayOutputStream();
         TestParts.StoppableReader reader = new TestParts.StoppableReader();
-        Telemetry t = O11y.init(options().consoleOutput(console).metricReader(reader).build());
+        Telemetry t =
+                O11y.init(options().consoleOutput(console).metricReader(reader).build());
         Thread hook = Signals.shutdownOnSignals(t, Duration.ofSeconds(2), () -> {
             throw new IllegalStateException("drain failed");
         });
@@ -200,11 +210,14 @@ class ShutdownLifecycleTest {
         }
     }
 
+    // Runs the hook's body on this thread on purpose, as the JVM would on shutdown.
+    @SuppressWarnings("DoNotCall")
     @Test
     void anErrorFromBeforeShutdownPropagatesAfterTheShutdown() {
         ByteArrayOutputStream console = new ByteArrayOutputStream();
         TestParts.StoppableReader reader = new TestParts.StoppableReader();
-        Telemetry t = O11y.init(options().consoleOutput(console).metricReader(reader).build());
+        Telemetry t =
+                O11y.init(options().consoleOutput(console).metricReader(reader).build());
         OutOfMemoryError oom = new OutOfMemoryError("simulated");
         Thread hook = Signals.shutdownOnSignals(t, Duration.ofSeconds(2), () -> {
             throw oom;
@@ -213,7 +226,8 @@ class ShutdownLifecycleTest {
             OutOfMemoryError thrown = org.junit.jupiter.api.Assertions.assertThrows(OutOfMemoryError.class, hook::run);
             assertSame(oom, thrown);
             assertTrue(reader.shutdownCalled(), "telemetry was not shut down before the error propagated");
-            assertTrue(console.toString(StandardCharsets.UTF_8).contains("simulated"),
+            assertTrue(
+                    console.toString(StandardCharsets.UTF_8).contains("simulated"),
                     console.toString(StandardCharsets.UTF_8));
         } finally {
             Runtime.getRuntime().removeShutdownHook(hook);

@@ -20,7 +20,9 @@ class DetachedScopeTest {
             LogRecordData own = rec.logs().get(0);
 
             assertEquals("libo11y", span.getInstrumentationScopeInfo().getName());
-            assertEquals(own.getInstrumentationScopeInfo().getName(), span.getInstrumentationScopeInfo().getName());
+            assertEquals(
+                    own.getInstrumentationScopeInfo().getName(),
+                    span.getInstrumentationScopeInfo().getName());
         }
     }
 }

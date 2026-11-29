@@ -8,7 +8,7 @@ GO_TEST_P ?= 4
 # gate runs on each module separately.
 GO_MODULES := go go/o11ygin go/o11yconnect go/o11ysql go/o11yrum go/o11ymcp ops
 
-.PHONY: spec-check spec-generate spec-drift ops-generate ops-check ops-integration-up ops-integration-down ops-integration ops-promtool-test ops-release-check ops-release-check-test test lint vet tidy-check vuln release-check zig-release-check python-release-check rust-release-check rust-release-check-test c-release-check dotnet-release-check o11yrum-release-check print-o11yrum-release-version o11yrum-image o11ymcp-release-check print-o11ymcp-release-version o11ymcp-image schema-published schema-published-test release-notes-test release-tag-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ts-install ts-check ts-size ts-browser-test ts-rn-check rum-e2e rust-check rust-msrv zig-check zig-integrations-check zig-hygiene-test python-check python-hygiene-test c-check c-sanitize ruby-check ruby-release-check ruby-gem-plan-test dotnet-check java-check java-hygiene-test java-release-check java-central-publish-test ci
+.PHONY: spec-check spec-generate spec-drift ops-generate ops-check ops-integration-up ops-integration-down ops-integration ops-promtool-test ops-release-check ops-release-check-test test lint vet tidy-check vuln release-check zig-release-check python-release-check rust-release-check rust-release-check-test c-release-check dotnet-release-check o11yrum-release-check print-o11yrum-release-version o11yrum-image o11ymcp-release-check print-o11ymcp-release-version o11ymcp-image schema-published schema-published-test release-notes-test release-tag-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ts-install ts-check ts-size ts-browser-test ts-rn-check rum-e2e rust-check rust-msrv zig-check zig-integrations-check zig-hygiene-test python-check python-hygiene-test c-check c-sanitize ruby-check ruby-release-check ruby-gem-plan-test dotnet-check java-check java-format java-hygiene-test java-release-check java-central-publish-test ci
 
 # Validate the spec registry against the libo11y policy suite (naming,
 # ownership, sensitivity, cardinality, events, units).
@@ -588,8 +588,10 @@ dotnet-check:
 	cd agents/examples/dotnet && dotnet test Examples.csproj --configuration Release -maxcpucount:$(DOTNET_MAXCPU) --disable-build-servers
 	scripts/dotnet-hygiene.sh dotnet/src
 
-# Java Maven reactor (java/): compile on Java 21 with -Xlint:all minus the
-# processing, serial and try categories, and -Werror; run all unit, shared
+# Java Maven reactor (java/): compile on Java 21 with -Xlint:all minus the try
+# category (and processing in the Spring Boot starter), Error Prone, NullAway
+# on main code, and -Werror, under the Maven Enforcer rules, after a Spotless
+# format check (make java-format fixes it); run all unit, shared
 # conformance, Micrometer, Spring Boot, CLI, and OTLP wire suites; run the CLI
 # from the built classes against a valid registry; then the hygiene gate and
 # its test.
@@ -602,6 +604,11 @@ java-check: java-hygiene-test
 	javac --release 21 -Xlint:all,-processing,-serial,-try -Werror -cp "$$cp" -d "$$tmp" agents/examples/java/QuickstartExample.java && \
 	java -cp "$$tmp:$$cp" QuickstartExample
 	scripts/java-hygiene.sh java
+
+# Rewrite the Java sources in the palantir-java-format style that
+# java-check enforces through Spotless.
+java-format:
+	cd java && mvn -B spotless:apply
 
 # Test java-hygiene.sh against fixture trees.
 java-hygiene-test:

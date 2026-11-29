@@ -23,12 +23,14 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 
 /** Composes the single schema-stamped OpenTelemetry Resource with tier-0 validation and sensitivity filtering. */
 public final class ResourceComposer {
     private static final String UNKNOWN_VERSION = "0.0.0-unknown";
     /** A container ID as the OpenTelemetry Java cgroup v1 detector accepts it: 64 lowercase hex digits. */
     private static final Pattern CONTAINER_ID_RE = Pattern.compile("[0-9a-f]{64}");
+
     private static final Path CGROUP_PATH = Path.of("/proc/self/cgroup");
     private static final Path MOUNTINFO_PATH = Path.of("/proc/self/mountinfo");
     /*
@@ -64,10 +66,7 @@ public final class ResourceComposer {
             Map<String, Long> classificationViolations,
             boolean serviceVersionFallback) {}
 
-    public static ComposedResource compose(
-            O11yOptions options,
-            O11yEnvParser.ParsedEnv env,
-            SensitivityPolicy policy) {
+    public static ComposedResource compose(O11yOptions options, O11yEnvParser.ParsedEnv env, SensitivityPolicy policy) {
         Map<String, String> attrs = new LinkedHashMap<>();
 
         // 1. Telemetry SDK identity (the OpenTelemetry SDK's own, as in Go) and runtime defaults
@@ -135,7 +134,9 @@ public final class ResourceComposer {
         // 5. Tier-0 required identity validation
         List<String> missing = new java.util.ArrayList<>();
         String serviceName = attrs.getOrDefault("service.name", "").trim();
-        if (serviceName.isEmpty() || "unknown_service".equals(serviceName) || serviceName.startsWith("unknown_service:")) {
+        if (serviceName.isEmpty()
+                || "unknown_service".equals(serviceName)
+                || serviceName.startsWith("unknown_service:")) {
             if (options.strictIdentity()) {
                 throw new O11yException(
                         O11yException.ErrorCode.NO_SERVICE_NAME,
@@ -152,8 +153,7 @@ public final class ResourceComposer {
         if (deployEnv.isEmpty()) {
             if (options.strictIdentity()) {
                 throw new O11yException(
-                        O11yException.ErrorCode.NO_ENVIRONMENT,
-                        "deployment.environment.name is required");
+                        O11yException.ErrorCode.NO_ENVIRONMENT, "deployment.environment.name is required");
             }
             missing.add(RULE_IDENTITY_ENVIRONMENT);
         } else if (!allowedEnvs.contains(deployEnv)) {
@@ -166,7 +166,8 @@ public final class ResourceComposer {
         }
 
         // service.version fallback, flagged in the effective configuration
-        boolean versionFallback = attrs.getOrDefault("service.version", "").trim().isEmpty();
+        boolean versionFallback =
+                attrs.getOrDefault("service.version", "").trim().isEmpty();
         if (versionFallback) {
             attrs.put("service.version", UNKNOWN_VERSION);
         }
@@ -231,8 +232,8 @@ public final class ResourceComposer {
      * ID, so a host path such as {@code /user.slice/user-1000.slice/session-3.scope} names no
      * container. Returns null when no line holds one.
      */
-    public static String containerIdFromCgroup(String cgroup) {
-        for (String line : cgroup.split("\\r?\\n")) {
+    public static @Nullable String containerIdFromCgroup(String cgroup) {
+        for (String line : cgroup.split("\\r?\\n", -1)) {
             String id = containerIdFromCgroupLine(line);
             if (id != null) {
                 return id;
@@ -241,7 +242,7 @@ public final class ResourceComposer {
         return null;
     }
 
-    private static String containerIdFromCgroupLine(String line) {
+    private static @Nullable String containerIdFromCgroupLine(String line) {
         int slash = line.lastIndexOf('/');
         if (slash < 0) {
             return null;
@@ -263,7 +264,7 @@ public final class ResourceComposer {
         return CONTAINER_ID_RE.matcher(candidate).matches() ? candidate : null;
     }
 
-    private static String detectContainerId() {
+    private static @Nullable String detectContainerId() {
         return detectContainerId(CGROUP_PATH, MOUNTINFO_PATH);
     }
 
@@ -272,7 +273,7 @@ public final class ResourceComposer {
      * cgroup v1 file first, and, when it names none (a cgroup v2 host, where it reads
      * {@code 0::/}), from the mount table. The two file locations are parameters for tests.
      */
-    static String detectContainerId(Path cgroup, Path mountinfo) {
+    static @Nullable String detectContainerId(Path cgroup, Path mountinfo) {
         String fromCgroup = readIfPresent(cgroup);
         String id = fromCgroup == null ? null : containerIdFromCgroup(fromCgroup);
         if (id != null) {
@@ -290,8 +291,8 @@ public final class ResourceComposer {
      * mount root field is read for the last form, so an overlay layer directory in the mount
      * options is never taken for the container. Returns null when no line matches.
      */
-    static String containerIdFromMountinfo(String mountinfo) {
-        String[] lines = mountinfo.split("\\r?\\n");
+    static @Nullable String containerIdFromMountinfo(String mountinfo) {
+        String[] lines = mountinfo.split("\\r?\\n", -1);
         for (Pattern p : List.of(MOUNTINFO_CRIO_RE, MOUNTINFO_CONTAINERD_RE)) {
             for (String line : lines) {
                 Matcher m = p.matcher(line);
@@ -311,7 +312,7 @@ public final class ResourceComposer {
     }
 
     /** Returns the file's content, or null when it is absent or unreadable. */
-    private static String readIfPresent(Path file) {
+    private static @Nullable String readIfPresent(Path file) {
         if (!Files.isReadable(file)) {
             return null;
         }

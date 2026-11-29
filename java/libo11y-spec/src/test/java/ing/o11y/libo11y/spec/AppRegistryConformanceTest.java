@@ -34,8 +34,7 @@ class AppRegistryConformanceTest {
 
     static Stream<String> caseNames() {
         try (Stream<Path> stream = Files.list(casesDir())) {
-            List<String> names = stream
-                    .map(p -> p.getFileName().toString())
+            List<String> names = stream.map(p -> p.getFileName().toString())
                     .filter(n -> n.endsWith(".yaml"))
                     .map(n -> n.substring(0, n.length() - ".yaml".length()))
                     .sorted()
@@ -78,7 +77,9 @@ class AppRegistryConformanceTest {
             } else {
                 got = String.join(
                         "\n",
-                        violations.stream().map(AppRegistryValidator.AppRegistryViolation::toString).toList());
+                        violations.stream()
+                                .map(AppRegistryValidator.AppRegistryViolation::toString)
+                                .toList());
             }
         } catch (AppRegistryValidator.AppRegistryParseException ex) {
             got = "parse: " + ex.kind();

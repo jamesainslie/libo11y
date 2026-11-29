@@ -38,6 +38,31 @@
     <build>
         <plugins>
             <plugin>
+                <!-- Every libo11y module this one uses comes from this reactor, never from a
+                     repository: a build with -pl and no -am, or with -rf, would otherwise test
+                     against a published jar. -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>reactor-siblings</id>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireProperty>
+                                    <property>ing.o11y:libo11y-spec:jar</property>
+                                    <regex>.*[/\\]libo11y-spec[/\\]target[/\\].*</regex>
+                                    <regexMessage>ing.o11y:libo11y-spec was not built in this reactor. Build with -am (mvn -pl libo11y-cli -am test) so the tests run against the working tree, not a published jar.</regexMessage>
+                                </requireProperty>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
                 <!-- java -jar libo11y-cli-VERSION.jar runs the command when the dependency jars sit beside it. -->
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>

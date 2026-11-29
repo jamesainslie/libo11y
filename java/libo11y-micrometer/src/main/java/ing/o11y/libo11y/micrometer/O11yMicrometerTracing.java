@@ -66,9 +66,7 @@ public final class O11yMicrometerTracing {
      * @return the bridge
      */
     public static O11yMicrometerTracing create(
-            Telemetry telemetry,
-            @Nullable List<String> remoteFields,
-            @Nullable List<String> tagFields) {
+            Telemetry telemetry, @Nullable List<String> remoteFields, @Nullable List<String> tagFields) {
         OtelCurrentTraceContext currentTraceContext = new OtelCurrentTraceContext();
         OtelBaggageManager baggageManager = new OtelBaggageManager(
                 currentTraceContext,
@@ -158,8 +156,7 @@ public final class O11yMicrometerTracing {
 
         @Override
         public void onStop(io.micrometer.observation.Observation.Context context) {
-            TracingObservationHandler.TracingContext tc =
-                    context.get(TracingObservationHandler.TracingContext.class);
+            TracingObservationHandler.TracingContext tc = context.get(TracingObservationHandler.TracingContext.class);
             Span span = tc != null ? tc.getSpan() : null;
             if (span != null) {
                 io.opentelemetry.api.trace.Span otelSpan = OtelSpan.toOtel(span);

@@ -22,7 +22,10 @@ class ViolationCounterTest {
     private static final byte[] KEY = "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8);
 
     private static void endSpan(Telemetry t, String key, String value) {
-        Span span = t.tracer("violations").spanBuilder("op").setAttribute(key, value).startSpan();
+        Span span = t.tracer("violations")
+                .spanBuilder("op")
+                .setAttribute(key, value)
+                .startSpan();
         span.end();
         t.forceFlush(Duration.ofSeconds(5));
     }
@@ -31,7 +34,8 @@ class ViolationCounterTest {
     void spanDropsUseTheRegisteredRuleIdsAndOnlyTheRegisteredDimensions() {
         CollectingReader reader = new CollectingReader();
         CollectingSpanExporter spans = new CollectingSpanExporter();
-        Telemetry t = O11y.init(TestReaders.baseOptions(reader).spanExporter(spans).build());
+        Telemetry t =
+                O11y.init(TestReaders.baseOptions(reader).spanExporter(spans).build());
         try {
             endSpan(t, SECRET, "Bearer x");
             endSpan(t, PII, "10.0.0.1");

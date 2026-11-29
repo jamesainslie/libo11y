@@ -48,7 +48,10 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
      */
     public static O11yRecord start(@Nullable Telemetry telemetry, @Nullable String eventName) {
         O11yRecord rec = new O11yRecord(telemetry, eventName);
-        rec.scope = Context.current().with(RECORD_KEY, rec).makeCurrent();
+        // The record owns the scope: its close() closes it.
+        @SuppressWarnings("MustBeClosedChecker")
+        Scope opened = Context.current().with(RECORD_KEY, rec).makeCurrent();
+        rec.scope = opened;
         return rec;
     }
 
@@ -142,9 +145,11 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
         if (this == NOOP || key == null || key.isEmpty()) {
             return this;
         }
-        attrs.compute(key, (k, v) -> v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte
-                ? ((Number) v).longValue() + delta
-                : delta);
+        attrs.compute(
+                key,
+                (k, v) -> v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte
+                        ? ((Number) v).longValue() + delta
+                        : delta);
         return this;
     }
 
@@ -160,9 +165,11 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
         if (this == NOOP || key == null || key.isEmpty()) {
             return this;
         }
-        attrs.compute(key, (k, v) -> (v instanceof Double || v instanceof Float) && ((Number) v).doubleValue() >= value
-                ? ((Number) v).doubleValue()
-                : value);
+        attrs.compute(
+                key,
+                (k, v) -> (v instanceof Double || v instanceof Float) && ((Number) v).doubleValue() >= value
+                        ? ((Number) v).doubleValue()
+                        : value);
         return this;
     }
 

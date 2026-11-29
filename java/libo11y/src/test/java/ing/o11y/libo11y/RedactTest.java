@@ -99,13 +99,21 @@ class RedactTest {
         assertFalse(out.containsKey("omitted"));
         assertEquals("REDACTED", out.get("byDefault"));
         assertEquals("acme", out.get("plain"));
-        assertEquals(List.of("masked", "confidential", "redacted", "secret", "byDefault", "plain"),
+        assertEquals(
+                List.of("masked", "confidential", "redacted", "secret", "byDefault", "plain"),
                 new ArrayList<>(out.keySet()));
     }
 
-    record Card(String number, @O11yRedact(Mode.REDACT) String cvv, @O11yRedact(Mode.OMIT) String pin, int expiry) {}
+    record Card(
+            String number,
+            @O11yRedact(Mode.REDACT) String cvv,
+            @O11yRedact(Mode.OMIT) String pin,
+            int expiry) {}
 
-    record Payment(@O11yRedact(Mode.MASK) Card card, @O11yRedact(Mode.MASK) Object items, String merchant) {}
+    record Payment(
+            @O11yRedact(Mode.MASK) Card card,
+            @O11yRedact(Mode.MASK) Object items,
+            String merchant) {}
 
     @Test
     void strictestProtectionWinsThroughNesting() {
@@ -126,7 +134,9 @@ class RedactTest {
         assertEquals("XXX", entry.get("key"));
         assertEquals("XXX", entry.get("value"));
         assertEquals("acme", out.get("merchant"));
-        assertFalse(out.toString().contains("4111") || out.toString().contains("123") || out.toString().contains("A-1"));
+        assertFalse(out.toString().contains("4111")
+                || out.toString().contains("123")
+                || out.toString().contains("A-1"));
     }
 
     @Test
@@ -255,15 +265,17 @@ class RedactTest {
     @Test
     void scrubbingKeepsEverySharedPiiTokenVector() throws IOException {
         ObjectMapper mapper = new ObjectMapper();
-        JsonNode root = mapper.readTree(Files.readString(
-                conformanceDir().resolve("vectors").resolve("pii-hash.json"), StandardCharsets.UTF_8));
+        JsonNode root = mapper.readTree(
+                Files.readString(conformanceDir().resolve("vectors").resolve("pii-hash.json"), StandardCharsets.UTF_8));
         byte[] key = HexFormat.of().parseHex(root.get("key_hex").asString());
         int n = 0;
         for (JsonNode c : root.get("cases")) {
             Object val = "bytes".equals(c.get("kind").asString())
                     ? Base64.getDecoder().decode(c.get("value").asString(""))
                     : convert(c.get("value"));
-            assertEquals(c.get("token").asString(), PiiTokenizer.token(key, Redact.scrub(val)),
+            assertEquals(
+                    c.get("token").asString(),
+                    PiiTokenizer.token(key, Redact.scrub(val)),
                     "token mismatch after scrub on " + c.get("name").asString());
             n++;
         }
@@ -312,7 +324,6 @@ class RedactTest {
         throw new IllegalStateException("conformance/ directory not found");
     }
 
-
     /** An exception whose message folds in a field the caller tagged secret, like Go's taggedErr. */
     static final class TaggedException extends RuntimeException {
         private static final long serialVersionUID = 1L;
@@ -346,13 +357,15 @@ class RedactTest {
         }
     }
 
-    record ErrorHolder(Throwable plain, @O11yRedact(Mode.MASK) Throwable masked) {}
+    record ErrorHolder(
+            Throwable plain, @O11yRedact(Mode.MASK) Throwable masked) {}
 
     @Test
     void cleanErrorsRenderTheirTextAndMaskedErrorsTheirMaskedText() {
         IllegalStateException wrapped = new IllegalStateException("db", new IOException("conn refused"));
         assertEquals("java.lang.IllegalStateException: db", Redact.scrub(wrapped));
-        assertEquals("ing.o11y.libo11y.RedactTest$OpaqueDetailException: op: timeout",
+        assertEquals(
+                "ing.o11y.libo11y.RedactTest$OpaqueDetailException: op: timeout",
                 Redact.scrub(new OpaqueDetailException("timeout")));
 
         Map<String, Object> out = asMap(Redact.scrub(new ErrorHolder(wrapped, wrapped)));

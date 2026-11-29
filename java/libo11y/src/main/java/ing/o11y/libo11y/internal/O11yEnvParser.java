@@ -27,6 +27,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntConsumer;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Reads the standard {@code OTEL_*} environment variables, and nothing else.
@@ -79,8 +80,8 @@ public final class O11yEnvParser {
             Map<String, String> headers,
             Duration timeout,
             String compression,
-            TlsConfig tls,
-            AggregationTemporalitySelector temporality) {}
+            @Nullable TlsConfig tls,
+            @Nullable AggregationTemporalitySelector temporality) {}
 
     /**
      * TLS material read from the files the certificate variables name. Each value is PEM text;
@@ -90,7 +91,10 @@ public final class O11yEnvParser {
      * @param clientKey the PKCS#8 client private key for mutual TLS, or {@code null}
      * @param clientCertificate the client certificate chain for mutual TLS, or {@code null}
      */
-    public record TlsConfig(byte[] trustedCertificates, byte[] clientKey, byte[] clientCertificate) {}
+    // Never compared or hashed: it only carries the PEM bytes to the exporter builders.
+    @SuppressWarnings("ArrayRecordComponent")
+    public record TlsConfig(
+            byte @Nullable [] trustedCertificates, byte @Nullable [] clientKey, byte @Nullable [] clientCertificate) {}
 
     /**
      * Batch processor settings from {@code OTEL_BSP_*} or {@code OTEL_BLRP_*}; a {@code null}
@@ -102,7 +106,10 @@ public final class O11yEnvParser {
      * @param maxExportBatchSize the largest batch
      */
     public record BatchConfig(
-            Duration scheduleDelay, Duration exportTimeout, Integer maxQueueSize, Integer maxExportBatchSize) {}
+            @Nullable Duration scheduleDelay,
+            @Nullable Duration exportTimeout,
+            @Nullable Integer maxQueueSize,
+            @Nullable Integer maxExportBatchSize) {}
 
     private static final String DEFAULT_PROTOCOL = "http/protobuf";
     private static final String DEFAULT_HTTP_ENDPOINT = "http://localhost:4318";
@@ -119,7 +126,7 @@ public final class O11yEnvParser {
      * Only the identity variables ({@code OTEL_SERVICE_NAME}, {@code OTEL_RESOURCE_ATTRIBUTES})
      * are parsed here.
      */
-    public static ParsedEnv parse(Map<String, String> envInput) {
+    public static ParsedEnv parse(@Nullable Map<String, String> envInput) {
         if (O11yEnv.isHermetic(envInput)) {
             return new ParsedEnv(true, Map.of());
         }
@@ -301,7 +308,7 @@ public final class O11yEnvParser {
                     "invalid " + key + " " + EndpointSanitizer.sanitize(value) + ": " + why);
         }
 
-        private TlsConfig tls(String signal) {
+        private @Nullable TlsConfig tls(String signal) {
             byte[] trusted = readFile(signal, "CERTIFICATE");
             byte[] key = readFile(signal, "CLIENT_KEY");
             byte[] cert = readFile(signal, "CLIENT_CERTIFICATE");
@@ -318,7 +325,7 @@ public final class O11yEnvParser {
             return new TlsConfig(trusted, key, cert);
         }
 
-        private byte[] readFile(String signal, String suffix) {
+        private byte @Nullable [] readFile(String signal, String suffix) {
             String path = perSignal(signal, suffix).trim();
             if (path.isEmpty()) {
                 return null;
@@ -335,15 +342,18 @@ public final class O11yEnvParser {
         }
 
         private AggregationTemporalitySelector temporality() {
-            String raw = get("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE").trim().toLowerCase(Locale.ROOT);
+            String raw = get("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE")
+                    .trim()
+                    .toLowerCase(Locale.ROOT);
             return switch (raw) {
                 case "", "cumulative" -> AggregationTemporalitySelector.alwaysCumulative();
                 case "delta" -> AggregationTemporalitySelector.deltaPreferred();
                 case "lowmemory" -> AggregationTemporalitySelector.lowMemory();
-                default -> throw new O11yException(
-                        O11yException.ErrorCode.INVALID_OPTION,
-                        "invalid OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: " + raw
-                                + " (supported: cumulative, delta, lowmemory)");
+                default ->
+                    throw new O11yException(
+                            O11yException.ErrorCode.INVALID_OPTION,
+                            "invalid OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: " + raw
+                                    + " (supported: cumulative, delta, lowmemory)");
             };
         }
 
@@ -362,9 +372,10 @@ public final class O11yEnvParser {
                 case "parentbased_always_off" -> Sampler.parentBased(Sampler.alwaysOff());
                 case "traceidratio" -> Sampler.traceIdRatioBased(parseRatio(arg));
                 case "parentbased_traceidratio" -> Sampler.parentBased(Sampler.traceIdRatioBased(parseRatio(arg)));
-                default -> throw new O11yException(
-                        O11yException.ErrorCode.INVALID_OPTION,
-                        "unsupported OTEL_TRACES_SAMPLER: " + samplerName());
+                default ->
+                    throw new O11yException(
+                            O11yException.ErrorCode.INVALID_OPTION,
+                            "unsupported OTEL_TRACES_SAMPLER: " + samplerName());
             };
         }
 
@@ -389,9 +400,9 @@ public final class O11yEnvParser {
                 case "trace_based" -> ExemplarFilterMode.TRACE_BASED;
                 case "always_on" -> ExemplarFilterMode.ALWAYS_ON;
                 case "always_off" -> ExemplarFilterMode.ALWAYS_OFF;
-                default -> throw new O11yException(
-                        O11yException.ErrorCode.INVALID_OPTION,
-                        "invalid OTEL_METRICS_EXEMPLAR_FILTER: " + raw);
+                default ->
+                    throw new O11yException(
+                            O11yException.ErrorCode.INVALID_OPTION, "invalid OTEL_METRICS_EXEMPLAR_FILTER: " + raw);
             };
         }
 
@@ -401,8 +412,8 @@ public final class O11yEnvParser {
         }
 
         /** Returns {@code OTEL_METRIC_EXPORT_TIMEOUT}, or {@code null} for the SDK default. */
-        public Duration metricExportTimeout() {
-            return parseMillis(get("OTEL_METRIC_EXPORT_TIMEOUT"), null);
+        public @Nullable Duration metricExportTimeout() {
+            return parseMillis(get("OTEL_METRIC_EXPORT_TIMEOUT"));
         }
 
         /** Returns the span batch settings {@code OTEL_BSP_*} set. */
@@ -417,8 +428,8 @@ public final class O11yEnvParser {
 
         private BatchConfig batch(String prefix) {
             return new BatchConfig(
-                    parseMillis(get(prefix + "SCHEDULE_DELAY"), null),
-                    parseMillis(get(prefix + "EXPORT_TIMEOUT"), null),
+                    parseMillis(get(prefix + "SCHEDULE_DELAY")),
+                    parseMillis(get(prefix + "EXPORT_TIMEOUT")),
                     parsePositiveInt(get(prefix + "MAX_QUEUE_SIZE")),
                     parsePositiveInt(get(prefix + "MAX_EXPORT_BATCH_SIZE")));
         }
@@ -430,14 +441,19 @@ public final class O11yEnvParser {
          */
         public SpanLimits spanLimits() {
             SpanLimitsBuilder b = SpanLimits.builder();
-            setLimit(limit("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"), b::setMaxNumberOfAttributes);
-            setLimit(limit("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"),
+            setLimit(
+                    limit("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
+                    b::setMaxNumberOfAttributes);
+            setLimit(
+                    limit("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"),
                     b::setMaxAttributeValueLength);
             setLimit(limit("OTEL_SPAN_EVENT_COUNT_LIMIT", null), b::setMaxNumberOfEvents);
             setLimit(limit("OTEL_SPAN_LINK_COUNT_LIMIT", null), b::setMaxNumberOfLinks);
-            setLimit(limit("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
+            setLimit(
+                    limit("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
                     b::setMaxNumberOfAttributesPerEvent);
-            setLimit(limit("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
+            setLimit(
+                    limit("OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
                     b::setMaxNumberOfAttributesPerLink);
             return b.build();
         }
@@ -449,14 +465,16 @@ public final class O11yEnvParser {
          */
         public LogLimits logLimits() {
             LogLimitsBuilder b = LogLimits.builder();
-            setLimit(limit("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
+            setLimit(
+                    limit("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT"),
                     b::setMaxNumberOfAttributes);
-            setLimit(limit("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"),
+            setLimit(
+                    limit("OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"),
                     b::setMaxAttributeValueLength);
             return b.build();
         }
 
-        private Integer limit(String key, String fallbackKey) {
+        private @Nullable Integer limit(String key, @Nullable String fallbackKey) {
             Integer v = parsePositiveInt(get(key));
             if (v == null && fallbackKey != null) {
                 v = parsePositiveInt(get(fallbackKey));
@@ -464,7 +482,7 @@ public final class O11yEnvParser {
             return v;
         }
 
-        private static void setLimit(Integer value, IntConsumer setter) {
+        private static void setLimit(@Nullable Integer value, IntConsumer setter) {
             if (value != null) {
                 setter.accept(value);
             }
@@ -508,7 +526,7 @@ public final class O11yEnvParser {
             return Map.of();
         }
         Map<String, String> out = new LinkedHashMap<>();
-        for (String part : raw.split(",")) {
+        for (String part : raw.split(",", -1)) {
             String trimmed = part.trim();
             int eq = trimmed.indexOf('=');
             if (eq <= 0) {
@@ -566,20 +584,24 @@ public final class O11yEnvParser {
             return r;
         } catch (NumberFormatException ex) {
             throw new O11yException(
-                    O11yException.ErrorCode.INVALID_OPTION,
-                    "invalid OTEL_TRACES_SAMPLER_ARG: " + arg,
-                    ex);
+                    O11yException.ErrorCode.INVALID_OPTION, "invalid OTEL_TRACES_SAMPLER_ARG: " + arg, ex);
         }
     }
 
     /** Parses a positive number of milliseconds; anything else returns {@code fallback}. */
-    private static Duration parseMillis(String raw, Duration fallback) {
+    private static Duration parseMillis(@Nullable String raw, Duration fallback) {
+        Duration d = parseMillis(raw);
+        return d == null ? fallback : d;
+    }
+
+    /** Parses a positive number of milliseconds; anything else returns {@code null}. */
+    private static @Nullable Duration parseMillis(@Nullable String raw) {
         Integer ms = parsePositiveInt(raw);
-        return ms == null ? fallback : Duration.ofMillis(ms);
+        return ms == null ? null : Duration.ofMillis(ms);
     }
 
     /** Parses a positive integer; an unset, malformed or non-positive value returns {@code null}. */
-    private static Integer parsePositiveInt(String raw) {
+    private static @Nullable Integer parsePositiveInt(@Nullable String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
         }

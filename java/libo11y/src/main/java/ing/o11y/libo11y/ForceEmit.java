@@ -29,6 +29,8 @@ public final class ForceEmit {
      *
      * @return the scope to close, in a try-with-resources block
      */
+    // The caller owns the returned scope and closes it, as the Javadoc says.
+    @SuppressWarnings("MustBeClosedChecker")
     public static Scope enable() {
         return withForceEmit(Context.current()).makeCurrent();
     }

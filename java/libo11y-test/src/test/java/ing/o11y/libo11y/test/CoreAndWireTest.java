@@ -12,7 +12,6 @@ import com.sun.net.httpserver.HttpServer;
 import ing.o11y.libo11y.Detached;
 import ing.o11y.libo11y.ForceEmit;
 import ing.o11y.libo11y.O11y;
-import ing.o11y.libo11y.O11yEnv;
 import ing.o11y.libo11y.O11yException;
 import ing.o11y.libo11y.O11yOptions;
 import ing.o11y.libo11y.O11yRecord;
@@ -73,34 +72,43 @@ class CoreAndWireTest {
 
     @Test
     void strictInitWithoutServiceNameFails() {
-        O11yException noSvc = assertThrows(O11yException.class, () -> O11y.init(
-                O11yOptions.builder().environment("production").hermetic().build()));
+        O11yException noSvc = assertThrows(
+                O11yException.class,
+                () -> O11y.init(O11yOptions.builder()
+                        .environment("production")
+                        .hermetic()
+                        .build()));
         assertEquals(O11yException.ErrorCode.NO_SERVICE_NAME, noSvc.code());
     }
 
     @Test
     void strictInitWithoutEnvironmentFails() {
-        O11yException noEnv = assertThrows(O11yException.class, () -> O11y.init(
-                O11yOptions.builder().serviceName("billing").hermetic().build()));
+        O11yException noEnv = assertThrows(
+                O11yException.class,
+                () -> O11y.init(
+                        O11yOptions.builder().serviceName("billing").hermetic().build()));
         assertEquals(O11yException.ErrorCode.NO_ENVIRONMENT, noEnv.code());
     }
 
     @Test
     void strictInitWithUnknownEnvironmentFails() {
-        O11yException badEnv = assertThrows(O11yException.class, () -> O11y.init(
-                O11yOptions.builder().serviceName("billing").environment("mars").hermetic().build()));
+        O11yException badEnv = assertThrows(
+                O11yException.class,
+                () -> O11y.init(O11yOptions.builder()
+                        .serviceName("billing")
+                        .environment("mars")
+                        .hermetic()
+                        .build()));
         assertEquals(O11yException.ErrorCode.INVALID_ENVIRONMENT, badEnv.code());
     }
 
     @Test
     void lenientIdentityStartsAndCountsViolations() {
         // strictIdentity=false allows startup and counts identity_missing violations
-        try (O11yRecorder rec = O11yRecorder.start(b -> b
-                .serviceName("")
-                .environment("")
-                .strictIdentity(false))) {
-            boolean hasViolations = rec.metrics().stream()
-                    .anyMatch(m -> Spec.Metrics.SCHEMA_VIOLATIONS.equals(m.getName()));
+        try (O11yRecorder rec =
+                O11yRecorder.start(b -> b.serviceName("").environment("").strictIdentity(false))) {
+            boolean hasViolations =
+                    rec.metrics().stream().anyMatch(m -> Spec.Metrics.SCHEMA_VIOLATIONS.equals(m.getName()));
             assertTrue(hasViolations);
         }
     }
@@ -128,8 +136,13 @@ class CoreAndWireTest {
     @Test
     void secondSetupFailsWithAlreadySetup() {
         try (Telemetry t = setupCheckout(new java.util.concurrent.CopyOnWriteArrayList<>())) {
-            O11yException dup = assertThrows(O11yException.class, () -> O11y.setup(
-                    O11yOptions.builder().serviceName("checkout").environment("production").hermetic().build()));
+            O11yException dup = assertThrows(
+                    O11yException.class,
+                    () -> O11y.setup(O11yOptions.builder()
+                            .serviceName("checkout")
+                            .environment("production")
+                            .hermetic()
+                            .build()));
             assertEquals(O11yException.ErrorCode.ALREADY_SETUP, dup.code());
         }
     }
@@ -152,8 +165,9 @@ class CoreAndWireTest {
                 throw new IOException("disk full");
             }
         };
-        O11yException rejected = assertThrows(O11yException.class, () -> O11y.setup(
-                O11yOptions.builder()
+        O11yException rejected = assertThrows(
+                O11yException.class,
+                () -> O11y.setup(O11yOptions.builder()
                         .serviceName("checkout")
                         .environment("production")
                         .hermetic()
@@ -182,10 +196,8 @@ class CoreAndWireTest {
             """;
 
     private static O11yRecorder startHashModeWithAppRegistry() {
-        return O11yRecorder.start(b -> b
-                .piiMode(PiiMode.HASH)
-                .piiHashKey(HASH_KEY)
-                .addAppRegistryYaml(APP_REGISTRY_YAML, "inline.yaml"));
+        return O11yRecorder.start(
+                b -> b.piiMode(PiiMode.HASH).piiHashKey(HASH_KEY).addAppRegistryYaml(APP_REGISTRY_YAML, "inline.yaml"));
     }
 
     /**
@@ -194,7 +206,8 @@ class CoreAndWireTest {
      */
     private static void emitAcmeCheckout(O11yRecorder rec, boolean withSecrets) {
         Telemetry t = rec.telemetry();
-        var builder = t.tracer("test").spanBuilder("op")
+        var builder = t.tracer("test")
+                .spanBuilder("op")
                 .setAttribute("acme.customer_email", "alice@example.com")
                 .setAttribute("acme.plan", "pro");
         Map<String, Object> logAttrs = new LinkedHashMap<>();
@@ -288,14 +301,15 @@ class CoreAndWireTest {
     @Test
     void secretAndMaskedRenderRedacted() {
         assertEquals(Redact.REDACTED, Redact.Secret.of("top-secret").toString());
-        assertEquals("XXXXXXXXXXXXXXXXXXX", Redact.Masked.of("4111-1111-1111-4242").toString());
+        assertEquals(
+                "XXXXXXXXXXXXXXXXXXX", Redact.Masked.of("4111-1111-1111-4242").toString());
     }
 
     @Test
     void scrubHonoursRedactAnnotations() {
         @SuppressWarnings("unchecked")
-        Map<String, Object> scrubbed = (Map<String, Object>) Redact.scrub(
-                new Customer("c1", "411111114242", "hunter2", "tok"));
+        Map<String, Object> scrubbed =
+                (Map<String, Object>) Redact.scrub(new Customer("c1", "411111114242", "hunter2", "tok"));
         assertEquals("c1", scrubbed.get("id"));
         assertEquals("XXXXXXXXXXXX", scrubbed.get("cardNumber"));
         assertEquals(Redact.REDACTED, scrubbed.get("password"));
@@ -319,7 +333,11 @@ class CoreAndWireTest {
             warnRec.telemetry().logger().info("suppressed");
             assertEquals(0, warnRec.entries().size());
             try (Scope ignored = ForceEmit.enable()) {
-                warnRec.telemetry().logger().info("audit-line", Map.of(Spec.Attributes.RECORD_CLASS.getKey(), Spec.RecordClass.AUDIT.value()));
+                warnRec.telemetry()
+                        .logger()
+                        .info(
+                                "audit-line",
+                                Map.of(Spec.Attributes.RECORD_CLASS.getKey(), Spec.RecordClass.AUDIT.value()));
             }
             assertEquals(1, warnRec.entries().size());
             assertEquals("audit-line", warnRec.entries().get(0).message());
@@ -341,7 +359,10 @@ class CoreAndWireTest {
                     .set("http.response.status_code", 201L)
                     .set(Spec.Attributes.DURATION, 0.123)
                     .setOutcome(Spec.Outcome.SUCCESS);
-            DoubleHistogram hist = t.meter("checkout").histogramBuilder("checkout.duration").setUnit("s").build();
+            DoubleHistogram hist = t.meter("checkout")
+                    .histogramBuilder("checkout.duration")
+                    .setUnit("s")
+                    .build();
             hist.record(0.123, Attributes.of(AttributeKey.stringKey("region"), "us-east"), Context.current());
         } finally {
             span.end();
@@ -358,7 +379,10 @@ class CoreAndWireTest {
             Map<String, String> procEnv = new HashMap<>();
             try (Scope ignored = Context.current()
                     .with(parent)
-                    .with(Baggage.builder().put("tenant", "t1").put("secret_bag", "nope").build())
+                    .with(Baggage.builder()
+                            .put("tenant", "t1")
+                            .put("secret_bag", "nope")
+                            .build())
                     .makeCurrent()) {
                 Proc.injectEnv(Context.current(), procEnv);
             } finally {
@@ -369,7 +393,9 @@ class CoreAndWireTest {
             assertTrue(procEnv.containsKey("TRACEPARENT"));
             assertFalse(procEnv.containsKey("BAGGAGE"));
             Context extractedProc = Proc.extractEnv(procEnv);
-            assertEquals(parent.getSpanContext().getTraceId(), Span.fromContext(extractedProc).getSpanContext().getTraceId());
+            assertEquals(
+                    parent.getSpanContext().getTraceId(),
+                    Span.fromContext(extractedProc).getSpanContext().getTraceId());
         }
     }
 
@@ -383,7 +409,10 @@ class CoreAndWireTest {
             Detached.Carrier carrier;
             try (Scope ignored = Context.current()
                     .with(parent)
-                    .with(Baggage.builder().put("tenant", "t1").put("secret_bag", "nope").build())
+                    .with(Baggage.builder()
+                            .put("tenant", "t1")
+                            .put("secret_bag", "nope")
+                            .build())
                     .makeCurrent()) {
                 carrier = Detached.capture(t);
             } finally {
@@ -393,13 +422,20 @@ class CoreAndWireTest {
             // Detached unmarshal + linked root span + filtered baggage
             Detached.Carrier restored = Detached.Carrier.unmarshal(carrier.marshal());
             try (Detached.LinkedSpan linked = Detached.startLinked(t, "worker.run", restored)) {
-                assertNotEquals(parent.getSpanContext().getTraceId(), linked.span().getSpanContext().getTraceId());
+                assertNotEquals(
+                        parent.getSpanContext().getTraceId(),
+                        linked.span().getSpanContext().getTraceId());
                 assertEquals("t1", Baggage.current().getEntryValue("tenant"));
                 assertNull(Baggage.current().getEntryValue("secret_bag"));
             }
-            SpanData workerSpan = rec.spans().stream().filter(s -> "worker.run".equals(s.getName())).findFirst().orElseThrow();
+            SpanData workerSpan = rec.spans().stream()
+                    .filter(s -> "worker.run".equals(s.getName()))
+                    .findFirst()
+                    .orElseThrow();
             assertEquals(1, workerSpan.getLinks().size());
-            assertEquals(parent.getSpanContext().getTraceId(), workerSpan.getLinks().get(0).getSpanContext().getTraceId());
+            assertEquals(
+                    parent.getSpanContext().getTraceId(),
+                    workerSpan.getLinks().get(0).getSpanContext().getTraceId());
         }
     }
 
@@ -430,8 +466,10 @@ class CoreAndWireTest {
 
     @Test
     void sqlSanitizerReplacesLiteralsAndStripsComments() {
-        assertEquals("SELECT * FROM users WHERE email = ? AND age > ?  ",
-                SqlSanitizer.sanitize("postgresql", "SELECT * FROM users WHERE email = 'a@b.com' AND age > 42 -- secret"));
+        assertEquals(
+                "SELECT * FROM users WHERE email = ? AND age > ?  ",
+                SqlSanitizer.sanitize(
+                        "postgresql", "SELECT * FROM users WHERE email = 'a@b.com' AND age > 42 -- secret"));
     }
 
     @Test
@@ -466,7 +504,8 @@ class CoreAndWireTest {
                 .filter(s -> "SELECT orders".equals(s.getName()))
                 .findFirst()
                 .orElseThrow();
-        assertEquals("SELECT id FROM orders WHERE customer = ?",
+        assertEquals(
+                "SELECT id FROM orders WHERE customer = ?",
                 dbSpan.getAttributes().get(AttributeKey.stringKey("db.query.text")));
     }
 
@@ -475,6 +514,8 @@ class CoreAndWireTest {
         Telemetry t = rec.telemetry();
         // O11yHttpClient injects W3C headers and strips credentials from url.full
         AtomicReference<String> receivedTraceparent = new AtomicReference<>();
+        // An IPv4 literal needs no lookup, and the target URL names the same address.
+        @SuppressWarnings("AddressSelection")
         HttpServer echo = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         echo.createContext("/ping", ex -> {
             receivedTraceparent.set(ex.getRequestHeaders().getFirst("traceparent"));
@@ -487,10 +528,10 @@ class CoreAndWireTest {
         echo.start();
         try {
             O11yHttpClient client = new O11yHttpClient(HttpClient.newHttpClient(), t, uri -> true, "echo-svc");
-            URI target = URI.create("http://user:pass@127.0.0.1:" + echo.getAddress().getPort() + "/ping?token=xyz");
-            HttpResponse<String> resp = client.send(
-                    HttpRequest.newBuilder(target).GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
+            URI target =
+                    URI.create("http://user:pass@127.0.0.1:" + echo.getAddress().getPort() + "/ping?token=xyz");
+            HttpResponse<String> resp =
+                    client.send(HttpRequest.newBuilder(target).GET().build(), HttpResponse.BodyHandlers.ofString());
             assertEquals(200, resp.statusCode());
             assertNotNull(receivedTraceparent.get());
             SpanData httpSpan = rec.spans().stream()
@@ -538,13 +579,17 @@ class CoreAndWireTest {
             assertFalse(receiver.requestsForPath("/v1/metrics").isEmpty(), "expected OTLP /v1/metrics");
             assertFalse(receiver.requestsForPath("/v1/logs").isEmpty(), "expected OTLP /v1/logs");
             assertTrue(receiver.requestsForPath("/v1/traces").get(0).body().length > 0);
-            assertEquals(List.of("test-token"), receiver.requestsForPath("/v1/traces").get(0).headers().get("X-api-key"));
+            assertEquals(
+                    List.of("test-token"),
+                    receiver.requestsForPath("/v1/traces").get(0).headers().get("X-api-key"));
 
             // The payloads decode to the telemetry emitted above.
             assertEquals(List.of(), receiver.decodeFailures());
-            assertEquals(sp.getSpanContext().getTraceId(),
+            assertEquals(
+                    sp.getSpanContext().getTraceId(),
                     OtlpHttpReceiver.hex(receiver.span("wire.op").orElseThrow().getTraceId()));
-            assertTrue(receiver.logRecords().stream().anyMatch(lr -> "wire log".equals(lr.getBody().getStringValue())));
+            assertTrue(receiver.logRecords().stream()
+                    .anyMatch(lr -> "wire log".equals(lr.getBody().getStringValue())));
             assertEquals(1, receiver.metricPoints("wire.count").size());
         }
     }
@@ -563,18 +608,14 @@ class CoreAndWireTest {
                     return null;
                 });
         Connection conn = (Connection) Proxy.newProxyInstance(
-                Connection.class.getClassLoader(),
-                new Class<?>[] {Connection.class},
-                (proxy, method, args) -> {
+                Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (proxy, method, args) -> {
                     if ("prepareStatement".equals(method.getName())) {
                         return ps;
                     }
                     return null;
                 });
         return (DataSource) Proxy.newProxyInstance(
-                DataSource.class.getClassLoader(),
-                new Class<?>[] {DataSource.class},
-                (proxy, method, args) -> {
+                DataSource.class.getClassLoader(), new Class<?>[] {DataSource.class}, (proxy, method, args) -> {
                     if ("getConnection".equals(method.getName())) {
                         return conn;
                     }

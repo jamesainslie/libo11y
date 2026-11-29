@@ -5,11 +5,11 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.UUID;
+import org.jspecify.annotations.Nullable;
 
 /** Deterministic UUIDv5 service.instance.id derivation matching conformance/vectors/instance-id.json. */
 public final class InstanceId {
-    private static final byte[] NAMESPACE_BYTES =
-            HexFormat.of().parseHex("4d63009a8d0f11eeaad74c796ed8e320");
+    private static final byte[] NAMESPACE_BYTES = HexFormat.of().parseHex("4d63009a8d0f11eeaad74c796ed8e320");
 
     private InstanceId() {}
 
@@ -34,7 +34,8 @@ public final class InstanceId {
         }
     }
 
-    public static String derive(String podUid, String podName, String k8sNamespace) {
+    public static @Nullable String derive(
+            @Nullable String podUid, @Nullable String podName, @Nullable String k8sNamespace) {
         if (podUid != null && !podUid.isEmpty()) {
             return uuidV5(podUid);
         }

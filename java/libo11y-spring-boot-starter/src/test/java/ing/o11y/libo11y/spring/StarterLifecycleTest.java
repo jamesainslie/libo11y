@@ -36,7 +36,8 @@ import org.springframework.context.annotation.Configuration;
 
 class StarterLifecycleTest {
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(O11yAutoConfiguration.class, O11yObservationAutoConfiguration.class))
+            .withConfiguration(
+                    AutoConfigurations.of(O11yAutoConfiguration.class, O11yObservationAutoConfiguration.class))
             .withPropertyValues(
                     "spring.application.name=lifecycle-api",
                     "libo11y.environment=test",
@@ -66,7 +67,8 @@ class StarterLifecycleTest {
 
     private static int libo11yAppenders() {
         int count = 0;
-        for (Iterator<Appender<ch.qos.logback.classic.spi.ILoggingEvent>> it = root().iteratorForAppenders(); it.hasNext();) {
+        for (Iterator<Appender<ch.qos.logback.classic.spi.ILoggingEvent>> it = root().iteratorForAppenders();
+                it.hasNext(); ) {
             if (it.next() instanceof O11yLogbackAppender) {
                 count++;
             }
@@ -105,7 +107,8 @@ class StarterLifecycleTest {
             Capture capture = first.getBean(Capture.class);
             capture.entries.clear();
             LoggerFactory.getLogger("lifecycle.check").info("still routed");
-            assertTrue(capture.entries.stream().anyMatch(e -> "still routed".equals(e.message())),
+            assertTrue(
+                    capture.entries.stream().anyMatch(e -> "still routed".equals(e.message())),
                     "the first context must still receive SLF4J logs: " + capture.entries);
         });
         assertEquals(before, libo11yAppenders());
@@ -128,10 +131,15 @@ class StarterLifecycleTest {
 
     @Test
     void consoleCanBeTurnedBackOn() {
-        runner.withUserConfiguration(Capture.class).withPropertyValues("libo11y.console-enabled=true").run(context -> {
-            context.getBean(Telemetry.class).logger().info("console check", Map.of());
-            assertTrue(context.getBean(Capture.class).console.toString(StandardCharsets.UTF_8).contains("console check"));
-        });
+        runner.withUserConfiguration(Capture.class)
+                .withPropertyValues("libo11y.console-enabled=true")
+                .run(context -> {
+                    context.getBean(Telemetry.class).logger().info("console check", Map.of());
+                    assertTrue(context.getBean(Capture.class)
+                            .console
+                            .toString(StandardCharsets.UTF_8)
+                            .contains("console check"));
+                });
     }
 
     @Test
@@ -140,7 +148,9 @@ class StarterLifecycleTest {
                 .withPropertyValues("libo11y.install-logback-appender=false")
                 .run(context -> {
                     context.getBean(Telemetry.class).logger().info("console check", Map.of());
-                    assertTrue(context.getBean(Capture.class).console.toString(StandardCharsets.UTF_8)
+                    assertTrue(context.getBean(Capture.class)
+                            .console
+                            .toString(StandardCharsets.UTF_8)
                             .contains("console check"));
                 });
     }
@@ -178,13 +188,23 @@ class StarterLifecycleTest {
                     io.micrometer.observation.ObservationRegistry registry =
                             context.getBean(io.micrometer.observation.ObservationRegistry.class);
                     io.micrometer.observation.Observation.createNotStarted("orders.lookup", registry)
-                            .observe(() -> { });
+                            .observe(() -> {});
                     Capture capture = context.getBean(Capture.class);
-                    assertEquals(1, capture.entries.stream()
-                            .filter(e -> "orders.lookup".equals(e.eventName())).count(), capture.entries.toString());
-                    assertEquals(1, context.getBean(io.micrometer.core.instrument.MeterRegistry.class)
-                            .get("orders.lookup").timer().count());
-                    assertTrue(io.micrometer.observation.Observation.createNotStarted("audit.write", registry).isNoop(),
+                    assertEquals(
+                            1,
+                            capture.entries.stream()
+                                    .filter(e -> "orders.lookup".equals(e.eventName()))
+                                    .count(),
+                            capture.entries.toString());
+                    assertEquals(
+                            1,
+                            context.getBean(io.micrometer.core.instrument.MeterRegistry.class)
+                                    .get("orders.lookup")
+                                    .timer()
+                                    .count());
+                    assertTrue(
+                            io.micrometer.observation.Observation.createNotStarted("audit.write", registry)
+                                    .isNoop(),
                             "ObservationPredicate beans must apply to the fallback registry");
                 });
     }
@@ -192,8 +212,8 @@ class StarterLifecycleTest {
     @Test
     void configurationMetadataDescribesEveryProperty() throws IOException {
         String json;
-        try (InputStream in = getClass().getClassLoader()
-                .getResourceAsStream("META-INF/spring-configuration-metadata.json")) {
+        try (InputStream in =
+                getClass().getClassLoader().getResourceAsStream("META-INF/spring-configuration-metadata.json")) {
             assertNotNull(in, "spring-configuration-metadata.json must be generated");
             json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }

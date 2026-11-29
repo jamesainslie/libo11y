@@ -66,7 +66,7 @@ public class O11yProperties {
     private boolean installLogbackAppender = true;
 
     /**
-     * Whether libo11y writes its own JSON log lines to standard output. Defaults to off when the
+     * Whether libo11y writes its own JSON log lines to standard error. Defaults to off when the
      * Logback appender is installed, since Boot's console appender already prints each line, and
      * to on otherwise.
      */
@@ -89,6 +89,7 @@ public class O11yProperties {
 
     /** Whether an observation outside any wide record is emitted as a standalone event. */
     private boolean emitObservationEvents = false;
+
     private final Http http = new Http();
     private final Jdbc jdbc = new Jdbc();
 
@@ -543,8 +544,8 @@ public class O11yProperties {
          * patterns matched against the decoded path within the application (without the context
          * path). Malformed patterns fail startup.
          */
-        private List<String> ignorePaths = new ArrayList<>(List.of(
-                "/actuator/health", "/actuator/health/*", "/healthz", "/readyz"));
+        private List<String> ignorePaths =
+                new ArrayList<>(List.of("/actuator/health", "/actuator/health/*", "/healthz", "/readyz"));
 
         /** Creates the properties at their defaults. */
         public Http() {}

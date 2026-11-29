@@ -70,12 +70,15 @@ class OtlpHttpReceiverTest {
     }
 
     private static KeyValue kv(String key, String value) {
-        return KeyValue.newBuilder().setKey(key).setValue(AnyValue.newBuilder().setStringValue(value)).build();
+        return KeyValue.newBuilder()
+                .setKey(key)
+                .setValue(AnyValue.newBuilder().setStringValue(value))
+                .build();
     }
 
     private int post(String path, String contentType, byte[] body, boolean gzip) throws Exception {
-        HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(receiver.endpoint() + path))
-                .header("Content-Type", contentType);
+        HttpRequest.Builder req =
+                HttpRequest.newBuilder(URI.create(receiver.endpoint() + path)).header("Content-Type", contentType);
         if (gzip) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
@@ -84,8 +87,10 @@ class OtlpHttpReceiverTest {
             body = out.toByteArray();
             req.header("Content-Encoding", "gzip");
         }
-        return http.send(req.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(),
-                HttpResponse.BodyHandlers.discarding()).statusCode();
+        return http.send(
+                        req.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(),
+                        HttpResponse.BodyHandlers.discarding())
+                .statusCode();
     }
 
     private int postProtobuf(String path, byte[] body) throws Exception {
@@ -114,24 +119,40 @@ class OtlpHttpReceiverTest {
     }
 
     private static Span span(String name) {
-        return Span.newBuilder().setName(name).setTraceId(TRACE_ID).setSpanId(SPAN_ID).build();
+        return Span.newBuilder()
+                .setName(name)
+                .setTraceId(TRACE_ID)
+                .setSpanId(SPAN_ID)
+                .build();
     }
 
     @Test
     void decodesPlainAndGzipProtobuf() throws Exception {
-        assertEquals(200, postProtobuf(OtlpHttpReceiver.TRACES_PATH, traces(span("plain")).toByteArray()));
-        assertEquals(200, post(OtlpHttpReceiver.TRACES_PATH, "application/x-protobuf",
-                traces(span("zipped")).toByteArray(), true));
-        assertEquals(List.of("plain", "zipped"), receiver.spans().stream().map(Span::getName).toList());
+        assertEquals(
+                200,
+                postProtobuf(OtlpHttpReceiver.TRACES_PATH, traces(span("plain")).toByteArray()));
+        assertEquals(
+                200,
+                post(
+                        OtlpHttpReceiver.TRACES_PATH,
+                        "application/x-protobuf",
+                        traces(span("zipped")).toByteArray(),
+                        true));
+        assertEquals(
+                List.of("plain", "zipped"),
+                receiver.spans().stream().map(Span::getName).toList());
         assertEquals(2, receiver.traceRequests().size());
         assertEquals(List.of(), receiver.decodeFailures());
-        assertEquals("b7ad6b7169203331", OtlpHttpReceiver.hex(receiver.span("zipped").orElseThrow().getSpanId()));
+        assertEquals(
+                "b7ad6b7169203331",
+                OtlpHttpReceiver.hex(receiver.span("zipped").orElseThrow().getSpanId()));
     }
 
     @Test
     void otlpJsonIsAnsweredWith415AndFailsEveryAssertion() throws Exception {
-        assertEquals(415, post(OtlpHttpReceiver.LOGS_PATH, "application/json",
-                "{}".getBytes(StandardCharsets.UTF_8), false));
+        assertEquals(
+                415,
+                post(OtlpHttpReceiver.LOGS_PATH, "application/json", "{}".getBytes(StandardCharsets.UTF_8), false));
         assertEquals(1, receiver.decodeFailures().size());
         assertEquals(1, receiver.requestsForPath(OtlpHttpReceiver.LOGS_PATH).size());
         AssertionError err = assertThrows(AssertionError.class, () -> receiver.assertNoAttributeKey("any"));
@@ -141,7 +162,8 @@ class OtlpHttpReceiverTest {
     @Test
     void malformedProtobufIsAnsweredWith400() throws Exception {
         assertEquals(400, postProtobuf(OtlpHttpReceiver.METRICS_PATH, new byte[] {0x0a, (byte) 0xff}));
-        assertEquals(OtlpHttpReceiver.METRICS_PATH, receiver.decodeFailures().get(0).path());
+        assertEquals(
+                OtlpHttpReceiver.METRICS_PATH, receiver.decodeFailures().get(0).path());
         assertEquals(List.of(), receiver.metricRequests());
     }
 
@@ -153,32 +175,67 @@ class OtlpHttpReceiverTest {
 
     @Test
     void metricPointsCoverEveryMetricType() throws Exception {
-        Exemplar ex = Exemplar.newBuilder().setTraceId(TRACE_ID).setSpanId(SPAN_ID).setAsDouble(1).build();
-        postProtobuf(OtlpHttpReceiver.METRICS_PATH, metrics(
-                Metric.newBuilder().setName("g").setGauge(Gauge.newBuilder()
-                        .addDataPoints(NumberDataPoint.newBuilder().addExemplars(ex))).build(),
-                Metric.newBuilder().setName("s").setSum(Sum.newBuilder()
-                        .addDataPoints(NumberDataPoint.newBuilder().addExemplars(ex))).build(),
-                Metric.newBuilder().setName("h").setHistogram(Histogram.newBuilder()
-                        .addDataPoints(HistogramDataPoint.newBuilder().addExemplars(ex))).build(),
-                Metric.newBuilder().setName("e").setExponentialHistogram(ExponentialHistogram.newBuilder()
-                        .addDataPoints(ExponentialHistogramDataPoint.newBuilder().addExemplars(ex))).build(),
-                Metric.newBuilder().setName("q").setSummary(Summary.newBuilder()
-                        .addDataPoints(SummaryDataPoint.newBuilder().addAttributes(kv("k", "v")))).build())
-                .toByteArray());
+        Exemplar ex = Exemplar.newBuilder()
+                .setTraceId(TRACE_ID)
+                .setSpanId(SPAN_ID)
+                .setAsDouble(1)
+                .build();
+        postProtobuf(
+                OtlpHttpReceiver.METRICS_PATH,
+                metrics(
+                                Metric.newBuilder()
+                                        .setName("g")
+                                        .setGauge(Gauge.newBuilder()
+                                                .addDataPoints(NumberDataPoint.newBuilder()
+                                                        .addExemplars(ex)))
+                                        .build(),
+                                Metric.newBuilder()
+                                        .setName("s")
+                                        .setSum(Sum.newBuilder()
+                                                .addDataPoints(NumberDataPoint.newBuilder()
+                                                        .addExemplars(ex)))
+                                        .build(),
+                                Metric.newBuilder()
+                                        .setName("h")
+                                        .setHistogram(Histogram.newBuilder()
+                                                .addDataPoints(HistogramDataPoint.newBuilder()
+                                                        .addExemplars(ex)))
+                                        .build(),
+                                Metric.newBuilder()
+                                        .setName("e")
+                                        .setExponentialHistogram(ExponentialHistogram.newBuilder()
+                                                .addDataPoints(ExponentialHistogramDataPoint.newBuilder()
+                                                        .addExemplars(ex)))
+                                        .build(),
+                                Metric.newBuilder()
+                                        .setName("q")
+                                        .setSummary(Summary.newBuilder()
+                                                .addDataPoints(SummaryDataPoint.newBuilder()
+                                                        .addAttributes(kv("k", "v"))))
+                                        .build())
+                        .toByteArray());
         List<OtlpHttpReceiver.MetricPoint> points = receiver.metricPoints();
-        assertEquals(List.of("g", "s", "h", "e", "q"), points.stream().map(OtlpHttpReceiver.MetricPoint::metricName).toList());
+        assertEquals(
+                List.of("g", "s", "h", "e", "q"),
+                points.stream().map(OtlpHttpReceiver.MetricPoint::metricName).toList());
         assertEquals(4, points.stream().filter(p -> p.exemplars().size() == 1).count());
-        assertEquals("v", OtlpHttpReceiver.attribute(receiver.metricPoints("q").get(0).attributes(), "k").orElseThrow());
+        assertEquals(
+                "v",
+                OtlpHttpReceiver.attribute(receiver.metricPoints("q").get(0).attributes(), "k")
+                        .orElseThrow());
     }
 
     @Test
     void assertNoAttributeKeyFindsANestedKeyOnALogRecord() throws Exception {
-        KeyValue grouped = KeyValue.newBuilder().setKey("http")
-                .setValue(AnyValue.newBuilder().setKvlistValue(KeyValueList.newBuilder()
-                        .addValues(kv("request.header.authorization", "Bearer x"))))
+        KeyValue grouped = KeyValue.newBuilder()
+                .setKey("http")
+                .setValue(AnyValue.newBuilder()
+                        .setKvlistValue(
+                                KeyValueList.newBuilder().addValues(kv("request.header.authorization", "Bearer x"))))
                 .build();
-        postProtobuf(OtlpHttpReceiver.LOGS_PATH, logs(LogRecord.newBuilder().addAttributes(grouped).build()).toByteArray());
+        postProtobuf(
+                OtlpHttpReceiver.LOGS_PATH,
+                logs(LogRecord.newBuilder().addAttributes(grouped).build()).toByteArray());
         AssertionError err = assertThrows(AssertionError.class, () -> receiver.assertNoAttributeKey(SECRET_KEY));
         assertTrue(err.getMessage().contains("log record: " + SECRET_KEY + "=Bearer x"), err.getMessage());
         assertDoesNotThrow(() -> receiver.assertNoAttributeKey("http.request.method"));
@@ -186,10 +243,18 @@ class OtlpHttpReceiverTest {
 
     @Test
     void assertNoAttributeKeyFindsAnExemplarAttribute() throws Exception {
-        Exemplar ex = Exemplar.newBuilder().addFilteredAttributes(kv(SECRET_KEY, "Bearer x")).build();
-        postProtobuf(OtlpHttpReceiver.METRICS_PATH, metrics(Metric.newBuilder().setName("m")
-                .setHistogram(Histogram.newBuilder().addDataPoints(HistogramDataPoint.newBuilder().addExemplars(ex)))
-                .build()).toByteArray());
+        Exemplar ex = Exemplar.newBuilder()
+                .addFilteredAttributes(kv(SECRET_KEY, "Bearer x"))
+                .build();
+        postProtobuf(
+                OtlpHttpReceiver.METRICS_PATH,
+                metrics(Metric.newBuilder()
+                                .setName("m")
+                                .setHistogram(Histogram.newBuilder()
+                                        .addDataPoints(
+                                                HistogramDataPoint.newBuilder().addExemplars(ex)))
+                                .build())
+                        .toByteArray());
         AssertionError err = assertThrows(AssertionError.class, () -> receiver.assertNoAttributeKey(SECRET_KEY));
         assertTrue(err.getMessage().contains("metric m exemplar"), err.getMessage());
     }
@@ -198,7 +263,10 @@ class OtlpHttpReceiverTest {
     void assertNoAttributeKeyFindsSpanEventAndLinkAttributes() throws Exception {
         Span s = span("op").toBuilder()
                 .addEvents(Span.Event.newBuilder().setName("retry").addAttributes(kv(SECRET_KEY, "a")))
-                .addLinks(Span.Link.newBuilder().setTraceId(TRACE_ID).setSpanId(SPAN_ID).addAttributes(kv(SECRET_KEY, "b")))
+                .addLinks(Span.Link.newBuilder()
+                        .setTraceId(TRACE_ID)
+                        .setSpanId(SPAN_ID)
+                        .addAttributes(kv(SECRET_KEY, "b")))
                 .build();
         postProtobuf(OtlpHttpReceiver.TRACES_PATH, traces(s).toByteArray());
         AssertionError err = assertThrows(AssertionError.class, () -> receiver.assertNoAttributeKey(SECRET_KEY));
@@ -208,13 +276,19 @@ class OtlpHttpReceiverTest {
 
     @Test
     void assertNoAttributeValueFindsArrayElementsBodiesAndNames() throws Exception {
-        KeyValue list = KeyValue.newBuilder().setKey("tags").setValue(AnyValue.newBuilder()
-                .setArrayValue(ArrayValue.newBuilder().addValues(AnyValue.newBuilder().setStringValue("x-leak-x"))))
+        KeyValue list = KeyValue.newBuilder()
+                .setKey("tags")
+                .setValue(AnyValue.newBuilder()
+                        .setArrayValue(ArrayValue.newBuilder()
+                                .addValues(AnyValue.newBuilder().setStringValue("x-leak-x"))))
                 .build();
-        postProtobuf(OtlpHttpReceiver.LOGS_PATH, logs(LogRecord.newBuilder()
-                .setBody(AnyValue.newBuilder().setStringValue("body leak"))
-                .addAttributes(list)
-                .build()).toByteArray());
+        postProtobuf(
+                OtlpHttpReceiver.LOGS_PATH,
+                logs(LogRecord.newBuilder()
+                                .setBody(AnyValue.newBuilder().setStringValue("body leak"))
+                                .addAttributes(list)
+                                .build())
+                        .toByteArray());
         postProtobuf(OtlpHttpReceiver.TRACES_PATH, traces(span("leak span")).toByteArray());
         AssertionError err = assertThrows(AssertionError.class, () -> receiver.assertNoAttributeValue("leak"));
         assertTrue(err.getMessage().contains("log record: tags"), err.getMessage());
@@ -226,24 +300,36 @@ class OtlpHttpReceiverTest {
     @Test
     void assertLogsCorrelatedPassesWhenALogCarriesAnExportedSpansIds() throws Exception {
         postProtobuf(OtlpHttpReceiver.TRACES_PATH, traces(span("op")).toByteArray());
-        postProtobuf(OtlpHttpReceiver.LOGS_PATH, logs(
-                LogRecord.newBuilder().setTraceId(TRACE_ID).setSpanId(SPAN_ID).build(),
-                LogRecord.newBuilder().build()).toByteArray());
+        postProtobuf(
+                OtlpHttpReceiver.LOGS_PATH,
+                logs(
+                                LogRecord.newBuilder()
+                                        .setTraceId(TRACE_ID)
+                                        .setSpanId(SPAN_ID)
+                                        .build(),
+                                LogRecord.newBuilder().build())
+                        .toByteArray());
         assertDoesNotThrow(receiver::assertLogsCorrelated);
     }
 
     @Test
     void assertLogsCorrelatedFailsOnAnUnknownSpan() throws Exception {
         postProtobuf(OtlpHttpReceiver.TRACES_PATH, traces(span("op")).toByteArray());
-        postProtobuf(OtlpHttpReceiver.LOGS_PATH, logs(LogRecord.newBuilder()
-                .setTraceId(TRACE_ID).setSpanId(id("0000000000000001")).build()).toByteArray());
+        postProtobuf(
+                OtlpHttpReceiver.LOGS_PATH,
+                logs(LogRecord.newBuilder()
+                                .setTraceId(TRACE_ID)
+                                .setSpanId(id("0000000000000001"))
+                                .build())
+                        .toByteArray());
         AssertionError err = assertThrows(AssertionError.class, receiver::assertLogsCorrelated);
         assertTrue(err.getMessage().contains("which no exported span has"), err.getMessage());
     }
 
     @Test
     void assertLogsCorrelatedFailsWhenNoLogCarriesATraceId() throws Exception {
-        postProtobuf(OtlpHttpReceiver.LOGS_PATH, logs(LogRecord.newBuilder().build()).toByteArray());
+        postProtobuf(
+                OtlpHttpReceiver.LOGS_PATH, logs(LogRecord.newBuilder().build()).toByteArray());
         AssertionError err = assertThrows(AssertionError.class, receiver::assertLogsCorrelated);
         assertTrue(err.getMessage().contains("no exported log record carries a trace ID"), err.getMessage());
     }

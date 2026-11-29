@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Consumer;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The checks behind {@link O11yRecorder#assertConforms()}, in the order the Go reference
@@ -48,7 +49,8 @@ final class ConformanceChecks {
     /** Reports the schema URL and every required tier-0 attribute missing or empty on the resource. */
     static void checkResource(Resource resource, List<String> problems) {
         if (!Spec.SCHEMA_URL.equals(resource.getSchemaUrl())) {
-            problems.add("resource schema URL is " + quote(resource.getSchemaUrl()) + ", want " + quote(Spec.SCHEMA_URL));
+            problems.add(
+                    "resource schema URL is " + quote(resource.getSchemaUrl()) + ", want " + quote(Spec.SCHEMA_URL));
         }
         Attributes attrs = resource.getAttributes();
         for (String key : SpecTables.REQUIRED_TIER0) {
@@ -84,7 +86,8 @@ final class ConformanceChecks {
                 String signal = lp.getAttributes().get(SIGNAL_KEY);
                 if (SECRET_ATTRIBUTE_RULE.equals(rule)) {
                     secretsBySignal.merge(signal == null ? "" : signal, lp.getValue(), Long::sum);
-                } else if (rule != null && rule.startsWith(IDENTITY_RULE_PREFIX)
+                } else if (rule != null
+                        && rule.startsWith(IDENTITY_RULE_PREFIX)
                         && Spec.Signal.RESOURCE.value().equals(signal)) {
                     identityRules.merge(rule, lp.getValue(), Long::sum);
                 }
@@ -92,19 +95,25 @@ final class ConformanceChecks {
         }
         secretsBySignal.forEach((signal, n) -> {
             if (Spec.Signal.RESOURCE.value().equals(signal)) {
-                problems.add(String.format(Locale.ROOT,
+                problems.add(String.format(
+                        Locale.ROOT,
                         "options passed to O11yRecorder.start put a secret-classified attribute on the resource "
-                                + "(%d redaction(s) counted); it was redacted, but secrets must never be emitted", n));
+                                + "(%d redaction(s) counted); it was redacted, but secrets must never be emitted",
+                        n));
             } else {
-                problems.add(String.format(Locale.ROOT,
+                problems.add(String.format(
+                        Locale.ROOT,
                         "the code under test emitted secret-classified attributes on %s "
                                 + "(%d redaction(s) counted); they were redacted, but secrets must never be emitted",
-                        signal, n));
+                        signal,
+                        n));
             }
         });
-        identityRules.keySet().forEach(rule -> problems.add(
-                "resource identity rule " + rule + " is not met; strictIdentity(false) let startup continue, "
-                        + "but the service identity does not conform"));
+        identityRules
+                .keySet()
+                .forEach(rule -> problems.add(
+                        "resource identity rule " + rule + " is not met; strictIdentity(false) let startup continue, "
+                                + "but the service identity does not conform"));
     }
 
     /**
@@ -122,8 +131,8 @@ final class ConformanceChecks {
             lr.getAttributes().forEach((k, v) -> keys.add(k.getKey()));
             for (String key : keys) {
                 if (isSecret(policy, key)) {
-                    problems.add("log record " + quote(body) + " carries secret-classified attribute "
-                            + quote(key) + " in the clear");
+                    problems.add("log record " + quote(body) + " carries secret-classified attribute " + quote(key)
+                            + " in the clear");
                 }
             }
             String eventName = lr.getEventName();
@@ -231,8 +240,8 @@ final class ConformanceChecks {
     }
 
     /** Visits the dotted key of every leaf under a nested structured-log attribute map. */
-    private static void walkKeys(String prefix, Map<?, ?> map, IdentityHashMap<Object, Boolean> seen,
-            Consumer<String> visit) {
+    private static void walkKeys(
+            String prefix, Map<?, ?> map, IdentityHashMap<Object, Boolean> seen, Consumer<String> visit) {
         if (seen.put(map, Boolean.TRUE) != null) {
             return;
         }
@@ -246,7 +255,7 @@ final class ConformanceChecks {
         }
     }
 
-    private static String quote(String s) {
+    private static String quote(@Nullable String s) {
         return "\"" + s + "\"";
     }
 }

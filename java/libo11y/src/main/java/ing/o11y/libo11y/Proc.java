@@ -128,8 +128,10 @@ public final class Proc {
      */
     public static Map<String, String> injectFrame(Telemetry telemetry, @Nullable Context context) {
         Map<String, String> frame = new LinkedHashMap<>();
-        telemetry.propagators().getTextMapPropagator().inject(
-                context == null ? Context.current() : context, frame, FRAME_SETTER);
+        telemetry
+                .propagators()
+                .getTextMapPropagator()
+                .inject(context == null ? Context.current() : context, frame, FRAME_SETTER);
         return Collections.unmodifiableMap(frame);
     }
 

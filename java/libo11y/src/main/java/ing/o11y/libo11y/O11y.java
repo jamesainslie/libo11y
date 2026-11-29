@@ -53,7 +53,6 @@ import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.metrics.SdkMeterProviderBuilder;
 import io.opentelemetry.sdk.metrics.View;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
-import io.opentelemetry.sdk.metrics.export.MetricReader;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReaderBuilder;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
@@ -72,6 +71,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -164,10 +164,10 @@ public final class O11y {
     /** Runs the startup canary before any global is installed, so a rejecting sink fails setup cleanly. */
     private static void runCanary(Telemetry telemetry) {
         try {
-            telemetry.logger().emitStartupCanary(
-                    Context.current(),
-                    Spec.Events.TELEMETRY_CONFIGURED,
-                    telemetry.effectiveConfig());
+            telemetry
+                    .logger()
+                    .emitStartupCanary(
+                            Context.current(), Spec.Events.TELEMETRY_CONFIGURED, telemetry.effectiveConfig());
         } catch (O11yException ex) {
             if (ex.code() == O11yException.ErrorCode.CANARY_REJECTED) {
                 throw ex;
@@ -341,6 +341,8 @@ public final class O11y {
             return part;
         }
 
+        // Identity on purpose: the part handed over is that very object.
+        @SuppressWarnings("ReferenceEquality")
         void handOver(Object part) {
             parts.removeIf(p -> p.part() == part);
         }
@@ -353,7 +355,8 @@ public final class O11y {
         void abandon(Throwable primary) {
             for (Part p : parts) {
                 try {
-                    p.stop().get();
+                    // Abandon stops without waiting, so the result is not read.
+                    CompletableResultCode unused = p.stop().get();
                 } catch (RuntimeException ex) {
                     primary.addSuppressed(ex);
                 }
@@ -380,6 +383,11 @@ public final class O11y {
      * @param otlp the OTLP settings when {@code exporters} lists {@code otlp}
      */
     private record Plan(String reported, List<String> exporters, O11yEnvParser.@Nullable SignalConfig otlp) {
+        /** The OTLP settings, which resolve always sets when the plan lists the otlp exporter. */
+        O11yEnvParser.SignalConfig requireOtlp() {
+            return Objects.requireNonNull(otlp, "a plan listing the otlp exporter has its settings");
+        }
+
         static final Plan NONE = new Plan(O11yEnvParser.NONE, List.of(), null);
         static final Plan INJECTED = new Plan("injected", List.of(), null);
 
@@ -410,7 +418,8 @@ public final class O11y {
         }
     }
 
-    private static Telemetry assemble(O11yOptions options, Owned owned, @Nullable Consumer<Telemetry> onShutdownComplete) {
+    private static Telemetry assemble(
+            O11yOptions options, Owned owned, @Nullable Consumer<Telemetry> onShutdownComplete) {
         O11yEnvParser.ParsedEnv env = O11yEnvParser.parse(options.env());
         boolean disabled = env.sdkDisabled();
 
@@ -421,11 +430,10 @@ public final class O11y {
                 if (src instanceof O11yOptions.AppRegistryFile f) {
                     compiledRegs.add(AppRegistryValidator.loadFile(f.path()));
                 } else if (src instanceof O11yOptions.AppRegistryYaml y) {
-                    compiledRegs.add(AppRegistryValidator.compile(
-                            AppRegistryValidator.parse(y.yaml()), y.source()));
+                    compiledRegs.add(AppRegistryValidator.compile(AppRegistryValidator.parse(y.yaml()), y.source()));
                 } else if (src instanceof O11yOptions.AppRegistryBytes b) {
-                    compiledRegs.add(AppRegistryValidator.compile(
-                            AppRegistryValidator.parseBytes(b.yaml()), b.source()));
+                    compiledRegs.add(
+                            AppRegistryValidator.compile(AppRegistryValidator.parseBytes(b.yaml()), b.source()));
                 }
             } catch (AppRegistryValidator.AppRegistryParseException
                     | AppRegistryValidator.AppRegistryValidationException
@@ -444,21 +452,26 @@ public final class O11y {
         ResourceComposer.ComposedResource composed = ResourceComposer.compose(options, env, policy);
 
         // 4. Propagators wrapped with BaggageEgressPropagator; the propagators option beats OTEL_PROPAGATORS
-        List<TextMapPropagator> baseProps = options.propagators() != null
-                ? options.propagators()
-                : envPropagators(env.propagators());
+        List<TextMapPropagator> baseProps =
+                options.propagators() != null ? options.propagators() : envPropagators(env.propagators());
         TextMapPropagator composite = TextMapPropagator.composite(baseProps);
         TextMapPropagator wrappedPropagator = new BaggageEgressPropagator(composite, options.baggageEgressAllow());
         ContextPropagators propagators = ContextPropagators.create(wrappedPropagator);
 
         // 5. Resolve and validate every remaining setting before anything starts. A code option
         // means the variable it overrides is never parsed.
-        Plan traces = Plan.resolve(disabled,
-                options.spanExporter() != null || !options.spanProcessors().isEmpty(), env, O11yEnvParser.TRACES);
+        Plan traces = Plan.resolve(
+                disabled,
+                options.spanExporter() != null || !options.spanProcessors().isEmpty(),
+                env,
+                O11yEnvParser.TRACES);
         Plan metrics = Plan.resolve(disabled, options.metricReader() != null, env, O11yEnvParser.METRICS);
-        Plan logs = Plan.resolve(disabled,
-                options.logRecordExporter() != null || !options.logRecordProcessors().isEmpty(),
-                env, O11yEnvParser.LOGS);
+        Plan logs = Plan.resolve(
+                disabled,
+                options.logRecordExporter() != null
+                        || !options.logRecordProcessors().isEmpty(),
+                env,
+                O11yEnvParser.LOGS);
         Sampler sampler;
         if (disabled) {
             sampler = Sampler.alwaysOff();
@@ -476,18 +489,18 @@ public final class O11y {
 
         // 7. Traces pipeline
         ExportFailures spanFailures = new ExportFailures(Spec.Signal.TRACES);
-        SdkTracerProviderBuilder tracerBuilder = SdkTracerProvider.builder()
-                .setResource(composed.resource())
-                .setSampler(sampler);
+        SdkTracerProviderBuilder tracerBuilder =
+                SdkTracerProvider.builder().setResource(composed.resource()).setSampler(sampler);
         List<Object> tracePartsHanded = new ArrayList<>();
         if (!disabled) {
             tracerBuilder.setSpanLimits(env.spanLimits());
             SpanExporter spanExporter = options.spanExporter() != null ? options.spanExporter() : envSpanExporter;
             if (spanExporter != null) {
                 BatchSpanProcessor batch = spanBatch(
-                        BatchSpanProcessor.builder(spanFailures.observe(
-                                new PolicyBridges.PolicySpanExporter(spanExporter, policy))),
-                        env.spanBatch()).build();
+                                BatchSpanProcessor.builder(spanFailures.observe(
+                                        new PolicyBridges.PolicySpanExporter(spanExporter, policy))),
+                                env.spanBatch())
+                        .build();
                 owned.own(Spec.Signal.TRACES, batch, batch::shutdown);
                 owned.handOver(spanExporter);
                 tracerBuilder.addSpanProcessor(batch);
@@ -512,17 +525,15 @@ public final class O11y {
             case ALWAYS_ON -> ExemplarFilter.alwaysOn();
             case ALWAYS_OFF -> ExemplarFilter.alwaysOff();
         };
-        SdkMeterProviderBuilder meterBuilder = SdkMeterProvider.builder()
-                .setResource(composed.resource())
-                .setExemplarFilter(otelExemplarFilter);
-        for (Map.Entry<String, List<Double>> bucketEntry : options.histogramBuckets().entrySet()) {
+        SdkMeterProviderBuilder meterBuilder =
+                SdkMeterProvider.builder().setResource(composed.resource()).setExemplarFilter(otelExemplarFilter);
+        for (Map.Entry<String, List<Double>> bucketEntry :
+                options.histogramBuckets().entrySet()) {
             @SuppressWarnings("deprecation")
             Aggregation bucketAgg = Aggregation.explicitBucketHistogram(bucketEntry.getValue());
             meterBuilder.registerView(
                     InstrumentSelector.builder().setName(bucketEntry.getKey()).build(),
-                    View.builder()
-                            .setAggregation(bucketAgg)
-                            .build());
+                    View.builder().setAggregation(bucketAgg).build());
         }
         // Views see measurements the policy meter already classified, so every stream a view
         // produces, its exemplars included, carries no attribute the policy removes.
@@ -557,14 +568,15 @@ public final class O11y {
         // Attach the o11y.schema.violations counter, then count what composing the resource
         // found before the counter existed: classified resource attributes and, under lenient
         // identity, each unmet identity rule.
-        LongCounter violationCounter = sdkMeterProvider.get("libo11y")
+        LongCounter violationCounter = sdkMeterProvider
+                .get("libo11y")
                 .counterBuilder(Spec.Metrics.SCHEMA_VIOLATIONS)
                 .setDescription("Telemetry records that violated the libo11y specification.")
                 .setUnit("{violation}")
                 .build();
         policy.attachViolationCounter(violationCounter);
-        composed.classificationViolations().forEach((rule, n) ->
-                policy.recordViolations(Spec.Signal.RESOURCE, rule, n));
+        composed.classificationViolations()
+                .forEach((rule, n) -> policy.recordViolations(Spec.Signal.RESOURCE, rule, n));
         for (String rule : composed.identityViolations()) {
             policy.recordViolations(Spec.Signal.RESOURCE, rule, 1L);
         }
@@ -582,8 +594,7 @@ public final class O11y {
 
         // 9. Logs pipeline
         ExportFailures logFailures = new ExportFailures(Spec.Signal.LOGS);
-        SdkLoggerProviderBuilder loggerBuilder = SdkLoggerProvider.builder()
-                .setResource(composed.resource());
+        SdkLoggerProviderBuilder loggerBuilder = SdkLoggerProvider.builder().setResource(composed.resource());
         List<Object> logPartsHanded = new ArrayList<>();
         UnaryOperator<Context> classifiedMark = UnaryOperator.identity();
         if (!disabled) {
@@ -591,20 +602,20 @@ public final class O11y {
             loggerBuilder.setLogLimits(() -> limits);
             // One policy processor in front of every log processor, so a record is classified once.
             List<LogRecordProcessor> logProcessors = new ArrayList<>();
-            LogRecordExporter logExporter = options.logRecordExporter() != null
-                    ? options.logRecordExporter()
-                    : envLogExporter;
+            LogRecordExporter logExporter =
+                    options.logRecordExporter() != null ? options.logRecordExporter() : envLogExporter;
             if (logExporter != null) {
                 BatchLogRecordProcessor batch = logBatch(
-                        BatchLogRecordProcessor.builder(logFailures.observe(logExporter)), env.logBatch()).build();
+                                BatchLogRecordProcessor.builder(logFailures.observe(logExporter)), env.logBatch())
+                        .build();
                 owned.own(Spec.Signal.LOGS, batch, batch::shutdown);
                 owned.handOver(logExporter);
                 logProcessors.add(batch);
             }
             logProcessors.addAll(options.logRecordProcessors());
             if (!logProcessors.isEmpty()) {
-                PolicyBridges.PolicyLogRecordProcessor policyProcessor = new PolicyBridges.PolicyLogRecordProcessor(
-                        policy, LogRecordProcessor.composite(logProcessors));
+                PolicyBridges.PolicyLogRecordProcessor policyProcessor =
+                        new PolicyBridges.PolicyLogRecordProcessor(policy, LogRecordProcessor.composite(logProcessors));
                 classifiedMark = policyProcessor.classifiedMark();
                 loggerBuilder.addLogRecordProcessor(policyProcessor);
             }
@@ -627,8 +638,8 @@ public final class O11y {
                 classifiedMark);
 
         String samplerName = options.sampler() != null ? options.sampler().getDescription() : env.samplerName();
-        Map<String, Object> effectiveConfig = effectiveConfig(
-                options, env, composed, baseProps, traces, metrics, logs, samplerName, disabled);
+        Map<String, Object> effectiveConfig =
+                effectiveConfig(options, env, composed, baseProps, traces, metrics, logs, samplerName, disabled);
 
         // The handle owns the providers and the runtime metrics from here on.
         owned.handOverAll(Arrays.asList(tracerProvider, sdkMeterProvider, sdkLoggerProvider, jvmMetrics));
@@ -662,13 +673,14 @@ public final class O11y {
         }
         List<TextMapPropagator> out = new ArrayList<>(names.size());
         for (String name : names) {
-            out.add(switch (name) {
-                case "tracecontext" -> W3CTraceContextPropagator.getInstance();
-                case "baggage" -> W3CBaggagePropagator.getInstance();
-                case "b3" -> B3Propagator.injectingSingleHeader();
-                case "b3multi" -> B3Propagator.injectingMultiHeaders();
-                default -> throw new IllegalStateException("unvalidated propagator " + name);
-            });
+            out.add(
+                    switch (name) {
+                        case "tracecontext" -> W3CTraceContextPropagator.getInstance();
+                        case "baggage" -> W3CBaggagePropagator.getInstance();
+                        case "b3" -> B3Propagator.injectingSingleHeader();
+                        case "b3multi" -> B3Propagator.injectingMultiHeaders();
+                        default -> throw new IllegalStateException("unvalidated propagator " + name);
+                    });
         }
         return List.copyOf(out);
     }
@@ -689,7 +701,8 @@ public final class O11y {
         return b;
     }
 
-    private static BatchLogRecordProcessorBuilder logBatch(BatchLogRecordProcessorBuilder b, O11yEnvParser.BatchConfig c) {
+    private static BatchLogRecordProcessorBuilder logBatch(
+            BatchLogRecordProcessorBuilder b, O11yEnvParser.BatchConfig c) {
         if (c.scheduleDelay() != null) {
             b.setScheduleDelay(c.scheduleDelay());
         }
@@ -801,18 +814,18 @@ public final class O11y {
             throw ex;
         } catch (RuntimeException ex) {
             throw new O11yException(
-                    O11yException.ErrorCode.EXPORTER,
-                    "building the " + signal + " exporter: " + ex.getMessage(),
-                    ex);
+                    O11yException.ErrorCode.EXPORTER, "building the " + signal + " exporter: " + ex.getMessage(), ex);
         }
     }
 
-    private static SpanExporter buildSpanExporter(Plan plan, Owned owned) {
+    private static @Nullable SpanExporter buildSpanExporter(Plan plan, Owned owned) {
         List<SpanExporter> built = new ArrayList<>();
         for (String name : plan.exporters()) {
-            SpanExporter e = exporter(Spec.Signal.TRACES, () -> O11yEnvParser.OTLP.equals(name)
-                    ? otlpSpanExporter(plan.otlp())
-                    : LoggingSpanExporter.create());
+            SpanExporter e = exporter(
+                    Spec.Signal.TRACES,
+                    () -> O11yEnvParser.OTLP.equals(name)
+                            ? otlpSpanExporter(plan.requireOtlp())
+                            : LoggingSpanExporter.create());
             built.add(owned.own(Spec.Signal.TRACES, e, e::shutdown));
         }
         if (built.size() <= 1) {
@@ -827,20 +840,24 @@ public final class O11y {
     private static List<MetricExporter> buildMetricExporters(Plan plan, Owned owned) {
         List<MetricExporter> built = new ArrayList<>();
         for (String name : plan.exporters()) {
-            MetricExporter e = exporter(Spec.Signal.METRICS, () -> O11yEnvParser.OTLP.equals(name)
-                    ? otlpMetricExporter(plan.otlp())
-                    : LoggingMetricExporter.create());
+            MetricExporter e = exporter(
+                    Spec.Signal.METRICS,
+                    () -> O11yEnvParser.OTLP.equals(name)
+                            ? otlpMetricExporter(plan.requireOtlp())
+                            : LoggingMetricExporter.create());
             built.add(owned.own(Spec.Signal.METRICS, e, e::shutdown));
         }
         return built;
     }
 
-    private static LogRecordExporter buildLogExporter(Plan plan, Owned owned) {
+    private static @Nullable LogRecordExporter buildLogExporter(Plan plan, Owned owned) {
         List<LogRecordExporter> built = new ArrayList<>();
         for (String name : plan.exporters()) {
-            LogRecordExporter e = exporter(Spec.Signal.LOGS, () -> O11yEnvParser.OTLP.equals(name)
-                    ? otlpLogExporter(plan.otlp())
-                    : SystemOutLogRecordExporter.create());
+            LogRecordExporter e = exporter(
+                    Spec.Signal.LOGS,
+                    () -> O11yEnvParser.OTLP.equals(name)
+                            ? otlpLogExporter(plan.requireOtlp())
+                            : SystemOutLogRecordExporter.create());
             built.add(owned.own(Spec.Signal.LOGS, e, e::shutdown));
         }
         if (built.size() <= 1) {
@@ -881,41 +898,77 @@ public final class O11y {
     private static SpanExporter otlpSpanExporter(O11yEnvParser.SignalConfig cfg) {
         if ("grpc".equals(cfg.protocol())) {
             OtlpGrpcSpanExporterBuilder b = OtlpGrpcSpanExporter.builder();
-            applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                    b::setTrustedCertificates, b::setClientTls);
+            applyOtlp(
+                    cfg,
+                    b::setEndpoint,
+                    b::setTimeout,
+                    b::addHeader,
+                    b::setCompression,
+                    b::setTrustedCertificates,
+                    b::setClientTls);
             return b.build();
         }
         OtlpHttpSpanExporterBuilder b = OtlpHttpSpanExporter.builder();
-        applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                b::setTrustedCertificates, b::setClientTls);
+        applyOtlp(
+                cfg,
+                b::setEndpoint,
+                b::setTimeout,
+                b::addHeader,
+                b::setCompression,
+                b::setTrustedCertificates,
+                b::setClientTls);
         return b.build();
     }
 
     private static MetricExporter otlpMetricExporter(O11yEnvParser.SignalConfig cfg) {
         if ("grpc".equals(cfg.protocol())) {
-            OtlpGrpcMetricExporterBuilder b = OtlpGrpcMetricExporter.builder()
-                    .setAggregationTemporalitySelector(cfg.temporality());
-            applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                    b::setTrustedCertificates, b::setClientTls);
+            OtlpGrpcMetricExporterBuilder b =
+                    OtlpGrpcMetricExporter.builder().setAggregationTemporalitySelector(cfg.temporality());
+            applyOtlp(
+                    cfg,
+                    b::setEndpoint,
+                    b::setTimeout,
+                    b::addHeader,
+                    b::setCompression,
+                    b::setTrustedCertificates,
+                    b::setClientTls);
             return b.build();
         }
-        OtlpHttpMetricExporterBuilder b = OtlpHttpMetricExporter.builder()
-                .setAggregationTemporalitySelector(cfg.temporality());
-        applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                b::setTrustedCertificates, b::setClientTls);
+        OtlpHttpMetricExporterBuilder b =
+                OtlpHttpMetricExporter.builder().setAggregationTemporalitySelector(cfg.temporality());
+        applyOtlp(
+                cfg,
+                b::setEndpoint,
+                b::setTimeout,
+                b::addHeader,
+                b::setCompression,
+                b::setTrustedCertificates,
+                b::setClientTls);
         return b.build();
     }
 
     private static LogRecordExporter otlpLogExporter(O11yEnvParser.SignalConfig cfg) {
         if ("grpc".equals(cfg.protocol())) {
             OtlpGrpcLogRecordExporterBuilder b = OtlpGrpcLogRecordExporter.builder();
-            applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                    b::setTrustedCertificates, b::setClientTls);
+            applyOtlp(
+                    cfg,
+                    b::setEndpoint,
+                    b::setTimeout,
+                    b::addHeader,
+                    b::setCompression,
+                    b::setTrustedCertificates,
+                    b::setClientTls);
             return b.build();
         }
         OtlpHttpLogRecordExporterBuilder b = OtlpHttpLogRecordExporter.builder();
-        applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                b::setTrustedCertificates, b::setClientTls);
+        applyOtlp(
+                cfg,
+                b::setEndpoint,
+                b::setTimeout,
+                b::addHeader,
+                b::setCompression,
+                b::setTrustedCertificates,
+                b::setClientTls);
         return b.build();
     }
 }

@@ -26,74 +26,197 @@ class SqlSanitizerTest {
     /** Go {@code TestSanitize}. */
     static Stream<Arguments> sanitize() {
         return Stream.of(
-                arguments("strings and numbers", "SELECT * FROM users WHERE email = 'a@example.com' AND age > 30", "SELECT * FROM users WHERE email = ? AND age > ?", Dialect.STANDARD),
-                arguments("doubled quote and exponent", "INSERT INTO t (a, b) VALUES ('it''s', 3.5e-2)", "INSERT INTO t (a, b) VALUES (?, ?)", Dialect.STANDARD),
-                arguments("quoted identifiers and placeholders kept", "SELECT \"Name\" FROM \"Users\" WHERE id = $1 AND x = ?", "SELECT \"Name\" FROM \"Users\" WHERE id = $1 AND x = ?", Dialect.STANDARD),
-                arguments("mysql double quotes are strings", "SELECT * FROM t WHERE a = \"secret\" AND b = 'x\\'y'", "SELECT * FROM t WHERE a = ? AND b = ?", Dialect.MYSQL),
+                arguments(
+                        "strings and numbers",
+                        "SELECT * FROM users WHERE email = 'a@example.com' AND age > 30",
+                        "SELECT * FROM users WHERE email = ? AND age > ?",
+                        Dialect.STANDARD),
+                arguments(
+                        "doubled quote and exponent",
+                        "INSERT INTO t (a, b) VALUES ('it''s', 3.5e-2)",
+                        "INSERT INTO t (a, b) VALUES (?, ?)",
+                        Dialect.STANDARD),
+                arguments(
+                        "quoted identifiers and placeholders kept",
+                        "SELECT \"Name\" FROM \"Users\" WHERE id = $1 AND x = ?",
+                        "SELECT \"Name\" FROM \"Users\" WHERE id = $1 AND x = ?",
+                        Dialect.STANDARD),
+                arguments(
+                        "mysql double quotes are strings",
+                        "SELECT * FROM t WHERE a = \"secret\" AND b = 'x\\'y'",
+                        "SELECT * FROM t WHERE a = ? AND b = ?",
+                        Dialect.MYSQL),
                 arguments("mysql backticks kept", "SELECT `order` FROM `t`", "SELECT `order` FROM `t`", Dialect.MYSQL),
-                arguments("comments removed", "SELECT 1 -- token=abc\nFROM t /* pw */", "SELECT ?  \nFROM t  ", Dialect.STANDARD),
+                arguments(
+                        "comments removed",
+                        "SELECT 1 -- token=abc\nFROM t /* pw */",
+                        "SELECT ?  \nFROM t  ",
+                        Dialect.STANDARD),
                 arguments("mysql hash comment", "SELECT 1 # pw\nFROM t", "SELECT ?  \nFROM t", Dialect.MYSQL),
-                arguments("dollar quoting", "SELECT $tag$ secret $tag$, $$x$$, $2", "SELECT ?, ?, $2", Dialect.STANDARD),
-                arguments("hex and leading dot", "SELECT 0xFF, .5, t1.c2 FROM t1", "SELECT ?, ?, t1.c2 FROM t1", Dialect.STANDARD),
+                arguments(
+                        "dollar quoting", "SELECT $tag$ secret $tag$, $$x$$, $2", "SELECT ?, ?, $2", Dialect.STANDARD),
+                arguments(
+                        "hex and leading dot",
+                        "SELECT 0xFF, .5, t1.c2 FROM t1",
+                        "SELECT ?, ?, t1.c2 FROM t1",
+                        Dialect.STANDARD),
                 arguments("unterminated string", "SELECT 'abc", "SELECT ?", Dialect.STANDARD),
                 arguments("unterminated comment", "SELECT a /* secret", "SELECT a  ", Dialect.STANDARD),
-                arguments("named placeholders kept, colon digits are numbers", "SELECT * FROM t WHERE id = :1 AND name = :name AND p = @p1", "SELECT * FROM t WHERE id = :? AND name = :name AND p = @p1", Dialect.STANDARD),
-                arguments("array slices and times", "SELECT data[1:5], data[:5] FROM t WHERE a = 12:34", "SELECT data[?:?], data[:?] FROM t WHERE a = ?:?", Dialect.STANDARD),
-                arguments("mysql colon digits are numbers", "SELECT * FROM t WHERE a = 12:34 AND b = :5", "SELECT * FROM t WHERE a = ?:? AND b = :?", Dialect.MYSQL),
-                arguments("sqlite colon digits are parameters", "SELECT * FROM t WHERE b = :5", "SELECT * FROM t WHERE b = :5", Dialect.SQLITE),
+                arguments(
+                        "named placeholders kept, colon digits are numbers",
+                        "SELECT * FROM t WHERE id = :1 AND name = :name AND p = @p1",
+                        "SELECT * FROM t WHERE id = :? AND name = :name AND p = @p1",
+                        Dialect.STANDARD),
+                arguments(
+                        "array slices and times",
+                        "SELECT data[1:5], data[:5] FROM t WHERE a = 12:34",
+                        "SELECT data[?:?], data[:?] FROM t WHERE a = ?:?",
+                        Dialect.STANDARD),
+                arguments(
+                        "mysql colon digits are numbers",
+                        "SELECT * FROM t WHERE a = 12:34 AND b = :5",
+                        "SELECT * FROM t WHERE a = ?:? AND b = :?",
+                        Dialect.MYSQL),
+                arguments(
+                        "sqlite colon digits are parameters",
+                        "SELECT * FROM t WHERE b = :5",
+                        "SELECT * FROM t WHERE b = :5",
+                        Dialect.SQLITE),
                 arguments("standard backslash is literal", "SELECT 'C:\\' FROM t", "SELECT ? FROM t", Dialect.STANDARD),
-                arguments("unicode identifier", "SELECT * FROM caf\u00e9 WHERE x = '\u00e9'", "SELECT * FROM caf\u00e9 WHERE x = ?", Dialect.STANDARD)
-        );
+                arguments(
+                        "unicode identifier",
+                        "SELECT * FROM caf\u00e9 WHERE x = '\u00e9'",
+                        "SELECT * FROM caf\u00e9 WHERE x = ?",
+                        Dialect.STANDARD));
     }
 
     /** Go {@code TestSanitizeEdgeCases}. */
     static Stream<Arguments> sanitizeEdgeCases() {
         return Stream.of(
-                arguments("escape string with backslash quote", "SELECT E'it\\'s secret', e'a\\\\' FROM t", "SELECT ?, ? FROM t", Dialect.STANDARD),
-                arguments("escape string with doubled quote", "SELECT E'it''s secret' FROM t", "SELECT ? FROM t", Dialect.STANDARD),
+                arguments(
+                        "escape string with backslash quote",
+                        "SELECT E'it\\'s secret', e'a\\\\' FROM t",
+                        "SELECT ?, ? FROM t",
+                        Dialect.STANDARD),
+                arguments(
+                        "escape string with doubled quote",
+                        "SELECT E'it''s secret' FROM t",
+                        "SELECT ? FROM t",
+                        Dialect.STANDARD),
                 arguments("unterminated escape string", "SELECT E'secret\\'", "SELECT ?", Dialect.STANDARD),
                 arguments("e prefix only escapes in standard", "SELECT e'a\\'b'", "SELECT e?", Dialect.MYSQL),
-                arguments("nested block comment", "SELECT a /* x /* y */ secret */ FROM t", "SELECT a   FROM t", Dialect.STANDARD),
-                arguments("unterminated nested comment", "SELECT a /* x /* y */ secret", "SELECT a  ", Dialect.STANDARD),
-                arguments("mysql comments do not nest", "SELECT a /* x /* y */ FROM t", "SELECT a   FROM t", Dialect.MYSQL),
+                arguments(
+                        "nested block comment",
+                        "SELECT a /* x /* y */ secret */ FROM t",
+                        "SELECT a   FROM t",
+                        Dialect.STANDARD),
+                arguments(
+                        "unterminated nested comment", "SELECT a /* x /* y */ secret", "SELECT a  ", Dialect.STANDARD),
+                arguments(
+                        "mysql comments do not nest",
+                        "SELECT a /* x /* y */ FROM t",
+                        "SELECT a   FROM t",
+                        Dialect.MYSQL),
                 arguments("line comment at end", "SELECT a -- secret", "SELECT a  ", Dialect.STANDARD),
-                arguments("numeric forms", "SELECT 1_000_000, 0b1010, 0o17, 0x1F_FF, 1.5e+10, 12abc, 1., 1e5", "SELECT ?, ?, ?, ?, ?, ?, ?, ?", Dialect.STANDARD),
-                arguments("negative number", "SELECT * FROM t WHERE a = -5", "SELECT * FROM t WHERE a = -?", Dialect.STANDARD),
+                arguments(
+                        "numeric forms",
+                        "SELECT 1_000_000, 0b1010, 0o17, 0x1F_FF, 1.5e+10, 12abc, 1., 1e5",
+                        "SELECT ?, ?, ?, ?, ?, ?, ?, ?",
+                        Dialect.STANDARD),
+                arguments(
+                        "negative number",
+                        "SELECT * FROM t WHERE a = -5",
+                        "SELECT * FROM t WHERE a = -?",
+                        Dialect.STANDARD),
                 arguments("casts kept", "SELECT '1'::int, $1::text", "SELECT ?::int, $1::text", Dialect.STANDARD),
                 arguments("unterminated quoted identifier", "SELECT \"abc 'secret'", "SELECT ?", Dialect.STANDARD),
                 arguments("unterminated backtick identifier", "SELECT `abc 'secret'", "SELECT ?", Dialect.MYSQL),
-                arguments("mysql escaped double quote", "SELECT \"a\\\"secret\" FROM t", "SELECT ? FROM t", Dialect.MYSQL),
+                arguments(
+                        "mysql escaped double quote",
+                        "SELECT \"a\\\"secret\" FROM t",
+                        "SELECT ? FROM t",
+                        Dialect.MYSQL),
                 arguments("mysql doubled quote", "SELECT 'it''s secret' FROM t", "SELECT ? FROM t", Dialect.MYSQL),
                 arguments("mysql trailing backslash", "SELECT 'abc\\", "SELECT ?", Dialect.MYSQL),
                 arguments("unterminated dollar quote", "SELECT $$secret", "SELECT ?", Dialect.STANDARD),
-                arguments("dollar tags must match", "SELECT $a$ x $b$ secret $a$ FROM t", "SELECT ? FROM t", Dialect.STANDARD),
-                arguments("string prefixes", "SELECT X'FF', B'01', N'abc', _utf8mb4'abc'", "SELECT X?, B?, N?, _utf8mb4?", Dialect.MYSQL),
-                arguments("comment markers inside strings", "SELECT '-- x', '/* y', $$ */ $$ FROM t", "SELECT ?, ?, ? FROM t", Dialect.STANDARD),
+                arguments(
+                        "dollar tags must match",
+                        "SELECT $a$ x $b$ secret $a$ FROM t",
+                        "SELECT ? FROM t",
+                        Dialect.STANDARD),
+                arguments(
+                        "string prefixes",
+                        "SELECT X'FF', B'01', N'abc', _utf8mb4'abc'",
+                        "SELECT X?, B?, N?, _utf8mb4?",
+                        Dialect.MYSQL),
+                arguments(
+                        "comment markers inside strings",
+                        "SELECT '-- x', '/* y', $$ */ $$ FROM t",
+                        "SELECT ?, ?, ? FROM t",
+                        Dialect.STANDARD),
                 arguments("empty", "", "", Dialect.STANDARD),
-                arguments("dollar inside identifier", "SELECT a$b$, 'q', $b$ SECRET $b$", "SELECT a$b$, ?, ?", Dialect.STANDARD),
-                arguments("mysql has no dollar quoting", "SELECT a$t$b, 'x $t$ SECRET'", "SELECT a$t$b, ?", Dialect.MYSQL),
-                arguments("mysql dollar starts identifier", "SELECT $$x$$ FROM t", "SELECT $$x$$ FROM t", Dialect.MYSQL),
+                arguments(
+                        "dollar inside identifier",
+                        "SELECT a$b$, 'q', $b$ SECRET $b$",
+                        "SELECT a$b$, ?, ?",
+                        Dialect.STANDARD),
+                arguments(
+                        "mysql has no dollar quoting",
+                        "SELECT a$t$b, 'x $t$ SECRET'",
+                        "SELECT a$t$b, ?",
+                        Dialect.MYSQL),
+                arguments(
+                        "mysql dollar starts identifier", "SELECT $$x$$ FROM t", "SELECT $$x$$ FROM t", Dialect.MYSQL),
                 arguments("number before dollar quote", "SELECT 1$t$ SECRET $t$", "SELECT ??", Dialect.STANDARD),
                 arguments("number before escape string", "SELECT 1E'\\'SECRET'", "SELECT ??", Dialect.STANDARD),
                 arguments("hex digit e before string", "SELECT 0x1E'C:\\', 'SECRET'", "SELECT ??, ?", Dialect.STANDARD),
-                arguments("backtick is an operator in standard", "SELECT a ` 'SECRET' ` b", "SELECT a ` ? ` b", Dialect.STANDARD),
+                arguments(
+                        "backtick is an operator in standard",
+                        "SELECT a ` 'SECRET' ` b",
+                        "SELECT a ` ? ` b",
+                        Dialect.STANDARD),
                 arguments("hash is an operator in standard", "SELECT a # 'SECRET'", "SELECT a # ?", Dialect.STANDARD),
-                arguments("nested comment ends after inner close", "SELECT /* /* */ ' */ 'SECRET'", "SELECT   ?", Dialect.STANDARD),
+                arguments(
+                        "nested comment ends after inner close",
+                        "SELECT /* /* */ ' */ 'SECRET'",
+                        "SELECT   ?",
+                        Dialect.STANDARD),
                 arguments("mysql double minus before string", "SELECT a--'x\nSECRET'", "SELECT a--?", Dialect.MYSQL),
-                arguments("mysql double minus tab comment", "SELECT a --\tx\nFROM t", "SELECT a  \nFROM t", Dialect.MYSQL),
+                arguments(
+                        "mysql double minus tab comment",
+                        "SELECT a --\tx\nFROM t",
+                        "SELECT a  \nFROM t",
+                        Dialect.MYSQL),
                 arguments("mysql double minus at end", "SELECT a --", "SELECT a  ", Dialect.MYSQL),
-                arguments("mysql versioned comment", "SELECT /*!50000 'a*/SECRET' */ 1", "SELECT   ?   ?", Dialect.MYSQL),
-                arguments("mariadb versioned comment", "SELECT /*M!100100 'a*/SECRET' */ 1", "SELECT   ?   ?", Dialect.MYSQL),
-                arguments("mysql hint is a comment", "SELECT /*+ BKA(t) */ a FROM t", "SELECT   a FROM t", Dialect.MYSQL),
+                arguments(
+                        "mysql versioned comment", "SELECT /*!50000 'a*/SECRET' */ 1", "SELECT   ?   ?", Dialect.MYSQL),
+                arguments(
+                        "mariadb versioned comment",
+                        "SELECT /*M!100100 'a*/SECRET' */ 1",
+                        "SELECT   ?   ?",
+                        Dialect.MYSQL),
+                arguments(
+                        "mysql hint is a comment", "SELECT /*+ BKA(t) */ a FROM t", "SELECT   a FROM t", Dialect.MYSQL),
                 arguments("sqlite comments do not nest", "SELECT /* /* */ 'x */ SECRET'", "SELECT   ?", Dialect.SQLITE),
-                arguments("sqlite bracket identifier", "SELECT [O'Brien] FROM t WHERE a = 'SECRET'", "SELECT [O'Brien] FROM t WHERE a = ?", Dialect.SQLITE),
+                arguments(
+                        "sqlite bracket identifier",
+                        "SELECT [O'Brien] FROM t WHERE a = 'SECRET'",
+                        "SELECT [O'Brien] FROM t WHERE a = ?",
+                        Dialect.SQLITE),
                 arguments("sqlite unterminated bracket", "SELECT [abc 'SECRET'", "SELECT ?", Dialect.SQLITE),
                 arguments("sqlite has no escape strings", "SELECT e'C:\\', 'SECRET'", "SELECT e?, ?", Dialect.SQLITE),
-                arguments("sqlite double quotes may be strings", "SELECT * FROM t WHERE name = \"bob\"", "SELECT * FROM t WHERE name = ?", Dialect.SQLITE),
+                arguments(
+                        "sqlite double quotes may be strings",
+                        "SELECT * FROM t WHERE name = \"bob\"",
+                        "SELECT * FROM t WHERE name = ?",
+                        Dialect.SQLITE),
                 arguments("sqlite backticks kept", "SELECT `order` FROM t", "SELECT `order` FROM t", Dialect.SQLITE),
-                arguments("sqlite parameters", "SELECT $p$, 'a $p$ SECRET', ?1, :a, @b, #c, $d::e, $f(SECRET)", "SELECT $p$, ?, ?1, :a, @b, #c, $d::e, ?", Dialect.SQLITE),
-                arguments("sqlite numbers", "SELECT 1_000, 0x1F, .5e3", "SELECT ?, ?, ?", Dialect.SQLITE)
-        );
+                arguments(
+                        "sqlite parameters",
+                        "SELECT $p$, 'a $p$ SECRET', ?1, :a, @b, #c, $d::e, $f(SECRET)",
+                        "SELECT $p$, ?, ?1, :a, @b, #c, $d::e, ?",
+                        Dialect.SQLITE),
+                arguments("sqlite numbers", "SELECT 1_000, 0x1F, .5e3", "SELECT ?, ?, ?", Dialect.SQLITE));
     }
 
     /** Go {@code TestSummarize}. */
@@ -115,8 +238,7 @@ class SqlSanitizerTest {
                 arguments("SELECT ?", "SELECT", ""),
                 arguments("", "", ""),
                 arguments("hello world", "", ""),
-                arguments("SELECT * FROM " + "t".repeat(200), "SELECT", "")
-        );
+                arguments("SELECT * FROM " + "t".repeat(200), "SELECT", ""));
     }
 
     /** Go {@code TestSummarizeClauses}. */
@@ -138,7 +260,10 @@ class SqlSanitizerTest {
                 arguments("CREATE TABLE IF widgets", "CREATE", ""),
                 arguments("SELECT * FROM ONLY t", "SELECT", "t"),
                 arguments("UPDATE LOW_PRIORITY IGNORE t SET a = ?", "UPDATE", "t"),
-                arguments("CREATE TRIGGER trg AFTER INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f()", "CREATE", ""),
+                arguments(
+                        "CREATE TRIGGER trg AFTER INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f()",
+                        "CREATE",
+                        ""),
                 arguments("CREATE TRIGGER trg BEFORE UPDATE OF a ON t", "CREATE", ""),
                 arguments("SELECT * FROM t FOR UPDATE OF t", "SELECT", "t"),
                 arguments("SHOW TABLES FROM db", "SHOW", ""),
@@ -146,8 +271,7 @@ class SqlSanitizerTest {
                 arguments("UPDATE OR REPLACE t SET a = ?", "UPDATE", "t"),
                 arguments("SELECT * FROM t WHERE a IS DISTINCT FROM b", "SELECT", "t"),
                 arguments("SELECT * FROM \"a\"\"b\"", "SELECT", "a\"b"),
-                arguments("SELECT * FROM `s`.`a``b`", "SELECT", "s.a`b")
-        );
+                arguments("SELECT * FROM `s`.`a``b`", "SELECT", "s.a`b"));
     }
 
     @ParameterizedTest(name = "{0}")
@@ -175,10 +299,12 @@ class SqlSanitizerTest {
     /** The reviewers' reproductions of the literal leaks. */
     @Test
     void reviewerReproductionsLeakNothing() {
-        assertEquals("SELECT * FROM t WHERE email = ? AND k = ?",
-                SqlSanitizer.sanitize("mysql", "SELECT * FROM t WHERE email = \"alice@example.com\" AND k = 0xDEADBEEF"));
-        assertEquals("SELECT ? FROM t",
-                SqlSanitizer.sanitize("postgresql", "SELECT E'it\\'s my ssn 123-45-6789' FROM t"));
+        assertEquals(
+                "SELECT * FROM t WHERE email = ? AND k = ?",
+                SqlSanitizer.sanitize(
+                        "mysql", "SELECT * FROM t WHERE email = \"alice@example.com\" AND k = 0xDEADBEEF"));
+        assertEquals(
+                "SELECT ? FROM t", SqlSanitizer.sanitize("postgresql", "SELECT E'it\\'s my ssn 123-45-6789' FROM t"));
     }
 
     @Test
@@ -252,8 +378,14 @@ class SqlSanitizerTest {
 
     private static String numberLiteral(Random r, Dialect d) {
         List<String> forms = new ArrayList<>(List.of(
-                NUM_MARKER, "8_675_309", "0x" + NUM_MARKER, NUM_MARKER + ".5e-3", "." + NUM_MARKER,
-                "1." + NUM_MARKER, NUM_MARKER + "e+2", NUM_MARKER + "abc"));
+                NUM_MARKER,
+                "8_675_309",
+                "0x" + NUM_MARKER,
+                NUM_MARKER + ".5e-3",
+                "." + NUM_MARKER,
+                "1." + NUM_MARKER,
+                NUM_MARKER + "e+2",
+                NUM_MARKER + "abc"));
         if (d != Dialect.SQLITE) {
             forms.add("arr[" + NUM_MARKER + ":" + NUM_MARKER + "]");
             forms.add("arr[:" + NUM_MARKER + "]");
@@ -287,9 +419,9 @@ class SqlSanitizerTest {
     }
 
     private static String literal(Random r, Dialect d) {
-        switch (d) {
-            case MYSQL -> {
-                return switch (r.nextInt(7)) {
+        return switch (d) {
+            case MYSQL ->
+                switch (r.nextInt(7)) {
                     case 0 -> quoted(r, "'", true);
                     case 1 -> quoted(r, "\"", true);
                     case 2 -> "-- " + lineBody(r) + "\n";
@@ -298,18 +430,16 @@ class SqlSanitizerTest {
                     case 5 -> "/*!50000 " + quoted(r, "'", true) + " */";
                     default -> blockComment(r);
                 };
-            }
-            case SQLITE -> {
-                return switch (r.nextInt(5)) {
+            case SQLITE ->
+                switch (r.nextInt(5)) {
                     case 0 -> quoted(r, "'", false);
                     case 1 -> quoted(r, "\"", false);
                     case 2 -> "--" + lineBody(r) + "\n";
                     case 3 -> "X" + quoted(r, "'", false);
                     default -> blockComment(r);
                 };
-            }
-            default -> {
-                return switch (r.nextInt(7)) {
+            default ->
+                switch (r.nextInt(7)) {
                     case 0 -> quoted(r, "'", false);
                     case 1 -> "E" + quoted(r, "'", true);
                     case 2 -> dollarQuoted(r);
@@ -318,8 +448,7 @@ class SqlSanitizerTest {
                     case 5 -> "/* a /* " + MARKER + " */ " + MARKER + " */";
                     default -> "U&" + quoted(r, "'", false);
                 };
-            }
-        }
+        };
     }
 
     private static List<String> skeleton(Dialect d) {
@@ -331,7 +460,21 @@ class SqlSanitizerTest {
     }
 
     private static final List<String> COMMON = List.of(
-            "SELECT", "FROM t", "WHERE c =", ",", "(", ")", "AND", "?", ":name", ":1", "@p1", "x.y", "::text", "-", "+");
+            "SELECT",
+            "FROM t",
+            "WHERE c =",
+            ",",
+            "(",
+            ")",
+            "AND",
+            "?",
+            ":name",
+            ":1",
+            "@p1",
+            "x.y",
+            "::text",
+            "-",
+            "+");
 
     private static String statement(Random r, Dialect d) {
         List<String> words = new ArrayList<>(COMMON);

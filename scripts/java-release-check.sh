@@ -23,11 +23,15 @@
 #                         .asc signature, and each signature is verified.
 #   MAVEN_GPG_PASSPHRASE   that key's passphrase (may be empty).
 #   JAVA_RELEASE_MVN      the Maven command (default: mvn).
+#   JAVA_RELEASE_REPO_TAIL the local repositories the Maven runs read third-party
+#                         dependencies from, read-only, comma-separated
+#                         (default: ~/.m2/repository).
 #
 # Needs a JDK 21 or later, Maven 3.9 or later and network access to Maven
 # Central for the dependencies. It never installs into the local Maven
 # repository, and the consumer resolves the libo11y artifacts only from the
-# layout it just built.
+# layout it just built: it fails when any libo11y jar or POM the consumer
+# used is not byte for byte the staged file.
 set -euo pipefail
 
 fail() {
@@ -117,13 +121,23 @@ trap cleanup EXIT
 # Each Maven run below gets a fresh local repository of its own, so the
 # script writes nothing into the usual one and the consumer can only get the
 # libo11y artifacts from the layout built here. Third-party dependencies are
-# still read from the usual local repository, as a read-only tail, unless it
-# holds ing.o11y artifacts that could shadow the ones under test.
-usual_repo="${HOME:-}/.m2/repository"
-tail_args=()
-if [[ -d "$usual_repo" && ! -e "$usual_repo/ing/o11y" ]]; then
-	tail_args=("-Dmaven.repo.local.tail=$usual_repo")
-fi
+# still read from the usual local repository, as a read-only tail, unless one
+# of its paths holds ing.o11y artifacts that could shadow the ones under test:
+# Maven reads the tail before any remote repository.
+repo_tail="${JAVA_RELEASE_REPO_TAIL:-${HOME:-}/.m2/repository}"
+tail_args=("-Dmaven.repo.local.tail=$repo_tail")
+IFS=',' read -r -a tail_paths <<<"$repo_tail"
+for path in "${tail_paths[@]}"; do
+	if [[ -e "$path/ing/o11y" ]]; then
+		echo "java-release-check: $path holds ing.o11y artifacts, so no Maven run reads $repo_tail" >&2
+		tail_args=()
+		break
+	fi
+	if [[ ! -d "$path" ]]; then
+		tail_args=()
+		break
+	fi
+done
 
 # Build the artifacts into a Maven repository layout. The tests ran in
 # `make java-check`; this is the packaging.
@@ -352,6 +366,37 @@ grep -q "/ing/o11y/libo11y/$plain/libo11y-$plain.jar" "$consumer/classpath.txt" 
 	fail "the consumer did not resolve ing.o11y:libo11y:$plain"
 [[ -f "$tmp/m2/ing/o11y/libo11y/$plain/libo11y-$plain.jar" ]] ||
 	fail "the consumer resolved libo11y from somewhere other than the repository layout"
+
+# A published or stale artifact must not stand in for the staged one. The
+# staging repository is the consumer's only <repository>, which Maven tries
+# before Maven Central, but an artifact missing from the layout would still
+# come from Central or a tail. So every libo11y jar on the classpath lies in
+# the consumer's own local repository, every libo11y jar and POM there is the
+# staged file, and the resolver recorded libo11y-stage as where it came from.
+consumer_repo="$tmp/m2"
+while IFS= read -r entry; do
+	case "$entry" in
+	*/ing/o11y/*)
+		[[ "$entry" == "$consumer_repo/ing/o11y/"* ]] ||
+			fail "the consumer took $entry from outside its own local repository"
+		;;
+	esac
+done < <(tr ':' '\n' <"$consumer/classpath.txt")
+sha256_of() {
+	sha256sum <"$1" | cut -d ' ' -f 1
+}
+verified=0
+while IFS= read -r -d '' file; do
+	rel="${file#"$consumer_repo"/}"
+	[[ -f "$stage/$rel" ]] || fail "the consumer resolved $rel, which the layout does not hold"
+	[[ "$(sha256_of "$file")" == "$(sha256_of "$stage/$rel")" ]] ||
+		fail "the consumer's $rel is not the staged file"
+	grep -qxF "${file##*/}>libo11y-stage=" "${file%/*}/_remote.repositories" 2>/dev/null ||
+		fail "the consumer did not take $rel from the libo11y-stage repository"
+	verified=$((verified + 1))
+done < <(find "$consumer_repo/ing/o11y" -type f \( -name '*.jar' -o -name '*.pom' \) -print0)
+[[ "$verified" -gt 0 ]] || fail "the consumer resolved no libo11y jars or POMs"
+echo "java-release-check: the consumer's $verified libo11y jars and POMs are the staged files"
 
 (cd "$tmp" && java -cp "$classpath" Consumer "$plain")
 echo "java-release-check: a consumer exported traces, metrics and logs over OTLP/HTTP"

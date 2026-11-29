@@ -74,20 +74,27 @@ class DetachedTest {
             assertEquals(f1, Detached.capture(rec.telemetry(), ctx).marshal());
 
             Context special = withBaggage(remoteContext(""), "k", "a/b c=d%,é\"x");
-            assertEquals("baggage=k%3Da%2Fb%2520c%3Dd%2525%252C%25C3%25A9%2522x&" + TP,
+            assertEquals(
+                    "baggage=k%3Da%2Fb%2520c%3Dd%2525%252C%25C3%25A9%2522x&" + TP,
                     Detached.capture(rec.telemetry(), special).marshal());
 
-            Context withProperty = remoteContext("").with(Baggage.builder()
-                    .put("tenant", "acme", BaggageEntryMetadata.create("p=1")).build());
-            assertEquals("baggage=tenant%3Dacme%3Bp%3D1&" + TP,
+            Context withProperty = remoteContext("")
+                    .with(Baggage.builder()
+                            .put("tenant", "acme", BaggageEntryMetadata.create("p=1"))
+                            .build());
+            assertEquals(
+                    "baggage=tenant%3Dacme%3Bp%3D1&" + TP,
                     Detached.capture(rec.telemetry(), withProperty).marshal());
 
             SpanContext unsampled = SpanContext.createFromRemoteParent(
-                    "01000000000000000000000000000000", "0200000000000000",
+                    "01000000000000000000000000000000",
+                    "0200000000000000",
                     io.opentelemetry.api.trace.TraceFlags.getDefault(),
                     io.opentelemetry.api.trace.TraceState.getDefault());
-            assertEquals("traceparent=00-01000000000000000000000000000000-0200000000000000-00",
-                    Detached.capture(rec.telemetry(), Context.root().with(Span.wrap(unsampled))).marshal());
+            assertEquals(
+                    "traceparent=00-01000000000000000000000000000000-0200000000000000-00",
+                    Detached.capture(rec.telemetry(), Context.root().with(Span.wrap(unsampled)))
+                            .marshal());
 
             for (String text : List.of(f1, "baggage=tenant%3Dacme%3Bp%3D1&" + TP)) {
                 assertEquals(text, Carrier.unmarshal(text).marshal());
@@ -118,9 +125,15 @@ class DetachedTest {
         ok.put(TP + "&baggage=c%3D3%2Ca%3D1%2C%3D%3D%3D%2Cb%3D2", "baggage=c%3D3%2Ca%3D1%2Cb%3D2&" + TP);
         ok.put(TP + "&baggage=a%3D1%2Ca%3D2", "baggage=a%3D1%2Ca%3D2&" + TP);
         ok.put(TP + "&baggage=a%3D1%2Ca%3D2%2C%3D%3D%3D", "baggage=a%3D2&" + TP);
-        ok.put("traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-03", "traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-03");
-        ok.put("traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-02", "traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-02");
-        ok.put("traceparent=01-" + TRACE_ID + "-" + SPAN_ID + "-ff-extra", "traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-03");
+        ok.put(
+                "traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-03",
+                "traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-03");
+        ok.put(
+                "traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-02",
+                "traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-02");
+        ok.put(
+                "traceparent=01-" + TRACE_ID + "-" + SPAN_ID + "-ff-extra",
+                "traceparent=00-" + TRACE_ID + "-" + SPAN_ID + "-03");
         ok.put(TP + "&tracestate=a%3D1%2C+b%3D2+%2C%2Cc%3D3", TP + "&tracestate=a%3D1%2Cb%3D2%2Cc%3D3");
         ok.put(TP + "&tracestate=A%3D1", TP);
         ok.put(TP + "&traceparent=junk", TP);
@@ -165,8 +178,9 @@ class DetachedTest {
     @Test
     void captureAppliesTheBaggageEgressFilter() {
         try (O11yRecorder rec = O11yRecorder.start(b -> b.baggageEgressAllow(k -> !"session".equals(k)))) {
-            String text = Detached.capture(rec.telemetry(),
-                    withBaggage(remoteContext(""), "tenant", "acme", "session", "s-1")).marshal();
+            String text = Detached.capture(
+                            rec.telemetry(), withBaggage(remoteContext(""), "tenant", "acme", "session", "s-1"))
+                    .marshal();
             assertEquals("baggage=tenant%3Dacme&" + TP, text);
         }
     }
@@ -174,12 +188,17 @@ class DetachedTest {
     @Test
     void startLinkedMergesBaggageOnTopOfTheCallersAndLinksARoot() {
         try (O11yRecorder rec = O11yRecorder.start()) {
-            Carrier carrier = Detached.capture(rec.telemetry(),
-                    withBaggage(remoteContext(""), "tenant", "acme", "region", "eu"));
+            Carrier carrier =
+                    Detached.capture(rec.telemetry(), withBaggage(remoteContext(""), "tenant", "acme", "region", "eu"));
             Context worker = withBaggage(Context.root(), "worker", "pool-1", "region", "us");
-            Span loop = rec.telemetry().tracer("test").spanBuilder("worker-loop").setParent(worker).startSpan();
+            Span loop = rec.telemetry()
+                    .tracer("test")
+                    .spanBuilder("worker-loop")
+                    .setParent(worker)
+                    .startSpan();
             try (Scope ignored = worker.with(loop).makeCurrent();
-                    Detached.LinkedSpan job = Detached.startLinked(rec.telemetry(), "job", Carrier.unmarshal(carrier.marshal()))) {
+                    Detached.LinkedSpan job =
+                            Detached.startLinked(rec.telemetry(), "job", Carrier.unmarshal(carrier.marshal()))) {
                 Baggage bag = Baggage.current();
                 assertEquals("acme", bag.getEntryValue("tenant"));
                 assertEquals("eu", bag.getEntryValue("region"), "the carrier wins a key collision");
@@ -188,7 +207,10 @@ class DetachedTest {
             } finally {
                 loop.end();
             }
-            SpanData job = rec.spans().stream().filter(s -> "job".equals(s.getName())).findFirst().orElseThrow();
+            SpanData job = rec.spans().stream()
+                    .filter(s -> "job".equals(s.getName()))
+                    .findFirst()
+                    .orElseThrow();
             assertFalse(job.getParentSpanContext().isValid(), "a new root");
             assertNotEquals(TRACE_ID, job.getTraceId());
             assertEquals(1, job.getLinks().size());
@@ -208,7 +230,10 @@ class DetachedTest {
             try (Detached.LinkedSpan ignored = Detached.startLinked(rec.telemetry(), "job", Carrier.unmarshal(""))) {
                 assertNull(Baggage.current().getEntryValue("tenant"));
             }
-            SpanData job = rec.spans().stream().filter(s -> "job".equals(s.getName())).findFirst().orElseThrow();
+            SpanData job = rec.spans().stream()
+                    .filter(s -> "job".equals(s.getName()))
+                    .findFirst()
+                    .orElseThrow();
             assertFalse(job.getParentSpanContext().isValid());
             assertTrue(job.getLinks().isEmpty());
         }
@@ -217,26 +242,27 @@ class DetachedTest {
     @Test
     void restoredBaggageFollowsTheW3cLimitsAsGoDoes() {
         try (O11yRecorder rec = O11yRecorder.start()) {
-            try (Detached.LinkedSpan ignored = Detached.startLinked(rec.telemetry(), "job",
-                    Carrier.unmarshal(TP + "&baggage=a%3D1%2Ca%3D2%2C%3D%3D%3D"))) {
+            try (Detached.LinkedSpan ignored = Detached.startLinked(
+                    rec.telemetry(), "job", Carrier.unmarshal(TP + "&baggage=a%3D1%2Ca%3D2%2C%3D%3D%3D"))) {
                 assertEquals(1, Baggage.current().size());
                 assertEquals("2", Baggage.current().getEntryValue("a"), "the last duplicate wins");
             }
 
             StringBuilder big = new StringBuilder();
             for (int i = 0; i < 40; i++) {
-                big.append(i == 0 ? "" : ",").append(String.format(java.util.Locale.ROOT, "k%02d=%s", i, "v".repeat(250)));
+                big.append(i == 0 ? "" : ",")
+                        .append(String.format(java.util.Locale.ROOT, "k%02d=%s", i, "v".repeat(250)));
             }
-            Carrier over = Carrier.unmarshal(TP + "&baggage=" + java.net.URLEncoder.encode(big.toString(),
-                    java.nio.charset.StandardCharsets.UTF_8));
+            Carrier over = Carrier.unmarshal(TP + "&baggage="
+                    + java.net.URLEncoder.encode(big.toString(), java.nio.charset.StandardCharsets.UTF_8));
             assertEquals(TP, over.marshal(), "baggage over 8192 bytes is dropped whole");
 
             StringBuilder many = new StringBuilder();
             for (int i = 0; i < 70; i++) {
                 many.append(i == 0 ? "" : ",").append(String.format(java.util.Locale.ROOT, "k%02d=v%02d", i, i));
             }
-            Carrier wide = Carrier.unmarshal(TP + "&baggage=" + java.net.URLEncoder.encode(many.toString(),
-                    java.nio.charset.StandardCharsets.UTF_8));
+            Carrier wide = Carrier.unmarshal(TP + "&baggage="
+                    + java.net.URLEncoder.encode(many.toString(), java.nio.charset.StandardCharsets.UTF_8));
             try (Detached.LinkedSpan ignored = Detached.startLinked(rec.telemetry(), "job", wide)) {
                 assertEquals(64, Baggage.current().size(), "the 64 members Go's Parse keeps");
                 assertEquals("v63", Baggage.current().getEntryValue("k63"));

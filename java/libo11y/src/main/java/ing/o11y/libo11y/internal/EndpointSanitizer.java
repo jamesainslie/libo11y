@@ -18,7 +18,9 @@ public final class EndpointSanitizer {
         FRAGMENT
     }
 
-    private static final class InvalidUrlException extends RuntimeException {}
+    private static final class InvalidUrlException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
 
     private static final class ParsedUrl {
         String scheme = "";
@@ -229,6 +231,8 @@ public final class EndpointSanitizer {
         return true;
     }
 
+    // Never compared or hashed: it only returns two arrays from one method.
+    @SuppressWarnings("ArrayRecordComponent")
     private record SplitBytes(byte[] first, byte[] remainder) {}
 
     private static SplitBytes getScheme(byte[] raw) {
@@ -475,9 +479,8 @@ public final class EndpointSanitizer {
 
     private static void parseAuthority(ParsedUrl url, byte[] authority) {
         int at = lastIndexOf(authority, (byte) '@');
-        url.host = parseHost(
-                url.scheme,
-                at != -1 ? Arrays.copyOfRange(authority, at + 1, authority.length) : authority);
+        url.host =
+                parseHost(url.scheme, at != -1 ? Arrays.copyOfRange(authority, at + 1, authority.length) : authority);
         if (at == -1) {
             return;
         }

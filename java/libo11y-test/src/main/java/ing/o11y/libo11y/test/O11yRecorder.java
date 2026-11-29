@@ -335,7 +335,8 @@ public final class O11yRecorder implements AutoCloseable {
         if (!hasSpan) {
             throw new AssertionError("no span found with traceId=" + traceId);
         }
-        boolean hasLog = logs().stream().anyMatch(l -> traceId.equals(l.getSpanContext().getTraceId()));
+        boolean hasLog =
+                logs().stream().anyMatch(l -> traceId.equals(l.getSpanContext().getTraceId()));
         if (!hasLog) {
             throw new AssertionError("no OTLP log record found with traceId=" + traceId);
         }
@@ -356,8 +357,8 @@ public final class O11yRecorder implements AutoCloseable {
         assertCorrelated(traceId);
         boolean hasExemplar = exemplars().stream().anyMatch(ex -> traceId.equals(ex.traceId()));
         if (!hasExemplar) {
-            throw new AssertionError("no metric exemplar found with traceId=" + traceId
-                    + " (recorded exemplars: " + exemplars() + ")");
+            throw new AssertionError(
+                    "no metric exemplar found with traceId=" + traceId + " (recorded exemplars: " + exemplars() + ")");
         }
     }
 

@@ -114,13 +114,17 @@ class O11yDataSourceBeanPostProcessorTest {
 
     private static Connection fakeConnection(String url) {
         DatabaseMetaData md = (DatabaseMetaData) Proxy.newProxyInstance(
-                DatabaseMetaData.class.getClassLoader(), new Class<?>[] {DatabaseMetaData.class},
+                DatabaseMetaData.class.getClassLoader(),
+                new Class<?>[] {DatabaseMetaData.class},
                 (p, m, a) -> m.getName().equals("getURL") ? url : null);
         Statement st = (Statement) Proxy.newProxyInstance(
-                Statement.class.getClassLoader(), new Class<?>[] {Statement.class},
+                Statement.class.getClassLoader(),
+                new Class<?>[] {Statement.class},
                 (p, m, a) -> m.getName().equals("execute") ? Boolean.FALSE : null);
         return (Connection) Proxy.newProxyInstance(
-                Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (p, m, a) -> switch (m.getName()) {
+                Connection.class.getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (p, m, a) -> switch (m.getName()) {
                     case "getMetaData" -> md;
                     case "createStatement" -> st;
                     default -> null;
@@ -154,7 +158,8 @@ class O11yDataSourceBeanPostProcessorTest {
 
             assertEquals(1, pool.connectionsOpened());
             assertEquals("postgresql", span.getAttributes().get(SYSTEM));
-            assertEquals("SELECT * FROM orders WHERE id = ?", span.getAttributes().get(QUERY_TEXT));
+            assertEquals(
+                    "SELECT * FROM orders WHERE id = ?", span.getAttributes().get(QUERY_TEXT));
         });
     }
 
@@ -177,7 +182,8 @@ class O11yDataSourceBeanPostProcessorTest {
                     CountingDataSource pool = ctx.getBean(CountingDataSource.class);
                     SpanData span = execute(ctx.getBean(Telemetry.class), pool, "SELECT * FROM t WHERE a = \"secret\"");
                     assertEquals("mysql", span.getAttributes().get(SYSTEM));
-                    assertEquals("SELECT * FROM t WHERE a = ?", span.getAttributes().get(QUERY_TEXT));
+                    assertEquals(
+                            "SELECT * FROM t WHERE a = ?", span.getAttributes().get(QUERY_TEXT));
                 });
     }
 
@@ -197,7 +203,8 @@ class O11yDataSourceBeanPostProcessorTest {
         runner.withUserConfiguration(PoolConfig.class).run(ctx -> {
             assertTrue(ctx.getStartupFailure() == null, "context failed: " + ctx.getStartupFailure());
         });
-        assertFalse(output.getAll().contains("not eligible for getting processed by all BeanPostProcessors"),
+        assertFalse(
+                output.getAll().contains("not eligible for getting processed by all BeanPostProcessors"),
                 output.getAll());
     }
 }

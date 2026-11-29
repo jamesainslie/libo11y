@@ -36,7 +36,8 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
 /**
- * No public or protected signature outside an {@code internal} package names a type from one.
+ * No public or protected signature outside an {@code internal} package names a type from one, or a
+ * libo11y type a caller cannot see because it, or a type enclosing it, is not public.
  * It reads the compiled classes of every module whose classes can see {@code internal}: the core,
  * the test module, the Micrometer bridge and this starter. The spec module and the CLI cannot
  * depend on the core, so they have no {@code internal} type to leak.
@@ -48,7 +49,7 @@ class PublicApiSurfaceTest {
             Spec.class, O11y.class, O11yRecorder.class, SensitivityMeterFilter.class, O11yAutoConfiguration.class);
 
     @Test
-    void noPublicSignatureOutsideInternalNamesAnInternalType() {
+    void noPublicSignatureOutsideInternalNamesAHiddenType() {
         Set<String> leaks = new TreeSet<>();
         int checked = 0;
         for (Class<?> anchor : MODULE_ANCHORS) {
@@ -66,18 +67,20 @@ class PublicApiSurfaceTest {
         }
         int total = checked;
         assertTrue(total > 50, () -> "only " + total + " public classes were found to check");
-        assertEquals(Set.of(), leaks, "public signatures that name an internal type");
+        assertEquals(Set.of(), leaks, "public signatures that name an internal or non-public type");
     }
 
     @Test
     void theCheckSeesALeak() {
         Set<String> leaks = new TreeSet<>();
         checkType(Leaky.class, leaks);
-        assertEquals(Set.of(
-                "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky field FIELD",
-                "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method returns()",
-                "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method generic(java.util.List)",
-                "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method bounded()"),
+        assertEquals(
+                Set.of(
+                        "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky field FIELD",
+                        "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method returns()",
+                        "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method generic(java.util.List)",
+                        "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method bounded()",
+                        "ing.o11y.libo11y.spring.PublicApiSurfaceTest$Leaky method packagePrivateType()"),
                 leaks);
     }
 
@@ -113,10 +116,23 @@ class PublicApiSurfaceTest {
          * @param <T> the bound type
          * @return nothing
          */
+        @SuppressWarnings("TypeParameterUnusedInFormals") // the bound is what the check must find
         public <T extends ing.o11y.libo11y.internal.InstanceId> T bounded() {
             return null;
         }
+
+        /**
+         * A package-private return type.
+         *
+         * @return nothing
+         */
+        public PackagePrivate packagePrivateType() {
+            return new PackagePrivate();
+        }
     }
+
+    /** A libo11y type no caller outside this package can name. */
+    static final class PackagePrivate {}
 
     private static void checkType(Class<?> type, Set<String> leaks) {
         String owner = type.getName();
@@ -172,12 +188,13 @@ class PublicApiSurfaceTest {
     }
 
     private static void check(String where, Type type, Set<String> leaks) {
-        if (type != null && mentionsInternal(type, Collections.newSetFromMap(new IdentityHashMap<>()))) {
+        if (type != null && mentionsHidden(type, Collections.newSetFromMap(new IdentityHashMap<>()))) {
             leaks.add(where);
         }
     }
 
-    private static boolean mentionsInternal(Type type, Set<Type> seen) {
+    /** Reports whether {@code type} names an internal libo11y type, or one a caller cannot see. */
+    private static boolean mentionsHidden(Type type, Set<Type> seen) {
         if (!seen.add(type)) {
             return false;
         }
@@ -186,15 +203,15 @@ class PublicApiSurfaceTest {
             while (base.isArray()) {
                 base = base.getComponentType();
             }
-            return !base.isPrimitive() && isInternal(base.getName());
+            return !base.isPrimitive() && isHidden(base);
         }
         if (type instanceof ParameterizedType p) {
-            if (mentionsInternal(p.getRawType(), seen)
-                    || (p.getOwnerType() != null && mentionsInternal(p.getOwnerType(), seen))) {
+            if (mentionsHidden(p.getRawType(), seen)
+                    || (p.getOwnerType() != null && mentionsHidden(p.getOwnerType(), seen))) {
                 return true;
             }
             for (Type arg : p.getActualTypeArguments()) {
-                if (mentionsInternal(arg, seen)) {
+                if (mentionsHidden(arg, seen)) {
                     return true;
                 }
             }
@@ -202,15 +219,19 @@ class PublicApiSurfaceTest {
         }
         if (type instanceof WildcardType w) {
             return Stream.concat(Stream.of(w.getUpperBounds()), Stream.of(w.getLowerBounds()))
-                    .anyMatch(b -> mentionsInternal(b, seen));
+                    .anyMatch(b -> mentionsHidden(b, seen));
         }
         if (type instanceof TypeVariable<?> tv) {
-            return Stream.of(tv.getBounds()).anyMatch(b -> mentionsInternal(b, seen));
+            return Stream.of(tv.getBounds()).anyMatch(b -> mentionsHidden(b, seen));
         }
         if (type instanceof GenericArrayType g) {
-            return mentionsInternal(g.getGenericComponentType(), seen);
+            return mentionsHidden(g.getGenericComponentType(), seen);
         }
         return false;
+    }
+
+    private static boolean isHidden(Class<?> type) {
+        return type.getName().startsWith("ing.o11y.") && (isInternal(type.getName()) || !isExported(type));
     }
 
     /** A member a caller outside the package can use: public, or protected on a subclassable type. */
@@ -245,7 +266,8 @@ class PublicApiSurfaceTest {
     private static List<String> classNames(Class<?> anchor) {
         Path root;
         try {
-            root = Path.of(anchor.getProtectionDomain().getCodeSource().getLocation().toURI());
+            root = Path.of(
+                    anchor.getProtectionDomain().getCodeSource().getLocation().toURI());
         } catch (URISyntaxException ex) {
             throw new IllegalStateException(ex);
         }
@@ -253,12 +275,15 @@ class PublicApiSurfaceTest {
         try {
             if (Files.isDirectory(root)) {
                 try (Stream<Path> files = Files.walk(root)) {
-                    files.map(root::relativize).map(Path::toString)
+                    files.map(root::relativize)
+                            .map(Path::toString)
                             .filter(f -> f.endsWith(".class") && !f.endsWith("package-info.class"))
-                            .forEach(f -> names.add(toClassName(f.replace(root.getFileSystem().getSeparator(), "/"))));
+                            .forEach(f -> names.add(
+                                    toClassName(f.replace(root.getFileSystem().getSeparator(), "/"))));
                 }
             } else {
-                try (InputStream in = Files.newInputStream(root); JarInputStream jar = new JarInputStream(in)) {
+                try (InputStream in = Files.newInputStream(root);
+                        JarInputStream jar = new JarInputStream(in)) {
                     for (JarEntry e = jar.getNextJarEntry(); e != null; e = jar.getNextJarEntry()) {
                         String f = e.getName();
                         if (f.endsWith(".class") && !f.endsWith("package-info.class") && !f.startsWith("META-INF/")) {
