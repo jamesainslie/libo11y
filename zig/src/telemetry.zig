@@ -3689,9 +3689,10 @@ test "deinit waits for a concurrent shutdown caller paused before deadline compu
     }.run, .{t});
 
     // Wait until the caller has entered shutdown() before deadline_mod.after().
+    // Leave the test hook pointers immutable while caller is running so it
+    // always observes allow_continue without a data race; the second shutdown
+    // uses shutdownBy and deinit sees shutdown_started == true.
     entered.waitUncancelable(testing.io);
-    t.test_shutdown_entered = null;
-    t.test_allow_shutdown_continue = null;
 
     // A second shutdown completes via shutdownBy (bypassing the test hook),
     // after which deinit runs and must still wait for the first caller.
