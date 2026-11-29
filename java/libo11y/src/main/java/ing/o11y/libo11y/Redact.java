@@ -1,5 +1,6 @@
 package ing.o11y.libo11y;
 
+import ing.o11y.libo11y.internal.CaptureScrub;
 import ing.o11y.libo11y.internal.PiiTokenizer;
 import io.opentelemetry.api.common.KeyValue;
 import io.opentelemetry.api.common.Value;
@@ -98,6 +99,10 @@ public final class Redact {
      * deeper renders as {@value #REDACTED}.
      */
     public static final int MAX_DEPTH = 32;
+
+    static {
+        CaptureScrub.register((value, maxNodes) -> scrubBounded(value, new Budget(maxNodes)));
+    }
 
     private Redact() {}
 
@@ -391,7 +396,7 @@ public final class Redact {
 
         @Nullable
         Object protect(@Nullable Object value, Level floor, int depth) {
-            if (floor.compareTo(Level.REDACT) >= 0 || depth > MAX_DEPTH || !spend()) {
+            if (!spend() || floor.compareTo(Level.REDACT) >= 0 || depth > MAX_DEPTH) {
                 return REDACTED;
             }
             if (value == null) {
@@ -428,7 +433,12 @@ public final class Redact {
                 return floor == Level.MASK && !REDACTED.equals(text) ? mask(text) : text;
             }
             Class<?> cls = value.getClass();
-            if (cls.isArray() && cls.getComponentType().isPrimitive() && floor == Level.PASSTHROUGH) {
+            // Keep byte[] as raw bytes (scalar bytes leaf) and keep unbounded scrub() behavior for
+            // primitive arrays; under a capture budget, non-byte primitive arrays are walked and capped.
+            if (cls.isArray()
+                    && cls.getComponentType().isPrimitive()
+                    && floor == Level.PASSTHROUGH
+                    && (value instanceof byte[] || budget == null)) {
                 return value;
             }
             if (!active.add(value)) {
@@ -759,21 +769,10 @@ public final class Redact {
         if (isScalar(value) || isTextValue(value)) {
             return true;
         }
+        Class<?> cls = value.getClass();
         if (value instanceof Throwable error) {
-            for (Field f : instanceFields(error.getClass())) {
-                if (f.isAnnotationPresent(O11yRedact.class)) {
-                    return false;
-                }
-                Object fieldValue;
-                try {
-                    f.setAccessible(true);
-                    fieldValue = f.get(error);
-                } catch (IllegalAccessException | RuntimeException e) {
-                    return false;
-                }
-                if (!isClean(fieldValue, budget, depth + 1)) {
-                    return false;
-                }
+            if (!areApplicationFieldsClean(error, cls, budget, depth)) {
+                return false;
             }
             Throwable cause = error.getCause();
             if (cause != error && !isClean(cause, budget, depth + 1)) {
@@ -787,6 +786,11 @@ public final class Redact {
             return true;
         }
         if (value instanceof Map<?, ?> map) {
+            if (!isPlatformClass(cls)
+                    && (hasNonContainerPlatformSuperclass(cls)
+                            || !areApplicationFieldsClean(map, cls, budget, depth))) {
+                return false;
+            }
             for (Map.Entry<?, ?> e : map.entrySet()) {
                 if (!isClean(e.getKey(), budget, depth + 1) || !isClean(e.getValue(), budget, depth + 1)) {
                     return false;
@@ -795,6 +799,11 @@ public final class Redact {
             return true;
         }
         if (value instanceof Iterable<?> iter) {
+            if (!isPlatformClass(cls)
+                    && (hasNonContainerPlatformSuperclass(cls)
+                            || !areApplicationFieldsClean(iter, cls, budget, depth))) {
+                return false;
+            }
             for (Object el : iter) {
                 if (!isClean(el, budget, depth + 1)) {
                     return false;
@@ -802,7 +811,6 @@ public final class Redact {
             }
             return true;
         }
-        Class<?> cls = value.getClass();
         if (cls.isArray() && !cls.getComponentType().isPrimitive()) {
             for (int i = 0, n = Array.getLength(value); i < n; i++) {
                 if (!isClean(Array.get(value, i), budget, depth + 1)) {
@@ -833,6 +841,47 @@ public final class Redact {
             return held != NOT_A_HOLDER && isClean(held, budget, depth + 1);
         }
         return !mayCarryProtection(cls);
+    }
+
+    /**
+     * Checks non-platform instance fields of {@code obj}, failing closed on {@link O11yRedact}
+     * annotations, inaccessible fields, or any field value that is not clean.
+     */
+    private static boolean areApplicationFieldsClean(Object obj, Class<?> cls, int[] budget, int depth) {
+        if (isPlatformClass(cls)) {
+            return true;
+        }
+        for (Field f : instanceFields(cls)) {
+            if (f.isAnnotationPresent(O11yRedact.class)) {
+                return false;
+            }
+            Object fieldValue;
+            try {
+                f.setAccessible(true);
+                fieldValue = f.get(obj);
+            } catch (IllegalAccessException | RuntimeException e) {
+                return false;
+            }
+            if (!isClean(fieldValue, budget, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Reports whether a custom {@link Map} or {@link Iterable} subclass inherits from a non-container
+     * platform class (such as {@link java.util.EventObject}) whose private platform state cannot be
+     * inspected reflectively.
+     */
+    private static boolean hasNonContainerPlatformSuperclass(Class<?> cls) {
+        for (Class<?> c = cls.getSuperclass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            if (isPlatformClass(c)
+                    && !(java.util.Collection.class.isAssignableFrom(c) || Map.class.isAssignableFrom(c))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

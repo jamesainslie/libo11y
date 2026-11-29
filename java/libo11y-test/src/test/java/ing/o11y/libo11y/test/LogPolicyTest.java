@@ -1044,4 +1044,119 @@ class LogPolicyTest {
             assertEquals(2, data.getTotalAttributeCount());
         }
     }
+
+    @Test
+    void narrowLogValueLengthLimitPreservesCompletePiiTokensWhileTruncatingNonPii() {
+        List<LogRecordData> seen = new CopyOnWriteArrayList<>();
+        LogRecordProcessor downstreamSetter = (ctx, record) -> {
+            record.setAttribute(AttributeKey.stringKey("acme.customer_email"), "bob@example.com");
+            record.setAttribute(AttributeKey.stringKey("app.down_long"), "0123456789abcdef");
+        };
+        LogRecordProcessor capturer = (ctx, record) -> seen.add(record.toLogRecordData());
+        List<StructuredLogger.LogEntry> extra = new CopyOnWriteArrayList<>();
+        Telemetry t = ing.o11y.libo11y.O11y.init(ing.o11y.libo11y.O11yOptions.builder()
+                .serviceName("pii-limit")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleEnabled(false)
+                .runtimeMetrics(false)
+                .piiMode(PiiMode.HASH)
+                .piiHashKey(VECTOR_KEY)
+                .addAppRegistryYaml(REGISTRY, "inline.yaml")
+                .env(Map.of(
+                        "OTEL_TRACES_EXPORTER", "none",
+                        "OTEL_METRICS_EXPORTER", "none",
+                        "OTEL_LOGS_EXPORTER", "none",
+                        "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "12"))
+                .addExtraLogSink(extra::add)
+                .addLogRecordProcessor(downstreamSetter)
+                .addLogRecordProcessor(capturer)
+                .build());
+        try {
+            // 1. StructuredLogger path with top-level and nested PII + non-PII long string.
+            Map<String, Object> attrs = new LinkedHashMap<>();
+            attrs.put("acme.customer_email", EMAIL);
+            attrs.put("acme.ctx", Map.of("customer_email", EMAIL, "note", "0123456789abcdef"));
+            attrs.put("app.long", "0123456789abcdef");
+            t.logger().info("slog-limited", attrs);
+
+            // 2. Downstream processor setting a new PII attribute on a bridge record.
+            t.loggerProvider()
+                    .get("bridge")
+                    .logRecordBuilder()
+                    .setBody("bridge-limited")
+                    .setAttribute(AttributeKey.stringKey("app.ok"), "1")
+                    .emit();
+
+            assertEquals(2, seen.size());
+            // Note: downstreamSetter overwrote acme.customer_email on record 0 too; verify a clean record
+            // without overwriting via a second check, AND verify downstreamSetter's own hashed PII is complete.
+            Attributes bridgeAttrs = seen.get(1).getAttributes();
+            String downToken = bridgeAttrs.get(EMAIL_KEY);
+            assertNotNull(downToken);
+            assertEquals(44, downToken.length(), "downstream PII token must not be truncated: " + downToken);
+            assertTrue(downToken.startsWith("hmac-sha256:"), downToken);
+            assertEquals("0123456789ab", bridgeAttrs.get(AttributeKey.stringKey("app.down_long")));
+
+            Attributes slogAttrs = seen.get(0).getAttributes();
+            assertEquals("0123456789ab", slogAttrs.get(AttributeKey.stringKey("app.long")));
+            Map<String, Value<?>> ctxMap = members(slogAttrs.get(CTX));
+            assertEquals(Value.of(EMAIL_TOKEN), ctxMap.get("customer_email"));
+            assertEquals(Value.of("0123456789ab"), ctxMap.get("note"));
+        } finally {
+            t.shutdown();
+        }
+
+        // Also check top-level StructuredLogger PII token without downstream overwrite.
+        List<LogRecordData> directSeen = new CopyOnWriteArrayList<>();
+        Telemetry t2 = ing.o11y.libo11y.O11y.init(ing.o11y.libo11y.O11yOptions.builder()
+                .serviceName("pii-limit-2")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleEnabled(false)
+                .runtimeMetrics(false)
+                .piiMode(PiiMode.HASH)
+                .piiHashKey(VECTOR_KEY)
+                .addAppRegistryYaml(REGISTRY, "inline.yaml")
+                .env(Map.of(
+                        "OTEL_TRACES_EXPORTER", "none",
+                        "OTEL_METRICS_EXPORTER", "none",
+                        "OTEL_LOGS_EXPORTER", "none",
+                        "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "12"))
+                .addLogRecordProcessor((ctx, r) -> directSeen.add(r.toLogRecordData()))
+                .build());
+        try {
+            t2.logger().info("slog-top", Map.of("acme.customer_email", EMAIL, "app.long", "0123456789abcdef"));
+            assertEquals(1, directSeen.size());
+            assertEquals(EMAIL_TOKEN, directSeen.get(0).getAttributes().get(EMAIL_KEY));
+            assertEquals("0123456789ab", directSeen.get(0).getAttributes().get(AttributeKey.stringKey("app.long")));
+        } finally {
+            t2.shutdown();
+        }
+    }
+
+    @Test
+    void consoleJsonStringEscapingMatchesGoSlog() {
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        attrs.put("s", "val \b\f\u2028\u2029<>&");
+        attrs.put("m", Map.of("k", "nested \b\f\u2028\u2029<>&"));
+        attrs.put("a", List.of("arr \b\f\u2028\u2029<>&"));
+        StructuredLogger.LogEntry entry = new StructuredLogger.LogEntry(
+                java.time.Instant.parse("2026-11-29T08:51:59Z"),
+                Severity.INFO,
+                "top \b\f\t\n\r<>\"\\&\u2028\u2029",
+                null,
+                "",
+                "",
+                "",
+                attrs);
+        String json = StructuredLogger.formatJson(entry);
+        assertEquals(
+                "{\"time\":\"2026-11-29T08:51:59Z\",\"level\":\"INFO\","
+                        + "\"msg\":\"top \\u0008\\u000c\\t\\n\\r<>\\\"\\\\&\\u2028\\u2029\","
+                        + "\"s\":\"val \\u0008\\u000c\\u2028\\u2029<>&\","
+                        + "\"m\":{\"k\":\"nested \\b\\f\\u2028\\u2029<>&\"},"
+                        + "\"a\":[\"arr \\b\\f\\u2028\\u2029<>&\"]}",
+                json);
+    }
 }

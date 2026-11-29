@@ -47,11 +47,14 @@ final class ClassifiedLogRecord implements ReadWriteLogRecord {
         if (key == null || key.getKey().isEmpty() || value == null) {
             return this;
         }
-        Attributes single = Attributes.of(key, value);
-        Attributes clean = LogAttributeClassifier.classify(single, policy);
-        Attributes put = clean == null ? single : clean;
         int maxCount = logLimits.getMaxNumberOfAttributes();
         int maxLen = logLimits.getMaxAttributeValueLength();
+        // Apply maxAttributeValueLength to raw inputs BEFORE sensitivity classification, matching
+        // how the SDK bridge applies LogLimits ahead of PolicyLogRecordProcessor, so generated
+        // 44-character PII HMAC tokens are never truncated to a colliding prefix.
+        Attributes single = limitAttributes(Attributes.of(key, value), maxLen);
+        Attributes clean = LogAttributeClassifier.classify(single, policy);
+        Attributes put = clean == null ? single : clean;
         synchronized (lock) {
             boolean existed = attributes.asMap().keySet().stream()
                     .anyMatch(k -> k.getKey().equals(key.getKey()));
@@ -71,10 +74,19 @@ final class ClassifiedLogRecord implements ReadWriteLogRecord {
             }
             AttributesBuilder b = attributes.toBuilder();
             b.removeIf(k -> k.getKey().equals(key.getKey()));
-            putLimited(b, put, maxLen);
+            b.putAll(put);
             attributes = b.build();
         }
         return this;
+    }
+
+    private static Attributes limitAttributes(Attributes attrs, int maxLen) {
+        if (maxLen == Integer.MAX_VALUE) {
+            return attrs;
+        }
+        AttributesBuilder out = Attributes.builder();
+        putLimited(out, attrs, maxLen);
+        return out.build();
     }
 
     @SuppressWarnings("unchecked")

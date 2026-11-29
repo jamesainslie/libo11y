@@ -76,7 +76,6 @@ import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.function.UnaryOperator;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -651,7 +650,8 @@ public final class O11y {
                 new ExportFailures(Spec.Signal.LOGS, env.logBatch().exportTimeout());
         SdkLoggerProviderBuilder loggerBuilder = SdkLoggerProvider.builder().setResource(composed.resource());
         List<Object> logPartsHanded = new ArrayList<>();
-        UnaryOperator<Context> classifiedMark = UnaryOperator.identity();
+        java.util.function.BiFunction<Context, io.opentelemetry.api.common.Attributes, Context> classifiedMark =
+                (ctx, attrs) -> ctx;
         if (!disabled) {
             LogLimits limits = env.logLimits();
             loggerBuilder.setLogLimits(() -> limits);
@@ -673,7 +673,7 @@ public final class O11y {
             if (!logProcessors.isEmpty()) {
                 PolicyBridges.PolicyLogRecordProcessor policyProcessor = new PolicyBridges.PolicyLogRecordProcessor(
                         policy, LogRecordProcessor.composite(logProcessors), limits);
-                classifiedMark = policyProcessor.classifiedMark();
+                classifiedMark = policyProcessor.classifiedMarkWithAttrs();
                 loggerBuilder.addLogRecordProcessor(policyProcessor);
             }
             logPartsHanded.addAll(logProcessors);

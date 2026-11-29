@@ -258,4 +258,74 @@ class LogbackAppenderTest {
                     withMessage(rec, "opaque-fail").get(0).attributes().get("exception.type"));
         }
     }
+
+    static final class SecretTagList extends java.util.ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+
+        @Redact.O11yRedact
+        final String token;
+
+        SecretTagList(String token) {
+            this.token = token;
+        }
+    }
+
+    @SuppressWarnings("serial")
+    static final class CustomContainerException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        final List<String> tags;
+
+        CustomContainerException(String token) {
+            super("custom list leak " + token);
+            this.tags = new SecretTagList(token);
+        }
+    }
+
+    @Test
+    void throwableHoldingCustomContainerWithProtectedFieldDoesNotLeakThroughLogback() {
+        try (O11yRecorder rec = O11yRecorder.start();
+                O11yLogbackAppender ignored = O11yLogbackAppender.install(rec.telemetry())) {
+            LoggerFactory.getLogger("demo").error("custom-list-fail", new CustomContainerException("raw-sublist-tok"));
+            rec.forceFlush();
+
+            for (String line : rec.consoleLines()) {
+                assertFalse(line.contains("raw-sublist-tok"), line);
+            }
+            StructuredLogger.LogEntry entry =
+                    withMessage(rec, "custom-list-fail").get(0);
+            assertEquals(
+                    CustomContainerException.class.getName(), entry.attributes().get("exception.type"));
+            assertEquals(Redact.REDACTED, entry.attributes().get("exception.message"));
+            assertNull(entry.attributes().get("exception.stacktrace"));
+            io.opentelemetry.sdk.logs.data.LogRecordData otlp = rec.logs().stream()
+                    .filter(r -> r.getBodyValue() != null
+                            && "custom-list-fail".equals(r.getBodyValue().asString()))
+                    .findFirst()
+                    .orElseThrow();
+            assertFalse(otlp.getAttributes().toString().contains("raw-sublist-tok"));
+        }
+    }
+
+    @Test
+    void formatMessageBoundsDagShapedArguments() {
+        Object dag = "leaf";
+        for (int i = 0; i < 22; i++) {
+            dag = List.of(dag, dag);
+        }
+        try (O11yRecorder rec = O11yRecorder.start();
+                O11yLogbackAppender ignored = O11yLogbackAppender.install(rec.telemetry())) {
+            long startNanos = System.nanoTime();
+            LoggerFactory.getLogger("demo").info("dag {}", dag);
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            assertTrue(elapsedMs < 2_000, "DAG SLF4J format took too long: " + elapsedMs + " ms");
+            StructuredLogger.LogEntry entry = rec.entries().stream()
+                    .filter(e -> e.message().startsWith("dag "))
+                    .findFirst()
+                    .orElseThrow();
+            assertTrue(
+                    entry.message().length() < 64_000,
+                    "message too large: " + entry.message().length());
+        }
+    }
 }
