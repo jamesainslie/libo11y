@@ -332,8 +332,9 @@ public final class O11yServletFilter extends OncePerRequestFilter {
                 String errorType;
                 if (failure != null) {
                     errorType = failure.getClass().getName();
-                    span.recordException(failure);
-                    span.setStatus(StatusCode.ERROR, failure.getMessage() == null ? "" : failure.getMessage());
+                    // No status message and no exception event: both would carry the exception's
+                    // message, which can quote request data and is not classified.
+                    span.setStatus(StatusCode.ERROR);
                 } else {
                     errorType = HttpSemconv.serverErrorType(status);
                     if (errorType != null) {

@@ -203,7 +203,17 @@ public final class O11yDataSource implements DataSource {
         return wrapConnection(delegate.getConnection(username, password));
     }
 
-    private Connection wrapConnection(Connection conn) {
+    /**
+     * Instruments a connection the application borrowed from the delegate some other way, such as
+     * through the rest of a proxy chain around it, exactly as {@link #getConnection()} instruments
+     * its own. When the system is read from the URL, a connection wrapped here can be the one it is
+     * read from.
+     *
+     * @param conn a connection from the delegate
+     * @return the instrumented connection
+     */
+    public Connection wrapConnection(Connection conn) {
+        Objects.requireNonNull(conn, "conn");
         DbSystem sys = system;
         if (sys == null) {
             sys = detect(conn);

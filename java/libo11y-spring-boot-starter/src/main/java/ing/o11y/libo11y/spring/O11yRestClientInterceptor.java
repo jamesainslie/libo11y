@@ -30,7 +30,8 @@ import org.springframework.http.client.ClientHttpResponse;
  * <p>Methods outside the semantic-convention set are recorded as {@code _OTHER}, with the raw value
  * in {@code http.request.method_original} on the span, and name the span {@code HTTP}. A 4xx or
  * 5xx response marks the span ERROR and sets {@code error.type} to the status code; a failure sets
- * it to the exception class.
+ * it to the exception class. The span status never carries the exception message, which can quote
+ * request data and is not classified.
  */
 public final class O11yRestClientInterceptor implements ClientHttpRequestInterceptor {
     private static final AttributeKey<String> HTTP_METHOD = AttributeKey.stringKey("http.request.method");
@@ -141,8 +142,9 @@ public final class O11yRestClientInterceptor implements ClientHttpRequestInterce
         } catch (IOException | RuntimeException ex) {
             span.setAttribute(ERROR_TYPE, ex.getClass().getName());
             metricAttrs.put(ERROR_TYPE, ex.getClass().getName());
-            span.recordException(ex);
-            span.setStatus(StatusCode.ERROR, ex.getMessage());
+            // No status message and no exception event: both would carry the exception's
+            // message, which can quote request data and is not classified.
+            span.setStatus(StatusCode.ERROR);
             throw ex;
         } finally {
             double seconds = (System.nanoTime() - startNanos) / 1_000_000_000.0;
