@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Libo11y.Internal;
 
 namespace Libo11y.Db;
 
@@ -9,8 +10,9 @@ namespace Libo11y.Db;
 /// </summary>
 public sealed class O11yDbClient
 {
-    private static readonly ActivitySource Source = new("libo11y.db", O11y.Version);
+    private static readonly ActivitySource DefaultSource = new(TraceSources.Db, O11y.Version);
 
+    private readonly ActivitySource? _source;
     private readonly string _dbSystem;
     private readonly string? _dbNamespace;
     private readonly string? _serverAddress;
@@ -28,9 +30,10 @@ public sealed class O11yDbClient
         _dbNamespace = dbNamespace;
         _serverAddress = serverAddress;
         _serverPort = serverPort;
+        _source = telemetry is null ? DefaultSource : telemetry.GetIntegrationActivitySource(TraceSources.Db);
         if (telemetry is not null)
         {
-            var meter = telemetry.CreateMeter("libo11y.db", O11y.Version);
+            var meter = telemetry.CreateMeter(TraceSources.Db, O11y.Version);
             _durationHist = meter.CreateHistogram<double>(
                 "db.client.operation.duration",
                 unit: "s",
@@ -73,7 +76,7 @@ public sealed class O11yDbClient
         }
 
         string spanName = string.IsNullOrEmpty(_dbNamespace) ? op : $"{op} {_dbNamespace}";
-        using var activity = Source.StartActivity(spanName, ActivityKind.Client);
+        using var activity = _source?.StartActivity(spanName, ActivityKind.Client);
         if (activity is not null)
         {
             foreach (var (k, v) in metricTags) activity.SetTag(k, v);

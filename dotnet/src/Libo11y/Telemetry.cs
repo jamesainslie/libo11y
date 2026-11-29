@@ -17,6 +17,7 @@ namespace Libo11y;
 public sealed class Telemetry : IDisposable, IAsyncDisposable
 {
     private readonly TracerProvider? _tracerProvider;
+    private readonly TraceSources? _traceSources;
     private readonly ExportFailures? _traceExportFailures;
     private readonly MeterProvider? _meterProvider;
     private readonly MetricRelay.OwnedScope _metricScope;
@@ -47,6 +48,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
 
     internal Telemetry(
         TracerProvider? tracerProvider,
+        TraceSources? traceSources,
         ExportFailures? traceExportFailures,
         MeterProvider? meterProvider,
         MetricRelay.OwnedScope metricScope,
@@ -65,6 +67,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         List<IDisposable> ownedDisposables)
     {
         _tracerProvider = tracerProvider;
+        _traceSources = traceSources;
         _traceExportFailures = traceExportFailures;
         _meterProvider = meterProvider;
         _metricScope = metricScope;
@@ -86,6 +89,8 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
 
     public IReadOnlyDictionary<string, string> EffectiveConfig() =>
         new Dictionary<string, string>(_effectiveConfig, StringComparer.Ordinal);
+
+    internal ActivitySource? GetIntegrationActivitySource(string name) => _traceSources?.GetSource(name);
 
     /// <summary>Creates a native meter owned and collected by this telemetry handle.</summary>
     public Meter CreateMeter(string name, string? version = null)

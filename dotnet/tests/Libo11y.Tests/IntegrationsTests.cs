@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
+using OpenTelemetry.Trace;
 using Xunit;
 
 namespace Libo11y.Tests;
@@ -104,6 +105,37 @@ public sealed class IntegrationsTests
     }
 
     [Fact]
+    public async Task AspNetCoreMiddleware_ExportsOnlyItsHandlesRequests()
+    {
+        using var first = new O11yRecorder();
+        using var second = new O11yRecorder();
+
+        await Task.WhenAll(
+            ServeAsync(first, "/first"),
+            ServeAsync(second, "/second"));
+
+        AssertSpan(first, "/first");
+        AssertSpan(second, "/second");
+
+        static Task ServeAsync(O11yRecorder recorder, string path)
+        {
+            var middleware = new O11yHttpMiddleware(_ => Task.CompletedTask,
+                new O11yHttpMiddlewareOptions { Telemetry = recorder.Telemetry });
+            var request = new DefaultHttpContext();
+            request.Request.Method = "GET";
+            request.Request.Path = path;
+            return middleware.InvokeAsync(request);
+        }
+
+        static void AssertSpan(O11yRecorder recorder, string path)
+        {
+            var span = Assert.Single(recorder.Spans());
+            Assert.Equal("libo11y.aspnetcore", span.Source.Name);
+            Assert.Equal(path, span.GetTagItem("url.path"));
+        }
+    }
+
+    [Fact]
     public async Task AspNetCoreMiddleware_RecordsSemconvSpanMetricsServerTimingAndCanonicalLine()
     {
         using var rec = new O11yRecorder(o =>
@@ -176,6 +208,43 @@ public sealed class IntegrationsTests
         {
             onRequest(request);
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }
+    }
+
+    [Fact]
+    public async Task HttpMessageHandler_UsesOnlyItsHandlesSamplerAndExporter()
+    {
+        using var sampled = new O11yRecorder(options =>
+        {
+            options.Sampler = new AlwaysOnSampler();
+            options.ActivitySources = ["libo11y.*"];
+        });
+        using var unsampled = new O11yRecorder(options =>
+        {
+            options.Sampler = new AlwaysOffSampler();
+            options.ActivitySources = ["libo11y.*"];
+        });
+        using var first = Client(sampled, expectedRecorded: true);
+        using var second = Client(unsampled, expectedRecorded: false);
+
+        await Task.WhenAll(
+            Task.Run(() => GetAsync(first, "https://sampled.test/")),
+            Task.Run(() => GetAsync(second, "https://unsampled.test/")));
+
+        var span = Assert.Single(sampled.Spans());
+        Assert.Equal("libo11y.http", span.Source.Name);
+        Assert.Equal(O11y.Version, span.Source.Version);
+        Assert.Equal("https://sampled.test/", span.GetTagItem("url.full"));
+        Assert.Empty(unsampled.Spans());
+
+        static HttpClient Client(O11yRecorder recorder, bool expectedRecorded) =>
+            new(new O11yHttpMessageHandler(recorder.Telemetry, innerHandler: new StubHttpHandler(_ =>
+                Assert.Equal(expectedRecorded, Activity.Current?.Recorded ?? false))));
+
+        static async Task GetAsync(HttpClient client, string url)
+        {
+            using var response = await client.GetAsync(url);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         }
     }
 
@@ -294,6 +363,30 @@ public sealed class IntegrationsTests
             span => Equals(span.GetTagItem("url.full"), new Uri(client.BaseAddress, "/allowed").AbsoluteUri));
         Assert.Equal($"00-{span.TraceId}-{span.SpanId}-01|example=state||",
             await allowed.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public void DbClient_ExportsOnlyItsHandlesOperations()
+    {
+        using var first = new O11yRecorder();
+        using var second = new O11yRecorder();
+        using var parent = new Activity("request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        parent.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+
+        new O11yDbClient("postgresql", dbNamespace: "first", telemetry: first.Telemetry)
+            .Execute("SELECT 1", () => 1);
+        new O11yDbClient("postgresql", dbNamespace: "second", telemetry: second.Telemetry)
+            .Execute("SELECT 1", () => 1);
+
+        AssertSpan(first, "first");
+        AssertSpan(second, "second");
+
+        static void AssertSpan(O11yRecorder recorder, string database)
+        {
+            var span = Assert.Single(recorder.Spans());
+            Assert.Equal("libo11y.db", span.Source.Name);
+            Assert.Equal(database, span.GetTagItem("db.namespace"));
+        }
     }
 
     [Fact]

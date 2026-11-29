@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Telemetry.CreateMeter` returns a native `System.Diagnostics.Metrics.Meter`. Use the returned meter directly where code previously accessed `RawMeter`.
 - `Detached.StartLinked` returns a disposable `Detached.LinkedScope`. Keep the scope in the `using` declaration and access the optional span through `scope.Activity`.
+- `O11y.Init` collects application spans under the service name and names in `O11yOptions.ActivitySources`. Add a source explicitly if it previously matched the implicit `libo11y*` subscription.
 
 ### Fixed
 
@@ -33,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Register each injected processor instance once.
 - Write detached carriers as Go-compatible query text, enforce the 32 KiB limit during capture, and keep reading JSON stored by .NET 0.1.0.
 - Start detached jobs in a new trace with a link to the captured origin. Merge carrier baggage into the worker's baggage for the job and restore the worker's context on disposal, even when the source creates no span.
+- Sample and export ASP.NET Core, HTTP client, and database spans with the supplied telemetry handle. Keep their instrumentation scope names stable.
 
 ## [0.1.0] - 2026-11-28
 

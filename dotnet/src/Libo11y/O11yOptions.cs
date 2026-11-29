@@ -98,6 +98,7 @@ public sealed class O11yOptions
     public MetricReader? MetricReader { get; set; }
     public BaseExporter<LogRecord>? LogExporter { get; set; }
     public List<BaseProcessor<LogRecord>> LogProcessors { get; set; } = [];
+    /// <summary>Additional shared activity source names or wildcard patterns to collect.</summary>
     public List<string> ActivitySources { get; set; } = [];
     public List<string> Meters { get; set; } = [];
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(5);
