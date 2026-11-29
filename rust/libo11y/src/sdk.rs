@@ -25,7 +25,7 @@ use crate::export::failures::ExportFailures;
 use crate::layer::{Parts, PartsCell, layers};
 use crate::lifecycle::{
     Busy, DEFAULT_SHUTDOWN_TIMEOUT, FlushError, Op, ShutdownCell, ShutdownError, SignalFailure,
-    Step, StepOutcome, run_steps, run_steps_after_open,
+    Step, StepOutcome, StepProgress, run_steps, run_steps_after_open,
 };
 use crate::log_layer::LogPipeline;
 use crate::metrics::process::ProcessMetrics;
@@ -301,6 +301,7 @@ impl Sdk {
                 signal: Signal::Logs,
                 busy: Some(Arc::clone(&busy[0])),
                 failures: Some(failures),
+                progress: None,
                 run: Box::new(move |timeout| {
                     StepOutcome::from(match op {
                         Op::Shutdown => provider.shutdown_with_timeout(timeout),
@@ -315,6 +316,7 @@ impl Sdk {
             signal: Signal::Metrics,
             busy: Some(Arc::clone(&busy[1])),
             failures: Some(failures),
+            progress: None,
             run: Box::new(move |timeout| {
                 StepOutcome::from(match op {
                     Op::Shutdown => meters.shutdown_with_timeout(timeout),
@@ -329,13 +331,18 @@ impl Sdk {
         // gate and let overlapping shutdown/flush reach healthy processors
         // even while another processor is blocked in an earlier flush.
         let trace_busy = (!tracers.has_processors()).then(|| Arc::clone(&busy[2]));
+        let trace_progress = StepProgress::default();
+        let progress_for_run = trace_progress.clone();
         steps.push(Step {
             signal: Signal::Traces,
             busy: trace_busy,
             failures: Some(failures),
+            progress: Some(trace_progress),
             run: Box::new(move |left| match op {
-                Op::Shutdown => tracers.shutdown_with_timeout(left, requested_timeout),
-                Op::Flush => tracers.force_flush(left, requested_timeout),
+                Op::Shutdown => {
+                    tracers.shutdown_with_timeout(left, requested_timeout, &progress_for_run)
+                }
+                Op::Flush => tracers.force_flush(left, requested_timeout, &progress_for_run),
             }),
         });
         steps

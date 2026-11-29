@@ -207,10 +207,11 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   rely on OpenTelemetry SDK's built-in 2,000-series default cardinality limit
   so user `with_view` closures are evaluated once per instrument per reader. A
   timed-out or still-running `SignalFailure` now also exposes export rejections
-  recorded before the deadline through `errors()` and `source()` while keeping
-  `is_timeout() == true`, and emits `error.type="export_error"` on
-  `o11y.telemetry.dropped` when rejections occurred (`"timeout"` or
-  `"still_running"` when none occurred).
+  or sibling processor errors recorded before the deadline through `errors()`
+  and `source()` while keeping `is_timeout() == true`, and emits
+  `error.type="export_error"` on `o11y.telemetry.dropped` whenever rejections,
+  processor panics, or sibling errors occurred (`"timeout"` or `"still_running"`
+  when none occurred).
 - `libo11y-cli` and `libo11y`: handle non-UTF-8 OS arguments without panicking
   and preserve raw OS path bytes on Unix, normalize uncommon OS read errors,
   verify all 46 `conformance/appregistry` `.want` outputs (including exact
