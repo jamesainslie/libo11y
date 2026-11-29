@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `Telemetry.CreateMeter` returns a native `System.Diagnostics.Metrics.Meter`. Use the returned meter directly where code previously accessed `RawMeter`.
+
 ### Fixed
 
+- Filter native metric tags before aggregation and exemplar sampling, and isolate handle-owned meters with the same name.
 - Preserve structured `ILogger` message templates across console, OTLP and extra sinks so classified values stay in attributes.
 - Apply log attribute policy once before fan-out and reserve `trace_id` and `span_id` for correlation.
 - Classify span attributes, events and links before export, and preserve the provider resource for injected exporters.

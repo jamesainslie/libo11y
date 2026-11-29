@@ -18,6 +18,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
 {
     private readonly TracerProvider? _tracerProvider;
     private readonly MeterProvider? _meterProvider;
+    private readonly MetricRelay.OwnedScope _metricScope;
     private readonly LoggerProvider? _loggerProvider;
     private readonly IDisposable? _logServices;
     private readonly ILoggerFactory _loggerFactory;
@@ -42,6 +43,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     internal Telemetry(
         TracerProvider? tracerProvider,
         MeterProvider? meterProvider,
+        MetricRelay.OwnedScope metricScope,
         LoggerProvider? loggerProvider,
         IDisposable? logServices,
         ILoggerFactory loggerFactory,
@@ -57,6 +59,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     {
         _tracerProvider = tracerProvider;
         _meterProvider = meterProvider;
+        _metricScope = metricScope;
         _loggerProvider = loggerProvider;
         _logServices = logServices;
         _loggerFactory = loggerFactory;
@@ -75,14 +78,15 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     public IReadOnlyDictionary<string, string> EffectiveConfig() =>
         new Dictionary<string, string>(_effectiveConfig, StringComparer.Ordinal);
 
-    public O11yMeter CreateMeter(string name, string? version = null)
+    /// <summary>Creates a native meter owned and collected by this telemetry handle.</summary>
+    public Meter CreateMeter(string name, string? version = null)
     {
         lock (_shutdownLock)
         {
             ObjectDisposedException.ThrowIf(_shutdownTask is not null, this);
-            var meter = new Meter(name, version);
+            var meter = new Meter(new MeterOptions(name) { Version = version, Scope = _metricScope });
             _ownedDisposables.Add(meter);
-            return new O11yMeter(meter, Policy);
+            return meter;
         }
     }
 

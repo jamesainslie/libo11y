@@ -95,6 +95,7 @@ public sealed class WireTests
         string metricWire = Encoding.Latin1.GetString(receiver.MetricRequests.SelectMany(r => r.Body).ToArray());
         Assert.Contains(SpecConstants.SchemaUrl, metricWire);
         Assert.Contains("wire.requests", metricWire);
+        Assert.Contains("System.Runtime", metricWire);
         Assert.DoesNotContain("top-secret-token", metricWire);
     }
 }
