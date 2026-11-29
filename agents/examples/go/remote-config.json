@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "sessionSampleRate": 0.1,
+  "collectors": {
+    "views": true,
+    "actions": true,
+    "errors": true,
+    "vitals": true,
+    "resources": true
+  }
+}

@@ -8,7 +8,7 @@
  * actions, summaries and errors, and a breadcrumb for each finished request: "fetch <METHOD> <host>
  * <status or failed>", or "rpc <method>" for a span with rpc.method, never a path. It runs before the exporting processors, so they see the
  * attributes. A span that starts while the session loads after a grant gets the same treatment,
- * and waits in pending for its session.id and view (R3f).
+ * and waits in pending for its session.id and view.
  */
 import {
   ATTR_RUM_PLATFORM,

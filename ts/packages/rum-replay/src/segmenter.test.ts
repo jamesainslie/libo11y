@@ -222,3 +222,53 @@ test("a view update with a known ID replaces it: a rename or a span context that
     { id: "v1", name: "/users/:id", at: 999, trace_id: "a".repeat(32), span_id: "b".repeat(16) },
   ]);
 });
+
+test("delayed idle checkout keeps envelope start less than or equal to end", () => {
+  const clock = manualTimers(1000);
+  const closed: ClosedSegment[] = [];
+  let pendingCheckout: (() => void) | undefined;
+  let seg: Segmenter | undefined;
+  seg = createSegmenter({
+    recording: "rec-0001",
+    maxMillis: 30_000,
+    maxBytes: 1_048_576,
+    maxEvents: 10_000,
+    maxRequests: 200,
+    timers: {
+      setTimeout(fn, ms) {
+        if (ms === 0) {
+          pendingCheckout = fn;
+          return "checkout";
+        }
+        return clock.timers.setTimeout(fn, ms);
+      },
+      clearTimeout(h) {
+        if (h === "checkout") pendingCheckout = undefined;
+        else clock.timers.clearTimeout(h);
+      },
+    },
+    checkout: () => {
+      seg?.push(meta(clock.now()));
+      seg?.push(full(clock.now()));
+    },
+    onClose: (s) => closed.push(s),
+  });
+  seg.push(meta(1000));
+  seg.push(full(1000));
+  seg.push(move(1001));
+  seg.cut("hide");
+
+  const heldAt = clock.now();
+  seg.push(move(heldAt));
+  // Simulate timer delay before the pending checkout fires.
+  clock.advance(5);
+  assert.ok(pendingCheckout);
+  pendingCheckout();
+  seg.cut("hide");
+
+  const second = closed[1];
+  assert.ok(second);
+  assert.ok(second.envelope.start <= second.envelope.end);
+  assert.equal(second.envelope.start, heldAt);
+  assert.equal(second.envelope.end, heldAt + 5);
+});

@@ -1,0 +1,39 @@
+{
+  "extends": "../../../ts/tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["es2023", "dom", "dom.iterable"],
+    "typeRoots": ["../../../ts/node_modules/@types"],
+    "types": ["node", "bun"],
+    "isolatedDeclarations": false,
+    "declaration": false,
+    "moduleResolution": "bundler",
+    "module": "esnext",
+    "paths": {
+      "@libo11y/spec": ["../../../ts/packages/spec/src/index.ts"],
+      "@libo11y/spec/yaml": ["../../../ts/packages/spec/src/yaml.ts"],
+      "@libo11y/core": ["../../../ts/packages/core/src/index.ts"],
+      "@libo11y/core/testing": ["../../../ts/packages/core/src/testing.ts"],
+      "@libo11y/server": ["../../../ts/packages/server/src/index.ts"],
+      "@libo11y/test": ["../../../ts/packages/test/src/index.ts"],
+      "@libo11y/web": ["../../../ts/packages/web/src/index.ts"],
+      "@libo11y/webext": ["../../../ts/packages/webext/src/index.ts"],
+      "@libo11y/react-native": ["../../../ts/packages/react-native/src/index.ts"],
+      "@libo11y/react-native/expo": ["../../../ts/packages/react-native/src/expo.ts"],
+      "@libo11y/rum": ["../../../ts/packages/rum/src/index.ts"],
+      "@libo11y/rum/bootstrap": ["../../../ts/packages/rum/src/bootstrap.ts"],
+      "@libo11y/rum/webext": ["../../../ts/packages/rum/src/webext.ts"],
+      "@libo11y/rum-react": ["../../../ts/packages/rum-react/src/index.ts"],
+      "@libo11y/rum-tanstack-router": ["../../../ts/packages/rum-tanstack-router/src/index.ts"],
+      "@libo11y/rum-connect": ["../../../ts/packages/rum-connect/src/index.ts"],
+      "@libo11y/rum-replay": ["../../../ts/packages/rum-replay/src/index.ts"],
+      "@libo11y/rum-react-native": ["../../../ts/packages/rum-react-native/src/index.ts"],
+      "@libo11y/rum-react-native/expo": ["../../../ts/packages/rum-react-native/src/expo.ts"],
+      "@libo11y/sourcemaps": ["../../../ts/packages/sourcemaps/src/index.ts"],
+      "@opentelemetry/api": ["../../../ts/node_modules/@opentelemetry/api/build/src/index.d.ts"],
+      "react": ["../../../ts/packages/rum-react/node_modules/@types/react/index.d.ts"],
+      "react-dom/client": ["../../../ts/packages/rum-react/node_modules/@types/react-dom/client.d.ts"],
+      "@tanstack/router-core": ["../../../ts/packages/rum-tanstack-router/node_modules/@tanstack/router-core/dist/esm/index.d.ts"]
+    }
+  },
+  "include": ["./*.ts"]
+}

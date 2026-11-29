@@ -19,6 +19,7 @@ import {
   trace,
 } from "@opentelemetry/api";
 import { activeConsent } from "../consent/active.ts";
+import { recordingGateOf } from "../consent/controller.ts";
 import type { Consent } from "../contracts/consent.ts";
 import type { HttpInstrumentationOptions, HttpRequestInfo } from "../options.ts";
 import { VERSION } from "../version.ts";
@@ -66,9 +67,32 @@ export function consentOf(telemetry: Telemetry | undefined): Consent | undefined
     : undefined;
 }
 
-/** Whether a request may be recorded and carry context: there is no consent, or it is granted. */
+/** Whether a request may be recorded and carry context under the current consent. */
 export function consentAllows(consent: Consent | undefined): boolean {
-  return consent === undefined || consent.state() === "granted";
+  if (consent === undefined) return true;
+  const gate = recordingGateOf(consent);
+  return gate !== undefined ? gate.recording() : consent.state() === "granted";
+}
+
+/** Tracks whether a request still belongs to the grant under which its span started. */
+export function trackRequestConsent(consent: Consent | undefined): {
+  readonly recording: () => boolean;
+  readonly unsubscribe: () => void;
+} {
+  let revoked = !consentAllows(consent);
+  const gate = consent === undefined ? undefined : recordingGateOf(consent);
+  const unsubscribe =
+    gate === undefined
+      ? consent?.subscribe((state) => {
+          if (state !== "granted") revoked = true;
+        })
+      : gate.subscribe((open) => {
+          if (!open) revoked = true;
+        });
+  return {
+    recording: () => !revoked && consentAllows(consent),
+    unsubscribe: () => unsubscribe?.(),
+  };
 }
 
 /**

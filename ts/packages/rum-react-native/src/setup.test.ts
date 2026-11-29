@@ -214,3 +214,136 @@ test("a revoke in a launch that never granted removes what an earlier launch sto
     [],
   );
 });
+
+const RETENTION_PREFIX = "libo11y/libo11y-rum-retention/b/";
+const retained = (storage: { readonly map: Map<string, string> }): string[] =>
+  [...storage.map.keys()].filter((k) => k.startsWith(RETENTION_PREFIX));
+
+/**
+ * Runs a launch that leaves a stored session, a config cache and an unkept session's span in the
+ * retention buffer in storage. Resolves with that session's id.
+ */
+async function earlierLaunch(storage: ReturnType<typeof fakeStorage>): Promise<string> {
+  const a = await harness(
+    {
+      consent: { initial: "granted" },
+      rum: { sessionSampleRate: 0, remoteConfig: remoteConfig({ url: "https://gw.test/_o11y/v1/config" }) },
+    },
+    { storage },
+  );
+  a.telemetry.tracerProvider.getTracer("t").startSpan("detail").end();
+  await a.idle();
+  storage.map.set(CONFIG_STORAGE_KEY, "{}");
+  const id = a.telemetry.rum.sessionId();
+  await a.telemetry.shutdown();
+  assert.ok(id);
+  assert.ok(storage.map.has(SESSION_STORAGE_KEY));
+  assert.ok(retained(storage).length > 0);
+  return id;
+}
+
+test("a denied start removes what an earlier launch stored before setup resolves, so a later grant starts afresh", async () => {
+  const storage = fakeStorage();
+  const id = await earlierLaunch(storage);
+  const h = await started({ consent: { initial: "denied" } }, { storage });
+  assert.equal(storage.map.has(SESSION_STORAGE_KEY), false);
+  assert.equal(storage.map.has(CONFIG_STORAGE_KEY), false);
+  assert.deepEqual(retained(storage), []);
+  h.telemetry.consent.grant();
+  await h.idle();
+  const now = h.telemetry.rum.sessionId();
+  assert.ok(now);
+  assert.notEqual(now, id, "a new session");
+  h.telemetry.rum.addError(new Error("boom"));
+  for (let i = 0; i < 5; i++) await h.idle();
+  assert.equal(
+    h.spans().some((s) => s.name === "detail"),
+    false,
+    "nothing from the earlier launch is sent",
+  );
+});
+
+test("a pending start leaves what an earlier launch stored untouched", async () => {
+  const storage = fakeStorage();
+  await earlierLaunch(storage);
+  const before = new Map(storage.map);
+  const writes = storage.writes();
+  const h = await started({ consent: { initial: "pending" } }, { storage });
+  await h.idle();
+  assert.equal(storage.writes(), writes, "no storage write");
+  assert.deepEqual(storage.map, before);
+});
+
+test("an awaited revoke resolves only once the session, the config cache and the retention buffer are gone from storage", async () => {
+  const storage = fakeStorage();
+  const removeItem = storage.removeItem;
+  // Device storage that takes a while to remove the session and the config cache, longer than
+  // the retention buffer and the retry queue take to clear.
+  storage.removeItem = async (k) => {
+    if (k === SESSION_STORAGE_KEY || k === CONFIG_STORAGE_KEY) await new Promise((r) => setTimeout(r, 50));
+    return removeItem(k);
+  };
+  storage.map.set(CONFIG_STORAGE_KEY, JSON.stringify({ etag: '"v1"', body: { version: "v1", config: {} } }));
+  const h = await started(
+    {
+      consent: { initial: "granted" },
+      rum: { sessionSampleRate: 0, remoteConfig: remoteConfig({ url: "https://gw.test/_o11y/v1/config" }) },
+    },
+    { storage },
+  );
+  h.telemetry.tracerProvider.getTracer("t").startSpan("detail").end();
+  await h.idle();
+  assert.ok(storage.map.has(SESSION_STORAGE_KEY));
+  assert.ok(storage.map.has(CONFIG_STORAGE_KEY));
+  assert.ok(retained(storage).length > 0);
+  await h.telemetry.consent.revoke();
+  assert.equal(storage.map.has(SESSION_STORAGE_KEY), false, "the session");
+  assert.equal(storage.map.has(CONFIG_STORAGE_KEY), false, "the config cache");
+  assert.deepEqual(retained(storage), [], "the retention buffer");
+});
+
+// OTEL_SDK_DISABLED: RUM records nothing, but a denial and a revoke still remove what was stored.
+
+const DISABLED = { OTEL_SDK_DISABLED: "true" } as const;
+
+test("with OTEL_SDK_DISABLED a denied start removes what an earlier launch stored", async () => {
+  const storage = fakeStorage();
+  await earlierLaunch(storage);
+  await started({ env: DISABLED, consent: { initial: "denied" } }, { storage });
+  assert.equal(storage.map.has(SESSION_STORAGE_KEY), false);
+  assert.equal(storage.map.has(CONFIG_STORAGE_KEY), false);
+  assert.deepEqual(retained(storage), []);
+});
+
+test("with OTEL_SDK_DISABLED a pending start keeps what an earlier launch stored, a grant starts nothing, and a revoke removes it", async () => {
+  const storage = fakeStorage();
+  const id = await earlierLaunch(storage);
+  const before = new Map(storage.map);
+  const writes = storage.writes();
+  const h = await started({ env: DISABLED, consent: { initial: "pending" } }, { storage });
+  await h.idle();
+  assert.equal(storage.writes(), writes, "no storage write");
+  assert.deepEqual(storage.map, before);
+  h.telemetry.consent.grant();
+  await h.idle();
+  assert.equal(h.telemetry.rum.sessionId(), undefined, "a grant starts nothing");
+  assert.equal(storage.writes(), writes, "nor writes");
+  assert.ok(storage.map.get(SESSION_STORAGE_KEY)?.includes(id));
+  await h.telemetry.consent.revoke();
+  assert.equal(storage.map.has(SESSION_STORAGE_KEY), false);
+  assert.equal(storage.map.has(CONFIG_STORAGE_KEY), false);
+  assert.deepEqual(retained(storage), []);
+});
+
+test("a revoke after shutdown of a launch that never granted touches no storage", async () => {
+  const storage = fakeStorage();
+  await earlierLaunch(storage);
+  const h = await harness({ consent: { initial: "pending" } }, { storage });
+  await h.telemetry.shutdown();
+  const before = new Map(storage.map);
+  const writes = storage.writes();
+  await h.telemetry.consent.revoke();
+  await h.idle();
+  assert.equal(storage.writes(), writes, "no storage write");
+  assert.deepEqual(storage.map, before);
+});

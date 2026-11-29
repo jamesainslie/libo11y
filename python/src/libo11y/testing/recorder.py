@@ -10,8 +10,6 @@ from types import TracebackType
 from typing import Any, Final, cast
 
 from opentelemetry import trace
-from opentelemetry.sdk._logs import LogRecordProcessor, ReadableLogRecord, ReadWriteLogRecord
-from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.metrics import Exemplar, TraceBasedExemplarFilter
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricsData
 from opentelemetry.sdk.trace import ReadableSpan
@@ -24,6 +22,12 @@ from libo11y._internal.logging_handler import (
     _STANDARD_LOG_ATTRS,  # pyright: ignore[reportPrivateUsage]
     SPAN_ID_KEY,
     TRACE_ID_KEY,
+)
+from libo11y._internal.logs_bridge import (
+    InMemoryLogRecordExporter,
+    LogRecordProcessor,
+    ReadableLogRecord,
+    ReadWriteLogRecord,
 )
 from libo11y._internal.policy import RULE_SECRET
 from libo11y.options import HERMETIC
@@ -171,13 +175,20 @@ class _EmissionProcessor(LogRecordProcessor):
         return True
 
 
+def _walk_attr_value(prefix: str, value: object, out: list[str]) -> None:
+    if isinstance(value, Mapping):
+        for k, v in cast(Mapping[str, Any], value).items():
+            full = f"{prefix}.{k}" if prefix else str(k)
+            out.append(full)
+            _walk_attr_value(full, v, out)
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        for item in cast(Sequence[Any], value):
+            _walk_attr_value(prefix, item, out)
+
+
 def _walk_attr_keys(prefix: str, attrs: Mapping[str, Any]) -> list[str]:
     out: list[str] = []
-    for k, v in attrs.items():
-        full = f"{prefix}.{k}" if prefix else str(k)
-        out.append(full)
-        if isinstance(v, Mapping):
-            out.extend(_walk_attr_keys(full, cast(Mapping[str, Any], v)))
+    _walk_attr_value(prefix, attrs, out)
     return out
 
 
@@ -489,11 +500,13 @@ class Recorder:
             sc = sp.get_span_context()
             if sc is not None and sc.is_valid:
                 recorded.add((sc.trace_id, sc.span_id))
-        emissions = self._log_emissions.snapshot()
-        correlated = {(e.trace_id, e.span_id) for e in emissions} & recorded
+        exported_logs = self.otel_logs()
+        correlated = {
+            (rec.log_record.trace_id or 0, rec.log_record.span_id or 0) for rec in exported_logs
+        } & recorded
         if not correlated:
             return [
-                f"triangle: none of {len(emissions)} log record(s) carries the trace and span "
+                f"triangle: none of {len(exported_logs)} log record(s) carries the trace and span "
                 f"IDs of one of {len(spans)} recorded span(s)"
             ]
         exemplars = self.exemplars(metric)

@@ -116,6 +116,7 @@ func collectSources(root string) ([]sourceFile, error) {
 		"go/README.md",
 		"go/o11yrum/README.md",
 		"go/o11ysql/README.md",
+		"go/o11ymcp/README.md",
 		"ts/README.md",
 		"rust/README.md",
 		"python/README.md",

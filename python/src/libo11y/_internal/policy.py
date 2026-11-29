@@ -101,11 +101,12 @@ class SensitivityPolicy:
         recorder: ViolationRecorder | None = None,
     ) -> None:
         if pii_mode is PIIMode.HASH and (
-            pii_hash_key is None or len(pii_hash_key) < MIN_PII_HASH_KEY_LEN
+            not isinstance(pii_hash_key, (bytes, bytearray))
+            or len(pii_hash_key) < MIN_PII_HASH_KEY_LEN
         ):
             raise PIIHashKey()
         self.pii_mode = pii_mode
-        self._key = pii_hash_key or b""
+        self._key = bytes(pii_hash_key) if isinstance(pii_hash_key, (bytes, bytearray)) else b""
         self._app = dict(app_classes) if app_classes else {}
         self._recorder = recorder
 

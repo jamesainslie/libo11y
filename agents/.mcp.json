@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "libo11y": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@libo11y/mcp@0.1.0"
+      ]
+    }
+  }
+}

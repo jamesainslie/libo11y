@@ -6,7 +6,6 @@
 
 import { AppLifecycle } from '@libo11y/react-native/internal';
 import type { ConfigCacheStorage } from '@libo11y/rum/core';
-import type { ConsentController } from '@libo11y/web/portable';
 import type { KeyValueStorage } from '@libo11y/react-native';
 import { ReactNativeDeps } from '@libo11y/react-native/internal';
 import type { ReactNativeSetupOptions } from '@libo11y/react-native';
@@ -44,7 +43,17 @@ export interface AppStartOptions {
 export function createAppStart(o: AppStartOptions): AppStart;
 
 // @public
-export function preloadedStorage(storage: KeyValueStorage, keys: readonly string[]): Promise<ConfigCacheStorage>;
+export interface DeviceSessionStore extends SessionStore {
+    flush(): Promise<void>;
+}
+
+// @public
+export interface PreloadedStorage extends ConfigCacheStorage {
+    flush(): Promise<void>;
+}
+
+// @public
+export function preloadedStorage(storage: KeyValueStorage, keys: readonly string[]): Promise<PreloadedStorage>;
 
 // @public
 export function reactNativeBinding(deps: ReactNativeDeps, o: ReactNativeBindingOptions): ReactNativeRumBind;
@@ -53,7 +62,6 @@ export function reactNativeBinding(deps: ReactNativeDeps, o: ReactNativeBindingO
 export interface ReactNativeBindingOptions {
     readonly fetch?: typeof globalThis.fetch;
     readonly install: boolean;
-    readonly onConsent?: (controller: ConsentController) => void;
 }
 
 // @public
@@ -117,7 +125,7 @@ export interface StartupTimingLike {
 }
 
 // @public
-export function storageSessionStore(storage: KeyValueStorage): SessionStore;
+export function storageSessionStore(storage: KeyValueStorage): DeviceSessionStore;
 
 // (No @packageDocumentation comment for this package)
 

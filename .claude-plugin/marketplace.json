@@ -1,0 +1,21 @@
+{
+  "name": "libo11y",
+  "owner": {
+    "name": "James Ainslie",
+    "url": "https://github.com/jamesainslie"
+  },
+  "metadata": {
+    "description": "Official Claude Code plugin marketplace for libo11y and libo11y RUM."
+  },
+  "plugins": [
+    {
+      "name": "libo11y",
+      "source": "./agents",
+      "description": "Consumer and contributor skills plus the libo11y MCP server for adopting, querying, and troubleshooting libo11y and libo11y RUM.",
+      "version": "0.1.0",
+      "homepage": "https://o11y.ing",
+      "repository": "https://github.com/jamesainslie/libo11y",
+      "license": "Apache-2.0"
+    }
+  ]
+}

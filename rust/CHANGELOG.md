@@ -75,19 +75,29 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
 - `libo11y`: queue `Sdk::shutdown` behind an active `force_flush` under one
   shared deadline so in-flight flushes cannot race shutdown, open the
   failure-recording window before waiting on an active flush (with an RAII drop
-  guard so panics never leak windows), and keep `o11y.telemetry.dropped`
-  reporting strictly within the remaining shutdown deadline.
+  guard so panics never leak windows), keep `o11y.telemetry.dropped` reporting
+  strictly within the remaining shutdown deadline, and classify wrapped
+  `opentelemetry_sdk` provider timeout errors (`Shutdown errors: [Timeout(..)]`,
+  `errs: [.., Err(Timeout(..))]`, `[Timeout(..)]`) as timeouts in
+  `ShutdownError`, `FlushError` (preserving the provider's reported duration),
+  and `o11y.telemetry.dropped` (unless an export failure was also recorded).
 - `libo11y`: make libo11y-built OTLP headers (both ASCII and `*-bin` binary
   metadata) authoritative over ambient `OTEL_EXPORTER_OTLP_*HEADERS` on HTTP
   and gRPC exporters (including hermetic mode), validate malformed OTLP/HTTP
   (with both `reqwest::Url` and `http::Uri`) and OTLP/gRPC endpoints at init
   across all three signals with sanitized error text, sanitize
   `OtlpHttpMetricSink` `Debug` output and strip URL credentials from OTLP/HTTP
-  metric transport errors, bound OTLP HTTP and gRPC metric retries with jitter
-  under one export deadline (honoring `Retry-After` and gRFC A6
-  `grpc-retry-pushback-ms`), and deliver OTLP HTTP/gRPC metrics partial-success
-  diagnostics directly to `ErrorHandler` even without a global `tracing`
-  subscriber.
+  metric transport errors, bound full OTLP/gRPC metric RPCs (headers, body,
+  and trailers) and OTLP HTTP/gRPC metric retries with jitter under one export
+  deadline, drain in-flight metric retry backoffs on `Sdk::shutdown` after
+  opening the failure window while preserving the final export attempt, decode
+  `google.rpc.RetryInfo` (gating `RESOURCE_EXHAUSTED` retries on `RetryInfo`),
+  honor integer and HTTP-date `Retry-After` and signed 32-bit gRFC A6
+  `grpc-retry-pushback-ms` as a floor over jittered exponential backoff without
+  shortening explicit server delays, propagate OTLP/HTTP 2xx response body read,
+  oversize, and decode errors as non-retryable failures, and deliver OTLP
+  HTTP/gRPC metrics partial-success diagnostics directly to `ErrorHandler` even
+  without a global `tracing` subscriber.
 - `libo11y`: include instrumentation scope attributes in exemplar `ScopeKey`
   so meters with distinct scope attributes do not collide, preserve exemplars
   on original streams retained by other views while skipping renamed target

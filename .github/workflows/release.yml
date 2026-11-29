@@ -268,6 +268,7 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           for manifest in ts/packages/*/package.json; do
+            [[ "$manifest" == "ts/packages/mcp/package.json" ]] && continue
             got="$(jq -r .version "$manifest")"
             if [[ "$got" != "$VERSION" ]]; then
               echo "::error::$manifest is at version $got, not $VERSION; the release commit runs bun scripts/release.ts version $VERSION"
@@ -345,8 +346,14 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           got="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' python/pyproject.toml | head -n 1)"
-          if [[ "$got" != "$VERSION" ]]; then
-            echo "::error::python/pyproject.toml is at version ${got:-unset}, not $VERSION"
+          if [[ -z "$got" ]]; then
+            echo "::error::python/pyproject.toml is missing a version"
+            exit 1
+          fi
+          got_pep440="$(scripts/python-release-check.sh --pep440 "$got")"
+          want_pep440="$(scripts/python-release-check.sh --pep440 "$VERSION")"
+          if [[ "$got_pep440" != "$want_pep440" ]]; then
+            echo "::error::python/pyproject.toml is at version ${got} (PEP 440: ${got_pep440}), not $VERSION (PEP 440: ${want_pep440})"
             exit 1
           fi
       - name: Check the Python changelog has release notes
@@ -366,7 +373,17 @@ jobs:
         if: steps.tag.outputs.kind == 'python'
         env:
           VERSION: ${{ steps.tag.outputs.version }}
-        run: scripts/python-release-check.sh "v$VERSION"
+        run: scripts/python-release-check.sh "v$VERSION" --out-dir "$RUNNER_TEMP/python-dist"
+      - name: Upload the validated Python distribution artifacts
+        if: steps.tag.outputs.kind == 'python'
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: |
+            ${{ runner.temp }}/python-dist/*.whl
+            ${{ runner.temp }}/python-dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
 
       # The Rust branch. Every publishable crate in rust/ must carry the tag's
       # version, rust/CHANGELOG.md must hold its release notes, and both the
@@ -524,9 +541,83 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: scripts/ops-release-check.sh "v$VERSION"
 
-  release:
+  # Release evaluation gate for go/o11ymcp/v* releases: runs every scenario in
+  # agents/evals three times against the pinned model, compares pass counts
+  # against the previous go/o11ymcp release baseline to name regressions, and
+  # honors explicit waivers recorded in agents/evals/waivers.json.
+  mcp-evals:
     needs: verify
-    if: needs.verify.outputs.kind == 'go'
+    if: needs.verify.outputs.dir == 'go/o11ymcp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: agent-evals
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache-dependency-path: go/o11ymcp/go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.x"
+      - name: Install Claude Code CLI
+        run: npm install --global @anthropic-ai/claude-code
+      - name: Fetch previous release eval baseline
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_TAG: ${{ github.ref_name }}
+        run: |
+          prev_tag="$(git tag --list 'go/o11ymcp/v*' --sort=-v:refname | grep -Fxv "$CURRENT_TAG" | head -n 1 || true)"
+          if [[ -n "$prev_tag" ]]; then
+            if gh release download "$prev_tag" --pattern 'eval-results.json' --output "$RUNNER_TEMP/prev-eval-results.json" 2>/dev/null; then
+              echo "path=$RUNNER_TEMP/prev-eval-results.json" >>"$GITHUB_OUTPUT"
+              echo "Loaded baseline from $prev_tag"
+            else
+              echo "No eval-results.json attached to previous release $prev_tag"
+            fi
+          fi
+      - name: Run release agent evaluation gate
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          BASELINE_PATH: ${{ steps.baseline.outputs.path }}
+        run: |
+          if [[ -z "${OPENROUTER_API_KEY:-}" && -z "${ANTHROPIC_API_KEY:-}" ]]; then
+            echo "::error::neither OPENROUTER_API_KEY nor ANTHROPIC_API_KEY is configured in the agent-evals GitHub environment"
+            exit 1
+          fi
+          args=(
+            run
+            --runs 3
+            --release "$VERSION"
+            --waivers agents/evals/waivers.json
+            --out-dir "$RUNNER_TEMP/eval-out"
+          )
+          if [[ -n "${BASELINE_PATH:-}" ]]; then
+            args+=(--baseline "$BASELINE_PATH")
+          fi
+          scripts/o11ymcp-eval.sh "${args[@]}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mcp-eval-results
+          path: ${{ runner.temp }}/eval-out/eval-results.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  release:
+    needs: [verify, mcp-evals]
+    if: always() && needs.verify.result == 'success' && (needs.mcp-evals.result == 'success' || needs.mcp-evals.result == 'skipped') && needs.verify.outputs.kind == 'go'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -535,6 +626,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: needs.verify.outputs.dir == 'go/o11ymcp'
+        with:
+          name: mcp-eval-results
+          path: ${{ runner.temp }}/eval-out
       - name: Publish the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -550,7 +646,7 @@ jobs:
           scripts/release-notes.sh "$VERSION" "$CHANGELOG" >"$notes"
           title="$MODULE v$VERSION"
           # The main module's release is the repository's Latest release; the
-          # submodules' releases, and o11yrum's, never take it.
+          # submodules' releases, o11yrum's, and o11ymcp's never take it.
           latest=false
           if [[ "$DIR" == "go" && "$PRERELEASE" == "false" ]]; then
             latest=true
@@ -560,6 +656,9 @@ jobs:
             gh release edit "$TAG" --title "$title" --notes-file "$notes" --prerelease="$PRERELEASE" --latest="$latest"
           else
             gh release create "$TAG" --title "$title" --notes-file "$notes" --verify-tag --prerelease="$PRERELEASE" --latest="$latest"
+          fi
+          if [[ "$DIR" == "go/o11ymcp" && -f "$RUNNER_TEMP/eval-out/eval-results.json" ]]; then
+            gh release upload "$TAG" --clobber "$RUNNER_TEMP/eval-out/eval-results.json"
           fi
 
   proxy:
@@ -728,7 +827,8 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/mcp-dist"
-          mkdir -p "$out"
+          raw="$RUNNER_TEMP/mcp-raw"
+          mkdir -p "$out" "$raw"
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             os="${target%/*}"
             arch="${target#*/}"
@@ -737,13 +837,14 @@ jobs:
               ext=".exe"
             fi
             stage="$RUNNER_TEMP/stage-$os-$arch"
-            mkdir -p "$stage"
+            mkdir -p "$stage" "$raw/$os-$arch"
             (
               cd go/o11ymcp
               GOWORK=off CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
                 go build -trimpath -ldflags "-s -w -X main.version=v${VERSION}" \
                 -o "$stage/libo11y-mcp$ext" ./cmd/libo11y-mcp
             )
+            cp "$stage/libo11y-mcp$ext" "$raw/$os-$arch/libo11y-mcp$ext"
             cp LICENSE "$stage/LICENSE"
             if [[ "$os" == "windows" ]]; then
               (cd "$stage" && zip -q "$out/libo11y-mcp-v${VERSION}-${os}-${arch}.zip" "libo11y-mcp$ext" LICENSE)
@@ -752,11 +853,93 @@ jobs:
             fi
           done
           (cd "$out" && sha256sum libo11y-mcp-v* >SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mcp-raw-binaries
+          path: ${{ runner.temp }}/mcp-raw
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload binaries and SHA256SUMS to the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release upload "$TAG" --clobber "$RUNNER_TEMP"/mcp-dist/*
+
+  # Packs and publishes @libo11y/mcp and its six platform binary packages for
+  # a go/o11ymcp tag, attaching every packed tarball to the GitHub Release.
+  # Brand-new packages not yet on npm stay tarballs on the GitHub Release
+  # until published once by hand with trusted publishing configured.
+  mcp-npm:
+    needs: [verify, release, mcp-binaries]
+    if: needs.verify.outputs.dir == 'go/o11ymcp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.x"
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v8
+        with:
+          name: mcp-raw-binaries
+          path: ${{ runner.temp }}/mcp-raw
+      - name: Install a pinned npm
+        run: npm install --global npm@11.21.2
+      - name: Pack @libo11y/mcp and its platform packages
+        run: |
+          node ts/packages/mcp/pack.mjs \
+            --version "$VERSION" \
+            --bin-dir "$RUNNER_TEMP/mcp-raw" \
+            --out-dir "$RUNNER_TEMP/mcp-packs" >"$RUNNER_TEMP/mcp-tarballs.txt"
+      - name: Plan what publishes to npm
+        run: |
+          plan="$RUNNER_TEMP/mcp-packs/plan.tsv"
+          scripts/ts-npm-plan.sh plan "$VERSION" "$RUNNER_TEMP/mcp-tarballs.txt" >"$plan"
+          unpublished="$(scripts/ts-npm-plan.sh names "$plan" tarball)"
+          {
+            echo "### @libo11y/mcp npm publish plan for $VERSION"
+            echo
+            echo "| Package | Action |"
+            echo "| --- | --- |"
+            while IFS=$'\t' read -r action pkg file; do
+              case "$action" in
+                publish) echo "| \`$pkg\` | publish to npm |" ;;
+                present) echo "| \`$pkg\` | already on npm |" ;;
+                new) echo "| \`$pkg\` | not on npm yet: \`$file\` on the GitHub Release only |" ;;
+              esac
+            done <"$plan"
+          } >>"$GITHUB_STEP_SUMMARY"
+          for pkg in $unpublished; do
+            echo "::warning::$pkg is not on npm yet, so this release attaches its tarball to the GitHub Release and does not publish it. Publish its first version by hand and set up its trusted publisher."
+          done
+      - name: Publish existing packages to npm with provenance
+        run: |
+          dist_tag=latest
+          if [[ "$PRERELEASE" == "true" ]]; then
+            dist_tag=next
+          fi
+          while IFS=$'\t' read -r action pkg file; do
+            case "$action" in
+              publish) npm publish --provenance --access public --tag "$dist_tag" "$RUNNER_TEMP/mcp-packs/$file" </dev/null ;;
+              present) echo "$pkg is already on the registry at this version; skipping it" ;;
+              new) echo "$pkg is not on npm yet; skipping it" ;;
+            esac
+          done <"$RUNNER_TEMP/mcp-packs/plan.tsv"
+      - name: Attach @libo11y/mcp tarballs to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" --clobber "$RUNNER_TEMP"/mcp-packs/*.tgz
 
   # Publishes ghcr.io/jamesainslie/libo11y-mcp for a go/o11ymcp tag, for
   # linux/amd64 and linux/arm64, with build provenance attested.
@@ -900,7 +1083,7 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          want="$(find ts/packages -mindepth 2 -maxdepth 2 -name package.json | wc -l)"
+          want="$(find ts/packages -mindepth 2 -maxdepth 2 -name package.json ! -path 'ts/packages/mcp/package.json' | wc -l)"
           got="$(wc -l <"$RUNNER_TEMP/tarballs.txt")"
           if [[ "$got" -ne "$want" ]]; then
             echo "::error::pack wrote $got tarballs for $want packages"
@@ -1223,17 +1406,13 @@ jobs:
       # signs PEP 740 digital attestations. No PyPI token is stored.
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - name: Download the validated sdist and wheel from verify
+        uses: actions/download-artifact@v8
         with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: false
-          python-version: "3.13"
-      - name: Build sdist and wheel
-        run: uv build --out-dir dist python
+          name: python-dist
+          path: dist
       - name: Publish to PyPI with trusted publishing and attestations
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1 (v1.14.3)
         with:
           packages-dir: dist/
           attestations: true
@@ -1257,14 +1436,15 @@ jobs:
           python-version: "3.13"
       - name: Wait for PyPI to serve libo11y at the released version
         run: |
+          pep440="$(scripts/python-release-check.sh --pep440 "$VERSION")"
           for attempt in $(seq 1 20); do
-            if curl -fsS "https://pypi.org/pypi/libo11y/${VERSION}/json" >/dev/null 2>&1; then
+            if curl -fsS "https://pypi.org/pypi/libo11y/${pep440}/json" >/dev/null 2>&1; then
               exit 0
             fi
-            echo "attempt $attempt: PyPI does not serve libo11y $VERSION yet" >&2
+            echo "attempt $attempt: PyPI does not serve libo11y $pep440 yet" >&2
             sleep 30
           done
-          echo "::error::PyPI did not serve libo11y $VERSION"
+          echo "::error::PyPI did not serve libo11y $pep440"
           exit 1
       - name: Install from PyPI into a fresh venv and run consumer smoke test
         run: scripts/python-release-check.sh "v$VERSION" --from-pypi

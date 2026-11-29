@@ -26,8 +26,9 @@ Requires Zig 0.17.1.
   `telemetry.sdk.*` values, leave out `process.runtime.*`, and name the
   instrumentation scope of the SDK's own telemetry. `o11ytest.Options` has
   the same fields.
-- `zig build test -Dtest-filter=<text>`, run in `zig/`, runs only the tests
-  whose name contains the text.
+- `zig build test -Dtest-filter=<text>` runs only the tests whose name
+  contains the text, from the repository root or from `zig/`. The
+  conformance suite follows the filter too.
 
 ### Changed
 
@@ -58,6 +59,35 @@ Requires Zig 0.17.1.
   shut telemetry down at once there, without waiting for anything.
 - Both manifests declare `minimum_zig_version = "0.17.1"`, the version the
   package is built and tested with. They said 0.17.0.
+- The derived `service.instance.id` outside Kubernetes is one random
+  UUIDv4 per process, as the specification says and as Go now does. It was
+  drawn again for every SDK, so two SDKs in one process reported two
+  instances. All of its random bits now come from the system, where they
+  came from a generator seeded with 64 bits. An explicit ID and the
+  Kubernetes derivation are unchanged.
+- `o11ypg` and `o11ysqlite` omit `db.query.text` when a statement has a
+  construct whose literal or comment boundaries depend on server settings
+  or version: an odd run of backslashes before a quote in a plain
+  PostgreSQL or MySQL string, or a MySQL or MariaDB versioned comment. A
+  statement such as `SELECT 'prefix\'private_marker'` exported part of its
+  literal before. Collection inference recognizes a table alias before a
+  table-list comma, so `FROM users a, orders b` names no collection, and
+  SQLite `[bracket]` table names. Both match Go.
+- The OTLP/gRPC transport reads `google.rpc.RetryInfo` as the only server
+  throttle, as Go's `otlptracegrpc` does. It also read
+  `grpc-retry-pushback-ms` and `retry-after`.
+- `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` above the queue size falls back to the
+  default batch size, or to the queue size when that is smaller, as in Go.
+  It was cut to the queue size.
+- A later `BatchSpanProcessor`, `SimpleSpanProcessor` or
+  `SimpleLogProcessor` shutdown call returns the first call's result, as
+  the other processors do, and the exporter is shut down once.
+- Canceling the task that runs `o11y.shutdownOnSignals` ends its wait, and
+  the shutdown then runs as after a signal. The wait ignored cancellation
+  when it had a pipe. `SignalOptions.signals` defaults to an empty list for
+  a Windows target, so the options compile there for `shutdownOnEvent`.
+- `OTEL_TRACES_SAMPLER_ARG=NaN` is an invalid argument: it is reported and
+  a ratio of 1 applies. It was taken as a ratio and sampled nothing.
 
 ### Fixed
 
@@ -76,6 +106,16 @@ Requires Zig 0.17.1.
 - A second `Telemetry.shutdown` caller stops waiting when its own timeout
   passes and gets `error.Timeout` for every signal. It waited for the first
   caller without a bound.
+- The first `Telemetry.shutdown` caller returns by its deadline too. A
+  part that ignored its deadline, such as an injected span processor, held
+  the caller until it returned. Each signal now shuts down as its own task,
+  a signal still running at the deadline is reported as `error.Timeout`,
+  and `Telemetry.deinit` waits for it. The signals stop a little ahead of
+  the caller's deadline, and the result is published before the
+  `o11y.telemetry.dropped` events are written, both as in Go.
+- A batch worker keeps running when an exporter returns `error.Canceled`
+  on its own. It stopped, and the batches queued after that were released
+  unexported by a shutdown that reported success.
 - A later `BatchLogProcessor` shutdown call returns the first call's
   result. It returned success whatever the first call found.
 - The OTLP/HTTP and OTLP/gRPC transports no longer run a network attempt
@@ -98,7 +138,28 @@ Requires Zig 0.17.1.
 - A group or list under a key the policy hashes is tokenized whole. The
   log pipeline pruned it at its walk's depth bound first, so a value nested
   more than 16 levels deep got a token that differed from the one in
-  `conformance/vectors/pii-hash.json` and from the other signals.
+  `conformance/vectors/pii-hash.json` and from the other signals. The
+  attribute replacer still runs on the leaves, the violation is counted
+  once per leg, and a value that contains itself is tokenized in bounded
+  work.
+- An event is dropped when memory runs out before its reserved
+  `event.name` can be attached. It was emitted with the caller's attributes
+  alone.
+- The text console quotes a key that holds a space, `=`, a quote or a
+  control character, as Go's `slog.TextHandler` does, so a key such as
+  `label=x trace_id` cannot read as two fields. The JSON console writes
+  U+FFFD for bytes that are not valid UTF-8, so every line is valid JSON.
+- A parsed registry (`AppRegistrySource.registry`) that declares an
+  attribute twice is rejected. The later declaration replaced the earlier,
+  so a `public` one could replace a `secret` one.
+- `o11y.redact` renders an enum value that has no name as its number. A
+  non-exhaustive enum holding such a value was a safety panic.
+- An `o11y.Record` copies a value that contains itself in bounded work. The
+  copy recursed until the stack ran out.
+- The OTLP transports try one new socket at once when a connect is
+  interrupted. On macOS a signal that interrupts `connect` leaves the
+  socket unusable, and Zig 0.17.1 reports that as `ConnectionPending` or
+  `Unexpected`. The export failed with no retry.
 - The text console writes a nested group as one `group.member=value` per
   leaf at every depth, as Go's `slog.TextHandler` does. A group inside a
   group was written as a JSON object.
@@ -122,6 +183,17 @@ Requires Zig 0.17.1.
   cannot build the header list for a hop. It fell back to the caller's
   original headers, which on a cross-origin redirect still held the trace
   context and privileged headers it was meant to strip.
+- `o11yhttp.Client` does not send a typed `Authorization` or `Host` header
+  (`headers.authorization`, `headers.host`) to another origin after a
+  redirect. Only the header lists were stripped.
+- `o11yhttp.Client.fetch` returns an error for a response body that does
+  not decompress. It dereferenced a null error and crashed.
+- `o11yhttp.Client` treats a 1xx, 204 or 304 response as having no body,
+  whatever its headers say. A 304 that named the length of the body it did
+  not send made `fetch`, and the request's `deinit`, wait on the open
+  connection.
+- `o11yhttp.Client.request` ends its span when it fails while it is set
+  up. The span was never ended, so it was never recorded or released.
 - `o11yhttp.Client.fetch` no longer crashes on a `HEAD` request in a
   release build. It drained the response body through the standard
   library's shared empty reader, which is read-only memory there, as

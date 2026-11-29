@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.Reflection;
+using Microsoft.Extensions.Logging;
+using OpenTelemetry;
+using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Resources;
 using Xunit;
 
@@ -82,6 +85,77 @@ public sealed class ResourceAndConfigTests
         string expectedVersion = typeof(ResourceBuilder).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
         Assert.Equal(expectedVersion, telemetry.ResourceAttributes["telemetry.sdk.version"]);
+    }
+
+    [Fact]
+    public void EffectiveConfig_ReportsSharedKeysAndSanitizesConfiguredEndpoints()
+    {
+        using var telemetry = O11y.Init(new O11yOptions
+        {
+            ServiceName = "summary-resource",
+            Environment = "test",
+            Version = "1.2.3",
+            ConsoleEnabled = false,
+            ConsoleLevel = LogLevel.Warning,
+            Propagators = [new BaggagePropagator()],
+            Env = new Dictionary<string, string>
+            {
+                ["OTEL_SDK_DISABLED"] = "true",
+                ["OTEL_TRACES_SAMPLER"] = "Always_OFF",
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = "https://app:token@collector.example/base?key=private#private",
+                ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = "https://collector.example/custom?key=private",
+                ["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"] = " ",
+                ["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = "https://app:token/fragment@collector.example/",
+            },
+        });
+        var expected = new Dictionary<string, string>
+        {
+            ["service.name"] = "summary-resource",
+            ["service.version"] = "1.2.3",
+            ["traces"] = "none",
+            ["metrics"] = "none",
+            ["logs"] = "none",
+            ["console"] = "off",
+            ["level"] = "WARN",
+            ["sampler"] = "always_off",
+            ["propagators"] = "baggage",
+            ["runtime_metrics"] = "false",
+            ["endpoint"] = "https://collector.example/base",
+            ["traces_endpoint"] = "https://collector.example/custom",
+            ["logs_endpoint"] = "unparseable",
+        };
+
+        Assert.Equal(expected.OrderBy(pair => pair.Key), telemetry.EffectiveConfig().OrderBy(pair => pair.Key));
+    }
+
+    [Theory]
+    [InlineData(false, "alpha,zeta")]
+    [InlineData(true, "first,zeta,alpha")]
+    public void EffectiveConfig_OrdersFieldsWithinEachPropagator(bool compose, string expected)
+    {
+        var propagator = new ReverseFieldsPropagator("alpha", "zeta");
+        using var telemetry = O11y.Init(new O11yOptions
+        {
+            ServiceName = "propagator-summary",
+            Environment = "test",
+            Env = O11yEnv.Hermetic,
+            ConsoleEnabled = false,
+            RuntimeMetrics = false,
+            Propagators = compose ? [new ReverseFieldsPropagator("first", "zeta"), propagator] : [propagator],
+        });
+
+        Assert.Equal(expected, telemetry.EffectiveConfig()["propagators"]);
+    }
+
+    private sealed class ReverseFieldsPropagator(params string[] fields) : TextMapPropagator
+    {
+        public override ISet<string> Fields { get; } = new SortedSet<string>(
+            fields, Comparer<string>.Create((left, right) => StringComparer.Ordinal.Compare(right, left)));
+
+        public override PropagationContext Extract<T>(
+            PropagationContext context, T carrier, Func<T, string, IEnumerable<string>?> getter) => context;
+
+        public override void Inject<T>(PropagationContext context, T carrier, Action<T, string, string> setter) { }
     }
 
     [Theory]

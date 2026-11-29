@@ -106,3 +106,39 @@ def test_sdist_ships_license_and_no_tests_or_conformance_files(dist: Path) -> No
     assert f"{root}/src/libo11y/py.typed" in names
     assert f"{root}/src/_libo11y_pytest.py" in names
     assert [n for n in names if {"tests", "conformance"} & set(n.split("/"))] == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        ("0.2.0", "0.2.0"),
+        ("v0.2.0", "0.2.0"),
+        ("0.2.0-rc.1", "0.2.0rc1"),
+        ("0.2.0-alpha.1", "0.2.0a1"),
+        ("0.2.0-beta.2", "0.2.0b2"),
+        ("0.2.0-dev.3", "0.2.0.dev3"),
+        ("0.2.0rc1", "0.2.0rc1"),
+    ],
+)
+def test_release_check_normalizes_pep440_versions(raw: str, want: str) -> None:
+    script = PYTHON_DIR.parent / "scripts" / "python-release-check.sh"
+    res = subprocess.run(
+        [str(script), "--pep440", raw],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert res.stdout.strip() == want
+
+
+def test_release_check_rejects_non_pep440_version() -> None:
+    script = PYTHON_DIR.parent / "scripts" / "python-release-check.sh"
+    res = subprocess.run(
+        [str(script), "--pep440", "0.2.0-foo.1"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode != 0

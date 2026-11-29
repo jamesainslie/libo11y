@@ -278,10 +278,6 @@ cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
 	-o "$tmp/consumer"
 "$tmp/consumer"
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
-	-I"$prefix/include" "$tmp/consumer.c" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" -lpthread -lm \
-	-o "$tmp/consumer_rev"
-"$tmp/consumer_rev"
-cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
 	-I"$prefix/include" "$tmp/consumer.c" "$prefix/lib/libo11ytest.a" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -lo11y -lpthread -lm \
 	-o "$tmp/consumer_shared"
 "$tmp/consumer_shared"

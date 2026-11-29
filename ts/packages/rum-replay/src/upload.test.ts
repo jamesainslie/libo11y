@@ -217,6 +217,12 @@ test("past maxQueue the oldest unsent segment is dropped", async () => {
 
 test("past maxQueueBytes the oldest unsent segment is dropped", async () => {
   const clock = manualTimers(0);
+  const env1 = envelope(1);
+  const env2 = envelope(2);
+  const env3 = envelope(3);
+  const size1 = (await gzipJson(env1)).byteLength;
+  const size2 = (await gzipJson(env2)).byteLength;
+  const size3 = (await gzipJson(env3)).byteLength;
   const sent: number[] = [];
   let release: (() => void) | undefined;
   const up = createUploader({
@@ -234,11 +240,12 @@ test("past maxQueueBytes the oldest unsent segment is dropped", async () => {
     allowed: () => true,
     timers: clock.timers,
     maxQueue: 4,
-    maxQueueBytes: 1,
+    // Fits active segment 1 plus one pending segment, so segment 3 evicts segment 2.
+    maxQueueBytes: size1 + Math.max(size2, size3),
   });
-  up.enqueue(SESSION, envelope(1));
-  up.enqueue(SESSION, envelope(2));
-  up.enqueue(SESSION, envelope(3));
+  up.enqueue(SESSION, env1);
+  up.enqueue(SESSION, env2);
+  up.enqueue(SESSION, env3);
   await settle();
   release?.();
   await settle();
@@ -269,4 +276,229 @@ test("a body over the keepalive quota is sent without keepalive", async () => {
   const deadline = Date.now() + 5000;
   while (sent.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
   assert.equal(sent[0]?.init.keepalive, false);
+});
+
+test("a hung upload times out via AbortSignal and retries", async () => {
+  const clock = manualTimers(1_700_000_000_000);
+  const attempts: { url: URL; signal: AbortSignal | undefined }[] = [];
+  const up = createUploader({
+    url: "https://app.test/_o11y/v1/replay",
+    service: "shop",
+    fetch: ((url: string, init?: RequestInit) => {
+      const signal = init?.signal ?? undefined;
+      attempts.push({ url: new URL(url), signal });
+      if (attempts.length === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      }
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }) as unknown as typeof fetch,
+    allocate: async () => 0,
+    now: () => clock.now(),
+    allowed: () => true,
+    timers: clock.timers,
+    maxQueue: 4,
+    maxQueueBytes: 4_194_304,
+    timeoutMillis: 2_000,
+  });
+
+  up.enqueue(SESSION, envelope(1));
+  await settle();
+  assert.equal(attempts.length, 1);
+  assert.ok(attempts[0]?.signal, "fetch receives an AbortSignal");
+  assert.equal(attempts[0]?.signal?.aborted, false);
+
+  clock.advance(1999);
+  await settle();
+  assert.equal(attempts[0]?.signal?.aborted, false);
+  assert.equal(attempts.length, 1);
+
+  clock.advance(1);
+  await settle();
+  assert.equal(attempts[0]?.signal?.aborted, true);
+  assert.equal(attempts.length, 1);
+
+  clock.advance(4999);
+  await settle();
+  assert.equal(attempts.length, 1);
+
+  clock.advance(1);
+  await settle();
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1]?.url.searchParams.get("segment"), "0");
+  assert.equal(attempts[1]?.url.searchParams.get("sent_at"), String(1_700_000_007_000));
+});
+
+test("clear aborts an in-flight upload immediately and does not retry", async () => {
+  const clock = manualTimers(1_700_000_000_000);
+  const signals: (AbortSignal | undefined)[] = [];
+  const up = createUploader({
+    url: "https://app.test/_o11y/v1/replay",
+    service: "shop",
+    fetch: ((_url: string, init?: RequestInit) => {
+      const signal = init?.signal ?? undefined;
+      signals.push(signal);
+      return new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }) as unknown as typeof fetch,
+    allocate: async () => 0,
+    now: () => clock.now(),
+    allowed: () => true,
+    timers: clock.timers,
+    maxQueue: 4,
+    maxQueueBytes: 4_194_304,
+  });
+
+  up.enqueue(SESSION, envelope(1));
+  await settle();
+  assert.equal(signals.length, 1);
+  assert.ok(signals[0], "fetch receives an AbortSignal");
+  assert.equal(signals[0]?.aborted, false);
+
+  up.clear();
+  assert.equal(signals[0]?.aborted, true);
+
+  clock.advance(60_000);
+  await settle();
+  assert.equal(signals.length, 1, "aborted upload after clear does not retry");
+});
+
+test("maxQueueBytes accounts for the in-flight active segment", async () => {
+  const clock = manualTimers(0);
+  const env1 = envelope(1);
+  const env2 = envelope(2);
+  const env3 = envelope(3);
+  const size2 = (await gzipJson(env2)).byteLength;
+  const size3 = (await gzipJson(env3)).byteLength;
+  const sent: number[] = [];
+  let release: (() => void) | undefined;
+  const up = createUploader({
+    url: "https://app.test/_o11y/v1/replay",
+    service: "shop",
+    fetch: (async (_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(gunzipSync(init.body as Uint8Array).toString("utf8")).start);
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      return new Response(null, { status: 204 });
+    }) as unknown as typeof fetch,
+    allocate: async () => 0,
+    now: () => clock.now(),
+    allowed: () => true,
+    timers: clock.timers,
+    maxQueue: 4,
+    // Pending segments 2 and 3 fit alone, but exceed the limit when active segment 1 is included.
+    maxQueueBytes: size2 + size3,
+  });
+  up.enqueue(SESSION, env1);
+  up.enqueue(SESSION, env2);
+  up.enqueue(SESSION, env3);
+  await settle();
+  release?.();
+  await settle();
+  release?.();
+  await settle();
+  assert.deepEqual(sent, [1, 3]);
+});
+
+test("when active fills maxQueueBytes, a newly queued segment is dropped rather than exceeding the budget", async () => {
+  const clock = manualTimers(0);
+  const env1 = envelope(1);
+  const env2 = envelope(2);
+  const size1 = (await gzipJson(env1)).byteLength;
+  const sent: number[] = [];
+  let release: (() => void) | undefined;
+  const up = createUploader({
+    url: "https://app.test/_o11y/v1/replay",
+    service: "shop",
+    fetch: (async (_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(gunzipSync(init.body as Uint8Array).toString("utf8")).start);
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      return new Response(null, { status: 204 });
+    }) as unknown as typeof fetch,
+    allocate: async () => 0,
+    now: () => clock.now(),
+    allowed: () => true,
+    timers: clock.timers,
+    maxQueue: 4,
+    maxQueueBytes: size1,
+  });
+  up.enqueue(SESSION, env1);
+  await settle();
+  assert.deepEqual(sent, [1]);
+  up.enqueue(SESSION, env2);
+  await settle();
+  release?.();
+  await settle();
+  assert.deepEqual(sent, [1]);
+});
+
+test("with maxQueue 1, a segment queued while one is active is dropped", async () => {
+  const clock = manualTimers(0);
+  const sent: number[] = [];
+  let release: (() => void) | undefined;
+  const up = createUploader({
+    url: "https://app.test/_o11y/v1/replay",
+    service: "shop",
+    fetch: (async (_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(gunzipSync(init.body as Uint8Array).toString("utf8")).start);
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      return new Response(null, { status: 204 });
+    }) as unknown as typeof fetch,
+    allocate: async () => 0,
+    now: () => clock.now(),
+    allowed: () => true,
+    timers: clock.timers,
+    maxQueue: 1,
+    maxQueueBytes: 4_194_304,
+  });
+  up.enqueue(SESSION, envelope(1));
+  await settle();
+  assert.deepEqual(sent, [1]);
+  up.enqueue(SESSION, envelope(2));
+  await settle();
+  release?.();
+  await settle();
+  assert.deepEqual(sent, [1]);
+});
+
+test("excess uncompressed envelopes are dropped before compression when enqueued in a burst", async () => {
+  const { up, sent } = setup();
+  const compressed: number[] = [];
+  const tracked = (n: number) => ({
+    toJSON() {
+      compressed.push(n);
+      return envelope(n);
+    },
+  });
+  for (let i = 1; i <= 12; i++) up.enqueue(SESSION, tracked(i));
+  await settle();
+  // Segment 1 started compressing immediately, and only the newest maxQueue (4) waiting envelopes (9..12) were kept.
+  assert.deepEqual(compressed, [1, 9, 10, 11, 12]);
+  assert.deepEqual(
+    sent.map((s) => (s.body as SegmentEnvelope).start),
+    [1, 9, 10, 11, 12],
+  );
+});
+
+test("clear drops queued uncompressed envelopes before compression", async () => {
+  const { up, sent } = setup();
+  const compressed: number[] = [];
+  const tracked = (n: number) => ({
+    toJSON() {
+      compressed.push(n);
+      return envelope(n);
+    },
+  });
+  for (let i = 1; i <= 5; i++) up.enqueue(SESSION, tracked(i));
+  up.clear();
+  await settle();
+  assert.deepEqual(compressed, [1]);
+  assert.equal(sent.length, 0);
 });

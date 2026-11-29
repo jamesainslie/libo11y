@@ -29,8 +29,8 @@ import {
 import { diag } from "@opentelemetry/api";
 import { type ChromeLike, getChrome, type MessageSenderLike, type RuntimeMessageListener } from "./chrome.ts";
 import { CONSENT_STORAGE_KEY, type ConsentSync, readStoredConsent, syncConsent } from "./consent-sync.ts";
-import { createTracedMessaging, sendTracedTabMessage, tracedListener } from "./messaging.ts";
-import type { TracedMessageListener, WorkerSetupOptions, WorkerTelemetry } from "./options.ts";
+import { createTracedMessaging, sendTracedTabMessage } from "./messaging.ts";
+import type { WorkerSetupOptions, WorkerTelemetry } from "./options.ts";
 import { type ExportReply, isExportMessage, isTracedMessage, PROTOCOL_VERSION } from "./protocol.ts";
 
 /** OTEL_* defaults for the worker, under the caller's env: short delays, because the worker can stop at any time. */
@@ -133,6 +133,7 @@ function withManifestVersion(platform: Platform, version: string): Platform {
 
 /** What the export listener needs once the telemetry is up. */
 interface Accepting {
+  readonly sdkDisabled: boolean;
   readonly gate: ConsentController;
   readonly queue: PersistentQueue;
   readonly delivery: Delivery;
@@ -162,6 +163,7 @@ async function accept(message: unknown, target: Accepting | undefined): Promise<
   if (target === undefined) return refused("the worker's telemetry is not set up");
   if (!isExportMessage(message)) return refused("malformed export message");
   await target.refreshConsent();
+  if (target.sdkDisabled) return ACCEPTED;
   if (!target.gate.recording()) return refused(CONSENT_CLOSED);
   const entry = await target.queue.put({ signal: message.signal, body: message.body });
   if (entry === undefined) return refused("the queue refused the batch");
@@ -194,7 +196,7 @@ async function answer(
   } catch (err) {
     diag.debug("o11y: webext worker could not answer an export", err);
   }
-  if (reply.ok) void target?.delivery.drain();
+  if (reply.ok && target !== undefined && !target.sdkDisabled) void target.delivery.drain();
 }
 
 /** How many early traced messages the worker holds at most; more are left to other contexts. */
@@ -231,6 +233,8 @@ export async function setupWorkerWith(
   options: WorkerSetupOptions,
   deps: WorkerDeps,
 ): Promise<WorkerTelemetry> {
+  const hermetic = options.hermetic === true;
+  const sdkDisabled = !hermetic && (options.env?.OTEL_SDK_DISABLED ?? "").trim().toLowerCase() === "true";
   const chrome = deps.chrome;
   if (chrome === undefined) {
     throw new Error("o11y: setupWorker needs the extension API (chrome.runtime) of a service worker");
@@ -256,11 +260,11 @@ export async function setupWorkerWith(
   // dispatched the message that woke the worker. So traced messages that no traced listener can
   // take yet are held, and replayed one task after setup resolves to the listeners added by then.
   // Held messages nobody takes are left unanswered, for another context's listener to answer.
-  const tracedListeners: RuntimeMessageListener[] = [];
+  const tracedListeners = new Set<RuntimeMessageListener>();
   const held: HeldTraced[] = [];
   let holding = true;
   const onEarlyTraced: RuntimeMessageListener = (message, sender, sendResponse) => {
-    if (!holding || tracedListeners.length > 0 || held.length >= MAX_HELD_TRACED) return undefined;
+    if (!holding || tracedListeners.size > 0 || held.length >= MAX_HELD_TRACED) return undefined;
     if (!isTracedMessage(message) || sender.id !== chrome.runtime.id) return undefined;
     held.push({ message, sender, sendResponse });
     return true;
@@ -334,7 +338,7 @@ export async function setupWorkerWith(
         diag.warn("o11y: clearing the queue of a denied wake failed", err);
       }
     }
-    const endpoints = deps.resolveEndpoints(options, options.hermetic === true);
+    const endpoints = deps.resolveEndpoints(options, hermetic);
     const t = options.transport ?? {};
     const transport = deps.createHttpTransport({
       endpoints,
@@ -347,6 +351,7 @@ export async function setupWorkerWith(
       transport,
       queue,
       gate: controller,
+      disabled: sdkDisabled,
       persistFirst: true,
       mode: () => "normal",
       ...(t.initialBackoffMillis === undefined ? {} : { initialBackoffMillis: t.initialBackoffMillis }),
@@ -389,31 +394,18 @@ export async function setupWorkerWith(
       await cleared;
     }
   });
-  const messaging = createTracedMessaging(chrome, telemetry.propagator);
+  const messaging = createTracedMessaging(chrome, telemetry.propagator, tracedListeners);
   const uninstalls: (() => void)[] = [];
 
   // Core's handle extended in place, so identity-keyed lookups such as exemplarStoreOf still work.
   const handle = telemetry as WorkerTelemetry;
   Object.defineProperty(handle, "consent", { value: controller.consent, enumerable: true });
   Object.assign(handle, {
-    onMessage: (listener: TracedMessageListener): (() => void) => {
-      const onRuntimeMessage = tracedListener(telemetry.propagator, listener);
-      tracedListeners.push(onRuntimeMessage);
-      chrome.runtime.onMessage.addListener(onRuntimeMessage);
-      return () => {
-        const i = tracedListeners.indexOf(onRuntimeMessage);
-        if (i >= 0) tracedListeners.splice(i, 1);
-        chrome.runtime.onMessage.removeListener(onRuntimeMessage);
-      };
-    },
+    onMessage: messaging.onMessage,
     sendMessage: messaging.sendMessage,
     sendTabMessage: <R>(tabId: number, payload: unknown): Promise<R> =>
       sendTracedTabMessage<R>(chrome, telemetry.propagator, tabId, payload),
   });
-  // Shutdown removes every traced listener the handle added.
-  const removeTracedListeners = (): void => {
-    for (const listener of tracedListeners.splice(0)) chrome.runtime.onMessage.removeListener(listener);
-  };
   const coreShutdown = telemetry.shutdown.bind(telemetry);
   let shutdownPromise: Promise<SignalReport> | undefined;
   handle.shutdown = (opts) => {
@@ -424,7 +416,7 @@ export async function setupWorkerWith(
       const report = await shutdownWithin(coreShutdown, delivery, opts);
       await cleanup([
         ...uninstalls,
-        removeTracedListeners,
+        messaging.dispose,
         unregisterRevoke,
         () => {
           if (activeConsent() === controller.consent) setActiveConsent(undefined);
@@ -457,7 +449,13 @@ export async function setupWorkerWith(
     throw err;
   }
 
-  settle({ gate: controller, queue, delivery, refreshConsent: sync?.refresh ?? (async () => {}) });
+  settle({
+    sdkDisabled,
+    gate: controller,
+    queue,
+    delivery,
+    refreshConsent: sync?.refresh ?? (async () => {}),
+  });
   setTimeout(releaseHeld, 0);
   void delivery.drain();
   return handle;
