@@ -812,7 +812,7 @@ def should_propagate[T](propagate_fn: Callable[[T], bool] | None, destination: T
 
 
 class _RecordingHeaderSetter(Setter[MutableMapping[str, str]]):
-    """OTel Setter that forwards writes to headers and records the keys written."""
+    """OTel Setter that writes to headers and records every lowercased header name written."""
 
     __slots__ = ("written",)
 
@@ -820,8 +820,21 @@ class _RecordingHeaderSetter(Setter[MutableMapping[str, str]]):
         self.written: set[str] = set()
 
     def set(self, carrier: MutableMapping[str, str], key: str, value: str) -> None:
-        self.written.add(key)
+        self.written.add(key.lower())
         carrier[key] = value
+
+
+def restore_injected_headers(
+    prior: Mapping[str, tuple[str, str] | None],
+    headers: MutableMapping[str, str],
+) -> None:
+    """Undo only the header writes libo11y performed, preserving caller-set headers."""
+    for low_key, orig in prior.items():
+        for k in [k for k in headers if k.lower() == low_key]:
+            headers.pop(k, None)
+        if orig is not None:
+            orig_key, orig_val = orig
+            headers[orig_key] = orig_val
 
 
 class ClientExchange:
@@ -880,13 +893,17 @@ class ClientExchange:
         self.context: Context = trace.set_span_in_context(self.span)
         self._start_ns = time.perf_counter_ns()
 
-    def inject(self, headers: MutableMapping[str, str]) -> frozenset[str]:
+    def inject(self, headers: MutableMapping[str, str]) -> dict[str, tuple[str, str] | None]:
         """Inject the client span's trace context and baggage into headers.
 
         Errors from the propagator or a user predicate are reported by class
-        only and never abort the outbound request. Returns the header names
-        written plus the propagator's declared fields.
+        only and never abort the outbound request. Returns a snapshot mapping
+        each header written or mutated during injection (lowercased) to its
+        prior ``(key, value)`` pair (or ``None`` if absent) so redirect
+        responses can undo only libo11y's mutations without clobbering
+        caller-set headers.
         """
+        before: dict[str, tuple[str, str]] = {k.lower(): (k, v) for k, v in headers.items()}
         setter = _RecordingHeaderSetter()
         try:
             self._instruments.propagator.inject(headers, context=self.context, setter=setter)
@@ -897,7 +914,13 @@ class ClientExchange:
                     "trace context may be incomplete"
                 )
             )
-        return frozenset(setter.written) | frozenset(self._instruments.propagator.fields)
+        after: dict[str, str] = {k.lower(): v for k, v in headers.items()}
+        changed = setter.written | {
+            low
+            for low in before.keys() | after.keys()
+            if low not in before or low not in after or before[low][1] != after[low]
+        }
+        return {low: before.get(low) for low in changed}
 
     def strip(self, headers: MutableMapping[str, str]) -> None:
         """Remove every header the propagator injects, such as traceparent and baggage."""

@@ -46,6 +46,7 @@ def _method(service: str, name: str, shape: StreamType) -> MethodInfo[StringValu
 
 UNARY = _method("demo.Echo", "Unary", StreamType.UNARY)
 STREAM = _method("demo.Echo", "Stream", StreamType.SERVER_STREAM)
+BIDI = _method("demo.Echo", "Bidi", StreamType.BIDI_STREAM)
 HEALTH = _method("grpc.health.v1.Health", "Check", StreamType.UNARY)
 SECRET = "private handler exception text"
 ADDRESS = "http://connect.test:8080"
@@ -890,6 +891,7 @@ async def test_connect_client_stream_iter_and_aiter_errors_mark_span_failed() ->
             assert [e.name for e in span.events] == ["exception"]
 
 
+@pytest.mark.filterwarnings("ignore:This process.*is multi-threaded:DeprecationWarning")
 def test_connect_sync_orphan_worker_survives_os_fork() -> None:
     import gc
     import os
@@ -904,7 +906,8 @@ def test_connect_sync_orphan_worker_survives_os_fork() -> None:
         yield StringValue(value="one")
         yield StringValue(value="two")
 
-    # Start the orphan worker in the parent before forking.
+    # Start the orphan worker in the parent and also create a pre-fork stream
+    # that will be abandoned in the child before any new stream is constructed.
     with start_recorder(service_name="connect-fork-parent") as parent_rec:
         parent_ic = instrument.sync_server_interceptor(telemetry=parent_rec.telemetry)
         parent_ctx: RPCContext = RequestContext(
@@ -915,40 +918,291 @@ def test_connect_sync_orphan_worker_survives_os_fork() -> None:
         )
         getattr(parent_stream, "close")()  # noqa: B009
 
-    read_fd, write_fd = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(read_fd)
-        exit_code = 1
-        try:
-            with start_recorder(service_name="connect-fork-child") as child_rec:
-                child_ic = instrument.sync_server_interceptor(telemetry=child_rec.telemetry)
-                child_ctx: RPCContext = RequestContext(
-                    method=STREAM, http_method="POST", request_headers=ConnectHeaders()
-                )
-                child_stream = child_ic.intercept_server_stream_sync(
-                    _handler, StringValue(value="c"), child_ctx
-                )
-                next(child_stream)
-                del child_stream
+        prefork_stream: Iterator[StringValue] | None = parent_ic.intercept_server_stream_sync(
+            _handler, StringValue(value="prefork"), parent_ctx
+        )
+        next(prefork_stream)
+
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_fd)
+            exit_code = 1
+            try:
+                # 1. Abandon the pre-fork stream BEFORE creating any new stream in the child.
+                before_prefork = len([s for s in parent_rec.spans() if s.kind is SpanKind.SERVER])
+                prefork_stream = None
                 gc.collect()
                 deadline = time.monotonic() + 2.0
-                while not child_rec.spans() and time.monotonic() < deadline:
+                while (
+                    len([s for s in parent_rec.spans() if s.kind is SpanKind.SERVER])
+                    <= before_prefork
+                    and time.monotonic() < deadline
+                ):
                     time.sleep(0.01)
-                count = len([s for s in child_rec.spans() if s.kind is SpanKind.SERVER])
-                os.write(write_fd, f"{count}".encode())
-                exit_code = 0 if count == 1 else 2
-        finally:
+                prefork_exported = (
+                    len([s for s in parent_rec.spans() if s.kind is SpanKind.SERVER])
+                    - before_prefork
+                )
+
+                # 2. Also verify newly created child streams finalize cleanly.
+                with start_recorder(service_name="connect-fork-child") as child_rec:
+                    child_ic = instrument.sync_server_interceptor(telemetry=child_rec.telemetry)
+                    child_ctx: RPCContext = RequestContext(
+                        method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+                    )
+                    child_stream = child_ic.intercept_server_stream_sync(
+                        _handler, StringValue(value="c"), child_ctx
+                    )
+                    next(child_stream)
+                    del child_stream
+                    gc.collect()
+                    deadline = time.monotonic() + 2.0
+                    while not child_rec.spans() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    child_count = len([s for s in child_rec.spans() if s.kind is SpanKind.SERVER])
+                os.write(write_fd, f"{prefork_exported},{child_count}".encode())
+                exit_code = 0 if (prefork_exported == 1 and child_count == 1) else 2
+            finally:
+                os.close(write_fd)
+                os._exit(exit_code)
+        else:
             os.close(write_fd)
-            os._exit(exit_code)
-    else:
-        os.close(write_fd)
+            getattr(prefork_stream, "close")()  # noqa: B009
+            try:
+                data = os.read(read_fd, 32)
+            finally:
+                os.close(read_fd)
+            _, status = os.waitpid(pid, 0)
+            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, (
+                f"child failed with status={status}, data={data!r}"
+            )
+            assert data == b"1,1"
+
+
+def test_connect_sync_orphan_worker_survives_system_exit() -> None:
+    import gc
+    import time
+
+    from connectrpc.request import Headers as ConnectHeaders
+
+    def _sysexit_handler(_req: StringValue, _ctx: RPCContext) -> Iterator[StringValue]:
         try:
-            data = os.read(read_fd, 32)
+            yield StringValue(value="one")
         finally:
-            os.close(read_fd)
-        _, status = os.waitpid(pid, 0)
-        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, (
-            f"child failed with status={status}, data={data!r}"
+            raise SystemExit(1)
+
+    def _ok_handler(_req: StringValue, _ctx: RPCContext) -> Iterator[StringValue]:
+        yield StringValue(value="a")
+        yield StringValue(value="b")
+
+    with start_recorder(service_name="connect-orphan-sysexit") as rec:
+        ic = instrument.sync_server_interceptor(telemetry=rec.telemetry)
+        ctx1: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
         )
-        assert data == b"1"
+        s1 = ic.intercept_server_stream_sync(_sysexit_handler, StringValue(value="1"), ctx1)
+        next(s1)
+        del s1
+        gc.collect()
+
+        deadline = time.monotonic() + 2.0
+        while (
+            len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) < 1
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+        ctx2: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        s2 = ic.intercept_server_stream_sync(_ok_handler, StringValue(value="2"), ctx2)
+        next(s2)
+        del s2
+        gc.collect()
+
+        deadline = time.monotonic() + 2.0
+        while (
+            len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) < 2
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+        spans = [s for s in rec.spans() if s.kind is SpanKind.SERVER]
+        assert len(spans) == 2
+        assert spans[0].status.status_code is StatusCode.ERROR
+        assert (spans[0].attributes or {}).get("error.type") == "SystemExit"
+        assert (spans[1].attributes or {}).get("rpc.response.status_code") == "OK"
+
+
+def test_connect_async_orphan_exports_when_loop_stopped_then_closed() -> None:
+    import gc
+    import time
+
+    from connectrpc.request import Headers as ConnectHeaders
+
+    async def _handler(_req: StringValue, _ctx: RPCContext) -> AsyncIterator[StringValue]:
+        yield StringValue(value="one")
+        yield StringValue(value="two")
+
+    with start_recorder(service_name="connect-async-stopped-loop") as rec:
+        ic = instrument.server_interceptor(telemetry=rec.telemetry)
+        ctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        loop = asyncio.new_event_loop()
+        stream: AsyncIterator[StringValue] | None = None
+
+        async def _pull_one() -> None:
+            nonlocal stream
+            stream = ic.intercept_server_stream(_handler, StringValue(value="x"), ctx)
+            assert await anext(stream) == StringValue(value="one")
+            loop.stop()
+
+        try:
+            pull_task = loop.create_task(_pull_one())
+            loop.run_forever()
+            assert pull_task.done()
+            assert stream is not None
+            # Drop the stream while the loop is stopped (not yet closed): __del__ schedules
+            # a callback on the stopped loop. Closing the loop drops that queued callback,
+            # triggering the _PendingAsyncOrphan sync fallback.
+            stream = None
+            gc.collect()
+        finally:
+            loop.close()
+        gc.collect()
+
+        deadline = time.monotonic() + 2.0
+        while (
+            len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) < 1
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+        spans = [s for s in rec.spans() if s.kind is SpanKind.SERVER]
+        assert len(spans) == 1
+        assert (spans[0].attributes or {}).get("rpc.response.status_code") == "OK"
+        pts = rec.metric_points("rpc.server.call.duration")
+        assert sum(p["count"] for p in pts) == 1
+
+
+def test_connect_client_stream_closes_distinct_iterator_on_early_close() -> None:
+    from connectrpc.request import Headers as ConnectHeaders
+    from opentelemetry import trace as otel_trace
+
+    closed_async: list[tuple[str, bool]] = []
+    closed_sync: list[tuple[str, bool]] = []
+
+    class _AsyncIter:
+        def __init__(self) -> None:
+            self._n = 0
+
+        def __aiter__(self) -> _AsyncIter:
+            return self
+
+        async def __anext__(self) -> StringValue:
+            self._n += 1
+            if self._n > 2:
+                raise StopAsyncIteration
+            return StringValue(value=f"a{self._n}")
+
+        async def aclose(self) -> None:
+            closed_async.append(("iter", otel_trace.get_current_span().get_span_context().is_valid))
+
+    class _AsyncIterable:
+        def __aiter__(self) -> _AsyncIter:
+            return _AsyncIter()
+
+        async def aclose(self) -> None:
+            closed_async.append(
+                ("iterable", otel_trace.get_current_span().get_span_context().is_valid)
+            )
+
+    class _SyncIter:
+        def __init__(self) -> None:
+            self._n = 0
+
+        def __iter__(self) -> _SyncIter:
+            return self
+
+        def __next__(self) -> StringValue:
+            self._n += 1
+            if self._n > 2:
+                raise StopIteration
+            return StringValue(value=f"s{self._n}")
+
+        def close(self) -> None:
+            closed_sync.append(("iter", otel_trace.get_current_span().get_span_context().is_valid))
+
+    class _SyncIterable:
+        def __iter__(self) -> _SyncIter:
+            return _SyncIter()
+
+        def close(self) -> None:
+            closed_sync.append(
+                ("iterable", otel_trace.get_current_span().get_span_context().is_valid)
+            )
+
+    def _async_server_next(_req: StringValue, _ctx: RPCContext) -> AsyncIterator[StringValue]:
+        return cast(AsyncIterator[StringValue], _AsyncIterable())
+
+    def _async_bidi_next(
+        _req: AsyncIterator[StringValue], _ctx: RPCContext
+    ) -> AsyncIterator[StringValue]:
+        return cast(AsyncIterator[StringValue], _AsyncIterable())
+
+    def _sync_server_next(_req: StringValue, _ctx: RPCContext) -> Iterator[StringValue]:
+        return cast(Iterator[StringValue], _SyncIterable())
+
+    def _sync_bidi_next(_req: Iterator[StringValue], _ctx: RPCContext) -> Iterator[StringValue]:
+        return cast(Iterator[StringValue], _SyncIterable())
+
+    with start_recorder(service_name="connect-client-distinct-iter") as rec:
+        async_ic = instrument.client_interceptor(telemetry=rec.telemetry)
+        sync_ic = instrument.sync_client_interceptor(telemetry=rec.telemetry)
+
+        async def _run_async() -> None:
+            ctx: RPCContext = RequestContext(
+                method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+            )
+            gen = async_ic.intercept_server_stream(_async_server_next, StringValue(value="x"), ctx)
+            assert await anext(gen) == StringValue(value="a1")
+            await getattr(gen, "aclose")()  # noqa: B009
+
+            bctx: RPCContext = RequestContext(
+                method=BIDI, http_method="POST", request_headers=ConnectHeaders()
+            )
+            bgen = async_ic.intercept_bidi_stream(_async_bidi_next, _AsyncIter(), bctx)
+            assert await anext(bgen) == StringValue(value="a1")
+            await getattr(bgen, "aclose")()  # noqa: B009
+
+        asyncio.run(_run_async())
+
+        sctx: RPCContext = RequestContext(
+            method=STREAM, http_method="POST", request_headers=ConnectHeaders()
+        )
+        sgen = sync_ic.intercept_server_stream_sync(_sync_server_next, StringValue(value="x"), sctx)
+        assert next(sgen) == StringValue(value="s1")
+        getattr(sgen, "close")()  # noqa: B009
+
+        sbctx: RPCContext = RequestContext(
+            method=BIDI, http_method="POST", request_headers=ConnectHeaders()
+        )
+        sbgen = sync_ic.intercept_bidi_stream_sync(_sync_bidi_next, _SyncIter(), sbctx)
+        assert next(sbgen) == StringValue(value="s1")
+        getattr(sbgen, "close")()  # noqa: B009
+
+        assert closed_async == [
+            ("iterable", True),
+            ("iter", True),
+            ("iterable", True),
+            ("iter", True),
+        ]
+        assert closed_sync == [
+            ("iterable", True),
+            ("iter", True),
+            ("iterable", True),
+            ("iter", True),
+        ]
+        assert len([s for s in rec.spans() if s.kind is SpanKind.CLIENT]) == 4

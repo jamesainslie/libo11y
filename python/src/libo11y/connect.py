@@ -582,37 +582,72 @@ class _AsyncServerCall[RequestT, ResponseT]:
 _ORPHAN_ASYNC_TASKS: set[asyncio.Task[None]] = set()
 
 
-async def _close_and_finish_async_orphan(
-    call: _AsyncServerCall[Any, Any],
-    responses: object | None,
-    it: object | None,
-) -> None:
+class _PendingAsyncOrphan:
+    """Fallback guard when an event loop stops and closes before running an orphan task."""
+
+    __slots__ = ("call", "completed", "it", "responses")
+
+    def __init__(
+        self,
+        call: _AsyncServerCall[Any, Any],
+        responses: object | None,
+        it: object | None,
+    ) -> None:
+        self.call = call
+        self.responses = responses
+        self.it = it
+        self.completed = False
+
+    def __del__(self) -> None:
+        if not self.completed:
+            self.completed = True
+            self.responses = None
+            self.it = None
+            _enqueue_sync_orphan((self.call, None, None))
+
+
+async def _close_and_finish_async_orphan(pending: _PendingAsyncOrphan) -> None:
+    call = pending.call
+    responses = pending.responses
+    it = pending.it
+    pending.responses = None
+    pending.it = None
     close_guard = _ClientCallGuard()
     try:
         for obj in (responses, it if it is not responses else None):
             if obj is not None:
                 aclose_fn: object = getattr(obj, "aclose", None)
                 if callable(aclose_fn):
-                    with suppress(Exception), close_guard, call.scoped():
+                    with suppress(Exception, SystemExit), close_guard, call.scoped():
                         res = aclose_fn()
                         if isinstance(res, Awaitable):
                             await res
     finally:
-        with suppress(Exception):
+        pending.completed = True
+        with suppress(Exception, SystemExit):
             call.finish(close_guard.error)
 
 
 def _schedule_async_orphan(
     loop: asyncio.AbstractEventLoop,
-    call: _AsyncServerCall[Any, Any],
-    responses: object | None,
-    it: object | None,
+    pending: _PendingAsyncOrphan,
 ) -> None:
+    for stale in [t for t in _ORPHAN_ASYNC_TASKS if t.get_loop().is_closed()]:
+        _ORPHAN_ASYNC_TASKS.discard(stale)
     if loop.is_closed():
-        with suppress(Exception):
-            call.finish(None)
+        pending.completed = True
+        pending.responses = None
+        pending.it = None
+        _enqueue_sync_orphan((pending.call, None, None))
         return
-    task = loop.create_task(_close_and_finish_async_orphan(call, responses, it))
+    try:
+        task = loop.create_task(_close_and_finish_async_orphan(pending))
+    except RuntimeError:
+        pending.completed = True
+        pending.responses = None
+        pending.it = None
+        _enqueue_sync_orphan((pending.call, None, None))
+        return
     _ORPHAN_ASYNC_TASKS.add(task)
     task.add_done_callback(_ORPHAN_ASYNC_TASKS.discard)
 
@@ -700,14 +735,15 @@ class _AsyncServerStream[REQ, RES]:
             self._it = None
             self._loop = None
             if loop is not None and not loop.is_closed():
+                pending = _PendingAsyncOrphan(self._call, responses, it)
                 try:
-                    loop.call_soon_threadsafe(
-                        _schedule_async_orphan, loop, self._call, responses, it
-                    )
+                    loop.call_soon_threadsafe(_schedule_async_orphan, loop, pending)
                     return
                 except RuntimeError:
-                    pass
-            _orphan_sync_calls.put_nowait((self._call, None, None))
+                    pending.completed = True
+                    pending.responses = None
+                    pending.it = None
+            _enqueue_sync_orphan((self._call, None, None))
 
 
 class ServerInterceptor(
@@ -836,18 +872,29 @@ def _close_and_finish_sync_orphan(
                 if obj is not None:
                     close_fn: object = getattr(obj, "close", None)
                     if callable(close_fn):
-                        with suppress(Exception), close_guard:
+                        with suppress(Exception, SystemExit), close_guard:
                             call.run(cast(Callable[[], object], close_fn))
     finally:
-        with suppress(Exception):
+        with suppress(Exception, SystemExit):
             call.finish(close_guard.error)
 
 
 def _orphan_worker_loop(q: queue.SimpleQueue[_OrphanItem]) -> None:
-    while True:
-        call, responses, it = q.get()
-        with suppress(Exception):
-            _close_and_finish_sync_orphan(call, responses, it)
+    global _orphan_worker_started
+    try:
+        while True:
+            call, responses, it = q.get()
+            with suppress(Exception, SystemExit):
+                _close_and_finish_sync_orphan(call, responses, it)
+    finally:
+        restart = False
+        with _orphan_worker_lock:
+            if q is _orphan_sync_calls:
+                _orphan_worker_started = False
+                restart = not q.empty()
+        if restart:
+            with suppress(RuntimeError):
+                _ensure_orphan_worker()
 
 
 def _ensure_orphan_worker() -> None:
@@ -866,6 +913,13 @@ def _ensure_orphan_worker() -> None:
         )
         worker.start()
         _orphan_worker_started = True
+
+
+def _enqueue_sync_orphan(item: _OrphanItem) -> None:
+    _orphan_sync_calls.put_nowait(item)
+    if not _orphan_worker_started:
+        with suppress(RuntimeError):
+            _ensure_orphan_worker()
 
 
 class _SyncServerCall[RequestT, ResponseT]:
@@ -991,7 +1045,7 @@ class _SyncServerStream[REQ, RES]:
             it = self._it
             self._responses = None
             self._it = None
-            _orphan_sync_calls.put_nowait((self._call, responses, it))
+            _enqueue_sync_orphan((self._call, responses, it))
 
 
 class SyncServerInterceptor(
@@ -1097,11 +1151,43 @@ async def _aclose_stream(responses: object, span_ctx: Context | None) -> None:
                 await res
 
 
+async def _aclose_client_streams(
+    responses: object | None,
+    it: object | None,
+    span_ctx: Context | None,
+    guard: _ClientCallGuard,
+) -> None:
+    try:
+        if responses is not None:
+            with guard:
+                await _aclose_stream(responses, span_ctx)
+    finally:
+        if it is not None and it is not responses:
+            with guard:
+                await _aclose_stream(it, span_ctx)
+
+
 def _close_stream_sync(responses: object, span_ctx: Context | None) -> None:
     close = getattr(responses, "close", None)
     if callable(close):
         with _SpanScope(span_ctx):
             close()
+
+
+def _close_client_streams_sync(
+    responses: object | None,
+    it: object | None,
+    span_ctx: Context | None,
+    guard: _ClientCallGuard,
+) -> None:
+    try:
+        if responses is not None:
+            with guard:
+                _close_stream_sync(responses, span_ctx)
+    finally:
+        if it is not None and it is not responses:
+            with guard:
+                _close_stream_sync(it, span_ctx)
 
 
 class ClientInterceptor(
@@ -1175,6 +1261,7 @@ class ClientInterceptor(
         )
         guard = _ClientCallGuard()
         responses: AsyncIterator[RES] | None = None
+        it: AsyncIterator[RES] | None = None
         try:
             with guard, _SpanScope(token.span_ctx):
                 responses = call_next(request, ctx)
@@ -1188,9 +1275,7 @@ class ClientInterceptor(
                 yield response
         finally:
             try:
-                if responses is not None:
-                    with guard:
-                        await _aclose_stream(responses, token.span_ctx)
+                await _aclose_client_streams(responses, it, token.span_ctx, guard)
             finally:
                 _end_client(token, guard.error)
 
@@ -1207,6 +1292,7 @@ class ClientInterceptor(
         )
         guard = _ClientCallGuard()
         responses: AsyncIterator[RES] | None = None
+        it: AsyncIterator[RES] | None = None
         try:
             with guard, _SpanScope(token.span_ctx):
                 responses = call_next(request, ctx)
@@ -1220,9 +1306,7 @@ class ClientInterceptor(
                 yield response
         finally:
             try:
-                if responses is not None:
-                    with guard:
-                        await _aclose_stream(responses, token.span_ctx)
+                await _aclose_client_streams(responses, it, token.span_ctx, guard)
             finally:
                 _end_client(token, guard.error)
 
@@ -1297,6 +1381,7 @@ class SyncClientInterceptor(
         )
         guard = _ClientCallGuard()
         responses: Iterator[RES] | None = None
+        it: Iterator[RES] | None = None
         try:
             with guard, _SpanScope(token.span_ctx):
                 responses = call_next(request, ctx)
@@ -1310,9 +1395,7 @@ class SyncClientInterceptor(
                 yield response
         finally:
             try:
-                if responses is not None:
-                    with guard:
-                        _close_stream_sync(responses, token.span_ctx)
+                _close_client_streams_sync(responses, it, token.span_ctx, guard)
             finally:
                 _end_client(token, guard.error)
 
@@ -1329,6 +1412,7 @@ class SyncClientInterceptor(
         )
         guard = _ClientCallGuard()
         responses: Iterator[RES] | None = None
+        it: Iterator[RES] | None = None
         try:
             with guard, _SpanScope(token.span_ctx):
                 responses = call_next(request, ctx)
@@ -1342,9 +1426,7 @@ class SyncClientInterceptor(
                 yield response
         finally:
             try:
-                if responses is not None:
-                    with guard:
-                        _close_stream_sync(responses, token.span_ctx)
+                _close_client_streams_sync(responses, it, token.span_ctx, guard)
             finally:
                 _end_client(token, guard.error)
 
