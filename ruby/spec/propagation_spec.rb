@@ -251,6 +251,59 @@ RSpec.describe "Propagation beyond a request" do
       end
     end
 
+    it "strips caller W3C propagation headers when propagate_fn denies even with a fieldless propagator" do
+      original = OpenTelemetry.propagation
+      missing = Class.new do
+        def inject(*, **) = nil
+      end.new
+      sent_headers = nil
+      response = instance_double(Net::HTTPResponse, code: "200")
+      http = instance_double(Net::HTTP, :use_ssl= => nil, :open_timeout= => nil, :read_timeout= => nil)
+      allow(http).to receive(:request) do |req, _body|
+        sent_headers = req.to_hash
+        response
+      end
+      allow(Net::HTTP).to receive(:new).and_return(http)
+
+      begin
+        OpenTelemetry.propagation = missing
+        client = Libo11y::HttpClient.new(propagate_fn: ->(_uri) { false })
+        client.request(
+          :get, "http://third-party.test/ok",
+          headers: { "TraceParent" => traceparent, "TraceState" => "k=v", "Baggage" => "user=alice", "X-Keep" => "yes" }
+        )
+
+        expect(sent_headers.keys).not_to include("traceparent", "tracestate", "baggage")
+        expect(sent_headers["x-keep"]).to eq(["yes"])
+      ensure
+        OpenTelemetry.propagation = original
+      end
+    end
+
+    it "on the global propagator does not fail Detached.capture or ChildProcess frame helpers" do
+      original = OpenTelemetry.propagation
+      broken = Class.new do
+        def inject(*, **) = raise("global frame inject failed")
+        def extract(*, **) = raise("global frame extract failed")
+      end.new
+
+      begin
+        OpenTelemetry.propagation = broken
+        Libo11y::Testing.start_recorder do |rec|
+          carrier = rec.telemetry.tracer("t").in_span("work") { Libo11y::Detached.capture }
+          expect(carrier.zero?).to be(false)
+          expect(carrier.baggage).to eq("")
+        end
+        frame = { "keep" => "1" }
+        expect(Libo11y::ChildProcess.inject_frame(frame)).to eq("keep" => "1")
+        ctx = OpenTelemetry::Context.empty
+        expect(Libo11y::ChildProcess.extract_frame(frame, context: ctx)).to equal(ctx)
+        expect(otel_log).to include("global frame inject failed", "global frame extract failed")
+      ensure
+        OpenTelemetry.propagation = original
+      end
+    end
+
     it "does not fail a request, an outbound call or the handle's own inject and extract" do
       trace_context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator
       Libo11y::Testing.start_recorder(propagators: [bad, trace_context]) do |rec|

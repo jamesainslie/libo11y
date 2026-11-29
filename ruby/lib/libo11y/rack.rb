@@ -65,6 +65,7 @@ module Libo11y
         @canonical_line = canonical_line
         @mutex = Mutex.new
         @duration = nil
+        @duration_provider = nil
       end
 
       def call(env)
@@ -437,13 +438,15 @@ module Libo11y
       end
 
       def duration
+        provider = @telemetry ? @telemetry.meter_provider : OpenTelemetry.meter_provider
         @mutex.synchronize do
-          @duration ||= begin
-            provider = @telemetry ? @telemetry.meter_provider : OpenTelemetry.meter_provider
-            provider.meter(SCOPE_NAME, version: Libo11y::VERSION).create_histogram(
+          unless @duration_provider.equal?(provider)
+            @duration = provider.meter(SCOPE_NAME, version: Libo11y::VERSION).create_histogram(
               "http.server.request.duration", unit: "s", description: "Duration of HTTP server requests."
             )
+            @duration_provider = provider
           end
+          @duration
         end
       end
     end

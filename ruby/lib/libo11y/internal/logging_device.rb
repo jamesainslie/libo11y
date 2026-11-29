@@ -81,14 +81,15 @@ module Libo11y
         # As Logger#add: with no message and no block, the program name is the message.
         message = block_given? ? yield : (progname || self.progname) if message.nil?
 
-        body, attrs = extract_message_and_attrs(message)
+        body, attrs, origin = extract_message_and_attrs(message)
         emit_record(
           severity: severity,
           body: body,
           attrs: attrs,
           event_name: nil,
           force: force,
-          raise_on_sink_error: false
+          raise_on_sink_error: false,
+          seen: origin
         )
         true
       end
@@ -105,7 +106,8 @@ module Libo11y
       #   shutdown
       # @param otel [Boolean] false keeps the record out of the OpenTelemetry
       #   log pipeline, for a record about that pipeline shutting down
-      def log_with_attrs(severity, body, attrs = {}, event_name: nil, force: nil, raise_on_sink_error: false, deadline: nil, otel: true)
+      def log_with_attrs(severity, body, attrs = {}, event_name: nil, force: nil, raise_on_sink_error: false, deadline: nil, otel: true,
+                         seen: nil)
         forced = force.nil? ? Libo11y.force_emit? : force
         emit_record(
           severity: severity,
@@ -115,7 +117,8 @@ module Libo11y
           force: forced,
           raise_on_sink_error: raise_on_sink_error,
           deadline: deadline,
-          otel: otel
+          otel: otel,
+          seen: seen || attrs
         )
         true
       end
@@ -170,20 +173,20 @@ module Libo11y
         if message.is_a?(Hash)
           dup = message.dup
           body = dup.delete(:msg) || dup.delete("msg") || dup.delete(:message) || dup.delete("message") || ""
-          [body.to_s, dup]
+          [body.to_s, dup, message]
         else
-          [message.to_s, {}]
+          [message.to_s, {}, nil]
         end
       end
 
-      def emit_record(severity:, body:, attrs:, event_name:, force:, raise_on_sink_error:, deadline: nil, otel: true)
+      def emit_record(severity:, body:, attrs:, event_name:, force:, raise_on_sink_error:, deadline: nil, otel: true, seen: nil)
         return if Thread.current[REENTRY_FIBER_KEY]
         # One level gates every sink. force_emit and events pass it.
         return unless force || severity >= level
 
         Thread.current[REENTRY_FIBER_KEY] = true
         begin
-          record = build_record(severity, body, attrs, event_name)
+          record = build_record(severity, body, attrs, event_name, seen)
           sinks(record, raise_on_sink_error, deadline, otel).each do |write|
             break if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
 
@@ -206,7 +209,7 @@ module Libo11y
 
       # The record every sink gets: the trace identity of the active span,
       # and the attributes after the replacer and the policy, classified once.
-      def build_record(severity, body, attrs, event_name)
+      def build_record(severity, body, attrs, event_name, seen = nil)
         now = Time.now.utc
         severity_number, severity_text = SEVERITY_TO_OTEL.fetch(severity, [9, "INFO"])
         span_context = OpenTelemetry::Trace.current_span.context
@@ -214,7 +217,7 @@ module Libo11y
         attributes = attrs.to_h { |key, value| [key.to_s, value] }
         named = event_name && !event_name.empty?
         attributes.delete(Spec::EVENT_NAME_KEY) if named
-        classified = @policy.classify_log_attributes(attributes, replacer: @attr_replacer)
+        classified = @policy.classify_log_attributes(attributes, replacer: @attr_replacer, seen: seen || attrs)
         # trace_id and span_id are reserved: they come from the active span
         # only. Removed after the replacer, which could bring them back.
         classified.delete("trace_id")

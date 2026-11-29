@@ -27,6 +27,7 @@ module Libo11y
       @peer_service = peer_service
       @mutex = Mutex.new
       @duration = nil
+      @duration_provider = nil
     end
 
     # Sends one request and returns the Net::HTTPResponse.
@@ -77,6 +78,9 @@ module Libo11y
       metric_attrs["error.type"] = error_type
     end
 
+    W3C_PROPAGATION_FIELDS = %w[traceparent tracestate baggage].freeze
+    private_constant :W3C_PROPAGATION_FIELDS
+
     # The caller's headers with the trace context of the active span. A
     # header the propagator owns that the caller passed, in any case, never
     # goes out as it came: to a destination propagate_fn refuses none is
@@ -84,7 +88,7 @@ module Libo11y
     # baggage is what the egress filter lets out.
     def outbound_headers(headers, uri)
       propagator = @telemetry ? @telemetry.propagator : OpenTelemetry.propagation
-      owned = propagator_fields(propagator)
+      owned = (W3C_PROPAGATION_FIELDS + propagator_fields(propagator)).uniq
       out = headers.to_h { |key, value| [key.to_s, value.to_s] }.reject { |key, _| owned.any? { |name| name.casecmp?(key) } }
       return out unless @propagate_fn.nil? || @propagate_fn.call(uri)
 
@@ -132,13 +136,15 @@ module Libo11y
     end
 
     def duration
+      provider = @telemetry ? @telemetry.meter_provider : OpenTelemetry.meter_provider
       @mutex.synchronize do
-        @duration ||= begin
-          provider = @telemetry ? @telemetry.meter_provider : OpenTelemetry.meter_provider
-          provider.meter(SCOPE_NAME, version: Libo11y::VERSION).create_histogram(
+        unless @duration_provider.equal?(provider)
+          @duration = provider.meter(SCOPE_NAME, version: Libo11y::VERSION).create_histogram(
             "http.client.request.duration", unit: "s", description: "Duration of HTTP client requests."
           )
+          @duration_provider = provider
         end
+        @duration
       end
     end
   end

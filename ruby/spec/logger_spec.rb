@@ -176,16 +176,18 @@ RSpec.describe "The libo11y logger as a Logger" do
       otel_logger.on_emit(body: "warning", severity_text: "WARNING")
       otel_logger.on_emit(body: "blank", severity_text: "")
       otel_logger.on_emit(body: "blank_err", severity_number: 18, severity_text: "")
+      otel_logger.on_emit(body: "sub_text", severity_text: "ERROR2")
       otel_logger.on_emit(body: "own", severity_text: "notice")
       otel_logger.on_emit(body: "number", severity_number: 18)
 
-      severity = %w[zero text warning blank blank_err own number].to_h do |body|
+      severity = %w[zero text warning blank blank_err sub_text own number].to_h do |body|
         record = rec.logs.find { |candidate| candidate.body == body }
         [body, [record.severity_number, record.severity_text]]
       end
       expect(severity).to eq(
         "zero" => [9, "INFO"], "text" => [13, "warn"], "warning" => [13, "WARNING"],
-        "blank" => [9, "INFO"], "blank_err" => [18, "ERROR"], "own" => [9, "notice"], "number" => [18, "ERROR"]
+        "blank" => [9, "INFO"], "blank_err" => [18, "ERROR2"], "sub_text" => [18, "ERROR2"],
+        "own" => [9, "notice"], "number" => [18, "ERROR2"]
       )
     end
   end
@@ -209,6 +211,10 @@ RSpec.describe "The libo11y logger as a Logger" do
 
     expect(mutable["note"]).to eq(long)
     expect(exporter.emitted_log_records.map { |r| [r.body, r.attributes["note"].length] }).to eq([["mutable", 32], ["frozen", 32]])
+
+    otel_logger.on_emit(body: "nil_attrs", attributes: nil)
+    tel.force_flush
+    expect(exporter.emitted_log_records.last.attributes).to be_nil
     tel.shutdown
   end
 

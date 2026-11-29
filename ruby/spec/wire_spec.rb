@@ -36,6 +36,62 @@ RSpec.describe "What reaches the wire and the SDK" do
         receiver.stop
       end
     end
+
+    it "fills omitted body and normalizes out-of-range and sub-level severities on the OpenTelemetry Logs API" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      begin
+        tel = Libo11y.init(
+          service_name: "wire", environment: "test",
+          env: { "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint, "OTEL_TRACES_EXPORTER" => "none", "OTEL_METRICS_EXPORTER" => "none" },
+          console_enabled: false, runtime_metrics: false
+        )
+        otel_logger = tel.logger_provider.logger(name: "direct")
+        otel_logger.on_emit(attributes: { "case" => "nobody" })
+        otel_logger.on_emit(body: "high", severity_number: 25, attributes: { "case" => "high" })
+        otel_logger.on_emit(body: "sub", severity_number: 18, attributes: { "case" => "sub" })
+        expect(tel.shutdown(timeout: 5)).to be_ok
+
+        records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        by_case = records.to_h do |rec|
+          tag = rec.attributes.find { |kv| kv.key == "case" }&.value&.string_value
+          [tag, [rec.body&.value, rec.body&.string_value, rec.severity_number, rec.severity_text]]
+        end
+        expect(by_case["nobody"]).to eq([:string_value, "", :SEVERITY_NUMBER_INFO, "INFO"])
+        expect(by_case["high"]).to eq([:string_value, "high", :SEVERITY_NUMBER_INFO, "INFO"])
+        expect(by_case["sub"]).to eq([:string_value, "sub", :SEVERITY_NUMBER_ERROR2, "ERROR2"])
+      ensure
+        receiver.stop
+      end
+    end
+
+    it "cuts the PII token under a log record limit below 44 on both Telemetry#logger and the OpenTelemetry Logs API" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      begin
+        tel = Libo11y.init(
+          service_name: "wire", environment: "test", pii_mode: :hash, pii_hash_key: "k" * 32,
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_TRACES_EXPORTER" => "none", "OTEL_METRICS_EXPORTER" => "none",
+            "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT" => "32"
+          },
+          console_enabled: false, runtime_metrics: false
+        )
+        tel.logger.info("structured", { "host.ip" => "203.0.113.7" })
+        tel.logger_provider.logger(name: "direct").on_emit(body: "native", attributes: { "host.ip" => "203.0.113.7" })
+        expect(tel.shutdown(timeout: 5)).to be_ok
+
+        records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        values = records.to_h do |rec|
+          ip = rec.attributes.find { |kv| kv.key == "host.ip" }&.value&.string_value
+          [rec.body.string_value, ip]
+        end
+        expect(values["structured"].length).to eq(32)
+        expect(values["native"].length).to eq(32)
+        expect(values.values).to all(start_with("hmac-sha256:").and(end_with("...")))
+      ensure
+        receiver.stop
+      end
+    end
   end
 
   describe "a metric exemplar" do

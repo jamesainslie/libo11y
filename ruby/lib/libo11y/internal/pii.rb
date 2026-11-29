@@ -151,15 +151,15 @@ module Libo11y
           if value.encoding == Encoding::BINARY
             [value].pack("m0")
           else
-            value
+            utf8_string(value)
           end
         when Hash
           return CANONICAL_TRUNCATED unless walk.enter?(value)
 
           begin
             pairs = value.map do |k, v|
-              ks = k.is_a?(String) ? k : k.to_s
-              [ks.encode(Encoding::UTF_8, invalid: :replace, undef: :replace).b, ks, v]
+              ks = utf8_string(k.is_a?(String) ? k : k.to_s)
+              [ks.b, ks, v]
             end
             pairs.sort_by!(&:first)
             obj = {}
@@ -181,6 +181,12 @@ module Libo11y
         else
           value.to_s
         end
+      end
+
+      def utf8_string(str)
+        return str.valid_encoding? ? str : str.scrub if str.encoding == Encoding::UTF_8
+
+        str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
       end
 
       def canonical_value(value)

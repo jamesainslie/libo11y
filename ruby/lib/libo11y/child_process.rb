@@ -42,11 +42,17 @@ module Libo11y
       propagator = telemetry ? telemetry.propagator : OpenTelemetry.propagation
       propagator.inject(frame, context: context)
       frame
+    rescue StandardError => e
+      OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in inject")
+      frame
     end
 
     def extract_frame(frame, telemetry: nil, context: OpenTelemetry::Context.current)
       propagator = telemetry ? telemetry.propagator : OpenTelemetry.propagation
       propagator.extract(frame, context: context)
+    rescue StandardError => e
+      OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in extract")
+      context
     end
   end
 end

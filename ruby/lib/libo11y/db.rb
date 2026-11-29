@@ -65,6 +65,7 @@ module Libo11y
         @query_text = query_text && known
         @mutex = Mutex.new
         @duration = nil
+        @duration_provider = nil
       end
 
       # Runs the block as one database call and returns its value.
@@ -154,15 +155,17 @@ module Libo11y
       end
 
       def duration
+        provider = @telemetry ? @telemetry.meter_provider : OpenTelemetry.meter_provider
         @mutex.synchronize do
-          @duration ||= begin
-            provider = @telemetry ? @telemetry.meter_provider : OpenTelemetry.meter_provider
-            provider.meter(SCOPE_NAME, version: Libo11y::VERSION).create_histogram(
+          unless @duration_provider.equal?(provider)
+            @duration = provider.meter(SCOPE_NAME, version: Libo11y::VERSION).create_histogram(
               "db.client.operation.duration",
               unit: "s",
               description: "Duration of database client operations."
             )
+            @duration_provider = provider
           end
+          @duration
         end
       end
     end

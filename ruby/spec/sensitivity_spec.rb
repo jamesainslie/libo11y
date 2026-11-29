@@ -213,6 +213,52 @@ RSpec.describe "Sensitivity classification on every signal" do
       expect(classify(attrs)).to eq("ok" => 1)
     end
 
+    it "drops a top-level self-referential hash carrying a secret on every public log path" do
+      extra = []
+      Libo11y::Testing.start_recorder(console_enabled: true, extra_log_sinks: [->(r) { extra << r }]) do |rec|
+        cyclic = { "http.request.header.authorization" => "Bearer s3cret", "ok" => "1" }
+        cyclic["self"] = cyclic
+        msg_cyclic = { "msg" => "hi", "http.request.header.authorization" => "Bearer s3cret", "ok" => "2" }
+        msg_cyclic["self"] = msg_cyclic
+
+        rec.telemetry.logger.info("info", cyclic)
+        rec.telemetry.logger.info(msg_cyclic)
+        rec.telemetry.event("app.cyclic", cyclic)
+        rec.telemetry.logger_provider.logger(name: "direct").on_emit(body: "direct", attributes: cyclic)
+
+        expect(rec.console_io.string).not_to include("s3cret")
+        expect(extra.map { |r| r[:attributes] }.to_s).not_to include("s3cret")
+        expect(rec.logs.map(&:attributes).to_s).not_to include("s3cret")
+        expect(rec.logs.map { |r| r.attributes["ok"] }).to include("1", "2")
+      end
+    end
+
+    it "hashes invalid UTF-8 strings inside arrays and hashes without raising under pii_mode hash" do
+      key = "k" * 32
+      bad_utf8 = "placeholder\xff".dup.force_encoding(Encoding::UTF_8)
+
+      expect(Libo11y::Internal::PII.token(key, [bad_utf8])).to start_with("hmac-sha256:")
+      expect(Libo11y::Internal::PII.token(key, { "a" => bad_utf8 })).to start_with("hmac-sha256:")
+    end
+
+    it "produces the same PII hash token for a nested Redact::Fields value on logs and spans" do
+      key = "k" * 32
+      acct = Struct.new(:id, :token) do
+        include Libo11y::Redact::Fields
+
+        redact_field :token, :secret
+      end.new(7, "topsecret")
+
+      Libo11y::Testing.start_recorder(pii_mode: :hash, pii_hash_key: key) do |rec|
+        rec.telemetry.logger.info("log", { "device.id" => [acct] })
+        span_attrs, = rec.telemetry.policy.classify_flat(Libo11y::Spec::Signal::TRACES, { "device.id" => [acct] })
+        log_token = rec.logs.first.attributes["device.id"]
+
+        expect(log_token).to eq(span_attrs["device.id"])
+        expect(log_token).to start_with("hmac-sha256:")
+      end
+    end
+
     it "does not enter a mapping whose key has more than 16 parts" do
       deep = "leaf"
       17.times { deep = { "k" => deep } }

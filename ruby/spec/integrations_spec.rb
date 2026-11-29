@@ -154,6 +154,37 @@ RSpec.describe "Libo11y integrations" do
       end
     end
 
+    it "refreshes cached duration histograms for Rack, HttpClient, and DB when the global meter provider changes" do
+      middleware = Libo11y::Rack::Middleware.new(->(_env) { [200, {}, []] })
+      http_client = Libo11y::HttpClient.new
+      db_client = described_class.new(db_system: "sqlite")
+      response = instance_double(Net::HTTPResponse, code: "200")
+      net_http = instance_double(Net::HTTP, :use_ssl= => nil, :open_timeout= => nil, :read_timeout= => nil, request: response)
+      allow(Net::HTTP).to receive(:new).and_return(net_http)
+
+      names_per_run = Array.new(2) do
+        spans = OpenTelemetry::SDK::Trace::Export::InMemorySpanExporter.new
+        reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+        tel = Libo11y.setup(
+          service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+          console_enabled: false, runtime_metrics: false, span_exporter: spans, metric_reader: reader
+        )
+        begin
+          middleware.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/ok")
+          http_client.request(:get, "http://example.test/ok")
+          db_client.execute("SELECT 1") { :ok }
+          reader.pull
+          reader.metric_snapshots.map(&:name)
+        ensure
+          tel.shutdown
+        end
+      end
+
+      expected = %w[http.server.request.duration http.client.request.duration db.client.operation.duration]
+      expect(names_per_run[0]).to include(*expected)
+      expect(names_per_run[1]).to include(*expected)
+    end
+
     it "removes dialect-specific literals from the statement" do
       Libo11y::Testing.start_recorder do |rec|
         statements = {

@@ -81,15 +81,20 @@ RSpec.describe "Deadlines and global installation" do
     it "returns at once to a sink that calls shutdown from inside the shutdown" do
       tel = nil
       nested = nil
+      failing = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+        def shutdown(**) = raise(IOError, "gone")
+      end.new
       sink = ->(record) { nested = tel.shutdown(timeout: 5) if record[:event_name] == "o11y.telemetry.dropped" }
-      tel = init(span_exporter: SlowExporter.new(shutdown: 1.0), extra_log_sinks: [sink])
+      tel = init(span_exporter: failing, extra_log_sinks: [sink])
 
-      seconds, report = elapsed { tel.shutdown(timeout: 0.3) }
-      sleep(0.2)
+      seconds, report = elapsed { tel.shutdown(timeout: 2) }
 
-      expect(seconds).to be < 0.8
+      expect(seconds).to be < 0.5
       expect(report.errors.keys).to eq([:traces])
       expect(nested).not_to be_ok
+      expect(nested.errors.values.map(&:message)).to all(include("shutdown is still in progress"))
     end
   end
 

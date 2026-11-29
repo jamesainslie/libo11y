@@ -201,10 +201,11 @@ module Libo11y
       end
 
       # Looks past the table name at toks[j] for the comma of a list of
-      # tables, directly or after an alias and its column list, and for the
-      # parenthesis of a table function. Returns the index past the alias it
-      # skipped, which keeps summarize linear, and whether the table is one
-      # of several or a table function.
+      # tables, directly or after an alias, column alias list, and under
+      # SQLite an INDEXED BY or NOT INDEXED hint, and for the parenthesis of
+      # a table function. Returns the index past the skipped tokens, which
+      # keeps summarize linear, and whether the table is one of several or a
+      # table function.
       def table_follower(keyword, toks, j, sqlite)
         last = toks.length
         nxt = j + 1
@@ -215,22 +216,50 @@ module Libo11y
         return [nxt, true] if toks[nxt] == "(" && from_or_join # a table function
         return [nxt, false] unless from_or_join || keyword == "UPDATE"
 
-        if toks[nxt].casecmp?("AS")
-          return [nxt, false] if nxt + 1 >= last || !name?(toks[nxt + 1], sqlite)
-
-          nxt += 2
-        elsif name?(toks[nxt], sqlite) && !CLAUSE_KEYWORDS.include?(toks[nxt].upcase)
-          nxt += 1
-        else
-          return [nxt, false]
+        if sqlite
+          after = skip_sqlite_index_hint(toks, nxt)
+          return [after, after < last && toks[after] == ","] if after != nxt
         end
+        after_alias = skip_table_alias(toks, nxt, sqlite)
+        return [nxt, false] if after_alias.nil?
+
+        nxt = after_alias
+
         if nxt < last && toks[nxt] == "(" && from_or_join
           # A flat list of column aliases: FROM users u(a, b), orders o
           close = nxt + 1
           close += 1 while close < last && toks[close] != ")" && toks[close] != "("
           nxt = close + 1 if close < last && toks[close] == ")"
         end
+        nxt = skip_sqlite_index_hint(toks, nxt) if sqlite
         [nxt, nxt < last && toks[nxt] == ","]
+      end
+
+      # Under :sqlite, sanitize replaces double-quoted tokens (including
+      # double-quoted table aliases) with ?, and a bind parameter cannot
+      # follow a table name in FROM/JOIN/UPDATE.
+      def alias_token?(tok, sqlite)
+        name?(tok, sqlite) || (sqlite && tok == "?")
+      end
+
+      def skip_table_alias(toks, nxt, sqlite)
+        if toks[nxt].casecmp?("AS")
+          return nil if nxt + 1 >= toks.length || !alias_token?(toks[nxt + 1], sqlite)
+
+          nxt + 2
+        elsif alias_token?(toks[nxt], sqlite) && !CLAUSE_KEYWORDS.include?(toks[nxt].upcase)
+          nxt + 1
+        end
+      end
+
+      # Advances past a SQLite INDEXED BY <name|?> or NOT INDEXED clause at
+      # toks[idx], returning idx unchanged when neither is present.
+      def skip_sqlite_index_hint(toks, idx)
+        last = toks.length
+        return idx + 3 if idx + 2 < last && toks[idx].casecmp?("INDEXED") && toks[idx + 1].casecmp?("BY") && alias_token?(toks[idx + 2], true)
+        return idx + 2 if idx + 1 < last && toks[idx].casecmp?("NOT") && toks[idx + 1].casecmp?("INDEXED")
+
+        idx
       end
 
       # Returns the longest prefix of text that has at most max_bytes bytes

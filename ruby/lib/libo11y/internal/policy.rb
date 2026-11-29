@@ -203,10 +203,12 @@ module Libo11y
       # entered. A reference back into the value being walked, the attributes
       # themselves included, is cut. What the walk did not examine is dropped,
       # and so is a Hash or Array that classification emptied.
-      def classify_log_attributes(attrs, replacer: nil)
+      def classify_log_attributes(attrs, replacer: nil, seen: nil)
         return {} if attrs.nil? || attrs.empty?
 
-        walk = LogWalk.new(PII::MAX_COMPOSITE_NODES, { attrs => true }.compare_by_identity, replacer)
+        active = { attrs => true }.compare_by_identity
+        active[seen] = true unless seen.nil?
+        walk = LogWalk.new(PII::MAX_COMPOSITE_NODES, active, replacer)
         walk_hash(attrs, [], walk).first
       end
 
@@ -258,7 +260,7 @@ module Libo11y
           when :drop
             changed = true
           when :rewrite
-            out[k] = tokenize(val)
+            out[k] = tokenize(render(val))
           else
             member, keep, member_changed = walk_value(val, groups + [k], 0, walk)
             changed ||= member_changed

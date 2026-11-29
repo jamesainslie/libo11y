@@ -330,6 +330,7 @@ module Libo11y
         include QuietInspect
 
         CLASSIFIED_KEY = OpenTelemetry::Context.create_key("libo11y-log-classified")
+        ORIGINAL_ATTRS_KEY = OpenTelemetry::Context.create_key("libo11y-log-original-attrs")
 
         # Returns context marked as carrying a record the libo11y logger classified.
         def self.mark_classified(context)
@@ -346,7 +347,10 @@ module Libo11y
           return if context&.value(CLASSIFIED_KEY)
 
           attrs = log_record.attributes
-          log_record.attributes = @policy.classify_log_attributes(attrs) unless attrs.nil? || attrs.empty?
+          return if attrs.nil? || attrs.empty?
+
+          seen = context&.value(ORIGINAL_ATTRS_KEY)
+          log_record.attributes = @policy.classify_log_attributes(attrs, seen: seen)
         end
 
         def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
@@ -363,26 +367,46 @@ module Libo11y
         SEVERITY_NUMBERS = {
           "TRACE" => 1, "DEBUG" => 5, "INFO" => 9, "WARN" => 13, "WARNING" => 13, "ERROR" => 17, "FATAL" => 21
         }.freeze
+        SEVERITY_PATTERN = /\A(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)([2-4])?\z/
         INFO_NUMBER = 9
-        private_constant :SEVERITY_TEXT, :SEVERITY_NUMBERS, :INFO_NUMBER
+        private_constant :SEVERITY_TEXT, :SEVERITY_NUMBERS, :SEVERITY_PATTERN, :INFO_NUMBER
 
-        # Every exported record carries a timestamp and a severity number
-        # and text. The OpenTelemetry log API lets a caller leave them out.
-        # A record without them is an INFO record of the moment it was
-        # observed. The number and the text agree: a number without a text
-        # gets the text of its range, and a text without a number gets the
-        # number of the level it names, or INFO's when it names none. A
-        # number of 0 is the data model's "unspecified", so it is no number.
+        # Every exported record carries a timestamp, a body, and a severity
+        # number (1..24) and text. The OpenTelemetry log API lets a caller
+        # leave them out. A record without them is an INFO record of the
+        # moment it was observed with an empty string body, matching Go's
+        # fillRequiredFields. Sub-level numbers format as OpenTelemetry short
+        # names (INFO2, ERROR2, and so on).
         def fill_required_fields(log_record)
           log_record.timestamp ||= log_record.observed_timestamp || Time.now
+          log_record.body = "" if log_record.body.nil?
           text = log_record.severity_text
           text = nil if text.nil? || text.to_s.strip.empty?
           number = log_record.severity_number
-          unless number.is_a?(Integer) && number.positive?
-            number = (text && SEVERITY_NUMBERS[text.to_s.strip.upcase]) || INFO_NUMBER
+          unless number.is_a?(Integer) && number.between?(1, 24)
+            number = severity_number_for(text)
             log_record.severity_number = number
           end
-          log_record.severity_text = SEVERITY_TEXT[(number.clamp(1, 24) - 1) / 4] if text.nil?
+          log_record.severity_text = severity_text_for(number) if text.nil?
+        end
+
+        def severity_number_for(text)
+          return INFO_NUMBER if text.nil?
+
+          up = text.to_s.strip.upcase
+          return SEVERITY_NUMBERS[up] if SEVERITY_NUMBERS.key?(up)
+
+          match = SEVERITY_PATTERN.match(up)
+          return INFO_NUMBER unless match
+
+          SEVERITY_NUMBERS.fetch(match[1]) + (match[2] ? match[2].to_i - 1 : 0)
+        end
+
+        def severity_text_for(number)
+          clamped = number.clamp(1, 24)
+          base = SEVERITY_TEXT[(clamped - 1) / 4]
+          offset = (clamped - 1) % 4
+          offset.zero? ? base : "#{base}#{offset + 1}"
         end
 
         # A record's trace identity is the active span's and nothing else.
@@ -535,9 +559,12 @@ module Libo11y
         # Copies the caller's attributes before the SDK builds a LogRecord:
         # the SDK retains a plain Hash via to_h and trims it in place, which
         # mutates reusable hashes and raises FrozenError on frozen ones.
-        def on_emit(attributes: nil, **)
-          copied = attributes.respond_to?(:to_h) ? attributes.to_h.dup : attributes
-          super(attributes: copied, **)
+        # Carries the caller's original hash identity in context so cycle
+        # detection cuts self-referential top-level hashes.
+        def on_emit(attributes: nil, context: OpenTelemetry::Context.current, **)
+          copied = !attributes.nil? && attributes.respond_to?(:to_h) ? attributes.to_h.dup : attributes
+          ctx = attributes.is_a?(Hash) ? context.set_value(PolicyLogRecordProcessor::ORIGINAL_ATTRS_KEY, attributes) : context
+          super(attributes: copied, context: ctx, **)
         end
       end
 
@@ -789,6 +816,7 @@ module Libo11y
         object.method(name).parameters.any? { |kind, parameter| kind == :keyrest || (%i[key keyreq].include?(kind) && parameter == :timeout) }
       end
 
+      READER_OWNERSHIP_ERROR = "MetricReader cannot be registered with more than one MeterProvider"
       READER_OWNERS = ObjectSpace::WeakMap.new
       READER_OWNERS_MUTEX = Mutex.new
       private_constant :READER_OWNERS, :READER_OWNERS_MUTEX
@@ -811,7 +839,7 @@ module Libo11y
         raw = unwrap_reader(reader)
         READER_OWNERS_MUTEX.synchronize do
           existing = READER_OWNERS[raw]
-          raise ArgumentError, "MetricReader cannot be registered with more than one MeterProvider" if existing && !existing.equal?(owner)
+          raise ArgumentError, READER_OWNERSHIP_ERROR if existing && !existing.equal?(owner)
 
           READER_OWNERS[raw] = owner
         end

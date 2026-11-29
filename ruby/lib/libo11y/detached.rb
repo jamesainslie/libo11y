@@ -207,7 +207,12 @@ module Libo11y
       return Carrier::ZERO unless span_context.valid?
 
       headers = {}
-      propagator(telemetry).inject(headers, context: context)
+      prop = propagator(telemetry)
+      begin
+        prop.inject(headers, context: context)
+      rescue StandardError => e
+        OpenTelemetry.handle_error(exception: e, message: "libo11y: #{prop.class} raised in inject")
+      end
       Carrier.from_span_context(span_context, headers["baggage"].to_s)
     end
 

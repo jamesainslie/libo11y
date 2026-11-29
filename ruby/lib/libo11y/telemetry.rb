@@ -101,7 +101,7 @@ module Libo11y
     def event(name, attributes = {}, body: nil)
       attrs = {}
       attributes&.each { |k, v| attrs[k.to_s] = v }
-      @logger.log_with_attrs(::Logger::INFO, body || name.to_s, attrs, event_name: name.to_s, force: true)
+      @logger.log_with_attrs(::Logger::INFO, body || name.to_s, attrs, event_name: name.to_s, force: true, seen: attributes)
     end
 
     # Stops logs, metrics and traces concurrently under one deadline, and
@@ -140,6 +140,10 @@ module Libo11y
     # @api private
     def shutdown_by(deadline, secs)
       @shutdown_mutex.synchronize do
+        # A sink invoked from this handle's own dropped-event writer thread
+        # cannot wait for the shutdown that is waiting on that writer thread.
+        return in_progress_report(secs) if @shutdown_in_progress && Thread.current[:libo11y_reporting_shutdown].equal?(self)
+
         while @shutdown_in_progress
           remaining = deadline - monotonic
           return in_progress_report(secs) unless remaining.positive?
@@ -226,6 +230,7 @@ module Libo11y
         every(steps)
       end
       report_dropped(errors, deadline)
+      @injected.release_all!
       @on_global_shutdown&.call if @is_global
       ShutdownReport.new(traces_error: errors[:traces], metrics_error: errors[:metrics], logs_error: errors[:logs])
     end
@@ -245,12 +250,15 @@ module Libo11y
       return if errors.empty?
 
       writer = Thread.new do
+        Thread.current[:libo11y_reporting_shutdown] = self
         errors.each do |signal, error|
           # Nothing is started after the deadline: not an event, not a sink.
           break if monotonic >= deadline
 
           emit_dropped(signal, error, deadline)
         end
+      ensure
+        Thread.current[:libo11y_reporting_shutdown] = nil
       end
       writer.report_on_exception = false
       writer.join([deadline - monotonic, 0].max)
@@ -386,6 +394,7 @@ module Libo11y
         end
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + FAILED_START_CLEANUP
         threads.each { |thread| thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }
+        injected.release_all!
         reset_global! if is_global
       end
 
@@ -433,6 +442,7 @@ module Libo11y
           run_canary(logger, summary_attrs, pipeline.failures.fetch(:logs))
           install_globals(pipeline, propagator)
         end
+        injected.claim_all!
 
         Telemetry.new(
           tracer_provider: pipeline.tracer_provider,

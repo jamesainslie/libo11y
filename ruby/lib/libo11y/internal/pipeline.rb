@@ -76,12 +76,12 @@ module Libo11y
       # Says what a value length limit does to the tokens of PIIMode::HASH.
       # The limit is the operator's, so libo11y says so and applies it.
       #
-      # A Telemetry#logger record is classified before the SDK cuts its
-      # values, so a limit under a token's length cuts the tokens. A span
-      # and a record emitted through the OpenTelemetry Logs API are
-      # classified after the SDK has cut their values. A value longer than
-      # the limit therefore gets a whole token of what the SDK left of it,
-      # which is not the token Telemetry#logger or the console carries.
+      # A span and a record emitted through the OpenTelemetry Logs API are
+      # classified after the SDK has cut their values, so a value longer than
+      # the limit gets a token of what the SDK left of it (ending in "...").
+      # On log records (both Telemetry#logger and the OpenTelemetry Logs API),
+      # a limit under a token's 44 characters also cuts the token itself when
+      # the SDK writes the record's attributes.
       def warn_of_cut_tokens
         return if @disabled || @policy.pii_mode != PIIMode::HASH
 
@@ -97,7 +97,7 @@ module Libo11y
                       "before libo11y hashes it, so under pii_mode hash its token is not the one Telemetry#logger or the console carries"
           if log.last < PII::TOKEN_LENGTH
             warnings << "#{log.first} is #{log.last}, under the #{PII::TOKEN_LENGTH} characters of a PII token, " \
-                        "so the SDK cuts the tokens of pii_mode hash on Telemetry#logger log records"
+                        "so the SDK cuts the tokens of pii_mode hash on log records"
           end
         end
         warnings.each { |text| OpenTelemetry.logger.warn("libo11y: #{text}") }
@@ -205,9 +205,9 @@ module Libo11y
           if reader
             begin
               @meter_provider.add_metric_reader(reader)
-            rescue ArgumentError
-              # Already owned by another provider; leave it untouched on abandon.
-              @injected.hand_over(:metrics) if @options.metric_reader
+            rescue ArgumentError => e
+              # Already owned by a non-libo11y MeterProvider; leave it untouched on abandon.
+              @injected.hand_over(:metrics) if @options.metric_reader && e.message == Bridges::READER_OWNERSHIP_ERROR
               raise
             end
           end

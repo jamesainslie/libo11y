@@ -46,6 +46,18 @@ RSpec.describe Libo11y::Internal::SqlText do
       query = "CREATE#{" TABLE IF" * 50_000} EXISTS t"
       Timeout.timeout(5) { described_class.summarize(query) }
     end
+
+    it "omits collection after sanitizing SQLite double-quoted aliases and index hints" do
+      [
+        'SELECT * FROM users AS "u" INDEXED BY users_id, orders AS o',
+        'SELECT * FROM users "u" INDEXED BY "users_id", orders "o"',
+        'SELECT * FROM users "u", orders "o"'
+      ].each do |query|
+        sanitized, safe = described_class.sanitize(query, :sqlite)
+        expect(safe).to be(true)
+        expect(described_class.summarize(sanitized, :sqlite)).to eq(["SELECT", ""])
+      end
+    end
   end
 
   describe ".truncate" do

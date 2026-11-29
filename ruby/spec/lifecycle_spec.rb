@@ -286,6 +286,16 @@ RSpec.describe "Telemetry lifecycle" do
       expect(reader.shutdowns).to eq(1)
     end
 
+    it "shuts down an injected reader whose own register_meter_provider raises ArgumentError" do
+      reader = part.new
+      reader.define_singleton_method(:metric_store) { @metric_store ||= OpenTelemetry::SDK::Metrics::State::MetricStore.new }
+      reader.define_singleton_method(:collect) { [] }
+      reader.define_singleton_method(:register_meter_provider) { |_provider| raise ArgumentError, "boom" }
+
+      expect { init(env: Libo11y::HERMETIC, metric_reader: reader) }.to raise_error(ArgumentError, "boom")
+      expect(reader.shutdowns).to eq(1)
+    end
+
     it "are shut down when the last metric flush raises, and the report names that error" do
       calls = []
       reader = OpenTelemetry::SDK::Metrics::Export::MetricReader.new
@@ -695,21 +705,23 @@ RSpec.describe "Telemetry lifecycle" do
     end
 
     it "shuts down the second caller's unowned injected parts when setup raises AlreadySetup" do
+      counting_exporter = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(*, **) = @shutdowns.positive? ? 1 : 0
+        def force_flush(**) = 0
+        def shutdown(**) = (@shutdowns += 1) && 0
+      end
+      owned_span = counting_exporter.new
+      owned_log = counting_exporter.new
       owned_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
       owned_shutdowns = 0
       owned_reader.define_singleton_method(:shutdown) do
         owned_shutdowns += 1
         super()
       end
-      first = setup_with(metric_reader: owned_reader)
-      counting_exporter = Class.new do
-        attr_reader :shutdowns
-
-        def initialize = @shutdowns = 0
-        def export(*, **) = 0
-        def force_flush(**) = 0
-        def shutdown(**) = (@shutdowns += 1) && 0
-      end
+      first = setup_with(span_exporter: owned_span, log_exporter: owned_log, metric_reader: owned_reader)
       fresh_span = counting_exporter.new
       fresh_log = counting_exporter.new
       fresh_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
@@ -725,12 +737,17 @@ RSpec.describe "Telemetry lifecycle" do
         end.to raise_error(Libo11y::AlreadySetup)
         expect([fresh_span.shutdowns, fresh_log.shutdowns, fresh_reader_shutdowns]).to eq([1, 1, 1])
 
-        expect { setup_with(metric_reader: owned_reader) }.to raise_error(Libo11y::AlreadySetup)
-        expect(owned_shutdowns).to eq(0)
+        expect do
+          setup_with(span_exporter: owned_span, log_exporter: owned_log, metric_reader: owned_reader)
+        end.to raise_error(Libo11y::AlreadySetup)
+        expect([owned_span.shutdowns, owned_log.shutdowns, owned_shutdowns]).to eq([0, 0, 0])
+
+        first.tracer("t").in_span("still.active") { first.logger.info("still.active") }
+        expect(first.force_flush(timeout: 2)).to be(true)
       ensure
         first.shutdown
       end
-      expect(owned_shutdowns).to eq(1)
+      expect([owned_span.shutdowns, owned_log.shutdowns, owned_shutdowns]).to eq([1, 1, 1])
     end
   end
 
