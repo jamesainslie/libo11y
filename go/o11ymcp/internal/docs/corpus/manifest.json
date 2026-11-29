@@ -480,8 +480,8 @@
       "path": "ts/packages/rum/README.md",
       "title": "@libo11y/rum",
       "category": "readme",
-      "sha256": "9dbf8853e745ebbc2eadb5287660fced35b455caf79166316972cd511292cc8b",
-      "bytes": 22095
+      "sha256": "f3559945f4d3a41b99966f34f9ff25b69f2bdf0fad6ef709aff3d06048e74d35",
+      "bytes": 22185
     },
     {
       "path": "ts/packages/server/README.md",
