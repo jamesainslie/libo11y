@@ -1,6 +1,5 @@
 package ing.o11y.libo11y.spring;
 
-import ing.o11y.libo11y.ExemplarFilterMode;
 import ing.o11y.libo11y.PiiMode;
 import io.opentelemetry.api.logs.Severity;
 import java.time.Duration;
@@ -50,21 +49,16 @@ public class O11yProperties {
      */
     private @Nullable String piiHashKey;
 
-    /** Exemplar filter for metrics. Unset uses {@code OTEL_METRICS_EXEMPLAR_FILTER} or the trace-based default. */
-    private @Nullable ExemplarFilterMode exemplarFilter;
-
-    /** Whether JVM runtime metrics are recorded. */
-    private boolean runtimeMetrics = true;
+    /**
+     * Which OTLP metrics pipeline exports Micrometer meters: {@code libo11y} (the default,
+     * exporting through libo11y's {@code SdkMeterProvider} with policy enforcement and Boot's
+     * {@code OtlpMeterRegistry} disabled) or {@code boot-otlp} (leaving OTLP export to Spring
+     * Boot's {@code OtlpMeterRegistry}).
+     */
+    private MetricsRoute metricsRoute = MetricsRoute.LIBO11Y;
 
     /** Whether to ignore the process environment and export nothing unless exporters are configured in code. */
     private boolean hermetic = false;
-
-    /**
-     * Whether to install the telemetry as the process-wide global ({@code GlobalOpenTelemetry} and
-     * {@code O11y.global()}) and emit the {@code o11y.telemetry.configured} startup event. Only one
-     * application context per JVM can do this; others fail with {@code ALREADY_SETUP}.
-     */
-    private boolean installGlobal = false;
 
     /** Whether to route SLF4J/Logback logging through libo11y with an appender on the root logger. */
     private boolean installLogbackAppender = true;
@@ -271,39 +265,21 @@ public class O11yProperties {
     }
 
     /**
-     * Returns {@code libo11y.exemplar-filter}: the exemplar filter for metrics.
-     *
-     * @return the value, or {@code null} when unset
-     */
-    public @Nullable ExemplarFilterMode getExemplarFilter() {
-        return exemplarFilter;
-    }
-
-    /**
-     * Sets {@code libo11y.exemplar-filter}: the exemplar filter for metrics.
-     *
-     * @param exemplarFilter the filter, or {@code null} to take it from the environment
-     */
-    public void setExemplarFilter(@Nullable ExemplarFilterMode exemplarFilter) {
-        this.exemplarFilter = exemplarFilter;
-    }
-
-    /**
-     * Returns {@code libo11y.runtime-metrics}: whether JVM runtime metrics are recorded.
+     * Returns {@code libo11y.metrics-route}: which OTLP metrics pipeline exports Micrometer meters.
      *
      * @return the value
      */
-    public boolean isRuntimeMetrics() {
-        return runtimeMetrics;
+    public MetricsRoute getMetricsRoute() {
+        return metricsRoute;
     }
 
     /**
-     * Sets {@code libo11y.runtime-metrics}: whether JVM runtime metrics are recorded.
+     * Sets {@code libo11y.metrics-route}: which OTLP metrics pipeline exports Micrometer meters.
      *
-     * @param runtimeMetrics the value
+     * @param metricsRoute the route, or {@code null} for {@link MetricsRoute#LIBO11Y}
      */
-    public void setRuntimeMetrics(boolean runtimeMetrics) {
-        this.runtimeMetrics = runtimeMetrics;
+    public void setMetricsRoute(@Nullable MetricsRoute metricsRoute) {
+        this.metricsRoute = metricsRoute == null ? MetricsRoute.LIBO11Y : metricsRoute;
     }
 
     /**
@@ -322,26 +298,6 @@ public class O11yProperties {
      */
     public void setHermetic(boolean hermetic) {
         this.hermetic = hermetic;
-    }
-
-    /**
-     * Returns {@code libo11y.install-global}: whether the telemetry is installed as the
-     * process-wide global.
-     *
-     * @return the value
-     */
-    public boolean isInstallGlobal() {
-        return installGlobal;
-    }
-
-    /**
-     * Sets {@code libo11y.install-global}: whether the telemetry is installed as the process-wide
-     * global.
-     *
-     * @param installGlobal the value
-     */
-    public void setInstallGlobal(boolean installGlobal) {
-        this.installGlobal = installGlobal;
     }
 
     /**
@@ -518,19 +474,30 @@ public class O11yProperties {
         return jdbc;
     }
 
+    /** Which OTLP metrics pipeline exports Micrometer meters. */
+    public enum MetricsRoute {
+        /**
+         * Export Micrometer meters through {@code O11yMeterRegistry} and libo11y's
+         * {@code SdkMeterProvider}, disabling Spring Boot's {@code OtlpMeterRegistry}.
+         */
+        LIBO11Y,
+        /** Leave OTLP metrics export to Spring Boot's {@code OtlpMeterRegistry}. */
+        BOOT_OTLP
+    }
+
     /** HTTP server and client instrumentation, under {@code libo11y.http.*}. */
     public static class Http {
         /**
-         * Whether libo11y instruments HTTP server requests. While it does, Spring's own HTTP server
-         * observation is switched off so each request has one SERVER span; set this to false to
-         * leave the signal to Spring.
+         * Whether libo11y applies its HTTP server observation convention, ignore-paths predicate,
+         * error-dispatch context propagation, {@code Server-Timing} filter, and request summary
+         * handler to Spring's HTTP server observations.
          */
         private boolean enabled = true;
 
         /**
-         * Whether libo11y instruments outgoing {@code RestClient} and {@code RestTemplate} calls.
-         * While it does, Spring's own HTTP client observation is switched off so each call has one
-         * CLIENT span; set this to false to leave the signal to Spring.
+         * Whether libo11y applies its HTTP client observation conventions to Spring's
+         * {@code RestClient}, {@code RestTemplate}, {@code WebClient}, and HTTP interface client
+         * observations.
          */
         private boolean clientEnabled = true;
 

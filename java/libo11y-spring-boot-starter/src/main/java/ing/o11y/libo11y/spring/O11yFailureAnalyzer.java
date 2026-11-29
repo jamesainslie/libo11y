@@ -24,7 +24,7 @@ public final class O11yFailureAnalyzer extends AbstractFailureAnalyzer<O11yExcep
             case CANARY_REJECTED ->
                 "Check that the configured log sink accepts startup events; see the underlying exception for details.";
             case ALREADY_SETUP ->
-                "Disable global installation via 'libo11y.install-global=false' when running multiple Spring contexts in one JVM.";
+                "Only one process-global libo11y handle can be active per JVM; use O11y.init or Spring Boot's attached Telemetry.";
             case UNSUPPORTED_PROTOCOL ->
                 "Set OTEL_EXPORTER_OTLP_PROTOCOL and OTEL_EXPORTER_OTLP_*_PROTOCOL to a supported OTLP value (http/protobuf or grpc).";
             case EXPORTER ->
@@ -32,8 +32,13 @@ public final class O11yFailureAnalyzer extends AbstractFailureAnalyzer<O11yExcep
                         + "OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_*_ENDPOINT are well-formed http or https URLs, "
                         + "and that the TLS files OTEL_EXPORTER_OTLP_CERTIFICATE, OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE "
                         + "and OTEL_EXPORTER_OTLP_CLIENT_KEY (and their per-signal forms) exist, are readable and hold valid PEM.";
-            case INVALID_OPTION ->
-                "Review your 'libo11y.*' properties and OTEL_* environment variables for invalid values.";
+            case INVALID_OPTION -> {
+                String msg = cause.getMessage();
+                if (msg != null && msg.contains("needs Spring Boot 4.2+")) {
+                    yield "Upgrade Spring Boot to 4.2.0 or later (with OpenTelemetry SDK 1.68.0+).";
+                }
+                yield "Review your 'libo11y.*' properties, 'management.*' configuration, and OTEL_* environment variables for invalid values.";
+            }
             case INVALID_CARRIER ->
                 "Check the serialized detached carrier text: it must be a query string with a valid W3C traceparent.";
         };

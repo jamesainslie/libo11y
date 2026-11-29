@@ -48,9 +48,16 @@ public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor 
         this.propertiesProvider = propertiesProvider;
     }
 
+    private static final String DELEGATING_DATA_SOURCE = "org.springframework.jdbc.datasource.DelegatingDataSource";
+    private static final String ROUTING_DATA_SOURCE =
+            "org.springframework.jdbc.datasource.lookup.AbstractRoutingDataSource";
+
     @Override
     public Object postProcessAfterInitialization(Object bean, String beanName) {
-        if (!(bean instanceof DataSource) || bean instanceof O11yDataSource || isInstrumented(bean)) {
+        if (!(bean instanceof DataSource)
+                || bean instanceof O11yDataSource
+                || isInstrumented(bean)
+                || isDelegatingDataSource(bean)) {
             return bean;
         }
         Interceptor interceptor = new Interceptor();
@@ -66,6 +73,22 @@ public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor 
         }
         factory.addAdvice(interceptor);
         return factory.getProxy(bean.getClass().getClassLoader());
+    }
+
+    private static boolean isDelegatingDataSource(Object bean) {
+        ClassLoader cl = bean.getClass().getClassLoader();
+        return isInstanceOf(bean, DELEGATING_DATA_SOURCE, cl) || isInstanceOf(bean, ROUTING_DATA_SOURCE, cl);
+    }
+
+    private static boolean isInstanceOf(Object bean, String className, @Nullable ClassLoader classLoader) {
+        if (!ClassUtils.isPresent(className, classLoader)) {
+            return false;
+        }
+        try {
+            return ClassUtils.forName(className, classLoader).isInstance(bean);
+        } catch (ClassNotFoundException | LinkageError ex) {
+            return false;
+        }
     }
 
     private static boolean isInstrumented(Object bean) {

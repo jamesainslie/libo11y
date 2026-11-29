@@ -9,12 +9,14 @@ import ing.o11y.libo11y.internal.PolicyBridges;
 import ing.o11y.libo11y.internal.ResourceComposer;
 import ing.o11y.libo11y.internal.SensitivityPolicy;
 import ing.o11y.libo11y.internal.SeverityNames;
+import ing.o11y.libo11y.logback.O11yLogbackAppender;
 import ing.o11y.libo11y.spec.AppRegistryValidator;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.baggage.propagation.W3CBaggagePropagator;
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.logs.LoggerProvider;
 import io.opentelemetry.api.logs.Severity;
 import io.opentelemetry.api.metrics.LongCounter;
@@ -56,6 +58,7 @@ import io.opentelemetry.sdk.metrics.SdkMeterProviderBuilder;
 import io.opentelemetry.sdk.metrics.View;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
+import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import io.opentelemetry.sdk.trace.SdkTracerProviderBuilder;
 import io.opentelemetry.sdk.trace.SpanProcessor;
@@ -68,12 +71,14 @@ import java.io.OutputStream;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
@@ -242,6 +247,476 @@ public final class O11y {
      */
     public static Telemetry init(@Nullable O11yOptions options) {
         return build(options == null ? O11yOptions.builder().build() : options, null);
+    }
+
+    /**
+     * Compiles the sensitivity policy (including any application registries in {@code options})
+     * for use with {@link #attach(Attachment, O11yOptions)}.
+     *
+     * @param options the policy and application registry options; {@code null} uses the defaults
+     * @return the compiled policy
+     * @throws O11yException when an application registry or PII hash key is invalid
+     */
+    public static O11yPolicy createPolicy(@Nullable O11yOptions options) {
+        O11yOptions opts = options == null ? O11yOptions.builder().build() : options;
+        return new O11yPolicy(compilePolicy(opts));
+    }
+
+    /**
+     * Host-owned OpenTelemetry SDK providers and libo11y policy fronts passed to
+     * {@link #attach(Attachment, O11yOptions)}.
+     */
+    public static final class Attachment {
+        private final SdkTracerProvider sdkTracerProvider;
+        private final SdkMeterProvider sdkMeterProvider;
+        private final SdkLoggerProvider sdkLoggerProvider;
+        private final ContextPropagators propagators;
+        private final Resource resource;
+        private final O11yPolicy policy;
+        private final @Nullable SpanProcessor spanFront;
+        private final @Nullable LogRecordProcessor logFront;
+        private final @Nullable ExportObserver spanFailures;
+        private final @Nullable ExportObserver metricFailures;
+        private final @Nullable ExportObserver logFailures;
+        private final boolean disabled;
+        private final boolean runCanary;
+        private final boolean installLogbackAppender;
+        private final Map<String, Object> effectiveConfig;
+        private final @Nullable Consumer<ShutdownReport> onShutdownReport;
+
+        private Attachment(Builder b) {
+            this.sdkTracerProvider = Objects.requireNonNull(b.sdkTracerProvider, "sdkTracerProvider");
+            this.sdkMeterProvider = Objects.requireNonNull(b.sdkMeterProvider, "sdkMeterProvider");
+            this.sdkLoggerProvider = Objects.requireNonNull(b.sdkLoggerProvider, "sdkLoggerProvider");
+            this.propagators = Objects.requireNonNull(b.propagators, "propagators");
+            this.resource = Objects.requireNonNull(b.resource, "resource");
+            this.policy = Objects.requireNonNull(b.policy, "policy");
+            this.spanFront = b.spanFront;
+            this.logFront = b.logFront;
+            this.spanFailures = b.spanFailures;
+            this.metricFailures = b.metricFailures;
+            this.logFailures = b.logFailures;
+            this.disabled = b.disabled;
+            this.runCanary = b.runCanary;
+            this.installLogbackAppender = b.installLogbackAppender;
+            this.effectiveConfig = Collections.unmodifiableMap(new LinkedHashMap<>(b.effectiveConfig));
+            this.onShutdownReport = b.onShutdownReport;
+        }
+
+        /**
+         * Returns a new {@link Attachment} builder.
+         *
+         * @return the builder
+         */
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        /** Builds an {@link Attachment} for {@link O11y#attach(Attachment, O11yOptions)}. */
+        public static final class Builder {
+            private @Nullable SdkTracerProvider sdkTracerProvider;
+            private @Nullable SdkMeterProvider sdkMeterProvider;
+            private @Nullable SdkLoggerProvider sdkLoggerProvider;
+            private @Nullable ContextPropagators propagators;
+            private @Nullable Resource resource;
+            private @Nullable O11yPolicy policy;
+            private @Nullable SpanProcessor spanFront;
+            private @Nullable LogRecordProcessor logFront;
+            private @Nullable ExportObserver spanFailures;
+            private @Nullable ExportObserver metricFailures;
+            private @Nullable ExportObserver logFailures;
+            private boolean disabled;
+            private boolean runCanary = true;
+            private boolean installLogbackAppender;
+            private final Map<String, Object> effectiveConfig = new LinkedHashMap<>();
+            private @Nullable Consumer<ShutdownReport> onShutdownReport;
+
+            /** Creates an empty builder. */
+            public Builder() {}
+
+            /**
+             * Sets the host's {@link SdkTracerProvider}.
+             *
+             * @param sdkTracerProvider the tracer provider
+             * @return this builder
+             */
+            public Builder sdkTracerProvider(SdkTracerProvider sdkTracerProvider) {
+                this.sdkTracerProvider = sdkTracerProvider;
+                return this;
+            }
+
+            /**
+             * Sets the host's {@link SdkMeterProvider}.
+             *
+             * @param sdkMeterProvider the meter provider
+             * @return this builder
+             */
+            public Builder sdkMeterProvider(SdkMeterProvider sdkMeterProvider) {
+                this.sdkMeterProvider = sdkMeterProvider;
+                return this;
+            }
+
+            /**
+             * Sets the host's {@link SdkLoggerProvider}.
+             *
+             * @param sdkLoggerProvider the logger provider
+             * @return this builder
+             */
+            public Builder sdkLoggerProvider(SdkLoggerProvider sdkLoggerProvider) {
+                this.sdkLoggerProvider = sdkLoggerProvider;
+                return this;
+            }
+
+            /**
+             * Sets the host's {@link ContextPropagators}.
+             *
+             * @param propagators the propagators
+             * @return this builder
+             */
+            public Builder propagators(ContextPropagators propagators) {
+                this.propagators = propagators;
+                return this;
+            }
+
+            /**
+             * Sets the composed {@link Resource}.
+             *
+             * @param resource the resource
+             * @return this builder
+             */
+            public Builder resource(Resource resource) {
+                this.resource = resource;
+                return this;
+            }
+
+            /**
+             * Sets the compiled {@link O11yPolicy}.
+             *
+             * @param policy the policy
+             * @return this builder
+             */
+            public Builder policy(O11yPolicy policy) {
+                this.policy = policy;
+                return this;
+            }
+
+            /**
+             * Sets the single policy {@link SpanProcessor} front created by
+             * {@link O11yPolicy#wrapSpanProcessors(List)}.
+             *
+             * @param spanFront the front processor, or {@code null} when disabled
+             * @return this builder
+             */
+            public Builder spanFront(@Nullable SpanProcessor spanFront) {
+                this.spanFront = spanFront;
+                return this;
+            }
+
+            /**
+             * Sets the single policy {@link LogRecordProcessor} front created by
+             * {@link O11yPolicy#wrapLogRecordProcessors(List, LogLimits)}.
+             *
+             * @param logFront the front processor, or {@code null} when disabled
+             * @return this builder
+             */
+            public Builder logFront(@Nullable LogRecordProcessor logFront) {
+                this.logFront = logFront;
+                return this;
+            }
+
+            /**
+             * Sets the span export failure observer.
+             *
+             * @param spanFailures the observer, or {@code null}
+             * @return this builder
+             */
+            public Builder spanFailures(@Nullable ExportObserver spanFailures) {
+                this.spanFailures = spanFailures;
+                return this;
+            }
+
+            /**
+             * Sets the metric export failure observer.
+             *
+             * @param metricFailures the observer, or {@code null}
+             * @return this builder
+             */
+            public Builder metricFailures(@Nullable ExportObserver metricFailures) {
+                this.metricFailures = metricFailures;
+                return this;
+            }
+
+            /**
+             * Sets the log export failure observer.
+             *
+             * @param logFailures the observer, or {@code null}
+             * @return this builder
+             */
+            public Builder logFailures(@Nullable ExportObserver logFailures) {
+                this.logFailures = logFailures;
+                return this;
+            }
+
+            /**
+             * Marks the attached pipeline as disabled (for example when
+             * {@code management.opentelemetry.enabled=false} or {@code OTEL_SDK_DISABLED=true}).
+             *
+             * @param disabled {@code true} when the SDK is disabled
+             * @return this builder
+             */
+            public Builder disabled(boolean disabled) {
+                this.disabled = disabled;
+                return this;
+            }
+
+            /**
+             * Controls whether {@link O11y#attach(Attachment, O11yOptions)} emits the
+             * {@code o11y.telemetry.configured} startup canary. Defaults to {@code true}.
+             *
+             * @param runCanary {@code true} to run the canary
+             * @return this builder
+             */
+            public Builder runCanary(boolean runCanary) {
+                this.runCanary = runCanary;
+                return this;
+            }
+
+            /**
+             * Installs {@link O11yLogbackAppender} inside the attached handle and detaches it at
+             * the start of {@link Telemetry#shutdown(Duration)} so destroy-time SLF4J records still
+             * reach the log pipeline before it shuts down.
+             *
+             * @param installLogbackAppender {@code true} to install the appender
+             * @return this builder
+             */
+            public Builder installLogbackAppender(boolean installLogbackAppender) {
+                this.installLogbackAppender = installLogbackAppender;
+                return this;
+            }
+
+            /**
+             * Sets the effective configuration map reported by {@link Telemetry#effectiveConfig()}
+             * and the startup canary.
+             *
+             * @param effectiveConfig the effective config entries, or {@code null}
+             * @return this builder
+             */
+            public Builder effectiveConfig(@Nullable Map<String, Object> effectiveConfig) {
+                this.effectiveConfig.clear();
+                if (effectiveConfig != null) {
+                    this.effectiveConfig.putAll(effectiveConfig);
+                }
+                return this;
+            }
+
+            /**
+             * Registers a callback invoked with the {@link ShutdownReport} after shutdown completes
+             * (while host loggers remain usable).
+             *
+             * @param onShutdownReport the callback, or {@code null}
+             * @return this builder
+             */
+            public Builder onShutdownReport(@Nullable Consumer<ShutdownReport> onShutdownReport) {
+                this.onShutdownReport = onShutdownReport;
+                return this;
+            }
+
+            /**
+             * Builds the immutable {@link Attachment}.
+             *
+             * @return the attachment
+             */
+            public Attachment build() {
+                return new Attachment(this);
+            }
+        }
+    }
+
+    /**
+     * Attaches a {@link Telemetry} handle to host-owned OpenTelemetry SDK providers (such as
+     * Spring Boot's).
+     *
+     * <p>Unlike {@link #setup(O11yOptions)} and {@link #init(O11yOptions)}, attach mode builds no
+     * SDK providers, registers no JVM runtime metrics, owns no extra injected parts, and installs
+     * no process globals. It verifies that every span processor and log record processor on the
+     * attached providers sits behind libo11y's single policy front (failing with
+     * {@link O11yException.ErrorCode#INVALID_OPTION} if a customizer registered a processor outside
+     * the front), wraps the meter provider in libo11y's sensitivity-enforcing meter provider,
+     * attaches {@code o11y.schema.violations}, installs the Logback appender when requested so it
+     * detaches inside {@link Telemetry#shutdown(Duration)}, and runs the startup canary when
+     * enabled.
+     *
+     * @param attachment the host-owned providers, resource, policy, fronts and observers
+     * @param options logger, console, sink and shutdown timeout options; {@code null} uses defaults
+     * @return the attached handle
+     * @throws O11yException when front verification or the startup canary fails
+     */
+    public static Telemetry attach(Attachment attachment, @Nullable O11yOptions options) {
+        Objects.requireNonNull(attachment, "attachment");
+        O11yOptions opts = options == null ? O11yOptions.builder().build() : options;
+        if (!attachment.disabled) {
+            verifySpanFront(attachment.sdkTracerProvider, attachment.spanFront);
+            verifyLogFront(attachment.sdkLoggerProvider, attachment.logFront);
+        }
+
+        SensitivityPolicy policy = attachment.policy.internal();
+        MeterProvider policyMeterProvider = new PolicyBridges.PolicyMeterProvider(attachment.sdkMeterProvider, policy);
+        LongCounter violationCounter = attachment
+                .sdkMeterProvider
+                .get("libo11y")
+                .counterBuilder(Spec.Metrics.SCHEMA_VIOLATIONS)
+                .setDescription("Telemetry records that violated the libo11y specification.")
+                .setUnit("{violation}")
+                .build();
+        policy.attachViolationCounter(violationCounter);
+        attachment.policy.flushResourceViolations(attachment.policy.consumeComposedResource());
+
+        BiFunction<Context, Attributes, Context> classifiedMark =
+                attachment.logFront instanceof PolicyBridges.PolicyLogRecordProcessor p
+                        ? p.classifiedMarkWithAttrs()
+                        : (ctx, attrs) -> ctx;
+
+        OutputStream consoleOut = opts.consoleOutput() != null ? opts.consoleOutput() : System.err;
+        StructuredLogger structuredLogger = new StructuredLogger(
+                attachment.sdkLoggerProvider.get("libo11y"),
+                policy,
+                opts.logLevel(),
+                opts.consoleEnabled(),
+                consoleOut,
+                opts.attrReplacer(),
+                opts.extraLogSinks(),
+                Map.of(),
+                classifiedMark);
+
+        ExportFailures spanFailures = attachment.spanFailures != null
+                ? attachment.spanFailures.internal()
+                : new ExportFailures(Spec.Signal.TRACES);
+        ExportFailures metricFailures = attachment.metricFailures != null
+                ? attachment.metricFailures.internal()
+                : new ExportFailures(Spec.Signal.METRICS);
+        ExportFailures logFailures = attachment.logFailures != null
+                ? attachment.logFailures.internal()
+                : new ExportFailures(Spec.Signal.LOGS);
+
+        Map<String, Object> effectiveConfig = new LinkedHashMap<>(attachment.effectiveConfig);
+        if (!effectiveConfig.containsKey("service.name")) {
+            String svc = attachment.resource.getAttribute(AttributeKey.stringKey("service.name"));
+            effectiveConfig.put("service.name", svc == null ? "" : svc);
+        }
+
+        Telemetry telemetry = new Telemetry(new Telemetry.Parts(
+                attachment.sdkTracerProvider,
+                attachment.sdkMeterProvider,
+                attachment.sdkLoggerProvider,
+                policyMeterProvider,
+                attachment.propagators,
+                attachment.resource,
+                policy,
+                structuredLogger,
+                effectiveConfig,
+                null,
+                opts.shutdownTimeout(),
+                attachment.disabled,
+                spanFailures,
+                metricFailures,
+                logFailures,
+                Map.of(),
+                null,
+                attachment.onShutdownReport));
+
+        if (attachment.installLogbackAppender) {
+            Runnable detach = LogbackInstaller.install(telemetry);
+            if (detach != null) {
+                telemetry.setBeforeShutdown(detach);
+            }
+        }
+        if (attachment.runCanary && !attachment.disabled) {
+            try {
+                runCanary(telemetry);
+            } catch (RuntimeException | Error ex) {
+                try {
+                    telemetry.runBeforeShutdown();
+                } catch (RuntimeException suppressed) {
+                    ex.addSuppressed(suppressed);
+                }
+                throw ex;
+            }
+        }
+        return telemetry;
+    }
+
+    private static void verifySpanFront(SdkTracerProvider provider, @Nullable SpanProcessor spanFront) {
+        if (!(spanFront instanceof PolicyBridges.PolicySpanProcessor)) {
+            throw new O11yException(
+                    O11yException.ErrorCode.INVALID_OPTION,
+                    "attached SdkTracerProvider requires a libo11y policy span processor front");
+        }
+        String text = provider.toString();
+        String expected = ", spanProcessor=" + spanFront;
+        int idx = text.indexOf(expected);
+        boolean exact = idx >= 0
+                && (idx + expected.length() == text.length()
+                        || text.charAt(idx + expected.length()) == ','
+                        || text.charAt(idx + expected.length()) == '}');
+        if (!exact) {
+            throw new O11yException(
+                    O11yException.ErrorCode.INVALID_OPTION,
+                    "SdkTracerProvider has a SpanProcessor registered outside libo11y's policy front ("
+                            + spanFront
+                            + "); register SpanProcessor beans instead of adding them directly in a"
+                            + " SdkTracerProviderBuilderCustomizer");
+        }
+    }
+
+    private static void verifyLogFront(SdkLoggerProvider provider, @Nullable LogRecordProcessor logFront) {
+        if (!(logFront instanceof PolicyBridges.PolicyLogRecordProcessor)) {
+            throw new O11yException(
+                    O11yException.ErrorCode.INVALID_OPTION,
+                    "attached SdkLoggerProvider requires a libo11y policy log record processor front");
+        }
+        String text = provider.toString();
+        String expected = ", logRecordProcessor=" + logFront;
+        int idx = text.indexOf(expected);
+        boolean exact = idx >= 0
+                && (idx + expected.length() == text.length()
+                        || text.charAt(idx + expected.length()) == ','
+                        || text.charAt(idx + expected.length()) == '}');
+        if (!exact) {
+            throw new O11yException(
+                    O11yException.ErrorCode.INVALID_OPTION,
+                    "SdkLoggerProvider has a LogRecordProcessor registered outside libo11y's policy front ("
+                            + logFront
+                            + "); register LogRecordProcessor beans instead of adding them directly in a"
+                            + " SdkLoggerProviderBuilderCustomizer");
+        }
+    }
+
+    /** Optional Logback appender installer; only loads Logback types when Logback is present. */
+    private static final class LogbackInstaller {
+        private static final boolean AVAILABLE = isAvailable();
+
+        private static boolean isAvailable() {
+            try {
+                Class.forName("ch.qos.logback.classic.LoggerContext", false, LogbackInstaller.class.getClassLoader());
+                return true;
+            } catch (ClassNotFoundException | LinkageError ex) {
+                return false;
+            }
+        }
+
+        static @Nullable Runnable install(Telemetry telemetry) {
+            if (!AVAILABLE) {
+                return null;
+            }
+            return Delegate.install(telemetry);
+        }
+
+        private static final class Delegate {
+            static @Nullable Runnable install(Telemetry telemetry) {
+                O11yLogbackAppender appender = O11yLogbackAppender.install(telemetry);
+                return appender == null ? null : appender::close;
+            }
+        }
     }
 
     /**
@@ -467,12 +942,7 @@ public final class O11y {
         }
     }
 
-    private static Telemetry assemble(
-            O11yOptions options, Owned owned, @Nullable Consumer<Telemetry> onShutdownComplete) {
-        O11yEnvParser.ParsedEnv env = O11yEnvParser.parse(options.env());
-        boolean disabled = env.sdkDisabled();
-
-        // 1. Validate & compile application registries
+    private static SensitivityPolicy compilePolicy(O11yOptions options) {
         List<AppRegistryValidator.CompiledAppRegistry> compiledRegs = new ArrayList<>();
         for (O11yOptions.AppRegistrySource src : options.appRegistries()) {
             try {
@@ -493,9 +963,16 @@ public final class O11y {
                         ex);
             }
         }
+        return new SensitivityPolicy(options.piiMode(), options.piiHashKey(), compiledRegs);
+    }
 
-        // 2. Single SensitivityPolicy across all signals
-        SensitivityPolicy policy = new SensitivityPolicy(options.piiMode(), options.piiHashKey(), compiledRegs);
+    private static Telemetry assemble(
+            O11yOptions options, Owned owned, @Nullable Consumer<Telemetry> onShutdownComplete) {
+        O11yEnvParser.ParsedEnv env = O11yEnvParser.parse(options.env());
+        boolean disabled = env.sdkDisabled();
+
+        // 1-2. Validate & compile application registries and build single SensitivityPolicy
+        SensitivityPolicy policy = compilePolicy(options);
 
         // 3. Compose schema-stamped Resource with tier-0 enforcement
         ResourceComposer.ComposedResource composed = ResourceComposer.compose(options, env, policy);
@@ -717,7 +1194,8 @@ public final class O11y {
                 metricFailures,
                 logFailures,
                 owned.unowned(),
-                onShutdownComplete));
+                onShutdownComplete,
+                null));
     }
 
     /**

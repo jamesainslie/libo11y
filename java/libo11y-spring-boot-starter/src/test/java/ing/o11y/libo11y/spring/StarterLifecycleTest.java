@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import ch.qos.logback.classic.Logger;
@@ -40,10 +39,7 @@ class StarterLifecycleTest {
             .withConfiguration(
                     AutoConfigurations.of(O11yAutoConfiguration.class, O11yObservationAutoConfiguration.class))
             .withPropertyValues(
-                    "spring.application.name=lifecycle-api",
-                    "libo11y.environment=test",
-                    "libo11y.hermetic=true",
-                    "libo11y.runtime-metrics=false");
+                    "spring.application.name=lifecycle-api", "libo11y.environment=test", "libo11y.hermetic=true");
 
     @AfterEach
     void resetGlobals() {
@@ -85,15 +81,7 @@ class StarterLifecycleTest {
                 assertNull(second.getStartupFailure());
                 assertFalse(first.getBean(Telemetry.class) == second.getBean(Telemetry.class));
             });
-            assertNull(O11y.global(), "the starter must not install process globals by default");
-        });
-    }
-
-    @Test
-    void installGlobalIsStillAvailableOnRequest() {
-        runner.withPropertyValues("libo11y.install-global=true").run(context -> {
-            assertNull(context.getStartupFailure());
-            assertSame(context.getBean(Telemetry.class), O11y.global());
+            assertNull(O11y.global(), "the starter must never install process globals");
         });
     }
 
@@ -220,7 +208,8 @@ class StarterLifecycleTest {
         runner.withUserConfiguration(UserMeterFilter.class).run(context -> {
             assertNull(context.getStartupFailure());
             assertEquals(1, context.getBeansOfType(SensitivityMeterFilter.class).size());
-            assertEquals(2, context.getBeansOfType(MeterFilter.class).size());
+            // SensitivityMeterFilter + libo11yHttpMeterFilter + user filter
+            assertEquals(3, context.getBeansOfType(MeterFilter.class).size());
         });
     }
 

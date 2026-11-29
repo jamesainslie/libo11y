@@ -139,7 +139,7 @@ class ObservationNestingTest {
         // Tracer.NOOP puts Span.NOOP (not an OtelSpan) into TracingContext.
         registry.observationConfig()
                 .observationHandler(new DefaultTracingObservationHandler(Tracer.NOOP))
-                .observationHandler(new O11yMicrometerTracing.ExemplarPreservingMeterObservationHandler(meters))
+                .observationHandler(new ExemplarPreservingMeterObservationHandler(meters))
                 .observationHandler(new O11yObservationHandler(t, true))
                 .observationHandler(new ObservationHandler<Observation.Context>() {
                     @Override

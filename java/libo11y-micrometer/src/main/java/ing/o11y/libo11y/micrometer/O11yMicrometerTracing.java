@@ -2,23 +2,15 @@ package ing.o11y.libo11y.micrometer;
 
 import ing.o11y.libo11y.Telemetry;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.observation.DefaultMeterObservationHandler;
 import io.micrometer.observation.ObservationHandler;
 import io.micrometer.observation.ObservationRegistry;
 import io.micrometer.tracing.CurrentTraceContext;
-import io.micrometer.tracing.Span;
 import io.micrometer.tracing.Tracer;
-import io.micrometer.tracing.handler.DefaultTracingObservationHandler;
-import io.micrometer.tracing.handler.PropagatingReceiverTracingObservationHandler;
-import io.micrometer.tracing.handler.PropagatingSenderTracingObservationHandler;
-import io.micrometer.tracing.handler.TracingObservationHandler;
 import io.micrometer.tracing.otel.bridge.OtelBaggageManager;
 import io.micrometer.tracing.otel.bridge.OtelCurrentTraceContext;
 import io.micrometer.tracing.otel.bridge.OtelPropagator;
-import io.micrometer.tracing.otel.bridge.OtelSpan;
 import io.micrometer.tracing.otel.bridge.OtelTracer;
 import io.micrometer.tracing.propagation.Propagator;
-import io.opentelemetry.context.Scope;
 import java.util.Collections;
 import java.util.List;
 import org.jspecify.annotations.Nullable;
@@ -132,42 +124,13 @@ public final class O11yMicrometerTracing {
             Telemetry telemetry,
             MeterRegistry meterRegistry,
             boolean emitStandaloneEvent) {
-        DefaultMeterObservationHandler meterHandler = new ExemplarPreservingMeterObservationHandler(meterRegistry);
         registry.observationConfig()
                 .observationHandler(new ObservationHandler.FirstMatchingCompositeObservationHandler(
-                        new PropagatingSenderTracingObservationHandler<>(tracer, propagator),
-                        new PropagatingReceiverTracingObservationHandler<>(tracer, propagator),
-                        new DefaultTracingObservationHandler(tracer)))
-                .observationHandler(meterHandler)
+                        O11yTracingObservationHandlers.sender(tracer, propagator),
+                        O11yTracingObservationHandlers.receiver(tracer, propagator, telemetry.propagators(), false),
+                        O11yTracingObservationHandlers.defaultHandler(tracer)))
+                .observationHandler(new ExemplarPreservingMeterObservationHandler(meterRegistry))
                 .observationHandler(new O11yObservationHandler(telemetry, emitStandaloneEvent));
         return registry;
-    }
-
-    /**
-     * Micrometer closes observation scopes before invoking {@code onStop}, which would otherwise
-     * strip the active OTel span before {@link DefaultMeterObservationHandler} records the timer.
-     * Restoring the observation's OTel span during {@code onStop} ensures trace exemplars attach.
-     */
-    static final class ExemplarPreservingMeterObservationHandler extends DefaultMeterObservationHandler {
-        @SuppressWarnings("deprecation")
-        ExemplarPreservingMeterObservationHandler(MeterRegistry meterRegistry) {
-            super(meterRegistry);
-        }
-
-        @Override
-        public void onStop(io.micrometer.observation.Observation.Context context) {
-            TracingObservationHandler.TracingContext tc = context.get(TracingObservationHandler.TracingContext.class);
-            Span span = tc != null ? tc.getSpan() : null;
-            if (span instanceof OtelSpan) {
-                io.opentelemetry.api.trace.Span otelSpan = OtelSpan.toOtel(span);
-                if (otelSpan != null) {
-                    try (Scope ignored = otelSpan.makeCurrent()) {
-                        super.onStop(context);
-                        return;
-                    }
-                }
-            }
-            super.onStop(context);
-        }
     }
 }

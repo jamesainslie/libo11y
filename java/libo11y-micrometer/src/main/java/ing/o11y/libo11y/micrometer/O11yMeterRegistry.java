@@ -16,6 +16,7 @@ import io.micrometer.core.instrument.Statistic;
 import io.micrometer.core.instrument.Tag;
 import io.micrometer.core.instrument.TimeGauge;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.config.MeterFilter;
 import io.micrometer.core.instrument.cumulative.CumulativeFunctionCounter;
 import io.micrometer.core.instrument.cumulative.CumulativeFunctionTimer;
 import io.micrometer.core.instrument.distribution.DistributionStatisticConfig;
@@ -35,7 +36,6 @@ import io.micrometer.core.instrument.noop.NoopMeter;
 import io.micrometer.core.instrument.noop.NoopTimeGauge;
 import io.micrometer.core.instrument.noop.NoopTimer;
 import io.micrometer.core.instrument.util.TimeUtils;
-import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.api.metrics.DoubleCounter;
@@ -124,6 +124,59 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         return DistributionStatisticConfig.DEFAULT;
     }
 
+    private static final double[] DEFAULT_SECONDS_SLO_NANOS = DEFAULT_SECONDS_BUCKETS.stream()
+            .mapToDouble(s -> s * 1_000_000_000.0)
+            .toArray();
+
+    /**
+     * Returns a {@link MeterFilter} for the HTTP duration histograms
+     * ({@code http.server.request.duration} and {@code http.client.request.duration}): drops
+     * Micrometer's default {@code error} tag (HTTP semantic conventions use {@code error.type}) and
+     * applies the semantic-convention seconds bucket boundaries as service level objectives so
+     * non-OTel registries such as Prometheus publish the same buckets.
+     *
+     * @return the HTTP meter filter
+     */
+    public static MeterFilter httpMeterFilter() {
+        return new MeterFilter() {
+            @Override
+            public Meter.Id map(Meter.Id id) {
+                if (!isHttpDuration(id.getName())) {
+                    return id;
+                }
+                List<Tag> filtered = new ArrayList<>();
+                boolean changed = false;
+                for (Tag tag : id.getTags()) {
+                    if ("error".equals(tag.getKey())) {
+                        changed = true;
+                        continue;
+                    }
+                    filtered.add(tag);
+                }
+                return changed ? id.replaceTags(filtered) : id;
+            }
+
+            @Override
+            public DistributionStatisticConfig configure(Meter.Id id, DistributionStatisticConfig config) {
+                if (!isHttpDuration(id.getName())) {
+                    return config;
+                }
+                double[] existing = config.getServiceLevelObjectiveBoundaries();
+                if (existing != null && existing.length > 0) {
+                    return config;
+                }
+                return DistributionStatisticConfig.builder()
+                        .serviceLevelObjectives(DEFAULT_SECONDS_SLO_NANOS)
+                        .build()
+                        .merge(config);
+            }
+
+            private static boolean isHttpDuration(String name) {
+                return "http.server.request.duration".equals(name) || "http.client.request.duration".equals(name);
+            }
+        };
+    }
+
     private static Attributes toAttributes(Meter.Id id) {
         List<Tag> tags = id.getTags();
         if (tags.isEmpty()) {
@@ -131,7 +184,7 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         }
         AttributesBuilder b = Attributes.builder();
         for (Tag t : tags) {
-            b.put(AttributeKey.stringKey(t.getKey()), t.getValue());
+            SemconvAttributeTypes.putTyped(b, t.getKey(), t.getValue());
         }
         return b.build();
     }

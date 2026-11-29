@@ -1,2 +1,3 @@
 ing.o11y.libo11y.spring.O11yAutoConfiguration
+ing.o11y.libo11y.spring.O11yTracingHandlersAutoConfiguration
 ing.o11y.libo11y.spring.O11yObservationAutoConfiguration

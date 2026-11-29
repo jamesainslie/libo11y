@@ -1,6 +1,7 @@
 package ing.o11y.libo11y;
 
 import ing.o11y.libo11y.internal.CaptureScrub;
+import ing.o11y.libo11y.internal.HttpSemconv;
 import ing.o11y.libo11y.internal.PiiTokenizer;
 import io.opentelemetry.api.common.KeyValue;
 import io.opentelemetry.api.common.Value;
@@ -404,9 +405,11 @@ public final class Redact {
             }
             try {
                 return protectNonNull(value, floor, depth);
-            } catch (RuntimeException e) {
-                // A user method (toString, an accessor, an iterator) threw while it was walked.
-                // Redaction must never throw into the caller's log call: fail closed.
+            } catch (RuntimeException | LinkageError e) {
+                // A user method (toString, an accessor, an iterator) threw, or reflective
+                // inspection hit an absent optional class (NoClassDefFoundError from
+                // getDeclaredFields()). Redaction must never throw into the caller's log call:
+                // fail closed.
                 return REDACTED;
             }
         }
@@ -423,6 +426,14 @@ public final class Redact {
             }
             if (isScalar(value)) {
                 return floor == Level.MASK ? maskValue(value) : value;
+            }
+            if (value instanceof URI uri) {
+                String text = HttpSemconv.stripUserinfo(uri);
+                return floor == Level.MASK && !REDACTED.equals(text) ? mask(text) : text;
+            }
+            if (value instanceof URL url) {
+                String text = HttpSemconv.stripUserinfo(url);
+                return floor == Level.MASK && !REDACTED.equals(text) ? mask(text) : text;
             }
             if (isTextValue(value)) {
                 String text = value.toString();
@@ -713,9 +724,10 @@ public final class Redact {
             try {
                 member.setAccessible(true);
                 v = member instanceof Method m ? m.invoke(target) : ((Field) member).get(target);
-            } catch (ReflectiveOperationException | RuntimeException e) {
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
                 // InaccessibleObjectException (a package the module does not open), a
-                // SecurityException, or an accessor that threw: fail closed.
+                // SecurityException, an absent optional type (LinkageError), or an accessor that
+                // threw: fail closed.
                 return REDACTED;
             }
             return protect(v, effective, depth + 1);
@@ -742,7 +754,11 @@ public final class Redact {
      */
     private static boolean isClean(Object value) {
         int[] budget = {MAX_ERROR_NODES};
-        return isClean(value, budget, 0);
+        try {
+            return isClean(value, budget, 0);
+        } catch (RuntimeException | LinkageError e) {
+            return false;
+        }
     }
 
     /**
@@ -765,6 +781,12 @@ public final class Redact {
         }
         if (value instanceof Secret<?> || value instanceof Masked<?>) {
             return false;
+        }
+        if (value instanceof URI uri) {
+            return uri.getRawUserInfo() == null;
+        }
+        if (value instanceof URL url) {
+            return url.getUserInfo() == null;
         }
         if (isScalar(value) || isTextValue(value)) {
             return true;
@@ -859,7 +881,7 @@ public final class Redact {
             try {
                 f.setAccessible(true);
                 fieldValue = f.get(obj);
-            } catch (IllegalAccessException | RuntimeException e) {
+            } catch (IllegalAccessException | RuntimeException | LinkageError e) {
                 return false;
             }
             if (!isClean(fieldValue, budget, depth + 1)) {
@@ -1105,7 +1127,12 @@ public final class Redact {
         @Override
         protected Boolean computeValue(Class<?> type) {
             // A value's own class is concrete; a bare Object has no state to protect.
-            return type != Object.class && scanType(type, new HashSet<>(), 0);
+            try {
+                return type != Object.class && scanType(type, new HashSet<>(), 0);
+            } catch (RuntimeException | LinkageError e) {
+                // Absent optional classes referenced by field signatures fail closed.
+                return true;
+            }
         }
     };
 

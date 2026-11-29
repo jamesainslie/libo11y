@@ -64,7 +64,8 @@ public final class Telemetry implements AutoCloseable {
             ExportFailures metricFailures,
             ExportFailures logFailures,
             Map<Spec.Signal, List<Supplier<CompletableResultCode>>> unownedParts,
-            @Nullable Consumer<Telemetry> onShutdownComplete) {}
+            @Nullable Consumer<Telemetry> onShutdownComplete,
+            @Nullable Consumer<ShutdownReport> onShutdownReport) {}
 
     private final SdkTracerProvider sdkTracerProvider;
     private final TracerProvider tracerProvider;
@@ -84,6 +85,8 @@ public final class Telemetry implements AutoCloseable {
     private final ExportFailures logFailures;
     private final Map<Spec.Signal, List<Supplier<CompletableResultCode>>> unownedParts;
     private final @Nullable Consumer<Telemetry> onShutdownComplete;
+    private final @Nullable Consumer<ShutdownReport> onShutdownReport;
+    private final AtomicReference<@Nullable Runnable> beforeShutdown = new AtomicReference<>();
 
     private final AtomicReference<@Nullable CompletableFuture<ShutdownReport>> shutdownFuture = new AtomicReference<>();
 
@@ -109,6 +112,7 @@ public final class Telemetry implements AutoCloseable {
         this.logFailures = parts.logFailures();
         this.unownedParts = parts.unownedParts();
         this.onShutdownComplete = parts.onShutdownComplete();
+        this.onShutdownReport = parts.onShutdownReport();
 
         TracerProvider tracers = this.tracerProvider;
         this.openTelemetry = new OpenTelemetry() {
@@ -364,6 +368,19 @@ public final class Telemetry implements AutoCloseable {
         return shutdownBy(System.nanoTime() + budget(timeout).toNanos());
     }
 
+    /** Registers a one-shot cleanup action (for example detaching a Logback appender) that runs when shutdown begins. */
+    void setBeforeShutdown(@Nullable Runnable action) {
+        beforeShutdown.set(action);
+    }
+
+    /** Runs the registered pre-shutdown action once, swallowing nothing. */
+    void runBeforeShutdown() {
+        Runnable action = beforeShutdown.getAndSet(null);
+        if (action != null) {
+            action.run();
+        }
+    }
+
     private ShutdownReport shutdownBy(long deadlineNanos) {
         CompletableFuture<ShutdownReport> mine = new CompletableFuture<>();
         CompletableFuture<ShutdownReport> existing = shutdownFuture.compareAndExchange(null, mine);
@@ -398,6 +415,9 @@ public final class Telemetry implements AutoCloseable {
                     emitDropped(caller, Spec.Signal.TRACES, published.traceError());
                     emitDropped(caller, Spec.Signal.METRICS, published.metricError());
                     emitDropped(caller, Spec.Signal.LOGS, published.logError());
+                    if (onShutdownReport != null) {
+                        onShutdownReport.accept(published);
+                    }
                 },
                 deadlineNanos);
         if (callbackFailure != null) {
@@ -427,6 +447,12 @@ public final class Telemetry implements AutoCloseable {
     }
 
     private ShutdownReport runShutdown(long deadlineNanos) {
+        Throwable beforeErr = null;
+        try {
+            runBeforeShutdown();
+        } catch (RuntimeException ex) {
+            beforeErr = ex;
+        }
         Throwable runtimeErr = null;
         if (runtimeMetrics != null) {
             try {
@@ -453,7 +479,8 @@ public final class Telemetry implements AutoCloseable {
                     runtimeErr,
                     combine(await(Spec.Signal.METRICS, "shutdown", metrics, deadlineNanos), metricWindow.close()));
             metricFailures.close();
-            Throwable logErr = combine(await(Spec.Signal.LOGS, "shutdown", logs, deadlineNanos), logWindow.close());
+            Throwable logErr = combine(
+                    beforeErr, combine(await(Spec.Signal.LOGS, "shutdown", logs, deadlineNanos), logWindow.close()));
             logFailures.close();
             return new ShutdownReport(traceErr, metricErr, logErr);
         } finally {
@@ -627,6 +654,13 @@ public final class Telemetry implements AutoCloseable {
     void abandon(Throwable primary) {
         if (!shutdownFuture.compareAndSet(null, CompletableFuture.completedFuture(ShutdownReport.OK))) {
             return;
+        }
+        try {
+            runBeforeShutdown();
+        } catch (RuntimeException ex) {
+            synchronized (primary) {
+                primary.addSuppressed(ex);
+            }
         }
         spanFailures.close();
         metricFailures.close();

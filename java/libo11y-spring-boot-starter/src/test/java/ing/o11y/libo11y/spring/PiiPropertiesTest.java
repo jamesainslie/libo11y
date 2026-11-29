@@ -34,7 +34,6 @@ class PiiPropertiesTest {
                     "libo11y.environment=test",
                     "libo11y.hermetic=true",
                     "libo11y.install-logback-appender=false",
-                    "libo11y.runtime-metrics=false",
                     "libo11y.console-enabled=false");
 
     @AfterEach

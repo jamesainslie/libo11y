@@ -38,10 +38,7 @@ class RegistryLoadingTest {
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(O11yAutoConfiguration.class))
             .withPropertyValues(
-                    "spring.application.name=registry-api",
-                    "libo11y.environment=test",
-                    "libo11y.hermetic=true",
-                    "libo11y.runtime-metrics=false");
+                    "spring.application.name=registry-api", "libo11y.environment=test", "libo11y.hermetic=true");
 
     @TempDir
     Path tmp;
