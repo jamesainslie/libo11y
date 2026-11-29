@@ -90,30 +90,40 @@ public static class O11y
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var sigInt = PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx =>
+        ArgumentNullException.ThrowIfNull(telemetry);
+        var budget = Telemetry.NormalizeShutdownTimeout(timeout ?? telemetry.ShutdownTimeout);
+        var trigger = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int stopping = 0;
+        void OnSignal(PosixSignalContext context)
         {
-            ctx.Cancel = true;
-            tcs.TrySetResult();
-        });
-        using var sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+            if (Interlocked.Exchange(ref stopping, 1) != 0) return;
+            context.Cancel = true;
+            trigger.SetResult(Stopwatch.GetTimestamp());
+        }
+
+        long started;
+        using (PosixSignalRegistration.Create(PosixSignal.SIGINT, OnSignal))
+        using (PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnSignal))
+        using (cancellationToken.Register(() =>
         {
-            ctx.Cancel = true;
-            tcs.TrySetResult();
-        });
-        using var ctr = cancellationToken.Register(() => tcs.TrySetResult());
+            if (Interlocked.Exchange(ref stopping, 1) == 0) trigger.SetResult(Stopwatch.GetTimestamp());
+        }))
+        {
+            started = await trigger.Task.ConfigureAwait(false);
+        }
 
-        await tcs.Task.ConfigureAwait(false);
-
-        var deadline = timeout ?? telemetry.ShutdownTimeout;
-        var sw = Stopwatch.StartNew();
         if (beforeShutdown is not null)
         {
-            try { await beforeShutdown().ConfigureAwait(false); } catch { /* best effort */ }
+            // Host shutdown may block before returning a task.
+            var callback = Task.Run(async () =>
+            {
+                try { await beforeShutdown().ConfigureAwait(false); } catch { /* best effort */ }
+            });
+            try { await callback.WaitAsync(Telemetry.RemainingShutdownBudget(budget, started)).ConfigureAwait(false); }
+            catch (TimeoutException) { }
         }
-        var remaining = deadline - sw.Elapsed;
-        if (remaining < TimeSpan.FromMilliseconds(50)) remaining = TimeSpan.FromMilliseconds(50);
-        return await telemetry.ShutdownAsync(remaining).ConfigureAwait(false);
+
+        return await telemetry.ShutdownAsync(Telemetry.RemainingShutdownBudget(budget, started)).ConfigureAwait(false);
     }
 
     private static (Sampler Sampler, string Name) BuildSampler(Sampler? optSampler, IReadOnlyDictionary<string, string> env)
