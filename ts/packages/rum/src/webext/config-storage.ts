@@ -31,7 +31,9 @@ function isExtensionOrigin(chrome: RumChromeLike): boolean {
   const href = globalThis.location?.href;
   if (base === undefined || base === "" || href === undefined) return false;
   try {
-    return new URL(href).origin === new URL(base).origin;
+    const page = new URL(href);
+    const ext = new URL(base);
+    return page.protocol === ext.protocol && ext.host !== "" && page.host === ext.host;
   } catch {
     return false;
   }

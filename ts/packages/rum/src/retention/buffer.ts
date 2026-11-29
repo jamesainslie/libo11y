@@ -48,8 +48,8 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
   let closed = false;
   // Bumped by clear and close.
   let epoch = 0;
-  /** Settles once every batch handed over so far is removed or failed, for close to wait on. */
-  let handing: Promise<unknown> = Promise.resolve();
+  /** Active hand-overs whose removals close() waits on before closing the queue. */
+  const handing = new Set<Promise<void>>();
   const queue = (): Promise<PersistentQueue | undefined> => {
     opening ??= opts.open().catch((err: unknown) => {
       diag.warn("o11y: rum: the retention buffer could not open", err);
@@ -92,7 +92,15 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
               sent++;
               return q.remove([b.id]);
             });
-            handing = Promise.allSettled([handing, handed]);
+            const tracked = handed.then(
+              () => {
+                handing.delete(tracked);
+              },
+              () => {
+                handing.delete(tracked);
+              },
+            );
+            handing.add(tracked);
             await handed;
           }
         }
@@ -135,7 +143,7 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
       epoch++;
       // The queue stays open until the batches already handed over are removed, so a later page
       // never sends them again.
-      void handing.then(() => opening?.then((q) => q?.close()));
+      void Promise.all([...handing]).then(() => opening?.then((q) => q?.close()));
     },
   };
 }

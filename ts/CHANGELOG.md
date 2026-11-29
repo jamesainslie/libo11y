@@ -384,6 +384,19 @@ adhere to [Semantic Versioning](https://semver.org/).
   removing themselves; and `setupRumCore` re-checks unresolved session
   `configVersion`s on `304` remote config refreshes so tabs adopt pins
   written by another tab.
+- `@libo11y/webext`, `@libo11y/rum`, `@libo11y/test` and
+  `@libo11y/react-native`: worker `accept()` updates its local grant epoch
+  when `refresh()` catches up to a post-regrant frame's matching
+  revocation generation instead of dropping the batch, and worker startup
+  keeps delivery closed when its final consent refresh fails;
+  `chromeConfigStorage` matches the extension origin by protocol and
+  non-empty host rather than opaque `URL.origin`, `RetentionBuffer` tracks
+  active hand-overs in a `Set` so settled batches are released immediately,
+  and the views collector clamps every completion path to the 10-second
+  view span cap; `@libo11y/test` `assertConforms()` checks span event and
+  link attributes for cleartext secrets matching Go's `o11ytest`; and
+  `@libo11y/react-native` `StorageQueue.clear(true)` resets its orphan
+  sweep flag on failure so later operations still retry cleanup.
 
 ## [0.4.0] - 2026-11-27
 

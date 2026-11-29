@@ -211,12 +211,20 @@ test("only a context on the extension's origin takes navigator.locks, never a co
   const location = { href: "https://host.test/page" };
   const restore = withGlobals({ navigator: { locks }, location });
   try {
-    const content = await chromeConfigStorage(ext.context({ tabId: 1 }).chrome);
-    assert.ok(content);
-    content.updateItem?.(CONFIG_PINNED_STORAGE_KEY, () => "a");
-    await content.flush();
-    assert.deepEqual(requested, [], "the host page's lock manager is never used");
-    content.close();
+    for (const foreign of [
+      "https://host.test/page",
+      "about:blank",
+      "file:///tmp/page.html",
+      "chrome-extension://other-extension/page.html",
+    ]) {
+      location.href = foreign;
+      const ctx = await chromeConfigStorage(ext.context({ tabId: 1 }).chrome);
+      assert.ok(ctx);
+      ctx.updateItem?.(CONFIG_PINNED_STORAGE_KEY, () => "a");
+      await ctx.flush();
+      assert.deepEqual(requested, [], `${foreign} must never take navigator.locks`);
+      ctx.close();
+    }
     location.href = `chrome-extension://${ext.id}/page.html`;
     const page = await chromeConfigStorage(ext.context().chrome);
     assert.ok(page);

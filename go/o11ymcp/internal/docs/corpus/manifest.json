@@ -480,8 +480,8 @@
       "path": "ts/packages/rum/README.md",
       "title": "@libo11y/rum",
       "category": "readme",
-      "sha256": "f3559945f4d3a41b99966f34f9ff25b69f2bdf0fad6ef709aff3d06048e74d35",
-      "bytes": 22185
+      "sha256": "534a7c7d062df745c20da88423a7f6566a8e4655fdc9e109c1efd607b1897b8c",
+      "bytes": 22385
     },
     {
       "path": "ts/packages/server/README.md",
@@ -522,8 +522,8 @@
       "path": "ts/packages/webext/README.md",
       "title": "@libo11y/webext",
       "category": "readme",
-      "sha256": "4492b402bbe4f17e732c1688d8d491da4f567285f15bacaabf41d79bf2874de1",
-      "bytes": 13182
+      "sha256": "2f2311a0584dce74b2d58cd96a970df7d0cfaf188c4d0ac3232f8c96f0849c96",
+      "bytes": 13623
     },
     {
       "path": "zig/README.md",

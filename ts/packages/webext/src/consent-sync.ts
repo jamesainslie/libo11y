@@ -70,6 +70,8 @@ export interface ConsentSync {
   readonly stop: () => void;
   /** Reports whether the latest stored state and any revocation cleanup were applied. */
   readonly refresh: () => Promise<boolean>;
+  /** True once the latest refresh read stored consent without error. */
+  readonly verified: () => boolean;
   readonly observedRevocation: () => number;
   /** The observed generation, including local revocation writes already queued. */
   readonly revocation: () => Promise<number>;
@@ -86,6 +88,7 @@ export function syncConsent(
     return {
       stop: () => {},
       refresh: async () => true,
+      verified: () => true,
       observedRevocation: () => 0,
       revocation: async () => 0,
     };
@@ -93,6 +96,7 @@ export function syncConsent(
   const { consent } = controller;
   let stopped = false;
   let applying = false;
+  let verified = false;
   let writing = Promise.resolve();
   let refreshing = Promise.resolve(true);
 
@@ -137,6 +141,7 @@ export function syncConsent(
         applying = false;
         if (granted !== state) await write("denied");
       }
+      verified = true;
       return true;
     }
     return false;
@@ -145,6 +150,7 @@ export function syncConsent(
   const refresh = (): Promise<boolean> => {
     refreshing = refreshing.then(apply).catch((err: unknown) => {
       applying = false;
+      verified = false;
       diag.warn("o11y: applying the stored consent", err);
       return false;
     });
@@ -168,6 +174,7 @@ export function syncConsent(
       storage.onChanged.removeListener(onChanged);
     },
     refresh,
+    verified: () => verified,
     observedRevocation: () => seenRevocation,
     revocation: async () => {
       await writing;

@@ -225,3 +225,16 @@ test("kind is storage and databaseName separates queues", async () => {
     ["x"],
   );
 });
+
+test("a failed strict clear leaves orphan cleanup eligible to retry on the next operation", async () => {
+  const storage = fakeStorage();
+  const q = await openStorageQueue({ storage, now: () => T0 });
+  storage.map.set(`${BODY}orphan`, "stale-body");
+  storage.fail("getAllKeys");
+  await assert.rejects(() => q.clear(true), /getAllKeys/);
+  assert.equal(storage.map.has(`${BODY}orphan`), true);
+  // Storage recovers: a later put still sweeps the leftover orphan.
+  storage.heal();
+  await q.put({ signal: "traces", body: "fresh" });
+  assert.equal(storage.map.has(`${BODY}orphan`), false);
+});

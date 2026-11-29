@@ -316,3 +316,17 @@ test("with one view kind, the load view's span is a child of app_load and a late
   assert.equal(millis(next?.endTime ?? [0, 0]) - millis(next?.startTime ?? [0, 0]), 30);
   stop();
 });
+
+test("a soft view ended by navigation after an overdue cap timer is still clamped to 10 s", async () => {
+  const { rt, env, collector } = setup();
+  const stop = collector.start(rt);
+  env.history.history.pushState(null, "", "/slow");
+  // Advance the clock past 10 s without firing the cap timer, then navigate away.
+  rt.t += 12_000;
+  env.history.history.pushState(null, "", "/next");
+  stop();
+  const spans = await finished(rt);
+  const slow = spans.find((s) => s.name === "view /slow");
+  assert.ok(slow);
+  assert.equal(millis(slow.endTime) - millis(slow.startTime), 10_000);
+});

@@ -211,12 +211,17 @@ Every libo11y message is a plain JSON object with `libo11y: 1`
 other listeners in the extension keep working. Do not send messages with a
 `libo11y` field of your own.
 
-| `type`         | From                   | Fields                                           | Meaning                                                                                |
-| -------------- | ---------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------------- |
-| `export`       | content script or page | `signal` (`traces`, `metrics` or `logs`), `body` | one OTLP/HTTP JSON request body for the worker to queue and send                       |
-| `export-reply` | worker                 | `ok`, `reason` when refused                      | the batch is queued, or the reason it was refused                                      |
-| `traced`       | any context            | `carrier`, `payload`                             | an application message with `traceparent`, and `tracestate` and `baggage` when present |
-| `traced-reply` | the listener's context | `ok`, `result` or `error`                        | the listener's result, or its error message                                            |
+| `type`         | From                   | Fields                                                                            | Meaning                                                                                |
+| -------------- | ---------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `export`       | content script or page | `signal` (`traces`, `metrics` or `logs`), `body`, optional `revocation` (integer) | one OTLP/HTTP JSON request body for the worker to queue and send                       |
+| `export-reply` | worker                 | `ok`, `reason` when refused                                                       | the batch is queued, or the reason it was refused                                      |
+| `traced`       | any context            | `carrier`, `payload`                                                              | an application message with `traceparent`, and `tracestate` and `baggage` when present |
+| `traced-reply` | the listener's context | `ok`, `result` or `error`                                                         | the listener's result, or its error message                                            |
+
+On an `export` frame, `revocation` is the nonnegative safe integer consent
+revocation generation observed by the sender (omitted is treated as `0`).
+The worker refuses any frame whose generation differs from the stored
+revocation generation.
 
 ## Known limitations
 

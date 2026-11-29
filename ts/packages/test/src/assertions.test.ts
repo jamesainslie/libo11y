@@ -303,3 +303,31 @@ test("assertConforms reports tier-0 problems before the flush and collection pro
   assert.equal(problems[0], 'o11ytest: resource missing required tier-0 attribute "service.name"');
   assert.equal(problems.at(-1), "o11ytest: flushing before conformance checks: boom");
 });
+
+test("assertConforms flags secret-classified attributes on span events and links", () => {
+  const problems = conformanceProblems({
+    resource: { "service.name": "svc", "service.version": "1.0.0", "service.instance.id": "inst-1" },
+    preflight: [],
+    logs: [],
+    spans: [
+      {
+        name: "op",
+        attributes: {},
+        events: [{ name: "ev", attributes: { "http.request.header.authorization": "Bearer secret" } }],
+        links: [{ attributes: { "http.request.header.cookie": "sid=secret" } }],
+      } as unknown as Parameters<typeof conformanceProblems>[0]["spans"][number],
+    ],
+  });
+  assert.ok(
+    problems.includes(
+      'o11ytest: span "op" event "ev" carries secret-classified attribute "http.request.header.authorization" in the clear',
+    ),
+    `unexpected problems: ${problems.join("\n")}`,
+  );
+  assert.ok(
+    problems.includes(
+      'o11ytest: span "op" link 0 carries secret-classified attribute "http.request.header.cookie" in the clear',
+    ),
+    `unexpected problems: ${problems.join("\n")}`,
+  );
+});

@@ -155,11 +155,12 @@ export function viewsWith(opts: ViewsOptions, env: ViewsEnv): RumCollector {
       const close = (o: OpenView): void => {
         quiet(o);
         open.delete(o.view.id);
-        create(o).end(env.timeOrigin + (o.endAt ?? rt.now()));
+        const capAt = o.view.startTime + VIEW_SPAN_CAP_MILLIS;
+        create(o).end(env.timeOrigin + Math.min(o.endAt ?? rt.now(), capAt));
       };
       const finish = (o: OpenView, at: number): void => {
         if (o.endAt !== undefined) return;
-        o.endAt = at;
+        o.endAt = Math.min(at, o.view.startTime + VIEW_SPAN_CAP_MILLIS);
         if (o.span !== undefined || !waitsForAppLoad(o)) {
           close(o);
           return;
