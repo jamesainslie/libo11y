@@ -43,11 +43,42 @@ pub const Options = struct {
 // State the async-signal-safe handler uses. It is process-wide, because a
 // signal handler takes no context argument, so one `shutdownOnSignals` call
 // may be active at a time.
-var signal_pipe_write_fd: std.atomic.Value(i32) = .init(-1);
+//
+// `signal_pipe_state` packs `(active_handlers: u32, fd_plus_one: u32)`:
+// - low 32 bits: `write_fd + 1`, or `0` when no pipe is published
+// - high 32 bits: number of in-flight handler invocations currently holding
+//   `write_fd`
+// `posixSignalHandler` atomically increments `active_handlers` only while
+// `fd_plus_one != 0` and decrements it after `write`. `disarm` restores
+// `SIG.DFL`, clears `fd_plus_one` to `0`, and waits until `active_handlers`
+// reaches `0` before returning so the caller never closes a descriptor that
+// another thread's handler is still about to write to.
+const pipe_active_one: u64 = @as(u64, 1) << 32;
+var signal_pipe_state: std.atomic.Value(u64) = .init(0);
 var signal_seen: std.atomic.Value(bool) = .init(false);
 
 /// How often the wait checks for a signal when no pipe could be opened.
 const poll_interval: Io.Duration = .fromMilliseconds(20);
+
+fn acquireSignalPipeFd() ?std.posix.fd_t {
+    var state = signal_pipe_state.load(.acquire);
+    while (true) {
+        const fd_plus_one: u32 = @truncate(state);
+        if (fd_plus_one == 0) return null;
+        const active: u32 = @truncate(state >> 32);
+        if (active == std.math.maxInt(u32)) return null;
+        const next = state + pipe_active_one;
+        if (signal_pipe_state.cmpxchgWeak(state, next, .acq_rel, .acquire)) |actual| {
+            state = actual;
+            continue;
+        }
+        return @intCast(fd_plus_one - 1);
+    }
+}
+
+fn releaseSignalPipeFd() void {
+    _ = signal_pipe_state.fetchSub(pipe_active_one, .release);
+}
 
 fn posixSignalHandler(_: std.posix.SIG) callconv(.c) void {
     const preserve_errno = builtin.link_libc or builtin.os.tag == .macos;
@@ -57,12 +88,12 @@ fn posixSignalHandler(_: std.posix.SIG) callconv(.c) void {
     };
 
     signal_seen.store(true, .release);
-    const fd = signal_pipe_write_fd.load(.acquire);
-    if (fd < 0) return;
+    const fd = acquireSignalPipeFd() orelse return;
+    defer releaseSignalPipeFd();
     const byte = [1]u8{1};
     // The write end does not block. A full pipe already holds a byte, so
     // a failed write loses nothing.
-    _ = std.posix.system.write(@intCast(fd), &byte, 1);
+    _ = std.posix.system.write(fd, &byte, 1);
 }
 
 const Pipe = struct {
@@ -113,9 +144,22 @@ fn setAction(sig: std.posix.SIG, act: *const std.posix.Sigaction) bool {
 ///
 /// `installed`, when set, runs right after each handler is installed. Tests
 /// use it to deliver a signal at that moment.
+fn setPublishedPipeFd(fd_plus_one: u32) void {
+    var state = signal_pipe_state.load(.acquire);
+    while (true) {
+        const next = (state & ~@as(u64, std.math.maxInt(u32))) | @as(u64, fd_plus_one);
+        if (signal_pipe_state.cmpxchgWeak(state, next, .acq_rel, .acquire)) |actual| {
+            state = actual;
+            continue;
+        }
+        return;
+    }
+}
+
 fn arm(write_fd: ?std.posix.fd_t, signals: []const std.posix.SIG, installed: ?*const fn (sig: std.posix.SIG) void) usize {
     signal_seen.store(false, .release);
-    signal_pipe_write_fd.store(if (write_fd) |fd| @intCast(fd) else -1, .release);
+    const fd_plus_one: u32 = if (write_fd) |fd| @intCast(fd + 1) else 0;
+    setPublishedPipeFd(fd_plus_one);
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = posixSignalHandler },
         .mask = std.posix.sigemptyset(),
@@ -130,7 +174,9 @@ fn arm(write_fd: ?std.posix.fd_t, signals: []const std.posix.SIG, installed: ?*c
     return count;
 }
 
-/// Restores default handling for `signals`, then retires the pipe.
+/// Restores default handling for `signals`, retires the published pipe
+/// descriptor, and waits for any in-flight signal handler write to finish so
+/// closing the pipe cannot race with another thread's handler.
 fn disarm(signals: []const std.posix.SIG) void {
     const dfl: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
@@ -140,7 +186,10 @@ fn disarm(signals: []const std.posix.SIG) void {
     for (signals) |sig| {
         _ = setAction(sig, &dfl);
     }
-    signal_pipe_write_fd.store(-1, .release);
+    setPublishedPipeFd(0);
+    while ((signal_pipe_state.load(.acquire) >> 32) != 0) {
+        std.Thread.yield() catch {};
+    }
 }
 
 /// Returns once the handler has seen a signal, or once the calling task is
@@ -352,4 +401,35 @@ test "canceling the task ends the wait for a signal" {
     try entered.wait(testing.io);
     waiter.cancel(testing.io);
     try testing.expect(!signal_seen.load(.acquire));
+}
+
+test "disarm waits for an in-flight signal handler write before retiring the pipe" {
+    if (builtin.os.tag == .windows) return;
+
+    const pipe = Pipe.open() orelse return error.SkipZigTest;
+    defer pipe.close();
+    _ = arm(pipe.write, &.{.USR1}, null);
+
+    // Simulate a second thread's signal handler that loaded the pipe fd right
+    // before disarm began.
+    const held_fd = acquireSignalPipeFd();
+    try testing.expectEqual(@as(?std.posix.fd_t, pipe.write), held_fd);
+
+    var disarm_done: std.atomic.Value(bool) = .init(false);
+    var disarmer = try testing.io.concurrent(struct {
+        fn run(done: *std.atomic.Value(bool)) void {
+            disarm(&.{.USR1});
+            done.store(true, .release);
+        }
+    }.run, .{&disarm_done});
+
+    testing.io.sleep(.fromMilliseconds(15), .awake) catch {};
+    // disarm must not return while the simulated handler still holds the fd,
+    // and no new handler may acquire the retired fd.
+    try testing.expect(!disarm_done.load(.acquire));
+    try testing.expectEqual(@as(?std.posix.fd_t, null), acquireSignalPipeFd());
+
+    releaseSignalPipeFd();
+    disarmer.await(testing.io);
+    try testing.expect(disarm_done.load(.acquire));
 }

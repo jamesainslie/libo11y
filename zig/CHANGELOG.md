@@ -110,9 +110,21 @@ Requires Zig 0.17.1.
   to `0.0.0-unknown` and sets `o11y.config.service_version_fallback=true`,
   matching Go.
 - `Telemetry.shutdown` bounds its best-effort `o11y.telemetry.dropped`
-  writes by the caller's deadline, so a blocking log sink does not hold the
-  initiating caller past its timeout, matching Go. `deinit` joins any
-  in-flight dropped-event task before freeing the SDK.
+  writes by the caller's deadline in a non-cancelable task (skipping the
+  best-effort write when no task can start), detaches global `std.log`
+  routing without blocking on in-flight readers, and `Telemetry.deinit`
+  always waits for the elected shutdown caller, awaits the dropped-event
+  task without canceling it, and drains in-flight `std.log` readers before
+  freeing the SDK.
+- `PeriodicReader` keeps running when an injected metric exporter returns
+  `error.Canceled` on its own, reporting the failure to the error handler
+  instead of stopping periodic collection permanently.
+- `o11y.shutdownOnSignals` tracks active POSIX signal handler writes with
+  an atomic reference count and drains them in `disarm` before closing the
+  self-pipe descriptor.
+- On Darwin and BSD targets, the OTLP transports connect with a
+  non-blocking POSIX socket and `poll`/`SO_ERROR` check so an `EINTR`
+  during `connect` never triggers Zig 0.17.1's Debug `EISCONN` panic.
 
 ### Fixed
 
