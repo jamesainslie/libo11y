@@ -50,6 +50,10 @@ Server::builder()
 ```
 
 With `ServerLayer` outermost, it sees the gRPC-Web response and reads the
-status from the trailer frame at the end of the body instead.
+status from the trailer frame at the end of the body instead. A `grpc-status`
+response header applies only to an empty trailers-only gRPC-Web response once
+the stream ends; dropping an unpolled gRPC-Web response whose body does not
+report `is_end_stream()` at response head (such as an empty chunked body)
+records `CANCELLED` rather than trusting the header.
 
 Licensed under the Apache License, Version 2.0.

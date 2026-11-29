@@ -1161,6 +1161,8 @@ fn recursive_generic_types_bound_non_self_type_parameters_alongside_self() {
 }
 
 mod qualified_recursive {
+    use std::collections::BTreeMap;
+
     use libo11y_redact::{Redact, Secret};
 
     #[derive(Redact)]
@@ -1172,7 +1174,37 @@ mod qualified_recursive {
     #[derive(Redact)]
     pub struct CrateQualifiedNode<T> {
         pub value: T,
+        #[o11y(recursive)]
         pub next: Option<Box<crate::qualified_recursive::CrateQualifiedNode<T>>>,
+    }
+
+    pub mod inner {
+        use libo11y_redact::Redact;
+
+        #[derive(Redact)]
+        pub struct SuperQualifiedNode<T> {
+            pub value: T,
+            #[o11y(mask, recursive)]
+            pub next: Option<Box<super::inner::SuperQualifiedNode<T>>>,
+        }
+    }
+
+    pub type Link<T> = Option<Box<AliasedNode<T>>>;
+
+    #[derive(Redact)]
+    pub struct AliasedNode<T> {
+        pub value: T,
+        #[o11y(recursive)]
+        pub next: Link<T>,
+    }
+
+    pub type Child<K, V> = Box<Trie<K, V>>;
+
+    #[derive(Redact)]
+    pub struct Trie<K, V> {
+        pub value: Option<V>,
+        #[o11y(recursive)]
+        pub kids: BTreeMap<K, Child<K, V>>,
     }
 
     #[test]
@@ -1201,4 +1233,218 @@ mod qualified_recursive {
             "{value:REDACTED next:{value:REDACTED next:None}}"
         );
     }
+
+    #[test]
+    fn super_qualified_and_aliased_recursion_derive_with_recursive() {
+        let node = inner::SuperQualifiedNode {
+            value: "ab",
+            next: Some(Box::new(inner::SuperQualifiedNode {
+                value: "cde",
+                next: None,
+            })),
+        };
+        // The mask on `next` holds through the recursion.
+        assert_eq!(node.to_string(), "{value:ab next:{value:XXX next:None}}");
+
+        let aliased = AliasedNode {
+            value: Secret::new("s5"),
+            next: Some(Box::new(AliasedNode {
+                value: Secret::new("s6"),
+                next: None,
+            })),
+        };
+        assert_eq!(
+            aliased.to_string(),
+            "{value:REDACTED next:{value:REDACTED next:None}}"
+        );
+
+        let mut kids = BTreeMap::new();
+        kids.insert(
+            "a",
+            Box::new(Trie {
+                value: Some(Secret::new(1)),
+                kids: BTreeMap::new(),
+            }),
+        );
+        let trie = Trie { value: None, kids };
+        assert_eq!(
+            trie.to_string(),
+            "{value:None kids:{a:{value:REDACTED kids:{}}}}"
+        );
+    }
+}
+
+/// A generic type that shares its name with the deriving type below: its
+/// `Redact` redacts, and its `Display` leaks.
+mod same_name_other {
+    use std::fmt;
+
+    use libo11y_redact::{Protected, Protection, Redact};
+
+    pub struct Node<T>(pub T);
+
+    impl<T: Redact> Redact for Node<T> {
+        fn redact(&self, _floor: Protection) -> Protected {
+            Protected::Redacted
+        }
+    }
+
+    impl<T: fmt::Display> fmt::Display for Node<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "LEAK{}", self.0)
+        }
+    }
+}
+
+mod same_name_outer {
+    use libo11y_redact::Redact;
+
+    #[derive(Redact)]
+    pub struct Node<T: std::fmt::Display> {
+        pub foreign: crate::same_name_other::Node<T>,
+    }
+
+    #[test]
+    fn a_same_named_foreign_type_renders_through_its_redact() {
+        let node = Node {
+            foreign: crate::same_name_other::Node(7_u32),
+        };
+        let out = node.to_string();
+        assert!(!out.contains("LEAK"), "{out}");
+        assert_eq!(out, "{foreign:REDACTED}");
+    }
+}
+
+/// A const-generic payload whose `Display` leaks for every `N`, while its
+/// `Redact` protects the specialized `N = 1` instantiation.
+struct ConstPayload<const N: usize>(&'static str);
+
+impl<const N: usize> fmt::Display for ConstPayload<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LEAK:{}", self.0)
+    }
+}
+
+impl Redact for ConstPayload<1> {
+    fn redact(&self, _floor: Protection) -> Protected {
+        Protected::Redacted
+    }
+}
+
+#[derive(Redact)]
+struct ConstEvent<const N: usize> {
+    payload: ConstPayload<N>,
+    fixed: [u8; N],
+}
+
+#[test]
+fn const_generic_fields_render_through_their_own_redact() {
+    let event = ConstEvent::<1> {
+        payload: ConstPayload("secret-token"),
+        fixed: [7],
+    };
+    let out = event.to_string();
+    assert!(!out.contains("LEAK"), "{out}");
+    assert!(!out.contains("secret-token"), "{out}");
+    assert_eq!(out, "{payload:REDACTED fixed:[7]}");
+}
+
+type ConstLink<const N: usize> = Option<Box<ConstNode<N>>>;
+
+#[derive(Redact)]
+struct ConstNode<const N: usize> {
+    payload: ConstPayload<N>,
+    #[o11y(recursive)]
+    next: ConstLink<N>,
+}
+
+#[test]
+fn recursive_const_generic_alias_derives_without_const_param_bound() {
+    let node = ConstNode::<1> {
+        payload: ConstPayload("outer"),
+        next: Some(Box::new(ConstNode {
+            payload: ConstPayload("inner"),
+            next: None,
+        })),
+    };
+    assert_eq!(
+        node.to_string(),
+        "{payload:REDACTED next:{payload:REDACTED next:None}}"
+    );
+}
+
+mod wire_const_collision {
+    use std::fmt;
+
+    pub const N: usize = 2;
+
+    /// Concrete display-only type literally named `N`.
+    pub struct N {
+        pub val: &'static str,
+    }
+
+    impl fmt::Display for N {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.val)
+        }
+    }
+}
+
+#[derive(Redact)]
+struct QualifiedConcreteWithConst<const N: usize> {
+    concrete: wire_const_collision::N,
+    fixed: [u8; wire_const_collision::N],
+    payload: ConstPayload<N>,
+}
+
+#[test]
+fn qualified_concrete_types_sharing_const_param_name_stay_on_concrete_fallback() {
+    let ev = QualifiedConcreteWithConst::<1> {
+        concrete: wire_const_collision::N { val: "ok" },
+        fixed: [3, 4],
+        payload: ConstPayload("secret"),
+    };
+    assert_eq!(ev.to_string(), "{concrete:ok fixed:[3 4] payload:REDACTED}");
+}
+
+#[derive(Redact)]
+struct RawParamUse<T: fmt::Display, const N: usize> {
+    wrapped: Wrap<r#T>,
+    payload: ConstPayload<r#N>,
+    next: Option<Box<r#RawParamUse<r#T, r#N>>>,
+}
+
+#[derive(Redact)]
+struct RawParamDecl<r#T: fmt::Display, const r#N: usize> {
+    wrapped: Wrap<T>,
+    payload: ConstPayload<N>,
+}
+
+#[test]
+fn raw_identifier_generic_parameters_render_through_redact() {
+    let used = RawParamUse::<u32, 1> {
+        wrapped: Wrap(42),
+        payload: ConstPayload("secret-a"),
+        next: Some(Box::new(RawParamUse {
+            wrapped: Wrap(99),
+            payload: ConstPayload("secret-b"),
+            next: None,
+        })),
+    };
+    let out = used.to_string();
+    assert!(!out.contains("LEAK"), "{out}");
+    assert!(!out.contains("secret-"), "{out}");
+    assert_eq!(
+        out,
+        "{wrapped:REDACTED payload:REDACTED next:{wrapped:REDACTED payload:REDACTED next:None}}"
+    );
+
+    let decl = RawParamDecl::<u32, 1> {
+        wrapped: Wrap(7),
+        payload: ConstPayload("secret-c"),
+    };
+    let out = decl.to_string();
+    assert!(!out.contains("LEAK"), "{out}");
+    assert!(!out.contains("secret-c"), "{out}");
+    assert_eq!(out, "{wrapped:REDACTED payload:REDACTED}");
 }

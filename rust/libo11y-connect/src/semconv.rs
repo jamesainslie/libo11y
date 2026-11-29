@@ -193,20 +193,57 @@ pub(crate) fn normalize_http_method(method: &str) -> &'static str {
         .unwrap_or("_OTHER")
 }
 
+/// Decodes an HTTP header value when every byte is visible ASCII or HTAB,
+/// matching `http::HeaderValue::to_str` and the gRPC ASCII `grpc-message` spec.
+fn visible_ascii(raw: &[u8]) -> Option<&str> {
+    raw.iter()
+        .all(|&b| b == b'\t' || (0x20..0x7f).contains(&b))
+        .then(|| std::str::from_utf8(raw).ok())
+        .flatten()
+}
+
+/// Parses a raw `grpc-status` value and optional ASCII `grpc-message`.
+///
+/// Requires plain ASCII digits (`1*DIGIT` per the gRPC wire ABNF), rejecting
+/// signs such as `"+0"` or `"-0"`, while accepting leading-zero decimal strings
+/// like `"05"` to match `connectrpc` and Go `strconv.ParseUint`. Any present
+/// but malformed `grpc-status` value returns `Err((ErrorCode::Unknown, ...))`
+/// (preserving any percent-decoded ASCII `grpc-message`, or falling back to
+/// `"invalid grpc-status"`).
+fn parse_grpc_status_raw(raw_status: &str, raw_message: Option<&str>) -> RpcStatusOutcome {
+    let message = raw_message.map(percent_decode);
+    let trimmed = raw_status.trim_ascii();
+    let numeric = if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        trimmed.parse::<u32>().ok()
+    } else {
+        None
+    };
+    let Some(num) = numeric else {
+        return Err((
+            ErrorCode::Unknown,
+            message.or_else(|| Some("invalid grpc-status".to_owned())),
+        ));
+    };
+    if num == 0 {
+        return Ok(());
+    }
+    let code = ErrorCode::from_grpc_code(num).unwrap_or(ErrorCode::Unknown);
+    Err((code, message))
+}
+
 /// Parses a gRPC status code and percent-decoded `grpc-message` from HTTP
 /// headers or trailers.
+///
+/// Returns `None` only when `grpc-status` is absent. A present but malformed
+/// `grpc-status` value returns `Some(Err((ErrorCode::Unknown, ...)))` (matching
+/// `connectrpc`) so a malformed final trailer never falls back to an earlier
+/// response header.
 pub(crate) fn parse_grpc_status_headers(headers: &HeaderMap) -> Option<RpcStatusOutcome> {
-    let raw = headers.get(GRPC_STATUS_HEADER)?.to_str().ok()?.trim();
-    let numeric = raw.parse::<u32>().ok()?;
-    if numeric == 0 {
-        return Some(Ok(()));
-    }
-    let code = ErrorCode::from_grpc_code(numeric).unwrap_or(ErrorCode::Unknown);
+    let val = headers.get(GRPC_STATUS_HEADER)?;
     let message = headers
         .get(GRPC_MESSAGE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(percent_decode);
-    Some(Err((code, message)))
+        .and_then(|v| v.to_str().ok());
+    Some(parse_grpc_status_raw(val.to_str().unwrap_or(""), message))
 }
 
 /// Attempts to parse `{"code": "..."}` from a Connect unary JSON error body.
@@ -246,29 +283,38 @@ pub(crate) fn parse_connect_end_stream_payload(payload: &[u8]) -> Option<RpcStat
     Some(Err((code, message)))
 }
 
-/// Parses the ASCII header-block payload of a gRPC-Web trailer (`0x80`) frame.
+/// Parses the HTTP/1-style header-block payload of a gRPC-Web trailer (`0x80`)
+/// frame from raw bytes.
+///
+/// Scanning lines on bytes rather than decoding the whole block as UTF-8
+/// ensures a present non-UTF-8 `grpc-status` still yields `Some(Err(Unknown))`
+/// (preserving any readable `grpc-message` and overriding later `grpc-status`
+/// lines, HTTP fallbacks, or pre-EOF drop cancellation), and that non-UTF-8
+/// bytes in unrelated headers or `grpc-message` do not hide a valid status.
 pub(crate) fn parse_grpc_web_trailer_payload(payload: &[u8]) -> Option<RpcStatusOutcome> {
-    let text = std::str::from_utf8(payload).ok()?;
-    let mut numeric = None;
-    let mut message = None;
-    for line in text.split('\n') {
-        let line = line.trim_end_matches('\r');
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case(GRPC_STATUS_HEADER) {
-                numeric = val.parse::<u32>().ok();
-            } else if key.eq_ignore_ascii_case(GRPC_MESSAGE_HEADER) {
-                message = Some(percent_decode(val));
+    let mut status: Option<&[u8]> = None;
+    let mut message: Option<&[u8]> = None;
+    for line in payload.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let key = line[..colon].trim_ascii();
+        let val = line[colon + 1..].trim_ascii();
+        if key.eq_ignore_ascii_case(GRPC_STATUS_HEADER.as_bytes()) {
+            if status.is_none() {
+                status = Some(val);
             }
+        } else if key.eq_ignore_ascii_case(GRPC_MESSAGE_HEADER.as_bytes()) && message.is_none() {
+            message = Some(val);
         }
     }
-    let num = numeric?;
-    if num == 0 {
-        return Some(Ok(()));
-    }
-    let code = ErrorCode::from_grpc_code(num).unwrap_or(ErrorCode::Unknown);
-    Some(Err((code, message)))
+    let status = status?;
+    let message = message.and_then(visible_ascii);
+    Some(parse_grpc_status_raw(
+        visible_ascii(status).unwrap_or(""),
+        message,
+    ))
 }
 
 /// Which envelope framing protocol [`EnvelopeInspector`] scans.
@@ -316,15 +362,19 @@ enum EnvelopeState {
 /// [`MAX_DECOMPRESSED_BYTES`](crate::codec::MAX_DECOMPRESSED_BYTES). In
 /// `application/grpc-web-text` mode the body is base64-decoded first.
 ///
-/// A terminal frame that is oversized, corrupt, or compressed with a codec
-/// the inspector cannot read leaves [`Self::outcome`] empty, so callers
-/// fail closed rather than report success.
+/// A terminal frame that is oversized, corrupt, followed by extra decoded
+/// bytes, or compressed with a codec the inspector cannot read leaves
+/// [`Self::outcome`] empty, so callers fail closed rather than report
+/// success. So does a text body that holds a byte outside the base64 alphabet
+/// anywhere, even after the terminal frame, or that [`Self::on_eof`] finds
+/// ending mid-quantum.
 pub(crate) struct EnvelopeInspector {
     kind: EnvelopeKind,
     compression: Compression,
     text: Option<Base64Decoder>,
     state: EnvelopeState,
     outcome: Option<RpcStatusOutcome>,
+    saw_body_bytes: bool,
 }
 
 impl EnvelopeInspector {
@@ -338,13 +388,19 @@ impl EnvelopeInspector {
                 filled: 0,
             },
             outcome: None,
+            saw_body_bytes: false,
         }
     }
 
     /// Feeds the next slice of response body bytes into the state machine,
     /// base64-decoding it first in `application/grpc-web-text` mode.
     pub(crate) fn feed(&mut self, bytes: &[u8]) {
-        if matches!(self.state, EnvelopeState::Done) {
+        if !bytes.is_empty() {
+            self.saw_body_bytes = true;
+        }
+        // Once a terminal frame is read, keep validating later bytes so that
+        // extra frames or malformed base64 after it fail closed.
+        if matches!(self.state, EnvelopeState::Done) && self.outcome.is_none() {
             return;
         }
         let Some(base64) = self.text.as_mut() else {
@@ -355,15 +411,51 @@ impl EnvelopeInspector {
         if base64.decode(bytes, &mut decoded) {
             self.feed_frames(&decoded);
         } else {
-            // Not base64: nothing after this point can be trusted.
-            self.state = EnvelopeState::Done;
+            // Not base64: nothing in this body can be trusted.
+            self.invalidate();
         }
+    }
+
+    /// Records that the body ended. An `application/grpc-web-text` body
+    /// that ends mid-quantum, or with a `==` quantum missing its second
+    /// `=`, is truncated, so no outcome it seemed to carry counts.
+    pub(crate) fn on_eof(&mut self) {
+        if let Some(base64) = self.text.as_mut()
+            && !base64.finish()
+        {
+            self.invalidate();
+        }
+    }
+
+    /// Whether the response body carried at least one byte.
+    pub(crate) const fn saw_body(&self) -> bool {
+        self.saw_body_bytes
+    }
+
+    /// Whether the inspector sits cleanly at a frame boundary with no
+    /// invalidation or terminal trailer frame, so HTTP/2 trailers carrying
+    /// `grpc-status` (as `connectrpc` accepts on gRPC-Web streams) can settle
+    /// the call.
+    pub(crate) const fn can_accept_http_trailers(&self) -> bool {
+        matches!(self.state, EnvelopeState::Header { filled: 0, .. })
+    }
+
+    /// Discards any outcome read, so the stream fails closed.
+    pub(crate) fn invalidate(&mut self) {
+        self.saw_body_bytes = true;
+        self.outcome = None;
+        self.state = EnvelopeState::Done;
     }
 
     fn feed_frames(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             match &mut self.state {
-                EnvelopeState::Done => return,
+                EnvelopeState::Done => {
+                    // A terminal frame must end the stream; any decoded bytes
+                    // after it invalidate the outcome.
+                    self.invalidate();
+                    return;
+                }
                 EnvelopeState::Header { buf, filled } => {
                     let need = ENVELOPE_HEADER_LEN - *filled;
                     let take = bytes.len().min(need);
@@ -792,6 +884,68 @@ mod tests {
         );
     }
 
+    /// Scans a `grpc-web-text` body fed as `chunks`, then ends it.
+    fn scan_text(chunks: &[&[u8]]) -> Option<RpcStatusOutcome> {
+        let mut inspector = EnvelopeInspector::new(
+            EnvelopeKind::GrpcWeb,
+            Compression::Identity,
+            Framing::Base64,
+        );
+        for chunk in chunks {
+            inspector.feed(chunk);
+        }
+        inspector.on_eof();
+        inspector.outcome().cloned()
+    }
+
+    #[test]
+    fn grpc_web_text_outcome_waits_for_complete_padding_and_fails_closed() {
+        let mut trailer = Vec::new();
+        // A 19-byte frame, so its base64 text ends in `==`.
+        push_frame(&mut trailer, GRPC_WEB_TRAILER_FLAG, b"grpc-status: 0");
+        let text = crate::codec::tests::encode(&trailer);
+        assert!(text.ends_with("=="), "{text}");
+        let text = text.as_bytes();
+        let (head, last) = text.split_at(text.len() - 1);
+
+        // Split `==`: the frame completes only with the second `=`.
+        let mut inspector = EnvelopeInspector::new(
+            EnvelopeKind::GrpcWeb,
+            Compression::Identity,
+            Framing::Base64,
+        );
+        inspector.feed(head);
+        assert_eq!(inspector.outcome(), None);
+        inspector.feed(last);
+        assert_eq!(inspector.outcome(), Some(&Ok(())));
+        inspector.on_eof();
+        assert_eq!(inspector.outcome(), Some(&Ok(())));
+
+        assert_eq!(scan_text(&[text]), Some(Ok(())));
+        assert_eq!(scan_text(&[text, b"\r\n"]), Some(Ok(())));
+        // Truncated right after the first `=`.
+        assert_eq!(scan_text(&[head]), None);
+        // An invalid byte after the first `=`.
+        assert_eq!(scan_text(&[head, b"Q"]), None);
+        assert_eq!(scan_text(&[head, b"!"]), None);
+        // An incomplete quantum, a byte outside the alphabet, or another
+        // decoded frame after a complete terminal frame all fail closed.
+        assert_eq!(scan_text(&[text, b"QQ"]), None);
+        assert_eq!(scan_text(&[text, b"!"]), None);
+        let mut extra_msg = Vec::new();
+        push_frame(&mut extra_msg, 0x00, b"after");
+        let extra_text = crate::codec::tests::encode(&extra_msg);
+        assert_eq!(scan_text(&[text, extra_text.as_bytes()]), None);
+
+        // Trailing binary frame after an OK trailer also fails closed.
+        let mut bin_trailing = trailer.clone();
+        bin_trailing.extend_from_slice(&extra_msg);
+        assert_eq!(
+            scan(EnvelopeKind::GrpcWeb, Compression::Identity, &bin_trailing),
+            None
+        );
+    }
+
     #[test]
     fn body_framing_reads_grpc_web_text() {
         let mut headers = HeaderMap::new();
@@ -810,11 +964,100 @@ mod tests {
     #[test]
     fn parse_grpc_status_headers_percent_decodes_message() {
         let mut headers = HeaderMap::new();
+        assert_eq!(parse_grpc_status_headers(&headers), None);
+
         headers.insert("grpc-status", HeaderValue::from_static("5"));
         headers.insert("grpc-message", HeaderValue::from_static("missing%20id%3D7"));
         assert_eq!(
             parse_grpc_status_headers(&headers),
             Some(Err((ErrorCode::NotFound, Some("missing id=7".to_owned()))))
+        );
+
+        let mut malformed = HeaderMap::new();
+        malformed.insert("grpc-status", HeaderValue::from_static("banana"));
+        assert_eq!(
+            parse_grpc_status_headers(&malformed),
+            Some(Err((
+                ErrorCode::Unknown,
+                Some("invalid grpc-status".to_owned())
+            )))
+        );
+
+        // First `grpc-status` and `grpc-message` win in in-body gRPC-Web
+        // trailers (matching `HeaderMap::get` and `connectrpc`).
+        assert_eq!(
+            parse_grpc_web_trailer_payload(b"grpc-status: banana\r\ngrpc-status: 0\r\n"),
+            Some(Err((
+                ErrorCode::Unknown,
+                Some("invalid grpc-status".to_owned())
+            )))
+        );
+        assert_eq!(
+            parse_grpc_web_trailer_payload(
+                b"grpc-status: 7\r\ngrpc-message: first%20err\r\ngrpc-status: 0\r\ngrpc-message: second%20err\r\n"
+            ),
+            Some(Err((
+                ErrorCode::PermissionDenied,
+                Some("first err".to_owned())
+            )))
+        );
+
+        // Leading signs are rejected (`1*DIGIT` wire ABNF).
+        for signed in ["+0", "+5", "-0"] {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("grpc-status", HeaderValue::from_static(signed));
+            assert_eq!(
+                parse_grpc_status_headers(&hdrs),
+                Some(Err((
+                    ErrorCode::Unknown,
+                    Some("invalid grpc-status".to_owned())
+                ))),
+                "{signed}"
+            );
+        }
+
+        // Non-UTF-8 `grpc-status` in a `0x80` trailer still yields `UNKNOWN`,
+        // preserves readable `grpc-message`, and beats a later `grpc-status: 0`.
+        assert_eq!(
+            parse_grpc_web_trailer_payload(
+                b"grpc-status: \xff\r\ngrpc-message: bad%20val\r\ngrpc-status: 0\r\n"
+            ),
+            Some(Err((ErrorCode::Unknown, Some("bad val".to_owned()))))
+        );
+        assert_eq!(
+            parse_grpc_web_trailer_payload(b"grpc-status: \xff\r\n"),
+            Some(Err((
+                ErrorCode::Unknown,
+                Some("invalid grpc-status".to_owned())
+            )))
+        );
+        assert_eq!(
+            parse_grpc_web_trailer_payload(
+                b"x-junk: \xff\r\ngrpc-status: 0\r\ngrpc-message: caf\xe9\r\n"
+            ),
+            Some(Ok(()))
+        );
+
+        // Raw non-ASCII UTF-8 `grpc-message` bytes are discarded (matching
+        // `HeaderValue::to_str`, `connectrpc`, and `libo11y-tonic`), whereas
+        // percent-encoded UTF-8 is preserved.
+        let mut raw_utf8 = HeaderMap::new();
+        raw_utf8.insert("grpc-status", HeaderValue::from_static("13"));
+        raw_utf8.insert(
+            "grpc-message",
+            HeaderValue::from_bytes("café".as_bytes()).expect("hdr"),
+        );
+        assert_eq!(
+            parse_grpc_status_headers(&raw_utf8),
+            Some(Err((ErrorCode::Internal, None)))
+        );
+        assert_eq!(
+            parse_grpc_web_trailer_payload(b"grpc-status: 13\r\ngrpc-message: caf\xc3\xa9\r\n"),
+            Some(Err((ErrorCode::Internal, None)))
+        );
+        assert_eq!(
+            parse_grpc_web_trailer_payload(b"grpc-status: 13\r\ngrpc-message: caf%C3%A9\r\n"),
+            Some(Err((ErrorCode::Internal, Some("café".to_owned()))))
         );
     }
 

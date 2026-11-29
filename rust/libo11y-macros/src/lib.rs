@@ -18,6 +18,9 @@ use syn::{DeriveInput, Path, parse_macro_input, parse_quote};
 /// Field attributes: `#[o11y(mask)]`, `#[o11y(redact)]`, `#[o11y(omit)]`,
 /// `#[o11y(confidential)]` (mask) and `#[o11y(secret)]` (redact). Any
 /// other value fails closed to redact and raises a `deprecated` warning.
+/// `#[o11y(recursive)]` marks a field whose type reaches the deriving type
+/// through a `crate::` or `super::` path or a type alias, so its
+/// self-reference is not bound.
 /// The strictest protection in scope wins through nesting, and an
 /// attribute on the type or on a variant is a floor over its fields.
 ///
