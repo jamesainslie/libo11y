@@ -334,3 +334,16 @@ func (p attrPolicy) metricLabel(k string) bool {
 		return p.metricLabels[k]
 	}
 }
+
+// metricScopeAttr reports whether an app metric instrumentation scope may keep
+// the attribute k. Like metricLabel, spec-classified PII, secret, and
+// unbounded keys (plus per-instance and gateway-owned metric keys) are never
+// kept regardless of pii mode, because scope attributes are exported on
+// cumulative metrics.
+func (p attrPolicy) metricScopeAttr(k string) bool {
+	if isBareTemplate(k) || k == "service.instance.id" || k == keyServiceName || k == keyOverflow || k == keyMetricConflict {
+		return false
+	}
+	sens, card := specClasses(k)
+	return sens != rumspec.PII && sens != rumspec.Secret && card != rumspec.Unbounded
+}

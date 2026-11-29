@@ -39,21 +39,26 @@ const (
 	Histogram
 )
 
-// Desc identifies and describes one metric. Owner, Scope and Name identify
-// it; the other fields except Description must agree on every measurement.
+// Desc identifies and describes one metric. Owner, the instrumentation scope
+// tuple (Scope, ScopeVersion, ScopeSchemaURL, ScopeAttributes), and Name
+// identify it; the other fields except Description must agree on every
+// measurement.
 type Desc struct {
 	// Owner separates metrics that clients define, so one app cannot claim
 	// another app's metric with a different definition. The first-seen
 	// definition for a (scope, name) and any compatible owners render together
-	// in the unattributed scope. Later owners with an incompatible definition
-	// render in separate scopes carrying service.name=Owner so an established
+	// in that scope. Later owners with an incompatible definition render in
+	// separate scopes carrying service.name=Owner so an established
 	// cumulative stream never changes scope identity mid-stream.
-	Owner       string
-	Scope       string
-	Name        string
-	Unit        string
-	Description string
-	Kind        Kind
+	Owner           string
+	Scope           string
+	ScopeVersion    string
+	ScopeSchemaURL  string
+	ScopeAttributes attribute.Set
+	Name            string
+	Unit            string
+	Description     string
+	Kind            Kind
 	// Monotonic marks a Sum that only grows. It refuses negative values.
 	Monotonic bool
 	// Bounds are a Histogram's increasing bucket boundaries. Bucket i holds
@@ -77,10 +82,56 @@ var (
 const (
 	overflowKey        = attribute.Key("otel.metric.overflow")
 	serviceKey         = attribute.Key("service.name")
-	unownedConflictKey = attribute.Key("o11y.metric.conflict")
+	unownedConflictKey = attribute.Key("o11yrum.metric.conflict")
 )
 
-type metricID struct{ owner, scope, name string }
+type scopeID struct {
+	name      string
+	version   string
+	schemaURL string
+	attrs     attribute.Distinct
+}
+
+func (d Desc) scopeID() scopeID {
+	attrs := normalizedScopeAttrs(d.ScopeAttributes)
+	return scopeID{
+		name:      d.Scope,
+		version:   d.ScopeVersion,
+		schemaURL: d.ScopeSchemaURL,
+		attrs:     attrs.Equivalent(),
+	}
+}
+
+// normalizedScopeAttrs strips reserved conflict-isolation keys (service.name
+// and o11yrum.metric.conflict) from a caller-supplied scope attribute set so
+// Produce's conflict scopes can never collide with an established scope.
+func normalizedScopeAttrs(s attribute.Set) attribute.Set {
+	if s.Len() == 0 {
+		return s
+	}
+	_, hasService := s.Value(serviceKey)
+	_, hasConflict := s.Value(unownedConflictKey)
+	if !hasService && !hasConflict {
+		return s
+	}
+	kvs := make([]attribute.KeyValue, 0, s.Len())
+	for _, kv := range s.ToSlice() {
+		if kv.Key == serviceKey || kv.Key == unownedConflictKey {
+			continue
+		}
+		kvs = append(kvs, kv)
+	}
+	if len(kvs) == 0 {
+		return attribute.Set{}
+	}
+	return attribute.NewSet(kvs...)
+}
+
+type metricID struct {
+	owner string
+	scope scopeID
+	name  string
+}
 
 type metric struct {
 	desc   Desc
@@ -252,7 +303,7 @@ func (a *Aggregator) Merge(d Desc, attrs attribute.Set, counts []uint64, sum flo
 func (a *Aggregator) update(d Desc, attrs attribute.Set, apply func(*point) error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	id := metricID{d.Owner, d.Scope, d.Name}
+	id := metricID{owner: d.Owner, scope: d.scopeID(), name: d.Name}
 	m, known := a.metrics[id]
 	if !known {
 		m = &metric{desc: cloneDesc(d), points: map[attribute.Distinct]*point{}, series: map[string]int{}}
@@ -323,6 +374,7 @@ func checkBounds(d Desc) error {
 
 func cloneDesc(d Desc) Desc {
 	d.Bounds = slices.Clone(d.Bounds)
+	d.ScopeAttributes = normalizedScopeAttrs(d.ScopeAttributes)
 	return d
 }
 
@@ -343,39 +395,44 @@ type snapshot struct {
 	points          []point
 }
 
-// Produce renders every metric as cumulative metricdata, grouped by scope
-// in first-seen order, with points sorted by their attribute encoding.
-// The first-seen definition for a (scope, name) and every compatible owner
-// render as one metric under the unattributed scope name, preserving scope
+// Produce renders every metric as cumulative metricdata, grouped by
+// instrumentation scope in first-seen order, with points sorted by their
+// attribute encoding. The first-seen definition for a (scope, name) and every
+// compatible owner render as one metric under that scope, preserving scope
 // identity across collections even if another owner later submits an
 // incompatible definition. Each later owner with an incompatible definition
-// renders in its own stable ScopeMetrics carrying service.name=<owner> (or
-// o11y.metric.conflict=true if unowned), so no ScopeMetrics ever contains
-// duplicate metric names. Refusing the second definition instead would let
-// one app's clients block another app's metric. The result shares nothing
-// with the Aggregator.
+// renders in its own stable ScopeMetrics with service.name=<owner> (or
+// o11yrum.metric.conflict=true if unowned) added to the scope attributes, so
+// no ScopeMetrics ever contains duplicate metric names. Refusing the second
+// definition instead would let one app's clients block another app's metric.
+// The result shares nothing with the Aggregator.
 func (a *Aggregator) Produce() []metricdata.ScopeMetrics {
 	snaps := a.snapshot()
-	type scopeKey struct {
-		name            string
-		owner           string
-		unownedConflict bool
-	}
 	var out []metricdata.ScopeMetrics
-	scopes := map[scopeKey]int{}
+	scopes := map[scopeID]int{}
 	for _, s := range snaps {
-		sk := scopeKey{name: s.desc.Scope, owner: s.owner, unownedConflict: s.unownedConflict}
+		sc := instrumentation.Scope{
+			Name:       s.desc.Scope,
+			Version:    s.desc.ScopeVersion,
+			SchemaURL:  s.desc.ScopeSchemaURL,
+			Attributes: s.desc.ScopeAttributes,
+		}
+		switch {
+		case s.owner != "":
+			sc.Attributes = withScopeAttr(sc.Attributes, serviceKey.String(s.owner))
+		case s.unownedConflict:
+			sc.Attributes = withScopeAttr(sc.Attributes, unownedConflictKey.Bool(true))
+		}
+		sk := scopeID{
+			name:      sc.Name,
+			version:   sc.Version,
+			schemaURL: sc.SchemaURL,
+			attrs:     sc.Attributes.Equivalent(),
+		}
 		i, ok := scopes[sk]
 		if !ok {
 			i = len(out)
 			scopes[sk] = i
-			sc := instrumentation.Scope{Name: s.desc.Scope}
-			switch {
-			case s.owner != "":
-				sc.Attributes = attribute.NewSet(serviceKey.String(s.owner))
-			case s.unownedConflict:
-				sc.Attributes = attribute.NewSet(unownedConflictKey.Bool(true))
-			}
 			out = append(out, metricdata.ScopeMetrics{Scope: sc})
 		}
 		out[i].Metrics = append(out[i].Metrics, render(s))
@@ -383,24 +440,43 @@ func (a *Aggregator) Produce() []metricdata.ScopeMetrics {
 	return out
 }
 
+// withScopeAttr returns base with extra added (replacing any prior value for
+// extra.Key).
+func withScopeAttr(base attribute.Set, extra attribute.KeyValue) attribute.Set {
+	if base.Len() == 0 {
+		return attribute.NewSet(extra)
+	}
+	kvs := make([]attribute.KeyValue, 0, base.Len()+1)
+	for _, kv := range base.ToSlice() {
+		if kv.Key != extra.Key {
+			kvs = append(kvs, kv)
+		}
+	}
+	kvs = append(kvs, extra)
+	return attribute.NewSet(kvs...)
+}
+
 // snapshot copies every metric with points, merging owners that match the
-// first-seen definition of (scope, name) into one unattributed snapshot in
-// first-seen order. Any later owner whose definition disagrees with the
-// established one gets its own snapshot keyed by owner so Produce isolates
-// it in a stable distinct ScopeMetrics without changing the established
-// metric's scope.
+// first-seen definition of (scope, name) into one snapshot in first-seen
+// order. Any later owner whose definition disagrees with the established one
+// gets its own snapshot keyed by owner so Produce isolates it in a stable
+// distinct ScopeMetrics without changing the established metric's scope.
 func (a *Aggregator) snapshot() []snapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	type nameKey struct {
+		scope scopeID
+		name  string
+	}
 	var snaps []snapshot
-	// primary indexes the established unattributed snapshot for each (scope, name).
-	primary := map[[2]string]int{}
+	// primary indexes the established snapshot for each (scope, name).
+	primary := map[nameKey]int{}
 	for _, id := range a.order {
 		m := a.metrics[id]
 		if len(m.points) == 0 {
 			continue
 		}
-		key := [2]string{m.desc.Scope, m.desc.Name}
+		key := nameKey{scope: m.desc.scopeID(), name: m.desc.Name}
 		var i int
 		if j, ok := primary[key]; !ok {
 			i = len(snaps)
