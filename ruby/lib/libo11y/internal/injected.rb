@@ -15,10 +15,17 @@ module Libo11y
       include QuietInspect
 
       def initialize(options)
-        @parts = {
-          traces: [options.span_exporter, *Array(options.span_processors)].compact,
+        @parts_by_role = {
+          traces_exporter: [options.span_exporter].compact,
+          traces_processor: Array(options.span_processors).compact,
           metrics: [options.metric_reader].compact,
-          logs: [options.log_exporter, *Array(options.log_processors)].compact
+          logs_exporter: [options.log_exporter].compact,
+          logs_processor: Array(options.log_processors).compact
+        }
+        @parts = {
+          traces: @parts_by_role[:traces_exporter] + @parts_by_role[:traces_processor],
+          metrics: @parts_by_role[:metrics],
+          logs: @parts_by_role[:logs_exporter] + @parts_by_role[:logs_processor]
         }
         @handed = {}
         @stopped = {}.compare_by_identity
@@ -35,7 +42,7 @@ module Libo11y
       # provider is built, raising ArgumentError if another active handle or
       # provider already owns one of them.
       def reserve!
-        Bridges::Ownership.reserve_parts!(@parts, self)
+        Bridges::Ownership.reserve_parts!(@parts_by_role, self)
       end
 
       # Marks the parts of signal as owned by the provider built around them.
@@ -151,11 +158,20 @@ module Libo11y
           # no other handle can acquire it while shutdown is in progress.
           @parts.fetch(signal).select do |part|
             next false if @stopped[part]
-            next false unless Bridges::Ownership.try_claim_part!(part, self, signal: signal)
+            next false unless Bridges::Ownership.try_claim_part!(part, self, role: role_for(signal, part))
 
             @stopped[part] = true
           end
         end
+      end
+
+      def role_for(signal, part)
+        return :metrics if signal == :metrics
+
+        exp_role = signal == :traces ? :traces_exporter : :logs_exporter
+        return exp_role if @parts_by_role[exp_role].any? { |known| known.equal?(part) }
+
+        signal == :traces ? :traces_processor : :logs_processor
       end
     end
   end

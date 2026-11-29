@@ -4,7 +4,7 @@
 # Usage: ruby-hygiene.sh [DIR]   (DIR defaults to ruby/lib)
 #
 # It reads every .rb file under DIR, outside generated/ directories, with
-# Ruby's own lexer, so a word in a comment, a string, a symbol or a heredoc
+# Ruby's own parser, so a word in a comment, a string, a symbol or a heredoc
 # is never a finding. Findings, one line each on stderr as
 # FILE:LINE: WHAT in library code:
 #   puts, print, printf, putc, pp  a write to standard output, on any receiver
@@ -37,7 +37,7 @@ BREAKPOINTS = %w[pry irb break b].freeze
 def ast_findings(tree, found = [])
   return found unless tree.is_a?(Array)
 
-  if tree[0] == :rescue && exception_const?(tree[1])
+  if tree[0] == :rescue
     line = exception_const_line(tree[1])
     found << [line, "rescue Exception"] if line
   elsif %i[command fcall vcall].include?(tree[0]) && ident_node?(tree[1])
@@ -58,28 +58,42 @@ def ast_findings(tree, found = [])
   found
 end
 
-def exception_const?(node)
+def object_const?(node)
   return false unless node.is_a?(Array)
+
+  %i[var_ref top_const_ref].include?(node[0]) &&
+    node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Object"
+end
+
+# Returns the source line of ::Exception or Object::Exception inside a rescue
+# exception-class list, or nil. Only traverses exception-list containers so
+# namespaced classes (Foo::Exception) and call arguments (choose(Exception))
+# are never misclassified.
+def exception_const_line(node)
+  return nil unless node.is_a?(Array)
 
   case node[0]
   when :var_ref, :top_const_ref
-    node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Exception"
+    node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Exception" ? node[1][2][0] : nil
   when :const_path_ref
-    false
+    if object_const?(node[1]) && node[2].is_a?(Array) && node[2][0] == :@const && node[2][1] == "Exception"
+      node[2][2][0]
+    end
+  when :mrhs_new_from_args, :mrhs_add, :mrhs_add_star, :array, :paren
+    node[1..].each do |child|
+      line = exception_const_line(child)
+      return line if line
+    end
+    nil
+  when Symbol
+    nil
   else
-    node.any? { |child| exception_const?(child) }
+    node.each do |child|
+      line = exception_const_line(child)
+      return line if line
+    end
+    nil
   end
-end
-
-def exception_const_line(node)
-  return node[2][0] if node.is_a?(Array) && node[0] == :@const && node[1] == "Exception"
-  return nil unless node.is_a?(Array)
-
-  node.each do |child|
-    line = exception_const_line(child)
-    return line if line
-  end
-  nil
 end
 
 def ident_node?(node)
@@ -87,8 +101,9 @@ def ident_node?(node)
 end
 
 # Returns all possible tail expression nodes of a receiver, unwrapping
-# parentheses, begin/rescue/else blocks, and if/unless/modifier/ternary
-# expressions so receivers from any branch are inspected.
+# parentheses, begin/rescue/else blocks, if/unless/modifier/ternary,
+# rescue_mod, boolean ||/&&/or/and, and case expressions so receivers from
+# any branch are inspected.
 def receiver_tails(node, out = [])
   return out unless node.is_a?(Array)
 
@@ -117,6 +132,22 @@ def receiver_tails(node, out = [])
     receiver_tails(rest, out) if rest.is_a?(Array)
   when :if_mod, :unless_mod
     receiver_tails(node[2], out)
+  when :rescue_mod
+    receiver_tails(node[1], out)
+    receiver_tails(node[2], out)
+  when :binary
+    if %i[|| && or and].include?(node[2])
+      receiver_tails(node[1], out)
+      receiver_tails(node[3], out)
+    else
+      out << node
+    end
+  when :case
+    receiver_tails(node[2], out) if node[2].is_a?(Array)
+  when :when
+    body, rest = node[2], node[3]
+    receiver_tails(body.last, out) if body.is_a?(Array) && !body.empty?
+    receiver_tails(rest, out) if rest.is_a?(Array)
   when :else
     receiver_tails(node[1].last, out) if node[1].is_a?(Array) && !node[1].empty?
   when :ifop
