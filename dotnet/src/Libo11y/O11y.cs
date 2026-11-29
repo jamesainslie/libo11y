@@ -434,13 +434,22 @@ public static class O11y
         LoggerProvider? otelLoggerProvider = null;
         ILogger? otelBridgeLogger = null;
         ServiceProvider? logServiceProvider = null;
+        CanaryLogExportProcessor? canaryProcessor = null;
 
         if (!sdkDisabled)
         {
             var processors = new List<BaseProcessor<LogRecord>> { new PolicyLogRecordProcessor(policy) };
             if (options.LogExporter is not null)
             {
-                processors.Add(new SimpleLogRecordExportProcessor(options.LogExporter));
+                if (globalClaim is not null)
+                {
+                    canaryProcessor = new CanaryLogExportProcessor(options.LogExporter);
+                    processors.Add(canaryProcessor);
+                }
+                else
+                {
+                    processors.Add(new SimpleLogRecordExportProcessor(options.LogExporter));
+                }
             }
 
             Uri? otlpEndpoint = null;
@@ -544,6 +553,7 @@ public static class O11y
                     eventName: SpecEvents.TelemetryConfigured,
                     forceOverride: true,
                     throwOnSinkError: true);
+                canaryProcessor?.CompleteCanary();
             }
             catch (Exception ex)
             {

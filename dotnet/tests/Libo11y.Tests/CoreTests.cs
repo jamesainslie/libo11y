@@ -111,6 +111,28 @@ public sealed class CoreTests : IDisposable
         using var recovered = O11y.Setup(HermeticOptions("checkout"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Setup_RejectsAnInjectedLogExporterThatFailsTheCanary(bool throws)
+    {
+        var exporter = new RejectingLogExporter(throws);
+        var options = HermeticOptions("rejected-canary");
+        options.LogExporter = exporter;
+
+        var rejection = Assert.Throws<CanaryRejectedException>(() =>
+        {
+            using var unexpected = O11y.Setup(options);
+        });
+
+        Assert.Equal([SpecEvents.TelemetryConfigured], exporter.Events);
+        Assert.Equal(1, exporter.Disposals);
+        var exportError = Assert.IsType<ExporterException>(rejection.InnerException);
+        if (throws) Assert.IsType<InvalidOperationException>(exportError.InnerException);
+        else Assert.Null(exportError.InnerException);
+        using var recovered = O11y.Setup(HermeticOptions("recovered-canary"));
+    }
+
     [Fact]
     public async Task Setup_RejectsAConcurrentCallerBeforeInvokingItsCanary()
     {
@@ -250,6 +272,81 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ShutdownAsync_ReportsEachFailedSignalOnceToSurvivingSinks()
+    {
+        using var console = new StringWriter();
+        var events = new List<O11yLogRecord>();
+        int sdkExports = 0;
+        var options = HermeticOptions("dropped-signals");
+        options.ConsoleEnabled = true;
+        options.ConsoleLevel = LogLevel.None;
+        options.ConsoleWriter = console;
+        options.SpanProcessors.Add(new RejectingShutdownProcessor<Activity>());
+        options.LogProcessors.Add(new RejectingShutdownProcessor<LogRecord>());
+        options.LogExporter = new DisposalTrackingExporter<LogRecord>(onExport: () => sdkExports++);
+        options.ExtraLogSinks.Add(_ => throw new InvalidOperationException("unavailable sink"));
+        options.ExtraLogSinks.Add(events.Add);
+        await using var telemetry = O11y.Init(options);
+
+        var report = await telemetry.ShutdownAsync();
+        Assert.IsType<ExporterException>(report.TracesError);
+        Assert.Null(report.MetricsError);
+        Assert.IsType<ExporterException>(report.LogsError);
+        Assert.Same(report, await telemetry.ShutdownAsync());
+
+        string[] signals = ["traces", "logs"];
+        string[] lines = console.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(signals.Length, events.Count);
+        Assert.Equal(signals.Length, lines.Length);
+        for (int i = 0; i < signals.Length; i++)
+        {
+            var record = events[i];
+            Assert.Equal(SpecEvents.TelemetryDropped, record.EventName);
+            Assert.Equal(signals[i], record.Attributes[SpecAttributes.Signal]);
+            Assert.Equal(typeof(ExporterException).FullName, record.Attributes["error.type"]);
+
+            using var line = JsonDocument.Parse(lines[i]);
+            Assert.Equal(record.EventName, line.RootElement.GetProperty(SpecConstants.EventNameKey).GetString());
+            Assert.Equal(signals[i], line.RootElement.GetProperty(SpecAttributes.Signal).GetString());
+            Assert.Equal(typeof(ExporterException).FullName, line.RootElement.GetProperty("error.type").GetString());
+        }
+        Assert.Equal(0, sdkExports);
+    }
+
+    [Fact]
+    public async Task ShutdownAsync_DroppedEventSinkDoesNotBlockTheSharedReportOrExtendTheDeadline()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var options = HermeticOptions("blocked-dropped-sink");
+        options.SpanProcessors.Add(new RejectingShutdownProcessor<Activity>());
+        options.ExtraLogSinks.Add(_ =>
+        {
+            entered.TrySetResult();
+            try { release.Wait(TimeSpan.FromSeconds(10)); }
+            finally { exited.TrySetResult(); }
+        });
+        await using var telemetry = O11y.Init(options);
+
+        var first = telemetry.ShutdownAsync(TimeSpan.FromSeconds(1));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var joined = await telemetry.ShutdownAsync(TimeSpan.Zero).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.IsType<ExporterException>(joined.TracesError);
+            Assert.Same(joined, await first.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.False(exited.Task.IsCompleted);
+        }
+        finally
+        {
+            release.Set();
+            await first.WaitAsync(TimeSpan.FromSeconds(5));
+            if (entered.Task.IsCompleted) await exited.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
     public async Task CreateMeter_RejectsNewMetersOnceShutdownStarts()
     {
         await using var telemetry = O11y.Init(HermeticOptions("closed-meter-provider"));
@@ -348,6 +445,11 @@ public sealed class CoreTests : IDisposable
         }
     }
 
+    private sealed class RejectingShutdownProcessor<T> : BaseProcessor<T> where T : class
+    {
+        protected override bool OnShutdown(int timeoutMilliseconds) => false;
+    }
+
     private sealed class DisposalTrackingExporter<T>(Action? onDispose = null, Action? onExport = null)
         : BaseExporter<T> where T : class
     {
@@ -366,6 +468,25 @@ public sealed class CoreTests : IDisposable
                 Disposals++;
                 onDispose?.Invoke();
             }
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class RejectingLogExporter(bool throws) : BaseExporter<LogRecord>
+    {
+        public List<string?> Events { get; } = [];
+        public int Disposals { get; private set; }
+
+        public override ExportResult Export(in Batch<LogRecord> batch)
+        {
+            foreach (var record in batch) Events.Add(record.EventId.Name);
+            if (throws) throw new InvalidOperationException("exporter rejected record");
+            return ExportResult.Failure;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Disposals++;
             base.Dispose(disposing);
         }
     }

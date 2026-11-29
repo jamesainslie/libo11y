@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redact presigned URL credentials and omit exception messages from HTTP spans. Public ASP.NET Core endpoints start a new trace, link the incoming trace, and discard inbound baggage. Request baggage stays local to the request.
 - Honor HTTP client propagation filters on the default transport. With a filter, the client returns redirects to the caller so the destination can be checked on a separate request.
 - Honor each concurrent shutdown caller's wait deadline while sharing one provider shutdown and its final result.
+- Reject setup when an injected log exporter fails to accept the startup canary. Report failed shutdown signals through `o11y.telemetry.dropped` on the JSON console and extra sinks.
 
 ## [0.1.0] - 2026-11-28
 
