@@ -283,6 +283,10 @@ public final class SensitivityPolicy implements SensitivityClassifier {
         int remaining = MAX_NODES;
         final Set<Object> active = Collections.newSetFromMap(new IdentityHashMap<>());
 
+        boolean hasRemaining() {
+            return remaining > 0;
+        }
+
         boolean spend() {
             if (remaining <= 0) {
                 return false;
@@ -296,7 +300,7 @@ public final class SensitivityPolicy implements SensitivityClassifier {
     @SuppressWarnings("ReferenceEquality")
     private @Nullable Object classifyLogValue(
             String dottedKey, @Nullable Object value, int depth, LogWalk walk, boolean countViolation) {
-        if (depth > MAX_DEPTH || !walk.spend()) {
+        if (!walk.spend() || depth > MAX_DEPTH) {
             return DROPPED_SENTINEL;
         }
         Decision top = classifyScalar(dottedKey, value, Spec.Signal.LOGS, countViolation);
@@ -322,6 +326,9 @@ public final class SensitivityPolicy implements SensitivityClassifier {
             try {
                 Map<String, Object> nested = new LinkedHashMap<>();
                 for (Map.Entry<?, ?> e : map.entrySet()) {
+                    if (!walk.hasRemaining()) {
+                        break;
+                    }
                     String childKey = String.valueOf(e.getKey());
                     String full = dottedKey + "." + childKey;
                     Object cv = classifyLogValue(full, e.getValue(), depth + 1, walk, countViolation);
@@ -339,17 +346,12 @@ public final class SensitivityPolicy implements SensitivityClassifier {
             return classifyLogSequence(dottedKey, coll, coll, depth, walk, countViolation);
         }
         if (value.getClass().isArray() && !(value instanceof byte[])) {
-            int len = Array.getLength(value);
-            List<Object> elements = new ArrayList<>(len);
-            for (int i = 0; i < len; i++) {
-                elements.add(Array.get(value, i));
-            }
-            return classifyLogSequence(dottedKey, value, elements, depth, walk, countViolation);
+            return classifyLogArray(dottedKey, value, depth, walk, countViolation);
         }
         return value;
     }
 
-    /** Walks the elements of a collection or array (identity), judging each on the parent key. */
+    /** Walks the elements of a collection (identity), judging each on the parent key. */
     private Object classifyLogSequence(
             String dottedKey, Object identity, Iterable<?> elements, int depth, LogWalk walk, boolean countViolation) {
         if (!walk.active.add(identity)) {
@@ -360,6 +362,9 @@ public final class SensitivityPolicy implements SensitivityClassifier {
             boolean hadElements = false;
             for (Object el : elements) {
                 hadElements = true;
+                if (!walk.hasRemaining()) {
+                    break;
+                }
                 Object cv = classifyLogValue(dottedKey, el, depth + 1, walk, countViolation);
                 if (cv != DROPPED_SENTINEL) {
                     nested.add(cv);
@@ -369,6 +374,29 @@ public final class SensitivityPolicy implements SensitivityClassifier {
             return hadElements && nested.isEmpty() ? DROPPED_SENTINEL : nested;
         } finally {
             walk.active.remove(identity);
+        }
+    }
+
+    /** Walks a non-byte array without pre-boxing elements past the walk budget. */
+    private Object classifyLogArray(String dottedKey, Object array, int depth, LogWalk walk, boolean countViolation) {
+        if (!walk.active.add(array)) {
+            return DROPPED_SENTINEL;
+        }
+        try {
+            int len = Array.getLength(array);
+            List<Object> nested = new ArrayList<>(Math.min(len, 64));
+            for (int i = 0; i < len; i++) {
+                if (!walk.hasRemaining()) {
+                    break;
+                }
+                Object cv = classifyLogValue(dottedKey, Array.get(array, i), depth + 1, walk, countViolation);
+                if (cv != DROPPED_SENTINEL) {
+                    nested.add(cv);
+                }
+            }
+            return len > 0 && nested.isEmpty() ? DROPPED_SENTINEL : nested;
+        } finally {
+            walk.active.remove(array);
         }
     }
 }

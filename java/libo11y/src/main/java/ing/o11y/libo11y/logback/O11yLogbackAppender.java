@@ -12,6 +12,7 @@ import ch.qos.logback.core.ConsoleAppender;
 import ch.qos.logback.core.UnsynchronizedAppenderBase;
 import ing.o11y.libo11y.Redact;
 import ing.o11y.libo11y.Telemetry;
+import ing.o11y.libo11y.internal.CaptureScrub;
 import io.opentelemetry.api.logs.Severity;
 import io.opentelemetry.context.Context;
 import java.util.ArrayList;
@@ -245,7 +246,7 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
         }
         @Nullable Object[] scrubbed = new @Nullable Object[args.length];
         for (int i = 0; i < args.length; i++) {
-            scrubbed[i] = Redact.scrub(args[i]);
+            scrubbed[i] = CaptureScrub.scrub(args[i]);
         }
         return MessageFormatter.arrayFormat(event.getMessage(), scrubbed).getMessage();
     }

@@ -1040,6 +1040,57 @@ class RedactTest {
         assertEquals("XXX", Redact.scrub(Masked.of(io.opentelemetry.api.common.Value.of("abc"))));
     }
 
+    static final class SecretTagList extends ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+
+        @O11yRedact
+        final String token;
+
+        SecretTagList(String token) {
+            this.token = token;
+        }
+    }
+
+    @SuppressWarnings("serial")
+    static final class ContainerHolderException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        final List<String> tags;
+
+        ContainerHolderException(String token) {
+            super("container leak " + token);
+            this.tags = new SecretTagList(token);
+        }
+    }
+
+    @Test
+    void depthBoundarySpendsBudgetPrimitiveArraysAreBoundedAndCustomContainerFieldsFailClosed() {
+        // 3,000-element list nested at MAX_DEPTH must spend budget per element and stop at budget.
+        List<String> wide = new ArrayList<>(3_000);
+        for (int i = 0; i < 3_000; i++) {
+            wide.add("x" + i);
+        }
+        Object deep = wide;
+        for (int i = 0; i < Redact.MAX_DEPTH; i++) {
+            deep = List.of(deep);
+        }
+        Object scrubbedDeep = Redact.scrubBounded(deep, new Redact.Budget(2_048));
+        Object cur = scrubbedDeep;
+        for (int i = 0; i < Redact.MAX_DEPTH; i++) {
+            cur = ((List<?>) cur).get(0);
+        }
+        List<?> leafList = (List<?>) cur;
+        assertTrue(leafList.size() <= 2_048, "depth-bound list exceeded node budget: " + leafList.size());
+
+        // Non-byte primitive arrays under a capture budget are bounded rather than bypassing budget.
+        int[] hugeInts = new int[10_000];
+        Object boundedInts = Redact.scrubBounded(hugeInts, new Redact.Budget(16));
+        assertTrue(((List<?>) boundedInts).size() <= 16);
+
+        // Throwable holding an empty custom ArrayList subclass with @O11yRedact field must fail closed.
+        assertEquals(Redact.REDACTED, Redact.scrub(new ContainerHolderException("raw-list-field-secret")));
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<String, Object> asMap(Object v) {
         return (Map<String, Object>) assertInstanceOf(Map.class, v);

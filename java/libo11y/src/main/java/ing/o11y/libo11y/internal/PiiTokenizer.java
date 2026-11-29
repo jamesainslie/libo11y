@@ -32,12 +32,18 @@ public final class PiiTokenizer {
     public static final int MAX_COMPOSITE_NODES = 2048;
     public static final String CANONICAL_TRUNCATED = "truncated";
     public static final int MIN_PII_HASH_KEY_LEN = 32;
+    /** Exact length of an {@code hmac-sha256:<32 lowercase hex>} token. */
+    public static final int TOKEN_LENGTH = "hmac-sha256:".length() + 32;
 
     private PiiTokenizer() {}
 
     private static final class Walk {
         private int remaining = MAX_COMPOSITE_NODES;
         private final Set<Object> active = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        boolean hasRemaining() {
+            return remaining > 0;
+        }
 
         boolean spend() {
             if (remaining <= 0) {
@@ -261,7 +267,7 @@ public final class PiiTokenizer {
     private static final List<ObjPair> EMPTY_OBJECT = Collections.unmodifiableList(new ArrayList<>(0));
 
     private static Object buildNode(@Nullable Object value, int depth, Walk walk) {
-        if (depth > MAX_COMPOSITE_DEPTH || !walk.spend()) {
+        if (!walk.spend() || depth > MAX_COMPOSITE_DEPTH) {
             return CANONICAL_TRUNCATED;
         }
         if (value == null) {
@@ -311,7 +317,8 @@ public final class PiiTokenizer {
                 pairs.sort((a, b) -> Arrays.compareUnsigned(a.utf8Key(), b.utf8Key()));
                 List<ObjPair> out = new ArrayList<>(pairs.size());
                 for (Entry e : pairs) {
-                    out.add(new ObjPair(e.key(), buildNode(e.val(), depth + 1, walk)));
+                    out.add(new ObjPair(
+                            e.key(), walk.hasRemaining() ? buildNode(e.val(), depth + 1, walk) : CANONICAL_TRUNCATED));
                 }
                 return out;
             } finally {
@@ -323,9 +330,9 @@ public final class PiiTokenizer {
                 return CANONICAL_TRUNCATED;
             }
             try {
-                List<Object> list = new ArrayList<>();
+                List<Object> list = new ArrayList<>(Math.min(iter.size(), 64));
                 for (Object el : iter) {
-                    list.add(buildNode(el, depth + 1, walk));
+                    list.add(walk.hasRemaining() ? buildNode(el, depth + 1, walk) : CANONICAL_TRUNCATED);
                 }
                 return list;
             } finally {
@@ -338,9 +345,12 @@ public final class PiiTokenizer {
             }
             try {
                 int len = Array.getLength(value);
-                List<Object> list = new ArrayList<>(len);
+                List<Object> list = new ArrayList<>(Math.min(len, 64));
                 for (int i = 0; i < len; i++) {
-                    list.add(buildNode(Array.get(value, i), depth + 1, walk));
+                    list.add(
+                            walk.hasRemaining()
+                                    ? buildNode(Array.get(value, i), depth + 1, walk)
+                                    : CANONICAL_TRUNCATED);
                 }
                 return list;
             } finally {

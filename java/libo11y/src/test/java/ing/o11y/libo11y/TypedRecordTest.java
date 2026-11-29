@@ -148,4 +148,42 @@ class TypedRecordTest {
         return Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI())
                 .toString();
     }
+
+    @SuppressWarnings("serial")
+    static final class ProtectedAuthException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        final Redact.Secret<String> secret;
+
+        ProtectedAuthException(String token) {
+            super("auth failed for token=" + token);
+            this.secret = Redact.Secret.of(token);
+        }
+    }
+
+    static final class ThrowingMessageException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public String getMessage() {
+            throw new IllegalStateException("broken getMessage");
+        }
+    }
+
+    @Test
+    void recordErrorRedactsProtectedThrowablesAndCatchesThrowingGetMessage() {
+        O11yRecord r1 = O11yRecord.create(null, "app.err");
+        r1.recordError(new ProtectedAuthException("raw-record-secret"));
+        assertEquals(ProtectedAuthException.class.getName(), r1.snapshot().get("error.type"));
+        assertEquals(Redact.REDACTED, r1.snapshot().get("exception.message"));
+
+        O11yRecord r2 = O11yRecord.create(null, "app.err2");
+        r2.recordError(new ThrowingMessageException());
+        assertEquals(ThrowingMessageException.class.getName(), r2.snapshot().get("error.type"));
+        assertEquals(Redact.REDACTED, r2.snapshot().get("exception.message"));
+
+        O11yRecord r3 = O11yRecord.create(null, "app.err3");
+        r3.recordError(new IllegalStateException("plain error"));
+        assertEquals("plain error", r3.snapshot().get("exception.message"));
+    }
 }
