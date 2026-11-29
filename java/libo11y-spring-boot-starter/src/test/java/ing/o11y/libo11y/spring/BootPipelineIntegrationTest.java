@@ -1381,13 +1381,18 @@ class BootPipelineIntegrationTest {
 
     static class AnnotatedTracingService {
         @io.micrometer.tracing.annotation.NewSpan("annotated.service.work")
-        public void failWithSecret() {
-            throw new IllegalStateException("secret-newspan-aspect-payload");
+        public void failOnNewSpan() {
+            throw new IllegalStateException("new span failure detail");
+        }
+
+        @io.micrometer.tracing.annotation.ContinueSpan
+        public void failOnCurrentSpan() {
+            throw new IllegalStateException("continued span failure detail");
         }
     }
 
     @Test
-    void autoConfiguredMethodInvocationProcessorScrubsExceptionsOnRealNewSpanBean() {
+    void autoConfiguredMethodInvocationProcessorScrubsExceptionsOnAdvisedMethods() {
         InMemorySpanExporter spans = InMemorySpanExporter.create();
         bootRunner()
                 .withConfiguration(
@@ -1401,20 +1406,38 @@ class BootPipelineIntegrationTest {
                             ctx.containsBean("libo11yMethodInvocationProcessor"),
                             "SafeSpanAspectConfiguration must register libo11yMethodInvocationProcessor when AspectJ is present");
                     AnnotatedTracingService svc = ctx.getBean(AnnotatedTracingService.class);
-                    assertThrows(IllegalStateException.class, svc::failWithSecret);
-                    SpanData span = spans.getFinishedSpanItems().stream()
+                    assertThrows(IllegalStateException.class, svc::failOnNewSpan);
+                    SpanData newSpan = spans.getFinishedSpanItems().stream()
                             .filter(s -> "annotated.service.work".equals(s.getName()))
                             .findFirst()
                             .orElseThrow();
+                    assertSanitizedAnnotationFailure(newSpan);
+
+                    spans.reset();
+                    io.micrometer.tracing.Tracer tracer = ctx.getBean(io.micrometer.tracing.Tracer.class);
+                    var existing =
+                            tracer.nextSpan().name("annotated.service.existing").start();
+                    try (var ignored = tracer.withSpan(existing)) {
+                        assertThrows(IllegalStateException.class, svc::failOnCurrentSpan);
+                        assertTrue(spans.getFinishedSpanItems().isEmpty());
+                    } finally {
+                        existing.end();
+                    }
+                    List<SpanData> finished = spans.getFinishedSpanItems();
+                    assertEquals(1, finished.size());
                     assertEquals(
-                            io.opentelemetry.api.trace.StatusCode.ERROR,
-                            span.getStatus().getStatusCode());
-                    assertEquals("", span.getStatus().getDescription());
-                    assertEquals(List.of(), span.getEvents());
-                    assertEquals(
-                            IllegalStateException.class.getName(),
-                            span.getAttributes().get(AttributeKey.stringKey("error.type")));
+                            existing.context().spanId(), finished.getFirst().getSpanId());
+                    assertSanitizedAnnotationFailure(finished.getFirst());
                 });
+    }
+
+    private static void assertSanitizedAnnotationFailure(SpanData span) {
+        assertEquals(
+                io.opentelemetry.api.trace.StatusCode.ERROR, span.getStatus().getStatusCode());
+        assertEquals("", span.getStatus().getDescription());
+        assertEquals(List.of(), span.getEvents());
+        assertEquals(
+                IllegalStateException.class.getName(), span.getAttributes().get(AttributeKey.stringKey("error.type")));
     }
 
     @Test
