@@ -14,6 +14,7 @@ const net = Io.net;
 const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
+const Deadline = Io.Clock.Timestamp;
 
 /// One request header.
 pub const Header = struct { name: []const u8, value: []const u8 };
@@ -433,9 +434,10 @@ pub const Connection = struct {
         io: Io,
         endpoint: *const Endpoint,
         tls_config: ?*const TlsConfig,
+        limit: ?Deadline,
         failure: *Failure,
     ) OpenError!*Connection {
-        const stream = connect(io, endpoint) catch |err| {
+        const stream = connect(io, endpoint, limit) catch |err| {
             failure.* = classifyConnect(err);
             return if (failure.kind == .canceled) error.Canceled else error.ConnectFailed;
         };
@@ -525,10 +527,10 @@ pub const Connection = struct {
 
 /// Connects to `endpoint`, and tries once more on a new socket when the
 /// first connect was interrupted. Shared with the HTTP/2 connection.
-pub fn connect(io: Io, endpoint: *const Endpoint) net.HostName.ConnectError!net.Stream {
-    return connectOnce(io, endpoint) catch |err| {
+pub fn connect(io: Io, endpoint: *const Endpoint, limit: ?Deadline) net.HostName.ConnectError!net.Stream {
+    return connectOnce(io, endpoint, limit) catch |err| {
         if (!interruptedConnect(err)) return err;
-        return connectOnce(io, endpoint);
+        return connectOnce(io, endpoint, limit);
     };
 }
 
@@ -551,9 +553,9 @@ const is_bsd_posix = builtin.os.tag.isDarwin() or
     builtin.os.tag == .openbsd or
     builtin.os.tag == .netbsd;
 
-fn connectOnce(io: Io, endpoint: *const Endpoint) net.HostName.ConnectError!net.Stream {
+fn connectOnce(io: Io, endpoint: *const Endpoint, limit: ?Deadline) net.HostName.ConnectError!net.Stream {
     if (is_bsd_posix) {
-        return connectPosix(io, endpoint);
+        return connectPosix(io, endpoint, limit);
     }
     if (net.IpAddress.parse(endpoint.host, endpoint.port)) |address| {
         return address.connect(io, .{ .mode = .stream });
@@ -562,39 +564,47 @@ fn connectOnce(io: Io, endpoint: *const Endpoint) net.HostName.ConnectError!net.
     return host.connect(io, endpoint.port, .{ .mode = .stream });
 }
 
-/// Connects on Darwin/BSD via a non-blocking POSIX socket + `poll` + `SO_ERROR`
-/// so an `EINTR` during `connect` never retries `connect` on the same socket
-/// (which returns `EISCONN` and triggers `Threaded.errnoBug` panic in Debug
-/// builds of Zig 0.17.1).
-fn connectPosix(io: Io, endpoint: *const Endpoint) net.HostName.ConnectError!net.Stream {
+/// Connects on Darwin/BSD via a non-blocking POSIX socket + cancellation-aware
+/// readiness wait + `SO_ERROR` so an `EINTR` during `connect` never retries
+/// `connect` on the same socket (which returns `EISCONN` and triggers
+/// `Threaded.errnoBug` panic in Debug builds of Zig 0.17.1).
+fn connectPosix(io: Io, endpoint: *const Endpoint, limit: ?Deadline) net.HostName.ConnectError!net.Stream {
     if (net.IpAddress.parse(endpoint.host, endpoint.port)) |address| {
-        return connectIpPosix(io, address);
+        return connectIpPosix(io, address, limit);
     } else |_| {}
     const host = net.HostName.init(endpoint.host) catch return error.UnknownHostName;
     var resolved_buf: [32]net.HostName.LookupResult = undefined;
     var resolved: Io.Queue(net.HostName.LookupResult) = .init(&resolved_buf);
-    var canon_buf: [net.HostName.max_len]u8 = undefined;
-    try host.lookup(io, &resolved, .{
+    var lookup_future = io.concurrent(net.HostName.lookup, .{ host, io, &resolved, .{
         .port = endpoint.port,
-        .canonical_name_buffer = &canon_buf,
-    });
+    } }) catch return error.SystemResources;
+    defer lookup_future.cancel(io) catch {};
+
     var last_err: ?net.IpAddress.ConnectError = null;
-    while (resolved.getOneUncancelable(io)) |item| {
+    while (resolved.getOne(io)) |item| {
         switch (item) {
             .address => |addr| {
-                return connectIpPosix(io, addr) catch |err| {
-                    if (err == error.Canceled) return err;
+                if (limit) |dl| {
+                    if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+                }
+                return connectIpPosix(io, addr, limit) catch |err| {
+                    if (err == error.Canceled or err == error.Timeout) return err;
                     last_err = err;
                     continue;
                 };
             },
             .canonical_name => {},
         }
-    } else |_| {}
-    return last_err orelse error.UnknownHostName;
+    } else |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => {
+            try lookup_future.await(io);
+            return last_err orelse error.UnknownHostName;
+        },
+    }
 }
 
-fn connectIpPosix(io: Io, address: net.IpAddress) net.IpAddress.ConnectError!net.Stream {
+fn connectIpPosix(io: Io, address: net.IpAddress, limit: ?Deadline) net.IpAddress.ConnectError!net.Stream {
     if (builtin.os.tag == .windows) return address.connect(io, .{ .mode = .stream });
 
     const PosixAddr = extern union {
@@ -627,6 +637,9 @@ fn connectIpPosix(io: Io, address: net.IpAddress) net.IpAddress.ConnectError!net
     };
 
     try io.checkCancel();
+    if (limit) |dl| {
+        if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+    }
 
     const sock_rc = posix.system.socket(family, posix.SOCK.STREAM, posix.IPPROTO.TCP);
     switch (posix.errno(sock_rc)) {
@@ -648,49 +661,67 @@ fn connectIpPosix(io: Io, address: net.IpAddress) net.IpAddress.ConnectError!net
     }
 
     const orig_flags = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+    if (posix.errno(orig_flags) != .SUCCESS) return error.Unexpected;
     const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
-    if (posix.errno(orig_flags) == .SUCCESS) {
-        _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(orig_flags)) | nonblock);
+    if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(orig_flags)) | nonblock)) != .SUCCESS) {
+        return error.Unexpected;
     }
 
     const connect_rc = posix.system.connect(fd, &storage.any, addr_len);
     switch (posix.errno(connect_rc)) {
         .SUCCESS, .ISCONN => {},
         .INPROGRESS, .INTR, .ALREADY, .AGAIN => {
-            while (true) {
-                try io.checkCancel();
-                var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-                const poll_rc = posix.system.poll(&pfd, 1, 50);
-                switch (posix.errno(poll_rc)) {
-                    .SUCCESS => {
-                        if (poll_rc == 0) continue;
-                        var so_err: c_int = 0;
-                        var opt_len: posix.socklen_t = @sizeOf(c_int);
-                        const opt_rc = posix.system.getsockopt(
-                            fd,
-                            posix.SOL.SOCKET,
-                            posix.SO.ERROR,
-                            std.mem.asBytes(&so_err),
-                            &opt_len,
-                        );
-                        if (posix.errno(opt_rc) != .SUCCESS) return error.Unexpected;
-                        if (so_err != 0) return mapPosixConnectErrno(@fromBackingInt(@intCast(so_err)));
-                        break;
-                    },
-                    .INTR => continue,
-                    else => return error.Unexpected,
-                }
-            }
+            try waitConnectWritable(io, fd, limit);
+            var so_err: c_int = 0;
+            var opt_len: posix.socklen_t = @sizeOf(c_int);
+            const opt_rc = posix.system.getsockopt(
+                fd,
+                posix.SOL.SOCKET,
+                posix.SO.ERROR,
+                std.mem.asBytes(&so_err),
+                &opt_len,
+            );
+            if (posix.errno(opt_rc) != .SUCCESS) return error.Unexpected;
+            if (so_err != 0) return mapPosixConnectErrno(@fromBackingInt(@intCast(so_err)));
         },
         else => |e| return mapPosixConnectErrno(e),
     }
 
     // Restore blocking mode so std.Io.net.Stream operates identically to
     // IpAddress.connect.
-    if (posix.errno(orig_flags) == .SUCCESS) {
-        _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(orig_flags)));
+    if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(orig_flags)))) != .SUCCESS) {
+        return error.Unexpected;
     }
     return .{ .socket = .{ .handle = fd, .address = address } };
+}
+
+/// Waits for `fd` to become writable using non-blocking `poll(..., 0)` probes
+/// separated by cancellation-aware `io.sleep` intervals clamped to `limit`.
+/// Unlike a raw blocking `poll`, `io.sleep` registers with `std.Io` so
+/// cancellation wakes the task immediately and `limit` is never exceeded.
+fn waitConnectWritable(io: Io, fd: posix.fd_t, limit: ?Deadline) error{ Canceled, Timeout, Unexpected }!void {
+    var wait_ns: i96 = 100 * std.time.ns_per_us;
+    const max_wait_ns: i96 = 5 * std.time.ns_per_ms;
+    while (true) {
+        try io.checkCancel();
+        var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+        const poll_rc = posix.system.poll(&pfd, 1, 0);
+        switch (posix.errno(poll_rc)) {
+            .SUCCESS => {
+                if (poll_rc > 0) return;
+            },
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+        var step_ns = wait_ns;
+        if (limit) |dl| {
+            const rem = dl.durationFromNow(io).raw.nanoseconds;
+            if (rem <= 0) return error.Timeout;
+            step_ns = @min(step_ns, rem);
+        }
+        try io.sleep(.fromNanoseconds(step_ns), .awake);
+        wait_ns = @min(wait_ns * 2, max_wait_ns);
+    }
 }
 
 fn mapPosixConnectErrno(err: posix.E) net.IpAddress.ConnectError {
@@ -952,11 +983,87 @@ test "connectIpPosix connects to a loopback listener and reports ConnectionRefus
         }
     }.run, .{ &server, testing.io });
 
-    const stream = try connectIpPosix(testing.io, bound);
+    const stream = try connectIpPosix(testing.io, bound, null);
     stream.close(testing.io);
     accept_task.await(testing.io);
     server.deinit(testing.io);
 
     // After closing the listener, connecting to the closed port fails with ConnectionRefused.
-    try testing.expectError(error.ConnectionRefused, connectIpPosix(testing.io, bound));
+    try testing.expectError(error.ConnectionRefused, connectIpPosix(testing.io, bound, null));
+}
+
+test "waitConnectWritable honors a short deadline and task cancellation" {
+    if (builtin.os.tag == .windows) return;
+
+    // Create a pipe and fill its buffer in non-blocking mode so POLLOUT stays
+    // unset, reproducing a pending connect deterministically without network I/O.
+    var fds: [2]posix.fd_t = undefined;
+    try testing.expectEqual(posix.E.SUCCESS, posix.errno(posix.system.pipe(&fds)));
+    defer {
+        _ = posix.system.close(fds[0]);
+        _ = posix.system.close(fds[1]);
+    }
+    const orig_flags = posix.system.fcntl(fds[1], posix.F.GETFL, @as(usize, 0));
+    try testing.expectEqual(posix.E.SUCCESS, posix.errno(orig_flags));
+    const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    try testing.expectEqual(
+        posix.E.SUCCESS,
+        posix.errno(posix.system.fcntl(fds[1], posix.F.SETFL, @as(usize, @intCast(orig_flags)) | nonblock)),
+    );
+    const fill: [4096]u8 = @splat(0x5a);
+    while (true) {
+        const w = posix.system.write(fds[1], &fill, fill.len);
+        if (posix.errno(w) == .AGAIN) break;
+        try testing.expectEqual(posix.E.SUCCESS, posix.errno(w));
+    }
+
+    // A 5 ms deadline expires without waiting for a 50 ms poll interval.
+    const t0 = Io.Clock.awake.now(testing.io);
+    const short_dl = Deadline.fromNow(testing.io, .{ .raw = .fromMilliseconds(5), .clock = .awake });
+    try testing.expectError(error.Timeout, waitConnectWritable(testing.io, fds[1], short_dl));
+    const elapsed_ns = t0.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expect(elapsed_ns < 150 * std.time.ns_per_ms);
+
+    // Canceling a pending wait wakes promptly via std.Io without waiting for the 5 s deadline.
+    const t1 = Io.Clock.awake.now(testing.io);
+    var future = try testing.io.concurrent(waitConnectWritable, .{
+        testing.io,
+        fds[1],
+        Deadline.fromNow(testing.io, .{ .raw = .fromSeconds(5), .clock = .awake }),
+    });
+    try testing.io.sleep(.fromMilliseconds(5), .awake);
+    try testing.expectError(error.Canceled, future.cancel(testing.io));
+    const cancel_ns = t1.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expect(cancel_ns < 500 * std.time.ns_per_ms);
+}
+
+test "connectPosix resolves localhost asynchronously and connects" {
+    if (builtin.os.tag == .windows) return;
+
+    const listen_addr = net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    var server = try listen_addr.listen(testing.io, .{});
+    defer server.deinit(testing.io);
+    const port = server.socket.address.getPort();
+
+    var accept_task = try testing.io.concurrent(struct {
+        fn run(srv: *net.Server, io: Io) void {
+            const conn = srv.accept(io) catch return;
+            conn.close(io);
+        }
+    }.run, .{ &server, testing.io });
+
+    const ep: Endpoint = .{
+        .secure = false,
+        .host = "localhost",
+        .port = port,
+        .authority = "localhost",
+        .target = "",
+    };
+    const stream = try connectPosix(
+        testing.io,
+        &ep,
+        Deadline.fromNow(testing.io, .{ .raw = .fromSeconds(5), .clock = .awake }),
+    );
+    stream.close(testing.io);
+    accept_task.await(testing.io);
 }
