@@ -113,6 +113,6 @@ public final class O11yObservationHandler implements ObservationHandler<Observat
     private static io.opentelemetry.api.trace.@Nullable Span observationSpan(Observation.Context context) {
         TracingObservationHandler.TracingContext tc = context.get(TracingObservationHandler.TracingContext.class);
         Span span = tc != null ? tc.getSpan() : null;
-        return span != null ? OtelSpan.toOtel(span) : null;
+        return span instanceof OtelSpan ? OtelSpan.toOtel(span) : null;
     }
 }

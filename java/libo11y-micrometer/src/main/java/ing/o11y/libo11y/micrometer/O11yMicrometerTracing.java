@@ -148,7 +148,7 @@ public final class O11yMicrometerTracing {
      * strip the active OTel span before {@link DefaultMeterObservationHandler} records the timer.
      * Restoring the observation's OTel span during {@code onStop} ensures trace exemplars attach.
      */
-    private static final class ExemplarPreservingMeterObservationHandler extends DefaultMeterObservationHandler {
+    static final class ExemplarPreservingMeterObservationHandler extends DefaultMeterObservationHandler {
         @SuppressWarnings("deprecation")
         ExemplarPreservingMeterObservationHandler(MeterRegistry meterRegistry) {
             super(meterRegistry);
@@ -158,7 +158,7 @@ public final class O11yMicrometerTracing {
         public void onStop(io.micrometer.observation.Observation.Context context) {
             TracingObservationHandler.TracingContext tc = context.get(TracingObservationHandler.TracingContext.class);
             Span span = tc != null ? tc.getSpan() : null;
-            if (span != null) {
+            if (span instanceof OtelSpan) {
                 io.opentelemetry.api.trace.Span otelSpan = OtelSpan.toOtel(span);
                 if (otelSpan != null) {
                     try (Scope ignored = otelSpan.makeCurrent()) {

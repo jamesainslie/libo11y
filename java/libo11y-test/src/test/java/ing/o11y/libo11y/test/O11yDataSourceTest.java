@@ -515,6 +515,38 @@ class O11yDataSourceTest {
     }
 
     @Test
+    void detectingSystemFollowsEachBorrowedConnectionAcrossEngines() throws SQLException {
+        FakeDb db = new FakeDb();
+        O11yDataSource ds = O11yDataSource.detectingSystem(db.dataSource(), rec.telemetry(), null);
+
+        db.url = "jdbc:postgresql://pg/app";
+        SpanData pg = runInParent(ds, "SELECT \"col\" FROM t WHERE a = 'secret'");
+        assertEquals("postgresql", pg.getAttributes().get(SYSTEM));
+        assertEquals("SELECT \"col\" FROM t WHERE a = ?", pg.getAttributes().get(QUERY_TEXT));
+
+        rec.reset();
+        db.url = "jdbc:mysql://mysql/app";
+        SpanData mysql = runInParent(ds, "SELECT * FROM t WHERE a = \"secret\"");
+        assertEquals("mysql", mysql.getAttributes().get(SYSTEM));
+        assertEquals("SELECT * FROM t WHERE a = ?", mysql.getAttributes().get(QUERY_TEXT));
+
+        rec.reset();
+        db.url = "jdbc:sqlite:app.db";
+        SpanData sqlite = runInParent(ds, "SELECT * FROM [users] WHERE x = 'C:\\' AND y = 'secret'");
+        assertEquals("sqlite", sqlite.getAttributes().get(SYSTEM));
+        assertEquals("users", sqlite.getAttributes().get(COLLECTION));
+        assertEquals(
+                "SELECT * FROM [users] WHERE x = ? AND y = ?",
+                sqlite.getAttributes().get(QUERY_TEXT));
+
+        rec.reset();
+        db.url = "jdbc:h2:mem:app";
+        SpanData h2 = runInParent(ds, "SELECT * FROM t WHERE a = 'secret'");
+        assertEquals("h2database", h2.getAttributes().get(SYSTEM));
+        assertNull(h2.getAttributes().get(QUERY_TEXT));
+    }
+
+    @Test
     void unwrapReachesTheDelegate() throws SQLException {
         FakeDb db = new FakeDb();
         DataSource raw = db.dataSource();

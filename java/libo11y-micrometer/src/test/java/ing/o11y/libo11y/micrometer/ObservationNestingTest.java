@@ -8,10 +8,17 @@ import ing.o11y.libo11y.O11yRecord;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.spec.generated.Spec;
 import ing.o11y.libo11y.test.O11yRecorder;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationHandler;
 import io.micrometer.observation.ObservationRegistry;
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.handler.DefaultTracingObservationHandler;
+import io.micrometer.tracing.handler.TracingObservationHandler;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -122,5 +129,41 @@ class ObservationNestingTest {
         assertEquals(
                 Double.class,
                 events.get(0).get(Spec.Attributes.DURATION.getKey()).getClass());
+    }
+
+    @Test
+    void nonOtelMicrometerSpanDoesNotThrowOnStop() {
+        SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        ObservationRegistry registry = ObservationRegistry.create();
+        AtomicReference<Span> seenOnStop = new AtomicReference<>();
+        // Tracer.NOOP puts Span.NOOP (not an OtelSpan) into TracingContext.
+        registry.observationConfig()
+                .observationHandler(new DefaultTracingObservationHandler(Tracer.NOOP))
+                .observationHandler(new O11yMicrometerTracing.ExemplarPreservingMeterObservationHandler(meters))
+                .observationHandler(new O11yObservationHandler(t, true))
+                .observationHandler(new ObservationHandler<Observation.Context>() {
+                    @Override
+                    public boolean supportsContext(Observation.Context context) {
+                        return true;
+                    }
+
+                    @Override
+                    public void onStop(Observation.Context context) {
+                        TracingObservationHandler.TracingContext tc =
+                                context.get(TracingObservationHandler.TracingContext.class);
+                        seenOnStop.set(tc != null ? tc.getSpan() : null);
+                    }
+                });
+
+        Observation.createNotStarted("noop.span.combined", registry)
+                .lowCardinalityKeyValue("k", "v")
+                .observe(() -> {});
+        assertEquals(Span.NOOP, seenOnStop.get());
+        assertEquals(1, meters.get("noop.span.combined").timer().count());
+        assertEquals(
+                1,
+                rec.entries().stream()
+                        .filter(e -> "noop.span.combined".equals(e.eventName()))
+                        .count());
     }
 }

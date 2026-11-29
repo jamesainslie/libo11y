@@ -146,6 +146,15 @@ class MainTest {
     }
 
     @Test
+    void invalidPathSyntaxExitsTwo() {
+        String path = "bad\0path.yaml";
+        Result r = run("registry", "check", path);
+        assertEquals(2, r.code());
+        assertEquals("", r.out());
+        assertTrue(r.err().startsWith(path + ": "), r.err());
+    }
+
+    @Test
     void worstStatusWinsInEitherOrder() throws IOException {
         String bad = invalid();
         String broken = broken();

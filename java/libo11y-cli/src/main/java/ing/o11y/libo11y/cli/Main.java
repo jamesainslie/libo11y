@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.List;
@@ -67,6 +68,9 @@ public final class Main {
             raw = Files.readAllBytes(Path.of(path));
         } catch (IOException ex) {
             line(err, readError(path, ex));
+            return 2;
+        } catch (InvalidPathException ex) {
+            line(err, path + ": " + ex.getMessage());
             return 2;
         }
         AppRegistryValidator.AppRegistry reg;
