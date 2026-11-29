@@ -57,7 +57,7 @@ public final class O11yRequestSummaryHandler implements ObservationHandler<Serve
             }
             String uri = req.getRequestURI();
             if (uri != null) {
-                record.set("url.path", uri);
+                record.set("url.path", O11yIgnorePathsPredicate.stripPathParameters(uri));
             }
         }
         O11yObservationHandler.attachRecord(context, record);
@@ -87,7 +87,8 @@ public final class O11yRequestSummaryHandler implements ObservationHandler<Serve
                 record.set(Spec.Attributes.DURATION, seconds);
             }
             Throwable error = context.getError();
-            if (error != null) {
+            boolean isNonErrorStatus = status >= 100 && status < 500;
+            if (error != null && !isNonErrorStatus) {
                 record.recordError(O11yServerRequestObservationConvention.unwrapServletException(error));
             } else {
                 record.setOutcome(status >= 500 ? Spec.Outcome.FAILURE : Spec.Outcome.SUCCESS);

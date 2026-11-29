@@ -66,7 +66,7 @@ public final class O11yIgnorePathsPredicate implements ObservationPredicate {
         return percentDecode(stripPathParameters(uri));
     }
 
-    private static String stripPathParameters(String path) {
+    static String stripPathParameters(String path) {
         if (path.indexOf(';') < 0) {
             return path;
         }

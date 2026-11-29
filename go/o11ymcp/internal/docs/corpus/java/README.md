@@ -557,9 +557,11 @@ both `sendAsync` overloads, and patches nothing globally. Each call gets a
 `CLIENT` span with `url.full` stripped of credentials, W3C trace and baggage
 headers, and a `http.client.request.duration` measurement with a trace
 exemplar. A constructor argument decides per destination whether headers are
-injected, and another sets `peer.service`. The Spring starter adds
-`O11yRestClientInterceptor`, which does the same for `RestClient` and
-`RestTemplate`.
+injected, and another sets `peer.service`. The Spring starter registers
+`O11yClientRequestObservationConvention` (`RestClient`, `RestTemplate`, and
+`@ImportHttpServices`) and `O11yWebClientRequestObservationConvention`
+(`WebClient`), which apply the same semantic conventions and URL sanitization
+through Spring's native HTTP client observations.
 
 A method outside the semantic-convention set is recorded as `_OTHER`, with
 the raw value in `http.request.method_original` on the span. `error.type` is
