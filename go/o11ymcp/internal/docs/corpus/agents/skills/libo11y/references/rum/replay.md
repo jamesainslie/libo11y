@@ -1,6 +1,6 @@
 # Session Replay (`@libo11y/rum-replay`)
 
-Privacy-first DOM session replay for `@libo11y/rum`. First ships in `ts/v0.4.0` alongside gateway replay storage in `go/o11yrum/v0.2.0` (install from the `ts/v0.4.0` GitHub Release tarball until its first npm publish).
+Privacy-first DOM session replay for `@libo11y/rum`. First ships in `ts/v0.4.0` alongside gateway replay storage in `go/o11yrum/v0.2.0` and published on npm at `0.4.0`.
 
 ## Browser setup
 
