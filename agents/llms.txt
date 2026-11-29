@@ -8,7 +8,7 @@
 - [libo11y conventions](https://github.com/jamesainslie/libo11y/blob/main/docs/CONVENTIONS.md): Each language directory is self-contained: its own build, tests, lint
 - [libo11y design contract](https://github.com/jamesainslie/libo11y/blob/main/docs/DESIGN.md): This document defines the cross-language contract every libo11y implementation
 - [Cross-language feature parity](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md): This matrix tracks feature parity between libo11y implementations against
-- [libo11y RUM](https://github.com/jamesainslie/libo11y/blob/main/docs/RUM.md): This document defines the architecture, data model, wire contracts, and
+- [libo11y RUM](https://github.com/jamesainslie/libo11y/blob/main/docs/RUM.md): This document describes the architecture, data model, wire contracts, and
 - [The libo11y telemetry specification](https://github.com/jamesainslie/libo11y/blob/main/docs/SPEC.md): Version 1.3.0. Normative keywords (MUST, SHOULD, MAY)
 - [libo11y resource taxonomy (spec 1.3.0)](https://github.com/jamesainslie/libo11y/blob/main/docs/taxonomy/resource.md): Generated from `spec/registry`; do not edit. Semconv pin: v1.41.0.
 
