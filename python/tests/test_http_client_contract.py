@@ -1307,3 +1307,320 @@ def test_requests_slot_only_raw_proxy_readlines_positive_hint_ends_span_on_eof(
             assert len(_client_spans(rec)) == 1
         finally:
             sess.close()
+
+
+def test_requests_exact_length_raw_read_ends_span_without_close() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    body = b"0123456789"
+
+    class _ExactHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ExactHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with start_recorder() as rec:
+            sess = requests.Session()
+            o11y_requests.mount(sess, telemetry=rec.telemetry)
+            try:
+                # 1. Single exact-length raw.read(10) without close() ends the span.
+                r1 = sess.get(f"http://127.0.0.1:{port}/one", stream=True)
+                assert r1.raw.read(10) == body
+                assert len(_client_spans(rec)) == 1
+
+                # 2. Split reads keep span open after first half, end immediately on exact finish.
+                r2 = sess.get(f"http://127.0.0.1:{port}/two", stream=True)
+                assert r2.raw.read(5) == body[:5]
+                assert len(_client_spans(rec)) == 1
+                assert r2.raw.read(5) == body[5:]
+                assert len(_client_spans(rec)) == 2
+            finally:
+                sess.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_httpx_sync_and_async_decoding_error_marks_span_error() -> None:
+    import asyncio
+    import gzip
+
+    corrupt_crc_gzip = gzip.compress(b"hello world " * 8)[:-4] + b"\xff\xff\xff\xff"
+
+    class _SyncChunks(httpx.SyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def __iter__(self) -> Iterator[bytes]:
+            mid = len(self._data) // 2
+            yield self._data[:mid]
+            yield self._data[mid:]
+
+    class _AsyncChunks(httpx.AsyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            mid = len(self._data) // 2
+            yield self._data[:mid]
+            yield self._data[mid:]
+
+    def sync_handler(request: httpx.Request) -> httpx.Response:
+        content = b"not-valid-gzip" if request.url.path == "/bad" else corrupt_crc_gzip
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=_SyncChunks(content),
+        )
+
+    def async_handler(request: httpx.Request) -> httpx.Response:
+        content = b"not-valid-gzip" if request.url.path == "/bad" else corrupt_crc_gzip
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=_AsyncChunks(content),
+        )
+
+    with start_recorder() as rec:
+        sync_transport = o11y_httpx.SyncTransport(
+            httpx.MockTransport(sync_handler), telemetry=rec.telemetry
+        )
+        with httpx.Client(transport=sync_transport) as client:
+            for path in ("/bad", "/corrupt-crc"):
+                with pytest.raises(httpx.DecodingError):
+                    client.get(f"https://api.local{path}")
+
+        async def _run_async() -> None:
+            async_transport = o11y_httpx.AsyncTransport(
+                httpx.MockTransport(async_handler), telemetry=rec.telemetry
+            )
+            async with httpx.AsyncClient(transport=async_transport) as aclient:
+                for path in ("/bad", "/corrupt-crc"):
+                    with pytest.raises(httpx.DecodingError):
+                        await aclient.get(f"https://api.local{path}")
+
+        asyncio.run(_run_async())
+
+        spans = _client_spans(rec)
+        assert len(spans) == 4
+        for span in spans:
+            assert span.status.status_code == StatusCode.ERROR
+            assert _attrs(span)["error.type"] == "httpx.DecodingError"
+            assert _exception_events(span) == ["exception"]
+            assert _attrs(span)["http.response.status_code"] == 200
+
+
+def test_requests_chunked_gzip_decode_error_marks_span_error() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import urllib3.exceptions
+
+    class _ChunkedBadGzipHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            bad = b"not-gzip-payload"
+            wire = f"{len(bad):x}\r\n".encode("ascii") + bad + b"\r\n0\r\n\r\n"
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(wire)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ChunkedBadGzipHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with start_recorder() as rec:
+            sess = requests.Session()
+            o11y_requests.mount(sess, telemetry=rec.telemetry)
+            try:
+                r1 = sess.get(f"http://127.0.0.1:{port}/chunked-raw", stream=True)
+                with pytest.raises(urllib3.exceptions.DecodeError):
+                    list(r1.raw.read_chunked(decode_content=True))
+                r1.close()
+
+                with pytest.raises(requests.exceptions.ContentDecodingError):
+                    sess.get(f"http://127.0.0.1:{port}/chunked-content")
+            finally:
+                sess.close()
+
+            spans = _client_spans(rec)
+            assert len(spans) == 2
+            for span in spans:
+                assert span.status.status_code == StatusCode.ERROR
+                assert _attrs(span)["error.type"] == "urllib3.exceptions.DecodeError"
+                assert _exception_events(span) == ["exception"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_redirect_preserves_caller_baggage_when_not_followed() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from opentelemetry import baggage, context
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", "https://other.example/target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    tok = context.attach(baggage.set_baggage("ctx_key", "ctx_val"))
+    try:
+        with start_recorder() as rec:
+            # httpx with follow_redirects=False keeps caller baggage and removes traceparent.
+            transport = o11y_httpx.SyncTransport(
+                httpx.MockTransport(
+                    lambda _req: httpx.Response(
+                        302, headers={"Location": "https://other.example/x"}
+                    )
+                ),
+                telemetry=rec.telemetry,
+            )
+            with httpx.Client(transport=transport, follow_redirects=False) as client:
+                hresp = client.get("https://api.local/start", headers={"baggage": "user=1"})
+                assert hresp.status_code == 302
+                assert hresp.request.headers.get("baggage") == "user=1"
+                assert "traceparent" not in hresp.request.headers
+
+            # requests with allow_redirects=False keeps caller baggage and removes traceparent.
+            sess = requests.Session()
+            o11y_requests.mount(sess, telemetry=rec.telemetry)
+            try:
+                rresp = sess.get(
+                    f"http://127.0.0.1:{port}/start",
+                    headers={"baggage": "user=1"},
+                    allow_redirects=False,
+                )
+                assert rresp.status_code == 302
+                assert rresp.request.headers.get("baggage") == "user=1"
+                assert "traceparent" not in rresp.request.headers
+            finally:
+                sess.close()
+    finally:
+        context.detach(tok)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_requests_redirect_normalization_and_same_origin_uninstrumented_relay() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import requests.adapters
+    from opentelemetry import baggage, context
+
+    seen: list[tuple[str, dict[str, str]]] = []
+    other_port = 0
+
+    class _NormHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+            if self.path == "/start-norm":
+                self.send_response(302)
+                self.send_header("Location", "/public/%2e%2e/private")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/start-relay":
+                self.send_response(302)
+                self.send_header("Location", "/relay")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/relay":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{other_port}/final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    s1 = ThreadingHTTPServer(("127.0.0.1", 0), _NormHandler)
+    s2 = ThreadingHTTPServer(("127.0.0.1", 0), _NormHandler)
+    port1 = s1.server_address[1]
+    other_port = s2.server_address[1]
+    t1 = threading.Thread(target=s1.serve_forever, daemon=True)
+    t2 = threading.Thread(target=s2.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+    tok = context.attach(baggage.set_baggage("tenant", "acme"))
+    try:
+        with start_recorder() as rec:
+            # 1. Path normalization (/public/%2e%2e/private -> /private) respects propagate_fn.
+            sess1 = requests.Session()
+            o11y_requests.mount(
+                sess1,
+                telemetry=rec.telemetry,
+                propagate_fn=lambda url: "/private" not in url,
+            )
+            try:
+                r1 = sess1.get(f"http://127.0.0.1:{port1}/start-norm")
+                assert r1.status_code == 200
+            finally:
+                sess1.close()
+
+            assert [p for p, _ in seen] == ["/start-norm", "/private"]
+            assert "traceparent" in seen[0][1]
+            assert "traceparent" not in seen[1][1]
+            assert "baggage" not in seen[1][1]
+
+            # 2. Same-origin uninstrumented relay redirecting cross-origin leaks no headers.
+            seen.clear()
+            sess2 = requests.Session()
+            sess2.mount(
+                f"http://127.0.0.1:{port1}/start-relay",
+                o11y_requests.HTTPAdapter(telemetry=rec.telemetry),
+            )
+            sess2.mount(f"http://127.0.0.1:{port1}/relay", requests.adapters.HTTPAdapter())
+            sess2.mount(f"http://127.0.0.1:{other_port}/", requests.adapters.HTTPAdapter())
+            try:
+                r2 = sess2.get(f"http://127.0.0.1:{port1}/start-relay")
+                assert r2.status_code == 200
+            finally:
+                sess2.close()
+
+            assert [p for p, _ in seen] == ["/start-relay", "/relay", "/final"]
+            assert "traceparent" in seen[0][1]
+            assert "traceparent" not in seen[1][1]
+            assert "baggage" not in seen[1][1]
+            assert "traceparent" not in seen[2][1]
+            assert "baggage" not in seen[2][1]
+    finally:
+        context.detach(tok)
+        s1.shutdown()
+        s1.server_close()
+        s2.shutdown()
+        s2.server_close()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)

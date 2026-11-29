@@ -180,7 +180,8 @@ pub const Middleware = struct {
         res: *httpz.Response,
         executor: anytype,
     ) !void {
-        const decoded_path = common.decodePath(req.arena, req.url.path) catch req.url.path;
+        const path_only = common.extractTargetPath(req.url.path);
+        const decoded_path = common.decodePath(req.arena, path_only) catch path_only;
         if (self.options.ignore_paths.len > 0 and glob.matchesAny(self.options.ignore_paths, decoded_path)) {
             return executor.next();
         }

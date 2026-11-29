@@ -16,7 +16,11 @@ from libo11y._internal.pii import (
 )
 from libo11y.errors import InvalidAppRegistry, PIIHashKey
 from libo11y.options import AttrReplacer, PIIMode
-from libo11y.redact import contains_redactable, render_redacted
+from libo11y.redact import (
+    _PositionalMap,  # pyright: ignore[reportPrivateUsage]
+    contains_redactable,
+    render_redacted,
+)
 from libo11y.spec import (
     SENSITIVITY_OF,
     AppRegistryError,
@@ -270,6 +274,63 @@ class SensitivityPolicy:
                 out[k] = member
         return out, changed
 
+    def _walk_positional_map(
+        self,
+        pmap: _PositionalMap,
+        groups: tuple[str, ...],
+        budget: list[int],
+        active: set[int],
+        replacer: AttrReplacer | None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Classify a positional redacted map on each entry's original key path."""
+        out: dict[str, Any] = {}
+        changed = False
+        for entry in pmap._entries:  # pyright: ignore[reportPrivateUsage]
+            if not self._spend(budget):
+                return out, True
+            val: Any = (
+                render_redacted(entry.value) if contains_redactable(entry.value) else entry.value
+            )
+            if entry.raw_key is not None:
+                k = entry.raw_key
+                if replacer is not None:
+                    replaced = replacer(groups, k, val)
+                    if replaced is None or not replaced[0]:
+                        changed = True
+                        continue
+                    k, val = replaced
+                full_key = ".".join((*groups, k))
+                act = self.decide(Signal.LOGS, full_key)
+                if act is Action.DROP:
+                    changed = True
+                    continue
+                if act is Action.REWRITE:
+                    out[entry.position] = {
+                        "key": entry.rendered_key,
+                        "value": self.tokenize(val),
+                    }
+                    continue
+                member, keep, member_changed = self._walk_value(
+                    val, (*groups, k), 0, budget, active, replacer
+                )
+                changed = changed or member_changed
+                if keep:
+                    out[entry.position] = {
+                        "key": entry.rendered_key,
+                        "value": member,
+                    }
+            else:
+                member, keep, member_changed = self._walk_value(
+                    val, (*groups, entry.position, "value"), 0, budget, active, replacer
+                )
+                changed = changed or member_changed
+                if keep:
+                    out[entry.position] = {
+                        "key": entry.rendered_key,
+                        "value": member,
+                    }
+        return out, changed
+
     def _walk_value(
         self,
         value: Any,
@@ -305,6 +366,9 @@ class SensitivityPolicy:
             return None, False, True
         active.add(oid)
         try:
+            if isinstance(value, _PositionalMap):
+                out, changed = self._walk_positional_map(value, path, budget, active, replacer)
+                return out, bool(out) or not changed, changed
             if isinstance(value, Mapping):
                 m = cast(Mapping[str, Any], value)
                 out, changed = self._walk_mapping(m, path, budget, active, replacer)

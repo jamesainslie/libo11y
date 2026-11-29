@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "2737bd023f072278d408a05073ae96077d88e2fd48e0a6a9524f542a0e206a6f",
-      "bytes": 121111
+      "sha256": "ea00545d0429b62a7d088b3cd70fc022179aac92cd73ce11ec30769eb50016c6",
+      "bytes": 121183
     },
     {
       "path": "docs/RUM.md",
