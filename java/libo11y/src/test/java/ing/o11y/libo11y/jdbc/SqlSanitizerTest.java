@@ -433,6 +433,31 @@ class SqlSanitizerTest {
                         "MERGE",
                         "",
                         Dialect.STANDARD),
+                arguments(
+                        "MERGE INTO dst USING (VALUES (?)) AS s(id) ON dst.id = s.id WHEN MATCHED THEN DELETE",
+                        "MERGE",
+                        "",
+                        Dialect.STANDARD),
+                arguments(
+                        "MERGE INTO dst USING (SELECT ?) AS s(id) ON dst.id = s.id WHEN MATCHED THEN UPDATE SET a = ?",
+                        "MERGE",
+                        "",
+                        Dialect.STANDARD),
+                arguments(
+                        "DELETE FROM dst USING (VALUES (?)) AS s(id) WHERE dst.id = s.id",
+                        "DELETE",
+                        "",
+                        Dialect.STANDARD),
+                arguments(
+                        "DELETE FROM dst USING (SELECT ?) AS s(id) WHERE dst.id = s.id",
+                        "DELETE",
+                        "",
+                        Dialect.STANDARD),
+                arguments(
+                        "MERGE INTO t USING t ON t.id = t.id WHEN MATCHED AND EXISTS (SELECT ? FROM t a JOIN t b USING (id)) THEN DELETE",
+                        "MERGE",
+                        "t",
+                        Dialect.STANDARD),
                 arguments("SELECT * FROM t1 USE INDEX (), t2", "SELECT", "", Dialect.MYSQL),
                 arguments("DELETE FROM unnest USING unnest(?)", "DELETE", "", Dialect.STANDARD));
     }

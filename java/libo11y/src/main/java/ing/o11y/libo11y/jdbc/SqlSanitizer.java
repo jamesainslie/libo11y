@@ -349,7 +349,7 @@ public final class SqlSanitizer {
                 continue; // inside a call or a column list
             }
             String keyword = tok.toUpperCase(Locale.ROOT);
-            if (!namesTable(operation, keyword, toks, k)) {
+            if (!namesTable(operation, keyword, toks, k, depth > 0)) {
                 continue;
             }
             int j = k + 1;
@@ -601,17 +601,17 @@ public final class SqlSanitizer {
         return i;
     }
 
-    /** Reports whether {@code keyword}, the upper-cased {@code toks[k]}, is followed by a table name. */
-    private static boolean namesTable(String operation, String keyword, List<String> toks, int k) {
+    /**
+     * Reports whether {@code keyword}, the upper-cased {@code toks[k]}, is followed by a table name
+     * (or derived source such as {@code MERGE/DELETE ... USING (...)}).
+     */
+    private static boolean namesTable(String operation, String keyword, List<String> toks, int k, boolean inSubquery) {
         String prev = k > 0 ? toks.get(k - 1).toUpperCase(Locale.ROOT) : "";
         return switch (keyword) {
             case "JOIN", "INTO", "TABLE" -> true;
             case "FROM" -> !prev.equals("DISTINCT"); // a IS DISTINCT FROM b compares values
             case "UPDATE" -> !UPDATE_CLAUSE.contains(prev);
-            case "USING" ->
-                (operation.equals("DELETE") || operation.equals("MERGE"))
-                        && k + 1 < toks.size()
-                        && !toks.get(k + 1).equals("(");
+            case "USING" -> (operation.equals("DELETE") || operation.equals("MERGE")) && !inSubquery;
             default -> false;
         };
     }
