@@ -53,6 +53,9 @@ const WalkState = abi.WalkState;
 const composite_walk_budget = abi.composite_walk_budget;
 const convertLogValueStrict = abi.convertLogValueStrict;
 const convertLogAttrs = abi.convertLogAttrs;
+const captureRecordValue = abi.captureRecordValue;
+const recordEntriesToLogAttrs = abi.recordEntriesToLogAttrs;
+const piiKeyLessThan = abi.piiKeyLessThan;
 const ConsoleWriterTrampoline = abi.ConsoleWriterTrampoline;
 const AttrReplacerTrampoline = abi.AttrReplacerTrampoline;
 const ErrorHandlerTrampoline = abi.ErrorHandlerTrampoline;
@@ -1208,24 +1211,53 @@ export fn o11y_event(
     h.telemetry.event(unwrapCtx(ctx), rt.cStrOrEmpty(event_name), @as([]const o11y.LogAttribute, converted));
 }
 
+fn recordFindIndexLocked(h: *const RecordHandle, key: []const u8) ?usize {
+    for (h.entries.items, 0..) |e, i| {
+        if (std.mem.eql(u8, e.key, key)) return i;
+    }
+    return null;
+}
+
+fn recordSetLocked(h: *RecordHandle, key: []const u8, val: abi.RecordValue) void {
+    if (recordFindIndexLocked(h, key)) |idx| {
+        h.entries.items[idx].value = val;
+        return;
+    }
+    const key_copy = h.arena.allocator().dupe(u8, key) catch return;
+    h.entries.append(gpa, .{ .key = key_copy, .value = val }) catch return;
+}
+
 export fn o11y_record_create() ?*RecordHandle {
     const h = gpa.create(RecordHandle) catch return null;
-    h.* = .{ .rec = o11y.Record.init(gpa, rt.syncIo()) };
+    h.* = .{
+        .rec = o11y.Record.init(gpa, rt.syncIo()),
+        .arena = .init(gpa),
+    };
     return h;
 }
 
 export fn o11y_record_destroy(rec: ?*RecordHandle) void {
     const h = rec orelse return;
+    h.entries.deinit(gpa);
+    h.arena.deinit();
     h.rec.deinit();
     gpa.destroy(h);
 }
 
 export fn o11y_record_set_attrs(rec: ?*RecordHandle, attrs: ?[*]const c.LogAttr, attrs_len: usize) void {
     const h = rec orelse return;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const converted = convertLogAttrs(arena_state.allocator(), null, attrs, attrs_len) catch return;
-    h.rec.setAttrs(@as([]const o11y.LogAttribute, converted));
+    if (attrs_len == 0) return;
+    const ptr = attrs orelse return;
+    h.mutex.lock();
+    defer h.mutex.unlock();
+    const arena = h.arena.allocator();
+    for (ptr[0..attrs_len]) |src| {
+        const key = rt.cStrOrEmpty(src.key);
+        if (key.len == 0) continue;
+        var walk: WalkState = .{ .remaining = 2 * o11y.pii.walk_budget };
+        const val = (captureRecordValue(arena, src.value, 0, &walk) catch continue) orelse continue;
+        recordSetLocked(h, key, val);
+    }
 }
 
 export fn o11y_record_set(rec: ?*RecordHandle, attr: c.LogAttr) void {
@@ -1234,22 +1266,49 @@ export fn o11y_record_set(rec: ?*RecordHandle, attr: c.LogAttr) void {
 
 export fn o11y_record_add(rec: ?*RecordHandle, key: ?[*:0]const u8, delta: i64) void {
     const h = rec orelse return;
-    h.rec.add(rt.cStrOrEmpty(key), delta);
+    const k = rt.cStrOrEmpty(key);
+    if (k.len == 0) return;
+    h.mutex.lock();
+    defer h.mutex.unlock();
+    if (recordFindIndexLocked(h, k)) |idx| {
+        const current: i64 = switch (h.entries.items[idx].value) {
+            .int => |v| v,
+            else => 0,
+        };
+        h.entries.items[idx].value = .{ .int = current +| delta };
+        return;
+    }
+    recordSetLocked(h, k, .{ .int = delta });
 }
 
 export fn o11y_record_max(rec: ?*RecordHandle, key: ?[*:0]const u8, value: f64) void {
     const h = rec orelse return;
     if (std.math.isNan(value)) return;
-    h.rec.max(rt.cStrOrEmpty(key), value);
+    const k = rt.cStrOrEmpty(key);
+    if (k.len == 0) return;
+    h.mutex.lock();
+    defer h.mutex.unlock();
+    if (recordFindIndexLocked(h, k)) |idx| {
+        switch (h.entries.items[idx].value) {
+            .double => |existing| {
+                if (existing >= value) return;
+            },
+            else => {},
+        }
+        h.entries.items[idx].value = .{ .double = value };
+        return;
+    }
+    recordSetLocked(h, k, .{ .double = value });
 }
 
 export fn o11y_record_set_error(rec: ?*RecordHandle, error_type: ?[*:0]const u8) void {
     const h = rec orelse return;
-    const pairs = [_]o11y.LogAttribute{
-        .{ .key = "error.type", .value = .{ .string = rt.cStrOpt(error_type) orelse "error" } },
-        .{ .key = o11y.spec.Outcome.key, .value = .{ .string = o11y.spec.Outcome.failure.asStr() } },
-    };
-    h.rec.setAttrs(@as([]const o11y.LogAttribute, &pairs));
+    h.mutex.lock();
+    defer h.mutex.unlock();
+    const err_text = rt.cStrOpt(error_type) orelse "error";
+    const err_copy = h.arena.allocator().dupe(u8, err_text) catch return;
+    recordSetLocked(h, "error.type", .{ .string = err_copy });
+    recordSetLocked(h, o11y.spec.Outcome.key, .{ .string = o11y.spec.Outcome.failure.asStr() });
 }
 
 export fn o11y_record_emit_event(
@@ -1263,11 +1322,20 @@ export fn o11y_record_emit_event(
     const sh = sdk orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const extra = convertLogAttrs(arena_state.allocator(), &sh.telemetry.policy, extra_attrs, extra_attrs_len) catch return;
+    const arena = arena_state.allocator();
+    const extra = convertLogAttrs(arena, &sh.telemetry.policy, extra_attrs, extra_attrs_len) catch return;
     const zctx = unwrapCtx(ctx);
     const name = rt.cStrOrEmpty(event_name);
     if (rec) |h| {
-        h.rec.emitEvent(zctx, sh.telemetry, name, @as([]const o11y.LogAttribute, extra));
+        const snap = blk: {
+            h.mutex.lock();
+            defer h.mutex.unlock();
+            break :blk recordEntriesToLogAttrs(arena, &sh.telemetry.policy, h.entries.items) catch return;
+        };
+        const combined = arena.alloc(o11y.LogAttribute, snap.len + extra.len) catch return;
+        @memcpy(combined[0..snap.len], snap);
+        @memcpy(combined[snap.len..], extra);
+        sh.telemetry.event(zctx, name, @as([]const o11y.LogAttribute, combined));
     } else {
         sh.telemetry.event(zctx, name, @as([]const o11y.LogAttribute, extra));
     }
@@ -1554,14 +1622,6 @@ export fn o11y_sanitize_endpoint(raw: ?[*]const u8, raw_len: usize, out: ?*?[*:0
     defer gpa.free(sanitized);
     dst.* = rt.allocCString(sanitized) orelse return .out_of_memory;
     return .ok;
-}
-
-fn piiKeyLessThan(keys: []const []const u8, a: usize, b: usize) bool {
-    return switch (std.mem.order(u8, keys[a], keys[b])) {
-        .lt => true,
-        .gt => false,
-        .eq => a < b,
-    };
 }
 
 fn logValueToPiiValue(arena: Allocator, v: c.LogValue, depth: usize, walk: *WalkState) (Allocator.Error || error{InvalidArgument})!o11y.pii.Value {

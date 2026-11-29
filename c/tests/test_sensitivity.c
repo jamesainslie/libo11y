@@ -12,6 +12,7 @@ static const char *APP_REGISTRY_YAML =
     "namespace: acme\n"
     "attributes:\n"
     "  acme.user.email: {type: string, sensitivity: pii, cardinality: unbounded}\n"
+    "  acme.a.b.c.email: {type: string, sensitivity: pii, cardinality: unbounded}\n"
     "  acme.api.token: {type: string, sensitivity: secret, cardinality: unbounded}\n"
     "  acme.user.role: {type: string, sensitivity: public, cardinality: enum, values: [admin, member]}\n";
 
@@ -459,6 +460,99 @@ static void test_out_params_zeroed_nested_bounds_and_violations_signal(void) {
 
     free(ip_log_vals);
     free(ip_strs);
+
+    /* Deeply nested 4-level dotted PII key (acme.a.b.c.email) must not overflow WalkState.ancestors. */
+    o11y_log_attr_t lvl_email[1] = { { .key = "email", .value = pii_deep16 } };
+    o11y_log_attr_t lvl_c[1] = { o11y_log_kv_map("c", lvl_email, 1) };
+    o11y_log_attr_t lvl_b[1] = { o11y_log_kv_map("b", lvl_c, 1) };
+    o11y_log_attr_t lvl_a[1] = { o11y_log_kv_map("a", lvl_b, 1) };
+    o11y_log_attr_t nested4_attrs[1] = { o11y_log_kv_map("acme", lvl_a, 1) };
+    o11y_test_reset(rec);
+    o11y_log_info(sdk, NULL, "pii-nested-4-level", nested4_attrs, 1);
+    const char *nested4_console = o11y_test_console_output(rec, NULL);
+    ASSERT_NOT_NULL(nested4_console);
+    ASSERT_STR_CONTAINS(nested4_console, tok16);
+
+    /* Record emit must match direct o11y_event and o11y_pii_hash_value for cyclic, wide-map, insertion-order, and scalar arrays. */
+    o11y_log_attr_t cyc_rec_map[2];
+    cyc_rec_map[0] = o11y_log_kv_str("a", "x");
+    cyc_rec_map[1] = (o11y_log_attr_t){ .key = "self", .value = o11y_log_val_map(cyc_rec_map, 2) };
+    o11y_log_value_t cyc_rec_val = o11y_log_val_map(cyc_rec_map, 2);
+    char tok_cyc_rec[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&cyc_rec_val, full_key, sizeof(full_key), NULL, tok_cyc_rec));
+
+    const size_t maps_n = 2100;
+    o11y_log_attr_t *map_elems = (o11y_log_attr_t *)calloc(maps_n, sizeof(o11y_log_attr_t));
+    o11y_log_value_t *map_arr = (o11y_log_value_t *)calloc(maps_n, sizeof(o11y_log_value_t));
+    ASSERT_NOT_NULL(map_elems);
+    ASSERT_NOT_NULL(map_arr);
+    for (size_t i = 0; i < maps_n; i++) {
+        map_elems[i] = o11y_log_kv_str("k", "v");
+        map_arr[i] = o11y_log_val_map(&map_elems[i], 1);
+    }
+    o11y_log_value_t maps_val = o11y_log_val_array(map_arr, maps_n);
+    char tok_maps[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&maps_val, full_key, sizeof(full_key), NULL, tok_maps));
+
+    /* Insertion-order test: { "z": [2046 ints], "a": "ok" } must visit "a" before "z" when hashed via Record. */
+    o11y_log_attr_t z_then_a[2] = {
+        { .key = "z", .value = o11y_log_val_array(huge_arr, 2046) },
+        o11y_log_kv_str("a", "ok"),
+    };
+    o11y_log_value_t z_then_a_val = o11y_log_val_map(z_then_a, 2);
+    char tok_za[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&z_then_a_val, full_key, sizeof(full_key), NULL, tok_za));
+
+    o11y_test_reset(rec);
+    o11y_log_attr_t direct_cyc[] = { { .key = "host.ip", .value = cyc_rec_val } };
+    o11y_event(sdk, NULL, "direct.cyc", direct_cyc, 1);
+    o11y_log_attr_t direct_maps[] = { { .key = "host.ip", .value = maps_val } };
+    o11y_event(sdk, NULL, "direct.maps", direct_maps, 1);
+    o11y_log_attr_t direct_za[] = { { .key = "host.ip", .value = z_then_a_val } };
+    o11y_event(sdk, NULL, "direct.za", direct_za, 1);
+
+    o11y_record_t *wrec = o11y_record_create();
+    ASSERT_NOT_NULL(wrec);
+    o11y_record_set(wrec, (o11y_log_attr_t){ .key = "host.ip", .value = cyc_rec_val });
+    o11y_record_set(wrec, (o11y_log_attr_t){ .key = "nonpii_huge", .value = o11y_log_val_array(huge_arr, 3000) });
+    o11y_record_set(wrec, (o11y_log_attr_t){ .key = "nonpii_cyc", .value = o11y_log_val_map(cyclic_map_entry, 1) });
+    o11y_record_emit_event(wrec, NULL, sdk, "record.cyc", NULL, 0);
+    o11y_record_set(wrec, (o11y_log_attr_t){ .key = "host.ip", .value = maps_val });
+    o11y_record_emit_event(wrec, NULL, sdk, "record.maps", NULL, 0);
+    o11y_record_set(wrec, (o11y_log_attr_t){ .key = "host.ip", .value = z_then_a_val });
+    o11y_record_emit_event(wrec, NULL, sdk, "record.za", NULL, 0);
+    o11y_record_destroy(wrec);
+
+    const o11y_test_log_t *ev_dcyc = o11y_test_find_event(rec, "direct.cyc");
+    const o11y_test_log_t *ev_rcyc = o11y_test_find_event(rec, "record.cyc");
+    ASSERT_NOT_NULL(ev_dcyc);
+    ASSERT_NOT_NULL(ev_rcyc);
+    ASSERT_EQ_STR(tok_cyc_rec, o11y_test_log_attr_str(ev_dcyc, "host.ip"));
+    ASSERT_EQ_STR(tok_cyc_rec, o11y_test_log_attr_str(ev_rcyc, "host.ip"));
+    ASSERT_FALSE(o11y_test_log_has_attr(ev_rcyc, "nonpii_cyc"));
+
+    const o11y_test_log_t *ev_dmaps = o11y_test_find_event(rec, "direct.maps");
+    const o11y_test_log_t *ev_rmaps = o11y_test_find_event(rec, "record.maps");
+    ASSERT_NOT_NULL(ev_dmaps);
+    ASSERT_NOT_NULL(ev_rmaps);
+    ASSERT_EQ_STR(tok_maps, o11y_test_log_attr_str(ev_dmaps, "host.ip"));
+    ASSERT_EQ_STR(tok_maps, o11y_test_log_attr_str(ev_rmaps, "host.ip"));
+
+    const o11y_test_log_t *ev_dza = o11y_test_find_event(rec, "direct.za");
+    const o11y_test_log_t *ev_rza = o11y_test_find_event(rec, "record.za");
+    ASSERT_NOT_NULL(ev_dza);
+    ASSERT_NOT_NULL(ev_rza);
+    ASSERT_EQ_STR(tok_za, o11y_test_log_attr_str(ev_dza, "host.ip"));
+    ASSERT_EQ_STR(tok_za, o11y_test_log_attr_str(ev_rza, "host.ip"));
+
+    const char *rec_console = o11y_test_console_output(rec, NULL);
+    ASSERT_NOT_NULL(rec_console);
+    ASSERT_STR_CONTAINS(rec_console, ",2999]");
+    ASSERT_TRUE(strstr(rec_console, ",null]") == NULL);
+    ASSERT_TRUE(strstr(rec_console, "nonpii_cyc") == NULL);
+
+    free(map_arr);
+    free(map_elems);
     free(huge_arr);
 
     o11y_test_destroy(rec);
