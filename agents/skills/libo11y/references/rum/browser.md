@@ -1,6 +1,6 @@
 # Browser RUM (`@libo11y/rum`)
 
-Real User Monitoring for web apps built on `@libo11y/web`. First ships in `ts/v0.3.0` (install from the `ts/v0.4.0` GitHub Release tarball until its first npm publish).
+Real User Monitoring for web apps built on `@libo11y/web`. First ships in `ts/v0.3.0` and published on npm at `0.4.0`.
 
 ## Install
 

@@ -75,10 +75,11 @@ Release milestones for the packages in the table above:
   It returns the same `Rum` handle interface as `@libo11y/rum`, allowing the
   React and Connect adapters to work without modification.
 
-`@libo11y/rum`, its adapters, `@libo11y/sourcemaps`, `@libo11y/rum-replay`,
-and `@libo11y/react-native` are not yet published to npm. Until their initial
-npm publish, install them from the tarballs attached to the `ts/v0.4.0` GitHub
-Release.
+All shipped browser, extension, replay, source-map, and React Native packages
+(`@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
+`@libo11y/rum-connect`, `@libo11y/sourcemaps`, `@libo11y/rum-replay`, and
+`@libo11y/react-native`) are published on npm at `0.4.0` and also attached as
+tarballs to the `ts/v0.4.0` GitHub Release.
 
 ## Data model
 

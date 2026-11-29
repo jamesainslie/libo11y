@@ -8,8 +8,6 @@ Upload JavaScript source maps at build time so `o11yrum-gateway` symbolicates mi
 npm install --save-dev @libo11y/sourcemaps
 ```
 
-Until its first npm publish, install from the `ts/v0.4.0` GitHub Release tarball (`libo11y-sourcemaps-0.4.0.tgz`).
-
 ## CLI upload in CI
 
 ```sh
