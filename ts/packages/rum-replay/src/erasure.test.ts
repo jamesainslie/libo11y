@@ -104,3 +104,20 @@ test("a pending start keeps the segment counter, and a revoke from pending remov
   await open.consent.revoke();
   assert.equal(storage.getItem(SEQUENCE_KEY), null);
 });
+
+test("in an extension content script, clear never touches the host page's storage", async () => {
+  const storage = createFakeStorage();
+  storage.setItem(SEQUENCE_KEY, COUNTER);
+  const removed: string[] = [];
+  const remove = storage.removeItem.bind(storage);
+  storage.removeItem = (key: string) => {
+    removed.push(key);
+    remove(key);
+  };
+  const r = rig(storage);
+  const replay = replayWith({ ...r.replay, contentScript: true });
+  await replay.clear?.();
+  await replayWith(() => ({ ...r.replay, contentScript: true })).clear?.();
+  assert.deepEqual(removed, [], "removeItem is never called on the host page's storage");
+  assert.equal(storage.getItem(SEQUENCE_KEY), COUNTER);
+});

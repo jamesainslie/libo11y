@@ -375,7 +375,7 @@ export interface RetentionBuffer {
     // (undocumented)
     close(): void;
     discard(match: (batch: OtlpBatch) => boolean): Promise<number>;
-    flush(delivery: Delivery_2, keep?: (batch: OtlpBatch) => boolean): Promise<number>;
+    flush(delivery: Delivery_2, keep?: (batch: OtlpBatch) => boolean, allowed?: () => boolean): Promise<number>;
     put(batch: OtlpBatch): Promise<void>;
     // (undocumented)
     size(): Promise<QueueSize>;

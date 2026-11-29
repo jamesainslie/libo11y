@@ -64,9 +64,16 @@ export interface PersistentQueue {
   /**
    * Leases up to limit entries whose notBefore and leaseUntil are both at or before now, oldest
    * enqueuedAt first, setting leaseUntil to now + leaseMillis in the same transaction. Expired
-   * entries (older than maxAgeMillis) are removed, never returned.
+   * entries (older than maxAgeMillis) are removed, never returned. When match is given, only the
+   * entries it accepts are leased, in the same transaction, and the rest are left as they were, so a
+   * second claimant can claim them meanwhile.
    */
-  claim(now: number, limit: number, leaseMillis: number): Promise<readonly QueueEntry[]>;
+  claim(
+    now: number,
+    limit: number,
+    leaseMillis: number,
+    match?: (entry: QueueEntry) => boolean,
+  ): Promise<readonly QueueEntry[]>;
   /** Records a failed attempt: attempts + 1, notBefore set, lease released. Unknown ids are ignored. */
   reschedule(id: string, notBefore: number): Promise<void>;
   /** Removes delivered or abandoned entries. Unknown ids are ignored. */

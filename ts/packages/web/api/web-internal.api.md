@@ -275,7 +275,7 @@ export function parseResourceAttributes(raw: string | undefined): Attributes;
 
 // @public
 export interface PersistentQueue {
-    claim(now: number, limit: number, leaseMillis: number): Promise<readonly QueueEntry[]>;
+    claim(now: number, limit: number, leaseMillis: number, match?: (entry: QueueEntry) => boolean): Promise<readonly QueueEntry[]>;
     clear(): Promise<void>;
     close(): void;
     readonly kind: "indexeddb" | "memory" | "storage";

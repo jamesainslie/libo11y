@@ -127,6 +127,11 @@ export function createUploader(o: UploaderOptions): Uploader {
 
   const attempt = async (item: Item, gen: number): Promise<void> => {
     if (gen !== generation) return;
+    // Checked on every attempt: a session that left the eligible set during a retry wait sends no more.
+    if (!o.allowed(item.sessionId)) {
+      finish(gen);
+      return;
+    }
     item.attempts++;
     const params = new URLSearchParams({
       service: o.service,

@@ -836,6 +836,45 @@ test("an event with a body goes out with that body, the event name and the sessi
   });
 });
 
+test("a retention flush whose first send outlives a revoke and a new grant sends nothing more from before the revoke", async () => {
+  const retentionQueue = createMemoryQueue({ ...RETENTION_QUEUE_DEFAULTS });
+  const h = harness({ retentionQueue });
+  open = await setupRumWith(
+    { ...OPTS, consent: { initial: "granted" }, rum: { sessionSampleRate: 0 } },
+    h.deps,
+  );
+  const before = open.rum.sessionId();
+  assert.ok(before);
+  const tracer = open.tracerProvider.getTracer("app");
+  tracer.startSpan("one").end();
+  await open.forceFlush();
+  tracer.startSpan("two").end();
+  await open.forceFlush();
+  assert.ok((await retentionQueue.size()).entries >= 2, "two batches wait in the retention buffer");
+  const send = h.transport.send.bind(h.transport);
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  let holding = false;
+  h.transport.send = async (req) => {
+    if (!holding) {
+      holding = true;
+      await held;
+    }
+    return send(req);
+  };
+  runtimeOf(open)?.session.retain("error");
+  await until(() => holding, "the first retention send");
+  const revoked = open.consent.revoke();
+  open.consent.grant();
+  await until(() => open?.rum.sessionId() !== undefined && open.rum.sessionId() !== before, "the new grant");
+  release();
+  await revoked;
+  await open.forceFlush();
+  await new Promise((r) => setTimeout(r, 20));
+  const fromBefore = h.transport.requests.filter((r) => r.body.includes(before));
+  assert.equal(fromBefore.length, 1, "only the send already in flight carries the revoked session");
+});
+
 test("an event with a body is buffered for an unkept session and sent once the session is kept", async () => {
   const retentionQueue = createMemoryQueue({ ...RETENTION_QUEUE_DEFAULTS });
   const h = harness({ retentionQueue });
@@ -1267,6 +1306,59 @@ test("a later page resuming a session keeps the document that session started un
   assert.equal(runtimeOf(open)?.settings().configVersion, "c1");
   assert.deepEqual(calls, ["start actions"]);
 });
+
+for (const configVersion of ["v-missing", undefined]) {
+  test(`a resumed session with configVersion ${configVersion} whose document is not cached ${configVersion === undefined ? "keeps the code settings" : "falls back to the newest document until its own arrives"}`, async () => {
+    const storage = createFakeStorage();
+    const now = Date.now();
+    storage.setItem(
+      SESSION_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        id: "s1",
+        startedAt: now,
+        lastActivityAt: now,
+        sampled: true,
+        ...(configVersion === undefined ? {} : { configVersion }),
+      }),
+    );
+    storage.setItem(
+      CONFIG_STORAGE_KEY,
+      JSON.stringify({ etag: '"v2"', body: { version: "v2", config: { collectors: { actions: false } } } }),
+    );
+    const calls: string[] = [];
+    const c = configFetch();
+    const h = harness({ storage, fetch: c.f });
+    open = await setupRumWith(
+      {
+        ...OPTS,
+        consent: { initial: "granted" },
+        rum: {
+          collectors: [recorder("actions", calls), recorder("errors", calls)],
+          remoteConfig: remoteConfig({ refreshMillis: 5 }),
+        },
+      },
+      h.deps,
+    );
+    const rt = runtimeOf(open);
+    assert.ok(rt);
+    assert.equal(open.rum.sessionId(), "s1");
+    await until(() => c.urls.length >= 1, "the first refresh");
+    if (configVersion === undefined) {
+      assert.equal(rt.settings().configVersion, undefined);
+      assert.deepEqual(calls, ["start actions", "start errors"], "the code settings apply");
+      return;
+    }
+    assert.equal(rt.settings().configVersion, "v2", "the newest document applies meanwhile");
+    assert.deepEqual(calls, ["start errors"], "the newest document keeps actions off");
+    assert.equal(rt.remoteDocument(), undefined, "the session's own document is still unknown");
+    c.respond(new Response(configBody(configVersion, { collectors: { errors: false } }), { status: 200 }));
+    await until(() => rt.settings().configVersion === configVersion, "the session's own document");
+    await until(() => calls.length === 3, "the collectors to follow it");
+    assert.deepEqual(calls, ["start errors", "stop errors", "start actions"]);
+    assert.equal(rt.remoteDocument()?.version, configVersion);
+  });
+}
 
 test("enabled false stops RUM at once and enabled true starts it again", async () => {
   const calls: string[] = [];
