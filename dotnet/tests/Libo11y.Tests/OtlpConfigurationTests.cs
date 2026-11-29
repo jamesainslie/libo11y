@@ -598,6 +598,45 @@ public sealed class OtlpConfigurationTests
         }
     }
 
+    [Fact]
+    public void OtlpTrace_ExportsOnlyClassifiedEventAndLinkAttributes()
+    {
+        using var receiver = new OtlpHttpReceiver();
+        const string service = "otlp-trace-policy";
+        using var telemetry = O11y.Init(OtlpOptions(service, TraceEnvironment(receiver.Endpoint)));
+        using var source = new ActivitySource(service);
+        var context = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+        var tags = new ActivityTagsCollection
+        {
+            ["http.request.header.authorization"] = "classified credential",
+            ["app.operation"] = "checkout",
+        };
+        using (var span = source.StartActivity("request", ActivityKind.Internal, parentContext: default,
+            links: [new ActivityLink(context, tags)]))
+        {
+            Assert.NotNull(span);
+            span.AddEvent(new ActivityEvent("request received", tags: tags));
+        }
+        Assert.True(telemetry.Shutdown().IsOk);
+
+        byte[] request = Assert.Single(receiver.TraceRequests).Body;
+        // ExportTraceServiceRequest.resource_spans -> ResourceSpans.scope_spans -> ScopeSpans.spans
+        var exported = Assert.Single(ReadMessages(request, 1)
+            .SelectMany(resource => ReadMessages(resource, 2))
+            .SelectMany(scope => ReadMessages(scope, 2)));
+        var spanEvent = Assert.Single(ReadMessages(exported, 11));
+        var link = Assert.Single(ReadMessages(exported, 13));
+        AssertAttribute(Assert.Single(ReadMessages(spanEvent, 3)));
+        AssertAttribute(Assert.Single(ReadMessages(link, 4)));
+
+        static void AssertAttribute(byte[] attribute)
+        {
+            Assert.Equal("app.operation", Encoding.UTF8.GetString(Assert.Single(ReadMessages(attribute, 1))));
+            var value = Assert.Single(ReadMessages(attribute, 2));
+            Assert.Equal("checkout", Encoding.UTF8.GetString(Assert.Single(ReadMessages(value, 1))));
+        }
+    }
+
     private static Dictionary<string, string> TraceEnvironment(string endpoint) => new()
     {
         ["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint,

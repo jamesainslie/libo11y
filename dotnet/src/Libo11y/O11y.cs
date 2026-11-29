@@ -301,7 +301,7 @@ public static class O11y
 
             if (options.SpanExporter is not null)
             {
-                tb.AddProcessor(new SimpleActivityExportProcessor(new PolicyActivityExporter(options.SpanExporter, policy)));
+                tb.AddProcessor(new SimpleActivityExportProcessor(options.SpanExporter));
             }
             else if (traceClient is not null)
             {
