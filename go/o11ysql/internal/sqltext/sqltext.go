@@ -501,10 +501,6 @@ func isFlatColumnList(toks []string, openIdx int, sqlite bool) bool {
 		if i >= len(toks) || !isName(toks[i], sqlite) {
 			return false
 		}
-		switch strings.ToUpper(toks[i]) {
-		case "SELECT", "WITH", "VALUES", "TABLE":
-			return false
-		}
 		i++
 		if i >= len(toks) {
 			return false
