@@ -40,8 +40,12 @@ import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
 import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
+import io.opentelemetry.sdk.metrics.InstrumentType;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.metrics.export.CollectionRegistration;
+import io.opentelemetry.sdk.metrics.export.MetricReader;
 import io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
@@ -76,6 +80,7 @@ import org.springframework.boot.micrometer.metrics.autoconfigure.MetricsAutoConf
 import org.springframework.boot.micrometer.observation.autoconfigure.ObservationAutoConfiguration;
 import org.springframework.boot.micrometer.tracing.autoconfigure.MicrometerTracingAutoConfiguration;
 import org.springframework.boot.micrometer.tracing.opentelemetry.autoconfigure.OpenTelemetryTracingAutoConfiguration;
+import org.springframework.boot.micrometer.tracing.opentelemetry.autoconfigure.SdkTracerProviderBuilderCustomizer;
 import org.springframework.boot.opentelemetry.autoconfigure.OpenTelemetrySdkAutoConfiguration;
 import org.springframework.boot.opentelemetry.autoconfigure.logging.OpenTelemetryLoggingAutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -1107,6 +1112,93 @@ class BootPipelineIntegrationTest {
                                     .equals(item.getBodyValue().asString())));
                     assertEquals("injected", telemetry.effectiveConfig().get("o11y.config.logs"));
                 });
+    }
+
+    @Test
+    void unusedMetricReaderShutsDownWithHostMeterProvider() {
+        AtomicInteger registrations = new AtomicInteger();
+        AtomicInteger shutdowns = new AtomicInteger();
+        bootRunner()
+                .withBean(
+                        SdkMeterProvider.class, () -> SdkMeterProvider.builder().build())
+                .withBean(MetricReader.class, () -> countingReader(registrations, shutdowns))
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    assertEquals(0, registrations.get());
+                });
+        assertEquals(1, shutdowns.get());
+    }
+
+    @Test
+    void hostMeterProviderClosesItsRegisteredReaderOnce() {
+        AtomicInteger registrations = new AtomicInteger();
+        AtomicInteger shutdowns = new AtomicInteger();
+        MetricReader reader = countingReader(registrations, shutdowns);
+        bootRunner()
+                .withBean(MetricReader.class, () -> reader)
+                .withBean(
+                        SdkMeterProvider.class,
+                        () -> SdkMeterProvider.builder()
+                                .registerMetricReader(reader)
+                                .build())
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    assertEquals(1, registrations.get());
+                });
+        assertEquals(1, shutdowns.get());
+    }
+
+    private static MetricReader countingReader(AtomicInteger registrations, AtomicInteger shutdowns) {
+        return new MetricReader() {
+            @Override
+            public void register(CollectionRegistration registration) {
+                registrations.incrementAndGet();
+            }
+
+            @Override
+            public AggregationTemporality getAggregationTemporality(InstrumentType instrumentType) {
+                return AggregationTemporality.CUMULATIVE;
+            }
+
+            @Override
+            public CompletableResultCode forceFlush() {
+                return CompletableResultCode.ofSuccess();
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                shutdowns.incrementAndGet();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+    }
+
+    @Test
+    void bootBatchSpanProcessorShutsDownItsExporterOnceOnFailedStartup() {
+        AtomicInteger shutdowns = new AtomicInteger();
+        bootRunner()
+                .withBean(SpanExporter.class, () -> new SpanExporter() {
+                    @Override
+                    public CompletableResultCode export(Collection<SpanData> spans) {
+                        return CompletableResultCode.ofSuccess();
+                    }
+
+                    @Override
+                    public CompletableResultCode flush() {
+                        return CompletableResultCode.ofSuccess();
+                    }
+
+                    @Override
+                    public CompletableResultCode shutdown() {
+                        shutdowns.incrementAndGet();
+                        return CompletableResultCode.ofSuccess();
+                    }
+                })
+                .withBean(SdkTracerProviderBuilderCustomizer.class, () -> builder -> {
+                    throw new IllegalStateException("tracer provider was not built");
+                })
+                .run(ctx -> assertNotNull(ctx.getStartupFailure()));
+        assertEquals(1, shutdowns.get());
     }
 
     @Test
