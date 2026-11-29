@@ -293,3 +293,82 @@ test("a holding log exporter sends view summaries at once and holds the rest of 
   await lp.shutdown();
   assert.equal(HELD_LOGS_MAX, 1000);
 });
+
+test("a direct export queued behind an export in flight is dropped when a revoke discards", async () => {
+  const { exporter, calls } = manualExporter();
+  const decisions: Record<string, SessionDecision> = { kept: "send" };
+  let recording = true;
+  const held = holdingSpanExporter(exporter, (id) => decisions[id ?? ""] ?? "drop", {
+    allowed: () => recording,
+  });
+  const results: ExportResult[] = [];
+  held.export([span("k1", "kept")], () => {});
+  held.export([span("k2", "kept")], (r) => results.push(r));
+  recording = false;
+  held.discard();
+  assert.deepEqual(results, [OK], "the queued export settles at once");
+  calls[0]?.done(OK);
+  assert.deepEqual(
+    calls.map((c) => c.names),
+    [["k1"]],
+    "the queued batch never reaches the inner exporter",
+  );
+  await held.shutdown();
+});
+
+test("exports and releases queued before a revoke never run after a grant follows it", async () => {
+  const { exporter, calls } = manualExporter();
+  const decisions: Record<string, SessionDecision> = { now: "buffer", kept: "send" };
+  let recording = true;
+  const held = holdingSpanExporter(exporter, (id) => decisions[id ?? ""] ?? "drop", {
+    allowed: () => recording,
+  });
+  const results: ExportResult[] = [];
+  held.export([span("n", "now")], () => {});
+  held.export([span("k1", "kept")], () => {});
+  held.export([span("k2", "kept")], (r) => results.push(r));
+  decisions.now = "send";
+  held.release();
+  recording = false;
+  held.discard();
+  recording = true;
+  calls[0]?.done(OK);
+  assert.deepEqual(
+    calls.map((c) => c.names),
+    [["k1"]],
+    "neither batch queued before the revoke is exported",
+  );
+  assert.deepEqual(results, [OK]);
+  await held.shutdown();
+});
+
+test("an export that timed out still blocks the next one until its callback runs", async () => {
+  const { exporter, calls, state } = manualExporter();
+  const decisions: Record<string, SessionDecision> = { kept: "send" };
+  const held = holdingSpanExporter(exporter, (id) => decisions[id ?? ""] ?? "drop", { timeoutMillis: 5 });
+  const first: ExportResult[] = [];
+  const second: ExportResult[] = [];
+  held.export([span("k1", "kept")], (r) => first.push(r));
+  held.export([span("k2", "kept")], (r) => second.push(r));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(first[0]?.code, ExportResultCode.FAILED, "the first export fails on its timeout");
+  assert.equal(calls.length, 1, "the second export does not start while the first is unanswered");
+  calls[0]?.done(OK);
+  held.export([span("k3", "kept")], () => {});
+  assert.equal(state.most, 1, "never two exports at once");
+  assert.equal(second.length, 1, "the queued export settles");
+  assert.deepEqual(calls.at(-1)?.names, ["k3"], "an export after the late callback runs");
+  calls.at(-1)?.done(OK);
+  await held.forceFlush?.();
+  await held.close();
+  assert.equal(state.most, 1);
+});
+
+test("forceFlush is not held up by an export whose callback never comes", async () => {
+  const { exporter } = manualExporter();
+  const held = holdingSpanExporter(exporter, () => "send", { timeoutMillis: 5 });
+  held.export([span("k1", "kept")], () => {});
+  held.export([span("k2", "kept")], () => {});
+  await held.forceFlush?.();
+  await held.close();
+});

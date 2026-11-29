@@ -163,4 +163,10 @@ export interface RumCollector {
   readonly name: CollectorName;
   /** Starts collecting. Returns the function that stops it. */
   start(runtime: RumRuntime): () => void;
+  /**
+   * Removes what the collector stored, in this page or an earlier one. RUM calls it whenever it
+   * erases its own storage (a denied start, a revoke), whether or not the collector ever started.
+   * Optional.
+   */
+  readonly clear?: () => void | Promise<void>;
 }

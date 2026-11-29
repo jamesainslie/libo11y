@@ -12,8 +12,11 @@
  * - 2xx is done. 429 and 503 retry after Retry-After (seconds or an HTTP date; default 5 s, at
  *   most 60 s), and a network error after 5 s, for at most MAX_ATTEMPTS attempts. Anything else
  *   drops the segment.
- * - The queue, the segment in flight included, holds at most maxQueue segments and maxQueueBytes
- *   of compressed bodies; past either bound the oldest segment not in flight is dropped.
+ * - The queue holds at most maxQueue segments in all: those waiting for compression, the one
+ *   compressing, the compressed ones and the one in flight. Past it the oldest segment not in flight
+ *   is dropped, and a new segment is dropped when every place is taken by one compressing or in
+ *   flight. The compressed bodies, the one in flight included, take at most maxQueueBytes; past it
+ *   the oldest compressed segment not in flight is dropped.
  */
 
 /** The keepalive quota is 64 KiB for every keepalive request of a page; this leaves room for the rest. */
@@ -44,7 +47,12 @@ export interface UploaderOptions {
   readonly service: string;
   readonly clientToken?: string;
   readonly fetch: typeof fetch;
-  readonly allocate: (sessionId: string) => Promise<number>;
+  /**
+   * Takes the next segment number of sessionId. proceed is checked once the number may be taken,
+   * which can be long after the call: false (a clear, a revoke, a session no longer kept) means no
+   * number is taken, and the promise rejects.
+   */
+  readonly allocate: (sessionId: string, proceed: () => boolean) => Promise<number>;
   /** Epoch milliseconds, for sent_at. */
   readonly now: () => number;
   /** Whether a segment of sessionId may go out now: consent granted and the session kept. */
@@ -94,9 +102,17 @@ export function createUploader(o: UploaderOptions): Uploader {
   /** Bounded pre-compression FIFO queue, drained one segment at a time to preserve order. */
   let uncompressed: QueuedEnvelope[] = [];
   let compressing = false;
+  /** The generation of the envelope being compressed now; one from before a clear counts for nothing. */
+  let squeezing: number | undefined;
   let last: { readonly sessionId: string; readonly segment: number } | undefined;
 
-  /** Drops the oldest segments not in flight past either bound. */
+  /** Every segment held: waiting, compressing, compressed and in flight. */
+  const held = (): number =>
+    uncompressed.length +
+    (squeezing === generation ? 1 : 0) +
+    pending.length +
+    (active === undefined ? 0 : 1);
+  /** Drops the oldest compressed segments not in flight past either bound. */
   const bound = (): void => {
     const total = (): number => pending.length + (active === undefined ? 0 : 1);
     const bytes = (): number => pending.reduce((n, i) => n + i.body.byteLength, active?.body.byteLength ?? 0);
@@ -166,7 +182,7 @@ export function createUploader(o: UploaderOptions): Uploader {
     }
     active = item;
     const gen = generation;
-    o.allocate(item.sessionId).then(
+    o.allocate(item.sessionId, () => gen === generation && o.allowed(item.sessionId)).then(
       (segment) => {
         if (gen !== generation) return;
         item.segment = segment;
@@ -185,10 +201,13 @@ export function createUploader(o: UploaderOptions): Uploader {
         const next = uncompressed.shift();
         if (next === undefined || next.gen !== generation) continue;
         let body: Uint8Array;
+        squeezing = next.gen;
         try {
           body = await gzipJson(next.envelope);
         } catch {
           continue;
+        } finally {
+          squeezing = undefined;
         }
         if (next.gen !== generation) continue;
         pending.push({ sessionId: next.sessionId, body, attempts: 0 });
@@ -203,7 +222,12 @@ export function createUploader(o: UploaderOptions): Uploader {
   return {
     enqueue(sessionId, envelope) {
       if (o.maxQueue <= 0 || o.maxQueueBytes <= 0) return;
-      while (uncompressed.length >= o.maxQueue) uncompressed.shift();
+      while (held() >= o.maxQueue) {
+        if (pending.length > 0) pending.shift();
+        else if (uncompressed.length > 0) uncompressed.shift();
+        // Every place is taken by a segment compressing or in flight.
+        else return;
+      }
       uncompressed.push({ sessionId, envelope, gen: generation });
       void drainCompression();
     },

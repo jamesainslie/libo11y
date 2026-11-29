@@ -2436,3 +2436,104 @@ test("setupRum refuses a gRPC trace protocol for OTLP traces even without a trac
     (e: unknown) => e instanceof O11yError && e.code === "UNSUPPORTED_PROTOCOL",
   );
 });
+
+test("every summary of a view carries the config version of the session it opened in", async () => {
+  let now = 1_000_000;
+  const c = configFetch(new Response(configBody("v2", {}), { status: 200 }));
+  const h = harness({ now: () => now, fetch: c.f });
+  h.storage.setItem(
+    CONFIG_STORAGE_KEY,
+    JSON.stringify({ etag: '"v1"', body: { version: "v1", config: {} } }),
+  );
+  open = await setupRumWith(
+    { ...OPTS, consent: { initial: "granted" }, rum: { sessionSampleRate: 1, remoteConfig: remoteConfig() } },
+    h.deps,
+  );
+  const rt = runtimeOf(open);
+  assert.ok(rt);
+  assert.equal(rt.settings().configVersion, "v1");
+  await until(() => c.urls.length === 1, "the config request");
+  await new Promise((r) => setTimeout(r, 10));
+  const first = rt.session.current()?.id;
+  const view = rt.views.current();
+  assert.ok(view);
+  now += IDLE;
+  rt.session.touch();
+  assert.notEqual(rt.session.current()?.id, first, "the session rotated");
+  assert.equal(rt.settings().configVersion, "v2", "the new session runs under v2");
+  // A vital that arrives late for the view of the first session.
+  rt.summary.vital(view.id, "cls", 0.1);
+  h.document.hide();
+  await new Promise((r) => setTimeout(r, 0));
+  await open.forceFlush();
+  const summaries = logRecords(h.transport).filter((r) => r["event.name"] === "o11y.rum.view.summary");
+  const ofFirst = summaries.filter((r) => r["o11y.rum.view.id"] === view.id);
+  assert.deepEqual(
+    ofFirst.map((r) => [r["o11y.rum.summary.seq"], r["session.id"], r["o11y.rum.config.version"]]),
+    [
+      [0, first, "v1"],
+      [1, first, "v1"],
+    ],
+  );
+  assert.equal(ofFirst[1]?.["o11y.rum.summary.cls.value"], 0.1);
+  const ofSecond = summaries.filter((r) => r["o11y.rum.view.id"] !== view.id);
+  assert.ok(ofSecond.length > 0);
+  assert.ok(ofSecond.every((r) => r["o11y.rum.config.version"] === "v2"));
+});
+
+/** A collector that stores something of its own and counts the calls to clear it. */
+function storing(fail = false) {
+  const calls = { clear: 0 };
+  return {
+    calls,
+    collector: {
+      name: "replay" as const,
+      start: () => () => {},
+      clear: () => {
+        calls.clear++;
+        if (fail) throw new Error("clear failed");
+      },
+    },
+  };
+}
+
+test("erasure asks every collector to remove what it stored: a denied start, a revoke from pending and OTEL_SDK_DISABLED", async () => {
+  for (const [what, options, revoke] of [
+    ["a denied start", { consent: { initial: "denied" } }, false],
+    ["a revoke from pending", {}, true],
+    [
+      "a denied start with OTEL_SDK_DISABLED",
+      { consent: { initial: "denied" }, env: { OTEL_SDK_DISABLED: "true" } },
+      false,
+    ],
+  ] as const) {
+    const h = harness();
+    const s = storing();
+    open = await setupRumWith({ ...OPTS, ...options, rum: { collectors: [s.collector] } }, h.deps);
+    if (revoke) {
+      assert.equal(s.calls.clear, 0, `${what}: a pending start removes nothing`);
+      await open.consent.revoke();
+    }
+    assert.equal(s.calls.clear, 1, what);
+    await open.shutdown();
+    open = undefined;
+  }
+});
+
+test("a collector whose clear throws does not keep the session and configuration from being removed", async () => {
+  const h = harness();
+  h.storage.setItem(CONFIG_STORAGE_KEY, JSON.stringify({ body: { version: "old", config: {} } }));
+  const failing = storing(true);
+  const other = storing();
+  open = await setupRumWith(
+    {
+      ...OPTS,
+      consent: { initial: "denied" },
+      rum: { collectors: [failing.collector, { ...other.collector, name: "errors" }] },
+    },
+    h.deps,
+  );
+  assert.equal(failing.calls.clear, 1);
+  assert.equal(other.calls.clear, 1, "the next collector still clears");
+  assert.equal(h.storage.items.has(CONFIG_STORAGE_KEY), false);
+});

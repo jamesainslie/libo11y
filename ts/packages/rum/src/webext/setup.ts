@@ -108,12 +108,14 @@ export function contentBinding(content: ContentDeps, install: boolean): WebRumBi
           const platform = content.webPlatform(po);
           return {
             ...platform,
-            // Logs are routed by session; app metrics export with delta temporality for the gateway.
+            // Logs are routed by session; app metrics export with delta temporality for the gateway,
+            // behind the consent boundary.
             buildExporters: (req) =>
               w.exporterSet(
                 createExporterSet(req, po.delivery, po.endpoints, {
                   ...(po.mode === undefined ? {} : { mode: po.mode }),
                   metricTemporality: "delta",
+                  gate: po.gate,
                 }),
               ),
           };
@@ -293,6 +295,8 @@ export async function setupRumWorkerWith(
           createExporterSet(req, po.delivery, po.endpoints, {
             ...(po.mode === undefined ? {} : { mode: po.mode }),
             metricTemporality: "delta",
+            // The consent boundary: nothing measured before a revoke is exported after it.
+            gate: po.gate,
           }),
       };
     },

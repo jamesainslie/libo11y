@@ -198,3 +198,44 @@ test("discard never rejects, even when the queue cannot open", async () => {
   assert.equal(await buffer.discard(() => true), 0);
   buffer.close();
 });
+
+test("a flush of one session never holds another session's batches while it sends", async () => {
+  const queue = await openQueue({ ...RETENTION_QUEUE_DEFAULTS, indexedDB: new IDBFactory() });
+  const a = createRetentionBuffer({ open: async () => queue });
+  const b = createRetentionBuffer({ open: async () => queue });
+  await a.put({ signal: "logs", body: "A-1" });
+  await b.put({ signal: "logs", body: "B-1" });
+  const of = (s: string) => (batch: { body: string }) => batch.body.startsWith(`${s}-`);
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  let sending = false;
+  const da = recordingDelivery();
+  const flushingA = a.flush(
+    {
+      ...da,
+      async deliver(batch) {
+        sending = true;
+        await held;
+        return da.deliver(batch);
+      },
+    },
+    of("A"),
+  );
+  while (!sending) await new Promise((r) => setTimeout(r, 1));
+  const db = recordingDelivery();
+  assert.equal(await b.flush(db, of("B")), 1, "B's batch is sent while A's send is in flight");
+  assert.deepEqual(
+    db.sent.map((s) => s.body),
+    ["B-1"],
+  );
+  assert.equal((await queue.size()).entries, 1, "B's batch was removed");
+  release();
+  assert.equal(await flushingA, 1);
+  assert.deepEqual(
+    da.sent.map((s) => s.body),
+    ["A-1"],
+  );
+  assert.equal((await queue.size()).entries, 0);
+  a.close();
+  b.close();
+});
