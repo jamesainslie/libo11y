@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Telemetry.loggerProvider()` returns a no-op provider when telemetry is disabled, including attach mode with a host-supplied SDK logger provider.
+- The app registry parser validates a second document's YAML version directive after an implicit document end.
+- The Maven Central publisher reads zero-padded polling intervals as decimal seconds.
 - `Redact` inspects runtime field values (including compiler-generated non-static synthetic capture fields `this$0` and `val$...`) on application objects, enums, and custom `Map`/`Iterable` subclasses without over-redacting clean third-party maps, closing one-hop custom container and anonymous/inner class capture leaks across `Redact.scrub`, `O11yRecord.recordError`, and `O11yLogbackAppender`.
 - `StructuredLogger` and `Redact.scrubBounded` preserve canonical `"truncated"` tail slots and UTF-8 sorted map keys on oversized hashed PII arrays and maps so tokens match standalone `PiiTokenizer.token`, and `PiiTokenizer` stops dereferencing `Value` array and key-value list members once the walk budget is spent.
 - `ShutdownReport.toException()`, `ShutdownReport.toString()`, `Telemetry.close()`, `Signals`, and `O11yAutoConfiguration`'s shutdown warning scrub protected shutdown error messages through `Redact.scrub` and evaluate error summaries inside the deadline-bounded diagnostic writer, so protected throwables never leak cleartext and blocking or throwing `getMessage()` implementations cannot break or stall shutdown.

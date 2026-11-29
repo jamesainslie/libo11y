@@ -307,6 +307,17 @@ if expect_status "$name" 0; then
 	fi
 fi
 
+name="uses a zero-padded poll interval as a decimal"
+new_state paddedinterval
+echo 404 >"$state/exists-code"
+echo "id-7" >"$state/upload-body"
+echo '{"deploymentId":"id-7","deploymentState":"PUBLISHED"}' >"$state/status-bodies"
+run_script env MAVEN_CENTRAL_USERNAME=user MAVEN_CENTRAL_PASSWORD=secret-token \
+	JAVA_CENTRAL_POLL_SECONDS=08 "$script" v0.1.0 "$bundle"
+if expect_status "$name" 0 && expect_err "$name" "deployment id-7 is published"; then
+	echo "ok   $name"
+fi
+
 name="rejects zero or non-positive curl timeout overrides"
 new_state badtimeout
 echo 404 >"$state/exists-code"

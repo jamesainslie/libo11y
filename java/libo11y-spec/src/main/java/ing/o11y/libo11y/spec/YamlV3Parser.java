@@ -435,7 +435,6 @@ final class YamlV3Parser {
             if (!(first instanceof StreamStartEvent)) {
                 return new ParseResult(docs, null);
             }
-            int prevDocEndLine = -1;
             while (docs.size() < maxDocs) {
                 try {
                     if (parser.peekEvent() == null) {
@@ -448,11 +447,12 @@ final class YamlV3Parser {
                     if (!(ev instanceof DocumentStartEvent docStart)) {
                         throw new SyntaxException("unexpected YAML event " + ev);
                     }
-                    if (!docs.isEmpty()) {
-                        int endLineExclusive = docStart.getEndMark() != null
-                                ? docStart.getEndMark().getLine() + 1
-                                : rawLines.length;
-                        checkYamlDirectivesBetween(rawLines, prevDocEndLine + 1, endLineExclusive);
+                    if (!docs.isEmpty() && docStart.getStartMark() != null && docStart.getEndMark() != null) {
+                        // An implicit document end can share the next directive's start mark.
+                        checkYamlDirectivesBetween(
+                                rawLines,
+                                docStart.getStartMark().getLine(),
+                                docStart.getEndMark().getLine() + 1);
                     }
                     DumperOptions.Version version = docStart.getVersion();
                     if (version != null && (version.major() != 1 || version.minor() != 1)) {
@@ -467,9 +467,6 @@ final class YamlV3Parser {
                     Event end = parser.getEvent();
                     if (!(end instanceof DocumentEndEvent)) {
                         throw new SyntaxException("expected document end, got " + end);
-                    }
-                    if (end.getEndMark() != null) {
-                        prevDocEndLine = end.getEndMark().getLine();
                     }
                     docs.add(new Document(root, docStart.getExplicit(), aliases));
                 } catch (SyntaxException ex) {

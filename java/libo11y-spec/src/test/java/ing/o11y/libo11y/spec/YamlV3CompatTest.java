@@ -225,4 +225,12 @@ class YamlV3CompatTest {
                 () -> AppRegistryValidator.parse(validFirstValidSecondBrokenThird));
         assertEquals("second-document", thirdDocEx.kind());
     }
+
+    @Test
+    void secondDocumentYaml12DirectiveFailsAsSyntaxWithoutExplicitDocumentEnd() {
+        String yaml = "schema: orders\nnamespace: orders\n%YAML 1.2\n---\na: b\n";
+        AppRegistryValidator.AppRegistryParseException ex = assertThrows(
+                AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(yaml));
+        assertEquals("syntax", ex.kind());
+    }
 }

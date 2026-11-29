@@ -70,6 +70,7 @@ if [[ ! "$poll_seconds" =~ ^[0-9]+$ ]]; then
 	echo "java-central-publish: JAVA_CENTRAL_POLL_SECONDS must be a non-negative integer (got '$poll_seconds')" >&2
 	exit 2
 fi
+poll_seconds=$((10#$poll_seconds))
 require_positive_int "JAVA_CENTRAL_MAX_POLLS" "$max_polls"
 require_positive_int "JAVA_CENTRAL_CONNECT_TIMEOUT" "$connect_timeout"
 require_positive_int "JAVA_CENTRAL_REQUEST_TIMEOUT" "$request_timeout"
