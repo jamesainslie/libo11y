@@ -57,7 +57,9 @@ export type RumSignal =
       readonly key?: string;
     }
   /** An event the bootstrap buffered before RUM loaded, replayed once the collectors started. */
-  | { readonly type: "bootstrap"; readonly entry: BootstrapEntry };
+  | { readonly type: "bootstrap"; readonly entry: BootstrapEntry }
+  /** Remote configuration changed the current session's settings, as when its own document arrived. */
+  | { readonly type: "config" };
 
 /** A log record body: the semconv browser.web_vital event carries its fields in one. */
 export type EventBody = Readonly<Record<string, string | number>>;

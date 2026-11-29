@@ -10,7 +10,7 @@
  * in index.ts, passes the real dependencies from env.ts.
  */
 import { memoryStorage, openStorageQueue, type ReactNativeDeps } from "@libo11y/react-native/internal";
-import { CONFIG_STORAGE_KEY, setupRumCore } from "@libo11y/rum/core";
+import { CONFIG_PINNED_STORAGE_KEY, CONFIG_STORAGE_KEY, setupRumCore } from "@libo11y/rum/core";
 import { RUM_PLATFORM_VALUE_REACT_NATIVE } from "@libo11y/spec";
 import { createAppStart } from "./app-start.ts";
 import { reactNativeBinding, rumLifecycle } from "./binding.ts";
@@ -81,7 +81,7 @@ export async function setupRumReactNativeWith(
       prerendered: () => false,
       connection: () => undefined,
       ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
-      storage: () => preloadedStorage(storage, [CONFIG_STORAGE_KEY]),
+      storage: () => preloadedStorage(storage, [CONFIG_STORAGE_KEY, CONFIG_PINNED_STORAGE_KEY]),
       viewKind: "screen",
       // performance.now() counts from the device's boot on React Native, not from the app's start.
       initialViewStart: () => appStart.start,

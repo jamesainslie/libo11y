@@ -106,11 +106,14 @@ export function clampConfig<S extends RumSettings>(code: S, doc: RemoteConfigDoc
 // @public (undocumented)
 export type CollectorName = "views" | "actions" | "errors" | "vitals" | "resources" | "long_animation_frames" | "replay";
 
+// @public
+export const CONFIG_PINNED_STORAGE_KEY = "libo11y.rum.config.pinned";
+
 // @public (undocumented)
 export const CONFIG_STORAGE_KEY = "libo11y.rum.config";
 
 // @public
-export type ConfigCacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem"> & {
+export type ConfigCacheStorage = RemoteConfigStorage & {
     flush?(): Promise<void>;
 };
 
@@ -277,7 +280,7 @@ export interface RemoteConfigClientOptions {
     // (undocumented)
     readonly refreshMillis: number;
     // (undocumented)
-    readonly storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+    readonly storage?: RemoteConfigStorage | undefined;
     // (undocumented)
     readonly timers: RemoteConfigTimers;
     readonly url: string;
@@ -311,7 +314,7 @@ export interface RemoteConfigOpenOptions {
     // (undocumented)
     readonly fetch: typeof fetch;
     // (undocumented)
-    readonly storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+    readonly storage?: RemoteConfigStorage | undefined;
     // (undocumented)
     readonly timers: RemoteConfigTimers;
     readonly url: string;
@@ -325,6 +328,11 @@ export interface RemoteConfigOptions {
     readonly refreshMillis?: number;
     readonly url?: string;
 }
+
+// @public
+export type RemoteConfigStorage = Pick<Storage, "getItem" | "setItem" | "removeItem"> & {
+    updateItem?(key: string, fn: (current: string | null) => string): void;
+};
 
 // @public
 export interface RemoteConfigTimers {
@@ -386,7 +394,7 @@ export interface RetentionBufferOptions {
     readonly now?: () => number;
     // (undocumented)
     readonly open: () => Promise<PersistentQueue>;
-    readonly sendTimeoutMillis?: number;
+    readonly sendTimeoutMillis?: number | undefined;
 }
 
 // @public
@@ -618,6 +626,10 @@ export type RumSignal = {
 | {
     readonly type: "bootstrap";
     readonly entry: BootstrapEntry;
+}
+/** Remote configuration changed the current session's settings, as when its own document arrived. */
+| {
+    readonly type: "config";
 };
 
 // @public (undocumented)
@@ -635,7 +647,7 @@ export interface RumSpanProcessorOptions {
     readonly queryAllowList: () => ReadonlySet<string>;
     // (undocumented)
     readonly session: Pick<SessionManager, "current">;
-    readonly timeOrigin?: number;
+    readonly timeOrigin?: number | undefined;
     // (undocumented)
     readonly userId: () => string | undefined;
     // (undocumented)
@@ -920,7 +932,7 @@ export interface ViewTracker {
 
 // @public (undocumented)
 export interface ViewTrackerOptions {
-    readonly initialStart?: () => number;
+    readonly initialStart?: (() => number) | undefined;
     readonly location: () => string;
     readonly now: () => number;
     readonly prerendered: () => boolean;
@@ -930,10 +942,10 @@ export interface ViewTrackerOptions {
     readonly session: Pick<SessionManager, "current" | "subscribe">;
     // (undocumented)
     readonly summary: SummaryAccumulator;
-    readonly viewKind?: RUMViewKind;
+    readonly viewKind?: RUMViewKind | undefined;
     // (undocumented)
     readonly viewName: (url: URL) => string;
-    readonly window?: EventTarget;
+    readonly window?: EventTarget | undefined;
 }
 
 // @public (undocumented)

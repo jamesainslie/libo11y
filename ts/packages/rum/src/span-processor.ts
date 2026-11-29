@@ -47,7 +47,7 @@ export interface RumSpanProcessorOptions {
    * performance.timeOrigin, to read a span's end time on the now() clock. Without it the bus
    * reports now() alone.
    */
-  readonly timeOrigin?: number;
+  readonly timeOrigin?: number | undefined;
   /** Where spans that start while the session loads wait for it. */
   readonly pending?: Pick<PendingSpans, "isOpen" | "hold">;
 }

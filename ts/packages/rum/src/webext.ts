@@ -15,6 +15,7 @@ export type {
   RemoteConfigConnection,
   RemoteConfigDocument,
   RemoteConfigOpenOptions,
+  RemoteConfigStorage,
   RemoteConfigTimers,
   RequestStartHook,
   Rum,

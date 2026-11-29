@@ -27,6 +27,7 @@ export {
   resolveLimits,
 } from "./config/clamp.ts";
 export {
+  CONFIG_PINNED_STORAGE_KEY,
   CONFIG_STORAGE_KEY,
   createRemoteConfig,
   type RemoteConfig,
@@ -35,6 +36,7 @@ export {
   type RemoteConfigConnection,
   type RemoteConfigOpenOptions,
   type RemoteConfigOptions,
+  type RemoteConfigStorage,
   type RemoteConfigTimers,
 } from "./config/remote.ts";
 export type {
