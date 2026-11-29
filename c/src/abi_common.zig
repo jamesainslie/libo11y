@@ -464,36 +464,64 @@ pub fn durationFromTimeoutMs(timeout_ms: u64) Io.Duration {
     return .fromMilliseconds(@intCast(@min(timeout_ms, max_ms)));
 }
 
-fn percentDecodeTrimmed(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    if (std.mem.indexOfScalar(u8, text, '%') == null) {
-        return std.mem.trim(u8, text, " \t\r\n");
+fn isUnicodeSpace(cp: u21) bool {
+    return switch (cp) {
+        '\t', '\n', 0x0B, 0x0C, '\r', ' ', 0x0085, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
+        else => false,
+    };
+}
+
+/// Trims leading and trailing Unicode whitespace matching Go's `strings.TrimSpace`
+/// and `zig/src/resource.zig`.
+fn trimUnicodeSpace(s: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[start]) catch break;
+        if (start + n > s.len) break;
+        const cp = std.unicode.utf8Decode(s[start .. start + n]) catch break;
+        if (!isUnicodeSpace(cp)) break;
+        start += n;
     }
+    var end: usize = s.len;
+    while (end > start) {
+        var cp_start = end - 1;
+        while (cp_start > start and (s[cp_start] & 0xC0) == 0x80) : (cp_start -= 1) {}
+        const n = std.unicode.utf8ByteSequenceLength(s[cp_start]) catch break;
+        if (cp_start + n != end) break;
+        const cp = std.unicode.utf8Decode(s[cp_start..end]) catch break;
+        if (!isUnicodeSpace(cp)) break;
+        end = cp_start;
+    }
+    return s[start..end];
+}
+
+fn percentDecodeStrict(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    if (std.mem.indexOfScalar(u8, text, '%') == null) return text;
     var out = try arena.alloc(u8, text.len);
     var n: usize = 0;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
-        if (text[i] == '%' and i + 2 < text.len) {
-            const hi = std.fmt.charToDigit(text[i + 1], 16) catch null;
-            const lo = std.fmt.charToDigit(text[i + 2], 16) catch null;
-            if (hi != null and lo != null) {
-                out[n] = hi.? * 16 + lo.?;
-                n += 1;
-                i += 2;
-                continue;
-            }
+        if (text[i] == '%') {
+            if (i + 2 >= text.len) return null;
+            const hi = std.fmt.charToDigit(text[i + 1], 16) catch return null;
+            const lo = std.fmt.charToDigit(text[i + 2], 16) catch return null;
+            out[n] = hi * 16 + lo;
+            n += 1;
+            i += 2;
+            continue;
         }
         out[n] = text[i];
         n += 1;
     }
-    return std.mem.trim(u8, out[0..n], " \t\r\n");
+    return out[0..n];
 }
 
 /// Appends the process-wide `service.instance.id` shared across `libo11y` and
 /// `libo11ytest.a` when neither `OTEL_RESOURCE_ATTRIBUTES` nor explicit
 /// `resource_attributes` already supplies a non-blank `service.instance.id` or
-/// Kubernetes pod identity (`k8s.pod.uid` / `k8s.pod.name`). Whitespace-only
-/// `service.instance.id` values are treated as absent, matching Go's
-/// `go/resource.go`.
+/// Kubernetes pod identity (`k8s.pod.uid` / `k8s.pod.name`). Unicode
+/// whitespace-only `service.instance.id` values are treated as absent,
+/// matching `zig/src/resource.zig` and Go's `go/resource.go`.
 pub fn appendSharedProcessInstanceId(
     arena: Allocator,
     env: o11y.Env,
@@ -501,56 +529,48 @@ pub fn appendSharedProcessInstanceId(
     process_id: []const u8,
 ) Allocator.Error![]o11y.Attribute {
     var has_instance_id = false;
-    var had_blank_instance_id = false;
     var has_pod_uid = false;
     var has_pod_name = false;
 
     if (!env.isHermetic()) {
         if (env.get("OTEL_RESOURCE_ATTRIBUTES")) |raw_env| {
-            var it = std.mem.splitScalar(u8, raw_env, ',');
-            while (it.next()) |pair| {
-                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-                const key = std.mem.trim(u8, pair[0..eq], " \t\r\n");
-                if (key.len == 0) continue;
-                const val = try percentDecodeTrimmed(arena, std.mem.trim(u8, pair[eq + 1 ..], " \t\r\n"));
-                if (std.mem.eql(u8, key, "service.instance.id")) {
-                    has_instance_id = val.len > 0;
-                    had_blank_instance_id = val.len == 0;
-                } else if (std.mem.eql(u8, key, o11y.spec.attr.k8s_pod_uid)) {
-                    has_pod_uid = val.len > 0;
-                } else if (std.mem.eql(u8, key, o11y.spec.attr.k8s_pod_name)) {
-                    has_pod_name = val.len > 0;
+            const trimmed_all = trimUnicodeSpace(raw_env);
+            if (trimmed_all.len > 0) {
+                var it = std.mem.splitScalar(u8, trimmed_all, ',');
+                while (it.next()) |pair| {
+                    const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                    const key = trimUnicodeSpace(pair[0..eq]);
+                    if (key.len == 0) continue;
+                    const val_untrimmed = pair[eq + 1 ..];
+                    const val_trimmed = trimUnicodeSpace(val_untrimmed);
+                    const val = (try percentDecodeStrict(arena, val_trimmed)) orelse val_untrimmed;
+                    if (std.mem.eql(u8, key, "service.instance.id")) {
+                        has_instance_id = trimUnicodeSpace(val).len > 0;
+                    } else if (std.mem.eql(u8, key, o11y.spec.attr.k8s_pod_uid)) {
+                        has_pod_uid = val.len > 0;
+                    } else if (std.mem.eql(u8, key, o11y.spec.attr.k8s_pod_name)) {
+                        has_pod_name = val.len > 0;
+                    }
                 }
             }
         }
     }
 
     for (res_attrs) |kv| {
-        const trimmed_non_empty = switch (kv.value) {
-            .string => |s| std.mem.trim(u8, s, " \t\r\n").len > 0,
-            else => false,
+        const str_val: []const u8 = switch (kv.value) {
+            .string => |s| s,
+            else => "",
         };
         if (std.mem.eql(u8, kv.key, "service.instance.id")) {
-            has_instance_id = trimmed_non_empty;
-            had_blank_instance_id = !trimmed_non_empty;
+            has_instance_id = trimUnicodeSpace(str_val).len > 0;
         } else if (std.mem.eql(u8, kv.key, o11y.spec.attr.k8s_pod_uid)) {
-            has_pod_uid = trimmed_non_empty;
+            has_pod_uid = str_val.len > 0;
         } else if (std.mem.eql(u8, kv.key, o11y.spec.attr.k8s_pod_name)) {
-            has_pod_name = trimmed_non_empty;
+            has_pod_name = str_val.len > 0;
         }
     }
 
-    if (has_instance_id) return res_attrs;
-
-    if (has_pod_uid or has_pod_name) {
-        if (!had_blank_instance_id) return res_attrs;
-        // Clear whitespace-only service.instance.id so zig/src/resource.zig
-        // derives the Kubernetes pod UUIDv5 instead of keeping blank text.
-        var out = try std.ArrayList(o11y.Attribute).initCapacity(arena, res_attrs.len + 1);
-        out.appendSliceAssumeCapacity(res_attrs);
-        out.appendAssumeCapacity(o11y.kv("service.instance.id", ""));
-        return out.items;
-    }
+    if (has_instance_id or has_pod_uid or has_pod_name) return res_attrs;
 
     var out = try std.ArrayList(o11y.Attribute).initCapacity(arena, res_attrs.len + 1);
     out.appendSliceAssumeCapacity(res_attrs);
