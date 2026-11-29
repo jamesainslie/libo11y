@@ -70,12 +70,18 @@ fn global_tracer_records() -> bool {
 }
 
 fn assert_rejected_canary_isolates_blocking_and_panicking_processors() {
-    const BOUND: Duration = Duration::from_secs(10);
+    // Release the blocking gate after 4s and require setup() to return well
+    // before that, so an inline-teardown regression fails the time bound
+    // instead of hanging the test runner.
+    const GATE_DELAY: Duration = Duration::from_secs(4);
+    const DISCARD_BOUND: Duration = Duration::from_secs(3);
+    const WAIT_BOUND: Duration = Duration::from_secs(2);
 
     // A blocking span processor during a rejected startup canary must not
     // stall setup() or starve meter and log provider shutdown.
     let gate = Gate::default();
     let _release = Release(gate.clone());
+    gate.open_after(GATE_DELAY);
     let (metric_exp, log_exp) = (ShutdownCounter::default(), ShutdownCounter::default());
     let start = Instant::now();
     let err = hermetic("canary-blocking-proc")
@@ -87,17 +93,13 @@ fn assert_rejected_canary_isolates_blocking_and_panicking_processors() {
         .setup()
         .expect_err("canary rejected with blocking processor");
     assert!(matches!(err, Error::StartupCanary(_)), "{err}");
-    assert!(start.elapsed() < BOUND, "{:?}", start.elapsed());
-    assert_eq!(
-        metric_exp.count(),
-        1,
-        "meter shut down despite blocking span proc"
+    assert!(
+        start.elapsed() < DISCARD_BOUND,
+        "setup waited {:?}, expected < {DISCARD_BOUND:?}",
+        start.elapsed()
     );
-    assert_eq!(
-        log_exp.count(),
-        1,
-        "logger shut down despite blocking span proc"
-    );
+    metric_exp.wait_for(1, WAIT_BOUND, "meter shut down despite blocking span proc");
+    log_exp.wait_for(1, WAIT_BOUND, "logger shut down despite blocking span proc");
 
     // A panicking span processor during a rejected startup canary must not
     // suppress StartupCanary or prevent sibling signals from shutting down.
@@ -111,15 +113,11 @@ fn assert_rejected_canary_isolates_blocking_and_panicking_processors() {
         .setup()
         .expect_err("canary rejected with panicking processor");
     assert!(matches!(err, Error::StartupCanary(_)), "{err}");
-    assert_eq!(
-        metric_exp.count(),
+    metric_exp.wait_for(1, WAIT_BOUND, "meter shut down despite panicking span proc");
+    log_exp.wait_for(
         1,
-        "meter shut down despite panicking span proc"
-    );
-    assert_eq!(
-        log_exp.count(),
-        1,
-        "logger shut down despite panicking span proc"
+        WAIT_BOUND,
+        "logger shut down despite panicking span proc",
     );
 }
 
