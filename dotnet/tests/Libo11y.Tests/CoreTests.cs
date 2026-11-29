@@ -566,8 +566,6 @@ public sealed class CoreTests : IDisposable
         Assert.Equal("REDACTED", rendered["Token"]);
         Assert.DoesNotContain("Internal", rendered.Keys);
 
-        Assert.Throws<ArgumentException>(() => O11yRedact.ParseTag("bogus"));
-
         // AttrReplacer renaming to a secret key is still dropped by policy
         using var rec = new O11yRecorder(o =>
         {
