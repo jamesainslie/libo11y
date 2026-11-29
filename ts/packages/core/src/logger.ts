@@ -36,6 +36,7 @@ import {
   type SeverityNumber,
   trace,
 } from "@opentelemetry/api";
+import { MAX_DEPTH } from "./canonical.ts";
 import { type ConsoleSink, LEVEL_TEXT } from "./console-sink.ts";
 import { gateOpen } from "./gate.ts";
 import {
@@ -187,13 +188,11 @@ function seal(attrs: MutableAttrs, captured: boolean, eventName: string | undefi
   return out;
 }
 
-const MAX_GROUP_DEPTH = 16;
-
 /** The state of one record's walk over its attributes. */
 interface Walk {
   readonly report: Report;
-  /** The groups being walked, outermost first. */
-  readonly onPath: object[];
+  /** Normalized copies of the groups being walked. */
+  readonly onPath: Map<object, MutableAttrs>;
   /** The copy made of each array and plain object found inside an array. */
   copies: Map<object, unknown> | undefined;
 }
@@ -203,32 +202,34 @@ interface Walk {
 // read once, so the policy and the sinks see one reading. A cycle or a shared member keeps its
 // shape in the copy, so the policy bounds the copy exactly as it would the original. It throws
 // what reading or classifying a member throws, and the caller drops the attribute.
-function inert(value: unknown, walk: Walk): unknown {
+function inert(value: unknown, walk: Walk, depth = 0): unknown {
   if (typeof value !== "object" || value === null) return value;
   if (value instanceof Uint8Array || isError(value)) return value;
   const array = Array.isArray(value);
   if (!array && !isPlain(value)) return value;
   walk.copies ??= new Map();
-  const copied = walk.copies.get(value);
+  const copied = walk.onPath.get(value) ?? walk.copies.get(value);
   if (copied !== undefined) return copied;
+  if (depth > MAX_DEPTH) return array ? [] : {};
   // A copy maps to itself, so the replacer's pass does not copy what the first pass already did.
   const out: unknown[] | { [key: string]: unknown } = array ? [] : {};
   walk.copies.set(value, out);
   walk.copies.set(out, out);
   if (Array.isArray(out)) {
     const source = value as readonly unknown[];
-    for (let i = 0; i < source.length; i++) out.push(inert(source[i], walk));
+    for (let i = 0; i < source.length; i++) out.push(inert(source[i], walk, depth + 1));
   } else {
-    for (const k of Object.keys(value)) out[k] = inert((value as { [key: string]: unknown })[k], walk);
+    for (const k of Object.keys(value)) {
+      out[k] = inert((value as { [key: string]: unknown })[k], walk, depth + 1);
+    }
   }
   return out;
 }
 
 // normalize shapes attributes as slog does: an empty-keyed group is inlined into its parent, an
 // empty group is elided, and a leaf with an empty key or an undefined value is dropped. With a
-// replacer it also applies the replacer to every leaf, with the leaf's group path. Cycles and
-// groups past depth 16 are dropped, as the policy would drop them. It always runs, so a member of
-// an empty-keyed group reaches the policy on its parent's path.
+// replacer it also applies the replacer to every leaf within the group depth limit. Cycles and
+// boundary groups stay in the copy so the policy can classify their keys and hash them whole.
 //
 // It is also where the caller's values are read: each member once, into a fresh group. A member
 // that cannot be read or classified is dropped and reported. A replacer that fails throws
@@ -247,6 +248,7 @@ function normalize(
     walk.report(unreadable(path, "", err));
     return out;
   }
+  walk.onPath.set(group, out);
   for (const k of keys) {
     let v: LogValue;
     let nested: boolean;
@@ -254,17 +256,25 @@ function normalize(
       v = group[k];
       if (v === undefined) continue;
       nested = isGroup(v);
-      if (!nested) v = inert(v, walk) as LogValue;
+      if (!nested || walk.onPath.size > MAX_DEPTH) {
+        v = inert(v, walk) as LogValue;
+        if (nested) {
+          out[k] = v;
+          continue;
+        }
+      }
     } catch (err) {
       walk.report(unreadable(path, k, err));
       continue;
     }
     if (nested) {
       const inner = v as { readonly [key: string]: LogValue };
-      if (walk.onPath.includes(inner) || walk.onPath.length >= MAX_GROUP_DEPTH) continue;
-      walk.onPath.push(inner);
+      const ancestor = walk.onPath.get(inner);
+      if (ancestor !== undefined) {
+        out[k] = ancestor;
+        continue;
+      }
       const members = normalize(inner, replacer, k === "" ? path : [...path, k], walk);
-      walk.onPath.pop();
       if (Object.keys(members).length === 0) continue;
       if (k === "") Object.assign(out, members);
       else out[k] = members;
@@ -291,6 +301,7 @@ function normalize(
       walk.report(unreadable(path, key, err));
     }
   }
+  walk.onPath.delete(group);
   return out;
 }
 
@@ -457,7 +468,7 @@ export class LogPipeline {
       const { [EVENT_NAME_KEY]: _name, ...rest } = merged;
       merged = rest;
     }
-    const walk: Walk = { report: this.report, onPath: [], copies: undefined };
+    const walk: Walk = { report: this.report, onPath: new Map(), copies: undefined };
     const captured = opts.captured === true;
     let built: MutableAttrs = buildAttributes(
       normalize(merged, undefined, [], walk),
@@ -465,7 +476,10 @@ export class LogPipeline {
       this.policy,
       this.report,
     );
-    if (this.replacer !== undefined) built = normalize(built, this.replacer, [], walk);
+    if (this.replacer !== undefined) {
+      walk.copies = undefined;
+      built = normalize(built, this.replacer, [], walk);
+    }
     if (this.replacer !== undefined || captured || opts.eventName !== undefined) {
       built = seal(built, captured, opts.eventName);
     }

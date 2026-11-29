@@ -88,7 +88,8 @@ nothing leaves the device through it. The `fetch` and XHR instrumentation
 create spans and inject headers only while the recording gate is open.
 
 - `consent.grant()` moves to `granted` and returns the new state. It
-  returns `denied` when a respected privacy signal refuses it.
+  returns `denied` when a respected privacy signal refuses it. If a grant
+  was active, it starts the same cleanup as `consent.revoke()`.
 - `consent.revoke()` moves to `denied` before it returns. It then clears
   the IndexedDB queue and flushes the SDK buffers into the closed
   gate, where they are dropped. The queue is cleared whether the flush
@@ -121,10 +122,11 @@ later grant, because nothing was refused.
 
 ### Metrics after a revocation
 
-The SDK keeps the running total of every cumulative series and cannot
-reset it. So the metric collection that the revocation flush drains into
-the closed gate becomes the consent boundary, and every later export is
-measured from it. Nothing recorded before the revoke is exported after it.
+The SDK keeps the running total of every cumulative series. The
+revocation flush collects the totals that set the consent boundary. If
+the flush hits its deadline, the first collection to reach the boundary
+after regrant is dropped and sets the baseline. Later exports report
+measurements since that baseline.
 
 | Instrument                                  | Exported after the boundary                                  |
 | ------------------------------------------- | ------------------------------------------------------------ |

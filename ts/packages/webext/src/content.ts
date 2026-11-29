@@ -38,7 +38,7 @@ import {
 import { flushInBackground } from "@libo11y/web/portable";
 import { diag } from "@opentelemetry/api";
 import { type ChromeLike, getChrome } from "./chrome.ts";
-import { readStoredConsent, syncConsent } from "./consent-sync.ts";
+import { readConsentSnapshot, syncConsent } from "./consent-sync.ts";
 import { createTracedMessaging } from "./messaging.ts";
 import { createMessagingTransport } from "./messaging-transport.ts";
 import type { ContentScriptSetupOptions, ContentScriptTelemetry } from "./options.ts";
@@ -108,7 +108,7 @@ export function defaultContentDeps(): ContentDeps {
 
 /**
  * Builds and installs telemetry whose exporters forward to the worker. In order: the consent
- * controller from readStoredConsent (default "pending") and syncConsent; a memory queue; the
+ * controller from readConsentSnapshot (default "pending") and syncConsent; a memory queue; the
  * messaging transport; a delivery (mode "normal", always online, because messaging the worker
  * needs no network and the worker handles being offline); webPlatform with name "webext" and endpoints
  * set for all three signals to the marker "libo11y-webext:worker" (the batches never leave by
@@ -148,9 +148,9 @@ export async function setupContentScriptWith(
   if (chrome === undefined) {
     throw new Error("o11y: setupContentScript needs the extension API (chrome.runtime)");
   }
-  const stored = await readStoredConsent(chrome);
+  const { state: stored, revocation } = await readConsentSnapshot(chrome);
   const controller = deps.createConsentController(stored === undefined ? {} : { initial: stored });
-  const steps: (() => unknown)[] = [syncConsent(controller, chrome).stop];
+  const steps: (() => unknown)[] = [syncConsent(controller, chrome, revocation).stop];
   const queue = deps.createMemoryQueue({});
   steps.push(() => queue.close());
   const delivery = deps.createDelivery({

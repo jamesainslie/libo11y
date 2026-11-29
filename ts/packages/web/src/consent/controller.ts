@@ -90,29 +90,33 @@ export function createConsentController(opts: ConsentControllerOptions = {}): Co
     notify(stateListeners, state, "subscriber");
   };
 
+  const runRevoke = async (): Promise<void> => {
+    revoking++;
+    try {
+      move("denied");
+      for (const hook of [...hooks]) {
+        try {
+          await hook();
+        } catch (err) {
+          diag.error("libo11y: consent revoke hook failed", err);
+        }
+      }
+    } finally {
+      // A grant made while the hooks ran opens the gate now, unless another revocation still runs.
+      revoking--;
+      syncGate();
+    }
+  };
+
   const consent: Consent = {
     state: () => state,
     grant() {
-      move(denies() ? "denied" : "granted");
+      if (!denies()) move("granted");
+      else if (state === "granted") void runRevoke();
+      else move("denied");
       return state;
     },
-    async revoke() {
-      revoking++;
-      try {
-        move("denied");
-        for (const hook of [...hooks]) {
-          try {
-            await hook();
-          } catch (err) {
-            diag.error("libo11y: consent revoke hook failed", err);
-          }
-        }
-      } finally {
-        // A grant made while the hooks ran opens the gate now, unless another revocation still runs.
-        revoking--;
-        syncGate();
-      }
-    },
+    revoke: runRevoke,
     subscribe: (listener) => subscribeTo(stateListeners, listener),
   };
 

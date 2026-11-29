@@ -334,3 +334,17 @@ test("a PII mode the policy does not know fails closed", () => {
   assert.deepEqual(p.logAttributes({ "host.ip": "10.0.0.1", route: "/a" }), { route: "/a" });
   assert.deepEqual(p.metricAttributes({ "host.ip": "10.0.0.1", route: "/a" }), { route: "/a" });
 });
+
+test("each top-level composite gets its own node budget", () => {
+  const first = Object.fromEntries(Array.from({ length: 2048 }, (_, i) => [`key${i}`, i]));
+  const second = { ok: "yes" };
+  assert.deepEqual(hashing().logAttributes({ first, second }).second, second);
+});
+
+test("scalar elements in a mixed array spend no composite nodes", () => {
+  const scalars = Array.from({ length: 2048 }, (_, i) => i);
+  const policy = hashing();
+  assert.deepEqual(policy.logAttributes({ host: [...scalars, { keep: "yes", ip: "1.2.3.4" }] }), {
+    host: [...scalars, { keep: "yes", ip: policy.tokenOf("1.2.3.4") }],
+  });
+});

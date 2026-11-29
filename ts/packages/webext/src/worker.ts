@@ -1,7 +1,13 @@
 /**
  * setupWorker for a Manifest V3 service worker.
  */
-import { type Platform, type SignalReport, setupWith, type TelemetryOptions } from "@libo11y/core";
+import {
+  type Platform,
+  type RecordingGate,
+  type SignalReport,
+  setupWith,
+  type TelemetryOptions,
+} from "@libo11y/core";
 import type { BrowserExportOptions, HttpInstrumentationOptions } from "@libo11y/web";
 import {
   activeConsent,
@@ -28,7 +34,15 @@ import {
 } from "@libo11y/web/internal";
 import { diag } from "@opentelemetry/api";
 import { type ChromeLike, getChrome, type MessageSenderLike, type RuntimeMessageListener } from "./chrome.ts";
-import { CONSENT_STORAGE_KEY, type ConsentSync, readStoredConsent, syncConsent } from "./consent-sync.ts";
+import {
+  CONSENT_STORAGE_KEY,
+  type ConsentSync,
+  consentWriteListener,
+  QUEUE_REVOCATION_KEY,
+  readConsentSnapshot,
+  syncConsent,
+  writeRevocation,
+} from "./consent-sync.ts";
 import { createTracedMessaging, sendTracedTabMessage } from "./messaging.ts";
 import type { WorkerSetupOptions, WorkerTelemetry } from "./options.ts";
 import { type ExportReply, isExportMessage, isTracedMessage, PROTOCOL_VERSION } from "./protocol.ts";
@@ -72,7 +86,7 @@ export function defaultWorkerDeps(): WorkerDeps {
 /**
  * Builds and installs the worker's telemetry. Call it at the top level of the worker script on
  * every wake. In order: the consent controller with the stored state beating options.consent
- * (readStoredConsent) and syncConsent; openQueue (IndexedDB at the extension origin), releasing
+ * and syncConsent; openQueue (IndexedDB at the extension origin), releasing
  * every lease an earlier wake left (it is the queue's only user, so none of those sends is still in
  * flight); the HTTP
  * transport with sendBeacon undefined; a delivery with persistFirst true, mode always "normal" and a
@@ -134,13 +148,13 @@ function withManifestVersion(platform: Platform, version: string): Platform {
 /** What the export listener needs once the telemetry is up. */
 interface Accepting {
   readonly sdkDisabled: boolean;
-  readonly gate: ConsentController;
+  readonly gate: RecordingGate;
   readonly queue: PersistentQueue;
   readonly delivery: Delivery;
   readonly grantEpoch: () => number;
   readonly pendingAccepts: Set<Promise<ExportReply>>;
-  /** Applies the stored consent now, so a grant or revoke elsewhere counts before onChanged. */
-  readonly refreshConsent: () => Promise<void>;
+  readonly consentSync: ConsentSync;
+  readonly markQueue: (generation: number) => Promise<void>;
 }
 
 function refused(reason: string): ExportReply {
@@ -166,11 +180,12 @@ async function accept(message: unknown, target: Accepting | undefined): Promise<
   if (!isExportMessage(message)) return refused("malformed export message");
   const epoch = target.grantEpoch();
   const stillGranted = () => epoch === target.grantEpoch() && target.gate.recording();
-  await target.refreshConsent();
+  await target.consentSync.refresh();
   if (target.sdkDisabled) return ACCEPTED;
   if (!stillGranted()) return refused(CONSENT_CLOSED);
   // Register the write before starting it, and keep it pending until any rollback finishes.
   const pending = Promise.resolve().then(async () => {
+    await target.markQueue(await target.consentSync.revocation());
     if (!stillGranted()) return refused(CONSENT_CLOSED);
     const entry = await target.queue.put({ signal: message.signal, body: message.body });
     if (!stillGranted()) {
@@ -257,15 +272,17 @@ export async function setupWorkerWith(
   const ready = new Promise<Accepting | undefined>((resolve) => {
     settle = resolve;
   });
-  const onExport: RuntimeMessageListener = (message, sender, sendResponse) => {
-    if (!isExportFrame(message) || sender.id !== chrome.runtime.id) return undefined;
+  const acceptForwarded = options.acceptForwarded !== false;
+  const onConsentWrite = consentWriteListener(chrome);
+  const onMessage: RuntimeMessageListener = (message, sender, sendResponse) => {
+    if (onConsentWrite(message, sender, sendResponse)) return true;
+    if (!acceptForwarded || !isExportFrame(message) || sender.id !== chrome.runtime.id) return undefined;
     void ready.then((target) => answer(message, target, sendResponse));
     return true;
   };
-  const acceptForwarded = options.acceptForwarded !== false;
-  if (acceptForwarded) chrome.runtime.onMessage.addListener(onExport);
+  chrome.runtime.onMessage.addListener(onMessage);
   const removeExportListener = (): void => {
-    if (acceptForwarded) chrome.runtime.onMessage.removeListener(onExport);
+    chrome.runtime.onMessage.removeListener(onMessage);
   };
 
   // The application can add its traced listeners only once this resolves, after the browser has
@@ -312,44 +329,58 @@ export async function setupWorkerWith(
   let stopDelivery: (() => unknown) | undefined;
   let built: {
     controller: ConsentController;
+    deliveryGate: RecordingGate;
     queue: PersistentQueue;
     delivery: Delivery;
     endpoints: SignalEndpoints;
   };
   let core: Awaited<ReturnType<typeof setupWith>>;
-  let sync: ConsentSync | undefined;
+  const storage = chrome.storage?.local;
+  let storedRevocation: number;
+  let queueRevocation: number;
+  let queueUsable = true;
+  let persistentQueue = false;
+  const markQueue = async (generation: number): Promise<void> => {
+    // A memory fallback cannot attest to any IndexedDB batches left by an earlier wake.
+    if (!persistentQueue || generation <= queueRevocation) return;
+    await storage?.set({ [QUEUE_REVOCATION_KEY]: generation });
+    queueRevocation = Math.max(queueRevocation, generation);
+  };
   try {
-    const stored = await readStoredConsent(chrome);
+    const queue = await deps.openQueue(queueOptions(options));
+    persistentQueue = queue.kind !== "memory";
+    steps.push(() => queue.close());
+    // The worker is the only queue consumer. Leases left by an earlier wake have no active send.
+    await queue.releaseLeases();
+    const snapshot = await readConsentSnapshot(chrome);
+    const stored = snapshot.state;
+    storedRevocation = snapshot.revocation;
+    queueRevocation = snapshot.queueRevocation;
     const initial = stored ?? options.consent?.initial;
     const controller = deps.createConsentController({
       ...options.consent,
       ...(initial === undefined ? {} : { initial }),
     });
     const initialState = controller.consent.state();
-    if (stored === undefined && initialState !== "pending" && chrome.storage !== undefined) {
-      chrome.storage.local.set({ [CONSENT_STORAGE_KEY]: initialState }).catch((err: unknown) => {
-        diag.warn("o11y: storing the initial consent state", err);
-      });
-    }
-    sync = syncConsent(controller, chrome);
-    steps.push(sync.stop);
-
-    const queue = await deps.openQueue(queueOptions(options));
-    steps.push(() => queue.close());
-    // The worker is the only context that uses its queue, so a lease held now is one the browser
-    // cut off when it stopped an earlier wake mid-send. Released before the delivery exists, so no
-    // send of this wake is in flight yet, and the first drain sends those entries at once.
-    await queue.releaseLeases();
-    // A wake to a denied state (another context revoked while the worker was stopped, or a
-    // respected privacy signal refuses the stored grant) runs no revoke hook in this wake, so the
-    // earlier wake's batches are cleared here, before the delivery exists. A pending wake keeps them.
-    if (controller.consent.state() === "denied") {
+    if (stored === undefined && initialState !== "pending" && storage !== undefined) {
       try {
-        await queue.clear();
+        if (initialState === "denied") storedRevocation = await writeRevocation(storage, storedRevocation);
+        else await storage.set({ [CONSENT_STORAGE_KEY]: initialState });
       } catch (err) {
-        diag.warn("o11y: clearing the queue of a denied wake failed", err);
+        diag.warn("o11y: storing the initial consent state", err);
       }
     }
+
+    // A regrant can arrive before the worker wakes. Clear any queue from an earlier grant
+    // before delivery starts, even when the extension currently has consent.
+    if (controller.consent.state() === "denied" || storedRevocation > queueRevocation) {
+      await queue.clear(true);
+      await markQueue(storedRevocation);
+    }
+    const deliveryGate = {
+      recording: () => queueUsable && controller.recording(),
+      subscribe: controller.subscribe,
+    };
     const endpoints = deps.resolveEndpoints(options, hermetic);
     const t = options.transport ?? {};
     const transport = deps.createHttpTransport({
@@ -362,7 +393,7 @@ export async function setupWorkerWith(
     const delivery = deps.createDelivery({
       transport,
       queue,
-      gate: controller,
+      gate: deliveryGate,
       disabled: sdkDisabled,
       persistFirst: true,
       mode: () => "normal",
@@ -385,7 +416,7 @@ export async function setupWorkerWith(
     const platform = withManifestVersion(web, chrome.runtime.getManifest().version);
     const coreOptions: TelemetryOptions = { ...options, console: options.console ?? false };
     core = await setupWith(coreOptions, platform);
-    built = { controller, queue, delivery, endpoints };
+    built = { controller, deliveryGate, queue, delivery, endpoints };
   } catch (err) {
     removeExportListener();
     releaseHeld();
@@ -394,8 +425,10 @@ export async function setupWorkerWith(
     throw err;
   }
 
-  const { controller, queue, delivery, endpoints } = built;
+  const { controller, deliveryGate, queue, delivery, endpoints } = built;
   const telemetry = core;
+  const sync = syncConsent(controller, chrome, storedRevocation, true);
+  steps.push(sync.stop);
   let grantEpoch = 0;
   const pendingAccepts = new Set<Promise<ExportReply>>();
   const unregisterGate = controller.subscribe((open) => {
@@ -404,11 +437,16 @@ export async function setupWorkerWith(
   // The queue is emptied first, whatever the flush does: a flush waits for exports in flight, up to
   // its deadline, and a worker stopped in that time would otherwise keep the queue for a later grant.
   const unregisterRevoke = controller.onRevoke(async () => {
+    queueUsable = false;
+    const generation = sync.revocation();
     const accepted = Promise.allSettled(pendingAccepts);
-    const purged = Promise.allSettled([delivery.clear(), telemetry.forceFlush()]);
-    const [writes, outcomes] = await Promise.all([accepted, purged]);
-    // If a racing write or its removal failed, clear again after it has settled.
-    if (writes.some((result) => result.status === "rejected")) await delivery.clear();
+    const purge = async () => {
+      const [cleared, writes] = await Promise.all([delivery.clear(true).catch(() => false), accepted]);
+      if (cleared === false || writes.some((result) => result.status === "rejected")) await queue.clear(true);
+      await markQueue(await generation);
+      queueUsable = true;
+    };
+    const outcomes = await Promise.allSettled([purge(), telemetry.forceFlush()]);
     for (const outcome of outcomes) {
       if (outcome.status === "rejected") throw outcome.reason;
     }
@@ -449,6 +487,7 @@ export async function setupWorkerWith(
   };
 
   try {
+    await sync.refresh();
     setActiveConsent(controller.consent);
     if (options.fetch !== false) {
       const f = typeof options.fetch === "object" ? options.fetch : {};
@@ -471,12 +510,13 @@ export async function setupWorkerWith(
 
   settle({
     sdkDisabled,
-    gate: controller,
+    gate: deliveryGate,
     queue,
     delivery,
     grantEpoch: () => grantEpoch,
     pendingAccepts,
-    refreshConsent: sync?.refresh ?? (async () => {}),
+    consentSync: sync,
+    markQueue,
   });
   setTimeout(releaseHeld, 0);
   void delivery.drain();

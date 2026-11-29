@@ -445,7 +445,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
       return run;
     },
     drain,
-    async clear() {
+    async clear(requireSuccess) {
       grantEpoch++;
       clearing++;
       // A transport can ignore abort. Only old queue mutations can delay erasure or a new drain.
@@ -459,8 +459,9 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
       previous.abort();
       try {
         if (pendingWrites.size > 0) await Promise.allSettled(pendingWrites);
-        await queue?.clear();
+        await queue?.clear(requireSuccess);
       } catch (err) {
+        if (requireSuccess) throw err;
         diag.warn(`libo11y: clearing the retry queue failed: ${message(err)}`);
       } finally {
         clearing--;

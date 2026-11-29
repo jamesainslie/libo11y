@@ -7,7 +7,7 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from "@opentelemetry/sdk-logs";
 import { ConsoleSink } from "./console-sink.ts";
 import { emitEvent } from "./events.ts";
-import type { LogLevel } from "./log-values.ts";
+import type { LogLevel, LogValue } from "./log-values.ts";
 import { CoreLogger, forceEmit, isForced, LogPipeline, SEVERITY_NUMBER } from "./logger.ts";
 import { RedactingLogRecordProcessor } from "./logs-processor.ts";
 import type { AttrReplacer } from "./options.ts";
@@ -681,4 +681,30 @@ test("a thrown value that is not an Error is reported by its type, and a made-up
     'o11y: log attribute "c" cannot be read and is dropped: Error',
     'o11y: log attribute "d" cannot be read and is dropped: Error',
   ]);
+});
+
+test("classified groups keep canonical cycle and depth markers on both log sinks", () => {
+  const cyclic: Record<string, LogValue> = { a: 1 };
+  cyclic.self = cyclic;
+  const onlyCycle: Record<string, LogValue> = {};
+  onlyCycle.self = onlyCycle;
+  let deep: LogValue = { leaf: "private" };
+  for (let i = 0; i < 16; i++) deep = { next: deep };
+  let deepArray: LogValue = "private";
+  for (let i = 0; i < 10_000; i++) deepArray = [deepArray];
+
+  for (const attrs of [cyclic, onlyCycle, deep, deepArray]) {
+    const { logger, lines, exporter, policy, counts } = harness({ pii: "hash" });
+    logger.info("m", { "host.ip": attrs });
+    const token = policy.tokenOf(attrs);
+    assert.equal(JSON.parse(lines[0] ?? "{}")["host.ip"], token);
+    assert.deepEqual(exporter.getFinishedLogRecords()[0]?.attributes, { "host.ip": token });
+    assert.deepEqual(counts.seen, ["logs/pii_attribute", "logs/pii_attribute"]);
+  }
+
+  const { logger, lines, exporter, counts } = harness();
+  logger.info("m", { "http.request.header.authorization": onlyCycle, onlyCycle, deep, keep: true });
+  assert.deepEqual(lines, [`${PREFIX},"keep":true}`]);
+  assert.deepEqual(exporter.getFinishedLogRecords()[0]?.attributes, { keep: true });
+  assert.deepEqual(counts.seen, ["logs/secret_attribute", "logs/secret_attribute"]);
 });

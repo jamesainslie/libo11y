@@ -20,9 +20,9 @@ export function createFakeDelivery(options: DeliveryOptions, log: string[] = [])
     async drain() {
       log.push("drain");
     },
-    async clear() {
+    async clear(requireSuccess) {
       log.push("clear");
-      await options.queue?.clear();
+      await options.queue?.clear(requireSuccess);
     },
     async shutdown() {
       log.push("shutdown");
