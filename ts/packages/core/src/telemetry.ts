@@ -438,6 +438,7 @@ interface Parts {
   readonly loggerProvider: LoggerProvider | undefined;
   readonly propagator: TextMapPropagator;
   readonly exemplars: ExemplarStore;
+  readonly stopClearingExemplars: (() => void) | undefined;
   readonly summaryAttributes: LogAttributes;
   readonly effectiveConfig: string;
   readonly runtime: RuntimeMetrics | undefined;
@@ -610,13 +611,19 @@ class TelemetryHandle implements Telemetry {
     return this.shutdownPromise;
   }
 
-  private async runShutdown(timeoutMillis: number): Promise<SignalReport> {
-    try {
-      this.stopDeferredCanary?.();
-    } catch {
-      // Unsubscribing from the gate is best effort.
+  private unsubscribeFromGate(): void {
+    for (const unsubscribe of [this.stopDeferredCanary, this.parts.stopClearingExemplars]) {
+      try {
+        unsubscribe?.();
+      } catch {
+        // Unsubscribing from the gate is best effort.
+      }
     }
     this.stopDeferredCanary = undefined;
+  }
+
+  private async runShutdown(timeoutMillis: number): Promise<SignalReport> {
+    this.unsubscribeFromGate();
     try {
       this.parts.restoreConsole?.();
     } catch {
@@ -705,12 +712,7 @@ class TelemetryHandle implements Telemetry {
   }
 
   private async runAbandon(): Promise<void> {
-    try {
-      this.stopDeferredCanary?.();
-    } catch {
-      // Unsubscribing from the gate is best effort.
-    }
-    this.stopDeferredCanary = undefined;
+    this.unsubscribeFromGate();
     try {
       this.parts.restoreConsole?.();
     } catch {
@@ -1013,6 +1015,9 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
       watches,
       sayDropped,
       injected,
+      stopClearingExemplars: gate?.subscribe((recording) => {
+        if (!recording) exemplars.clear();
+      }),
     };
   } catch (err) {
     try {

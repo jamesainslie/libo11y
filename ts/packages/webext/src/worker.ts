@@ -164,11 +164,11 @@ function isExportFrame(m: unknown): boolean {
 async function accept(message: unknown, target: Accepting | undefined): Promise<ExportReply> {
   if (target === undefined) return refused("the worker's telemetry is not set up");
   if (!isExportMessage(message)) return refused("malformed export message");
-  await target.refreshConsent();
-  if (target.sdkDisabled) return ACCEPTED;
-  if (!target.gate.recording()) return refused(CONSENT_CLOSED);
   const epoch = target.grantEpoch();
   const stillGranted = () => epoch === target.grantEpoch() && target.gate.recording();
+  await target.refreshConsent();
+  if (target.sdkDisabled) return ACCEPTED;
+  if (!stillGranted()) return refused(CONSENT_CLOSED);
   // Register the write before starting it, and keep it pending until any rollback finishes.
   const pending = Promise.resolve().then(async () => {
     if (!stillGranted()) return refused(CONSENT_CLOSED);

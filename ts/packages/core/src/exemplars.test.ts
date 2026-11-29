@@ -164,6 +164,36 @@ test("always_on keeps every measurement and always_off keeps none", () => {
   assert.deepEqual(exemplarsOf(q), []);
 });
 
+test("clear discards buffered samples and frees space for new series", () => {
+  const s = store("always_on", 1);
+  const offer = (instrument: string, value: number) =>
+    s.offer({
+      scope: KEY,
+      instrument,
+      kind: "sum",
+      value,
+      attributes: {},
+      context: ROOT_CONTEXT,
+      time: at(value),
+    });
+  offer("before", 1);
+  s.clear();
+  offer("after", 2);
+
+  const metrics = s.attach(
+    rmOf(sumMetric("before", [{ attrs: {}, end: 5 }]), sumMetric("after", [{ attrs: {}, end: 5 }])),
+  );
+  const [before] = pointsOf(metrics, 0);
+  const [after] = pointsOf(metrics, 1);
+  assert.ok(before);
+  assert.ok(after);
+  assert.deepEqual(exemplarsOf(before), []);
+  assert.deepEqual(
+    exemplarsOf(after).map((e) => e.value),
+    [2],
+  );
+});
+
 test("a non-histogram point carries at most 4 exemplars", () => {
   const s = store();
   for (let i = 0; i < 50; i++) {
