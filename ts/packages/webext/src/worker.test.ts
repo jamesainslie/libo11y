@@ -18,6 +18,7 @@ import {
   QUEUE_REVOCATION_KEY,
   syncConsent,
 } from "./consent-sync.ts";
+import { createMessagingTransport } from "./messaging-transport.ts";
 import type { WorkerSetupOptions, WorkerTelemetry } from "./options.ts";
 import { createFakeExtension } from "./test-support/fake-chrome.ts";
 import { createFakeConsentController, type FakeConsentController } from "./test-support/fake-consent.ts";
@@ -969,6 +970,67 @@ test("a worker waking after revoke and regrant clears the prior grant's queue be
   } finally {
     await worker.shutdown();
   }
+});
+
+test("a worker refuses a frame held across revoke and regrant, including after a wake", async () => {
+  const queue = { ...seededQueue(), kind: "indexeddb" as const };
+  const r = rig({ stored: "granted", queue });
+  const { chrome } = r.content;
+  let held: unknown;
+  let answer: (reply: unknown) => void = () => {};
+  const transport = createMessagingTransport(
+    {
+      ...chrome,
+      runtime: {
+        ...chrome.runtime,
+        sendMessage: (message) => {
+          held = message;
+          return new Promise((resolve) => (answer = resolve));
+        },
+      },
+    },
+    undefined,
+    () => 0,
+  );
+  const sending = transport.send({ signal: "traces", body: "{}", mode: "normal" });
+
+  r.ext.stored.set(CONSENT_STORAGE_KEY, "denied");
+  r.ext.stored.set(CONSENT_REVOCATION_KEY, 1);
+  r.ext.stored.set(CONSENT_STORAGE_KEY, "granted");
+  await withWorker(r, BASE, async () => {
+    assert.equal(queue.entries.size, 0);
+    const reply = await chrome.runtime.sendMessage(held);
+    answer(reply);
+    assert.match((reply as { reason: string }).reason, /consent/);
+    assert.equal((reply as { ok: boolean }).ok, false);
+    assert.equal((await sending).kind, "fatal");
+    const unstamped = await chrome.runtime.sendMessage(exportMessage());
+    assert.equal((unstamped as { ok: boolean }).ok, false);
+    assert.equal(queue.entries.size, 0);
+    const current = await chrome.runtime.sendMessage({ ...exportMessage(), revocation: 1 });
+    assert.equal((current as { ok: boolean }).ok, true);
+    assert.equal(queue.entries.size, 1);
+  });
+});
+
+test("a worker refuses a batch when reading the stored consent fails", async () => {
+  const queue = createFakeQueue();
+  const r = rig({ stored: "granted", queue });
+  await withWorker(r, BASE, async () => {
+    await r.ext.settle();
+    const local = r.worker.chrome.storage?.local;
+    assert.ok(local);
+    const get = local.get;
+    r.ext.stored.set(CONSENT_STORAGE_KEY, "denied");
+    local.get = async () => {
+      local.get = get;
+      throw new Error("temporary storage error");
+    };
+
+    const reply = (await r.content.chrome.runtime.sendMessage(exportMessage())) as { ok: boolean };
+    assert.equal(reply.ok, false);
+    assert.equal(queue.entries.size, 0);
+  });
 });
 
 test("a worker cannot mark an older queue as cleared when durable erasure fails", async () => {

@@ -849,11 +849,7 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
     const metricReader = exporters.metricReader;
     const readers: IMetricReader[] = [];
     if (metricReader !== undefined) {
-      readers.push(
-        gate !== undefined && metricReader === options.metricReader
-          ? gatedMetricReader(metricReader, gate)
-          : metricReader,
-      );
+      readers.push(gate === undefined ? metricReader : gatedMetricReader(metricReader, gate));
     }
     const views = [...(options.views ?? []), ...bucketViews(options.histogramBuckets)];
     // sdk-metrics refuses a view with a name whose instrumentName is missing or a wildcard, so every

@@ -348,3 +348,12 @@ test("scalar elements in a mixed array spend no composite nodes", () => {
     host: [...scalars, { keep: "yes", ip: policy.tokenOf("1.2.3.4") }],
   });
 });
+
+test("composite array elements spend a node before visiting their members", () => {
+  const policy = SensitivityPolicy.create({ pii: "drop", registries: [] });
+  const groups = Array.from({ length: 800 }, (_, x) => ({ x }));
+  const kept = policy.logAttributes({ groups }).groups;
+  assert.ok(Array.isArray(kept));
+  assert.equal(kept.length, 682);
+  assert.deepEqual(kept, groups.slice(0, 682));
+});

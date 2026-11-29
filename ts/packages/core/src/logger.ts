@@ -191,10 +191,10 @@ function seal(attrs: MutableAttrs, captured: boolean, eventName: string | undefi
 /** The state of one record's walk over its attributes. */
 interface Walk {
   readonly report: Report;
-  /** Normalized copies of the groups being walked. */
-  readonly onPath: Map<object, MutableAttrs>;
-  /** The copy made of each array and plain object found inside an array. */
-  copies: Map<object, unknown> | undefined;
+  /** Copies of the groups and arrays on the current path. */
+  readonly onPath: Map<object, MutableAttrs | LogValue[]>;
+  /** Completed copies, kept at the shallowest depth visited so far. */
+  copies: Map<object, { value: MutableAttrs | LogValue[]; depth: number }> | undefined;
 }
 
 // inert returns value as data that nothing can make throw or change later. Scalars, bytes, errors
@@ -208,21 +208,28 @@ function inert(value: unknown, walk: Walk, depth = 0): unknown {
   const array = Array.isArray(value);
   if (!array && !isPlain(value)) return value;
   walk.copies ??= new Map();
-  const copied = walk.onPath.get(value) ?? walk.copies.get(value);
-  if (copied !== undefined) return copied;
+  const ancestor = walk.onPath.get(value);
+  if (ancestor !== undefined) return ancestor;
   if (depth > MAX_DEPTH) return array ? [] : {};
-  // A copy maps to itself, so the replacer's pass does not copy what the first pass already did.
-  const out: unknown[] | { [key: string]: unknown } = array ? [] : {};
-  walk.copies.set(value, out);
-  walk.copies.set(out, out);
-  if (Array.isArray(out)) {
-    const source = value as readonly unknown[];
-    for (let i = 0; i < source.length; i++) out.push(inert(source[i], walk, depth + 1));
-  } else {
-    for (const k of Object.keys(value)) {
-      out[k] = inert((value as { [key: string]: unknown })[k], walk, depth + 1);
+  const copied = walk.copies.get(value);
+  if (copied !== undefined && copied.depth <= depth) return copied.value;
+  const out: MutableAttrs | LogValue[] = array ? [] : {};
+  walk.onPath.set(value, out);
+  try {
+    if (Array.isArray(out)) {
+      const source = value as readonly unknown[];
+      for (let i = 0; i < source.length; i++) out.push(inert(source[i], walk, depth + 1) as LogValue);
+    } else {
+      for (const k of Object.keys(value)) {
+        out[k] = inert((value as { [key: string]: unknown })[k], walk, depth + 1) as LogValue;
+      }
     }
+  } finally {
+    walk.onPath.delete(value);
   }
+  walk.copies.set(value, { value: out, depth });
+  // The replacer can return the copy itself.
+  walk.copies.set(out, { value: out, depth: 0 });
   return out;
 }
 

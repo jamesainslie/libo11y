@@ -23,6 +23,7 @@ function errorText(err: unknown): string {
 export function createMessagingTransport(
   chrome: ChromeLike,
   timeoutMillis: number = DEFAULT_TIMEOUT_MILLIS,
+  revocation?: () => number,
 ): Transport {
   return {
     async send(req): Promise<SendResult> {
@@ -31,6 +32,7 @@ export function createMessagingTransport(
         type: "export",
         signal: req.signal,
         body: req.body,
+        ...(revocation === undefined ? {} : { revocation: revocation() }),
       };
       let timer: ReturnType<typeof setTimeout> | undefined;
       const expired = new Promise<typeof TIMEOUT>((resolve) => {

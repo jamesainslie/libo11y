@@ -20,12 +20,11 @@ interface ConsentSnapshot {
 }
 
 export async function readConsentSnapshot(chrome: ChromeLike): Promise<ConsentSnapshot> {
-  const items = await chrome.storage?.local
-    .get([CONSENT_STORAGE_KEY, CONSENT_REVOCATION_KEY, QUEUE_REVOCATION_KEY])
-    .catch((err: unknown) => {
-      diag.warn("o11y: reading the stored consent", err);
-      return undefined;
-    });
+  const items = await chrome.storage?.local.get([
+    CONSENT_STORAGE_KEY,
+    CONSENT_REVOCATION_KEY,
+    QUEUE_REVOCATION_KEY,
+  ]);
   const state = items?.[CONSENT_STORAGE_KEY];
   return {
     state: state === "pending" || state === "granted" || state === "denied" ? state : undefined,
@@ -69,8 +68,9 @@ export function consentWriteListener(chrome: ChromeLike): RuntimeMessageListener
 /** A running sync between a controller and storage. */
 export interface ConsentSync {
   readonly stop: () => void;
-  /** Resolves after the latest stored state and any revocation cleanup have been applied. */
-  readonly refresh: () => Promise<void>;
+  /** Reports whether the latest stored state and any revocation cleanup were applied. */
+  readonly refresh: () => Promise<boolean>;
+  readonly observedRevocation: () => number;
   /** The observed generation, including local revocation writes already queued. */
   readonly revocation: () => Promise<number>;
 }
@@ -82,12 +82,19 @@ export function syncConsent(
   worker = false,
 ): ConsentSync {
   const storage = chrome.storage;
-  if (storage === undefined) return { stop: () => {}, refresh: async () => {}, revocation: async () => 0 };
+  if (storage === undefined) {
+    return {
+      stop: () => {},
+      refresh: async () => true,
+      observedRevocation: () => 0,
+      revocation: async () => 0,
+    };
+  }
   const { consent } = controller;
   let stopped = false;
   let applying = false;
   let writing = Promise.resolve();
-  let refreshing = Promise.resolve();
+  let refreshing = Promise.resolve(true);
 
   const write = (state: ConsentState): Promise<void> => {
     writing = writing
@@ -108,12 +115,12 @@ export function syncConsent(
     return writing;
   };
 
-  const apply = async (): Promise<void> => {
+  const apply = async (): Promise<boolean> => {
     while (!stopped) {
       const pending = writing;
       await pending;
       const { state, revocation } = await readConsentSnapshot(chrome);
-      if (stopped) return;
+      if (stopped) break;
       if (pending !== writing) continue;
       if (revocation > seenRevocation || (state === "denied" && consent.state() !== state)) {
         seenRevocation = Math.max(seenRevocation, revocation);
@@ -130,14 +137,16 @@ export function syncConsent(
         applying = false;
         if (granted !== state) await write("denied");
       }
-      return;
+      return true;
     }
+    return false;
   };
 
-  const refresh = (): Promise<void> => {
+  const refresh = (): Promise<boolean> => {
     refreshing = refreshing.then(apply).catch((err: unknown) => {
       applying = false;
       diag.warn("o11y: applying the stored consent", err);
+      return false;
     });
     return refreshing;
   };
@@ -159,6 +168,7 @@ export function syncConsent(
       storage.onChanged.removeListener(onChanged);
     },
     refresh,
+    observedRevocation: () => seenRevocation,
     revocation: async () => {
       await writing;
       return seenRevocation;
