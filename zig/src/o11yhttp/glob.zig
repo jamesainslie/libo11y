@@ -46,7 +46,7 @@ pub fn pathMatch(pattern: []const u8, name: []const u8) MatchError!bool {
         if (sc.star) {
             var i: usize = 0;
             while (i < n.len and n[i] != '/') {
-                const step = utf8Step(n[i..]);
+                const step = decodeUtf8(n[i..]).len;
                 i += step;
                 if (try matchChunk(sc.chunk, n[i..])) |rest| {
                     if (p.len == 0 and rest.len > 0) continue;
@@ -140,7 +140,7 @@ fn matchChunk(chunk_in: []const u8, s_in: []const u8) MatchError!?[]const u8 {
             '?' => {
                 if (!failed) {
                     if (s[0] == '/') failed = true;
-                    const step = utf8Step(s);
+                    const step = decodeUtf8(s).len;
                     s = s[step..];
                 }
                 chunk = chunk[1..];
@@ -194,13 +194,6 @@ const DecodedCp = struct {
     len: usize,
 };
 
-fn utf8Step(s: []const u8) usize {
-    if (s.len == 0) return 0;
-    const n = std.unicode.utf8ByteSequenceLength(s[0]) catch return 1;
-    if (n > s.len) return 1;
-    return n;
-}
-
 fn decodeUtf8(s: []const u8) DecodedCp {
     if (s.len == 0) return .{ .cp = 0, .len = 0 };
     const n = std.unicode.utf8ByteSequenceLength(s[0]) catch return .{ .cp = 0xFFFD, .len = 1 };
@@ -230,6 +223,10 @@ test "pathMatch follows Go path.Match semantics" {
     try testing.expect(try pathMatch("/café", "/café"));
     try testing.expect(try pathMatch("/caf?", "/café"));
     try testing.expect(try pathMatch("/\\*lit", "/*lit"));
+    // Invalid UTF-8 lead byte before '/' consumes only 1 byte, never the '/'.
+    try testing.expect(!try pathMatch("/ignore/?", "/ignore/\xc2/"));
+    try testing.expect(try pathMatch("/ignore/?/", "/ignore/\xc2/"));
+    try testing.expect(!try pathMatch("/ignore/*a", "/ignore/\xc2/a"));
 
     try testing.expectError(error.BadPattern, pathMatch("[", "/a"));
     try testing.expectError(error.BadPattern, pathMatch("/a\\", "/a"));

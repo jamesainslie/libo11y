@@ -550,6 +550,32 @@ test("a resumed session with an unresolved or mismatched configVersion keeps rep
   stop();
 });
 
+test("a resumed session's own document arriving later starts the recorder once, and a newer one never restarts it", () => {
+  const w = world();
+  w.rt.setSessionState({ ...(w.rt.session.current() as SessionState), configVersion: "v1" });
+  w.rt.document = { version: "v2", replay: { enabled: true } };
+  const policies: Parameters<StartRecorder>[0][] = [];
+  const deps: ReplayDeps = {
+    ...w.deps,
+    loadRecorder: () => (p, e, err) => {
+      policies.push(p);
+      return w.start(p, e, err);
+    },
+  };
+  const stop = replayWith(deps).start(w.rt);
+  assert.equal(w.rec.starts, 0, "only v2 is known: replay stays off");
+  // A refresh delivers v1, the document the session started under.
+  w.rt.document = { version: "v1", replay: { enabled: true, mask: [".from-v1"] } };
+  w.rt.bus.publish({ type: "config" });
+  assert.equal(w.rec.starts, 1, "the recorder starts under v1");
+  assert.equal(policies[0]?.mask.at(-1), ".from-v1", "with v1's settings");
+  w.rt.document = { version: "v3", replay: { enabled: true, mask: [".from-v3"] } };
+  w.rt.bus.publish({ type: "config" });
+  assert.equal(w.rec.starts, 1, "a running recording is never restarted");
+  assert.equal(w.rec.stops, 0);
+  stop();
+});
+
 test("clear removes the segment counter even when replay never started", async () => {
   const w = world();
   w.storage.setItem(SEQUENCE_KEY, JSON.stringify({ sessions: [[SESSION, 3]] }));

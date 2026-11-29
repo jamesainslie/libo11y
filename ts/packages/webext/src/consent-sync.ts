@@ -1,109 +1,167 @@
 /**
- * One consent state for the whole extension, in chrome.storage.local.
+ * One consent state and revocation generation for the whole extension.
  */
 import type { ConsentController, ConsentState } from "@libo11y/web/internal";
 import { diag } from "@opentelemetry/api";
-import type { ChromeLike, StorageChangeLike } from "./chrome.ts";
+import type { ChromeLike, RuntimeMessageListener, StorageChangeLike } from "./chrome.ts";
 
-/** The chrome.storage.local key. */
 export const CONSENT_STORAGE_KEY = "libo11y.consent";
+export const CONSENT_REVOCATION_KEY = "libo11y.consent.revocation";
+export const QUEUE_REVOCATION_KEY = "libo11y.queue.revocation";
 
-function isConsentState(v: unknown): v is ConsentState {
-  return v === "pending" || v === "granted" || v === "denied";
+function generation(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
-/** The stored state, or undefined when none is stored, storage is unavailable or the value is malformed. */
-export async function readStoredConsent(chrome: ChromeLike): Promise<ConsentState | undefined> {
-  if (chrome.storage === undefined) return undefined;
-  try {
-    const items = await chrome.storage.local.get(CONSENT_STORAGE_KEY);
-    const value = items[CONSENT_STORAGE_KEY];
-    return isConsentState(value) ? value : undefined;
-  } catch (err) {
-    diag.warn("o11y: reading the stored consent", err);
-    return undefined;
-  }
+interface ConsentSnapshot {
+  readonly state: ConsentState | undefined;
+  readonly revocation: number;
+  readonly queueRevocation: number;
+}
+
+export async function readConsentSnapshot(chrome: ChromeLike): Promise<ConsentSnapshot> {
+  const items = await chrome.storage?.local
+    .get([CONSENT_STORAGE_KEY, CONSENT_REVOCATION_KEY, QUEUE_REVOCATION_KEY])
+    .catch((err: unknown) => {
+      diag.warn("o11y: reading the stored consent", err);
+      return undefined;
+    });
+  const state = items?.[CONSENT_STORAGE_KEY];
+  return {
+    state: state === "pending" || state === "granted" || state === "denied" ? state : undefined,
+    revocation: generation(items?.[CONSENT_REVOCATION_KEY]),
+    queueRevocation: generation(items?.[QUEUE_REVOCATION_KEY]),
+  };
+}
+
+type LocalStorage = NonNullable<ChromeLike["storage"]>["local"];
+let writeTail: Promise<unknown> = Promise.resolve();
+
+export function writeRevocation(storage: LocalStorage, seen: number): Promise<number> {
+  const write = writeTail.then(async () => {
+    const stored = await storage.get(CONSENT_REVOCATION_KEY);
+    const next = Math.max(seen, generation(stored[CONSENT_REVOCATION_KEY])) + 1;
+    await storage.set({ [CONSENT_STORAGE_KEY]: "denied", [CONSENT_REVOCATION_KEY]: next });
+    return next;
+  });
+  // A failed write must not prevent a later revocation from being stored.
+  writeTail = write.catch(() => {});
+  return write;
+}
+
+// The worker serializes the read-modify-write across tabs, whose content scripts run on
+// different origins. Its listener is active while setup is still opening the queue.
+export function consentWriteListener(chrome: ChromeLike): RuntimeMessageListener {
+  return (message, sender, reply) => {
+    const storage = chrome.storage?.local;
+    if (sender.id !== chrome.runtime.id || typeof message !== "object" || message === null || !storage) {
+      return undefined;
+    }
+    if (!Object.hasOwn(message, CONSENT_REVOCATION_KEY)) return undefined;
+    const seen = generation((message as Record<string, unknown>)[CONSENT_REVOCATION_KEY]);
+    void writeRevocation(storage, seen)
+      .then(reply, () => reply(undefined))
+      .catch((err: unknown) => diag.debug("o11y: answering a consent write", err));
+    return true;
+  };
 }
 
 /** A running sync between a controller and storage. */
 export interface ConsentSync {
-  /** Stops syncing both ways. Idempotent. */
   readonly stop: () => void;
-  /**
-   * Re-reads the stored state and applies it now, resolving once applied. For a decision that
-   * must not wait for storage.onChanged, such as accepting a batch just after a grant elsewhere.
-   */
+  /** Resolves after the latest stored state and any revocation cleanup have been applied. */
   readonly refresh: () => Promise<void>;
+  /** The observed generation, including local revocation writes already queued. */
+  readonly revocation: () => Promise<number>;
 }
 
-/**
- * Keeps controller and storage in step: every controller change is written, and a storage change
- * from another context is applied with grant() or revoke() when it differs (so a revoke anywhere
- * clears this context's queues). Returns the running sync.
- *
- * A storage change is a signal to re-read the stored state rather than a value to apply, because
- * storage operations run in order: the echo of an earlier write of this context can arrive after a
- * later change here, and the re-read then returns the later state. "pending" is never applied,
- * because consent has no way back to it. The stored state is also read once at the start, to
- * catch a change between readStoredConsent and this call.
- *
- * Privacy signals deny everywhere: when a stored "granted" cannot be applied because this
- * controller respects a privacy signal (DNT or GPC) that is set, "denied" is written back, and
- * every other context then revokes. So a grant in a content script, whose controller reads no
- * signals, is undone extension-wide when the worker's signals refuse it, as is a stored grant the
- * worker finds when it wakes.
- */
-export function syncConsent(controller: ConsentController, chrome: ChromeLike): ConsentSync {
+export function syncConsent(
+  controller: ConsentController,
+  chrome: ChromeLike,
+  seenRevocation = 0,
+  worker = false,
+): ConsentSync {
   const storage = chrome.storage;
-  if (storage === undefined) return { stop: () => {}, refresh: async () => {} };
+  if (storage === undefined) return { stop: () => {}, refresh: async () => {}, revocation: async () => 0 };
+  const { consent } = controller;
   let stopped = false;
   let applying = false;
+  let writing = Promise.resolve();
+  let refreshing = Promise.resolve();
 
-  const write = (state: ConsentState): void => {
-    storage.local.set({ [CONSENT_STORAGE_KEY]: state }).catch((err: unknown) => {
-      diag.warn("o11y: storing the consent state", err);
-    });
+  const write = (state: ConsentState): Promise<void> => {
+    writing = writing
+      .then(async () => {
+        if (state === "denied") {
+          // A standalone content setup can still persist consent without a libo11y worker.
+          const saved = worker
+            ? undefined
+            : await chrome.runtime
+                .sendMessage({ [CONSENT_REVOCATION_KEY]: seenRevocation })
+                .catch(() => undefined);
+          seenRevocation = generation(saved) || (await writeRevocation(storage.local, seenRevocation));
+        } else {
+          await storage.local.set({ [CONSENT_STORAGE_KEY]: state });
+        }
+      })
+      .catch((err: unknown) => diag.warn("o11y: storing the consent state", err));
+    return writing;
   };
-  const apply = (stored: ConsentState | undefined): void => {
-    if (stopped || stored === undefined || stored === "pending") return;
-    const consent = controller.consent;
-    if (stored === consent.state()) return;
-    applying = true;
-    try {
-      if (stored === "granted") consent.grant();
-      else void consent.revoke();
-    } finally {
-      applying = false;
+
+  const apply = async (): Promise<void> => {
+    while (!stopped) {
+      const pending = writing;
+      await pending;
+      const { state, revocation } = await readConsentSnapshot(chrome);
+      if (stopped) return;
+      if (pending !== writing) continue;
+      if (revocation > seenRevocation || (state === "denied" && consent.state() !== state)) {
+        seenRevocation = Math.max(seenRevocation, revocation);
+        applying = true;
+        const cleanup = consent.revoke();
+        applying = false;
+        await cleanup;
+        // The stored state can change during asynchronous cleanup.
+        continue;
+      }
+      if (state === "granted" && consent.state() !== state) {
+        applying = true;
+        const granted = consent.grant();
+        applying = false;
+        if (granted !== state) await write("denied");
+      }
+      return;
     }
-    // A respected privacy signal refused the grant: store the refusal, so every context denies.
-    if (stored === "granted" && consent.state() !== "granted") write(consent.state());
-  };
-  const refresh = (): Promise<void> =>
-    readStoredConsent(chrome)
-      .then(apply)
-      .catch((err: unknown) => {
-        diag.warn("o11y: applying the stored consent", err);
-      });
-  const reconcile = (): void => {
-    void refresh();
   };
 
-  const unsubscribe = controller.consent.subscribe((state) => {
-    if (stopped || applying) return;
-    write(state);
+  const refresh = (): Promise<void> => {
+    refreshing = refreshing.then(apply).catch((err: unknown) => {
+      applying = false;
+      diag.warn("o11y: applying the stored consent", err);
+    });
+    return refreshing;
+  };
+  const unsubscribe = consent.subscribe((state) => {
+    if (!stopped && !applying) void write(state);
   });
-  const onChanged = (changes: Record<string, StorageChangeLike>, areaName: string): void => {
-    if (areaName !== "local" || !Object.hasOwn(changes, CONSENT_STORAGE_KEY)) return;
-    reconcile();
+  const onChanged = (changes: Record<string, StorageChangeLike>, area: string): void => {
+    if (area === "local" && (CONSENT_STORAGE_KEY in changes || CONSENT_REVOCATION_KEY in changes)) {
+      void refresh();
+    }
   };
   storage.onChanged.addListener(onChanged);
-  reconcile();
+  void refresh();
 
-  const stop = (): void => {
-    if (stopped) return;
-    stopped = true;
-    unsubscribe();
-    storage.onChanged.removeListener(onChanged);
+  return {
+    stop() {
+      stopped = true;
+      unsubscribe();
+      storage.onChanged.removeListener(onChanged);
+    },
+    refresh,
+    revocation: async () => {
+      await writing;
+      return seenRevocation;
+    },
   };
-  return { stop, refresh };
 }

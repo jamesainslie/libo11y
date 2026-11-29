@@ -4,10 +4,12 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { exemplarsOf } from "@libo11y/core";
 import { exemplarStoreOf } from "@libo11y/core/testing";
 import { context, trace } from "@opentelemetry/api";
-import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
+import { ExportResultCode } from "@opentelemetry/core";
+import { InMemoryLogRecordExporter, type LogRecordExporter } from "@opentelemetry/sdk-logs";
 import {
   AggregationTemporality,
   InMemoryMetricExporter,
@@ -16,6 +18,7 @@ import {
   PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
+import { createConsentController } from "./consent/controller.ts";
 import type { Delivery, SendRequest, SendResult } from "./contracts/transport.ts";
 import type { WebSetupOptions, WebTelemetry } from "./options.ts";
 import { createTelemetry, defaultSetupDeps, type SetupDeps, setupWithDeps } from "./setup.ts";
@@ -35,6 +38,19 @@ const OPTIONS: WebSetupOptions = {
 
 interface Collector {
   readonly requests: SendRequest[];
+}
+
+function deferred() {
+  let resolve = () => {};
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+class PullReader extends MetricReader {
+  protected async onForceFlush(): Promise<void> {}
+  protected async onShutdown(): Promise<void> {}
 }
 
 function deps(collector: Collector): SetupDeps {
@@ -248,10 +264,6 @@ test("an injected metric reader can attach only exemplars sampled after revocati
 });
 
 test("an injected reader drops metrics from additional producers while denied", async () => {
-  class PullReader extends MetricReader {
-    protected async onForceFlush(): Promise<void> {}
-    protected async onShutdown(): Promise<void> {}
-  }
   const producer = new PullReader();
   const source = new MeterProvider({ readers: [producer] });
   source.getMeter("external").createCounter("external.counter").add(9);
@@ -536,5 +548,151 @@ test("exemplars sampled before the revoke are not exported after it", async () =
     assert.ok(traces.includes(postTrace), "the exemplar sampled after the grant is exported");
   } finally {
     await web.shutdown();
+  }
+});
+
+for (const shuttingDown of [false, true]) {
+  test(`a log queued behind a blocked export is dropped after regrant (${shuttingDown ? "shutdown" : "flush"})`, async () => {
+    const exported: unknown[] = [];
+    const started = deferred();
+    let release = () => {};
+    const logExporter: LogRecordExporter = {
+      export(records, done) {
+        exported.push(...records.map((record) => record.body));
+        if (exported.length === 1) {
+          release = () => done({ code: ExportResultCode.SUCCESS });
+          started.resolve();
+        } else done({ code: ExportResultCode.SUCCESS });
+      },
+      async forceFlush() {},
+      async shutdown() {},
+    };
+    const web = await createTelemetry({
+      ...OPTIONS,
+      hermetic: true,
+      transport: { offlineQueue: false },
+      env: { OTEL_BLRP_MAX_EXPORT_BATCH_SIZE: "1" },
+      logExporter,
+    });
+    const flush = web.forceFlush.bind(web);
+    web.forceFlush = () => flush({ timeoutMillis: 20 });
+    try {
+      web.logger.info("in flight");
+      const pending = flush();
+      await started.promise;
+      web.logger.info("queued before revoke");
+      const shutdown = shuttingDown ? web.shutdown() : undefined;
+      if (shutdown !== undefined) await delay(0);
+      await Promise.all([web.consent.revoke(), delay(30)]);
+      web.consent.grant();
+      release();
+      await pending;
+
+      if (shutdown === undefined) {
+        web.logger.info("after regrant");
+        assert.equal((await flush()).ok, true);
+        assert.deepEqual(exported, ["in flight", "after regrant"]);
+      } else {
+        await shutdown;
+        assert.deepEqual(exported, ["in flight"]);
+      }
+    } finally {
+      release();
+      await web.shutdown();
+    }
+  });
+}
+
+for (const injected of [false, true]) {
+  test(`a late metric collection establishes the revocation baseline (${injected ? "injected" : "OTLP"})`, async () => {
+    const producer = new PullReader();
+    const source = new MeterProvider({ readers: [producer] });
+    const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+    const metricReader = new PeriodicExportingMetricReader({ exporter, metricProducers: [producer] });
+    const { web, collector } = await start(injected ? { metricReader } : {});
+    const flush = web.forceFlush.bind(web);
+    web.forceFlush = () => flush({ timeoutMillis: 20 });
+    const started = deferred();
+    const release = deferred();
+    const meter = web.meterProvider.getMeter("m");
+    const counter = meter.createCounter("late.counter");
+    // An additional producer still runs callbacks during the injected reader's closed-gate collection.
+    const observableMeter = injected ? source.getMeter("other") : meter;
+    observableMeter.createObservableGauge("slow.gauge").addCallback(async () => {
+      started.resolve();
+      await release.promise;
+    });
+    const values = () =>
+      injected
+        ? exporter
+            .getMetrics()
+            .flatMap((batch) =>
+              batch.scopeMetrics.flatMap((scope) =>
+                scope.metrics
+                  .filter((metric) => metric.descriptor.name === "late.counter")
+                  .flatMap((metric) => metric.dataPoints.map((point) => point.value)),
+              ),
+            )
+        : points(collector, "late.counter").map(value);
+    try {
+      counter.add(137);
+      const pending = flush();
+      await started.promise;
+      await Promise.all([web.consent.revoke(), delay(30)]);
+      assert.equal(web.consent.grant(), "granted");
+      release.resolve();
+      await pending;
+      assert.equal((await flush()).ok, true);
+      assert.deepEqual(values(), []);
+
+      counter.add(5);
+      assert.equal((await flush()).ok, true);
+      assert.deepEqual(values(), [5]);
+    } finally {
+      release.resolve();
+      await web.shutdown();
+      await source.shutdown();
+    }
+  });
+}
+
+test("a privacy signal revokes an active grant and clears queued delivery before another grant opens", async () => {
+  const navigator = { globalPrivacyControl: false };
+  const controller = createConsentController({
+    initial: "granted",
+    respectGlobalPrivacyControl: true,
+    navigator,
+  });
+  const queue = createFakeQueue();
+  const transport = createFakeTransport();
+  let online = false;
+  const delivery = createDelivery({ gate: controller, queue, transport, isOnline: () => online });
+  const reopened = deferred();
+  const release = deferred();
+  const stop = controller.subscribe((recording) => {
+    if (recording) reopened.resolve();
+  });
+  controller.onRevoke(async () => {
+    await release.promise;
+    await delivery.clear();
+  });
+  try {
+    assert.deepEqual(await delivery.deliver({ signal: "logs", body: "{}" }), { outcome: "queued" });
+    navigator.globalPrivacyControl = true;
+    assert.equal(controller.consent.grant(), "denied");
+    navigator.globalPrivacyControl = false;
+    assert.equal(controller.consent.grant(), "granted");
+    assert.equal(controller.recording(), false);
+
+    online = true;
+    release.resolve();
+    await reopened.promise;
+    await delivery.drain();
+    assert.equal((await queue.size()).entries, 0);
+    assert.deepEqual(transport.requests, []);
+  } finally {
+    stop();
+    release.resolve();
+    await delivery.shutdown();
   }
 });

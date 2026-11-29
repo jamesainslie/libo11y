@@ -123,6 +123,21 @@ expect_failure "fails debug.print through an alias of std.debug" 1 "lib.zig:3: s
 expect_failure "fails debug.panic through an alias of std.debug" 1 "lib.zig:3: std.debug.panic outside a test" \
 	"$(tree debug-alias-panic 'lib.zig=const debug = std.debug;\npub fn f() void {\n    debug.panic("x", .{});\n}')"
 
+expect_failure "fails renamed alias of std.debug for print" 1 "lib.zig:3: std.debug.print outside a test" \
+	"$(tree renamed-debug-print 'lib.zig=const dbg = std.debug;\npub fn f() void {\n    dbg.print("x", .{});\n}')"
+
+expect_failure "fails renamed alias of @import(\"std\").debug for panic" 1 "lib.zig:3: std.debug.panic outside a test" \
+	"$(tree import-debug-panic 'lib.zig=const dbg = @import("std").debug;\npub fn f() void {\n    dbg.panic("x", .{});\n}')"
+
+expect_failure "fails chained std alias to renamed debug alias" 1 "lib.zig:4: std.debug.print outside a test" \
+	"$(tree chained-std-debug 'lib.zig=const s = @import("std");\nconst d = s.debug;\npub fn f() void {\n    d.print("x", .{});\n}')"
+
+expect_failure "fails function alias through renamed debug alias" 1 "lib.zig:2: std.debug.print outside a test" \
+	"$(tree renamed-print-fn-alias 'lib.zig=const dbg = std.debug;\nconst p = dbg.print;')"
+
+expect_pass "passes unrelated .debug alias from another module" "$(tree unrelated-debug-alias \
+	'lib.zig=const other = mypkg.debug;\npub fn f() void {\n    other.print("x");\n}')"
+
 expect_pass "passes a plain unreachable and an identifier ending in debug" "$(tree plain-unreachable \
 	'lib.zig=pub fn f(x: u1) u8 {\n    switch (x) {\n        0 => return mydebug.printer(),\n        1 => unreachable,\n    }\n}')"
 

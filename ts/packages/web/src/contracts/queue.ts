@@ -47,7 +47,7 @@ export interface QueueSize {
  * A bounded queue of OTLP batches. Every method resolves after its change is durable (the IndexedDB
  * transaction completed) and never rejects: a storage failure is reported through the
  * OpenTelemetry diag logger, and the method resolves as if the queue were empty or the change were
- * dropped.
+ * dropped. A caller can require a durable clear and receive a rejection if storage fails.
  */
 export interface PersistentQueue {
   /**
@@ -78,8 +78,8 @@ export interface PersistentQueue {
   reschedule(id: string, notBefore: number): Promise<void>;
   /** Removes delivered or abandoned entries. Unknown ids are ignored. */
   remove(ids: readonly string[]): Promise<void>;
-  /** Removes every entry, leased or not. Consent revocation calls it. */
-  clear(): Promise<void>;
+  /** Removes every entry, leased or not. With requireSuccess, rejects if storage fails. */
+  clear(requireSuccess?: boolean): Promise<void>;
   /**
    * Releases every lease (leaseUntil 0), keeping notBefore and attempts, so leased entries are
    * claimable at once. Internal: only a sole consumer may call it, when it knows no send of a

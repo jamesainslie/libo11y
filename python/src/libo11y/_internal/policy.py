@@ -20,6 +20,7 @@ from libo11y.redact import (
     _PositionalEntry,  # pyright: ignore[reportPrivateUsage]
     _PositionalMeta,  # pyright: ignore[reportPrivateUsage]
     _render_redacted_for_policy,  # pyright: ignore[reportPrivateUsage]
+    _scrub_redactables_for_replacer,  # pyright: ignore[reportPrivateUsage]
     contains_redactable,
 )
 from libo11y.spec import (
@@ -42,6 +43,73 @@ class Action(Enum):
     KEEP = 0
     REWRITE = 1
     DROP = 2
+
+
+def _truncate_flat_value(value: Any, max_value_len: int) -> tuple[Any, bool]:
+    """Truncate string or sequence-of-string values to max_value_len, matching OTel SDK."""
+    if isinstance(value, str):
+        if len(value) > max_value_len:
+            return value[:max_value_len], True
+        return value, False
+    if isinstance(value, (tuple, list)):
+        seq = cast(Sequence[Any], value)
+        changed = False
+        items: list[Any] = []
+        for el in seq:
+            if isinstance(el, str) and len(el) > max_value_len:
+                items.append(el[:max_value_len])
+                changed = True
+            else:
+                items.append(el)
+        if not changed:
+            return cast(Any, value), False
+        return (tuple(items) if isinstance(value, tuple) else items), True
+    return value, False
+
+
+def _propagate_positional_meta(
+    orig_val: object, new_val: object, pos_meta: _PositionalMeta
+) -> None:
+    """Keep positional key metadata when attr_replacer copies or transforms a positional map."""
+    if new_val is orig_val or not isinstance(orig_val, Mapping) or not isinstance(new_val, Mapping):
+        return
+    orig_hit = pos_meta.containers.get(id(cast(object, orig_val)))
+    if orig_hit is None or orig_hit[0] is not orig_val:
+        return
+    orig_entries = orig_hit[1]
+    derived: dict[str, _PositionalEntry] = {}
+    for raw_pk, item in cast(Mapping[object, object], new_val).items():
+        pk = str(raw_pk)
+        item_hit = pos_meta.items.get(id(item))
+        if item_hit is not None and item_hit[0] is item:
+            derived[pk] = item_hit[1]
+        elif pk in orig_entries and isinstance(item, Mapping) and "value" in item:
+            derived[pk] = orig_entries[pk]
+    if derived:
+        pos_meta.containers[id(cast(object, new_val))] = (cast(dict[str, object], new_val), derived)
+
+
+def _infer_positional_entries(
+    mapping: Mapping[str, Any], pos_meta: _PositionalMeta
+) -> dict[str, _PositionalEntry] | None:
+    """Detect a copied positional map whose entry dicts retain their original identities."""
+    if not pos_meta.items:
+        return None
+    inferred: dict[str, _PositionalEntry] = {}
+    for raw_pk, item in mapping.items():
+        item_hit = pos_meta.items.get(id(item))
+        if item_hit is not None and item_hit[0] is item:
+            inferred[str(raw_pk)] = item_hit[1]
+    return inferred or None
+
+
+def _prepare_value(value: Any, replacer: AttrReplacer | None, pos_meta: _PositionalMeta) -> Any:
+    """Render capture-time redactables before replacer (deep) or policy walk (shallow)."""
+    if replacer is not None:
+        return _scrub_redactables_for_replacer(value, pos_meta)
+    if contains_redactable(value):
+        return _render_redacted_for_policy(value, pos_meta)
+    return value
 
 
 class ViolationRecorder:
@@ -149,6 +217,27 @@ class SensitivityPolicy:
             self._recorder.record(signal, rule)
         return act
 
+    def _decide_strictest(self, signal: Signal, keys: Sequence[str]) -> Action:
+        """Apply the strictest policy decision across candidate effective keys, counting once."""
+        best_act = Action.KEEP
+        best_cls: Sensitivity | None = None
+        seen: set[str] = set()
+        for key in keys:
+            if key in seen:
+                continue
+            seen.add(key)
+            cls = self.lookup(key)
+            act = self.action_for(cls)
+            if act.value > best_act.value:
+                best_act = act
+                best_cls = cls
+                if best_act is Action.DROP:
+                    break
+        if best_act is not Action.KEEP and self._recorder is not None:
+            rule = RULE_SECRET if best_cls is Sensitivity.SECRET else RULE_PII
+            self._recorder.record(signal, rule)
+        return best_act
+
     def metric_keep(self, key: str) -> bool:
         """Report whether a metric attribute may be exported (PII dropped even in hash mode)."""
         cls = self.lookup(key)
@@ -165,6 +254,8 @@ class SensitivityPolicy:
         self,
         signal: Signal,
         attrs: Mapping[str, Any] | None,
+        *,
+        max_value_len: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Classify a flat attribute mapping (spans, events, links, resource)."""
         if not attrs:
@@ -179,6 +270,10 @@ class SensitivityPolicy:
             if act is Action.REWRITE:
                 changed = True
                 out[k] = self.tokenize(v)
+            elif max_value_len is not None:
+                trunc, was_trunc = _truncate_flat_value(v, max_value_len)
+                changed = changed or was_trunc
+                out[k] = trunc
             else:
                 out[k] = v
         return out, changed
@@ -187,6 +282,9 @@ class SensitivityPolicy:
         self,
         attrs: Mapping[str, Any],
         replacer: AttrReplacer | None = None,
+        *,
+        max_value_len: int | None = None,
+        rewritten_paths: set[tuple[str, ...]] | None = None,
     ) -> dict[str, Any]:
         """Apply capture-time redaction, the user replacer and the policy to log attributes.
 
@@ -203,31 +301,41 @@ class SensitivityPolicy:
         root_id = id(attrs)
         for raw_k, raw_v in attrs.items():
             k = str(raw_k)
-            pos_meta: _PositionalMeta = {}
+            pos_meta = _PositionalMeta()
             # Capture-time redaction first so the user replacer never sees a raw Secret or Masked.
-            val: Any = (
-                _render_redacted_for_policy(raw_v, pos_meta)
-                if contains_redactable(raw_v)
-                else raw_v
-            )
+            val: Any = _prepare_value(raw_v, replacer, pos_meta)
 
             if replacer is not None:
+                orig_val = val
                 replaced = replacer((), k, val)
                 if replaced is None or not replaced[0]:
                     continue
                 k, val = replaced
+                _propagate_positional_meta(orig_val, val, pos_meta)
 
             act = self.decide(Signal.LOGS, k)
             if act is Action.DROP:
                 continue
             if act is Action.REWRITE:
                 out[k] = self.tokenize(val)
+                if rewritten_paths is not None:
+                    rewritten_paths.add((k,))
                 continue
 
             budget = [MAX_COMPOSITE_NODES]
             active = {root_id}
             member, keep, _ = self._walk_value(
-                val, (k,), (k,), 0, budget, active, replacer, pos_meta
+                val,
+                ((k,),),
+                (k,),
+                (k,),
+                0,
+                budget,
+                active,
+                replacer,
+                pos_meta,
+                max_value_len,
+                rewritten_paths,
             )
             if keep:
                 out[k] = member
@@ -243,12 +351,15 @@ class SensitivityPolicy:
     def _walk_mapping(
         self,
         mapping: Mapping[str, Any],
-        policy_groups: tuple[str, ...],
+        policy_prefixes: tuple[tuple[str, ...], ...],
         replacer_groups: tuple[str, ...],
+        output_path: tuple[str, ...],
         budget: list[int],
         active: set[int],
         replacer: AttrReplacer | None,
         pos_meta: _PositionalMeta,
+        max_value_len: int | None,
+        rewritten_paths: set[tuple[str, ...]] | None,
     ) -> tuple[dict[str, Any], bool]:
         """Classify one mapping's members: what survives, and whether any member was dropped."""
         out: dict[str, Any] = {}
@@ -258,37 +369,40 @@ class SensitivityPolicy:
                 return out, True  # the budget is spent: drop the remaining members
             k = str(raw_k)
             # Capture-time redaction first so the user replacer never sees a raw Secret or Masked.
-            val: Any = (
-                _render_redacted_for_policy(raw_v, pos_meta)
-                if contains_redactable(raw_v)
-                else raw_v
-            )
+            val: Any = _prepare_value(raw_v, replacer, pos_meta)
 
             if replacer is not None:
+                orig_val = val
                 replaced = replacer(replacer_groups, k, val)
                 if replaced is None or not replaced[0]:
                     changed = True
                     continue
                 k, val = replaced
+                _propagate_positional_meta(orig_val, val, pos_meta)
 
-            full_key = ".".join((*policy_groups, k))
-            act = self.decide(Signal.LOGS, full_key)
+            candidate_keys = [".".join((*p, k)) for p in policy_prefixes]
+            act = self._decide_strictest(Signal.LOGS, candidate_keys)
             if act is Action.DROP:
                 changed = True
                 continue
             if act is Action.REWRITE:
                 out[k] = self.tokenize(val)
+                if rewritten_paths is not None:
+                    rewritten_paths.add((*output_path, k))
                 continue
 
             member, keep, member_changed = self._walk_value(
                 val,
-                (*policy_groups, k),
+                tuple((*p, k) for p in policy_prefixes),
                 (*replacer_groups, k),
+                (*output_path, k),
                 0,
                 budget,
                 active,
                 replacer,
                 pos_meta,
+                max_value_len,
+                rewritten_paths,
             )
             changed = changed or member_changed
             if keep:
@@ -299,12 +413,15 @@ class SensitivityPolicy:
         self,
         mapping: Mapping[str, Any],
         entries: Mapping[str, _PositionalEntry],
-        policy_groups: tuple[str, ...],
+        policy_prefixes: tuple[tuple[str, ...], ...],
         replacer_groups: tuple[str, ...],
+        output_path: tuple[str, ...],
         budget: list[int],
         active: set[int],
         replacer: AttrReplacer | None,
         pos_meta: _PositionalMeta,
+        max_value_len: int | None,
+        rewritten_paths: set[tuple[str, ...]] | None,
     ) -> tuple[dict[str, Any], bool]:
         """Classify a positionally rendered mapping's surviving entries on their real key paths."""
         out: dict[str, Any] = {}
@@ -313,41 +430,49 @@ class SensitivityPolicy:
             if not self._spend(budget):
                 return out, True
             pos_key = str(raw_pos_key)
-            entry = entries.get(pos_key)
+            item_hit = pos_meta.items.get(id(raw_item))
+            entry = (
+                item_hit[1]
+                if item_hit is not None and item_hit[0] is raw_item
+                else entries.get(pos_key)
+            )
             raw_obj: Any = raw_item
             item_map: Mapping[str, Any] | None = (
                 cast(Mapping[str, Any], raw_obj) if isinstance(raw_item, Mapping) else None
             )
             if entry is None or item_map is None or "value" not in item_map:
-                val: Any = (
-                    _render_redacted_for_policy(raw_obj, pos_meta)
-                    if contains_redactable(raw_obj)
-                    else raw_obj
-                )
+                val: Any = _prepare_value(raw_obj, replacer, pos_meta)
                 k = pos_key
                 if replacer is not None:
+                    orig_val = val
                     replaced = replacer(replacer_groups, k, val)
                     if replaced is None or not replaced[0]:
                         changed = True
                         continue
                     k, val = replaced
-                full_key = ".".join((*policy_groups, k))
-                act = self.decide(Signal.LOGS, full_key)
+                    _propagate_positional_meta(orig_val, val, pos_meta)
+                candidate_keys = [".".join((*p, k)) for p in policy_prefixes]
+                act = self._decide_strictest(Signal.LOGS, candidate_keys)
                 if act is Action.DROP:
                     changed = True
                     continue
                 if act is Action.REWRITE:
                     out[k] = self.tokenize(val)
+                    if rewritten_paths is not None:
+                        rewritten_paths.add((*output_path, k))
                     continue
                 member, keep, member_changed = self._walk_value(
                     val,
-                    (*policy_groups, k),
+                    tuple((*p, k) for p in policy_prefixes),
                     (*replacer_groups, k),
+                    (*output_path, k),
                     0,
                     budget,
                     active,
                     replacer,
                     pos_meta,
+                    max_value_len,
+                    rewritten_paths,
                 )
                 changed = changed or member_changed
                 if keep:
@@ -355,78 +480,132 @@ class SensitivityPolicy:
                 continue
 
             raw_val = item_map["value"]
-            val = (
-                _render_redacted_for_policy(raw_val, pos_meta)
-                if contains_redactable(raw_val)
-                else raw_val
-            )
+            val = _prepare_value(raw_val, replacer, pos_meta)
             current_key_obj = item_map.get("key", entry.rendered_key)
             display_key = str(current_key_obj)
 
             if entry.raw_key is not None:
                 if entry.key_masked:
-                    # Never expose raw MASK keys to the user replacer; use raw_key only for
-                    # internal SensitivityPolicy matching.
+                    # Never expose raw MASK keys to the user replacer; classify both the
+                    # original raw key and any renamed effective key.
                     out_key = display_key
                     if replacer is not None:
+                        orig_val = val
                         replaced = replacer(replacer_groups, out_key, val)
                         if replaced is None or not replaced[0]:
                             changed = True
                             continue
                         out_key, val = replaced
-                    policy_key = entry.raw_key
+                        _propagate_positional_meta(orig_val, val, pos_meta)
+                    leaf_keys: tuple[str, ...] = (
+                        (entry.raw_key,)
+                        if out_key == entry.rendered_key or out_key == entry.raw_key
+                        else (entry.raw_key, out_key)
+                    )
                 else:
-                    out_key = entry.raw_key
+                    # Honor edits to item["key"] made by an outer replacer, then pass to
+                    # any inner replacer and classify on the final effective key.
+                    out_key = display_key
                     if replacer is not None:
+                        orig_val = val
                         replaced = replacer(replacer_groups, out_key, val)
                         if replaced is None or not replaced[0]:
                             changed = True
                             continue
                         out_key, val = replaced
-                    policy_key = out_key
+                        _propagate_positional_meta(orig_val, val, pos_meta)
+                    leaf_keys = (out_key,)
 
-                full_key = ".".join((*policy_groups, policy_key))
-                act = self.decide(Signal.LOGS, full_key)
+                candidate_keys = [
+                    ".".join((*p, leaf)) for p in policy_prefixes for leaf in leaf_keys
+                ]
+                act = self._decide_strictest(Signal.LOGS, candidate_keys)
                 if act is Action.DROP:
                     changed = True
                     continue
+                out_display_key = (
+                    out_key[:max_value_len]
+                    if max_value_len is not None and len(out_key) > max_value_len
+                    else out_key
+                )
                 if act is Action.REWRITE:
                     out[pos_key] = {
-                        "key": out_key,
+                        "key": out_display_key,
                         "value": self.tokenize(val),
                     }
+                    if rewritten_paths is not None:
+                        rewritten_paths.add((*output_path, pos_key, "value"))
                     continue
+                child_prefixes = tuple(
+                    dict.fromkeys((*p, leaf) for p in policy_prefixes for leaf in leaf_keys)
+                )
                 member, keep, member_changed = self._walk_value(
                     val,
-                    (*policy_groups, policy_key),
+                    child_prefixes,
                     (*replacer_groups, out_key),
+                    (*output_path, pos_key, "value"),
                     0,
                     budget,
                     active,
                     replacer,
                     pos_meta,
+                    max_value_len,
+                    rewritten_paths,
                 )
                 changed = changed or member_changed
                 if keep:
                     out[pos_key] = {
-                        "key": out_key,
+                        "key": out_display_key,
                         "value": member,
                     }
             else:
+                # Originally redacted key (raw_key is None): if an outer replacer renamed
+                # "REDACTED" to a classified key name, enforce policy on the new key too.
+                renamed_redacted = display_key != entry.rendered_key
+                if renamed_redacted:
+                    candidate_keys = [".".join((*p, display_key)) for p in policy_prefixes]
+                    act = self._decide_strictest(Signal.LOGS, candidate_keys)
+                    if act is Action.DROP:
+                        changed = True
+                        continue
+                    out_display_key = (
+                        display_key[:max_value_len]
+                        if max_value_len is not None and len(display_key) > max_value_len
+                        else display_key
+                    )
+                    if act is Action.REWRITE:
+                        out[pos_key] = {
+                            "key": out_display_key,
+                            "value": self.tokenize(val),
+                        }
+                        if rewritten_paths is not None:
+                            rewritten_paths.add((*output_path, pos_key, "value"))
+                        continue
+                    child_prefixes = tuple((*p, display_key) for p in policy_prefixes)
+                else:
+                    out_display_key = (
+                        display_key[:max_value_len]
+                        if max_value_len is not None and len(display_key) > max_value_len
+                        else display_key
+                    )
+                    child_prefixes = tuple((*p, pos_key, "value") for p in policy_prefixes)
                 member, keep, member_changed = self._walk_value(
                     val,
-                    (*policy_groups, pos_key, "value"),
+                    child_prefixes,
                     (*replacer_groups, pos_key, "value"),
+                    (*output_path, pos_key, "value"),
                     0,
                     budget,
                     active,
                     replacer,
                     pos_meta,
+                    max_value_len,
+                    rewritten_paths,
                 )
                 changed = changed or member_changed
                 if keep:
                     out[pos_key] = {
-                        "key": display_key,
+                        "key": out_display_key,
                         "value": member,
                     }
         return out, changed
@@ -434,13 +613,16 @@ class SensitivityPolicy:
     def _walk_value(
         self,
         value: Any,
-        policy_path: tuple[str, ...],
+        policy_prefixes: tuple[tuple[str, ...], ...],
         replacer_path: tuple[str, ...],
+        output_path: tuple[str, ...],
         depth: int,
         budget: list[int],
         active: set[int],
         replacer: AttrReplacer | None,
         pos_meta: _PositionalMeta,
+        max_value_len: int | None,
+        rewritten_paths: set[tuple[str, ...]] | None,
     ) -> tuple[Any, bool, bool]:
         """Classify one value held under the effective key path.
 
@@ -451,17 +633,24 @@ class SensitivityPolicy:
         """
         if contains_redactable(value):
             value = _render_redacted_for_policy(value, pos_meta)
-        if isinstance(value, (bool, int, float, str)) or value is None:
+        if isinstance(value, str):
+            if max_value_len is not None and len(value) > max_value_len:
+                return value[:max_value_len], True, False
+            return value, True, False
+        if isinstance(value, (bool, int, float)) or value is None:
             return value, True, False
         if isinstance(value, (bytes, bytearray)):
             return bytes(value), True, False
         if not isinstance(value, (Mapping, Sequence)):
-            return str(value), True, False
+            text = str(value)
+            if max_value_len is not None and len(text) > max_value_len:
+                return text[:max_value_len], True, False
+            return text, True, False
 
         oid = id(cast(object, value))
         if (
             depth >= MAX_COMPOSITE_DEPTH
-            or len(policy_path) > MAX_COMPOSITE_DEPTH
+            or any(len(p) > MAX_COMPOSITE_DEPTH for p in policy_prefixes)
             or not self._spend(budget)
             or oid in active
         ):
@@ -470,21 +659,49 @@ class SensitivityPolicy:
         try:
             if isinstance(value, Mapping):
                 m = cast(Mapping[str, Any], value)
-                meta_hit = pos_meta.get(oid)
+                meta_hit = pos_meta.containers.get(oid)
                 if meta_hit is not None and meta_hit[0] is value:
                     out, changed = self._walk_positional_map(
                         m,
                         meta_hit[1],
-                        policy_path,
+                        policy_prefixes,
                         replacer_path,
+                        output_path,
                         budget,
                         active,
                         replacer,
                         pos_meta,
+                        max_value_len,
+                        rewritten_paths,
+                    )
+                    return out, bool(out) or not changed, changed
+                inferred = _infer_positional_entries(m, pos_meta)
+                if inferred is not None:
+                    out, changed = self._walk_positional_map(
+                        m,
+                        inferred,
+                        policy_prefixes,
+                        replacer_path,
+                        output_path,
+                        budget,
+                        active,
+                        replacer,
+                        pos_meta,
+                        max_value_len,
+                        rewritten_paths,
                     )
                     return out, bool(out) or not changed, changed
                 out, changed = self._walk_mapping(
-                    m, policy_path, replacer_path, budget, active, replacer, pos_meta
+                    m,
+                    policy_prefixes,
+                    replacer_path,
+                    output_path,
+                    budget,
+                    active,
+                    replacer,
+                    pos_meta,
+                    max_value_len,
+                    rewritten_paths,
                 )
                 return out, bool(out) or not changed, changed
             seq = cast(Sequence[Any], value)
@@ -495,7 +712,17 @@ class SensitivityPolicy:
                     changed = True  # the budget is spent: drop the remaining elements
                     break
                 member, keep, member_changed = self._walk_value(
-                    el, policy_path, replacer_path, depth + 1, budget, active, replacer, pos_meta
+                    el,
+                    policy_prefixes,
+                    replacer_path,
+                    output_path,
+                    depth + 1,
+                    budget,
+                    active,
+                    replacer,
+                    pos_meta,
+                    max_value_len,
+                    rewritten_paths,
                 )
                 changed = changed or member_changed
                 if keep:

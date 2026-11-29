@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFakeStorage } from "../test-support/fake-storage.ts";
 import { manualTimers } from "../test-support/manual-timers.ts";
-import { CONFIG_STORAGE_KEY, createRemoteConfig, PINNED_MAX, REQUEST_TIMEOUT_MILLIS } from "./remote.ts";
+import {
+  CONFIG_PINNED_STORAGE_KEY,
+  CONFIG_STORAGE_KEY,
+  createRemoteConfig,
+  PINNED_MAX,
+  REQUEST_TIMEOUT_MILLIS,
+} from "./remote.ts";
 
 const URL_ = "https://app.test/_o11y/v1/config?service=web";
 
@@ -267,12 +273,9 @@ test("find of a stored version leaves the live document, so the next poll still 
   // Another tab cached a newer document that switches RUM off, and pinned an older one.
   storage.setItem(
     CONFIG_STORAGE_KEY,
-    JSON.stringify({
-      etag: '"v2"',
-      body: { version: "v2", config: { enabled: false } },
-      pinned: [{ version: "v0", config: {} }],
-    }),
+    JSON.stringify({ etag: '"v2"', body: { version: "v2", config: { enabled: false } } }),
   );
+  storage.setItem(CONFIG_PINNED_STORAGE_KEY, JSON.stringify([{ version: "v0", config: {} }]));
   assert.equal(c.find("v0")?.version, "v0");
   assert.equal(c.current()?.version, "v1");
   assert.equal(c.current()?.enabled, true);
@@ -358,6 +361,7 @@ test("a pinned document survives newer documents and a reload, and clear removes
   assert.equal(later.current()?.version, "C");
   later.clear();
   assert.equal(storage.items.has(CONFIG_STORAGE_KEY), false);
+  assert.equal(storage.items.has(CONFIG_PINNED_STORAGE_KEY), false);
   assert.equal(later.find("A"), undefined);
 });
 
@@ -369,8 +373,8 @@ test("the pinned documents are bounded, the oldest pinned dropped first", async 
   assert.equal(c.find("p1"), undefined);
   assert.equal(c.find("p2")?.version, "p2");
   assert.equal(c.find(`p${PINNED_MAX + 1}`)?.version, `p${PINNED_MAX + 1}`);
-  const cached = JSON.parse(storage.items.get(CONFIG_STORAGE_KEY) ?? "{}") as { pinned?: unknown[] };
-  assert.equal(cached.pinned?.length, PINNED_MAX);
+  const pinned = JSON.parse(storage.items.get(CONFIG_PINNED_STORAGE_KEY) ?? "[]") as unknown[];
+  assert.equal(pinned.length, PINNED_MAX);
 });
 
 test("a stale tab's pin keeps the newer document and ETag another tab cached", async () => {
@@ -413,13 +417,83 @@ test("a refresh keeps the shared pins in their order and never brings back a pin
     const newer = Array.from({ length: PINNED_MAX }, (_, i) => `p${i + 2}`);
     for (const v of newer) other.pin?.({ version: v });
     await tabA.refresh();
-    const cached = JSON.parse(storage.items.get(CONFIG_STORAGE_KEY) ?? "{}") as {
-      pinned?: { version: string }[];
-    };
+    const pinned = JSON.parse(storage.items.get(CONFIG_PINNED_STORAGE_KEY) ?? "[]") as { version: string }[];
     assert.deepEqual(
-      cached.pinned?.map((d) => d.version),
+      pinned.map((d) => d.version),
       newer,
       `after a ${status}, p1 stays evicted and no newer pin is displaced`,
     );
   }
+});
+
+test("pins are stored apart from the document, and a fetch never writes them", async () => {
+  const storage = createFakeStorage();
+  const { f } = scripted(
+    new Response(body("v1"), { status: 200, headers: { ETag: '"v1"' } }),
+    new Response(body("v2"), { status: 200, headers: { ETag: '"v2"' } }),
+  );
+  const { c } = client(f, storage);
+  await c.refresh();
+  const v1 = c.current();
+  assert.ok(v1);
+  c.pin?.(v1);
+  const pins = storage.items.get(CONFIG_PINNED_STORAGE_KEY);
+  assert.deepEqual(JSON.parse(pins ?? "null"), [{ version: "v1", config: {} }]);
+  assert.equal(
+    "pinned" in (JSON.parse(storage.items.get(CONFIG_STORAGE_KEY) ?? "{}") as object),
+    false,
+    "the document entry holds no pins",
+  );
+  const writes: string[] = [];
+  const set = storage.setItem;
+  storage.setItem = (k, v) => {
+    writes.push(k);
+    set(k, v);
+  };
+  await c.refresh();
+  assert.deepEqual(writes, [CONFIG_STORAGE_KEY], "a fetch writes the document entry only");
+  assert.equal(storage.items.get(CONFIG_PINNED_STORAGE_KEY), pins);
+});
+
+test("a pin that storage refuses stays findable on this page after later fetches", async () => {
+  const storage = createFakeStorage();
+  const { f } = scripted(
+    new Response(body("v1"), { status: 200 }),
+    new Response(body("v2"), { status: 200 }),
+    new Response(body("v3"), { status: 200 }),
+  );
+  const { c } = client(f, storage);
+  await c.refresh();
+  const v1 = c.current();
+  assert.ok(v1);
+  const set = storage.setItem;
+  storage.setItem = () => {
+    throw new Error("QuotaExceededError");
+  };
+  c.pin?.(v1);
+  storage.setItem = set;
+  await c.refresh();
+  await c.refresh();
+  assert.equal(c.current()?.version, "v3");
+  assert.equal(c.find("v1")?.version, "v1", "the in-memory pin outlives the fetches");
+});
+
+test("pin updates through updateItem when the storage has it", async () => {
+  const storage = createFakeStorage();
+  const updates: string[] = [];
+  const { c } = client(scripted().f, {
+    ...storage,
+    updateItem(key: string, fn: (current: string | null) => string) {
+      updates.push(key);
+      storage.setItem(key, fn(storage.getItem(key)));
+    },
+  } as typeof storage);
+  storage.setItem(CONFIG_PINNED_STORAGE_KEY, JSON.stringify([{ version: "other", config: {} }]));
+  c.pin?.({ version: "mine" });
+  assert.deepEqual(updates, [CONFIG_PINNED_STORAGE_KEY]);
+  const pinned = JSON.parse(storage.items.get(CONFIG_PINNED_STORAGE_KEY) ?? "[]") as { version: string }[];
+  assert.deepEqual(
+    pinned.map((d) => d.version),
+    ["other", "mine"],
+  );
 });

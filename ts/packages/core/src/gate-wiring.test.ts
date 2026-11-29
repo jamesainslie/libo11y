@@ -225,7 +225,7 @@ test("setupWith writes the canary to the console at once and defers its OTLP leg
     gate.set(true);
     await t.forceFlush();
     assert.equal(canaries(logBodies()), 1, "sent once");
-    assert.equal(gate.listeners(), 2, "the span processor and exemplar store listen after the first open");
+    assert.equal(gate.listeners(), 3, "the span processor, log processor and exemplar store still listen");
   } finally {
     await t.shutdown();
   }
@@ -253,7 +253,11 @@ test("shutdown stops waiting for the gate to open", async () => {
   const { platform } = rig(gate);
   const t = await setupWith(OPTIONS, platform);
   try {
-    assert.equal(gate.listeners(), 3, "the canary, span processor and exemplar store are listening");
+    assert.equal(
+      gate.listeners(),
+      4,
+      "the canary, span processor, log processor and exemplar store are listening",
+    );
   } finally {
     await t.shutdown();
   }
@@ -266,7 +270,7 @@ test("startupSummary false defers nothing", async () => {
   const { platform, logBodies } = rig(gate);
   const t = await setupWith({ ...OPTIONS, startupSummary: false }, platform);
   try {
-    assert.equal(gate.listeners(), 2, "the span processor and exemplar store are listening");
+    assert.equal(gate.listeners(), 3, "the span processor, log processor and exemplar store are listening");
     gate.set(true);
     await t.forceFlush();
     assert.equal(canaries(logBodies()), 0);
@@ -291,7 +295,7 @@ test("failed setup unsubscribes from the gate", async () => {
     }),
     failure,
   );
-  assert.equal(listenersDuringSetup, 3);
+  assert.equal(listenersDuringSetup, 4);
   assert.equal(gate.listeners(), 0);
 });
 

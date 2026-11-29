@@ -95,6 +95,18 @@ expect_failure "fails from opentelemetry.exporter.otlp.proto.http import _log_ex
 expect_failure "fails importlib.import_module of private _logs outside logs_bridge.py" 1 "private logs import opentelemetry.sdk._logs outside logs_bridge.py" \
 	"$(tree priv-logs-dyn 'src/mod.py=import importlib\ndef f():\n    return importlib.import_module("opentelemetry.sdk._logs")')"
 
+expect_failure "fails aliased importlib.import_module of private _logs" 1 "private logs import opentelemetry.sdk._logs outside logs_bridge.py" \
+	"$(tree priv-logs-alias 'src/mod.py=import importlib as imports\ndef f():\n    return imports.import_module("opentelemetry.sdk._logs")')"
+
+expect_failure "fails keyword importlib.import_module(name=...) of private _logs" 1 "private logs import opentelemetry._logs outside logs_bridge.py" \
+	"$(tree priv-logs-kw 'src/mod.py=import importlib\ndef f():\n    return importlib.import_module(name="opentelemetry._logs")')"
+
+expect_failure "fails relative importlib.import_module of private _logs" 1 "private logs import opentelemetry._logs outside logs_bridge.py" \
+	"$(tree priv-logs-rel 'src/mod.py=import importlib\ndef f():\n    return importlib.import_module("._logs", "opentelemetry")')"
+
+expect_failure "fails relative keyword importlib.import_module of private _logs" 1 "private logs import opentelemetry._logs outside logs_bridge.py" \
+	"$(tree priv-logs-rel-kw 'src/mod.py=from importlib import import_module as im\ndef f():\n    return im(name="._logs", package="opentelemetry")')"
+
 expect_pass "allows private _logs imports inside _internal/logs_bridge.py" \
 	"$(tree priv-logs-bridge 'src/libo11y/_internal/logs_bridge.py=from opentelemetry import _logs\nfrom opentelemetry.sdk._logs import LoggerProvider')"
 

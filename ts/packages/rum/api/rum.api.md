@@ -122,7 +122,7 @@ export interface RemoteConfigOpenOptions {
     // (undocumented)
     readonly fetch: typeof fetch;
     // (undocumented)
-    readonly storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+    readonly storage?: RemoteConfigStorage | undefined;
     // (undocumented)
     readonly timers: RemoteConfigTimers;
     readonly url: string;
@@ -136,6 +136,11 @@ export interface RemoteConfigOptions {
     readonly refreshMillis?: number;
     readonly url?: string;
 }
+
+// @public
+export type RemoteConfigStorage = Pick<Storage, "getItem" | "setItem" | "removeItem"> & {
+    updateItem?(key: string, fn: (current: string | null) => string): void;
+};
 
 // @public
 export interface RemoteConfigTimers {
@@ -307,6 +312,10 @@ export type RumSignal = {
 | {
     readonly type: "bootstrap";
     readonly entry: BootstrapEntry;
+}
+/** Remote configuration changed the current session's settings, as when its own document arrived. */
+| {
+    readonly type: "config";
 };
 
 // @public

@@ -32,7 +32,7 @@ export interface FakeContextOptions {
 
 /** A storage area of the fake: get, set and remove. */
 export interface FakeStorageArea {
-  get(key: string): Promise<Record<string, unknown>>;
+  get(key: string | string[]): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
   remove(key: string): Promise<void>;
 }
@@ -178,7 +178,8 @@ export function createFakeExtension(
       get: (key) =>
         later(() => {
           if (!allowed()) denied();
-          return map.has(key) ? { [key]: roundTrip(map.get(key)) } : {};
+          const keys = typeof key === "string" ? [key] : key;
+          return Object.fromEntries(keys.filter((k) => map.has(k)).map((k) => [k, roundTrip(map.get(k))]));
         }),
       set: (items) =>
         later(() => {

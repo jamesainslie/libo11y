@@ -128,7 +128,7 @@ export const DEFAULT_MAX_ENTRIES = 1000;
 
 // @public
 export interface Delivery {
-    clear(): Promise<void>;
+    clear(requireSuccess?: boolean): Promise<void>;
     deliver(batch: OtlpBatch): Promise<DeliveryResult>;
     drain(): Promise<void>;
     shutdown(opts?: DeliveryShutdownOptions): Promise<DeliveryShutdownReport>;
@@ -292,7 +292,7 @@ export function parseResourceAttributes(raw: string | undefined): Attributes;
 // @public
 export interface PersistentQueue {
     claim(now: number, limit: number, leaseMillis: number, match?: (entry: QueueEntry) => boolean): Promise<readonly QueueEntry[]>;
-    clear(): Promise<void>;
+    clear(requireSuccess?: boolean): Promise<void>;
     close(): void;
     readonly kind: "indexeddb" | "memory" | "storage";
     nextDue(): Promise<number | undefined>;

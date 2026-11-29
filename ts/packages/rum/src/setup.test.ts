@@ -16,7 +16,7 @@ import { InMemorySpanExporter, type SpanExporter, type SpanProcessor } from "@op
 import { createFakeTransport, type FakeTransport } from "../../web/src/test-support/index.ts";
 import { type RumWrappers, webBinding } from "./bind.ts";
 import { installRumBootstrapOn, takeBootstrap } from "./bootstrap/buffer.ts";
-import { CONFIG_STORAGE_KEY, remoteConfig } from "./config/remote.ts";
+import { CONFIG_PINNED_STORAGE_KEY, CONFIG_STORAGE_KEY, remoteConfig } from "./config/remote.ts";
 import type { CollectorName, RumRuntime } from "./contracts/runtime.ts";
 import type { RumSetupOptions, RumTelemetry } from "./options.ts";
 import { RETENTION_QUEUE_DEFAULTS } from "./retention/buffer.ts";
@@ -1342,6 +1342,8 @@ for (const configVersion of ["v-missing", undefined]) {
     );
     const rt = runtimeOf(open);
     assert.ok(rt);
+    const signals: string[] = [];
+    rt.bus.subscribe((sig) => signals.push(sig.type));
     assert.equal(open.rum.sessionId(), "s1");
     await until(() => c.urls.length >= 1, "the first refresh");
     if (configVersion === undefined) {
@@ -1357,6 +1359,11 @@ for (const configVersion of ["v-missing", undefined]) {
     await until(() => calls.length === 3, "the collectors to follow it");
     assert.deepEqual(calls, ["start errors", "stop errors", "start actions"]);
     assert.equal(rt.remoteDocument()?.version, configVersion);
+    assert.deepEqual(
+      signals.filter((t) => t === "config"),
+      ["config"],
+      "collectors already running (replay) hear that the session's own document arrived",
+    );
   });
 }
 
@@ -2615,6 +2622,7 @@ test("erasure asks every collector to remove what it stored: a denied start, a r
 test("a collector whose clear throws does not keep the session and configuration from being removed", async () => {
   const h = harness();
   h.storage.setItem(CONFIG_STORAGE_KEY, JSON.stringify({ body: { version: "old", config: {} } }));
+  h.storage.setItem(CONFIG_PINNED_STORAGE_KEY, JSON.stringify([{ version: "pinned", config: {} }]));
   const failing = storing(true);
   const other = storing();
   open = await setupRumWith(
@@ -2628,4 +2636,5 @@ test("a collector whose clear throws does not keep the session and configuration
   assert.equal(failing.calls.clear, 1);
   assert.equal(other.calls.clear, 1, "the next collector still clears");
   assert.equal(h.storage.items.has(CONFIG_STORAGE_KEY), false);
+  assert.equal(h.storage.items.has(CONFIG_PINNED_STORAGE_KEY), false, "the pins too");
 });

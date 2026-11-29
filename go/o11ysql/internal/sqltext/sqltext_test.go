@@ -197,6 +197,9 @@ func TestSummarize(t *testing.T) {
 		{`DELETE FROM t USING (a, b) WHERE t.id = a.id`, "DELETE", "", sqltext.DialectStandard},
 		{`DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b ON a.id = b.id) USING (a)`, "DELETE", "", sqltext.DialectStandard},
 		{`DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)`, "DELETE", "t", sqltext.DialectStandard},
+		{`DELETE FROM t USING t AS a JOIN t AS b USING (values) WHERE t.values = a.values`, "DELETE", "t", sqltext.DialectStandard},
+		{`MERGE INTO t USING t AS a JOIN t AS b USING (values) ON t.values = a.values WHEN MATCHED THEN DELETE`, "MERGE", "t", sqltext.DialectStandard},
+		{`DELETE t FROM t JOIN t AS b USING (VALUES (?))`, "DELETE", "", sqltext.DialectStandard},
 		{`SELECT * FROM t1 USE INDEX (), t2`, "SELECT", "", sqltext.DialectMySQL},
 		{`DELETE FROM unnest USING unnest(?)`, "DELETE", "", sqltext.DialectStandard},
 	}

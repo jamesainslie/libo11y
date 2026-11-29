@@ -25,15 +25,15 @@ export interface ViewTrackerOptions {
   /** document.prerendering, or a navigation entry with `activationStart > 0`. */
   readonly prerendered: () => boolean;
   /** Where pageshow fires, for back/forward-cache restores. */
-  readonly window?: EventTarget;
+  readonly window?: EventTarget | undefined;
   /** When the initial view starts, performance.now(). Default 0, navigation start; a content script's view starts when RUM begins. */
-  readonly initialStart?: () => number;
+  readonly initialStart?: (() => number) | undefined;
   /**
    * The kind of every view the tracker starts itself (the load view, the view of a session change
    * and of a later begin), for a platform with one kind of view, such as React Native's screen.
    * Default the web's: initial or prerender, then soft.
    */
-  readonly viewKind?: RUMViewKind;
+  readonly viewKind?: RUMViewKind | undefined;
   readonly randomId?: () => string;
 }
 

@@ -376,8 +376,11 @@ class O11yLoggingHandler(logging.Handler):
             raw_attrs = _without_reserved(source)
             _add_exception_attributes(raw_attrs, record.exc_info, record.levelno)
             # Filter again so a replacer cannot rename a key into a reserved one.
+            rewritten_paths: set[tuple[str, ...]] = set()
             classified = _without_reserved(
-                self._policy.classify_log_attributes(raw_attrs, self._attr_replacer)
+                self._policy.classify_log_attributes(
+                    raw_attrs, self._attr_replacer, rewritten_paths=rewritten_paths
+                )
             )
 
             span = trace.get_current_span()
@@ -421,6 +424,7 @@ class O11yLoggingHandler(logging.Handler):
                         attributes=classified,
                         span_context=valid_sc,
                         logger_name=record.name,
+                        rewritten_paths=frozenset(rewritten_paths),
                     )
                 except Exception as exc:
                     if raise_on_error:

@@ -127,6 +127,31 @@ func pointCount(m pmetric.Metric) int64 {
 	return n
 }
 
+// recordedPointCount returns the number of data points of m that carry
+// recorded values, excluding sum and histogram points flagged NoRecordedValue.
+func recordedPointCount(m pmetric.Metric) int64 {
+	switch m.Type() {
+	case pmetric.MetricTypeSum:
+		var n int64
+		for i := range m.Sum().DataPoints().Len() {
+			if !m.Sum().DataPoints().At(i).Flags().NoRecordedValue() {
+				n++
+			}
+		}
+		return n
+	case pmetric.MetricTypeHistogram:
+		var n int64
+		for i := range m.Histogram().DataPoints().Len() {
+			if !m.Histogram().DataPoints().At(i).Flags().NoRecordedValue() {
+				n++
+			}
+		}
+		return n
+	default:
+		return pointCount(m)
+	}
+}
+
 // appMetricSet bounds how many metrics one app may define, so a client
 // cannot grow the aggregator without limit by inventing names.
 type appMetricSet struct {
@@ -200,7 +225,9 @@ func (d *deriver) appMetrics(service string, md pmetric.Metrics) dropCounts {
 			for k := range sm.Metrics().Len() {
 				m := sm.Metrics().At(k)
 				if reason := d.appMetric(service, scope, m, drops); reason != "" {
-					drops[reason] += pointCount(m)
+					if n := recordedPointCount(m); n > 0 {
+						drops[reason] += n
+					}
 				}
 			}
 		}
@@ -311,7 +338,13 @@ func (d *deriver) aggregateAppMetric(service string, desc aggregate.Desc, m pmet
 			continue
 		}
 		counts := p.BucketCounts().AsRaw()
-		if !p.HasSum() || p.ExplicitBounds().Len() > maxAppBounds || len(counts) != p.ExplicitBounds().Len()+1 {
+		bounds := p.ExplicitBounds().AsRaw()
+		if len(counts) == 0 && len(bounds) == 0 {
+			// OTLP permits bucketless histogram points carrying only count
+			// and sum when both bucket_counts and explicit_bounds are empty.
+			counts = []uint64{p.Count()}
+		}
+		if !p.HasSum() || len(bounds) > maxAppBounds || len(counts) != len(bounds)+1 {
 			// Without a sum the cumulative sum, and every mean from it, would
 			// be wrong. Every series of a histogram keeps a count per bucket,
 			// so the client may not choose thousands of them.
@@ -331,7 +364,6 @@ func (d *deriver) aggregateAppMetric(service string, desc aggregate.Desc, m pmet
 			drops[reasonInvalidValue]++
 			continue
 		}
-		bounds := p.ExplicitBounds().AsRaw()
 		var lo, hi *float64
 		if p.HasMin() {
 			v := p.Min()

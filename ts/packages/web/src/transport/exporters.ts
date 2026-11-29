@@ -172,23 +172,28 @@ export function createMetricExporter(
 
 function consentMetricExporter(inner: PushMetricExporter, gate: RecordingGate): PushMetricExporter {
   let baseline: MetricBaseline | undefined;
+  let epoch = 0;
+  let baselinedEpoch = 0;
+  const unsubscribe = gate.subscribe((recording) => {
+    if (!recording) epoch++;
+  });
   return {
     export(metrics, resultCallback) {
-      if (!gate.recording()) {
-        // The revocation flush lands here, with the totals recorded before the revoke.
+      let since: ResourceMetrics | undefined;
+      if (!gate.recording() || baselinedEpoch < epoch) {
         baseline = baselineOf(metrics);
-        resultCallback({ code: ExportResultCode.SUCCESS });
-        return;
+        baselinedEpoch = epoch;
+      } else {
+        since = baseline === undefined ? metrics : sinceBaseline(metrics, baseline);
       }
-      const since = baseline === undefined ? metrics : sinceBaseline(metrics, baseline);
-      if (since === undefined) {
-        resultCallback({ code: ExportResultCode.SUCCESS });
-        return;
-      }
-      inner.export(since, resultCallback);
+      if (since === undefined) resultCallback({ code: ExportResultCode.SUCCESS });
+      else inner.export(since, resultCallback);
     },
     forceFlush: () => inner.forceFlush(),
-    shutdown: () => inner.shutdown(),
+    shutdown() {
+      unsubscribe();
+      return inner.shutdown();
+    },
     ...(inner.selectAggregationTemporality === undefined
       ? {}
       : { selectAggregationTemporality: inner.selectAggregationTemporality.bind(inner) }),

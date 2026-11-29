@@ -935,6 +935,14 @@ func TestStructMapNaNKeyPreservesValue(t *testing.T) {
 	}
 }
 
+type timeLogValuer struct {
+	t time.Time
+}
+
+func (v timeLogValuer) LogValue() slog.Value {
+	return slog.TimeValue(v.t)
+}
+
 func TestStructTiedMapKeysAreDeterministic(t *testing.T) {
 	type secretKey struct {
 		ID  int
@@ -962,13 +970,38 @@ func TestStructTiedMapKeysAreDeterministic(t *testing.T) {
 		{ID: 1, Tok: "s1"}: tInstant,
 		{ID: 2, Tok: "s2"}: tInstant.In(time.FixedZone("", 3600)),
 	}
+	// Minimal TZif v1 payload defining a single UTC+0 zone abbreviated "GMT",
+	// loaded under location name "UTC" so instant, offset, and Location().String()
+	// all match time.UTC while Zone() returns "GMT" vs "UTC".
+	gmtTZif := []byte{
+		'T', 'Z', 'i', 'f', 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, // isutcnt
+		0, 0, 0, 0, // isstdcnt
+		0, 0, 0, 0, // leapcnt
+		0, 0, 0, 0, // timecnt
+		0, 0, 0, 1, // typecnt
+		0, 0, 0, 4, // charcnt
+		0, 0, 0, 0, 0, 0, // ttinfo: utoff=0, isdst=0, desigidx=0
+		'G', 'M', 'T', 0,
+	}
+	gmtNamedUTC, err := time.LoadLocationFromTZData("UTC", gmtTZif)
+	if err != nil {
+		t.Fatal(err)
+	}
+	utcInstant := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	sameLocDiffAbbrev := map[secretKey]any{
+		{ID: 1, Tok: "s1"}: timeLogValuer{t: utcInstant},
+		{ID: 2, Tok: "s2"}: timeLogValuer{t: utcInstant.In(gmtNamedUTC)},
+	}
 
 	for name, payload := range map[string]any{
-		"redacted keys":      redactedMap,
-		"two NaN keys":       twoNaN,
-		"empty group values": emptyGroups,
-		"int vs float64":     jsonEqualTypes,
-		"time fixed zones":   fixedZones,
+		"redacted keys":                  redactedMap,
+		"two NaN keys":                   twoNaN,
+		"empty group values":             emptyGroups,
+		"int vs float64":                 jsonEqualTypes,
+		"time fixed zones":               fixedZones,
+		"time same loc diff zone abbrev": sameLocDiffAbbrev,
 	} {
 		t.Run(name, func(t *testing.T) {
 			first, err := json.Marshal(redact.Struct(payload))
@@ -976,7 +1009,8 @@ func TestStructTiedMapKeysAreDeterministic(t *testing.T) {
 				t.Fatal(err)
 			}
 			firstShape := describeSlogValue(redact.Struct(payload).LogValue())
-			for range 30 {
+			firstFmt := fmt.Sprint(redact.Struct(payload))
+			for range 64 {
 				got, err := json.Marshal(redact.Struct(payload))
 				if err != nil {
 					t.Fatal(err)
@@ -986,6 +1020,9 @@ func TestStructTiedMapKeysAreDeterministic(t *testing.T) {
 				}
 				if gotShape := describeSlogValue(redact.Struct(payload).LogValue()); gotShape != firstShape {
 					t.Fatalf("tied map key slog.Value ordering is not deterministic:\n%s\n%s", firstShape, gotShape)
+				}
+				if gotFmt := fmt.Sprint(redact.Struct(payload)); gotFmt != firstFmt {
+					t.Fatalf("tied map key fmt ordering is not deterministic:\n%s\n%s", firstFmt, gotFmt)
 				}
 			}
 		})

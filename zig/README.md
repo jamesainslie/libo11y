@@ -270,14 +270,20 @@ self-metric.
   because an injected processor ignores its deadline, is reported as
   `error.Timeout`. Its shutdown keeps running, and `Telemetry.deinit` waits
   for it, because the SDK cannot be freed under a task that still uses it.
-  When the `Io` cannot start a task for a signal, that signal shuts down on
-  the calling task, where only its own deadline handling bounds it.
-  Best-effort `o11y.telemetry.dropped` writes run in a separate non-cancelable
-  task bounded for the initiating caller by its deadline and awaited by
+  When the `Io` cannot start a task for an active signal, `shutdown` reports
+  `error.ExportFailed` within the caller's deadline rather than blocking
+  inline, and `Telemetry.deinit` runs the deferred teardown. Best-effort
+  `o11y.telemetry.dropped` writes run in a separate non-cancelable task
+  bounded for the initiating caller by its deadline and awaited by
   `Telemetry.deinit`; if the `Io` cannot start that task, the best-effort
   write is skipped so shutdown stays bounded. Global `std.log` routing is
   detached during shutdown without waiting for in-flight readers, and
   `Telemetry.deinit` drains any in-flight readers before freeing memory.
+- **Event attribute limits:** `Telemetry.event` drops an event on the OTLP
+  leg and reports to `Options.error_handler` when
+  `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` or
+  `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT` prevents preserving the
+  caller-supplied `event.name` intact.
 - **`o11y.shutdownOnSignals`:** POSIX only, and a compile error for a
   Windows target. One call may be active per process at a time. Canceling
   the calling task ends the wait, and the shutdown then runs as it does

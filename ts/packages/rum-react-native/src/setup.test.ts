@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { CONFIG_STORAGE_KEY, remoteConfig, runtimeOf, SESSION_STORAGE_KEY } from "@libo11y/rum/core";
+import {
+  CONFIG_PINNED_STORAGE_KEY,
+  CONFIG_STORAGE_KEY,
+  remoteConfig,
+  runtimeOf,
+  SESSION_STORAGE_KEY,
+} from "@libo11y/rum/core";
 import { fakeStorage } from "../../react-native/src/test-support/fake-storage.ts";
 import { type Harness, harness } from "./test-support/harness.ts";
 
@@ -202,6 +208,7 @@ test("a revoke in a launch that never granted removes what an earlier launch sto
   a.telemetry.tracerProvider.getTracer("t").startSpan("detail").end();
   await a.idle();
   storage.map.set(CONFIG_STORAGE_KEY, "{}");
+  storage.map.set(CONFIG_PINNED_STORAGE_KEY, "[]");
   await a.telemetry.shutdown();
   assert.ok(storage.map.has(SESSION_STORAGE_KEY));
   assert.ok([...storage.map.keys()].some((k) => k.startsWith("libo11y/libo11y-rum-retention/b/")));
@@ -209,6 +216,7 @@ test("a revoke in a launch that never granted removes what an earlier launch sto
   await b.telemetry.consent.revoke();
   assert.equal(storage.map.has(SESSION_STORAGE_KEY), false);
   assert.equal(storage.map.has(CONFIG_STORAGE_KEY), false);
+  assert.equal(storage.map.has(CONFIG_PINNED_STORAGE_KEY), false);
   assert.deepEqual(
     [...storage.map.keys()].filter((k) => k.startsWith("libo11y/libo11y-rum-retention/b/")),
     [],

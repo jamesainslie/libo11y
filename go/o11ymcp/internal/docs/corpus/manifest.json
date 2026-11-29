@@ -515,22 +515,22 @@
       "path": "ts/packages/web/README.md",
       "title": "@libo11y/web",
       "category": "readme",
-      "sha256": "b1ccc1ad8bd389350f590eb87763b9e87ecfab478a426a214e12d1e2db15a71b",
-      "bytes": 20830
+      "sha256": "9fbc1d8d5338c33efb6336bfd7a73e19ec0c71b0e500ce36682f4f2b80df94ab",
+      "bytes": 20925
     },
     {
       "path": "ts/packages/webext/README.md",
       "title": "@libo11y/webext",
       "category": "readme",
-      "sha256": "83436c1d53dcbe4fe225bd9977bf66fb1b51abb34ea9ffefc65f01f4031eae43",
-      "bytes": 13319
+      "sha256": "4492b402bbe4f17e732c1688d8d491da4f567285f15bacaabf41d79bf2874de1",
+      "bytes": 13182
     },
     {
       "path": "zig/README.md",
       "title": "libo11y Zig",
       "category": "readme",
-      "sha256": "611481a393d534e2938ea1b10da8afdad75778ee83fa155e74ff75116c72fd3b",
-      "bytes": 16188
+      "sha256": "8b89a0f3f924e6c8343d2f596fc0056b94b2c1db12d8e3f6743a4b259fa60fb9",
+      "bytes": 16535
     }
   ]
 }

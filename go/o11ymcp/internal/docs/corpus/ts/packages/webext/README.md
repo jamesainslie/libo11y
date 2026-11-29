@@ -179,13 +179,11 @@ content scripts to read. A content script starts from the stored state, or
 
 Every context writes its changes to storage and applies changes from other
 contexts. `grant()` and `revoke()` in any context change consent for the
-whole extension. A revoke anywhere clears the worker's IndexedDB queue and
-each context's buffers, as `revoke()` does on a page. A revoke made while
-the worker was stopped counts too: a worker that wakes to `denied` clears
-the queue before its delivery can send anything, and so does a worker
-whose `consent.initial` or respected privacy signal starts it `denied`. A
-worker that wakes to `pending` keeps the queue. A stored state never moves
-back to `pending`.
+whole extension. Each saved revocation advances a generation in storage.
+The worker and other contexts use it to clear data from the previous
+grant, even when they first observe the change after consent was granted
+again. The worker also clears its queue when it starts denied. A stored
+state never moves back to `pending`.
 
 The worker's `consent` options decide the privacy signals for the whole
 extension. When a respected DNT or GPC signal refuses a stored grant, from

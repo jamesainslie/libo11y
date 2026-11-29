@@ -12210,7 +12210,8 @@ nothing leaves the device through it. The `fetch` and XHR instrumentation
 create spans and inject headers only while the recording gate is open.
 
 - `consent.grant()` moves to `granted` and returns the new state. It
-  returns `denied` when a respected privacy signal refuses it.
+  returns `denied` when a respected privacy signal refuses it. If a grant
+  was active, it starts the same cleanup as `consent.revoke()`.
 - `consent.revoke()` moves to `denied` before it returns. It then clears
   the IndexedDB queue and flushes the SDK buffers into the closed
   gate, where they are dropped. The queue is cleared whether the flush
@@ -12243,10 +12244,11 @@ later grant, because nothing was refused.
 
 ### Metrics after a revocation
 
-The SDK keeps the running total of every cumulative series and cannot
-reset it. So the metric collection that the revocation flush drains into
-the closed gate becomes the consent boundary, and every later export is
-measured from it. Nothing recorded before the revoke is exported after it.
+The SDK keeps the running total of every cumulative series. The
+revocation flush collects the totals that set the consent boundary. If
+the flush hits its deadline, the first collection to reach the boundary
+after regrant is dropped and sets the baseline. Later exports report
+measurements since that baseline.
 
 | Instrument                                  | Exported after the boundary                                  |
 | ------------------------------------------- | ------------------------------------------------------------ |
@@ -12683,13 +12685,11 @@ content scripts to read. A content script starts from the stored state, or
 
 Every context writes its changes to storage and applies changes from other
 contexts. `grant()` and `revoke()` in any context change consent for the
-whole extension. A revoke anywhere clears the worker's IndexedDB queue and
-each context's buffers, as `revoke()` does on a page. A revoke made while
-the worker was stopped counts too: a worker that wakes to `denied` clears
-the queue before its delivery can send anything, and so does a worker
-whose `consent.initial` or respected privacy signal starts it `denied`. A
-worker that wakes to `pending` keeps the queue. A stored state never moves
-back to `pending`.
+whole extension. Each saved revocation advances a generation in storage.
+The worker and other contexts use it to clear data from the previous
+grant, even when they first observe the change after consent was granted
+again. The worker also clears its queue when it starts denied. A stored
+state never moves back to `pending`.
 
 The worker's `consent` options decide the privacy signals for the whole
 extension. When a respected DNT or GPC signal refuses a stored grant, from
@@ -13025,14 +13025,20 @@ self-metric.
   because an injected processor ignores its deadline, is reported as
   `error.Timeout`. Its shutdown keeps running, and `Telemetry.deinit` waits
   for it, because the SDK cannot be freed under a task that still uses it.
-  When the `Io` cannot start a task for a signal, that signal shuts down on
-  the calling task, where only its own deadline handling bounds it.
-  Best-effort `o11y.telemetry.dropped` writes run in a separate non-cancelable
-  task bounded for the initiating caller by its deadline and awaited by
+  When the `Io` cannot start a task for an active signal, `shutdown` reports
+  `error.ExportFailed` within the caller's deadline rather than blocking
+  inline, and `Telemetry.deinit` runs the deferred teardown. Best-effort
+  `o11y.telemetry.dropped` writes run in a separate non-cancelable task
+  bounded for the initiating caller by its deadline and awaited by
   `Telemetry.deinit`; if the `Io` cannot start that task, the best-effort
   write is skipped so shutdown stays bounded. Global `std.log` routing is
   detached during shutdown without waiting for in-flight readers, and
   `Telemetry.deinit` drains any in-flight readers before freeing memory.
+- **Event attribute limits:** `Telemetry.event` drops an event on the OTLP
+  leg and reports to `Options.error_handler` when
+  `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` or
+  `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT` prevents preserving the
+  caller-supplied `event.name` intact.
 - **`o11y.shutdownOnSignals`:** POSIX only, and a compile error for a
   Windows target. One call may be active per process at a time. Canceling
   the calling task ends the wait, and the shutdown then runs as it does

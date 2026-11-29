@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -53,14 +54,23 @@ from libo11y.spec import Signal
 def _preserve_bounded_attrs(
     original: object,
     updated: Mapping[str, AttributeValue],
+    max_value_len: int | None = None,
 ) -> Attributes:
-    """Wrap updated attributes while preserving SDK BoundedAttributes limits and drop counts."""
+    """Wrap updated attributes while preserving SDK BoundedAttributes limits and drop counts.
+
+    Values have already been truncated for non-PII attributes in SensitivityPolicy.classify_flat,
+    so BoundedAttributes is built with max_value_len=None to avoid truncating rewritten
+    hmac-sha256 PII tokens before restoring the recorded max_value_len metadata.
+    """
     if isinstance(original, BoundedAttributes):
         bounded = BoundedAttributes(
             maxlen=original.maxlen,
             attributes=updated,
             immutable=True,
-            max_value_len=original.max_value_len,
+            max_value_len=None,
+        )
+        bounded.max_value_len = (
+            max_value_len if max_value_len is not None else original.max_value_len
         )
         bounded.dropped += original.dropped
         return bounded
@@ -80,21 +90,33 @@ def _preserve_bounded_list[T](original: object, items: Sequence[T]) -> Sequence[
     return tuple(items)
 
 
-def _redact_span(span: ReadableSpan, policy: SensitivityPolicy) -> tuple[ReadableSpan, bool]:
-    """Return a ReadableSpan view with policy applied to span, event, and link attributes."""
-    attrs, attrs_changed = policy.classify_flat(Signal.TRACES, span.attributes)
+def _redact_span(
+    span: ReadableSpan,
+    policy: SensitivityPolicy,
+    *,
+    span_max_value_len: int | None = None,
+    general_max_value_len: int | None = None,
+) -> tuple[ReadableSpan, bool]:
+    """Return a ReadableSpan view with policy and length limits applied to all attributes."""
+    attrs, attrs_changed = policy.classify_flat(
+        Signal.TRACES, span.attributes, max_value_len=span_max_value_len
+    )
 
     events_changed = False
     new_events: list[Event] = []
     for ev in span.events:
-        ev_attrs, ev_ch = policy.classify_flat(Signal.TRACES, ev.attributes)
+        ev_attrs, ev_ch = policy.classify_flat(
+            Signal.TRACES, ev.attributes, max_value_len=general_max_value_len
+        )
         if ev_ch:
             events_changed = True
             raw_ev_attrs: object = getattr(ev, "_attributes", ev.attributes)
             new_events.append(
                 Event(
                     name=ev.name,
-                    attributes=_preserve_bounded_attrs(raw_ev_attrs, ev_attrs),
+                    attributes=_preserve_bounded_attrs(
+                        raw_ev_attrs, ev_attrs, general_max_value_len
+                    ),
                     timestamp=ev.timestamp,
                 )
             )
@@ -104,14 +126,18 @@ def _redact_span(span: ReadableSpan, policy: SensitivityPolicy) -> tuple[Readabl
     links_changed = False
     new_links: list[Link] = []
     for lk in span.links:
-        lk_attrs, lk_ch = policy.classify_flat(Signal.TRACES, lk.attributes)
+        lk_attrs, lk_ch = policy.classify_flat(
+            Signal.TRACES, lk.attributes, max_value_len=general_max_value_len
+        )
         if lk_ch:
             links_changed = True
             raw_lk_attrs: object = getattr(lk, "_attributes", lk.attributes)
             new_links.append(
                 Link(
                     context=lk.context,
-                    attributes=_preserve_bounded_attrs(raw_lk_attrs, lk_attrs),
+                    attributes=_preserve_bounded_attrs(
+                        raw_lk_attrs, lk_attrs, general_max_value_len
+                    ),
                 )
             )
         else:
@@ -130,7 +156,7 @@ def _redact_span(span: ReadableSpan, policy: SensitivityPolicy) -> tuple[Readabl
         parent=span.parent,
         resource=span.resource,
         attributes=(
-            _preserve_bounded_attrs(raw_span_attrs, attrs)
+            _preserve_bounded_attrs(raw_span_attrs, attrs, span_max_value_len)
             if attrs_changed
             else cast(Attributes, raw_span_attrs)
         ),
@@ -186,12 +212,17 @@ class _PolicySpanProcessors(SynchronousMultiSpanProcessor):
         self,
         policy: SensitivityPolicy,
         error_handler: ErrorHandler | None = None,
+        *,
+        span_max_value_len: int | None = None,
+        general_max_value_len: int | None = None,
     ) -> None:
         super().__init__()
         self._policy = policy
         self._error_handler: ErrorHandler = (
             error_handler if error_handler is not None else default_error_handler
         )
+        self._span_max_value_len = span_max_value_len
+        self._general_max_value_len = general_max_value_len
         self._closed = False
 
     def _report(self, exc: Exception) -> None:
@@ -232,7 +263,12 @@ class _PolicySpanProcessors(SynchronousMultiSpanProcessor):
         processors = self._span_processors
         if not processors:
             return
-        redacted, _ = _redact_span(span, self._policy)
+        redacted, _ = _redact_span(
+            span,
+            self._policy,
+            span_max_value_len=self._span_max_value_len,
+            general_max_value_len=self._general_max_value_len,
+        )
         for processor in processors:
             if self._closed:
                 return
@@ -244,12 +280,17 @@ class _PolicySpanProcessors(SynchronousMultiSpanProcessor):
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         if self._closed:
             return True
+        deadline_ns = time.monotonic_ns() + max(timeout_millis, 0) * 1_000_000
         ok = True
         for processor in self._span_processors:
             if self._closed:
                 return ok
+            now_ns = time.monotonic_ns()
+            if now_ns >= deadline_ns:
+                return False
+            remaining_ms = (deadline_ns - now_ns) // 1_000_000
             try:
-                if not processor.force_flush(timeout_millis):
+                if not processor.force_flush(remaining_ms):
                     ok = False
             except Exception as exc:
                 ok = False
@@ -300,7 +341,8 @@ def resolve_sampler(opts: Options, env: EnvView) -> tuple[Sampler, str]:
     return ParentBased(root=ALWAYS_ON), "parentbased_always_on"
 
 
-def _build_span_limits(env: EnvView) -> SpanLimits:
+def _build_span_limits(env: EnvView) -> tuple[SpanLimits, int | None, int | None]:
+    """Build SDK SpanLimits with count bounds while deferring length truncation past PII hashing."""
     general_count = env.get_int("OTEL_ATTRIBUTE_COUNT_LIMIT", 128, minimum=0)
     general_length = env.get_int("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", -1, minimum=0)
     span_count, span_length = attribute_limits(
@@ -317,16 +359,16 @@ def _build_span_limits(env: EnvView) -> SpanLimits:
         max_link_attributes=env.get_int(
             "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", general_count, minimum=0
         ),
-        max_attribute_length=max(general_length, 0),
-        max_span_attribute_length=span_length if span_length is not None else 0,
+        max_attribute_length=0,
+        max_span_attribute_length=0,
     )
-    # SpanLimits reads the process environment for a limit given as None, so
-    # the unlimited lengths are set after construction.
-    if general_length < 0:
-        limits.max_attribute_length = None
-    if span_length is None:
-        limits.max_span_attribute_length = None
-    return limits
+    # Defer string length truncation to _redact_span so PII hashing always sees
+    # full attribute values and rewritten hmac-sha256 tokens are never truncated.
+    limits.max_attribute_length = None
+    limits.max_span_attribute_length = None
+    effective_general = general_length if general_length >= 0 else None
+    effective_span = span_length if span_length is not None else effective_general
+    return limits, effective_span, effective_general
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,12 +448,18 @@ def build_tracer_provider(
         )
         return TracePipeline(provider, "none", sampler_desc, failures)
 
+    span_limits, span_max_len, general_max_len = _build_span_limits(env)
     provider = TracerProvider(
         sampler=sampler,
         resource=resource,
         shutdown_on_exit=False,
-        span_limits=_build_span_limits(env),
-        active_span_processor=_PolicySpanProcessors(policy, error_handler=opts.error_handler),
+        span_limits=span_limits,
+        active_span_processor=_PolicySpanProcessors(
+            policy,
+            error_handler=opts.error_handler,
+            span_max_value_len=span_max_len,
+            general_max_value_len=general_max_len,
+        ),
     )
     # TracerProvider reads os.environ["OTEL_SDK_DISABLED"] directly; align it
     # with our resolved EnvView so explicit env= and HERMETIC stay authoritative.

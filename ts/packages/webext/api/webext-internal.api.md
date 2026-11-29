@@ -39,7 +39,7 @@ export interface ChromeLike {
     };
     readonly storage?: {
         readonly local: {
-            get(key: string): Promise<Record<string, unknown>>;
+            get(key: string | string[]): Promise<Record<string, unknown>>;
             set(items: Record<string, unknown>): Promise<void>;
         };
         readonly onChanged: ExtensionEvent<(changes: Record<string, StorageChangeLike>, areaName: string) => void>;

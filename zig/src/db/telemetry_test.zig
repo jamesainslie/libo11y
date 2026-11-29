@@ -261,3 +261,46 @@ test "db telemetry: PostgreSQL USING and TABLESAMPLE multi-table queries omit db
     try testing.expect(saw_del);
     try testing.expect(saw_sel);
 }
+
+test "db telemetry: DELETE with self-join USING (col) preserves db.collection.name on spans and metrics" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const pg = db.telemetry.Instrumenter.init(.{
+        .telemetry = rec.telemetry(),
+        .scope_name = "test/db",
+        .system = "postgresql",
+        .dialect = .standard,
+    });
+
+    var parent = rec.tracer("handler").start(.background, "handler", .{});
+    const pctx = o11y.Context.background.withSpan(&parent);
+    pg.beginQuery("DELETE FROM t USING t a JOIN t b USING (id) WHERE a.x = 1").finish(pctx, null, null);
+    parent.end();
+
+    const sp = try rec.expectSpan("DELETE t");
+    try testing.expectEqualStrings("DELETE", findAttr(sp.attributes.items, "db.operation.name").?.string);
+    try testing.expectEqualStrings("t", findAttr(sp.attributes.items, "db.collection.name").?.string);
+
+    var rm = try rec.collectMetrics(testing.allocator);
+    defer rm.deinit();
+    var saw_del_t = false;
+    for (rm.scope_metrics) |sm| {
+        for (sm.metrics) |m| {
+            if (!std.mem.eql(u8, m.name, "db.client.operation.duration")) continue;
+            switch (m.data) {
+                .histogram => |hd| {
+                    for (hd.data_points) |dp| {
+                        const op = findAttr(dp.attributes, "db.operation.name") orelse continue;
+                        const coll = findAttr(dp.attributes, "db.collection.name") orelse continue;
+                        if (std.mem.eql(u8, op.string, "DELETE") and std.mem.eql(u8, coll.string, "t")) {
+                            saw_del_t = true;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    try testing.expect(saw_del_t);
+}
