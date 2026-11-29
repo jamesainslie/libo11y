@@ -348,17 +348,31 @@ pub(crate) struct Step {
 /// cancels it. A timeout too large to add to the clock waits without a
 /// deadline.
 pub(crate) fn run_steps(op: Op, steps: Vec<Step>, timeout: Duration) -> Vec<SignalFailure> {
+    run_steps_after_open(op, steps, timeout, || {})
+}
+
+/// Like [`run_steps`], but opens every runnable step's failure-recording
+/// window first and runs `after_open` before spawning the step threads.
+/// Shutdown uses this to interrupt sleeping metric retries only after the
+/// metric failure window is open, so an interrupted export cannot fail in the
+/// gap before shutdown starts listening.
+pub(crate) fn run_steps_after_open<F: FnOnce()>(
+    op: Op,
+    steps: Vec<Step>,
+    timeout: Duration,
+    after_open: F,
+) -> Vec<SignalFailure> {
     let deadline = Instant::now().checked_add(timeout);
     let (tx, rx) = mpsc::channel();
-    let mut outcomes: Vec<Option<FailureKind>> = Vec::with_capacity(steps.len());
+    let mut outcomes: Vec<Option<FailureKind>> = (0..steps.len()).map(|_| None).collect();
     let signals: Vec<Signal> = steps.iter().map(|step| step.signal).collect();
-    let mut pending = 0;
+    let claimed = op == Op::Flush;
+    let mut prepared = Vec::with_capacity(steps.len());
     for (i, step) in steps.into_iter().enumerate() {
         // A flush claims its signal here, so a second flush adds no thread.
         // A shutdown claims it on its own thread, where it can wait.
-        let claimed = op == Op::Flush;
         if claimed && !step.busy.try_claim() {
-            outcomes.push(Some(FailureKind::StillRunning));
+            outcomes[i] = Some(FailureKind::StillRunning);
             continue;
         }
         // Open the failure-recording window before waiting on `busy` so a
@@ -366,6 +380,11 @@ pub(crate) fn run_steps(op: Op, steps: Vec<Step>, timeout: Duration) -> Vec<Sign
         // that happens while the flush finishes. Dropping `window` unregisters
         // it automatically if thread spawning fails or the step panics.
         let window = step.failures.as_ref().map(ExportFailures::open);
+        prepared.push((i, step, window));
+    }
+    after_open();
+    let mut pending = 0;
+    for (i, step, window) in prepared {
         let tx = tx.clone();
         let busy = Arc::clone(&step.busy);
         let run = step.run;
@@ -407,14 +426,14 @@ pub(crate) fn run_steps(op: Op, steps: Vec<Step>, timeout: Duration) -> Vec<Sign
             });
         match spawned {
             Ok(_) => {
-                outcomes.push(Some(FailureKind::TimedOut(timeout)));
+                outcomes[i] = Some(FailureKind::TimedOut(timeout));
                 pending += 1;
             }
             Err(err) => {
                 if claimed {
                     step.busy.release();
                 }
-                outcomes.push(Some(FailureKind::Errors(vec![Arc::new(err)])));
+                outcomes[i] = Some(FailureKind::Errors(vec![Arc::new(err)]));
             }
         }
     }

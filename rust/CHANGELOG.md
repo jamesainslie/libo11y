@@ -87,11 +87,17 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   (with both `reqwest::Url` and `http::Uri`) and OTLP/gRPC endpoints at init
   across all three signals with sanitized error text, sanitize
   `OtlpHttpMetricSink` `Debug` output and strip URL credentials from OTLP/HTTP
-  metric transport errors, bound OTLP HTTP and gRPC metric retries with jitter
-  under one export deadline (honoring `Retry-After` and gRFC A6
-  `grpc-retry-pushback-ms`), and deliver OTLP HTTP/gRPC metrics partial-success
-  diagnostics directly to `ErrorHandler` even without a global `tracing`
-  subscriber.
+  metric transport errors, bound full OTLP/gRPC metric RPCs (headers, body,
+  and trailers) and OTLP HTTP/gRPC metric retries with jitter under one export
+  deadline, drain in-flight metric retry backoffs on `Sdk::shutdown` after
+  opening the failure window while preserving the final export attempt, decode
+  `google.rpc.RetryInfo` (gating `RESOURCE_EXHAUSTED` retries on `RetryInfo`),
+  honor integer and HTTP-date `Retry-After` and signed 32-bit gRFC A6
+  `grpc-retry-pushback-ms` as a floor over jittered exponential backoff without
+  shortening explicit server delays, propagate OTLP/HTTP 2xx response body read,
+  oversize, and decode errors as non-retryable failures, and deliver OTLP
+  HTTP/gRPC metrics partial-success diagnostics directly to `ErrorHandler` even
+  without a global `tracing` subscriber.
 - `libo11y`: include instrumentation scope attributes in exemplar `ScopeKey`
   so meters with distinct scope attributes do not collide, preserve exemplars
   on original streams retained by other views while skipping renamed target
