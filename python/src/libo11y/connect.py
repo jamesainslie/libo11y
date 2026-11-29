@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from contextvars import Token
 from dataclasses import dataclass
 from threading import Lock
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import urlsplit
 
 from connectrpc.code import Code
@@ -21,7 +22,6 @@ from connectrpc.interceptor import (
     ClientStreamInterceptor,
     ClientStreamInterceptorSync,
     MetadataInterceptor,
-    MetadataInterceptorSync,
     ServerStreamInterceptor,
     ServerStreamInterceptorSync,
     UnaryInterceptor,
@@ -51,6 +51,7 @@ from libo11y._internal.http_common import (
     HTTP_DURATION_BUCKETS,
     error_type_for_exception,
 )
+from libo11y._internal.logging_handler import default_error_handler
 from libo11y._internal.propagators import get_global_propagator
 from libo11y.record import Record, start_record
 from libo11y.spec import ATTR_DURATION, ATTR_OUTCOME, EVENT_REQUEST_SUMMARY, Outcome
@@ -305,9 +306,10 @@ def _start_server[RequestT, ResponseT](
 def _end_server[RequestT, ResponseT](
     tok: _ServerToken,
     ctx: RequestContext[RequestT, ResponseT],
-    error: Exception | None,
+    error: BaseException | None,
     *,
     telemetry: Telemetry | None,
+    detach: bool = True,
 ) -> None:
     if not tok.instrumented or tok.span is None:
         return
@@ -374,12 +376,13 @@ def _end_server[RequestT, ResponseT](
         if tok.record_cm is not None:
             tok.record_cm.__exit__(None, None, None)
         tok.span.end()
-        if tok.span_tok is not None:
-            context.detach(tok.span_tok)
-        if tok.parent_tok is not None:
-            context.detach(tok.parent_tok)
+        if detach:
+            if tok.span_tok is not None:
+                context.detach(tok.span_tok)
+            if tok.parent_tok is not None:
+                context.detach(tok.parent_tok)
 
-    if error is not None and not isinstance(error, ConnectError):
+    if isinstance(error, Exception) and not isinstance(error, ConnectError):
         # connectrpc's default UNKNOWN response uses str(error) as the wire
         # message. Supply an empty message so clients cannot copy it to a span.
         raise ConnectError(Code.UNKNOWN, "") from error
@@ -409,7 +412,14 @@ def _start_client[RequestT, ResponseT](
         attributes=attributes,
     )
     span_ctx = trace.set_span_in_context(span)
-    source.propagator().inject(ctx.request_headers, context=span_ctx, setter=HEADER_SETTER)
+    try:
+        source.propagator().inject(ctx.request_headers, context=span_ctx, setter=HEADER_SETTER)
+    except Exception as exc:
+        default_error_handler(
+            RuntimeError(
+                f"propagator.inject raised {type(exc).__name__}, trace context may be incomplete"
+            )
+        )
     return _ClientToken(
         instrumented=True,
         start_ns=start_ns,
@@ -508,8 +518,137 @@ class ServerInterceptor(MetadataInterceptor[_ServerToken]):
         _end_server(token, ctx, error, telemetry=self._telemetry)
 
 
-class SyncServerInterceptor(MetadataInterceptorSync[_ServerToken]):
-    """Sync Connect RPC server interceptor for ConnectWSGIApplication."""
+class _SyncServerCall[RequestT, ResponseT]:
+    """One synchronous Connect server RPC run in its own contextvars.Context.
+
+    Isolating each RPC in a private copy of the caller's context prevents
+    streaming responses from leaking the server span, baggage, or wide-event
+    record into caller code, and makes finalization safe from any thread or
+    close path.
+    """
+
+    __slots__ = ("_finished", "_py_ctx", "_req_ctx", "_telemetry", "_token", "instrumented")
+
+    def __init__(
+        self,
+        ctx: RequestContext[RequestT, ResponseT],
+        *,
+        source: _InstrumentSource,
+        public_endpoint: bool,
+        ignore_health_checks: bool,
+        canonical_line: bool,
+        telemetry: Telemetry | None,
+    ) -> None:
+        self._req_ctx = ctx
+        self._telemetry = telemetry
+        self._finished = False
+        self._py_ctx = contextvars.copy_context()
+        self._token = self._py_ctx.run(
+            _start_server,
+            ctx,
+            source=source,
+            public_endpoint=public_endpoint,
+            ignore_health_checks=ignore_health_checks,
+            canonical_line=canonical_line,
+        )
+        self.instrumented = self._token.instrumented
+
+    def run[**P, R](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+        return self._py_ctx.run(fn, *args, **kwargs)
+
+    def finish(self, error: BaseException | None) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._py_ctx.run(
+            _end_server,
+            self._token,
+            self._req_ctx,
+            error,
+            telemetry=self._telemetry,
+            detach=False,
+        )
+
+
+class _SyncServerStream[REQ, RES]:
+    """Sync server/bidi response stream scoping request context per step."""
+
+    __slots__ = ("_call", "_call_next", "_ctx", "_done", "_it", "_request", "_responses")
+
+    def __init__(
+        self,
+        call: _SyncServerCall[Any, Any],
+        call_next: Callable[[REQ, RequestContext[Any, Any]], Iterator[RES]],
+        request: REQ,
+        ctx: RequestContext[Any, Any],
+    ) -> None:
+        self._call = call
+        self._call_next = call_next
+        self._request = request
+        self._ctx = ctx
+        self._responses: Iterator[RES] | None = None
+        self._it: Iterator[RES] | None = None
+        self._done = False
+
+    def __iter__(self) -> Iterator[RES]:
+        return self
+
+    def __next__(self) -> RES:
+        if self._done:
+            raise StopIteration
+        guard = _ClientCallGuard()
+        try:
+            with guard:
+                if self._it is None:
+                    self._responses = self._call.run(self._call_next, self._request, self._ctx)
+                    self._it = self._call.run(iter, self._responses)
+                return self._call.run(next, self._it)
+        except StopIteration:
+            self._finish(None)
+            raise
+        finally:
+            if guard.error is not None:
+                self._finish(guard.error)
+
+    def close(self) -> None:
+        if not self._done:
+            self._finish(None)
+
+    def _finish(self, error: BaseException | None) -> None:
+        if self._done:
+            return
+        self._done = True
+        close_guard = _ClientCallGuard()
+        responses = self._responses
+        self._responses = None
+        self._it = None
+        try:
+            if responses is not None:
+                close_fn: object = getattr(responses, "close", None)
+                if callable(close_fn):
+                    with close_guard:
+                        self._call.run(cast(Callable[[], object], close_fn))
+        finally:
+            self._call.finish(error if error is not None else close_guard.error)
+
+    def __del__(self) -> None:
+        if not self._done:
+            with suppress(Exception):
+                self._finish(None)
+
+
+class SyncServerInterceptor(
+    UnaryInterceptorSync,
+    ClientStreamInterceptorSync,
+    ServerStreamInterceptorSync,
+    BidiStreamInterceptorSync,
+):
+    """Sync Connect RPC server interceptor for ConnectWSGIApplication.
+
+    Each RPC runs in its own contextvars.Context so streaming WSGI responses
+    never leak the server span or record into caller code, and finalization
+    runs once on exhaustion, early close, unstarted close, or errors.
+    """
 
     def __init__(
         self,
@@ -527,24 +666,69 @@ class SyncServerInterceptor(MetadataInterceptorSync[_ServerToken]):
         self._ignore_health = ignore_health_checks
         self._canonical_line = canonical_line
 
-    def on_start_sync[RequestT, ResponseT](
-        self, ctx: RequestContext[RequestT, ResponseT]
-    ) -> _ServerToken:
-        return _start_server(
+    def _start_call(self, ctx: RequestContext[Any, Any]) -> _SyncServerCall[Any, Any]:
+        return _SyncServerCall(
             ctx,
             source=self._source,
             public_endpoint=self._public_endpoint,
             ignore_health_checks=self._ignore_health,
             canonical_line=self._canonical_line,
+            telemetry=self._telemetry,
         )
 
-    def on_end_sync[RequestT, ResponseT](
+    def intercept_unary_sync[REQ, RES](
         self,
-        token: _ServerToken,
-        ctx: RequestContext[RequestT, ResponseT],
-        error: Exception | None,
-    ) -> None:
-        _end_server(token, ctx, error, telemetry=self._telemetry)
+        call_next: Callable[[REQ, RequestContext[Any, Any]], RES],
+        request: REQ,
+        ctx: RequestContext[Any, Any],
+    ) -> RES:
+        call = self._start_call(ctx)
+        if not call.instrumented:
+            return call_next(request, ctx)
+        guard = _ClientCallGuard()
+        try:
+            with guard:
+                return call.run(call_next, request, ctx)
+        finally:
+            call.finish(guard.error)
+
+    def intercept_client_stream_sync[REQ, RES](
+        self,
+        call_next: Callable[[Iterator[REQ], RequestContext[Any, Any]], RES],
+        request: Iterator[REQ],
+        ctx: RequestContext[Any, Any],
+    ) -> RES:
+        call = self._start_call(ctx)
+        if not call.instrumented:
+            return call_next(request, ctx)
+        guard = _ClientCallGuard()
+        try:
+            with guard:
+                return call.run(call_next, request, ctx)
+        finally:
+            call.finish(guard.error)
+
+    def intercept_server_stream_sync[REQ, RES](
+        self,
+        call_next: Callable[[REQ, RequestContext[Any, Any]], Iterator[RES]],
+        request: REQ,
+        ctx: RequestContext[Any, Any],
+    ) -> Iterator[RES]:
+        call = self._start_call(ctx)
+        if not call.instrumented:
+            return call_next(request, ctx)
+        return _SyncServerStream(call, call_next, request, ctx)
+
+    def intercept_bidi_stream_sync[REQ, RES](
+        self,
+        call_next: Callable[[Iterator[REQ], RequestContext[Any, Any]], Iterator[RES]],
+        request: Iterator[REQ],
+        ctx: RequestContext[Any, Any],
+    ) -> Iterator[RES]:
+        call = self._start_call(ctx)
+        if not call.instrumented:
+            return call_next(request, ctx)
+        return _SyncServerStream(call, call_next, request, ctx)
 
 
 async def _aclose_stream(responses: object, span_ctx: Context | None) -> None:

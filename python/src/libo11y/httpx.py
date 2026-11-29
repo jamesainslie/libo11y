@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import TYPE_CHECKING, Final
 
 import httpx
 
 from libo11y._internal.http_common import (
+    BodySpanGuard,
     ClientExchange,
     InstrumentResolver,
     Origin,
@@ -76,18 +77,10 @@ class _Instrumentation:
             strip_headers(self._instruments.resolve().propagator, request.headers)
         return True, same_origin
 
-    def begin(
-        self, request: httpx.Request, *, redirected: bool, same_origin: bool
-    ) -> ClientExchange:
-        """Start the client span and set the hop's trace context headers.
-
-        The first hop of a request gets the trace context unless propagate_fn
-        declines its URL. A redirect hop gets it only when it stays on the
-        first hop's origin; otherwise any propagated headers httpx copied from
-        the previous hop are removed.
-        """
+    def start_exchange(self, request: httpx.Request) -> ClientExchange:
+        """Start the client span for a hop without mutating headers yet."""
         url = request.url
-        exchange = ClientExchange(
+        return ClientExchange(
             self._instruments.resolve(),
             method_raw=request.method,
             url_full=sanitize_url_full(str(url)),
@@ -95,19 +88,109 @@ class _Instrumentation:
             port=url.port,
             peer_service=self._peer_service,
         )
-        if same_origin and should_propagate(self._propagate_fn, url):
+
+    def apply_propagation(
+        self,
+        exchange: ClientExchange,
+        request: httpx.Request,
+        *,
+        redirected: bool,
+        same_origin: bool,
+    ) -> None:
+        """Set or strip trace context headers on the hop.
+
+        The first hop of a request gets the trace context unless propagate_fn
+        declines its URL. A redirect hop gets it only when it stays on the
+        first hop's origin; otherwise any propagated headers httpx copied from
+        the previous hop are removed.
+        """
+        if same_origin and should_propagate(self._propagate_fn, request.url):
             exchange.inject(request.headers)
         elif redirected:
             exchange.strip(request.headers)
-        return exchange
 
 
-def _finish(exchange: ClientExchange, response: httpx.Response) -> None:
+class _ObservedSyncByteStream(httpx.SyncByteStream):
+    """Wrap an httpx SyncByteStream so the client span lives until EOF, error, or close."""
+
+    __slots__ = ("_exchange", "_inner")
+
+    def __init__(self, inner: httpx.SyncByteStream, exchange: ClientExchange) -> None:
+        self._inner = inner
+        self._exchange = exchange
+
+    def __iter__(self) -> Iterator[bytes]:
+        try:
+            with BodySpanGuard(self._exchange):
+                yield from self._inner
+        finally:
+            self._exchange.end_span()
+
+    def close(self) -> None:
+        try:
+            self._inner.close()
+        finally:
+            self._exchange.end_span()
+
+    def __del__(self) -> None:
+        self._exchange.end_span()
+
+
+class _ObservedAsyncByteStream(httpx.AsyncByteStream):
+    """Wrap an httpx AsyncByteStream so the client span lives until EOF, error, or aclose."""
+
+    __slots__ = ("_exchange", "_inner")
+
+    def __init__(self, inner: httpx.AsyncByteStream, exchange: ClientExchange) -> None:
+        self._inner = inner
+        self._exchange = exchange
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            with BodySpanGuard(self._exchange):
+                async for chunk in self._inner:
+                    yield chunk
+        finally:
+            self._exchange.end_span()
+
+    async def aclose(self) -> None:
+        try:
+            await self._inner.aclose()
+        finally:
+            self._exchange.end_span()
+
+    def __del__(self) -> None:
+        self._exchange.end_span()
+
+
+def _record_response_headers(exchange: ClientExchange, response: httpx.Response) -> None:
     raw_version: object = response.extensions.get("http_version")
     version = None
     if isinstance(raw_version, bytes):
         version = protocol_version(raw_version.decode("ascii", "replace"))
-    exchange.finish(status_code=response.status_code, protocol_version=version)
+    exchange.record_response(status_code=response.status_code, protocol_version=version)
+
+
+def _observe_sync_response(exchange: ClientExchange, response: httpx.Response) -> None:
+    _record_response_headers(exchange, response)
+    if response.is_closed or response.is_stream_consumed:
+        exchange.end_span()
+        return
+    if isinstance(response.stream, httpx.SyncByteStream):
+        response.stream = _ObservedSyncByteStream(response.stream, exchange)
+    else:
+        exchange.end_span()
+
+
+def _observe_async_response(exchange: ClientExchange, response: httpx.Response) -> None:
+    _record_response_headers(exchange, response)
+    if response.is_closed or response.is_stream_consumed:
+        exchange.end_span()
+        return
+    if isinstance(response.stream, httpx.AsyncByteStream):
+        response.stream = _ObservedAsyncByteStream(response.stream, exchange)
+    else:
+        exchange.end_span()
 
 
 class SyncTransport(httpx.BaseTransport):
@@ -135,12 +218,13 @@ class SyncTransport(httpx.BaseTransport):
         redirected, same_origin = self._instrumentation.enforce_origin(request)
         if not self._instrumentation.admits(request):
             return self._inner.handle_request(request)
-        exchange = self._instrumentation.begin(
-            request, redirected=redirected, same_origin=same_origin
-        )
+        exchange = self._instrumentation.start_exchange(request)
         with exchange.observe():
+            self._instrumentation.apply_propagation(
+                exchange, request, redirected=redirected, same_origin=same_origin
+            )
             response = self._inner.handle_request(request)
-            _finish(exchange, response)
+            _observe_sync_response(exchange, response)
             return response
 
     def close(self) -> None:
@@ -169,12 +253,13 @@ class AsyncTransport(httpx.AsyncBaseTransport):
         redirected, same_origin = self._instrumentation.enforce_origin(request)
         if not self._instrumentation.admits(request):
             return await self._inner.handle_async_request(request)
-        exchange = self._instrumentation.begin(
-            request, redirected=redirected, same_origin=same_origin
-        )
+        exchange = self._instrumentation.start_exchange(request)
         with exchange.observe():
+            self._instrumentation.apply_propagation(
+                exchange, request, redirected=redirected, same_origin=same_origin
+            )
             response = await self._inner.handle_async_request(request)
-            _finish(exchange, response)
+            _observe_async_response(exchange, response)
             return response
 
     async def aclose(self) -> None:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit
 
@@ -16,12 +16,14 @@ import requests
 import requests.adapters
 
 from libo11y._internal.http_common import (
+    BodySpanGuard,
     ClientExchange,
     InstrumentResolver,
     Origin,
     origin_of,
     sanitize_url_full,
     should_propagate,
+    strip_header_names,
     strip_headers,
 )
 
@@ -40,7 +42,11 @@ _HTTP_VERSIONS: Final[Mapping[int, str]] = {9: "0.9", 10: "1.0", 11: "1.1", 20: 
 
 
 class _PendingRedirects:
-    """Remembers the first hop's origin across redirect hops independently of headers.
+    """Remembers the first hop's origin and injected headers across redirect hops.
+
+    Shared across all instrumented :class:`HTTPAdapter` instances so redirects
+    that switch adapters (for example ``http://`` to ``https://``) keep their
+    provenance and strip the headers written by the previous hop.
 
     ``requests.Session.resolve_redirects`` creates each follow-up hop with
     ``req.copy()``, which preserves the exact ``req.hooks`` dict object across
@@ -49,31 +55,108 @@ class _PendingRedirects:
     entry is live.
     """
 
-    __slots__ = ("_lock", "_origins")
+    __slots__ = ("_entries", "_lock")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._origins: OrderedDict[int, tuple[object, Origin]] = OrderedDict()
+        self._entries: OrderedDict[int, tuple[object, Origin, frozenset[str]]] = OrderedDict()
 
-    def remember(self, hooks: object, first_origin: Origin) -> None:
+    def remember(
+        self, hooks: object, first_origin: Origin, injected_fields: frozenset[str]
+    ) -> None:
         if hooks is None:
             return
         key = id(hooks)
         with self._lock:
-            self._origins[key] = (hooks, first_origin)
-            self._origins.move_to_end(key)
-            while len(self._origins) > _MAX_PENDING_REDIRECTS:
-                self._origins.popitem(last=False)
+            self._entries[key] = (hooks, first_origin, injected_fields)
+            self._entries.move_to_end(key)
+            while len(self._entries) > _MAX_PENDING_REDIRECTS:
+                self._entries.popitem(last=False)
 
-    def take(self, hooks: object) -> Origin | None:
+    def take(self, hooks: object) -> tuple[Origin, frozenset[str]] | None:
         if hooks is None:
             return None
         key = id(hooks)
         with self._lock:
-            entry = self._origins.pop(key, None)
+            entry = self._entries.pop(key, None)
             if entry is not None and entry[0] is hooks:
-                return entry[1]
+                return entry[1], entry[2]
             return None
+
+
+_PENDING_REDIRECTS: Final[_PendingRedirects] = _PendingRedirects()
+
+
+class _ObservedRawResponse:
+    """Wrap response.raw so the client span stays open until EOF, error, or close."""
+
+    __slots__ = ("_exchange", "_inner")
+
+    def __init__(self, inner: Any, exchange: ClientExchange) -> None:
+        self._inner = inner
+        self._exchange = exchange
+
+    def read(self, amt: int | None = None, *args: Any, **kwargs: Any) -> Any:
+        with BodySpanGuard(self._exchange):
+            if amt is None and not args and not kwargs:
+                chunk = self._inner.read()
+            else:
+                chunk = self._inner.read(amt, *args, **kwargs)
+        if not chunk or amt is None:
+            self._exchange.end_span()
+        return chunk
+
+    def close(self) -> None:
+        close_fn: object = getattr(self._inner, "close", None)
+        try:
+            if callable(close_fn):
+                close_fn()
+        finally:
+            self._exchange.end_span()
+
+    def release_conn(self) -> None:
+        release_fn: object = getattr(self._inner, "release_conn", None)
+        try:
+            if callable(release_fn):
+                release_fn()
+        finally:
+            self._exchange.end_span()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __del__(self) -> None:
+        self._exchange.end_span()
+
+
+class _ObservedUrllib3Raw(_ObservedRawResponse):
+    """Variant of _ObservedRawResponse for urllib3 raw responses exposing stream()."""
+
+    __slots__ = ()
+
+    def stream(
+        self, amt: int | None = 65536, decode_content: bool | None = None
+    ) -> Iterator[bytes]:
+        try:
+            with BodySpanGuard(self._exchange):
+                yield from self._inner.stream(amt, decode_content=decode_content)
+        finally:
+            self._exchange.end_span()
+
+
+def _observe_response(exchange: ClientExchange, response: requests.Response) -> None:
+    exchange.record_response(
+        status_code=response.status_code, protocol_version=_protocol_version(response)
+    )
+    raw = response.raw
+    consumed = bool(getattr(response, "_content_consumed", False))
+    if raw is None or consumed:
+        exchange.end_span()
+        return
+    if callable(getattr(raw, "stream", None)):
+        response.raw = _ObservedUrllib3Raw(raw, exchange)
+    else:
+        response.raw = _ObservedRawResponse(raw, exchange)
 
 
 def _protocol_version(response: requests.Response) -> str | None:
@@ -88,7 +171,8 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
     baggage are injected (default: always). ``peer_service`` sets
     ``peer.service``, the logical name of the service called. ``filter``
     excludes whole requests from instrumentation. A redirect the session
-    follows to another origin is sent without the trace context.
+    follows to another origin across instrumented adapters is sent without the
+    trace context.
     """
 
     def __init__(
@@ -104,7 +188,6 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         self._filter = filter
         self._propagate_fn = propagate_fn
         self._peer_service = peer_service
-        self._pending_redirects = _PendingRedirects()
         self._instruments = InstrumentResolver(
             telemetry,
             scope=_SCOPE_NAME,
@@ -125,11 +208,14 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         raw_url = request.url or ""
         parsed = urlsplit(raw_url)
         origin = origin_of(parsed.scheme, parsed.hostname or "", parsed.port)
-        first_origin = self._pending_redirects.take(request.hooks)
+        pending = _PENDING_REDIRECTS.take(request.hooks)
+        first_origin = pending[0] if pending is not None else None
+        previous_fields: frozenset[str] = pending[1] if pending is not None else frozenset()
         redirected = first_origin is not None
         chain_origin = first_origin if first_origin is not None else origin
 
         if redirected and first_origin != origin:
+            strip_header_names(previous_fields, request.headers)
             strip_headers(instruments.propagator, request.headers)
 
         if self._filter is not None and not self._filter(request):
@@ -137,7 +223,7 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
                 request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies
             )
             if response.is_redirect:
-                self._pending_redirects.remember(request.hooks, chain_origin)
+                _PENDING_REDIRECTS.remember(request.hooks, chain_origin, previous_fields)
             return response
 
         exchange = ClientExchange(
@@ -148,14 +234,16 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             port=parsed.port,
             peer_service=self._peer_service,
         )
-        if (not redirected or first_origin == origin) and should_propagate(
-            self._propagate_fn, raw_url
-        ):
-            exchange.inject(request.headers)
-        elif redirected:
-            exchange.strip(request.headers)
-
+        injected_fields = previous_fields
         with exchange.observe():
+            if (not redirected or first_origin == origin) and should_propagate(
+                self._propagate_fn, raw_url
+            ):
+                injected_fields = previous_fields | exchange.inject(request.headers)
+            elif redirected:
+                strip_header_names(previous_fields, request.headers)
+                exchange.strip(request.headers)
+
             response = super().send(
                 request,
                 stream=stream,
@@ -165,10 +253,8 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
                 proxies=proxies,
             )
             if response.is_redirect:
-                self._pending_redirects.remember(request.hooks, chain_origin)
-            exchange.finish(
-                status_code=response.status_code, protocol_version=_protocol_version(response)
-            )
+                _PENDING_REDIRECTS.remember(request.hooks, chain_origin, injected_fields)
+            _observe_response(exchange, response)
             return response
 
 
