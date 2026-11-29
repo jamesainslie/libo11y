@@ -173,3 +173,72 @@ def test_span_redaction_preserves_sdk_drop_counts_for_attrs_events_and_links() -
             assert "http.request.header.authorization" not in (red.attributes or {})
             assert "http.request.header.authorization" not in (red.events[0].attributes or {})
             assert "http.request.header.authorization" not in (red.links[0].attributes or {})
+
+
+def test_public_add_span_processor_enforces_policy_with_single_violation_count() -> None:
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+
+    from libo11y.spec import METRIC_SCHEMA_VIOLATIONS
+
+    # 1. Hermetic handle with no built-in exporter: processor added via public API still scrubs.
+    extra_exp = InMemorySpanExporter()
+    metric_reader = InMemoryMetricReader()
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="public-sp",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        metric_reader=metric_reader,
+    ) as tel:
+        tel.tracer_provider.add_span_processor(SimpleSpanProcessor(extra_exp))
+        tracer = tel.tracer_provider.get_tracer("test")
+        with tracer.start_as_current_span(
+            "op", attributes={"http.request.header.authorization": "Bearer leaked", "ok": 1}
+        ):
+            pass
+        assert tel.force_flush()
+        [span] = extra_exp.get_finished_spans()
+        attrs = dict(span.attributes or {})
+        assert "http.request.header.authorization" not in attrs
+        assert attrs["ok"] == 1
+
+    # 2. Alongside an injected span_exporter: both processors see scrubbed spans and violations
+    # are counted exactly once per span.
+    built_in_exp = InMemorySpanExporter()
+    extra_exp2 = InMemorySpanExporter()
+    reader2 = InMemoryMetricReader()
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="public-sp-2",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        span_exporter=built_in_exp,
+        metric_reader=reader2,
+    ) as tel:
+        tel.tracer_provider.add_span_processor(SimpleSpanProcessor(extra_exp2))
+        tracer = tel.tracer_provider.get_tracer("test")
+        with tracer.start_as_current_span(
+            "op2", attributes={"http.request.header.authorization": "Bearer leaked"}
+        ):
+            pass
+        assert tel.force_flush()
+        data = reader2.get_metrics_data()
+        assert data is not None
+        violations = 0
+        for rm in data.resource_metrics:
+            for sm in rm.scope_metrics:
+                for m in sm.metrics:
+                    if m.name == METRIC_SCHEMA_VIOLATIONS:
+                        for dp in m.data.data_points:
+                            if isinstance(dp, NumberDataPoint):
+                                violations += int(dp.value)
+        assert violations == 1
+        assert "http.request.header.authorization" not in (
+            built_in_exp.get_finished_spans()[0].attributes or {}
+        )
+        assert "http.request.header.authorization" not in (
+            extra_exp2.get_finished_spans()[0].attributes or {}
+        )

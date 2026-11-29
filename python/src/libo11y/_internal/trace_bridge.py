@@ -15,13 +15,12 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import (
     Event,
     ReadableSpan,
-    Span,
     SpanLimits,
     SpanProcessor,
     SynchronousMultiSpanProcessor,
     TracerProvider,
 )
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
 from opentelemetry.sdk.trace.sampling import (
     ALWAYS_OFF,
     ALWAYS_ON,
@@ -152,61 +151,6 @@ def _redact_span(span: ReadableSpan, policy: SensitivityPolicy) -> tuple[Readabl
     return redacted, True
 
 
-class RedactingSpanExporter(SpanExporter):
-    """Wraps a SpanExporter to enforce SensitivityPolicy before spans leave the process."""
-
-    def __init__(self, inner: SpanExporter, policy: SensitivityPolicy) -> None:
-        self._inner = inner
-        self._policy = policy
-
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        redacted: list[ReadableSpan] | None = None
-        for idx, sp in enumerate(spans):
-            new_sp, changed = _redact_span(sp, self._policy)
-            if not changed:
-                continue
-            if redacted is None:
-                redacted = list(spans)
-            redacted[idx] = new_sp
-        return self._inner.export(spans if redacted is None else redacted)
-
-    def shutdown(self, timeout_millis: float = 30_000) -> None:
-        shutdown_exporter(self._inner.shutdown, timeout_millis)
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return self._inner.force_flush(timeout_millis)
-
-
-class RedactingSpanProcessor(SpanProcessor):
-    """Wraps a caller-supplied SpanProcessor so on_end sees redacted spans.
-
-    on_start and the SDK's ending hook receive the live span, before
-    redaction, as the processor would without the wrapper.
-    """
-
-    def __init__(self, inner: SpanProcessor, policy: SensitivityPolicy) -> None:
-        self._inner = inner
-        self._policy = policy
-
-    def on_start(self, span: Span, parent_context: Context | None = None) -> None:
-        self._inner.on_start(span, parent_context)
-
-    def _on_ending(self, span: Span) -> None:
-        # The SDK calls this hook on every processor just before on_end. A
-        # wrapper that did not forward it would silently switch it off.
-        self._inner._on_ending(span)  # pyright: ignore[reportPrivateUsage]
-
-    def on_end(self, span: ReadableSpan) -> None:
-        redacted, _ = _redact_span(span, self._policy)
-        self._inner.on_end(redacted)
-
-    def shutdown(self) -> None:
-        self._inner.shutdown()
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return self._inner.force_flush(timeout_millis)
-
-
 class DisabledTracerProvider(TracerProvider):
     """The tracer provider of an SDK that OTEL_SDK_DISABLED switched off.
 
@@ -226,8 +170,26 @@ class DisabledTracerProvider(TracerProvider):
         return trace_api.NoOpTracer()
 
 
-class _ShutdownSafeSpanProcessors(SynchronousMultiSpanProcessor):
-    """Stop every processor even if an injected processor raises."""
+class _PolicySpanProcessors(SynchronousMultiSpanProcessor):
+    """Enforce SensitivityPolicy once before on_end dispatch and stop every processor on shutdown.
+
+    Every SpanProcessor registered on the provider, whether injected through
+    Options, built from the environment, or added later via
+    TracerProvider.add_span_processor(), receives the policy-enforced span view
+    while violations are counted once per span.
+    """
+
+    def __init__(self, policy: SensitivityPolicy) -> None:
+        super().__init__()
+        self._policy = policy
+
+    def on_end(self, span: ReadableSpan) -> None:
+        processors = self._span_processors
+        if not processors:
+            return
+        redacted, _ = _redact_span(span, self._policy)
+        for processor in processors:
+            processor.on_end(redacted)
 
     def shutdown(self) -> None:
         errors: list[Exception] = []
@@ -310,13 +272,12 @@ class TracePipeline:
 def _batch_processor(
     exporter: SpanExporter,
     env: EnvView,
-    policy: SensitivityPolicy,
     failures: ExportFailures,
 ) -> BatchSpanProcessor:
-    """Batch spans into exporter, redacted, with failed exports reported to failures."""
+    """Batch spans into exporter with failed exports reported to failures."""
     settings = batch_settings(env, "BSP", default_delay_millis=5000)
     return BatchSpanProcessor(
-        ObservedSpanExporter(RedactingSpanExporter(exporter, policy), failures),
+        ObservedSpanExporter(exporter, failures),
         max_queue_size=settings.max_queue_size,
         schedule_delay_millis=settings.schedule_delay_millis,
         max_export_batch_size=settings.max_export_batch_size,
@@ -327,30 +288,27 @@ def _batch_processor(
 def _span_processors(
     opts: Options,
     env: EnvView,
-    policy: SensitivityPolicy,
     failures: ExportFailures,
 ) -> tuple[list[SpanProcessor], str]:
     """Build the span processors in registration order, and name the export path.
 
     An injected processor and an injected exporter both run when both are
-    given. The exporter path then counts each span's policy violations, so
-    the processor's redaction counts none. With a processor and no injected
-    exporter, the processor owns the export path and no exporter is built
-    from the environment.
+    given. With a processor and no injected exporter, the processor owns the
+    export path and no exporter is built from the environment. Policy
+    classification runs once ahead of all processors in _PolicySpanProcessors.
     """
     processors: list[SpanProcessor] = []
     if opts.span_processor is not None:
-        processor_policy = policy.silent() if opts.span_exporter is not None else policy
-        processors.append(RedactingSpanProcessor(opts.span_processor, processor_policy))
+        processors.append(opts.span_processor)
     if opts.span_exporter is not None:
-        processors.append(_batch_processor(opts.span_exporter, env, policy, failures))
+        processors.append(_batch_processor(opts.span_exporter, env, failures))
         return processors, "injected"
     if opts.span_processor is not None:
         return processors, "injected"
     exporter, kind = build_span_exporter(env)
     if exporter is not None:
         try:
-            processors.append(_batch_processor(exporter, env, policy, failures))
+            processors.append(_batch_processor(exporter, env, failures))
         except Exception:
             with suppress(Exception):
                 shutdown_exporter(exporter.shutdown, 0)
@@ -383,7 +341,7 @@ def build_tracer_provider(
         resource=resource,
         shutdown_on_exit=False,
         span_limits=_build_span_limits(env),
-        active_span_processor=_ShutdownSafeSpanProcessors(),
+        active_span_processor=_PolicySpanProcessors(policy),
     )
     # TracerProvider reads os.environ["OTEL_SDK_DISABLED"] directly; align it
     # with our resolved EnvView so explicit env= and HERMETIC stay authoritative.
@@ -391,7 +349,7 @@ def build_tracer_provider(
         provider._disabled = False  # pyright: ignore[reportPrivateUsage]
     if getattr(provider, "_disabled", False):
         raise O11yError(f"o11y: TracerProvider was disabled by ambient {SDK_DISABLED}")
-    processors, kind = _span_processors(opts, env, policy, failures)
+    processors, kind = _span_processors(opts, env, failures)
     for processor in processors:
         provider.add_span_processor(processor)
     return TracePipeline(provider, kind, sampler_desc, failures)

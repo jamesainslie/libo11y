@@ -160,3 +160,54 @@ def test_blank_resource_attribute_service_version_uses_fallback() -> None:
     with _init(resource_attributes={"service.version": "   "}) as tel:
         assert tel.resource.attributes["service.version"] == "0.0.0-unknown"
         assert "o11y.config.service_version_fallback=true" in tel.effective_config()
+
+
+def test_process_instance_id_does_not_deadlock_after_fork_with_lock_held() -> None:
+    import contextlib
+    import os
+    import threading
+
+    from libo11y._internal import identity
+
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork not available on this platform")
+
+    parent_id = identity.process_instance_id()
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock() -> None:
+        with identity._fallback_lock:  # pyright: ignore[reportPrivateUsage]
+            acquired.set()
+            release.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_lock, daemon=True)
+    holder.start()
+    assert acquired.wait(timeout=2.0)
+
+    r_fd, w_fd = os.pipe()
+    try:
+        pid = os.fork()
+        if pid == 0:
+            os.close(r_fd)
+            try:
+                child_id = identity.process_instance_id()
+                os.write(w_fd, child_id.encode("ascii"))
+            finally:
+                os.close(w_fd)
+                os._exit(0)
+        os.close(w_fd)
+        release.set()
+        holder.join(timeout=2.0)
+        raw = os.read(r_fd, 128)
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+        child_id = raw.decode("ascii")
+        assert child_id
+        assert child_id != parent_id
+    finally:
+        release.set()
+        if holder.is_alive():
+            holder.join(timeout=2.0)
+        with contextlib.suppress(OSError):
+            os.close(r_fd)
