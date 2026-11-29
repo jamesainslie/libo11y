@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -10,11 +10,11 @@ import httpx
 from libo11y._internal.http_common import (
     BodySpanGuard,
     ClientExchange,
+    HeaderSnapshot,
     InstrumentResolver,
     Origin,
     origin_of,
     protocol_version,
-    required_http_port,
     restore_injected_headers,
     sanitize_url_full,
     should_propagate,
@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 
 type HTTPXFilter = Callable[[httpx.Request], bool]
 type HTTPXPropagateFn = Callable[[httpx.URL], bool]
-type _HeaderPrior = Mapping[str, tuple[str, str] | None]
 
 _SCOPE_NAME: Final[str] = "libo11y.httpx"
 # httpx copies a request's extensions onto the request it builds to follow a
@@ -82,7 +81,7 @@ class _Instrumentation:
             method_raw=request.method,
             url_full=sanitize_url_full(str(url)),
             host=url.host,
-            port=required_http_port(url.scheme, url.port),
+            port=url.port,
             peer_service=self._peer_service,
             scheme=url.scheme,
         )
@@ -93,28 +92,11 @@ class _Instrumentation:
         request: httpx.Request,
         *,
         allow_prop: bool,
-    ) -> _HeaderPrior:
+    ) -> HeaderSnapshot:
         """Inject trace context headers on allowed hops and return prior values for restore."""
         if allow_prop:
             return exchange.inject(request.headers)
         return {}
-
-    def restore_on_redirect(
-        self,
-        request: httpx.Request,
-        response: httpx.Response,
-        prior: _HeaderPrior,
-    ) -> None:
-        """Undo only libo11y's header writes before httpx copies headers to a redirect hop.
-
-        Restoring on every redirect response ensures uninstrumented destination
-        mounts, relays, normalized paths, and ``response.next_request`` never
-        receive libo11y-injected headers while preserving caller-set headers.
-        Instrumented follow-up hops evaluate origin and ``propagate_fn`` on the
-        prepared destination and inject fresh headers when allowed.
-        """
-        if response.has_redirect_location and prior:
-            restore_injected_headers(prior, request.headers)
 
 
 class _ObservedSyncByteStream(httpx.SyncByteStream):
@@ -128,16 +110,19 @@ class _ObservedSyncByteStream(httpx.SyncByteStream):
         self.defer_end = False
 
     def __iter__(self) -> Iterator[bytes]:
+        completed = False
         try:
             with BodySpanGuard(self._exchange):
                 yield from self._inner
+            completed = True
         finally:
-            if not self.defer_end:
+            if completed and not self.defer_end:
                 self._exchange.end_span()
 
     def close(self) -> None:
         try:
-            self._inner.close()
+            with BodySpanGuard(self._exchange):
+                self._inner.close()
         finally:
             if not self.defer_end:
                 self._exchange.end_span()
@@ -154,17 +139,20 @@ class _ObservedAsyncByteStream(httpx.AsyncByteStream):
         self.defer_end = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
+        completed = False
         try:
             with BodySpanGuard(self._exchange):
                 async for chunk in self._inner:
                     yield chunk
+            completed = True
         finally:
-            if not self.defer_end:
+            if completed and not self.defer_end:
                 self._exchange.end_span()
 
     async def aclose(self) -> None:
         try:
-            await self._inner.aclose()
+            with BodySpanGuard(self._exchange):
+                await self._inner.aclose()
         finally:
             if not self.defer_end:
                 self._exchange.end_span()
@@ -189,6 +177,7 @@ def _observe_sync_response(exchange: ClientExchange, response: httpx.Response) -
         orig_iter_bytes = response.iter_bytes
 
         def _iter_bytes(chunk_size: int | None = None) -> Iterator[bytes]:
+            completed = False
             try:
                 stream.defer_end = True
                 try:
@@ -203,12 +192,14 @@ def _observe_sync_response(exchange: ClientExchange, response: httpx.Response) -
                             try:
                                 chunk = next(it)
                             except StopIteration:
+                                completed = True
                                 break
                     finally:
                         stream.defer_end = False
                     yield chunk
             finally:
-                exchange.end_span()
+                if completed:
+                    exchange.end_span()
 
         response.iter_bytes = _iter_bytes  # type: ignore[method-assign]
     else:
@@ -226,6 +217,7 @@ def _observe_async_response(exchange: ClientExchange, response: httpx.Response) 
         orig_aiter_bytes = response.aiter_bytes
 
         async def _aiter_bytes(chunk_size: int | None = None) -> AsyncIterator[bytes]:
+            completed = False
             try:
                 stream.defer_end = True
                 try:
@@ -240,12 +232,14 @@ def _observe_async_response(exchange: ClientExchange, response: httpx.Response) 
                             try:
                                 chunk = await anext(it)
                             except StopAsyncIteration:
+                                completed = True
                                 break
                     finally:
                         stream.defer_end = False
                     yield chunk
             finally:
-                exchange.end_span()
+                if completed:
+                    exchange.end_span()
 
         response.aiter_bytes = _aiter_bytes  # type: ignore[method-assign]
     else:
@@ -282,8 +276,11 @@ class SyncTransport(httpx.BaseTransport):
             prior = self._instrumentation.apply_propagation(
                 exchange, request, allow_prop=allow_prop
             )
-            response = self._inner.handle_request(request)
-            self._instrumentation.restore_on_redirect(request, response, prior)
+            try:
+                response = self._inner.handle_request(request)
+            finally:
+                if prior:
+                    restore_injected_headers(prior, request.headers)
             _observe_sync_response(exchange, response)
             return response
 
@@ -318,8 +315,11 @@ class AsyncTransport(httpx.AsyncBaseTransport):
             prior = self._instrumentation.apply_propagation(
                 exchange, request, allow_prop=allow_prop
             )
-            response = await self._inner.handle_async_request(request)
-            self._instrumentation.restore_on_redirect(request, response, prior)
+            try:
+                response = await self._inner.handle_async_request(request)
+            finally:
+                if prior:
+                    restore_injected_headers(prior, request.headers)
             _observe_async_response(exchange, response)
             return response
 

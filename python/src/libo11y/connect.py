@@ -8,7 +8,8 @@ import os
 import queue
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import AbstractContextManager, suppress
 from contextvars import Token
 from dataclasses import dataclass
@@ -579,13 +580,10 @@ class _AsyncServerCall[RequestT, ResponseT]:
             )
 
 
-_ORPHAN_ASYNC_TASKS: set[asyncio.Task[None]] = set()
-
-
 class _PendingAsyncOrphan:
     """Fallback guard when an event loop stops and closes before running an orphan task."""
 
-    __slots__ = ("call", "completed", "it", "responses")
+    __slots__ = ("__weakref__", "call", "completed", "it", "responses")
 
     def __init__(
         self,
@@ -606,7 +604,64 @@ class _PendingAsyncOrphan:
             _enqueue_sync_orphan((self.call, None, None))
 
 
-async def _close_and_finish_async_orphan(pending: _PendingAsyncOrphan) -> None:
+def _fallback_async_orphan(
+    pending: _PendingAsyncOrphan,
+    coro: Coroutine[Any, Any, None] | None = None,
+) -> None:
+    if coro is not None:
+        with suppress(Exception):
+            coro.close()
+    if not pending.completed:
+        pending.completed = True
+        pending.responses = None
+        pending.it = None
+        _enqueue_sync_orphan((pending.call, None, None))
+
+
+async def _aclose_server_obj(
+    obj: object,
+    call: _AsyncServerCall[Any, Any],
+    close_guard: _ClientCallGuard,
+    *,
+    suppress_errors: bool,
+) -> None:
+    aclose_fn: object = getattr(obj, "aclose", None)
+    if not callable(aclose_fn):
+        return
+    if suppress_errors:
+        with suppress(Exception, SystemExit), close_guard, call.scoped():
+            res = aclose_fn()
+            if isinstance(res, Awaitable):
+                await res
+    else:
+        with close_guard, call.scoped():
+            res = aclose_fn()
+            if isinstance(res, Awaitable):
+                await res
+
+
+async def _aclose_server_streams(
+    responses: object | None,
+    it: object | None,
+    call: _AsyncServerCall[Any, Any],
+    close_guard: _ClientCallGuard,
+    *,
+    suppress_errors: bool,
+) -> None:
+    try:
+        if responses is not None:
+            await _aclose_server_obj(responses, call, close_guard, suppress_errors=suppress_errors)
+    finally:
+        if it is not None and it is not responses:
+            await _aclose_server_obj(it, call, close_guard, suppress_errors=suppress_errors)
+
+
+async def _close_and_finish_async_orphan(
+    pending_ref: weakref.ReferenceType[_PendingAsyncOrphan],
+) -> None:
+    pending = pending_ref()
+    if pending is None or pending.completed:
+        return
     call = pending.call
     responses = pending.responses
     it = pending.it
@@ -614,14 +669,7 @@ async def _close_and_finish_async_orphan(pending: _PendingAsyncOrphan) -> None:
     pending.it = None
     close_guard = _ClientCallGuard()
     try:
-        for obj in (responses, it if it is not responses else None):
-            if obj is not None:
-                aclose_fn: object = getattr(obj, "aclose", None)
-                if callable(aclose_fn):
-                    with suppress(Exception, SystemExit), close_guard, call.scoped():
-                        res = aclose_fn()
-                        if isinstance(res, Awaitable):
-                            await res
+        await _aclose_server_streams(responses, it, call, close_guard, suppress_errors=True)
     finally:
         pending.completed = True
         with suppress(Exception, SystemExit):
@@ -632,24 +680,20 @@ def _schedule_async_orphan(
     loop: asyncio.AbstractEventLoop,
     pending: _PendingAsyncOrphan,
 ) -> None:
-    for stale in [t for t in _ORPHAN_ASYNC_TASKS if t.get_loop().is_closed()]:
-        _ORPHAN_ASYNC_TASKS.discard(stale)
     if loop.is_closed():
-        pending.completed = True
-        pending.responses = None
-        pending.it = None
-        _enqueue_sync_orphan((pending.call, None, None))
+        _fallback_async_orphan(pending)
         return
+    coro = _close_and_finish_async_orphan(weakref.ref(pending))
     try:
-        task = loop.create_task(_close_and_finish_async_orphan(pending))
+        # Intentionally not pinned in a module-global set: while scheduled or awaiting
+        # loop I/O, the event loop keeps the task alive; weakref.finalize on task keeps
+        # pending alive until task finishes or is destroyed on loop.close(), closing coro
+        # cleanly and triggering _fallback_async_orphan even under warning capture.
+        task = loop.create_task(coro)
+        weakref.finalize(task, _fallback_async_orphan, pending, coro)
+        del task
     except RuntimeError:
-        pending.completed = True
-        pending.responses = None
-        pending.it = None
-        _enqueue_sync_orphan((pending.call, None, None))
-        return
-    _ORPHAN_ASYNC_TASKS.add(task)
-    task.add_done_callback(_ORPHAN_ASYNC_TASKS.discard)
+        _fallback_async_orphan(pending, coro)
 
 
 class _AsyncServerStream[REQ, RES]:
@@ -714,14 +758,9 @@ class _AsyncServerStream[REQ, RES]:
         self._it = None
         self._loop = None
         try:
-            for obj in (responses, it if it is not responses else None):
-                if obj is not None:
-                    aclose_fn: object = getattr(obj, "aclose", None)
-                    if callable(aclose_fn):
-                        with close_guard, self._call.scoped():
-                            res = aclose_fn()
-                            if isinstance(res, Awaitable):
-                                await res
+            await _aclose_server_streams(
+                responses, it, self._call, close_guard, suppress_errors=False
+            )
         finally:
             self._call.finish(error if error is not None else close_guard.error)
 
@@ -844,36 +883,63 @@ type _OrphanServerCall = _SyncServerCall[Any, Any] | _AsyncServerCall[Any, Any]
 type _OrphanItem = tuple[_OrphanServerCall, object | None, object | None]
 
 _orphan_sync_calls: queue.SimpleQueue[_OrphanItem] = queue.SimpleQueue()
-_orphan_worker_lock = Lock()
+_orphan_worker_lock = threading.RLock()
 _orphan_worker_started = False
+_orphan_worker_starting = False
 
 
 def _reset_orphan_worker_after_fork() -> None:
-    global _orphan_sync_calls, _orphan_worker_lock, _orphan_worker_started
+    global _orphan_sync_calls, _orphan_worker_lock, _orphan_worker_started, _orphan_worker_starting
     _orphan_sync_calls = queue.SimpleQueue()
-    _orphan_worker_lock = Lock()
+    _orphan_worker_lock = threading.RLock()
     _orphan_worker_started = False
-    _ORPHAN_ASYNC_TASKS.clear()
+    _orphan_worker_starting = False
 
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_orphan_worker_after_fork)
 
 
-def _close_and_finish_sync_orphan(
-    call: _OrphanServerCall,
+def _close_server_obj_sync(
+    obj: object,
+    call: _SyncServerCall[Any, Any],
+    close_guard: _ClientCallGuard,
+    *,
+    suppress_errors: bool,
+) -> None:
+    close_fn: object = getattr(obj, "close", None)
+    if not callable(close_fn):
+        return
+    if suppress_errors:
+        with suppress(Exception, SystemExit), close_guard:
+            call.run(cast(Callable[[], object], close_fn))
+    else:
+        with close_guard:
+            call.run(cast(Callable[[], object], close_fn))
+
+
+def _close_server_streams_sync(
     responses: object | None,
     it: object | None,
+    call: _SyncServerCall[Any, Any],
+    close_guard: _ClientCallGuard,
+    *,
+    suppress_errors: bool,
 ) -> None:
+    try:
+        if responses is not None:
+            _close_server_obj_sync(responses, call, close_guard, suppress_errors=suppress_errors)
+    finally:
+        if it is not None and it is not responses:
+            _close_server_obj_sync(it, call, close_guard, suppress_errors=suppress_errors)
+
+
+def _close_and_finish_sync_orphan(item: _OrphanItem) -> None:
+    call, responses, it = item
     close_guard = _ClientCallGuard()
     try:
         if isinstance(call, _SyncServerCall):
-            for obj in (responses, it if it is not responses else None):
-                if obj is not None:
-                    close_fn: object = getattr(obj, "close", None)
-                    if callable(close_fn):
-                        with suppress(Exception, SystemExit), close_guard:
-                            call.run(cast(Callable[[], object], close_fn))
+            _close_server_streams_sync(responses, it, call, close_guard, suppress_errors=True)
     finally:
         with suppress(Exception, SystemExit):
             call.finish(close_guard.error)
@@ -883,9 +949,12 @@ def _orphan_worker_loop(q: queue.SimpleQueue[_OrphanItem]) -> None:
     global _orphan_worker_started
     try:
         while True:
-            call, responses, it = q.get()
-            with suppress(Exception, SystemExit):
-                _close_and_finish_sync_orphan(call, responses, it)
+            item: _OrphanItem | None = q.get()
+            try:
+                with suppress(Exception, SystemExit):
+                    _close_and_finish_sync_orphan(item)
+            finally:
+                item = None
     finally:
         restart = False
         with _orphan_worker_lock:
@@ -898,21 +967,25 @@ def _orphan_worker_loop(q: queue.SimpleQueue[_OrphanItem]) -> None:
 
 
 def _ensure_orphan_worker() -> None:
-    global _orphan_worker_started
+    global _orphan_worker_started, _orphan_worker_starting
     if _orphan_worker_started:
         return
     with _orphan_worker_lock:
-        if _orphan_worker_started:
+        if _orphan_worker_started or _orphan_worker_starting:
             return
-        q = _orphan_sync_calls
-        worker = threading.Thread(
-            target=_orphan_worker_loop,
-            args=(q,),
-            name="libo11y-connect-orphan-finalizer",
-            daemon=True,
-        )
-        worker.start()
-        _orphan_worker_started = True
+        _orphan_worker_starting = True
+        try:
+            q = _orphan_sync_calls
+            worker = threading.Thread(
+                target=_orphan_worker_loop,
+                args=(q,),
+                name="libo11y-connect-orphan-finalizer",
+                daemon=True,
+            )
+            worker.start()
+            _orphan_worker_started = True
+        finally:
+            _orphan_worker_starting = False
 
 
 def _enqueue_sync_orphan(item: _OrphanItem) -> None:
@@ -1029,12 +1102,9 @@ class _SyncServerStream[REQ, RES]:
         self._responses = None
         self._it = None
         try:
-            for obj in (responses, it if it is not responses else None):
-                if obj is not None:
-                    close_fn: object = getattr(obj, "close", None)
-                    if callable(close_fn):
-                        with close_guard:
-                            self._call.run(cast(Callable[[], object], close_fn))
+            _close_server_streams_sync(
+                responses, it, self._call, close_guard, suppress_errors=False
+            )
         finally:
             self._call.finish(error if error is not None else close_guard.error)
 
