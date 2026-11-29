@@ -106,6 +106,7 @@ export function exemplarsOf(point: DataPoint<unknown>): readonly Exemplar[];
 export class ExemplarStore {
     constructor(opts: ExemplarStoreOptions);
     attach(rm: ResourceMetrics): ResourceMetricsWithExemplars;
+    clear(): void;
     // @internal
     offer(m: ExemplarMeasurement): void;
 }

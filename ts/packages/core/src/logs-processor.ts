@@ -44,6 +44,7 @@ export class RedactingLogRecordProcessor implements LogRecordProcessor {
     if (record.severityText === undefined || record.severityText === "") {
       record.severityText = SeverityNumber[record.severityNumber] ?? `Severity(${record.severityNumber})`;
     }
+    if (record.body === undefined) record.body = "";
     if (isClassified(ctx ?? context.active())) return;
     const attrs = record.attributes as Record<string, unknown>;
     const out = this.policy.logAttributes(attrs as LogAttributes) as Record<string, unknown>;

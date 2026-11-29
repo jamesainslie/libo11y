@@ -681,6 +681,49 @@ test("a batch sent right after a revoke elsewhere is refused before the worker s
   });
 });
 
+test("revoke and regrant refuse a batch waiting on a consent storage read", async () => {
+  const queue = createFakeQueue();
+  const r = rig({ stored: "granted", queue });
+  await withWorker(r, BASE, async (h) => {
+    await r.ext.settle();
+    const local = r.worker.chrome.storage?.local;
+    assert.ok(local);
+    const get = local.get.bind(local);
+    let started = (): void => {};
+    let release = (): void => {};
+    const reading = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const stalled = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    local.get = async (key) => {
+      local.get = get;
+      started();
+      await stalled;
+      return get(key);
+    };
+
+    const reply = r.content.chrome.runtime.sendMessage(exportMessage());
+    try {
+      await reading;
+      await h.consent.revoke();
+      assert.equal(h.consent.grant(), "granted");
+    } finally {
+      release();
+      await reply;
+    }
+
+    assert.deepEqual(await reply, {
+      libo11y: 1,
+      type: "export-reply",
+      ok: false,
+      reason: "consent is not granted",
+    });
+    assert.equal(queue.entries.size, 0);
+  });
+});
+
 test("a queue that throws gets a refusal, not silence", async () => {
   const queue = createFakeQueue();
   const throwing: PersistentQueue = {

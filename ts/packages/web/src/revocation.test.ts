@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { exemplarsOf } from "@libo11y/core";
 import { exemplarStoreOf } from "@libo11y/core/testing";
 import { context, trace } from "@opentelemetry/api";
 import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
@@ -197,6 +198,50 @@ test("an injected metric reader exports only measurements made since revocation"
     assert.deepEqual(values, [1]);
     await web.consent.revoke();
     assert.equal((await web.shutdown()).ok, true);
+  } finally {
+    await web.shutdown();
+  }
+});
+
+test("an injected metric reader can attach only exemplars sampled after revocation", async () => {
+  const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+  const reader = new PeriodicExportingMetricReader({ exporter });
+  const web = await createTelemetry({
+    ...OPTIONS,
+    hermetic: true,
+    transport: { offlineQueue: false },
+    metricReader: reader,
+  });
+  try {
+    const tracer = web.tracerProvider.getTracer("t");
+    const counter = web.meterProvider.getMeter("m").createCounter("injected.counter");
+    const pre = tracer.startSpan("pre");
+    const preTrace = pre.spanContext().traceId;
+    counter.add(5, {}, trace.setSpan(context.active(), pre));
+    pre.end();
+
+    await web.consent.revoke();
+    web.consent.grant();
+    const post = tracer.startSpan("post");
+    const postTrace = post.spanContext().traceId;
+    counter.add(2, {}, trace.setSpan(context.active(), post));
+    post.end();
+
+    const collected = await reader.collect();
+    const metrics = exemplarStoreOf(web).attach(collected.resourceMetrics);
+    const exemplars = metrics.scopeMetrics.flatMap((scope) =>
+      scope.metrics
+        .filter((metric) => metric.descriptor.name === "injected.counter")
+        .flatMap((metric) => metric.dataPoints.flatMap((point) => exemplarsOf(point))),
+    );
+    assert.ok(
+      exemplars.every((exemplar) => exemplar.traceId !== preTrace),
+      "no exemplar from before revocation",
+    );
+    assert.deepEqual(
+      exemplars.map(({ traceId, value }) => ({ traceId, value })),
+      [{ traceId: postTrace, value: 2 }],
+    );
   } finally {
     await web.shutdown();
   }
