@@ -10,8 +10,8 @@ use opentelemetry::trace::{Span as _, Tracer as _};
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 
 use common::{
-    BlockingShutdown, Gate, HangingMetrics, HangingSpans, PanickingShutdown, Release,
-    ShutdownCounter, Spans, hermetic,
+    BlockingShutdown, Gate, HangingMetrics, HangingSpans, PanickingSetResourceProcessor,
+    PanickingShutdown, Release, ShutdownCounter, Spans, hermetic,
 };
 use libo11y::{EnvLookup, Environment, Error, PiiMode, Sdk, Signal};
 
@@ -420,4 +420,129 @@ fn panicking_user_callbacks_during_build_do_not_abort_and_clean_up_siblings() {
         span_exp.wait_for(1, WAIT_BOUND, label);
         log_exp.wait_for(1, WAIT_BOUND, label);
     }
+}
+
+#[test]
+fn panicking_env_lookup_during_build_shuts_down_injected_parts_once() {
+    const WAIT_BOUND: Duration = Duration::from_secs(2);
+
+    for panic_key in [
+        "OTEL_METRICS_EXEMPLAR_FILTER",
+        "OTEL_METRIC_EXPORT_INTERVAL",
+        "OTEL_BLRP_MAX_QUEUE_SIZE",
+    ] {
+        let (metric_exp, extra_sink, log_exp) = (
+            ShutdownCounter::default(),
+            ShutdownCounter::default(),
+            ShutdownCounter::default(),
+        );
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let env = EnvLookup::from_fn(move |key| {
+                assert!(key != panic_key, "simulated EnvLookup panic on {key}");
+                match key {
+                    "OTEL_TRACES_EXPORTER" => Some("none".to_owned()),
+                    _ => None,
+                }
+            });
+            let _ = Sdk::builder()
+                .service_name("panic-env")
+                .environment(Environment::Test)
+                .env_lookup(env)
+                .with_metric_exporter(metric_exp.clone())
+                .with_extra_metric_sink(extra_sink.clone())
+                .with_log_exporter(log_exp.clone())
+                .build();
+        }));
+        assert!(unwound.is_err(), "{panic_key}: EnvLookup panic propagates");
+        metric_exp.wait_for(1, WAIT_BOUND, panic_key);
+        extra_sink.wait_for(1, WAIT_BOUND, panic_key);
+        log_exp.wait_for(1, WAIT_BOUND, panic_key);
+    }
+}
+
+#[test]
+fn panicking_span_processor_set_resource_shuts_down_all_components_once() {
+    const WAIT_BOUND: Duration = Duration::from_secs(2);
+
+    let (proc_counter, span_exp, metric_exp, log_exp) = (
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+    );
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = hermetic("panic-set-resource")
+            .with_span_processor(PanickingSetResourceProcessor(proc_counter.clone()))
+            .with_span_exporter(span_exp.clone())
+            .with_metric_exporter(metric_exp.clone())
+            .with_log_exporter(log_exp.clone())
+            .build();
+    }));
+    assert!(unwound.is_err(), "set_resource panic propagates");
+    proc_counter.wait_for(1, WAIT_BOUND, "injected span processor");
+    span_exp.wait_for(1, WAIT_BOUND, "span exporter");
+    metric_exp.wait_for(1, WAIT_BOUND, "metric exporter");
+    log_exp.wait_for(1, WAIT_BOUND, "log exporter");
+}
+
+#[test]
+fn custom_span_processor_failure_does_not_starve_batch_span_exporter() {
+    const GATE_DELAY: Duration = Duration::from_secs(4);
+    const DISCARD_BOUND: Duration = Duration::from_secs(3);
+
+    // 1. Blocked custom SpanProcessor: explicit shutdown returns a trace
+    //    timeout under the deadline, while the batch span exporter still
+    //    flushes buffered spans and shuts down before the gate opens.
+    let gate = Gate::default();
+    let _release = Release(gate.clone());
+    gate.open_after(GATE_DELAY);
+    let spans = Spans::default();
+    let sdk = hermetic("blocked-span-proc")
+        .with_span_processor(BlockingShutdown(gate.clone()))
+        .with_span_exporter(spans.clone())
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("op").end();
+
+    let start = Instant::now();
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_millis(500))
+        .expect_err("blocked span processor times out");
+    assert!(
+        start.elapsed() < DISCARD_BOUND,
+        "shutdown waited {:?}, expected < {DISCARD_BOUND:?}",
+        start.elapsed()
+    );
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(err.failures()[0].is_timeout(), "{err}");
+    assert!(
+        !gate.is_open(),
+        "batch span exporter must finish while custom processor gate is still closed"
+    );
+    assert_eq!(spans.names(), ["op"], "buffered span flushed");
+    assert!(spans.was_shut_down(), "batch span exporter shut down");
+    drop(sdk);
+
+    // 2. Panicking custom SpanProcessor: explicit shutdown reports the trace
+    //    panic while the batch span exporter still flushes and shuts down.
+    let spans = Spans::default();
+    let sdk = hermetic("panicking-span-proc")
+        .with_span_processor(PanickingShutdown)
+        .with_span_exporter(spans.clone())
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("op").end();
+
+    let err = sdk
+        .shutdown_with_timeout(Duration::from_secs(1))
+        .expect_err("panicking span processor fails traces");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert_eq!(
+        err.failures()[0].to_string(),
+        "o11y: shutdown traces: the provider panicked"
+    );
+    assert_eq!(spans.names(), ["op"], "buffered span flushed");
+    assert!(spans.was_shut_down(), "batch span exporter shut down");
 }
