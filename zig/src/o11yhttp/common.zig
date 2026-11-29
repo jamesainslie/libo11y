@@ -107,19 +107,28 @@ pub fn formatServerTiming(buf: *[server_timing_len]u8, sc: o11y.SpanContext) ?[]
 }
 
 pub const TargetParts = struct {
+    /// Host (and optional `:port`) from an absolute-form target, empty for
+    /// origin-form or asterisk-form targets. Userinfo before `@` is stripped.
+    authority: []const u8 = "",
     path: []const u8,
     query: []const u8,
 };
 
 /// Splits an HTTP request target (`"/users/42?expand=1#frag"` or absolute-form
-/// `"http://example.test/users/42?expand=1#frag"`) into path and query slices
-/// (stripping any scheme+authority and fragment, matching Go's `net/http`).
+/// `"http://example.test:8080/users/42?expand=1#frag"`) into authority, path,
+/// and query slices (stripping any fragment and userinfo, matching Go's
+/// `net/http` where absolute-form target authority overrides `Host`).
 pub fn splitTarget(target: []const u8) TargetParts {
     const no_frag = if (std.mem.indexOfScalar(u8, target, '#')) |h| target[0..h] else target;
     const q_idx = std.mem.indexOfScalar(u8, no_frag, '?');
     const raw_path = if (q_idx) |q| no_frag[0..q] else no_frag;
     const query = if (q_idx) |q| no_frag[q + 1 ..] else "";
-    return .{ .path = extractTargetPath(raw_path), .query = query };
+    const parsed = parseAbsoluteTarget(raw_path);
+    return .{
+        .authority = parsed.authority,
+        .path = parsed.path,
+        .query = query,
+    };
 }
 
 /// Extracts the path component from an HTTP request target without query or
@@ -127,15 +136,26 @@ pub fn splitTarget(target: []const u8) TargetParts {
 /// untouched; absolute-form (`"http://example.test/a/b"`) strips the scheme
 /// and authority.
 pub fn extractTargetPath(raw_path: []const u8) []const u8 {
-    if (raw_path.len == 0 or raw_path[0] == '/' or raw_path[0] == '*') return raw_path;
-    const sep = std.mem.indexOf(u8, raw_path, "://") orelse return raw_path;
-    if (sep == 0 or !std.ascii.isAlphabetic(raw_path[0])) return raw_path;
+    return parseAbsoluteTarget(raw_path).path;
+}
+
+fn parseAbsoluteTarget(raw_path: []const u8) struct { authority: []const u8, path: []const u8 } {
+    if (raw_path.len == 0 or raw_path[0] == '/' or raw_path[0] == '*') {
+        return .{ .authority = "", .path = raw_path };
+    }
+    const sep = std.mem.indexOf(u8, raw_path, "://") orelse return .{ .authority = "", .path = raw_path };
+    if (sep == 0 or !std.ascii.isAlphabetic(raw_path[0])) return .{ .authority = "", .path = raw_path };
     for (raw_path[1..sep]) |c| {
-        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return raw_path;
+        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') {
+            return .{ .authority = "", .path = raw_path };
+        }
     }
     const after_scheme = raw_path[sep + 3 ..];
-    const slash = std.mem.indexOfScalar(u8, after_scheme, '/') orelse return "";
-    return after_scheme[slash..];
+    const slash = std.mem.indexOfScalar(u8, after_scheme, '/');
+    const raw_auth = if (slash) |s| after_scheme[0..s] else after_scheme;
+    const authority = if (std.mem.lastIndexOfScalar(u8, raw_auth, '@')) |at| raw_auth[at + 1 ..] else raw_auth;
+    const path = if (slash) |s| after_scheme[s..] else "";
+    return .{ .authority = authority, .path = path };
 }
 
 /// Percent-decodes a URL path into `arena` for `ignore_paths` glob matching

@@ -180,8 +180,8 @@ pub const Middleware = struct {
         res: *httpz.Response,
         executor: anytype,
     ) !void {
-        const path_only = common.extractTargetPath(req.url.path);
-        const decoded_path = common.decodePath(req.arena, path_only) catch path_only;
+        const target_parts = common.splitTarget(req.url.path);
+        const decoded_path = common.decodePath(req.arena, target_parts.path) catch target_parts.path;
         if (self.options.ignore_paths.len > 0 and glob.matchesAny(self.options.ignore_paths, decoded_path)) {
             return executor.next();
         }
@@ -221,7 +221,8 @@ pub const Middleware = struct {
         attr_n += 1;
         attrs_buf[attr_n] = o11y.kv("url.path", decoded_path);
         attr_n += 1;
-        if (req.header("host")) |host_hdr| {
+        const effective_host: ?[]const u8 = if (target_parts.authority.len > 0) target_parts.authority else req.header("host");
+        if (effective_host) |host_hdr| {
             const hp = common.parseHostPort(host_hdr, common.defaultPortForScheme(self.options.scheme));
             if (hp.address.len > 0) {
                 attrs_buf[attr_n] = o11y.kv("server.address", hp.address);

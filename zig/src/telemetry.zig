@@ -1158,6 +1158,7 @@ fn finishBuild(
             .limits = log_limits,
             .processors = &.{self.owned_batch_log_processor.?.processor()},
             .policy = self.policy.attributePolicy(),
+            .on_error = self.error_handler,
         });
         otlp_logger_ptr = self.logger_provider.?.logger(.{ .name = self.scope_name });
     }
@@ -3374,9 +3375,18 @@ test "PII hashing parity across Record, struct literals, replacer rename, and bo
     try testing.expect(em_ns < 500 * std.time.ns_per_ms);
 }
 
-test "Telemetry.event drops event on OTLP leg when attribute value length limit truncates event.name" {
+test "Telemetry.event drops event on OTLP leg and notifies error_handler when attribute value length limit truncates event.name" {
     var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
     defer log_exp.deinit();
+
+    const ErrCap = struct {
+        count: usize = 0,
+        fn report(ptr: ?*anyopaque, component: []const u8, _: processor.ExportError, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (std.mem.eql(u8, component, "logger")) self.count += 1;
+        }
+    };
+    var cap: ErrCap = .{};
 
     const env_pairs = [_][2][]const u8{
         .{ "OTEL_TRACES_EXPORTER", "none" },
@@ -3389,6 +3399,7 @@ test "Telemetry.event drops event on OTLP leg when attribute value length limit 
         .environment = "test",
         .console_enabled = false,
         .log_exporter = log_exp.exporter(),
+        .error_handler = .{ .ptr = &cap, .report = ErrCap.report },
         .runtime_metrics = false,
         .startup_summary = false,
     });
@@ -3397,11 +3408,21 @@ test "Telemetry.event drops event on OTLP leg when attribute value length limit 
     t.event(.background, "order.placed", .{ .order_id = "o1" });
     _ = t.forceFlush(.fromSeconds(5));
     try testing.expectEqual(@as(usize, 0), log_exp.records.items.len);
+    try testing.expectEqual(@as(usize, 1), cap.count);
 }
 
 test "Telemetry.event drops event on OTLP leg when OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT=0" {
     var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
     defer log_exp.deinit();
+
+    const ErrCap = struct {
+        count: usize = 0,
+        fn report(ptr: ?*anyopaque, component: []const u8, _: processor.ExportError, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (std.mem.eql(u8, component, "logger")) self.count += 1;
+        }
+    };
+    var cap: ErrCap = .{};
 
     const env_pairs = [_][2][]const u8{
         .{ "OTEL_TRACES_EXPORTER", "none" },
@@ -3414,6 +3435,7 @@ test "Telemetry.event drops event on OTLP leg when OTEL_LOGRECORD_ATTRIBUTE_COUN
         .environment = "test",
         .console_enabled = false,
         .log_exporter = log_exp.exporter(),
+        .error_handler = .{ .ptr = &cap, .report = ErrCap.report },
         .runtime_metrics = false,
         .startup_summary = false,
     });
@@ -3423,6 +3445,7 @@ test "Telemetry.event drops event on OTLP leg when OTEL_LOGRECORD_ATTRIBUTE_COUN
     _ = t.forceFlush(.fromSeconds(5));
     // OTLP leg cannot carry event.name with count limit 0, so the event must be dropped.
     try testing.expectEqual(@as(usize, 0), log_exp.records.items.len);
+    try testing.expectEqual(@as(usize, 1), cap.count);
 }
 
 test "TracerProvider honors OTEL_SPAN_* and OTEL_ATTRIBUTE_* limits outside hermetic mode" {
@@ -3666,9 +3689,10 @@ test "deinit waits for a concurrent shutdown caller paused before deadline compu
     }.run, .{t});
 
     // Wait until the caller has entered shutdown() before deadline_mod.after().
+    // Leave the test hook pointers immutable while caller is running so it
+    // always observes allow_continue without a data race; the second shutdown
+    // uses shutdownBy and deinit sees shutdown_started == true.
     entered.waitUncancelable(testing.io);
-    t.test_shutdown_entered = null;
-    t.test_allow_shutdown_continue = null;
 
     // A second shutdown completes via shutdownBy (bypassing the test hook),
     // after which deinit runs and must still wait for the first caller.

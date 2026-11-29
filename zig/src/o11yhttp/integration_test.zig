@@ -1449,8 +1449,8 @@ test "o11yhttp loopback: absolute-form request target extracts path for url.path
         var w = stream.writer(testing.io, &wbuf);
         var r = stream.reader(testing.io, &rbuf);
         try w.interface.writeAll(
-            "GET http://example.test/files/a%20b?x=1 HTTP/1.1\r\n" ++
-                "Host: example.test\r\n" ++
+            "GET http://example.test:8080/files/a%20b?x=1 HTTP/1.1\r\n" ++
+                "Host: other.test\r\n" ++
                 "Connection: close\r\n\r\n",
         );
         try w.interface.flush();
@@ -1459,6 +1459,9 @@ test "o11yhttp loopback: absolute-form request target extracts path for url.path
     try srv.waitHandled(1);
     const sp = try rec.expectSpan("GET");
     try testing.expectEqualStrings("/files/a b", findAttr(sp.attributes.items, "url.path").?.string);
+    // Absolute-form authority overrides Host for server.address and server.port.
+    try testing.expectEqualStrings("example.test", findAttr(sp.attributes.items, "server.address").?.string);
+    try testing.expectEqual(@as(i64, 8080), findAttr(sp.attributes.items, "server.port").?.int);
     rec.reset();
 
     // Ignored absolute-form target matches /ignored/* after stripping authority and decoding.

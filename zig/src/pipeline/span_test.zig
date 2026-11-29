@@ -476,7 +476,7 @@ test "concurrent provider shutdown callers wait for the first and share its resu
     try testing.expectError(error.ExportFailed, f2.await(testing.io));
 }
 
-test "span attribute_value_length truncates span, event, link, and string_array values by code points" {
+test "span attribute_value_length truncates span attributes by code points and leaves event and link attributes untruncated" {
     var h: Harness = undefined;
     try h.init(.{ .limits = .{ .attribute_value_length = 2 } });
     defer h.deinit();
@@ -494,8 +494,10 @@ test "span attribute_value_length truncates span, event, link, and string_array 
     try testing.expectEqualStrings("aé", attribute.find(d.attributes.items, "bad").?.string);
     try testing.expectEqualStrings("hé", attribute.find(d.attributes.items, "arr").?.string_array[0]);
     try testing.expectEqualStrings("aé", attribute.find(d.attributes.items, "arr").?.string_array[1]);
-    try testing.expectEqualStrings("hé", attribute.find(d.events.items[0].attributes, "ev.str").?.string);
-    try testing.expectEqualStrings("hé", attribute.find(d.links.items[0].attributes, "ln.str").?.string);
+    // Matching Go OTel SDK v1.47.0 (sdk/trace/span.go): event and link
+    // attributes are not truncated by AttributeValueLengthLimit.
+    try testing.expectEqualStrings("héllo", attribute.find(d.events.items[0].attributes, "ev.str").?.string);
+    try testing.expectEqualStrings("héllo", attribute.find(d.links.items[0].attributes, "ln.str").?.string);
 }
 
 test "span.limitsFromEnv matches Go firstInt and strconv.Atoi semantics" {

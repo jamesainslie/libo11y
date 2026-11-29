@@ -292,6 +292,7 @@ pub fn summarize(arena: Allocator, sanitized: []const u8, dialect: Dialect) Allo
 
     var subquery: std.ArrayList(bool) = .empty;
     var collection: []const u8 = "";
+    var seen_join = false;
 
     var k: usize = 0;
     while (k + 1 < toks.len) : (k += 1) {
@@ -310,7 +311,10 @@ pub fn summarize(arena: Allocator, sanitized: []const u8, dialect: Dialect) Allo
         if (subquery.items.len > 0 and !subquery.items[subquery.items.len - 1]) {
             continue;
         }
-        const kw_kind = namesTable(operation, toks, k, subquery.items.len > 0) orelse continue;
+        const kw_kind = namesTable(operation, toks, k, subquery.items.len > 0, seen_join, sqlite) orelse continue;
+        if (kw_kind == .join and subquery.items.len == 0) {
+            seen_join = true;
+        }
         var j = k + 1;
         if (kw_kind == .table) {
             j = skipIfExists(toks, j);
@@ -552,7 +556,14 @@ fn skipSQLiteIndexHint(toks: []const []const u8, i: usize) usize {
     return i;
 }
 
-fn namesTable(operation: []const u8, toks: []const []const u8, k: usize, in_subquery: bool) ?TableKeyword {
+fn namesTable(
+    operation: []const u8,
+    toks: []const []const u8,
+    k: usize,
+    in_subquery: bool,
+    seen_join: bool,
+    sqlite: bool,
+) ?TableKeyword {
     const tok = toks[k];
     if (std.ascii.eqlIgnoreCase(tok, "JOIN")) return .join;
     if (std.ascii.eqlIgnoreCase(tok, "INTO")) return .into;
@@ -566,11 +577,55 @@ fn namesTable(operation: []const u8, toks: []const []const u8, k: usize, in_subq
         return .update;
     }
     if (std.ascii.eqlIgnoreCase(tok, "USING")) {
-        if ((std.mem.eql(u8, operation, "DELETE") or std.mem.eql(u8, operation, "MERGE")) and !in_subquery) {
-            return .using;
+        if ((!std.mem.eql(u8, operation, "DELETE") and !std.mem.eql(u8, operation, "MERGE")) or in_subquery) {
+            return null;
         }
+        if (k + 1 < toks.len and std.mem.eql(u8, toks[k + 1], "(")) {
+            // A top-level USING (...) in DELETE or MERGE can only be a
+            // JOIN ... USING (col, ...) column list after a top-level JOIN
+            // and when the parenthesized group is a closed flat identifier
+            // list. Any other parenthesized USING source names a table source
+            // so summarize fails closed, matching Go.
+            if (!seen_join or !isFlatColumnList(toks, k + 1, sqlite)) {
+                return .using;
+            }
+            return null;
+        }
+        return .using;
     }
     return null;
+}
+
+/// Reports whether `toks[open_idx..]` starts with a closed, non-empty flat
+/// identifier list of the form `"(" name ("," name)* ")"` (matching Go).
+fn isFlatColumnList(toks: []const []const u8, open_idx: usize, sqlite: bool) bool {
+    if (open_idx >= toks.len or !std.mem.eql(u8, toks[open_idx], "(")) {
+        return false;
+    }
+    var i = open_idx + 1;
+    while (true) {
+        if (i >= toks.len or !isName(toks[i], sqlite)) {
+            return false;
+        }
+        if (std.ascii.eqlIgnoreCase(toks[i], "SELECT") or
+            std.ascii.eqlIgnoreCase(toks[i], "WITH") or
+            std.ascii.eqlIgnoreCase(toks[i], "VALUES") or
+            std.ascii.eqlIgnoreCase(toks[i], "TABLE"))
+        {
+            return false;
+        }
+        i += 1;
+        if (i >= toks.len) {
+            return false;
+        }
+        if (std.mem.eql(u8, toks[i], ")")) {
+            return true;
+        }
+        if (!std.mem.eql(u8, toks[i], ",")) {
+            return false;
+        }
+        i += 1;
+    }
 }
 
 fn skipIfExists(toks: []const []const u8, start: usize) usize {
@@ -1197,6 +1252,21 @@ test "sqltext summarize: PostgreSQL USING, TABLESAMPLE, and MySQL index hints ma
         .{ .in = "DELETE FROM dst USING (VALUES (?)) AS s(id) WHERE dst.id = s.id", .op = "DELETE", .coll = "", .dialect = .standard },
         .{ .in = "DELETE FROM dst USING (SELECT ?) AS s(id) WHERE dst.id = s.id", .op = "DELETE", .coll = "", .dialect = .standard },
         .{ .in = "MERGE INTO t USING t ON t.id = t.id WHEN MATCHED AND EXISTS (SELECT ? FROM t a JOIN t b USING (id)) THEN DELETE", .op = "MERGE", .coll = "t", .dialect = .standard },
+        .{ .in = "DELETE t FROM t JOIN t AS t2 USING (id)", .op = "DELETE", .coll = "t", .dialect = .standard },
+        .{ .in = "DELETE FROM t USING t a JOIN t b USING (id) WHERE a.x = ?", .op = "DELETE", .coll = "t", .dialect = .standard },
+        .{ .in = "MERGE INTO t USING t a JOIN t b USING (id) ON t.id = a.id WHEN MATCHED THEN DELETE", .op = "MERGE", .coll = "t", .dialect = .standard },
+        .{ .in = "MERGE INTO dst USING ((VALUES (?))) AS s(id) ON dst.id = s.id WHEN MATCHED THEN DELETE", .op = "MERGE", .coll = "", .dialect = .standard },
+        .{ .in = "MERGE INTO dst USING (TABLE src) ON dst.id = src.id WHEN MATCHED THEN DELETE", .op = "MERGE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM dst USING (TABLE src) WHERE dst.id = src.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM t USING (a JOIN b ON a.id = b.id) WHERE t.id = a.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "MERGE INTO t USING (a JOIN b ON a.id = b.id) ON t.id = a.id WHEN MATCHED THEN DELETE", .op = "MERGE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM t USING ((a JOIN b ON a.id = b.id)) WHERE t.id = a.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM t USING (a CROSS JOIN b) WHERE t.id = a.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM t USING (a) WHERE t.id = a.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "MERGE INTO t USING (a) ON t.id = a.id WHEN MATCHED THEN DELETE", .op = "MERGE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM t USING (a, b) WHERE t.id = a.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b ON a.id = b.id) USING (a)", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)", .op = "DELETE", .coll = "t", .dialect = .standard },
         .{ .in = "SELECT * FROM t1 USE INDEX (), t2", .op = "SELECT", .coll = "", .dialect = .mysql },
         .{ .in = "DELETE FROM unnest USING unnest(?)", .op = "DELETE", .coll = "", .dialect = .standard },
     };

@@ -108,9 +108,12 @@ Requires Zig 0.17.1.
 - A blank or whitespace-only `service.version` passed through
   `Options.resource_attributes` after `Options.service_version` falls back
   to `0.0.0-unknown` and sets `o11y.config.service_version_fallback=true`,
-  matching Go. Unicode whitespace trimming (`strings.TrimSpace`) now
-  applies to `service.version`, `service.instance.id`, `service.name`, and
-  `deployment.environment.name`.
+  matching Go. Unicode whitespace trimming (`strings.TrimSpace`) applies to
+  `service.version`, `service.instance.id`, `service.name`, and
+  `Options.environment`, while `deployment.environment.name` from
+  `Options.resource_attributes` or `OTEL_RESOURCE_ATTRIBUTES` and entries in
+  `Options.extra_environments` are validated verbatim as exported, matching
+  Go.
 - `OTEL_RESOURCE_ATTRIBUTES` keeps the raw value on invalid `%` escapes
   and reports both invalid escapes and entries missing `=` to the error
   handler, matching Go's `sdk/resource`.
@@ -121,37 +124,71 @@ Requires Zig 0.17.1.
   `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT`, `OTEL_SPAN_LINK_COUNT_LIMIT`,
   `OTEL_LINK_ATTRIBUTE_COUNT_LIMIT`, and fallbacks
   `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`, `OTEL_ATTRIBUTE_COUNT_LIMIT`),
-  matching Go.
+  matching Go. `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` truncates span
+  attributes by Unicode code points and leaves span event and link
+  attributes untruncated, matching Go OTel SDK v1.47.0.
 - `MeterProvider` deep-copies all strings and slices inside `Options.views`
   and `Options.histogram_buckets` into its own arena, so callers can free
   configuration buffers immediately after `init` or `setup`.
 - Hashed composite PII conversion (`PiiConversion`) matches `pii.canonical`
-  and Go on depth-17 nodes, cycle back-edges, and duplicate map keys, and
-  the OTLP log leg runs sensitivity classification before wire node/cycle
-  truncation so console, extra sinks, OTLP, and Go produce identical HMAC
-  tokens.
-- `Telemetry.event` drops an event on any leg where classification OOM or
-  `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT=0` prevents preserving `event.name`.
-- `Record` caps container allocations and iterations by remaining node
-  budget and breaks cycles at the first repeated ancestor.
+  and Go on depth-17 nodes, cycle back-edges, empty maps, and duplicate map
+  keys, and the OTLP log leg runs sensitivity classification before wire
+  node/cycle truncation with per-attribute `CopyState` budgets so console,
+  extra sinks, OTLP, and Go produce identical HMAC tokens.
+- `Telemetry.event` drops an event on the OTLP leg and notifies
+  `Options.error_handler` when classification OOM,
+  `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`, or
+  `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT` prevents preserving
+  `event.name` intact.
+- `Record` and `redact.toLogValue` deep-copy `log_record.Value` graphs via
+  memoized isomorphic copying keyed by `(kind, ptr, len)` so shared DAG
+  subgraphs copy in O(distinct nodes) time and memory, wide composites stay
+  whole for downstream PII hashing, and cyclic maps preserve their back-edge
+  structure in the target arena. `Record.setAttrs` also accepts pointers to
+  `[N]log_record.KeyValue` arrays and fixes struct-literal compilation.
+- `LogPipeline` enforces its 2,048-node composite walk budget by nesting
+  depth (so nested empty-keyed inline groups cannot reset the budget),
+  charges empty maps and whole-mode `attr_replacer` walks, and runs
+  `attr_replacer` before array hashing/truncation so renaming a wide array
+  to a PII key hashes the full array.
 - `o11ytest.Recorder.checkConforms` checks secret sensitivity on `.map`
   keys before recursing and recurses into nested `.array` elements.
-- `Telemetry.shutdown` bounds its best-effort `o11y.telemetry.dropped`
-  writes by the caller's deadline in a non-cancelable task (skipping the
-  best-effort write when no task can start), detaches global `std.log`
-  routing without blocking on in-flight readers, and `Telemetry.deinit`
-  always waits for the elected shutdown caller, awaits the dropped-event
-  task without canceling it, and drains in-flight `std.log` readers before
-  freeing the SDK.
+- `Telemetry.shutdown` and `Telemetry.shutdownBy` track active callers on
+  entry so `Telemetry.deinit` drains every in-flight shutdown caller before
+  freeing the SDK. When `Io.concurrent` returns `ConcurrencyUnavailable`,
+  `shutdown` reports `error.ExportFailed` within the caller's deadline for
+  unscheduled active providers instead of blocking inline, and `deinit` runs
+  the deferred teardown. Best-effort `o11y.telemetry.dropped` writes run in
+  a separate non-cancelable task bounded for the initiating caller by its
+  deadline and awaited by `Telemetry.deinit`; if the `Io` cannot start that
+  task, the best-effort write is skipped so shutdown stays bounded. Global
+  `std.log` routing is detached during shutdown without waiting for
+  in-flight readers, and `Telemetry.deinit` drains any in-flight readers
+  before freeing memory.
+- `TracerProvider` gates `Tracer.start`, `Span.end`, and `forceFlush`
+  against `shutdown` (matching `LoggerProvider` and Go), draining in-flight
+  processor calls before shutting processors down and releasing spans ended
+  after shutdown without invoking `onEnd`.
 - `PeriodicReader` keeps running when an injected metric exporter returns
   `error.Canceled` on its own, reporting the failure to the error handler
   instead of stopping periodic collection permanently.
 - `o11y.shutdownOnSignals` tracks active POSIX signal handler writes with
   an atomic reference count and drains them in `disarm` before closing the
   self-pipe descriptor.
-- On Darwin and BSD targets, the OTLP transports connect with a
-  non-blocking POSIX socket and `poll`/`SO_ERROR` check so an `EINTR`
-  during `connect` never triggers Zig 0.17.1's Debug `EISCONN` panic.
+- On Darwin and BSD targets, the OTLP transports resolve hostnames in a
+  detached refcounted worker thread and connect with a non-blocking POSIX
+  socket and `poll`/`SO_ERROR` check so an `EINTR` during `connect` never
+  triggers Zig 0.17.1's Debug `EISCONN` panic, stalled `getaddrinfo` calls
+  never hold callers past `limit`, and expired dial deadlines propagate as
+  `error.Timeout` (`.timeout`) on both HTTP and gRPC.
+- `o11ypg` and `o11ysqlite` SQL collection inference matches Go on
+  PostgreSQL `DELETE`/`MERGE ... USING`, `JOIN ... USING (col, ...)`,
+  `TABLESAMPLE`, and MySQL index hints.
+- `o11yhttp` and `o11yhttpz` strip scheme and authority from absolute-form
+  request targets for `url.path` and `ignore_paths`, prefer absolute-form
+  target authority over `Host` for `server.address` and `server.port`, and
+  step invalid UTF-8 bytes singly in `ignore_paths` `?` globs so invalid
+  percent-decoded sequences cannot cross `/` boundaries.
 
 ### Fixed
 
