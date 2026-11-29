@@ -1087,6 +1087,135 @@ func TestOTLPSinkHTTPOversized200ResponseFailsPermanently(t *testing.T) {
 			t.Fatalf("classifySinkRejection = %+v, want 503", rej)
 		}
 	})
+
+	t.Run("empty 200 body with gzip Content-Encoding succeeds", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		if err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()}); err != nil {
+			t.Fatalf("Export failed on empty 200 gzipped response: %v", err)
+		}
+	})
+
+	t.Run("HTTP 204 fails permanently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()})
+		se, ok := errors.AsType[*sinkRejectError](err)
+		if !ok || se.retryable || se.status != http.StatusInternalServerError {
+			t.Fatalf("err = %v (type %T), want non-retryable 500 sinkRejectError", err, err)
+		}
+	})
+
+	t.Run("HTTP 200 malformed protobuf fails permanently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte{0xff, 0xff, 0xff})
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()})
+		se, ok := errors.AsType[*sinkRejectError](err)
+		if !ok || se.retryable || se.status != http.StatusInternalServerError {
+			t.Fatalf("err = %v (type %T), want non-retryable 500 sinkRejectError", err, err)
+		}
+	})
+
+	t.Run("HTTP 200 malformed JSON fails permanently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{bad"))
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()})
+		se, ok := errors.AsType[*sinkRejectError](err)
+		if !ok || se.retryable || se.status != http.StatusInternalServerError {
+			t.Fatalf("err = %v (type %T), want non-retryable 500 sinkRejectError", err, err)
+		}
+	})
+
+	t.Run("HTTP 200 unsupported Content-Type fails permanently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>login</html>"))
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()})
+		se, ok := errors.AsType[*sinkRejectError](err)
+		if !ok || se.retryable || se.status != http.StatusInternalServerError {
+			t.Fatalf("err = %v (type %T), want non-retryable 500 sinkRejectError", err, err)
+		}
+	})
+
+	t.Run("empty 200 body with unset Content-Type and gzip Content-Encoding succeeds", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		if err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()}); err != nil {
+			t.Fatalf("Export failed on empty 200 gzipped response with unset Content-Type: %v", err)
+		}
+	})
+
+	t.Run("HTTP 200 empty JSON body fails permanently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()})
+		se, ok := errors.AsType[*sinkRejectError](err)
+		if !ok || se.retryable || se.status != http.StatusInternalServerError {
+			t.Fatalf("err = %v (type %T), want non-retryable 500 sinkRejectError", err, err)
+		}
+	})
+
+	t.Run("HTTP 200 unsupported Content-Encoding fails permanently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			w.Header().Set("Content-Encoding", "br")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("compressed-bytes"))
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()})
+		se, ok := errors.AsType[*sinkRejectError](err)
+		if !ok || se.retryable || se.status != http.StatusInternalServerError {
+			t.Fatalf("err = %v (type %T), want non-retryable 500 sinkRejectError", err, err)
+		}
+	})
 }
 
 func selfSignedCert(t *testing.T) (tls.Certificate, *x509.CertPool) {

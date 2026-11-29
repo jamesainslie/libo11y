@@ -117,7 +117,7 @@ func TestAppMetricSumMerged(t *testing.T) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 	m := sms[0].Metrics[0]
-	if m.Unit != "{item}" || !m.Data.(metricdata.Sum[float64]).IsMonotonic {
+	if m.Unit != "{item}" || !m.Data.(metricdata.Sum[int64]).IsMonotonic {
 		t.Fatalf("%+v", m)
 	}
 }
@@ -933,7 +933,7 @@ func TestAppMetricPreservesDistinctInstrumentationScopes(t *testing.T) {
 			mod = v.AsString()
 		}
 		k := wantScope{name: sm.Scope.Name, version: sm.Scope.Version, schemaURL: sm.Scope.SchemaURL, mod: mod}
-		gotVals[k] = sm.Metrics[0].Data.(metricdata.Sum[float64]).DataPoints[0].Value
+		gotVals[k] = float64(sm.Metrics[0].Data.(metricdata.Sum[int64]).DataPoints[0].Value)
 	}
 	want := map[wantScope]float64{
 		{name: "shop-web", version: "1.0.0"}: 1,
@@ -1043,5 +1043,187 @@ func TestAppMetricNoProducerExcludesNoRecordedValue(t *testing.T) {
 	code, resp = postMetrics(t, h, md2, "203.0.113.6:1000")
 	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 0 {
 		t.Fatalf("all-flagged batch: code=%d rejected=%d msg=%q, want 200 with 0 rejected", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+}
+
+func TestAppMetricScopeAttrCapIsOrderIndependent(t *testing.T) {
+	p := NewMetricProducer()
+	r := newManualReader(t, p)
+	cfg, err := ParseConfig([]byte("limits: {max_attributes: 1}\n" + testConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(WithConfig(cfg), WithMetricProducer(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	// Send the same two scope attributes in opposite wire orders. Both must
+	// keep the canonical first key ("shop.a") and merge into one scope totaling 5.
+	for i, order := range [][2][2]string{
+		{{"shop.a", "1"}, {"shop.b", "2"}},
+		{{"shop.b", "2"}, {"shop.a", "1"}},
+	} {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "shop-web")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("shop-web")
+		for _, kv := range order {
+			sm.Scope().Attributes().PutStr(kv[0], kv[1])
+		}
+		addDeltaSum(sm.Metrics(), "cart.adds", int64(i+2), nil) // 2 then 3
+		code, resp := postMetrics(t, h, md, fmt.Sprintf("203.0.113.%d:1000", 10+i))
+		if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 0 {
+			t.Fatalf("request %d: code=%d rejected=%d msg=%q", i, code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+		}
+	}
+
+	sms := collect(t, r)
+	if len(sms) != 1 {
+		t.Fatalf("got %d ScopeMetrics, want 1 merged scope regardless of attribute wire order: %+v", len(sms), sms)
+	}
+	if v, ok := sms[0].Scope.Attributes.Value("shop.a"); !ok || v.AsString() != "1" {
+		t.Fatalf("kept scope attrs = %+v, want shop.a=1", sms[0].Scope.Attributes)
+	}
+	got := flatten(sms)
+	if got["cart.adds{service.name=shop-web}"] != 5 {
+		t.Fatalf("got %v, want total 5", got)
+	}
+
+	// Also verify maxAppLabels (16) as the binding cap when limits.max_attributes > 16.
+	t.Run("maxAppLabels cap is order independent", func(t *testing.T) {
+		p2 := NewMetricProducer()
+		r2 := newManualReader(t, p2)
+		h2 := newProducerHandler(t, p2)
+
+		forward := make([][2]string, 0, maxAppLabels+4)
+		for i := range maxAppLabels + 4 {
+			forward = append(forward, [2]string{fmt.Sprintf("shop.k%02d", i), fmt.Sprintf("v%02d", i)})
+		}
+		reverse := make([][2]string, len(forward))
+		for i := range forward {
+			reverse[i] = forward[len(forward)-1-i]
+		}
+		for i, order := range [][][2]string{forward, reverse} {
+			md := pmetric.NewMetrics()
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", "shop-web")
+			sm := rm.ScopeMetrics().AppendEmpty()
+			sm.Scope().SetName("shop-web")
+			for _, kv := range order {
+				sm.Scope().Attributes().PutStr(kv[0], kv[1])
+			}
+			addDeltaSum(sm.Metrics(), "cart.adds", int64(i+2), nil)
+			code, resp := postMetrics(t, h2, md, fmt.Sprintf("203.0.113.%d:1000", 20+i))
+			if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 0 {
+				t.Fatalf("request %d: code=%d rejected=%d msg=%q", i, code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+			}
+		}
+
+		sms2 := collect(t, r2)
+		if len(sms2) != 1 {
+			t.Fatalf("got %d ScopeMetrics, want 1 merged scope: %+v", len(sms2), sms2)
+		}
+		if sms2[0].Scope.Attributes.Len() != maxAppLabels {
+			t.Fatalf("kept scope attrs = %d, want %d", sms2[0].Scope.Attributes.Len(), maxAppLabels)
+		}
+		if _, ok := sms2[0].Scope.Attributes.Value("shop.k00"); !ok {
+			t.Fatalf("expected lowest sorted key shop.k00 in %+v", sms2[0].Scope.Attributes)
+		}
+		if _, ok := sms2[0].Scope.Attributes.Value(attribute.Key(fmt.Sprintf("shop.k%02d", maxAppLabels))); ok {
+			t.Fatalf("unexpected key beyond cap in %+v", sms2[0].Scope.Attributes)
+		}
+		if got2 := flatten(sms2)["cart.adds{service.name=shop-web}"]; got2 != 5 {
+			t.Fatalf("got %v, want total 5", got2)
+		}
+	})
+}
+
+func TestAppMetricIntSumPreservesPrecisionAndChecksOverflow(t *testing.T) {
+	p := NewMetricProducer()
+	r := newManualReader(t, p)
+	h := newProducerHandler(t, p)
+
+	const big int64 = 9007199254740993 // 2^53 + 1, loses precision in float64
+	md, ms := appMetricsBatch()
+	addDeltaSum(ms, "shop.big", big, nil)
+	code, resp := postMetrics(t, h, md, "203.0.113.5:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 0 {
+		t.Fatalf("big int: code=%d rejected=%d msg=%q", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+
+	sms := collect(t, r)
+	if len(sms) != 1 || len(sms[0].Metrics) != 1 {
+		t.Fatalf("unexpected metrics: %+v", sms)
+	}
+	intSum, ok := sms[0].Metrics[0].Data.(metricdata.Sum[int64])
+	if !ok {
+		t.Fatalf("data type = %T, want metricdata.Sum[int64]", sms[0].Metrics[0].Data)
+	}
+	if len(intSum.DataPoints) != 1 || intSum.DataPoints[0].Value != big {
+		t.Fatalf("got %d, want exact %d", intSum.DataPoints[0].Value, big)
+	}
+
+	// Overflowing int64 must be rejected as invalid_value without corrupting the sum.
+	md2, ms2 := appMetricsBatch()
+	addDeltaSum(ms2, "shop.big", math.MaxInt64, nil)
+	code, resp = postMetrics(t, h, md2, "203.0.113.6:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 1 || !strings.Contains(resp.PartialSuccess().ErrorMessage(), "invalid_value=1") {
+		t.Fatalf("overflow: code=%d rejected=%d msg=%q, want invalid_value=1", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+	sms2 := collect(t, r)
+	if got := sms2[0].Metrics[0].Data.(metricdata.Sum[int64]).DataPoints[0].Value; got != big {
+		t.Fatalf("after overflow sum = %d, want preserved %d", got, big)
+	}
+
+	// Mixing a double point onto an existing integer sum must report conflict=1
+	// and leave the integer sum intact.
+	md3, ms3 := appMetricsBatch()
+	m3 := ms3.AppendEmpty()
+	m3.SetName("shop.big")
+	s3 := m3.SetEmptySum()
+	s3.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	s3.SetIsMonotonic(true)
+	s3.DataPoints().AppendEmpty().SetDoubleValue(1.5)
+	code, resp = postMetrics(t, h, md3, "203.0.113.7:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 1 || !strings.Contains(resp.PartialSuccess().ErrorMessage(), "conflict=1") {
+		t.Fatalf("int/double conflict: code=%d rejected=%d msg=%q, want conflict=1", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+
+	// A separate double delta sum must still emit metricdata.Sum[float64].
+	md4, ms4 := appMetricsBatch()
+	m4 := ms4.AppendEmpty()
+	m4.SetName("shop.ratio")
+	s4 := m4.SetEmptySum()
+	s4.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	s4.SetIsMonotonic(true)
+	s4.DataPoints().AppendEmpty().SetDoubleValue(2.25)
+	code, resp = postMetrics(t, h, md4, "203.0.113.8:1000")
+	if code != 200 || resp.PartialSuccess().RejectedDataPoints() != 0 {
+		t.Fatalf("double sum: code=%d rejected=%d msg=%q", code, resp.PartialSuccess().RejectedDataPoints(), resp.PartialSuccess().ErrorMessage())
+	}
+
+	sms3 := collect(t, r)
+	var sawInt, sawFloat bool
+	for _, sm := range sms3 {
+		for _, m := range sm.Metrics {
+			switch m.Name {
+			case "shop.big":
+				if is, ok := m.Data.(metricdata.Sum[int64]); !ok || is.DataPoints[0].Value != big {
+					t.Fatalf("shop.big = %T %+v, want Sum[int64] %d", m.Data, m.Data, big)
+				}
+				sawInt = true
+			case "shop.ratio":
+				if fs, ok := m.Data.(metricdata.Sum[float64]); !ok || fs.DataPoints[0].Value != 2.25 {
+					t.Fatalf("shop.ratio = %T %+v, want Sum[float64] 2.25", m.Data, m.Data)
+				}
+				sawFloat = true
+			}
+		}
+	}
+	if !sawInt || !sawFloat {
+		t.Fatalf("sawInt=%v sawFloat=%v, want both true", sawInt, sawFloat)
 	}
 }

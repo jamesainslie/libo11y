@@ -396,7 +396,7 @@ func (s *OTLPSink) Close() error {
 // Name returns "otlp".
 func (s *OTLPSink) Name() string { return "otlp" }
 
-// Export sends b to the collector. Any non-2xx HTTP response or non-OK
+// Export sends b to the collector. Any non-200 HTTP response or non-OK
 // gRPC status is returned as an error.
 func (s *OTLPSink) Export(ctx context.Context, b Batch) error {
 	if s.conn != nil {
@@ -490,7 +490,7 @@ func (s *OTLPSink) exportHTTP(ctx context.Context, b Batch) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxCollectorResponse+1))
-	if resp.StatusCode/100 != 2 {
+	if resp.StatusCode != http.StatusOK {
 		return classifyHTTPStatus(resp, time.Now())
 	}
 	if err != nil {
@@ -503,26 +503,42 @@ func (s *OTLPSink) exportHTTP(ctx context.Context, b Batch) error {
 		}
 	}
 	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	if enc == "gzip" || enc == "x-gzip" {
-		respBody, err = gunzip(respBody, maxCollectorResponse)
-		if err != nil {
-			if errors.Is(err, errDecompressedTooLarge) {
+	switch enc {
+	case "", "identity":
+	case "gzip", "x-gzip":
+		if len(respBody) > 0 {
+			respBody, err = gunzip(respBody, maxCollectorResponse)
+			if err != nil {
+				if errors.Is(err, errDecompressedTooLarge) {
+					return &sinkRejectError{
+						msg:    fmt.Sprintf("collector gzip response exceeds %d bytes", maxCollectorResponse),
+						status: http.StatusInternalServerError,
+					}
+				}
 				return &sinkRejectError{
-					msg:    fmt.Sprintf("collector gzip response exceeds %d bytes", maxCollectorResponse),
+					msg:    "collector returned invalid gzip response",
 					status: http.StatusInternalServerError,
 				}
 			}
-			return &sinkRejectError{
-				msg:    "collector returned invalid gzip response",
-				status: http.StatusInternalServerError,
-			}
+		}
+	default:
+		return &sinkRejectError{
+			msg:    "collector returned unsupported content encoding",
+			status: http.StatusInternalServerError,
 		}
 	}
-	recordSinkPartial(ctx, parseHTTPPartialSuccess(b.Signal, resp.Header.Get("Content-Type"), respBody))
+	rejected, err := parseHTTPPartialSuccess(b.Signal, resp.Header.Get("Content-Type"), respBody)
+	if err != nil {
+		return &sinkRejectError{
+			msg:    "collector returned invalid OTLP response",
+			status: http.StatusInternalServerError,
+		}
+	}
+	recordSinkPartial(ctx, rejected)
 	return nil
 }
 
-// classifyHTTPStatus maps a non-2xx OTLP/HTTP response: 429, 502, 503 and
+// classifyHTTPStatus maps a non-200 OTLP/HTTP response: 429, 502, 503 and
 // 504 (per the OTLP specification) plus 408 (gateway timeout policy) are
 // retryable and honor Retry-After when present; 400/422, 413 and other
 // status codes (including 3xx redirects) are permanent rejections. The
@@ -701,41 +717,43 @@ func clampRetryDelay(d time.Duration) time.Duration {
 	return d
 }
 
-// parseHTTPPartialSuccess extracts rejected record counts from a 2xx
-// OTLP/HTTP export response body. Empty or unrecognized bodies return 0.
-func parseHTTPPartialSuccess(sig Signal, contentType string, body []byte) int64 {
-	if len(body) == 0 {
-		return 0
-	}
+// parseHTTPPartialSuccess decodes a 200 OK OTLP/HTTP export response body
+// and returns its rejected record count. An empty body is valid for protobuf
+// (or an unset Content-Type); malformed payloads, empty JSON bodies, and
+// unsupported Content-Types return an error.
+func parseHTTPPartialSuccess(sig Signal, contentType string, body []byte) (int64, error) {
 	isJSON := false
 	if contentType != "" {
 		mt, _, err := mime.ParseMediaType(contentType)
 		if err != nil {
-			return 0
+			return 0, err
 		}
 		switch mt {
 		case "application/json":
 			isJSON = true
 		case "application/x-protobuf", "application/protobuf":
 		default:
-			return 0
+			return 0, fmt.Errorf("unsupported response content type %q", mt)
 		}
+	}
+	if len(body) == 0 && !isJSON {
+		return 0, nil
 	}
 	switch sig {
 	case SignalTraces:
 		resp := ptraceotlp.NewExportResponse()
 		if err := unmarshal(resp.UnmarshalJSON, resp.UnmarshalProto, isJSON, body); err != nil {
-			return 0
+			return 0, err
 		}
-		return resp.PartialSuccess().RejectedSpans()
+		return resp.PartialSuccess().RejectedSpans(), nil
 	case SignalLogs:
 		resp := plogotlp.NewExportResponse()
 		if err := unmarshal(resp.UnmarshalJSON, resp.UnmarshalProto, isJSON, body); err != nil {
-			return 0
+			return 0, err
 		}
-		return resp.PartialSuccess().RejectedLogRecords()
+		return resp.PartialSuccess().RejectedLogRecords(), nil
 	default:
-		return 0
+		return 0, fmt.Errorf("signal %q is not exported", sig)
 	}
 }
 
