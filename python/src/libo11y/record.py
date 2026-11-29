@@ -53,7 +53,7 @@ class Record:
             return
         with self._lock:
             cur = self._attrs.get(key)
-            if isinstance(cur, (int, float)) and not isinstance(cur, bool) and cur >= value:
+            if isinstance(cur, float) and cur >= value:
                 return
             self._attrs[key] = float(value)
 

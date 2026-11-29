@@ -28,6 +28,7 @@ from opentelemetry.sdk._logs import (
     LogRecordProcessor,
     ReadableLogRecord,
     ReadWriteLogRecord,
+    SynchronousMultiLogRecordProcessor,
 )
 from opentelemetry.sdk._logs._internal import std_to_otel  # pyright: ignore[reportPrivateUsage]
 from opentelemetry.sdk._logs.export import (
@@ -65,7 +66,6 @@ __all__ = [
     "LogRecordProcessor",
     "LoggerProvider",
     "ObservedLogExporter",
-    "PolicyLogRecordProcessor",
     "ReadWriteLogRecord",
     "ReadableLogRecord",
     "build_log_exporter",
@@ -104,20 +104,23 @@ def severity_for_level(levelno: int) -> tuple[SeverityNumber, str]:
     return sev_num, level_name(levelno)
 
 
-class PolicyLogRecordProcessor(LogRecordProcessor):
-    """Wraps a LogRecordProcessor to classify log record attributes via SensitivityPolicy.
+class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
+    """Multi-processor that fills direct OTLP defaults and enforces SensitivityPolicy once.
 
-    A record emitted directly to an OpenTelemetry logger is classified and
-    its violations counted here, once. A record from the libo11y logging
-    handler arrives through emit_otel_log already classified and counted, and
-    passes through untouched.
+    Every LogRecordProcessor registered on the provider, whether built from the
+    environment, injected via Options, or added later through
+    LoggerProvider.add_log_record_processor(), receives the classified record
+    while violations are counted once per emitted record.
     """
 
-    def __init__(self, inner: LogRecordProcessor, policy: SensitivityPolicy) -> None:
-        self._inner = inner
+    def __init__(self, policy: SensitivityPolicy) -> None:
+        super().__init__()
         self._policy = policy
 
     def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+        processors = self._log_record_processors
+        if not processors:
+            return
         rec = log_record.log_record
         already = _CLASSIFIED_RECORD.get() is rec
         if not already:
@@ -136,6 +139,8 @@ class PolicyLogRecordProcessor(LogRecordProcessor):
                 rec.severity_number = SeverityNumber.INFO
             if not rec.severity_text:
                 rec.severity_text = rec.severity_number.name
+            if rec.body is None:
+                rec.body = ""
 
             orig_attrs = rec.attributes
             if orig_attrs:
@@ -162,16 +167,23 @@ class PolicyLogRecordProcessor(LogRecordProcessor):
 
         reset_tok = _CLASSIFIED_RECORD.set(None) if already else None
         try:
-            self._inner.on_emit(log_record)
+            for processor in processors:
+                processor.on_emit(log_record)
         finally:
             if reset_tok is not None:
                 _CLASSIFIED_RECORD.reset(reset_tok)
 
     def shutdown(self) -> None:
-        self._inner.shutdown()
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return self._inner.force_flush(timeout_millis)
+        errors: list[Exception] = []
+        for processor in self._log_record_processors:
+            try:
+                processor.shutdown()
+            except Exception as exc:
+                errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("o11y: stopping log processors", errors)
 
 
 def _build_log_limits(env: EnvView) -> LogRecordLimits:
@@ -331,6 +343,7 @@ def build_logger_provider(
     provider = _LibO11yLoggerProvider(
         resource=resource,
         shutdown_on_exit=False,
+        multi_log_record_processor=_PolicyLogRecordProcessors(policy),
         log_record_limits=_build_log_limits(env),
     )
 
@@ -356,18 +369,12 @@ def build_logger_provider(
 
     if exporter is not None:
         settings = batch_settings(env, "BLRP", default_delay_millis=1000)
-        # The logging handler already ran the counting policy once on records
-        # that came through Python logging. Records from direct OpenTelemetry
-        # logger callers are classified and counted by this processor.
-        processor = PolicyLogRecordProcessor(
-            BatchLogRecordProcessor(
-                ObservedLogExporter(exporter, failures),
-                schedule_delay_millis=settings.schedule_delay_millis,
-                max_export_batch_size=settings.max_export_batch_size,
-                export_timeout_millis=settings.export_timeout_millis,
-                max_queue_size=settings.max_queue_size,
-            ),
-            policy,
+        processor = BatchLogRecordProcessor(
+            ObservedLogExporter(exporter, failures),
+            schedule_delay_millis=settings.schedule_delay_millis,
+            max_export_batch_size=settings.max_export_batch_size,
+            export_timeout_millis=settings.export_timeout_millis,
+            max_queue_size=settings.max_queue_size,
         )
         provider.add_log_record_processor(processor)
 
@@ -389,7 +396,7 @@ def emit_otel_log(
 
     timestamp_ns is when the event happened and observed_timestamp_ns is when
     the pipeline captured it. The record is marked as classified so
-    PolicyLogRecordProcessor does not classify or count it a second time.
+    _PolicyLogRecordProcessors does not classify or count it a second time.
     """
     sev_num, sev_text = severity_for_level(levelno)
     otel_logger = provider.get_logger(logger_name or "libo11y")

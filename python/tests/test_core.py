@@ -1084,6 +1084,12 @@ def test_record_max_ignores_nan_and_replaces_non_numeric_values() -> None:
     rec_pop.max("flag", 0.25)
     assert rec_pop.snapshot()["flag"] == 0.25
 
+    # Existing int is replaced by float(value), matching Go Record.Max (KindFloat64 only).
+    rec_pop.set("probe", 10)
+    rec_pop.max("probe", 1.5)
+    assert rec_pop.snapshot()["probe"] == 1.5
+    assert isinstance(rec_pop.snapshot()["probe"], float)
+
     with start_recorder() as recorder:
         rec_pop.emit_event(recorder.telemetry, "test.wide")
         [log] = recorder.otel_logs()
@@ -1091,3 +1097,32 @@ def test_record_max_ignores_nan_and_replaces_non_numeric_values() -> None:
         assert attrs["latency"] == 1.5
         assert attrs["other"] == 2.0
         assert attrs["flag"] == 0.25
+        assert attrs["probe"] == 1.5
+
+
+def test_invalid_otel_propagators_does_not_abort_telemetry_less_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from libo11y._internal import propagators
+    from libo11y.httpx import SyncTransport
+
+    # Run inside a fresh subprocess-like state by unloading opentelemetry.propagate.
+    saved_mod = sys.modules.pop("opentelemetry.propagate", None)
+    monkeypatch.setenv("OTEL_PROPAGATORS", "bogus_unknown_prop")
+    monkeypatch.setattr(propagators, "_bad_global_propagator_reported", False)
+    reported: list[Exception] = []
+    monkeypatch.setattr(propagators, "default_error_handler", reported.append)
+    try:
+        mock = httpx.MockTransport(lambda _req: httpx.Response(200, text="ok"))
+        with httpx.Client(transport=SyncTransport(mock)) as client:
+            r1 = client.get("http://example.test/one")
+            r2 = client.get("http://example.test/two")
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert len(reported) == 1
+        assert isinstance(reported[0], libo11y.UnknownPropagator)
+    finally:
+        if saved_mod is not None:
+            sys.modules["opentelemetry.propagate"] = saved_mod

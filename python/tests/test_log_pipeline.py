@@ -946,6 +946,7 @@ def test_direct_otel_log_fills_required_defaults_and_honors_explicit_empty_conte
     otel_logger = p.rec.telemetry.logger_provider.get_logger("direct")
 
     otel_logger.emit(body="bare")
+    otel_logger.emit()
     # Pre-built LogRecord with empty Context() created outside any span.
     prebuilt_empty = LogRecord(body="prebuilt-empty", context=Context())
     with tracer.start_as_current_span("outer"):
@@ -960,10 +961,82 @@ def test_direct_otel_log_fills_required_defaults_and_honors_explicit_empty_conte
     assert bare.severity_number is SeverityNumber.INFO
     assert bare.severity_text == "INFO"
 
+    empty_body = by_body[""]
+    assert empty_body.body == ""
+    assert empty_body.observed_timestamp is not None and empty_body.observed_timestamp > 0
+    assert empty_body.timestamp is not None and empty_body.timestamp > 0
+    assert empty_body.severity_number is SeverityNumber.INFO
+    assert empty_body.severity_text == "INFO"
+
     for name in ("detached", "prebuilt-empty"):
         rec = by_body[name]
         assert rec.trace_id == 0
         assert rec.span_id == 0
+
+
+def test_public_add_log_record_processor_enforces_policy_with_single_violation_count() -> None:
+    from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
+
+    from libo11y.spec import METRIC_SCHEMA_VIOLATIONS
+
+    # 1. Hermetic handle with no built-in log exporter: processor added via public API still scrubs.
+    extra_exp = InMemoryLogRecordExporter()
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="public-lp",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+    ) as tel:
+        tel.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(extra_exp))
+        tel.logger_provider.get_logger("direct").emit(
+            attributes={"http.request.header.authorization": "Bearer secret", "ok": 1}
+        )
+        assert tel.force_flush()
+        [rec] = extra_exp.get_finished_logs()
+        assert rec.log_record.body == ""
+        attrs = dict(rec.log_record.attributes or {})
+        assert "http.request.header.authorization" not in attrs
+        assert attrs["ok"] == 1
+
+    # 2. Alongside an injected log_exporter: both processors see scrubbed logs and violations
+    # are counted exactly once per emitted record.
+    built_in_exp = InMemoryLogRecordExporter()
+    extra_exp2 = InMemoryLogRecordExporter()
+    reader = InMemoryMetricReader()
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="public-lp-2",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        log_exporter=built_in_exp,
+        metric_reader=reader,
+    ) as tel:
+        tel.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(extra_exp2))
+        tel.logger_provider.get_logger("direct").emit(
+            body="msg",
+            attributes={"http.request.header.authorization": "Bearer secret"},
+        )
+        assert tel.force_flush()
+        data = reader.get_metrics_data()
+        assert data is not None
+        violations = 0
+        for rm in data.resource_metrics:
+            for sm in rm.scope_metrics:
+                for m in sm.metrics:
+                    if m.name == METRIC_SCHEMA_VIOLATIONS:
+                        for dp in m.data.data_points:
+                            if isinstance(dp, NumberDataPoint):
+                                violations += int(dp.value)
+        assert violations == 1
+        assert "http.request.header.authorization" not in (
+            built_in_exp.get_finished_logs()[0].log_record.attributes or {}
+        )
+        assert "http.request.header.authorization" not in (
+            extra_exp2.get_finished_logs()[0].log_record.attributes or {}
+        )
 
 
 def test_event_attribute_named_get_message_does_not_drop_event(

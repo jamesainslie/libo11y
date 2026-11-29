@@ -217,3 +217,44 @@ def test_pii_mode_and_console_format_validate_and_normalize_strings() -> None:
     for bad_fmt in ("logfmt", "JSON", 123, None):
         with pytest.raises(libo11y.InvalidOption, match="console_format"):
             _init(console_format=bad_fmt)
+
+    # Literal strings typecheck directly on Options under strict pyright.
+    literal_opts = libo11y.Options(
+        service_name="typed-svc",
+        environment="test",
+        env=libo11y.HERMETIC,
+        pii_mode="hash",
+        pii_hash_key=b"k" * 32,
+        console_format="text",
+        console_enabled=False,
+        runtime_metrics=False,
+    )
+    with libo11y.init(literal_opts) as tel:
+        assert "o11y.config.console=off" in tel.effective_config()
+
+
+def test_exporter_and_protocol_env_vars_are_case_sensitive() -> None:
+    for signal_env in ("OTEL_TRACES_EXPORTER", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER"):
+        with pytest.raises(libo11y.ExporterError):
+            libo11y.init(
+                service_name="case-test",
+                environment="test",
+                env={signal_env: "OTLP"},
+                console_enabled=False,
+                runtime_metrics=False,
+            )
+
+    for proto in ("GRPC", "HTTP/PROTOBUF"):
+        with pytest.raises(libo11y.UnsupportedProtocol):
+            libo11y.init(
+                service_name="case-test",
+                environment="test",
+                env={
+                    "OTEL_TRACES_EXPORTER": "otlp",
+                    "OTEL_METRICS_EXPORTER": "none",
+                    "OTEL_LOGS_EXPORTER": "none",
+                    "OTEL_EXPORTER_OTLP_PROTOCOL": proto,
+                },
+                console_enabled=False,
+                runtime_metrics=False,
+            )
