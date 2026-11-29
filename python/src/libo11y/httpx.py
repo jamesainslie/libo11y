@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import inspect
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 import httpx
 
@@ -15,9 +15,9 @@ from libo11y._internal.http_common import (
     Origin,
     origin_of,
     protocol_version,
-    redirect_strip_fields,
     sanitize_url_full,
     should_propagate,
+    strip_egress_cleared,
     strip_headers,
 )
 
@@ -54,75 +54,6 @@ def _clone_request_for_send(request: httpx.Request) -> httpx.Request:
     return outbound
 
 
-def _redirect_target_origin(request: httpx.Request, response: httpx.Response) -> Origin | None:
-    if not response.has_redirect_location:
-        return None
-    location = response.headers.get("location")
-    if not location:
-        return None
-    try:
-        target = request.url.join(location)
-        if not target.scheme:
-            target = target.copy_with(scheme=request.url.scheme)
-    except Exception:
-        return None
-    return _url_origin(target)
-
-
-class _RedirectAwareHeaders(httpx.Headers):
-    """One-shot Headers wrapper stripping disallowed propagation fields on httpx redirect copies.
-
-    Only intercepts ``httpx.Headers(request.headers)`` inside
-    ``httpx.Client._redirect_headers`` (immediately restoring the caller's
-    exact ``httpx.Headers`` instance on ``request.headers``), so the caller's
-    original request keeps its untouched headers, casing, and order while
-    redirect copies drop disallowed propagation fields even for uninstrumented
-    destination transports.
-    """
-
-    def __init__(
-        self,
-        request: httpx.Request,
-        orig: httpx.Headers,
-        strip_fields: frozenset[str],
-    ) -> None:
-        self._o11y_request = request
-        self._o11y_orig = orig
-        self._o11y_strip = strip_fields
-        self._encoding: str | None = getattr(orig, "_encoding", None)
-
-    @property
-    def _list(self) -> list[tuple[bytes, bytes, bytes]]:  # pyright: ignore[reportIncompatibleVariableOverride]
-        frame = inspect.currentframe()
-        try:
-            caller = frame.f_back if frame is not None else None
-            grandcaller = caller.f_back if caller is not None else None
-            if (
-                caller is not None
-                and grandcaller is not None
-                and caller.f_code.co_name == "__init__"
-                and grandcaller.f_code.co_name == "_redirect_headers"
-            ):
-                self._o11y_request.headers = self._o11y_orig
-                return [
-                    item
-                    for item in self._o11y_orig._list  # pyright: ignore[reportPrivateUsage]
-                    if item[1].decode("ascii", "ignore") not in self._o11y_strip
-                ]
-        finally:
-            del frame
-        return self._o11y_orig._list  # pyright: ignore[reportPrivateUsage]
-
-    @_list.setter
-    def _list(self, value: list[tuple[bytes, bytes, bytes]]) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]
-        self._o11y_orig._list = value  # pyright: ignore[reportPrivateUsage]
-
-
-def _unwrap_redirect_headers(request: httpx.Request) -> None:
-    if isinstance(request.headers, _RedirectAwareHeaders):
-        request.headers = request.headers._o11y_orig  # pyright: ignore[reportPrivateUsage]
-
-
 class _Instrumentation:
     """What the sync and async transports share: options, instruments and hops."""
 
@@ -148,19 +79,17 @@ class _Instrumentation:
     def admits(self, request: httpx.Request) -> bool:
         return self._filter is None or self._filter(request)
 
-    def hop_policy(self, request: httpx.Request) -> tuple[Origin, bool, bool]:
-        """Return (chain_origin, same_origin, allow_prop) and stamp first-hop origin."""
+    def hop_policy(self, request: httpx.Request) -> tuple[bool, bool]:
+        """Return (same_origin, allow_prop) and stamp first-hop origin."""
         origin = _url_origin(request.url)
         first_origin: object = request.extensions.get(_ORIGIN_EXTENSION)
         if first_origin is None:
             request.extensions[_ORIGIN_EXTENSION] = origin
-            chain_origin = origin
             same_origin = True
         else:
-            chain_origin = cast(Origin, first_origin) if isinstance(first_origin, tuple) else origin
             same_origin = first_origin == origin
         allow_prop = same_origin and should_propagate(self._propagate_fn, request.url)
-        return chain_origin, same_origin, allow_prop
+        return same_origin, allow_prop
 
     def start_exchange(self, request: httpx.Request) -> ClientExchange:
         """Start the client span for a hop without mutating headers yet."""
@@ -175,26 +104,11 @@ class _Instrumentation:
             scheme=url.scheme,
         )
 
-    def prepare_redirect_headers(
-        self,
-        request: httpx.Request,
-        response: httpx.Response,
-        *,
-        chain_origin: Origin,
-        allow_prop: bool,
-    ) -> None:
-        target_origin = _redirect_target_origin(request, response)
-        if target_origin is None:
-            return
-        prop = self._instruments.resolve().propagator
-        strip_fields = redirect_strip_fields(
-            prop, cross_origin=(target_origin != chain_origin), allow_prop=allow_prop
-        )
-        if strip_fields and any(k.lower() in strip_fields for k in request.headers):
-            request.headers = _RedirectAwareHeaders(request, request.headers, strip_fields)
-
     def strip_outbound(self, headers: httpx.Headers) -> None:
         strip_headers(self._instruments.resolve().propagator, headers)
+
+    def strip_egress(self, headers: httpx.Headers) -> None:
+        strip_egress_cleared(self._instruments.resolve().propagator, headers)
 
 
 class _ObservedSyncByteStream(httpx.SyncByteStream):
@@ -206,6 +120,7 @@ class _ObservedSyncByteStream(httpx.SyncByteStream):
         self._inner = inner
         self._exchange = exchange
         self.defer_depth = 0
+        weakref.finalize(self, exchange.end_span)
 
     def __iter__(self) -> Iterator[bytes]:
         completed = False
@@ -235,6 +150,7 @@ class _ObservedAsyncByteStream(httpx.AsyncByteStream):
         self._inner = inner
         self._exchange = exchange
         self.defer_depth = 0
+        weakref.finalize(self, exchange.end_span)
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         completed = False
@@ -364,7 +280,11 @@ class SyncTransport(httpx.BaseTransport):
     ``propagate_fn`` decides per destination URL whether the trace context and
     baggage are injected (default: always). ``peer_service`` sets
     ``peer.service``, the logical name of the service called. ``filter``
-    excludes whole requests from instrumentation.
+    excludes whole requests from instrumentation. Outbound propagation headers
+    are written only to a per-send header copy, so caller requests stay
+    untouched and libo11y-injected headers never leak onto redirect copies.
+    Stripping caller-supplied propagation headers across cross-origin redirects
+    applies across instrumented transports.
     """
 
     def __init__(
@@ -380,17 +300,14 @@ class SyncTransport(httpx.BaseTransport):
         self._instrumentation = _Instrumentation(telemetry, filter, propagate_fn, peer_service)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        _unwrap_redirect_headers(request)
-        chain_origin, same_origin, allow_prop = self._instrumentation.hop_policy(request)
+        same_origin, allow_prop = self._instrumentation.hop_policy(request)
         if not self._instrumentation.admits(request):
             outbound = _clone_request_for_send(request)
             if not same_origin:
                 self._instrumentation.strip_outbound(outbound.headers)
-            response = self._inner.handle_request(outbound)
-            self._instrumentation.prepare_redirect_headers(
-                request, response, chain_origin=chain_origin, allow_prop=False
-            )
-            return response
+            else:
+                self._instrumentation.strip_egress(outbound.headers)
+            return self._inner.handle_request(outbound)
         exchange = self._instrumentation.start_exchange(request)
         with exchange.observe():
             outbound = _clone_request_for_send(request)
@@ -398,10 +315,9 @@ class SyncTransport(httpx.BaseTransport):
                 exchange.inject(outbound.headers)
             elif not same_origin:
                 exchange.strip(outbound.headers)
+            else:
+                exchange.strip_egress_cleared(outbound.headers)
             response = self._inner.handle_request(outbound)
-            self._instrumentation.prepare_redirect_headers(
-                request, response, chain_origin=chain_origin, allow_prop=allow_prop
-            )
             _observe_sync_response(exchange, response)
             return response
 
@@ -428,17 +344,14 @@ class AsyncTransport(httpx.AsyncBaseTransport):
         self._instrumentation = _Instrumentation(telemetry, filter, propagate_fn, peer_service)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        _unwrap_redirect_headers(request)
-        chain_origin, same_origin, allow_prop = self._instrumentation.hop_policy(request)
+        same_origin, allow_prop = self._instrumentation.hop_policy(request)
         if not self._instrumentation.admits(request):
             outbound = _clone_request_for_send(request)
             if not same_origin:
                 self._instrumentation.strip_outbound(outbound.headers)
-            response = await self._inner.handle_async_request(outbound)
-            self._instrumentation.prepare_redirect_headers(
-                request, response, chain_origin=chain_origin, allow_prop=False
-            )
-            return response
+            else:
+                self._instrumentation.strip_egress(outbound.headers)
+            return await self._inner.handle_async_request(outbound)
         exchange = self._instrumentation.start_exchange(request)
         with exchange.observe():
             outbound = _clone_request_for_send(request)
@@ -446,10 +359,9 @@ class AsyncTransport(httpx.AsyncBaseTransport):
                 exchange.inject(outbound.headers)
             elif not same_origin:
                 exchange.strip(outbound.headers)
+            else:
+                exchange.strip_egress_cleared(outbound.headers)
             response = await self._inner.handle_async_request(outbound)
-            self._instrumentation.prepare_redirect_headers(
-                request, response, chain_origin=chain_origin, allow_prop=allow_prop
-            )
             _observe_async_response(exchange, response)
             return response
 

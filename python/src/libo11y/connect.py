@@ -56,6 +56,7 @@ from opentelemetry.trace import (
 )
 from opentelemetry.util.types import AttributeValue
 
+from libo11y._internal.error_guard import ErrorGuard
 from libo11y._internal.http_common import (
     HEADER_GETTER,
     HEADER_SETTER,
@@ -257,30 +258,9 @@ class _SpanScope:
             self._tok = None
 
 
-class _ClientCallGuard:
+def _call_guard() -> ErrorGuard:
     """Record the first Exception or BaseException (excluding GeneratorExit/Stop*Iteration)."""
-
-    __slots__ = ("error",)
-
-    def __init__(self) -> None:
-        self.error: BaseException | None = None
-
-    def __enter__(self) -> _ClientCallGuard:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        del exc_type, tb
-        if (
-            exc is not None
-            and not isinstance(exc, (StopIteration, StopAsyncIteration, GeneratorExit))
-            and self.error is None
-        ):
-            self.error = exc
+    return ErrorGuard(ignore=(StopIteration, StopAsyncIteration, GeneratorExit))
 
 
 def _extract_connect_headers(raw_headers: Any) -> dict[str, str]:
@@ -657,7 +637,7 @@ def _fallback_async_orphan(
 async def _aclose_server_obj(
     obj: object,
     call: _AsyncServerCall[Any, Any],
-    close_guard: _ClientCallGuard,
+    close_guard: ErrorGuard,
     *,
     suppress_errors: bool,
 ) -> None:
@@ -680,7 +660,7 @@ async def _aclose_server_streams(
     responses: object | None,
     it: object | None,
     call: _AsyncServerCall[Any, Any],
-    close_guard: _ClientCallGuard,
+    close_guard: ErrorGuard,
     *,
     suppress_errors: bool,
 ) -> None:
@@ -706,7 +686,7 @@ async def _close_and_finish_async_orphan(
     it = pending.it
     pending.responses = None
     pending.it = None
-    close_guard = _ClientCallGuard()
+    close_guard = _call_guard()
     try:
         await _aclose_server_streams(responses, it, call, close_guard, suppress_errors=True)
     finally:
@@ -768,7 +748,7 @@ class _AsyncServerStream[REQ, RES]:
             raise StopAsyncIteration
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard, self._call.scoped():
                 if self._it is None:
@@ -790,7 +770,7 @@ class _AsyncServerStream[REQ, RES]:
         if self._done:
             return
         self._done = True
-        close_guard = _ClientCallGuard()
+        close_guard = _call_guard()
         responses = self._responses
         it = self._it
         self._responses = None
@@ -876,7 +856,7 @@ class ServerInterceptor(
         call = self._start_call(ctx)
         if not call.instrumented:
             return await call_next(request, ctx)
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard, call.scoped():
                 return await call_next(request, ctx)
@@ -892,7 +872,7 @@ class ServerInterceptor(
         call = self._start_call(ctx)
         if not call.instrumented:
             return await call_next(request, ctx)
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard, call.scoped():
                 return await call_next(request, ctx)
@@ -946,7 +926,7 @@ if hasattr(os, "register_at_fork"):
 def _close_server_obj_sync(
     obj: object,
     call: _SyncServerCall[Any, Any],
-    close_guard: _ClientCallGuard,
+    close_guard: ErrorGuard,
     *,
     suppress_errors: bool,
 ) -> None:
@@ -965,7 +945,7 @@ def _close_server_streams_sync(
     responses: object | None,
     it: object | None,
     call: _SyncServerCall[Any, Any],
-    close_guard: _ClientCallGuard,
+    close_guard: ErrorGuard,
     *,
     suppress_errors: bool,
 ) -> None:
@@ -979,7 +959,7 @@ def _close_server_streams_sync(
 
 def _close_and_finish_sync_orphan(item: _OrphanItem) -> None:
     call, responses, it = item
-    close_guard = _ClientCallGuard()
+    close_guard = _call_guard()
     try:
         if isinstance(call, _SyncServerCall):
             _close_server_streams_sync(responses, it, call, close_guard, suppress_errors=True)
@@ -1117,7 +1097,7 @@ class _SyncServerStream[REQ, RES]:
     def __next__(self) -> RES:
         if self._done:
             raise StopIteration
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard:
                 if self._it is None:
@@ -1139,7 +1119,7 @@ class _SyncServerStream[REQ, RES]:
         if self._done:
             return
         self._done = True
-        close_guard = _ClientCallGuard()
+        close_guard = _call_guard()
         responses = self._responses
         it = self._it
         self._responses = None
@@ -1213,7 +1193,7 @@ class SyncServerInterceptor(
         call = self._start_call(ctx)
         if not call.instrumented:
             return call_next(request, ctx)
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard:
                 return call.run(call_next, request, ctx)
@@ -1229,7 +1209,7 @@ class SyncServerInterceptor(
         call = self._start_call(ctx)
         if not call.instrumented:
             return call_next(request, ctx)
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard:
                 return call.run(call_next, request, ctx)
@@ -1268,20 +1248,35 @@ async def _aclose_stream(responses: object, span_ctx: Context | None) -> None:
                 await res
 
 
+async def _aclose_client_obj(
+    obj: object,
+    span_ctx: Context | None,
+    guard: ErrorGuard,
+    *,
+    suppress_errors: bool,
+) -> None:
+    if suppress_errors:
+        with suppress(Exception, SystemExit), guard:
+            await _aclose_stream(obj, span_ctx)
+    else:
+        with guard:
+            await _aclose_stream(obj, span_ctx)
+
+
 async def _aclose_client_streams(
     responses: object | None,
     it: object | None,
     span_ctx: Context | None,
-    guard: _ClientCallGuard,
+    guard: ErrorGuard,
+    *,
+    suppress_errors: bool = False,
 ) -> None:
     try:
         if responses is not None:
-            with guard:
-                await _aclose_stream(responses, span_ctx)
+            await _aclose_client_obj(responses, span_ctx, guard, suppress_errors=suppress_errors)
     finally:
         if it is not None and it is not responses:
-            with guard:
-                await _aclose_stream(it, span_ctx)
+            await _aclose_client_obj(it, span_ctx, guard, suppress_errors=suppress_errors)
 
 
 def _close_stream_sync(responses: object, span_ctx: Context | None) -> None:
@@ -1291,20 +1286,35 @@ def _close_stream_sync(responses: object, span_ctx: Context | None) -> None:
             close()
 
 
+def _close_client_obj_sync(
+    obj: object,
+    span_ctx: Context | None,
+    guard: ErrorGuard,
+    *,
+    suppress_errors: bool,
+) -> None:
+    if suppress_errors:
+        with suppress(Exception, SystemExit), guard:
+            _close_stream_sync(obj, span_ctx)
+    else:
+        with guard:
+            _close_stream_sync(obj, span_ctx)
+
+
 def _close_client_streams_sync(
     responses: object | None,
     it: object | None,
     span_ctx: Context | None,
-    guard: _ClientCallGuard,
+    guard: ErrorGuard,
+    *,
+    suppress_errors: bool = False,
 ) -> None:
     try:
         if responses is not None:
-            with guard:
-                _close_stream_sync(responses, span_ctx)
+            _close_client_obj_sync(responses, span_ctx, guard, suppress_errors=suppress_errors)
     finally:
         if it is not None and it is not responses:
-            with guard:
-                _close_stream_sync(it, span_ctx)
+            _close_client_obj_sync(it, span_ctx, guard, suppress_errors=suppress_errors)
 
 
 class ClientInterceptor(
@@ -1340,7 +1350,7 @@ class ClientInterceptor(
             source=self._source,
             ignore_health_checks=self._ignore_health,
         )
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard, _SpanScope(token.span_ctx):
                 return await call_next(request, ctx)
@@ -1358,7 +1368,7 @@ class ClientInterceptor(
             source=self._source,
             ignore_health_checks=self._ignore_health,
         )
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard, _SpanScope(token.span_ctx):
                 return await call_next(request, ctx)
@@ -1376,7 +1386,7 @@ class ClientInterceptor(
             source=self._source,
             ignore_health_checks=self._ignore_health,
         )
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         responses: AsyncIterator[RES] | None = None
         it: AsyncIterator[RES] | None = None
         try:
@@ -1392,7 +1402,13 @@ class ClientInterceptor(
                 yield response
         finally:
             try:
-                await _aclose_client_streams(responses, it, token.span_ctx, guard)
+                await _aclose_client_streams(
+                    responses,
+                    it,
+                    token.span_ctx,
+                    guard,
+                    suppress_errors=(guard.error is not None),
+                )
             finally:
                 _end_client(token, guard.error)
 
@@ -1407,7 +1423,7 @@ class ClientInterceptor(
             source=self._source,
             ignore_health_checks=self._ignore_health,
         )
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         responses: AsyncIterator[RES] | None = None
         it: AsyncIterator[RES] | None = None
         try:
@@ -1423,7 +1439,13 @@ class ClientInterceptor(
                 yield response
         finally:
             try:
-                await _aclose_client_streams(responses, it, token.span_ctx, guard)
+                await _aclose_client_streams(
+                    responses,
+                    it,
+                    token.span_ctx,
+                    guard,
+                    suppress_errors=(guard.error is not None),
+                )
             finally:
                 _end_client(token, guard.error)
 
@@ -1460,7 +1482,7 @@ class SyncClientInterceptor(
             source=self._source,
             ignore_health_checks=self._ignore_health,
         )
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard, _SpanScope(token.span_ctx):
                 return call_next(request, ctx)
@@ -1478,7 +1500,7 @@ class SyncClientInterceptor(
             source=self._source,
             ignore_health_checks=self._ignore_health,
         )
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         try:
             with guard, _SpanScope(token.span_ctx):
                 return call_next(request, ctx)
@@ -1496,7 +1518,7 @@ class SyncClientInterceptor(
             source=self._source,
             ignore_health_checks=self._ignore_health,
         )
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         responses: Iterator[RES] | None = None
         it: Iterator[RES] | None = None
         try:
@@ -1512,7 +1534,13 @@ class SyncClientInterceptor(
                 yield response
         finally:
             try:
-                _close_client_streams_sync(responses, it, token.span_ctx, guard)
+                _close_client_streams_sync(
+                    responses,
+                    it,
+                    token.span_ctx,
+                    guard,
+                    suppress_errors=(guard.error is not None),
+                )
             finally:
                 _end_client(token, guard.error)
 
@@ -1527,7 +1555,7 @@ class SyncClientInterceptor(
             source=self._source,
             ignore_health_checks=self._ignore_health,
         )
-        guard = _ClientCallGuard()
+        guard = _call_guard()
         responses: Iterator[RES] | None = None
         it: Iterator[RES] | None = None
         try:
@@ -1543,7 +1571,13 @@ class SyncClientInterceptor(
                 yield response
         finally:
             try:
-                _close_client_streams_sync(responses, it, token.span_ctx, guard)
+                _close_client_streams_sync(
+                    responses,
+                    it,
+                    token.span_ctx,
+                    guard,
+                    suppress_errors=(guard.error is not None),
+                )
             finally:
                 _end_client(token, guard.error)
 

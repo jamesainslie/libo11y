@@ -7,9 +7,10 @@ exporter's own sessions are never instrumented.
 from __future__ import annotations
 
 import copy
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import requests
 import requests.adapters
@@ -20,10 +21,9 @@ from libo11y._internal.http_common import (
     InstrumentResolver,
     Origin,
     origin_of,
-    redirect_strip_fields,
     sanitize_url_full,
     should_propagate,
-    strip_header_names,
+    strip_egress_cleared,
     strip_headers,
 )
 
@@ -75,52 +75,6 @@ def _clone_prepared_request(request: requests.PreparedRequest) -> requests.Prepa
     outbound = copy.copy(request)
     outbound.headers = request.headers.copy()
     return outbound
-
-
-def _redirect_target_origin(raw_url: str, response: requests.Response) -> Origin | None:
-    location = response.headers.get("location")
-    if not location:
-        return None
-    try:
-        target = urljoin(raw_url, location)
-        parsed = urlsplit(target)
-    except Exception:
-        return None
-    return origin_of(parsed.scheme, parsed.hostname or "", parsed.port)
-
-
-def _clear_redirect_stripper(request: requests.PreparedRequest) -> None:
-    if "_o11y_orig_copy" in request.__dict__:
-        orig_copy = request.__dict__.pop("_o11y_orig_copy")
-        if orig_copy is None:
-            request.__dict__.pop("copy", None)
-        else:
-            request.__dict__["copy"] = orig_copy
-
-
-def _attach_redirect_stripper(
-    request: requests.PreparedRequest,
-    strip_fields: frozenset[str],
-) -> None:
-    """Strip disallowed propagation fields on the redirect copy built by resolve_redirects."""
-    if not strip_fields or not request.headers:
-        return
-    if not any(k.lower() in strip_fields for k in request.headers):
-        return
-    _clear_redirect_stripper(request)
-    had_own = "copy" in request.__dict__
-    orig_copy: Any = request.__dict__.get("copy") if had_own else None
-    base_copy: Callable[[], requests.PreparedRequest] = request.copy
-
-    def _strip_on_redirect_copy() -> requests.PreparedRequest:
-        _clear_redirect_stripper(request)
-        copied = base_copy()
-        if copied.headers:
-            strip_header_names(strip_fields, copied.headers)
-        return copied
-
-    request.__dict__["_o11y_orig_copy"] = orig_copy
-    request.__dict__["copy"] = _strip_on_redirect_copy
 
 
 def _has_buffered_decoded_data(raw: Any) -> bool:
@@ -527,6 +481,7 @@ def _observe_response(exchange: ClientExchange, response: requests.Response) -> 
             exchange.end_span()
 
     response.close = _resp_close  # type: ignore[method-assign]
+    weakref.finalize(response, exchange.end_span)
 
 
 def _protocol_version(response: requests.Response) -> str | None:
@@ -574,7 +529,6 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
         proxies: Mapping[str, str] | None = None,
     ) -> requests.Response:
-        _clear_redirect_stripper(request)
         instruments = self._instruments.resolve()
         raw_url = request.url or ""
         parsed = urlsplit(raw_url)
@@ -590,19 +544,14 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             outbound = _clone_prepared_request(request)
             if redirected and not same_origin:
                 strip_headers(instruments.propagator, outbound.headers)
+            else:
+                strip_egress_cleared(instruments.propagator, outbound.headers)
             response = super().send(
                 outbound, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies
             )
             response.request = request
             if response.is_redirect:
                 _remember_redirect_origin(request, chain_origin)
-                target_origin = _redirect_target_origin(raw_url, response)
-                strip_fields = redirect_strip_fields(
-                    instruments.propagator,
-                    cross_origin=(target_origin is not None and target_origin != chain_origin),
-                    allow_prop=False,
-                )
-                _attach_redirect_stripper(request, strip_fields)
             return response
 
         exchange = ClientExchange(
@@ -620,6 +569,8 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
                 exchange.inject(outbound.headers)
             elif redirected and not same_origin:
                 exchange.strip(outbound.headers)
+            else:
+                exchange.strip_egress_cleared(outbound.headers)
             response = super().send(
                 outbound,
                 stream=stream,
@@ -631,13 +582,6 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             response.request = request
             if response.is_redirect:
                 _remember_redirect_origin(request, chain_origin)
-                target_origin = _redirect_target_origin(raw_url, response)
-                strip_fields = redirect_strip_fields(
-                    instruments.propagator,
-                    cross_origin=(target_origin is not None and target_origin != chain_origin),
-                    allow_prop=allow_prop,
-                )
-                _attach_redirect_stripper(request, strip_fields)
             _observe_response(exchange, response)
             return response
 

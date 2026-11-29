@@ -1399,3 +1399,73 @@ def test_grpc_client_single_use_iterator_metadata_and_system_exit_finalization()
             assert _attr(sp, "error.type") == "SystemExit"
         pts = rec.metric_points("rpc.client.call.duration")
         assert sum(p["count"] for p in pts) == 3
+
+
+def test_grpc_client_preserves_iterator_metadata_on_noop_inject_and_ends_span_on_iter_error() -> (
+    None
+):
+    from types import SimpleNamespace
+
+    from opentelemetry.propagators.composite import CompositePropagator
+
+    # 1. Single-use iterator metadata is preserved when propagator injects nothing.
+    with start_recorder(
+        service_name="grpc-noop-iter", propagators=(CompositePropagator([]),)
+    ) as rec:
+        ic = o11y_grpc.client_interceptor(telemetry=rec.telemetry)
+        observed_md: list[tuple[str, str | bytes]] = []
+
+        class _DoneCall:
+            def done(self) -> bool:
+                return True
+
+            def code(self) -> grpc.StatusCode:
+                return grpc.StatusCode.OK
+
+            def details(self) -> str:
+                return ""
+
+        def _cont(details: grpc.ClientCallDetails, _req: Any) -> Any:
+            observed_md.extend(details.metadata or ())
+            return _DoneCall()
+
+        details = cast(
+            Any,
+            SimpleNamespace(
+                method=UNARY,
+                timeout=None,
+                metadata=iter([("x-tenant", "acme"), ("x-req", "42")]),
+                credentials=None,
+                wait_for_ready=None,
+                compression=None,
+            ),
+        )
+        ic.intercept_unary_unary(_cont, details, b"req")
+        assert observed_md == [("x-tenant", "acme"), ("x-req", "42")]
+
+    # 2. If iterating details.metadata raises after start(), client span still finishes.
+    with start_recorder(service_name="grpc-bad-iter") as rec2:
+        ic2 = o11y_grpc.client_interceptor(telemetry=rec2.telemetry)
+
+        def _bad_meta() -> Iterator[tuple[str, str]]:
+            yield ("x-ok", "1")
+            raise RuntimeError("metadata iterator exploded")
+
+        bad_details = cast(
+            Any,
+            SimpleNamespace(
+                method=UNARY,
+                timeout=None,
+                metadata=_bad_meta(),
+                credentials=None,
+                wait_for_ready=None,
+                compression=None,
+            ),
+        )
+        with pytest.raises(RuntimeError, match="metadata iterator exploded"):
+            ic2.intercept_unary_unary(lambda _d, _r: None, bad_details, b"req")  # type: ignore[arg-type,return-value]
+
+        client_spans = [s for s in rec2.spans() if s.kind is SpanKind.CLIENT]
+        assert len(client_spans) == 1
+        assert client_spans[0].status.status_code is StatusCode.ERROR
+        assert _attr(client_spans[0], "error.type") == "RuntimeError"

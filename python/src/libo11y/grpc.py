@@ -64,6 +64,7 @@ from opentelemetry.trace import INVALID_SPAN, Link, Span, SpanKind, Status, Stat
 from opentelemetry.trace import TracerProvider as OTelTracerProvider
 from opentelemetry.util.types import AttributeValue
 
+from libo11y._internal.error_guard import ErrorGuard
 from libo11y._internal.http_common import HTTP_DURATION_BUCKETS, error_type_for_exception
 from libo11y._internal.logging_handler import default_error_handler
 from libo11y._internal.propagators import egress_cleared_fields, get_global_propagator
@@ -436,6 +437,8 @@ class _ClientStarter:
         existing = tuple(metadata) if metadata is not None else ()
         has_stale = bool(cleared and any(k.lower() in cleared for k, _ in existing))
         if not injected and not has_stale:
+            if metadata is not None and not isinstance(metadata, (tuple, list, grpc.aio.Metadata)):
+                return list(existing)
             return None
         return _merge_metadata(existing, injected, cleared=cleared)
 
@@ -594,32 +597,18 @@ class _SyncStreamCall[ResponseT](_SyncCall[ResponseT]):
             raise
 
 
-class _ClientFinishGuard:
+def _client_finish_guard(rpc: _Rpc) -> ErrorGuard:
     """Finalize a client RPC span on any Exception or BaseException (e.g. SystemExit)."""
 
-    __slots__ = ("_rpc",)
-
-    def __init__(self, rpc: _Rpc) -> None:
-        self._rpc = rpc
-
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        del exc_type, tb
-        if exc is None:
-            return
+    def _on_error(exc: BaseException) -> None:
         if isinstance(exc, asyncio.CancelledError):
-            self._rpc.finish(_CANCELLED)
+            rpc.finish(_CANCELLED)
         elif isinstance(exc, grpc.aio.AioRpcError):
-            self._rpc.finish(_outcome_of_aio_error(exc))
+            rpc.finish(_outcome_of_aio_error(exc))
         else:
-            self._rpc.finish(_Outcome(grpc.StatusCode.UNKNOWN, None, exc))
+            rpc.finish(_Outcome(grpc.StatusCode.UNKNOWN, None, exc))
+
+    return ErrorGuard(_on_error)
 
 
 class ClientInterceptor(
@@ -655,10 +644,10 @@ class ClientInterceptor(
         request: RequestT,
     ) -> _CallFuture[ResponseT]:
         rpc = self._starter.start(details.method)
-        new_details = _sync_details(self._starter, details, rpc)
         if rpc is None:
-            return continuation(new_details, request)
-        with _ClientFinishGuard(rpc), rpc.activated():
+            return continuation(_sync_details(self._starter, details, None), request)
+        with _client_finish_guard(rpc), rpc.activated():
+            new_details = _sync_details(self._starter, details, rpc)
             call = continuation(new_details, request)
         if call.done():
             # A blocking call (__call__ or with_call) returns a finished outcome.
@@ -673,10 +662,10 @@ class ClientInterceptor(
         request: RequestT,
     ) -> _CallIterator[ResponseT]:
         rpc = self._starter.start(details.method)
-        new_details = _sync_details(self._starter, details, rpc)
         if rpc is None:
-            return continuation(new_details, request)
-        with _ClientFinishGuard(rpc), rpc.activated():
+            return continuation(_sync_details(self._starter, details, None), request)
+        with _client_finish_guard(rpc), rpc.activated():
+            new_details = _sync_details(self._starter, details, rpc)
             call = continuation(new_details, request)
         return cast("_CallIterator[ResponseT]", _SyncStreamCall(call, rpc))
 
@@ -931,10 +920,10 @@ class _AioClientBase:
         request: RequestArgT,
     ) -> tuple[CallT, _Rpc | None]:
         rpc = self._starter.start(_method_name(details.method))
-        new_details = _aio_details(self._starter, details, rpc)
         if rpc is None:
-            return await continuation(new_details, request), None
-        with _ClientFinishGuard(rpc), rpc.activated():
+            return await continuation(_aio_details(self._starter, details, None), request), None
+        with _client_finish_guard(rpc), rpc.activated():
+            new_details = _aio_details(self._starter, details, rpc)
             call = await continuation(new_details, request)
         return call, rpc
 
@@ -1071,34 +1060,21 @@ def _outcome_after_error(servicer_ctx: object, exc: BaseException) -> _Outcome:
     return _Outcome(grpc.StatusCode.UNKNOWN, None, exc)
 
 
-class _ServerFinishGuard:
+def _server_finish_guard(rpc: _Rpc, servicer_ctx: object) -> ErrorGuard:
     """Finalize a gRPC server RPC on return or any Exception/BaseException without swallowing it."""
 
-    __slots__ = ("_rpc", "_servicer_ctx")
-
-    def __init__(self, rpc: _Rpc, servicer_ctx: object) -> None:
-        self._rpc = rpc
-        self._servicer_ctx = servicer_ctx
-
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        del exc_type, tb
-        if self._rpc.finished:
+    def _on_exit(exc: BaseException | None) -> None:
+        if rpc.finished:
             return
         if exc is not None:
             if isinstance(exc, (asyncio.CancelledError, GeneratorExit)):
-                self._rpc.finish(_CANCELLED)
+                rpc.finish(_CANCELLED)
             else:
-                self._rpc.finish(_outcome_after_error(self._servicer_ctx, exc))
+                rpc.finish(_outcome_after_error(servicer_ctx, exc))
         else:
-            self._rpc.finish(_outcome_after_return(self._servicer_ctx))
+            rpc.finish(_outcome_after_return(servicer_ctx))
+
+    return ErrorGuard(on_exit=_on_exit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1150,7 +1126,7 @@ def _wrap_sync_unary(call: _ServerCall, fn: _Behaviour) -> _Behaviour:
         with call.run() as rpc:
             if rpc is None:
                 return fn(request, servicer_ctx)
-            with _ServerFinishGuard(rpc, servicer_ctx):
+            with _server_finish_guard(rpc, servicer_ctx):
                 return fn(request, servicer_ctx)
 
     return handler
@@ -1162,7 +1138,7 @@ def _wrap_sync_stream(call: _ServerCall, fn: _Behaviour) -> _Behaviour:
             if rpc is None:
                 yield from cast("Iterator[object]", fn(request, servicer_ctx))
                 return
-            with _ServerFinishGuard(rpc, servicer_ctx):
+            with _server_finish_guard(rpc, servicer_ctx):
                 yield from cast("Iterator[object]", fn(request, servicer_ctx))
 
     return handler
@@ -1175,7 +1151,7 @@ def _wrap_aio_unary(call: _ServerCall, fn: _Behaviour) -> _Behaviour:
         with call.run() as rpc:
             if rpc is None:
                 return await cast("Awaitable[object]", fn(request, servicer_ctx))
-            with _ServerFinishGuard(rpc, servicer_ctx):
+            with _server_finish_guard(rpc, servicer_ctx):
                 return await cast("Awaitable[object]", fn(request, servicer_ctx))
 
     return handler
@@ -1192,7 +1168,7 @@ def _wrap_aio_stream(call: _ServerCall, fn: _Behaviour) -> _Behaviour:
                     async for item in responses:
                         yield item
                 return
-            with _ServerFinishGuard(rpc, servicer_ctx):
+            with _server_finish_guard(rpc, servicer_ctx):
                 responses = cast("AsyncGenerator[object]", fn(request, servicer_ctx))
                 async with contextlib.aclosing(responses):
                     async for item in responses:
