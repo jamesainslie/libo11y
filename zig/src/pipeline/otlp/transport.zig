@@ -442,6 +442,7 @@ pub const Transport = struct {
                 var failure: http.Failure = undefined;
                 const opened = http.Connection.open(t.gpa, t.io, &t.endpoint, t.tls_config, limit, &failure) catch |err| switch (err) {
                     error.Canceled => return .canceled,
+                    error.Timeout => return .timeout,
                     error.OutOfMemory => return .oom,
                     error.ConnectFailed => {
                         t.setError("failed to connect to {s}: {s}", .{ t.url, failure.name });

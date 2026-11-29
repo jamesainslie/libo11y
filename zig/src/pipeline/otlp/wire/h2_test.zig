@@ -409,3 +409,14 @@ test "fuzz HTTP/2 frame decoder" {
         },
     });
 }
+
+test "h2.Connection.open maps expired dial deadline to error.Timeout" {
+    const ep = try http.Endpoint.parse("http://127.0.0.1:4317");
+    const past_dl = Io.Clock.Timestamp.fromNow(testing.io, .{ .raw = .zero, .clock = .awake });
+    var failure: http.Failure = undefined;
+    try testing.expectError(
+        error.Timeout,
+        h2.Connection.open(testing.allocator, testing.io, &ep, null, past_dl, &failure),
+    );
+    try testing.expectEqual(http.Failure.Kind.temporary, failure.kind);
+}

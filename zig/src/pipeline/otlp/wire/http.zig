@@ -426,7 +426,7 @@ pub const Connection = struct {
     transfer: [4096]u8,
 
     /// Errors from `open`. `failure` describes the cause.
-    pub const OpenError = error{ Canceled, OutOfMemory, ConnectFailed, HandshakeFailed };
+    pub const OpenError = error{ Canceled, Timeout, OutOfMemory, ConnectFailed, HandshakeFailed };
 
     /// Dials the endpoint and runs the TLS handshake when it is https.
     pub fn open(
@@ -437,7 +437,11 @@ pub const Connection = struct {
         limit: ?Deadline,
         failure: *Failure,
     ) OpenError!*Connection {
-        const stream = connect(io, endpoint, limit) catch |err| {
+        const stream = connect(gpa, io, endpoint, limit) catch |err| {
+            if (err == error.DeadlineExpired) {
+                failure.* = .{ .kind = .temporary, .name = "DeadlineExpired" };
+                return error.Timeout;
+            }
             failure.* = classifyConnect(err);
             return if (failure.kind == .canceled) error.Canceled else error.ConnectFailed;
         };
@@ -525,12 +529,19 @@ pub const Connection = struct {
     }
 };
 
+/// Errors returned by `connect`. `error.DeadlineExpired` means the caller's
+/// `limit` expired during DNS resolution or connect readiness, distinct from
+/// kernel `SO_ERROR == ETIMEDOUT` (`error.Timeout`).
+pub const ConnectError = net.HostName.ConnectError || error{DeadlineExpired};
+
+const IpConnectError = net.IpAddress.ConnectError || error{DeadlineExpired};
+
 /// Connects to `endpoint`, and tries once more on a new socket when the
 /// first connect was interrupted. Shared with the HTTP/2 connection.
-pub fn connect(io: Io, endpoint: *const Endpoint, limit: ?Deadline) net.HostName.ConnectError!net.Stream {
-    return connectOnce(io, endpoint, limit) catch |err| {
+pub fn connect(gpa: Allocator, io: Io, endpoint: *const Endpoint, limit: ?Deadline) ConnectError!net.Stream {
+    return connectOnce(gpa, io, endpoint, limit) catch |err| {
         if (!interruptedConnect(err)) return err;
-        return connectOnce(io, endpoint, limit);
+        return connectOnce(gpa, io, endpoint, limit);
     };
 }
 
@@ -541,7 +552,7 @@ pub fn connect(io: Io, endpoint: *const Endpoint, limit: ?Deadline) net.HostName
 /// build, `Unexpected`. `std.Io.Threaded` cancels a blocked task with such
 /// a signal, and one that arrives late can land on another task's connect.
 /// Nothing is wrong with the peer, so a new socket is worth one try.
-fn interruptedConnect(err: net.HostName.ConnectError) bool {
+fn interruptedConnect(err: ConnectError) bool {
     return switch (err) {
         error.ConnectionPending, error.Unexpected => true,
         else => false,
@@ -553,9 +564,13 @@ const is_bsd_posix = builtin.os.tag.isDarwin() or
     builtin.os.tag == .openbsd or
     builtin.os.tag == .netbsd;
 
-fn connectOnce(io: Io, endpoint: *const Endpoint, limit: ?Deadline) net.HostName.ConnectError!net.Stream {
+fn connectOnce(gpa: Allocator, io: Io, endpoint: *const Endpoint, limit: ?Deadline) ConnectError!net.Stream {
+    try io.checkCancel();
+    if (limit) |dl| {
+        if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.DeadlineExpired;
+    }
     if (is_bsd_posix) {
-        return connectPosix(io, endpoint, limit);
+        return connectPosix(gpa, io, endpoint, limit);
     }
     if (net.IpAddress.parse(endpoint.host, endpoint.port)) |address| {
         return address.connect(io, .{ .mode = .stream });
@@ -564,47 +579,225 @@ fn connectOnce(io: Io, endpoint: *const Endpoint, limit: ?Deadline) net.HostName
     return host.connect(io, endpoint.port, .{ .mode = .stream });
 }
 
-/// Connects on Darwin/BSD via a non-blocking POSIX socket + cancellation-aware
-/// readiness wait + `SO_ERROR` so an `EINTR` during `connect` never retries
-/// `connect` on the same socket (which returns `EISCONN` and triggers
-/// `Threaded.errnoBug` panic in Debug builds of Zig 0.17.1).
-fn connectPosix(io: Io, endpoint: *const Endpoint, limit: ?Deadline) net.HostName.ConnectError!net.Stream {
-    if (net.IpAddress.parse(endpoint.host, endpoint.port)) |address| {
-        return connectIpPosix(io, address, limit);
-    } else |_| {}
-    const host = net.HostName.init(endpoint.host) catch return error.UnknownHostName;
-    var resolved_buf: [32]net.HostName.LookupResult = undefined;
-    var resolved: Io.Queue(net.HostName.LookupResult) = .init(&resolved_buf);
-    var lookup_future = io.concurrent(net.HostName.lookup, .{ host, io, &resolved, .{
-        .port = endpoint.port,
-    } }) catch return error.SystemResources;
-    defer lookup_future.cancel(io) catch {};
+const LookupResolverFn = *const fn (*LookupJob) void;
 
-    var last_err: ?net.IpAddress.ConnectError = null;
-    while (resolved.getOne(io)) |item| {
+/// Heap-allocated, refcounted state for a detached DNS resolution thread so a
+/// stalled libc `getaddrinfo` cannot block `connectPosix` past `limit`.
+const LookupJob = struct {
+    gpa: Allocator,
+    host_buf: [net.HostName.max_len + 1]u8 = undefined,
+    host_len: usize,
+    port: u16,
+    resolver: LookupResolverFn,
+    /// Starts at 2 (caller + worker); whichever side drops it to 0 frees it.
+    refs: std.atomic.Value(u32) = .init(2),
+    abandoned: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    err: ?net.HostName.LookupError = null,
+    addrs: std.ArrayList(net.IpAddress) = .empty,
+
+    fn hostName(self: *const LookupJob) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+
+    fn hostNameZ(self: *const LookupJob) [:0]const u8 {
+        return self.host_buf[0..self.host_len :0];
+    }
+
+    fn release(self: *LookupJob) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const gpa = self.gpa;
+        self.addrs.deinit(gpa);
+        gpa.destroy(self);
+    }
+};
+
+fn lookupWorkerMain(job: *LookupJob) void {
+    defer job.release();
+    job.resolver(job);
+    job.done.store(true, .release);
+}
+
+fn defaultResolvePosix(job: *LookupJob) void {
+    if (builtin.link_libc and builtin.os.tag != .windows) {
+        var port_buf: [8]u8 = undefined;
+        const port_c = std.fmt.bufPrintZ(&port_buf, "{d}", .{job.port}) catch {
+            job.err = error.Unexpected;
+            return;
+        };
+        const hints: posix.addrinfo = .{
+            .flags = .{ .NUMERICSERV = true },
+            .family = posix.AF.UNSPEC,
+            .socktype = posix.SOCK.STREAM,
+            .protocol = posix.IPPROTO.TCP,
+            .canonname = null,
+            .addr = null,
+            .addrlen = 0,
+            .next = null,
+        };
+        var res: ?*posix.addrinfo = null;
+        while (true) {
+            const rc = posix.system.getaddrinfo(job.hostNameZ().ptr, port_c.ptr, &hints, &res);
+            if (rc == @as(posix.system.EAI, @fromBackingInt(@intCast(0)))) break;
+            if (rc == .SYSTEM and posix.errno(-1) == .INTR) {
+                if (job.abandoned.load(.acquire)) return;
+                continue;
+            }
+            job.err = switch (rc) {
+                .ADDRFAMILY, .FAMILY => error.AddressFamilyUnsupported,
+                .AGAIN, .FAIL => error.NameServerFailure,
+                .MEMORY => error.SystemResources,
+                .NODATA, .NONAME => error.UnknownHostName,
+                else => error.Unexpected,
+            };
+            return;
+        }
+        defer if (res) |some| posix.system.freeaddrinfo(some);
+
+        var it = res;
+        while (it) |info| : (it = info.next) {
+            if (job.abandoned.load(.acquire)) return;
+            const raw_addr = info.addr orelse continue;
+            const ip = addressFromPosixSockaddr(raw_addr) orelse continue;
+            job.addrs.append(job.gpa, ip) catch {
+                job.err = error.SystemResources;
+                return;
+            };
+        }
+        return;
+    }
+
+    const host = net.HostName.init(job.hostName()) catch {
+        job.err = error.UnknownHostName;
+        return;
+    };
+    var threaded: Io.Threaded = .init_single_threaded;
+    const worker_io = threaded.io();
+    var resolved_buf: [256]net.HostName.LookupResult = undefined;
+    var resolved: Io.Queue(net.HostName.LookupResult) = .init(&resolved_buf);
+    host.lookup(worker_io, &resolved, .{ .port = job.port }) catch |err| {
+        job.err = err;
+        return;
+    };
+    while (resolved.getOne(worker_io)) |item| {
+        if (job.abandoned.load(.acquire)) return;
         switch (item) {
             .address => |addr| {
-                if (limit) |dl| {
-                    if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
-                }
-                return connectIpPosix(io, addr, limit) catch |err| {
-                    if (err == error.Canceled or err == error.Timeout) return err;
-                    last_err = err;
-                    continue;
+                job.addrs.append(job.gpa, addr) catch {
+                    job.err = error.SystemResources;
+                    return;
                 };
             },
             .canonical_name => {},
         }
-    } else |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        error.Closed => {
-            try lookup_future.await(io);
-            return last_err orelse error.UnknownHostName;
+    } else |_| {}
+}
+
+fn addressFromPosixSockaddr(raw_addr: *const posix.sockaddr) ?net.IpAddress {
+    switch (raw_addr.family) {
+        posix.AF.INET => {
+            var in: posix.sockaddr.in = undefined;
+            @memcpy(std.mem.asBytes(&in), @as([*]const u8, @ptrCast(raw_addr))[0..@sizeOf(posix.sockaddr.in)]);
+            const addr_bytes: *const [4]u8 = @ptrCast(&in.addr);
+            return .{ .ip4 = .{
+                .port = std.mem.bigToNative(u16, in.port),
+                .bytes = addr_bytes.*,
+            } };
         },
+        posix.AF.INET6 => {
+            var in6: posix.sockaddr.in6 = undefined;
+            @memcpy(std.mem.asBytes(&in6), @as([*]const u8, @ptrCast(raw_addr))[0..@sizeOf(posix.sockaddr.in6)]);
+            return .{ .ip6 = .{
+                .port = std.mem.bigToNative(u16, in6.port),
+                .bytes = in6.addr,
+                .flow = in6.flowinfo,
+                .interface = .{ .index = in6.scope_id },
+            } };
+        },
+        else => return null,
     }
 }
 
-fn connectIpPosix(io: Io, address: net.IpAddress, limit: ?Deadline) net.IpAddress.ConnectError!net.Stream {
+/// Connects on Darwin/BSD via a detached DNS worker + non-blocking POSIX socket
+/// + cancellation-aware readiness wait + `SO_ERROR` so an `EINTR` during
+/// `connect` never retries `connect` on the same socket (which returns
+/// `EISCONN` and triggers `Threaded.errnoBug` panic in Debug builds of Zig
+/// 0.17.1) and a stalled `getaddrinfo` never holds the caller past `limit`.
+fn connectPosix(gpa: Allocator, io: Io, endpoint: *const Endpoint, limit: ?Deadline) ConnectError!net.Stream {
+    return connectPosixWithResolver(gpa, io, endpoint, limit, defaultResolvePosix);
+}
+
+fn connectPosixWithResolver(
+    gpa: Allocator,
+    io: Io,
+    endpoint: *const Endpoint,
+    limit: ?Deadline,
+    resolver: LookupResolverFn,
+) ConnectError!net.Stream {
+    try io.checkCancel();
+    if (limit) |dl| {
+        if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.DeadlineExpired;
+    }
+    if (net.IpAddress.parse(endpoint.host, endpoint.port)) |address| {
+        return connectIpPosix(io, address, limit);
+    } else |_| {}
+    _ = net.HostName.init(endpoint.host) catch return error.UnknownHostName;
+    if (endpoint.host.len > net.HostName.max_len) return error.UnknownHostName;
+
+    const job = gpa.create(LookupJob) catch return error.SystemResources;
+    job.* = .{
+        .gpa = gpa,
+        .host_len = endpoint.host.len,
+        .port = endpoint.port,
+        .resolver = resolver,
+    };
+    @memcpy(job.host_buf[0..endpoint.host.len], endpoint.host);
+    job.host_buf[endpoint.host.len] = 0;
+
+    const thread = std.Thread.spawn(.{}, lookupWorkerMain, .{job}) catch {
+        gpa.destroy(job);
+        return error.SystemResources;
+    };
+    thread.detach();
+
+    defer {
+        job.abandoned.store(true, .release);
+        job.release();
+    }
+
+    var wait_ns: i96 = 100 * std.time.ns_per_us;
+    const max_wait_ns: i96 = 5 * std.time.ns_per_ms;
+    while (!job.done.load(.acquire)) {
+        try io.checkCancel();
+        var step_ns = wait_ns;
+        if (limit) |dl| {
+            const rem = dl.durationFromNow(io).raw.nanoseconds;
+            if (rem <= 0) return error.DeadlineExpired;
+            step_ns = @min(step_ns, rem);
+        }
+        try io.sleep(.fromNanoseconds(step_ns), .awake);
+        wait_ns = @min(wait_ns * 2, max_wait_ns);
+    }
+    if (limit) |dl| {
+        if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.DeadlineExpired;
+    }
+    if (job.err) |err| return err;
+
+    var last_err: ?IpConnectError = null;
+    for (job.addrs.items) |addr| {
+        if (limit) |dl| {
+            if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.DeadlineExpired;
+        }
+        return connectIpPosix(io, addr, limit) catch |err| {
+            if (err == error.Canceled or err == error.DeadlineExpired) return err;
+            last_err = err;
+            continue;
+        };
+    }
+    return last_err orelse error.UnknownHostName;
+}
+
+fn connectIpPosix(io: Io, address: net.IpAddress, limit: ?Deadline) IpConnectError!net.Stream {
     if (builtin.os.tag == .windows) return address.connect(io, .{ .mode = .stream });
 
     const PosixAddr = extern union {
@@ -638,7 +831,7 @@ fn connectIpPosix(io: Io, address: net.IpAddress, limit: ?Deadline) net.IpAddres
 
     try io.checkCancel();
     if (limit) |dl| {
-        if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+        if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.DeadlineExpired;
     }
 
     const sock_rc = posix.system.socket(family, posix.SOCK.STREAM, posix.IPPROTO.TCP);
@@ -699,16 +892,24 @@ fn connectIpPosix(io: Io, address: net.IpAddress, limit: ?Deadline) net.IpAddres
 /// separated by cancellation-aware `io.sleep` intervals clamped to `limit`.
 /// Unlike a raw blocking `poll`, `io.sleep` registers with `std.Io` so
 /// cancellation wakes the task immediately and `limit` is never exceeded.
-fn waitConnectWritable(io: Io, fd: posix.fd_t, limit: ?Deadline) error{ Canceled, Timeout, Unexpected }!void {
+fn waitConnectWritable(io: Io, fd: posix.fd_t, limit: ?Deadline) error{ Canceled, DeadlineExpired, Unexpected }!void {
     var wait_ns: i96 = 100 * std.time.ns_per_us;
     const max_wait_ns: i96 = 5 * std.time.ns_per_ms;
     while (true) {
         try io.checkCancel();
+        if (limit) |dl| {
+            if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.DeadlineExpired;
+        }
         var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
         const poll_rc = posix.system.poll(&pfd, 1, 0);
         switch (posix.errno(poll_rc)) {
             .SUCCESS => {
-                if (poll_rc > 0) return;
+                if (poll_rc > 0) {
+                    if (limit) |dl| {
+                        if (dl.durationFromNow(io).raw.nanoseconds <= 0) return error.DeadlineExpired;
+                    }
+                    return;
+                }
             },
             .INTR => continue,
             else => return error.Unexpected,
@@ -716,7 +917,7 @@ fn waitConnectWritable(io: Io, fd: posix.fd_t, limit: ?Deadline) error{ Canceled
         var step_ns = wait_ns;
         if (limit) |dl| {
             const rem = dl.durationFromNow(io).raw.nanoseconds;
-            if (rem <= 0) return error.Timeout;
+            if (rem <= 0) return error.DeadlineExpired;
             step_ns = @min(step_ns, rem);
         }
         try io.sleep(.fromNanoseconds(step_ns), .awake);
@@ -740,9 +941,10 @@ fn mapPosixConnectErrno(err: posix.E) net.IpAddress.ConnectError {
     };
 }
 
-fn classifyConnect(err: net.HostName.ConnectError) Failure {
+fn classifyConnect(err: ConnectError) Failure {
     return .{ .name = @errorName(err), .kind = switch (err) {
         error.Canceled => .canceled,
+        error.DeadlineExpired,
         error.Timeout,
         error.WouldBlock,
         error.ProcessFdQuotaExceeded,
@@ -1017,10 +1219,20 @@ test "waitConnectWritable honors a short deadline and task cancellation" {
         try testing.expectEqual(posix.E.SUCCESS, posix.errno(w));
     }
 
+    // An already-expired deadline fails immediately even if fd is writable.
+    var ready_fds: [2]posix.fd_t = undefined;
+    try testing.expectEqual(posix.E.SUCCESS, posix.errno(posix.system.pipe(&ready_fds)));
+    defer {
+        _ = posix.system.close(ready_fds[0]);
+        _ = posix.system.close(ready_fds[1]);
+    }
+    const past_dl = Deadline.fromNow(testing.io, .{ .raw = .zero, .clock = .awake });
+    try testing.expectError(error.DeadlineExpired, waitConnectWritable(testing.io, ready_fds[1], past_dl));
+
     // A 5 ms deadline expires without waiting for a 50 ms poll interval.
     const t0 = Io.Clock.awake.now(testing.io);
     const short_dl = Deadline.fromNow(testing.io, .{ .raw = .fromMilliseconds(5), .clock = .awake });
-    try testing.expectError(error.Timeout, waitConnectWritable(testing.io, fds[1], short_dl));
+    try testing.expectError(error.DeadlineExpired, waitConnectWritable(testing.io, fds[1], short_dl));
     const elapsed_ns = t0.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
     try testing.expect(elapsed_ns < 150 * std.time.ns_per_ms);
 
@@ -1060,10 +1272,126 @@ test "connectPosix resolves localhost asynchronously and connects" {
         .target = "",
     };
     const stream = try connectPosix(
+        testing.allocator,
         testing.io,
         &ep,
         Deadline.fromNow(testing.io, .{ .raw = .fromSeconds(5), .clock = .awake }),
     );
     stream.close(testing.io);
     accept_task.await(testing.io);
+}
+
+test "connectPosix returns DeadlineExpired promptly when resolver stalls past limit" {
+    if (builtin.os.tag == .windows) return;
+
+    const Stall = struct {
+        var release: std.atomic.Value(bool) = .init(false);
+        var worker_exited: std.atomic.Value(bool) = .init(false);
+
+        fn resolve(job: *LookupJob) void {
+            defer worker_exited.store(true, .release);
+            while (!release.load(.acquire)) {
+                var ts = posix.timespec{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = posix.system.nanosleep(&ts, null);
+            }
+            job.err = error.UnknownHostName;
+        }
+    };
+    Stall.release.store(false, .release);
+    Stall.worker_exited.store(false, .release);
+
+    const ep: Endpoint = .{
+        .secure = false,
+        .host = "stalled.example",
+        .port = 4318,
+        .authority = "stalled.example:4318",
+        .target = "",
+    };
+
+    const t0 = Io.Clock.awake.now(testing.io);
+    const short_dl = Deadline.fromNow(testing.io, .{ .raw = .fromMilliseconds(5), .clock = .awake });
+    const res = connectPosixWithResolver(testing.allocator, testing.io, &ep, short_dl, Stall.resolve);
+    const elapsed_ns = t0.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
+
+    try testing.expectError(error.DeadlineExpired, res);
+    try testing.expect(elapsed_ns < 200 * std.time.ns_per_ms);
+    try testing.expect(!Stall.worker_exited.load(.acquire));
+
+    // Unblock the detached worker and wait until it frees its refcounted job
+    // so testing.allocator verifies zero leaks.
+    Stall.release.store(true, .release);
+    while (!Stall.worker_exited.load(.acquire)) {
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // Allow worker's defer job.release() to finish right after worker_exited.
+    try testing.io.sleep(.fromMilliseconds(5), .awake);
+}
+
+test "connectPosix drains more than 32 resolved addresses without deadlocking" {
+    if (builtin.os.tag == .windows) return;
+
+    const listen_addr = net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    var server = try listen_addr.listen(testing.io, .{});
+    defer server.deinit(testing.io);
+    const live_port = server.socket.address.getPort();
+
+    // Reserve a closed loopback port so the first 39 addresses fail cleanly.
+    var closed_srv = try listen_addr.listen(testing.io, .{});
+    const closed_port = closed_srv.socket.address.getPort();
+    closed_srv.deinit(testing.io);
+
+    const Many = struct {
+        var dead_port: u16 = 0;
+        var ok_port: u16 = 0;
+
+        fn resolve(job: *LookupJob) void {
+            for (0..39) |_| {
+                job.addrs.append(job.gpa, .{ .ip4 = .loopback(dead_port) }) catch {
+                    job.err = error.SystemResources;
+                    return;
+                };
+            }
+            job.addrs.append(job.gpa, .{ .ip4 = .loopback(ok_port) }) catch {
+                job.err = error.SystemResources;
+                return;
+            };
+        }
+    };
+    Many.dead_port = closed_port;
+    Many.ok_port = live_port;
+
+    var accept_task = try testing.io.concurrent(struct {
+        fn run(srv: *net.Server, io: Io) void {
+            const conn = srv.accept(io) catch return;
+            conn.close(io);
+        }
+    }.run, .{ &server, testing.io });
+
+    const ep: Endpoint = .{
+        .secure = false,
+        .host = "many-addrs.example",
+        .port = live_port,
+        .authority = "many-addrs.example",
+        .target = "",
+    };
+    const stream = try connectPosixWithResolver(
+        testing.allocator,
+        testing.io,
+        &ep,
+        Deadline.fromNow(testing.io, .{ .raw = .fromSeconds(5), .clock = .awake }),
+        Many.resolve,
+    );
+    stream.close(testing.io);
+    accept_task.await(testing.io);
+}
+
+test "Connection.open maps expired dial deadline to error.Timeout" {
+    const ep = try Endpoint.parse("http://127.0.0.1:4318/v1/traces");
+    const past_dl = Deadline.fromNow(testing.io, .{ .raw = .zero, .clock = .awake });
+    var failure: Failure = undefined;
+    try testing.expectError(
+        error.Timeout,
+        Connection.open(testing.allocator, testing.io, &ep, null, past_dl, &failure),
+    );
+    try testing.expectEqual(Failure.Kind.temporary, failure.kind);
 }

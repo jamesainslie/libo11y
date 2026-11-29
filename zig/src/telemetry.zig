@@ -276,9 +276,11 @@ pub const Telemetry = struct {
     /// Set when the call that performed the shutdown has returned, after
     /// which nothing of its still uses the SDK.
     shutdown_returned: Io.Event = .unset,
-    /// Number of callers currently inside `shutdownBy`, so `deinit` waits for
-    /// waiting callers to finish reading `shutdown_report` before freeing `self`.
+    /// Number of callers currently inside `shutdown` or `shutdownBy`, so `deinit`
+    /// waits for active shutdown callers to exit before freeing `self`.
     shutdown_callers: std.atomic.Value(u32) = .init(0),
+    test_shutdown_entered: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
+    test_allow_shutdown_continue: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
     test_waiter_woke: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
     test_allow_waiter_read: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
     shutdown_report: ShutdownReport = .{},
@@ -288,17 +290,19 @@ pub const Telemetry = struct {
     dropped_task_started: bool = false,
 
     /// Shuts down the pipeline if not already shut down, waits for the elected
-    /// shutdown call, any concurrent shutdown callers reading the report,
-    /// background shutdown tasks, and any in-flight global `std.log` readers,
-    /// then frees all owned memory.
+    /// shutdown call, any concurrent `shutdown` / `shutdownBy` callers already
+    /// in flight, background shutdown tasks, and any in-flight global `std.log`
+    /// readers, then frees all owned memory.
+    ///
+    /// Callers must not start new calls on `*Telemetry` once `deinit` has begun.
     pub fn deinit(self: *Telemetry) void {
         if (!self.shutdown_started.load(.acquire)) {
             _ = self.shutdown(null);
         }
         // Always wait for the elected shutdown caller to return, even if
         // another caller won the election between the load above and
-        // `shutdown`, and then drain any concurrent callers still reading
-        // `shutdown_report` before joining tasks or freeing owned memory.
+        // `shutdown`, and then drain any concurrent callers already inside
+        // `shutdown` or `shutdownBy` before joining tasks or freeing memory.
         self.shutdown_returned.waitUncancelable(self.io);
         self.waitShutdownCallers();
         self.joinShutdownTasks();
@@ -335,8 +339,14 @@ pub const Telemetry = struct {
     /// result every later call returns. Its shutdown keeps running, and
     /// `deinit` waits for it.
     pub fn shutdown(self: *Telemetry, timeout: ?Io.Duration) ShutdownReport {
+        _ = self.shutdown_callers.fetchAdd(1, .acq_rel);
+        defer _ = self.shutdown_callers.fetchSub(1, .acq_rel);
+        if (builtin.is_test) {
+            if (self.test_shutdown_entered) |ev| ev.set(self.io);
+            if (self.test_allow_shutdown_continue) |ev| ev.waitUncancelable(self.io);
+        }
         const dl = deadline_mod.after(self.io, timeout orelse signals_mod.default_shutdown_timeout);
-        return self.shutdownBy(dl);
+        return self.shutdownByAdmitted(dl);
     }
 
     /// One signal's shutdown, run as its own task so a signal that hangs
@@ -348,6 +358,7 @@ pub const Telemetry = struct {
         done: Io.Event = .unset,
         result: ?processor.ExportError = null,
         future: ?Io.Future(void) = null,
+        unscheduled: bool = false,
 
         fn run(task: *SignalTask) void {
             const t = task.telemetry;
@@ -365,6 +376,15 @@ pub const Telemetry = struct {
             return null;
         }
     };
+
+    fn hasSignalProvider(self: *const Telemetry, signal: spec.Signal) bool {
+        return switch (signal) {
+            .logs => self.logger_provider != null,
+            .metrics => self.meter_provider != null,
+            .traces => self.tracer_provider != null,
+            else => false,
+        };
+    }
 
     /// Best-effort dropped-event emission after shutdown, run as its own task
     /// so a blocking log sink cannot hold the initiating caller past its
@@ -394,7 +414,10 @@ pub const Telemetry = struct {
     pub fn shutdownBy(self: *Telemetry, deadline: Deadline) ShutdownReport {
         _ = self.shutdown_callers.fetchAdd(1, .acq_rel);
         defer _ = self.shutdown_callers.fetchSub(1, .acq_rel);
+        return self.shutdownByAdmitted(deadline);
+    }
 
+    fn shutdownByAdmitted(self: *Telemetry, deadline: Deadline) ShutdownReport {
         if (self.shutdown_started.swap(true, .acq_rel)) {
             // A finished shutdown wins over an expired deadline: the event
             // is checked before the clock.
@@ -424,14 +447,24 @@ pub const Telemetry = struct {
         const signals = [_]spec.Signal{ .logs, .metrics, .traces };
         for (&self.shutdown_tasks, signals) |*task, signal| {
             task.* = .{ .telemetry = self, .signal = signal, .deadline = signal_deadline };
-            task.future = self.io.concurrent(SignalTask.run, .{task}) catch null;
+            if (!self.hasSignalProvider(signal)) {
+                task.done.set(self.io);
+                continue;
+            }
+            if (self.io.concurrent(SignalTask.run, .{task})) |future| {
+                task.future = future;
+            } else |_| {
+                // Do not run signal shutdown inline when concurrency is
+                // unavailable: an injected processor that ignores its deadline
+                // would block shutdown past the caller's deadline and withhold
+                // shutdown_done. Report ExportFailed now and defer teardown to
+                // deinit's joinShutdownTasks.
+                task.unscheduled = true;
+                task.result = error.ExportFailed;
+                task.done.set(self.io);
+            }
         }
         self.shutdown_tasks_started = true;
-        // Without a task to run it in, a signal shuts down on this one.
-        // Skipping it would drop what it has buffered.
-        for (&self.shutdown_tasks) |*task| {
-            if (task.future == null) SignalTask.run(task);
-        }
 
         var report: ShutdownReport = .{};
         for (&self.shutdown_tasks) |*task| {
@@ -488,17 +521,21 @@ pub const Telemetry = struct {
     }
 
     /// Waits for a signal shutdown or dropped-event write that outlived its
-    /// caller's deadline. Signal shutdown tasks are asked to cancel first; the
-    /// dropped-event task is awaited without canceling so surviving sinks
-    /// finish writing `o11y.telemetry.dropped`. A part that blocks holds
-    /// `deinit` until it returns, because the SDK cannot be freed under a task
-    /// that still uses it.
+    /// caller's deadline, and runs any signal shutdown that could not be
+    /// scheduled concurrently during `shutdown`. Signal shutdown tasks are
+    /// asked to cancel first; the dropped-event task is awaited without
+    /// canceling so surviving sinks finish writing `o11y.telemetry.dropped`.
+    /// A part that blocks holds `deinit` until it returns, because the SDK
+    /// cannot be freed under a task that still uses it.
     fn joinShutdownTasks(self: *Telemetry) void {
         if (self.shutdown_tasks_started) {
             for (&self.shutdown_tasks) |*task| {
                 if (task.future) |*future| {
                     future.cancel(self.io);
                     task.future = null;
+                } else if (task.unscheduled) {
+                    task.unscheduled = false;
+                    SignalTask.run(task);
                 }
             }
         }
@@ -3450,4 +3487,100 @@ test "deinit waits for a concurrent shutdown waiter to finish reading the report
     try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), waiter_report.traces);
     deinit_task.await(testing.io);
     try testing.expect(deinit_done.isSet());
+}
+
+test "deinit waits for a concurrent shutdown caller paused before deadline computation" {
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "shutdown-entry-svc",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+
+    var entered: Io.Event = .unset;
+    var allow_continue: Io.Event = .unset;
+    t.test_shutdown_entered = &entered;
+    t.test_allow_shutdown_continue = &allow_continue;
+
+    var caller = try testing.io.concurrent(struct {
+        fn run(sdk: *Telemetry) ShutdownReport {
+            return sdk.shutdown(.fromSeconds(5));
+        }
+    }.run, .{t});
+
+    // Wait until the caller has entered shutdown() before deadline_mod.after().
+    entered.waitUncancelable(testing.io);
+    t.test_shutdown_entered = null;
+    t.test_allow_shutdown_continue = null;
+
+    // A second shutdown completes via shutdownBy (bypassing the test hook),
+    // after which deinit runs and must still wait for the first caller.
+    _ = t.shutdownBy(deadline_mod.after(testing.io, .fromSeconds(5)));
+
+    var deinit_done: Io.Event = .unset;
+    var deinit_task = try testing.io.concurrent(struct {
+        fn run(sdk: *Telemetry, done: *Io.Event) void {
+            sdk.deinit();
+            done.set(testing.io);
+        }
+    }.run, .{ t, &deinit_done });
+
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!deinit_done.isSet());
+
+    allow_continue.set(testing.io);
+    const report = caller.await(testing.io);
+    try testing.expect(report.ok());
+    deinit_task.await(testing.io);
+    try testing.expect(deinit_done.isSet());
+}
+
+test "shutdown returns ExportFailed within deadline when concurrency is unavailable and deinit runs deferred teardown" {
+    const RecordingProc = struct {
+        shutdown_calls: std.atomic.Value(u32) = .init(0),
+
+        fn onStart(_: *anyopaque, _: Context, _: *span_mod.SpanData) void {}
+        fn onEnd(_: *anyopaque, _: *const span_mod.SpanData) void {}
+        fn forceFlush(_: *anyopaque, _: Deadline) processor.ExportError!void {}
+        fn shutdown(ptr: *anyopaque, _: Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.shutdown_calls.fetchAdd(1, .acq_rel);
+        }
+        const vtable: processor.SpanProcessor.VTable = .{
+            .onStart = onStart,
+            .onEnd = onEnd,
+            .forceFlush = forceFlush,
+            .shutdown = shutdown,
+        };
+    };
+
+    var single: Io.Threaded = .init_single_threaded;
+    const single_io = single.io();
+    var proc: RecordingProc = .{};
+
+    const t = try init(testing.allocator, single_io, .{
+        .service_name = "no-conc-svc",
+        .environment = "test",
+        .console_enabled = false,
+        .span_processor = .{ .ptr = &proc, .vtable = &RecordingProc.vtable },
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    var cleaned = false;
+    defer if (!cleaned) t.deinit();
+
+    // Under a single-threaded Io, io.concurrent returns ConcurrencyUnavailable.
+    // shutdown must not run active providers inline; it reports ExportFailed
+    // immediately for active providers (metrics and traces), leaves null
+    // providers (logs) as null, and defers teardown to deinit.
+    const report = t.shutdown(.fromMilliseconds(10));
+    try testing.expectEqual(@as(?processor.ExportError, null), report.logs);
+    try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), report.metrics);
+    try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), report.traces);
+    try testing.expectEqual(@as(u32, 0), proc.shutdown_calls.load(.acquire));
+
+    cleaned = true;
+    t.deinit();
+    try testing.expectEqual(@as(u32, 1), proc.shutdown_calls.load(.acquire));
 }

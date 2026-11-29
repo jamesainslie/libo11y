@@ -533,3 +533,86 @@ test "span.limitsFromEnv matches Go firstInt and strconv.Atoi semantics" {
     try testing.expectEqual(@as(?u32, null), empty_primary.attributes_per_event);
     try testing.expectEqual(@as(?u32, 8), empty_primary.attributes_per_link);
 }
+
+test "TracerProvider gates onEnd and forceFlush after shutdown and drains in-flight onStart" {
+    const GatingProc = struct {
+        on_start_entered: std.Io.Event = .unset,
+        on_start_release: std.Io.Event = .unset,
+        shutdown_called: std.atomic.Value(bool) = .init(false),
+        on_end_after_shutdown: std.atomic.Value(u32) = .init(0),
+        flush_after_shutdown: std.atomic.Value(u32) = .init(0),
+        overlap_detected: std.atomic.Value(bool) = .init(false),
+
+        fn onStart(ptr: *anyopaque, _: Context, _: *SpanData) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.on_start_entered.set(testing.io);
+            self.on_start_release.waitUncancelable(testing.io);
+            if (self.shutdown_called.load(.acquire)) {
+                self.overlap_detected.store(true, .release);
+            }
+        }
+        fn onEnd(ptr: *anyopaque, _: *const SpanData) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.shutdown_called.load(.acquire)) {
+                _ = self.on_end_after_shutdown.fetchAdd(1, .acq_rel);
+            }
+        }
+        fn forceFlush(ptr: *anyopaque, _: deadline.Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.shutdown_called.load(.acquire)) {
+                _ = self.flush_after_shutdown.fetchAdd(1, .acq_rel);
+            }
+        }
+        fn shutdown(ptr: *anyopaque, _: deadline.Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.shutdown_called.store(true, .release);
+        }
+    };
+
+    var proc: GatingProc = .{};
+    const sp: processor.SpanProcessor = .{ .ptr = &proc, .vtable = &.{
+        .onStart = GatingProc.onStart,
+        .onEnd = GatingProc.onEnd,
+        .forceFlush = GatingProc.forceFlush,
+        .shutdown = GatingProc.shutdown,
+    } };
+    const provider = try tracer_mod.TracerProvider.create(testing.allocator, testing.io, .{ .processors = &.{sp} });
+    defer provider.destroy();
+    const t = provider.tracer(.{ .name = "gate-test" });
+
+    var start_task = try testing.io.concurrent(struct {
+        fn run(tr: *const tracer_mod.Tracer) span_mod.Span {
+            return tr.start(.background, "in-flight", .{});
+        }
+    }.run, .{t});
+
+    // Wait until onStart is actively executing inside the processor.
+    proc.on_start_entered.waitUncancelable(testing.io);
+
+    // Start provider.shutdown concurrently; it must wait for onStart to finish
+    // before invoking sp.shutdown.
+    var shutdown_task = try testing.io.concurrent(struct {
+        fn run(p: *tracer_mod.TracerProvider) processor.ExportError!void {
+            return p.shutdown(deadline.after(testing.io, .fromSeconds(5)));
+        }
+    }.run, .{provider});
+
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!proc.shutdown_called.load(.acquire));
+
+    // Release onStart; shutdown can now proceed and complete.
+    proc.on_start_release.set(testing.io);
+    var live_span = start_task.await(testing.io);
+    try shutdown_task.await(testing.io);
+    try testing.expect(proc.shutdown_called.load(.acquire));
+    try testing.expect(!proc.overlap_detected.load(.acquire));
+
+    // Ending a span started before shutdown must release its memory without
+    // calling processor.onEnd after shutdown.
+    live_span.end();
+    try testing.expectEqual(@as(u32, 0), proc.on_end_after_shutdown.load(.acquire));
+
+    // forceFlush after shutdown is a no-op and must not call processor.forceFlush.
+    try provider.forceFlush(deadline.after(testing.io, .fromSeconds(5)));
+    try testing.expectEqual(@as(u32, 0), proc.flush_after_shutdown.load(.acquire));
+}

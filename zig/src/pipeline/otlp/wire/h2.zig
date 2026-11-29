@@ -529,7 +529,11 @@ pub const Connection = struct {
         limit: ?Deadline,
         failure: *http.Failure,
     ) OpenError!*Connection {
-        const stream = http.connect(io, endpoint, limit) catch |err| {
+        const stream = http.connect(gpa, io, endpoint, limit) catch |err| {
+            if (err == error.DeadlineExpired) {
+                failure.* = .{ .kind = .temporary, .name = "DeadlineExpired" };
+                return error.Timeout;
+            }
             failure.* = classifyConnect(err);
             return if (failure.kind == .canceled) error.Canceled else error.ConnectFailed;
         };
@@ -1091,9 +1095,10 @@ pub fn validateTrailers(headers: []const hpack.Header) bool {
     return true;
 }
 
-fn classifyConnect(err: net.HostName.ConnectError) http.Failure {
+fn classifyConnect(err: http.ConnectError) http.Failure {
     return .{ .name = @errorName(err), .kind = switch (err) {
         error.Canceled => .canceled,
+        error.DeadlineExpired,
         error.Timeout,
         error.WouldBlock,
         error.ProcessFdQuotaExceeded,
