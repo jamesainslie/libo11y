@@ -254,6 +254,22 @@ func (r *Recorder) AssertConforms(tb testing.TB) {
 					span.Name(), kv.Key)
 			}
 		}
+		for _, ev := range span.Events() {
+			for _, kv := range ev.Attributes {
+				if spectables.SensitivityOf[kv.Key] == spectables.Secret {
+					tb.Errorf("o11ytest: span %q event %q carries secret-classified attribute %q in the clear",
+						span.Name(), ev.Name, kv.Key)
+				}
+			}
+		}
+		for i, link := range span.Links() {
+			for _, kv := range link.Attributes {
+				if spectables.SensitivityOf[kv.Key] == spectables.Secret {
+					tb.Errorf("o11ytest: span %q link %d carries secret-classified attribute %q in the clear",
+						span.Name(), i, kv.Key)
+				}
+			}
+		}
 	}
 }
 

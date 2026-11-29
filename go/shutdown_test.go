@@ -336,6 +336,7 @@ func (p panickingDropSink) WithGroup(string) slog.Handler      { return p }
 func TestShutdownRecoversPanickingDroppedSink(t *testing.T) {
 	t.Parallel()
 	var console strings.Builder
+	afterPanic, captured := newSlogCapture()
 	wantLogErr := errors.New("log shutdown failed")
 	wantTraceErr := errors.New("trace shutdown failed")
 	sdk, err := o11y.New(context.Background(),
@@ -344,7 +345,8 @@ func TestShutdownRecoversPanickingDroppedSink(t *testing.T) {
 		o11y.WithConsoleWriter(&console),
 		o11y.WithLogExporter(errLogExporter{err: wantLogErr}),
 		o11y.WithTraceExporter(errSpanExporter{err: wantTraceErr}),
-		o11y.WithExtraLogHandler(panickingDropSink{}))
+		o11y.WithExtraLogHandler(panickingDropSink{}),
+		o11y.WithExtraLogHandler(afterPanic))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,6 +358,20 @@ func TestShutdownRecoversPanickingDroppedSink(t *testing.T) {
 	for _, sig := range []string{"logs", "traces"} {
 		if !strings.Contains(out, `"o11y.signal":"`+sig+`"`) {
 			t.Errorf("console missing dropped event for %s: %s", sig, out)
+		}
+	}
+	seenAfter := map[string]bool{}
+	for _, rec := range captured() {
+		rec.Attrs(func(a slog.Attr) bool {
+			if a.Key == "o11y.signal" {
+				seenAfter[a.Value.String()] = true
+			}
+			return true
+		})
+	}
+	for _, sig := range []string{"logs", "traces"} {
+		if !seenAfter[sig] {
+			t.Errorf("sink registered after panicking sink missed dropped event for %s (seen: %v)", sig, seenAfter)
 		}
 	}
 }

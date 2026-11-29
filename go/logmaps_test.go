@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -515,5 +516,119 @@ func TestSlogAttributeValueUnderClassifiedKeyTokenMatchesBridge(t *testing.T) {
 				t.Errorf("console %q, OTLP leg %q, bridge %q: want one token", consoleToken, ownToken, bridgeToken)
 			}
 		})
+	}
+}
+
+// complex64 and complex128 values are expanded by otelslog to {r, i} maps.
+// Libo11y must classify those component keys on every sink (including inside
+// pointers, slices, and maps) and hash complex values under classified keys
+// identically to otelslog.
+func TestSlogComplexValuesClassifiedAndHashedLikeBridge(t *testing.T) {
+	t.Parallel()
+	table := map[attribute.Key]spectables.Sensitivity{
+		"host.r":     spectables.Secret,
+		"host.z.r":   spectables.Secret,
+		"host.pii.r": spectables.PII,
+	}
+	z := complex(42.5, 7.25)
+	z64 := complex64(complex(42.5, 7.25))
+	cases := map[string]struct {
+		value      any
+		classified string
+		kept       string
+	}{
+		"complex128":          {z, "host.r", "host.i"},
+		"complex64":           {z64, "host.r", "host.i"},
+		"ptr complex128":      {&z, "host.r", "host.i"},
+		"slice complex128":    {[]complex128{z}, "host.r", "host.i"},
+		"map of complex128":   {map[string]complex128{"z": z}, "host.z.r", "host.z.i"},
+		"pii hash complex128": {map[string]any{"pii": z}, "host.pii.r", "host.pii.i"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			exp := &memLogExporter{}
+			sdk, _, _, console := newHermetic(t,
+				o11y.WithLogExporter(exp),
+				o11y.WithSensitivityForTest(table),
+				o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+			sdk.Logger().Info("own", slog.Any("host", tc.value))
+			otelslog.NewLogger("thirdparty", otelslog.WithLoggerProvider(sdk.LoggerProvider())).
+				Info("bridged", slog.Any("host", tc.value))
+			if err := sdk.ForceFlush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			line := strings.TrimSpace(console.String())
+			if strings.Contains(line, "42.5") {
+				t.Errorf("console leaked classified real part: %s", line)
+			}
+			recs := exp.snapshot()
+			if len(recs) != 2 {
+				t.Fatalf("got %d records, want 2", len(recs))
+			}
+			own := hostOfRecord(recs[0])
+			bridge := hostOfRecord(recs[1])
+			if !slices.Equal(own[tc.classified], bridge[tc.classified]) {
+				t.Errorf("OTLP leg %s = %v, bridge = %v", tc.classified, own[tc.classified], bridge[tc.classified])
+			}
+			if len(own[tc.kept]) == 0 || !slices.Equal(own[tc.kept], bridge[tc.kept]) {
+				t.Errorf("OTLP leg %s = %v, bridge = %v (want non-empty match)", tc.kept, own[tc.kept], bridge[tc.kept])
+			}
+			if tc.classified == "host.pii.r" {
+				if len(own[tc.classified]) != 1 || !strings.HasPrefix(own[tc.classified][0], "hmac-sha256:") {
+					t.Errorf("OTLP leg %s = %v, want single hmac-sha256 token", tc.classified, own[tc.classified])
+				}
+			} else if len(own[tc.classified]) != 0 {
+				t.Errorf("OTLP leg kept secret %s = %v", tc.classified, own[tc.classified])
+			}
+		})
+	}
+
+	t.Run("under classified key token matches bridge", func(t *testing.T) {
+		t.Parallel()
+		c128 := complex(1, 2)
+		for label, payload := range map[string]any{
+			"complex128":     c128,
+			"ptr complex128": &c128,
+			"complex64":      complex64(complex(1, 2)),
+			"map of complex": map[string]any{"z": c128},
+		} {
+			t.Run(label, func(t *testing.T) {
+				t.Parallel()
+				exp := &memLogExporter{}
+				sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp),
+					o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+				sdk.Logger().Info("own", slog.Any("host.ip", payload))
+				otelslog.NewLogger("thirdparty", otelslog.WithLoggerProvider(sdk.LoggerProvider())).
+					Info("bridged", slog.Any("host.ip", payload))
+				if err := sdk.ForceFlush(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				consoleToken, _ := consoleRecords(t, console)[0]["host.ip"].(string)
+				recs := exp.snapshot()
+				ownToken, bridgeToken := logAttrs(recs[0])["host.ip"], logAttrs(recs[1])["host.ip"]
+				if !strings.HasPrefix(consoleToken, "hmac-sha256:") || ownToken != consoleToken || bridgeToken != consoleToken {
+					t.Errorf("console %q, OTLP leg %q, bridge %q: want one token", consoleToken, ownToken, bridgeToken)
+				}
+			})
+		}
+	})
+}
+
+// Hashing a Go map containing a math.NaN() float key must not panic.
+func TestSlogNaNMapKeyUnderClassifiedKeyDoesNotPanic(t *testing.T) {
+	t.Parallel()
+	exp := &memLogExporter{}
+	sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp),
+		o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+	m := map[float64]string{math.NaN(): "10.0.0.1", 1.5: "ok"}
+	sdk.Logger().Info("nan", slog.Any("host.ip", m))
+	if err := sdk.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	consoleToken, _ := consoleRecords(t, console)[0]["host.ip"].(string)
+	otlpToken := logAttrs(exp.snapshot()[0])["host.ip"]
+	if !strings.HasPrefix(consoleToken, "hmac-sha256:") || otlpToken != consoleToken {
+		t.Errorf("console %q, OTLP %q: want matching hmac-sha256 tokens", consoleToken, otlpToken)
 	}
 }

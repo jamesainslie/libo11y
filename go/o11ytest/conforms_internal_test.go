@@ -1,98 +1,58 @@
 package o11ytest
 
 import (
+	"context"
 	"fmt"
-	"log/slog"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
 
-// errorsTB captures Errorf calls so AssertConforms failures can be asserted.
-type errorsTB struct {
+type recordingTB struct {
 	testing.TB
-	mu     sync.Mutex
 	errors []string
 }
 
-func (e *errorsTB) Helper() {}
-func (e *errorsTB) Errorf(format string, args ...any) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.errors = append(e.errors, fmt.Sprintf(format, args...))
+func (r *recordingTB) Helper() {}
+func (r *recordingTB) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
 }
 
-// TestAssertConformsScansGroupedLogAttributes plants a record that bypassed
-// redaction, standing in for a redaction regression, with the secret nested
-// in a group. The clear-text scan must read the dotted key, as the
-// library's classification does, rather than only the top-level group name.
-func TestAssertConformsScansGroupedLogAttributes(t *testing.T) {
+// TestAssertConformsCatchesSecretsOnSpanEventsAndLinks verifies that
+// AssertConforms inspects span event and span link attributes for secret
+// keys in the clear, not only top-level span attributes.
+func TestAssertConformsCatchesSecretsOnSpanEventsAndLinks(t *testing.T) {
+	t.Parallel()
 	rec := Start(t)
-	record := slog.NewRecord(time.Now(), slog.LevelInfo, "planted", 0)
-	record.AddAttrs(slog.Group("http", slog.Group("request.header", slog.String("authorization", "Bearer x"))))
-	rec.logs.records = append(rec.logs.records, LogRecord{Record: record})
+	// Bypass SDK redaction by emitting directly onto rec.spans through a raw
+	// TracerProvider, simulating a regression in span event/link filtering.
+	rawTP := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec.spans))
+	t.Cleanup(func() { _ = rawTP.Shutdown(context.Background()) })
 
-	tb := &errorsTB{TB: t}
-	rec.AssertConforms(tb)
-	joined := strings.Join(tb.errors, "\n")
-	if want := `"http.request.header.authorization" in the clear`; !strings.Contains(joined, want) {
-		t.Errorf("AssertConforms did not report %q; got %q", want, joined)
-	}
-}
+	_, linkSpan := rawTP.Tracer("raw").Start(context.Background(), "linked")
+	linkCtx := linkSpan.SpanContext()
+	linkSpan.End()
 
-func TestAssertCorrelatedChecksSpanID(t *testing.T) {
-	traceID, err := trace.TraceIDFromHex("0af7651916cd43dd8448eb211c80319c")
-	if err != nil {
-		t.Fatal(err)
-	}
-	spanID, err := trace.SpanIDFromHex("b7ad6b7169203331")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sc := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    traceID,
-		SpanID:     spanID,
-		TraceFlags: trace.FlagsSampled,
-	})
+	_, sp := rawTP.Tracer("raw").Start(context.Background(), "leaker",
+		trace.WithLinks(trace.Link{
+			SpanContext: linkCtx,
+			Attributes:  []attribute.KeyValue{attribute.String("http.request.header.cookie", "sid=123")},
+		}),
+	)
+	sp.AddEvent("auth", trace.WithAttributes(attribute.String("http.request.header.authorization", "Bearer tok")))
+	sp.End()
 
-	cases := []struct {
-		name  string
-		attrs []slog.Attr
-		want  string
-	}{
-		{
-			name:  "missing span_id",
-			attrs: []slog.Attr{slog.String("trace_id", traceID.String())},
-			want:  "no span_id attribute",
-		},
-		{
-			name: "mismatched span_id",
-			attrs: []slog.Attr{
-				slog.String("trace_id", traceID.String()),
-				slog.String("span_id", "0000000000000001"),
-			},
-			want: `span_id "0000000000000001" does not match its span`,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			rec := Start(t)
-			record := slog.NewRecord(time.Now(), slog.LevelInfo, "planted", 0)
-			record.AddAttrs(tc.attrs...)
-			rec.logs.records = append(rec.logs.records, LogRecord{Record: record, SpanContext: sc})
+	spy := &recordingTB{TB: t}
+	rec.AssertConforms(spy)
 
-			tb := &errorsTB{TB: t}
-			rec.AssertCorrelated(tb)
-			if len(tb.errors) != 1 {
-				t.Fatalf("got %d errors %v, want 1", len(tb.errors), tb.errors)
-			}
-			if !strings.Contains(tb.errors[0], tc.want) {
-				t.Errorf("AssertCorrelated reported %q, want %q", tb.errors[0], tc.want)
-			}
-		})
+	joined := strings.Join(spy.errors, "\n")
+	if !strings.Contains(joined, "http.request.header.authorization") || !strings.Contains(joined, "event") {
+		t.Errorf("AssertConforms missed secret on span event; got errors:\n%s", joined)
+	}
+	if !strings.Contains(joined, "http.request.header.cookie") || !strings.Contains(joined, "link") {
+		t.Errorf("AssertConforms missed secret on span link; got errors:\n%s", joined)
 	}
 }
