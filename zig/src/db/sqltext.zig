@@ -607,13 +607,6 @@ fn isFlatColumnList(toks: []const []const u8, open_idx: usize, sqlite: bool) boo
         if (i >= toks.len or !isName(toks[i], sqlite)) {
             return false;
         }
-        if (std.ascii.eqlIgnoreCase(toks[i], "SELECT") or
-            std.ascii.eqlIgnoreCase(toks[i], "WITH") or
-            std.ascii.eqlIgnoreCase(toks[i], "VALUES") or
-            std.ascii.eqlIgnoreCase(toks[i], "TABLE"))
-        {
-            return false;
-        }
         i += 1;
         if (i >= toks.len) {
             return false;
@@ -1267,6 +1260,9 @@ test "sqltext summarize: PostgreSQL USING, TABLESAMPLE, and MySQL index hints ma
         .{ .in = "DELETE FROM t USING (a, b) WHERE t.id = a.id", .op = "DELETE", .coll = "", .dialect = .standard },
         .{ .in = "DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b ON a.id = b.id) USING (a)", .op = "DELETE", .coll = "", .dialect = .standard },
         .{ .in = "DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)", .op = "DELETE", .coll = "t", .dialect = .standard },
+        .{ .in = "DELETE FROM t USING t AS a JOIN t AS b USING (values) WHERE t.values = a.values", .op = "DELETE", .coll = "t", .dialect = .standard },
+        .{ .in = "MERGE INTO t USING t AS a JOIN t AS b USING (values) ON t.values = a.values WHEN MATCHED THEN DELETE", .op = "MERGE", .coll = "t", .dialect = .standard },
+        .{ .in = "DELETE t FROM t JOIN t AS b USING (VALUES (?))", .op = "DELETE", .coll = "", .dialect = .standard },
         .{ .in = "SELECT * FROM t1 USE INDEX (), t2", .op = "SELECT", .coll = "", .dialect = .mysql },
         .{ .in = "DELETE FROM unnest USING unnest(?)", .op = "DELETE", .coll = "", .dialect = .standard },
     };
