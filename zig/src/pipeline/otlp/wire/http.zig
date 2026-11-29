@@ -621,7 +621,7 @@ fn lookupWorkerMain(job: *LookupJob) void {
 fn defaultResolvePosix(job: *LookupJob) void {
     if (builtin.link_libc and builtin.os.tag != .windows) {
         var port_buf: [8]u8 = undefined;
-        const port_c = std.fmt.bufPrintZ(&port_buf, "{d}", .{job.port}) catch {
+        const port_c = std.mem.printSentinel(&port_buf, "{d}", .{job.port}, 0) catch {
             job.err = error.Unexpected;
             return;
         };
