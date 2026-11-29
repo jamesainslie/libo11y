@@ -236,8 +236,11 @@ pub const Middleware = struct {
             }
         }
         if (initial_route) |r| {
-            attrs_buf[attr_n] = o11y.kv("http.route", common.routeOnly(r));
-            attr_n += 1;
+            const ro = common.routeOnly(r);
+            if (ro.len > 0) {
+                attrs_buf[attr_n] = o11y.kv("http.route", ro);
+                attr_n += 1;
+            }
         }
 
         var start_opts: o11y.StartOptions = .{
@@ -284,7 +287,10 @@ pub const Middleware = struct {
             attachServerTiming(res, state.span.spanContext());
         }
 
-        const route_only: ?[]const u8 = if (state.route) |r| common.routeOnly(r) else null;
+        const route_only: ?[]const u8 = if (state.route) |r| blk: {
+            const ro = common.routeOnly(r);
+            break :blk if (ro.len > 0) ro else null;
+        } else null;
         if (state.route_updated) {
             if (common.formatSpanName(req.arena, norm.normalized, state.route)) |new_name| {
                 state.span.setName(new_name);

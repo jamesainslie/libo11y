@@ -93,8 +93,26 @@ Requires Zig 0.17.1.
   of the specification asks and as Go now names it. It took the `operation`
   option as its name. `o11yhttp.ServerOptions.operation` and
   `o11yhttpz.Options.operation` are removed, because nothing else used them.
+  When a route matches, `formatSpanName` combines the normalized request
+  method with `routeOnly(route)` (stripping any leading method or host
+  prefix), matching Go.
 - `Record.max` ignores NaN, as in Go. NaN replaced a recorded maximum and
   could start one.
+- `o11ysqlite` collection inference skips SQLite `INDEXED BY <index>` and
+  `NOT INDEXED` hints and accepts `?` as a sanitized double-quoted table
+  alias before hints and table-list commas, matching Go.
+- Records emitted directly through `Telemetry.loggerProvider()` receive
+  default `observed_timestamp` (now), `timestamp` (`observed_timestamp`),
+  `severity` (`.info`), `severity_text` (`severity.text()`), and `body`
+  (`""`) when unset, matching `docs/SPEC.md` section 4 and Go.
+- A blank or whitespace-only `service.version` passed through
+  `Options.resource_attributes` after `Options.service_version` falls back
+  to `0.0.0-unknown` and sets `o11y.config.service_version_fallback=true`,
+  matching Go.
+- `Telemetry.shutdown` bounds its best-effort `o11y.telemetry.dropped`
+  writes by the caller's deadline, so a blocking log sink does not hold the
+  initiating caller past its timeout, matching Go. `deinit` joins any
+  in-flight dropped-event task before freeing the SDK.
 
 ### Fixed
 

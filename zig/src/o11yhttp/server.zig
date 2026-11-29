@@ -192,8 +192,11 @@ pub const Server = struct {
             }
         }
         if (sreq.route) |r| {
-            attrs_buf[attr_n] = o11y.kv("http.route", common.routeOnly(r));
-            attr_n += 1;
+            const ro = common.routeOnly(r);
+            if (ro.len > 0) {
+                attrs_buf[attr_n] = o11y.kv("http.route", ro);
+                attr_n += 1;
+            }
         }
 
         var start_opts: o11y.StartOptions = .{
@@ -440,7 +443,10 @@ pub const ServerRequest = struct {
         if (!self.instrumented) return;
 
         const a = self.arena.allocator();
-        const route_only: ?[]const u8 = if (self.route) |r| common.routeOnly(r) else null;
+        const route_only: ?[]const u8 = if (self.route) |r| blk: {
+            const ro = common.routeOnly(r);
+            break :blk if (ro.len > 0) ro else null;
+        } else null;
 
         if (self.route_updated) {
             if (common.formatSpanName(a, self.normalized_method, self.route)) |new_name| {

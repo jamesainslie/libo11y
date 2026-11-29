@@ -220,7 +220,6 @@ pub fn build(
     }
 
     // 7. Explicit options (highest precedence).
-    var version_resolved = false;
     if (options.service_name) |s| {
         const t = std.mem.trim(u8, s, " \t\r\n");
         if (t.len > 0) try raw.append(arena, attribute.kv("service.name", try arena.dupe(u8, t)));
@@ -229,7 +228,6 @@ pub fn build(
         const t = std.mem.trim(u8, s, " \t\r\n");
         if (t.len > 0) {
             try raw.append(arena, attribute.kv("service.version", try arena.dupe(u8, t)));
-            version_resolved = true;
         }
     }
     if (options.service_namespace) |s| {
@@ -260,7 +258,7 @@ pub fn build(
 
     // Ensure service.version.
     var version_fallback = false;
-    if (!version_resolved and findString(merged.items, "service.version").len == 0) {
+    if (std.mem.trim(u8, findString(merged.items, "service.version"), " \t\r\n").len == 0) {
         try setOrAppend(arena, &merged, attribute.kv("service.version", service_version_fallback));
         version_fallback = true;
     }
@@ -559,6 +557,20 @@ test "resource precedence: explicit > env > detectors, and hermetic ignores env"
     defer res2.deinit();
     try testing.expectEqual(@as(i64, 1), non_strict_counts.get(rule_identity_service_name));
     try testing.expectEqual(@as(i64, 1), non_strict_counts.get(rule_identity_environment));
+
+    // A blank or whitespace-only service.version in resource_attributes after
+    // service_version falls back to 0.0.0-unknown and sets version_fallback.
+    var res_blank = try build(testing.allocator, testing.io, .{
+        .env = .hermetic,
+        .sdk_version = "0.1.0",
+        .service_name = "code-svc",
+        .service_version = "1.2.3",
+        .environment = "test",
+        .resource_attributes = &.{attribute.kv("service.version", "   ")},
+    }, &policy, &counts);
+    defer res_blank.deinit();
+    try testing.expect(res_blank.version_fallback);
+    try testing.expectEqualStrings(service_version_fallback, attribute.find(res_blank.resource.attributes, "service.version").?.string);
 }
 
 test "extractContainerId parses cgroup and mountinfo lines" {

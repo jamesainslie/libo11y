@@ -138,6 +138,41 @@ test "the trace identity comes only from the context" {
     try testing.expect(!outside.span_id.isValid());
 }
 
+test "direct LoggerProvider records receive required spec defaults when unset" {
+    var h: Harness = undefined;
+    try h.init(.{});
+    defer h.deinit();
+
+    h.logger().emit(.background, .{});
+    h.logger().emit(.background, .{ .body = .from("warn-no-text"), .severity = .warn });
+    h.logger().emit(.background, .{
+        .timestamp = 1_700_000_000_000_000_000,
+        .observed_timestamp = 1_700_000_001_000_000_000,
+        .severity = .@"error",
+        .severity_text = "CRITICAL",
+        .body = .from("explicit"),
+    });
+
+    try testing.expectEqual(@as(usize, 3), h.exporter.records.items.len);
+
+    const bare = h.exporter.records.items[0];
+    try testing.expect(bare.observed_timestamp > 0);
+    try testing.expectEqual(bare.observed_timestamp, bare.timestamp);
+    try testing.expectEqual(log_record.Severity.info, bare.severity);
+    try testing.expectEqualStrings("INFO", bare.severity_text);
+    try testing.expectEqualStrings("", bare.body.string);
+
+    const warn_only = h.exporter.records.items[1];
+    try testing.expectEqual(log_record.Severity.warn, warn_only.severity);
+    try testing.expectEqualStrings("WARN", warn_only.severity_text);
+
+    const explicit = h.exporter.records.items[2];
+    try testing.expectEqual(@as(u64, 1_700_000_000_000_000_000), explicit.timestamp);
+    try testing.expectEqual(@as(u64, 1_700_000_001_000_000_000), explicit.observed_timestamp);
+    try testing.expectEqual(log_record.Severity.@"error", explicit.severity);
+    try testing.expectEqualStrings("CRITICAL", explicit.severity_text);
+}
+
 test "the policy hook runs over the record's attributes" {
     const DropSecret = struct {
         fn apply(_: ?*anyopaque, _: policy.Target, attrs: []attribute.KeyValue, _: std.mem.Allocator) []attribute.KeyValue {
