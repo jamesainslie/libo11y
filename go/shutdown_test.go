@@ -320,3 +320,47 @@ func TestShutdownReportsTheSignalsOwnDeadlineError(t *testing.T) {
 		t.Errorf("Shutdown error = %v, want the exporter's own error, not an unfinished signal", err)
 	}
 }
+
+type panickingDropSink struct{}
+
+func (panickingDropSink) Enabled(context.Context, slog.Level) bool { return true }
+func (panickingDropSink) Handle(_ context.Context, _ slog.Record) error {
+	panic("boom in extra sink")
+}
+func (p panickingDropSink) WithAttrs([]slog.Attr) slog.Handler { return p }
+func (p panickingDropSink) WithGroup(string) slog.Handler      { return p }
+
+// A panicking extra log sink during best-effort shutdown drop emission must
+// not crash the process, lose shutdownErr, or prevent other failing signals
+// from reaching surviving sinks.
+func TestShutdownRecoversPanickingDroppedSink(t *testing.T) {
+	t.Parallel()
+	var console strings.Builder
+	wantLogErr := errors.New("log shutdown failed")
+	wantTraceErr := errors.New("trace shutdown failed")
+	sdk, err := o11y.New(context.Background(),
+		o11y.WithServiceName("shutdown-panic-sink"), o11y.WithEnvironment("test"),
+		o11y.WithoutOTELEnv(), o11y.WithoutRuntimeMetrics(),
+		o11y.WithConsoleWriter(&console),
+		o11y.WithLogExporter(errLogExporter{err: wantLogErr}),
+		o11y.WithTraceExporter(errSpanExporter{err: wantTraceErr}),
+		o11y.WithExtraLogHandler(panickingDropSink{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sdk.Shutdown(context.Background())
+	if !errors.Is(err, wantLogErr) || !errors.Is(err, wantTraceErr) {
+		t.Fatalf("Shutdown error = %v, want both %v and %v", err, wantLogErr, wantTraceErr)
+	}
+	out := console.String()
+	for _, sig := range []string{"logs", "traces"} {
+		if !strings.Contains(out, `"o11y.signal":"`+sig+`"`) {
+			t.Errorf("console missing dropped event for %s: %s", sig, out)
+		}
+	}
+}
+
+type errSpanExporter struct{ err error }
+
+func (errSpanExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error { return nil }
+func (e errSpanExporter) Shutdown(context.Context) error                           { return e.err }

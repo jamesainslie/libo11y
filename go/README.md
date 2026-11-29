@@ -586,8 +586,9 @@ classification on every signal:
 
 - Classification is by key. On logs a grouped attribute is judged on its
   dotted key (`slog.Group("host", slog.String("ip", v))` is `host.ip`), and
-  Go maps, slices of maps, and pointers logged as one value are walked on
-  every sink and bridge so their members are judged the same way. A group
+  Go maps, OTel `attribute.Value` maps and slices, slices of them, and
+  pointers logged as one value are walked on every sink and bridge so their
+  members are judged the same way. A group
   whose own dotted key is classified is one value under that key, as a map
   is: `slog.Group("http.request.header.authorization", ...)` and
   `logger.WithGroup("http.request.header.authorization")` are dropped with
@@ -631,6 +632,11 @@ Not covered, by design or by OpenTelemetry Go's structure:
   metrics bypass the SDK's views, so the policy never sees them;
 - members of `attribute.MAP`-valued span and metric attributes (judged on
   their own key only; log records do walk map members);
+- top-level `error`-valued attributes logged through a third-party `otelslog`
+  bridge attached directly to `SDK.LoggerProvider`: `otelslog` lifts a
+  top-level `error` attribute into `exception.type` and `exception.message`
+  before `redactingLogProcessor` sees its original key (`SDK.Logger()`
+  classifies before the bridge and is not affected);
 - attributes an injected span processor reads in `OnStart` (it sees the
   live span);
 - baggage: the egress filter wraps every propagator, including one from

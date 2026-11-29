@@ -266,6 +266,33 @@ func TestServiceVersionFallback(t *testing.T) {
 	}
 }
 
+func TestServiceVersionBlankResourceAttributeOverrideFallsBack(t *testing.T) {
+	t.Parallel()
+	for _, blank := range []string{"", "   "} {
+		t.Run("override="+strings.ReplaceAll(blank, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			opts := append(bareOpts(),
+				o11y.WithoutOTELEnv(),
+				o11y.WithServiceName("svc"),
+				o11y.WithEnvironment(spec.EnvironmentTest),
+				o11y.WithServiceVersion("1.2.3"),
+				o11y.WithResourceAttributes(attribute.String("service.version", blank)),
+			)
+			sdk, err := o11y.New(context.Background(), opts...)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			t.Cleanup(func() { _ = sdk.Shutdown(context.Background()) })
+			if got := resourceAttr(t, sdk, "service.version"); got != "0.0.0-unknown" {
+				t.Errorf("service.version = %q, want 0.0.0-unknown", got)
+			}
+			if !strings.Contains(sdk.EffectiveConfig(), "o11y.config.service_version_fallback=true") {
+				t.Errorf("EffectiveConfig = %q, want service_version_fallback=true", sdk.EffectiveConfig())
+			}
+		})
+	}
+}
+
 // Outside Kubernetes the derived service.instance.id is one random UUIDv4
 // per process (docs/SPEC.md section 2), so every SDK in the process reports
 // the same instance. An explicit ID still wins.

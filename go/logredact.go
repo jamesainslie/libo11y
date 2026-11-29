@@ -219,21 +219,23 @@ func identity(v reflect.Value) uintptr {
 }
 
 // classifyComposite walks a Go value logged as one slog value when it is a
-// map, or a slice or array that can hold one, so its members are judged on
-// their dotted effective keys under path (the holder's effective key) like
-// slog groups are. Non-nil pointers and interfaces are followed, and map
-// keys that are not strings are rendered with %+v, as otelslog does, so the
-// walk covers the map values otelslog makes (it also turns complex numbers
-// into small maps of their parts, which carry nothing to classify). The
-// console, extra sinks, the OTLP leg, and other bridges therefore agree. ok
-// is false for any other value, which stays a leaf.
+// map, an OTel attribute.Value map or slice, or a slice or array that can
+// hold one, so its members are judged on their dotted effective keys under
+// path (the holder's effective key) like slog groups are. Non-nil pointers
+// and interfaces are followed, and map keys that are not strings are rendered
+// with %+v, as otelslog does, so the walk covers the map values otelslog
+// makes (it also turns complex numbers into small maps of their parts, which
+// carry nothing to classify). The console, extra sinks, the OTLP leg, and
+// other bridges therefore agree. ok is false for any other value, which stays
+// a leaf.
 //
 // A map or slice emptied by classification is dropped (keep false); a
-// changed one is rebuilt as map[string]any or []any holding the surviving
-// members, and an unchanged one is returned as is. The walk fails closed:
-// past maxCompositeDepth, on a reference back into the current path, or once
-// the walk's node budget is spent, a map or slice (or what remains of one) is
-// dropped, reported as a change, and never forwarded unexamined.
+// changed one is rebuilt as map[string]any, []any, or attribute.Value holding
+// the surviving members, and an unchanged one is returned as is. The walk
+// fails closed: past maxCompositeDepth, on a reference back into the current
+// path, or once the walk's node budget is spent, a map or slice (or what
+// remains of one) is dropped, reported as a change, and never forwarded
+// unexamined.
 func (c *classifier) classifyComposite(path []string, x any, depth int, w *compositeWalk) (out any, keep, changed, ok bool) {
 	rv := reflect.ValueOf(x)
 	entered := 0
@@ -254,7 +256,20 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 		}
 		rv = rv.Elem()
 	}
-	if !rv.IsValid() || !mayHoldMap(rv) {
+	if !rv.IsValid() {
+		return x, true, false, false
+	}
+	if av, isAttr := rv.Interface().(attribute.Value); isAttr {
+		if !isComposite(av) {
+			return x, true, false, false
+		}
+		co, ck, cc := (redactingLogProcessor{policy: c.policy}).classifyValue(strings.Join(path, "."), av, max(depth, len(path)-1), w)
+		if !cc {
+			return x, true, false, true
+		}
+		return co, ck, true, true
+	}
+	if !mayHoldMap(rv) {
 		return x, true, false, false
 	}
 	if depth >= maxCompositeDepth || len(path) > maxCompositeDepth || !w.spend() || !w.enter(rv) {
@@ -277,11 +292,23 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 				changed = true // the budget is spent: drop the remaining members
 				break
 			}
-			mo, mk, mc := c.classifyAttrIn(path, slog.Any(m.key, m.value), w)
-			changed = changed || mc
-			if mk {
-				kept[m.key] = mo.Value.Any()
+			class := c.policy.lookup(attribute.Key(effectiveKey(path, m.key)))
+			if c.policy.actionFor(class) != actionKeep {
+				changed = true
+				if c.policy.decideClass(spec.SignalLogs, class) == actionRewrite {
+					kept[m.key] = c.policy.token(canonicalAny(m.value))
+				}
+				continue
 			}
+			childPath := append(slices.Clone(path), m.key)
+			if mv, mk, mc, mok := c.classifyComposite(childPath, m.value, 0, w); mok {
+				changed = changed || mc
+				if mk {
+					kept[m.key] = mv
+				}
+				continue
+			}
+			kept[m.key] = m.value
 		}
 		if !changed {
 			return x, true, false, true
@@ -311,15 +338,22 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 	return kept, len(kept) > 0, true, true
 }
 
+var attrValueType = reflect.TypeFor[attribute.Value]()
+
 // mayHoldMap reports whether v is a map, or a slice or array whose elements
-// can be or lead to one. Slices of scalars ([]byte, []string) are leaves and
-// are never walked element by element.
+// can be or lead to one (including attribute.Value composites). Slices of
+// scalars ([]byte, []string) are leaves and are never walked element by
+// element.
 func mayHoldMap(v reflect.Value) bool {
 	switch v.Kind() {
 	case reflect.Map:
 		return true
 	case reflect.Slice, reflect.Array:
-		switch v.Type().Elem().Kind() {
+		elem := v.Type().Elem()
+		if elem == attrValueType {
+			return true
+		}
+		switch elem.Kind() {
 		case reflect.Interface, reflect.Map, reflect.Slice, reflect.Array, reflect.Pointer:
 			return true
 		}
