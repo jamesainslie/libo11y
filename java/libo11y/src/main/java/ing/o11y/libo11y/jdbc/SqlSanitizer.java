@@ -321,7 +321,7 @@ public final class SqlSanitizer {
         if (len == 0) {
             return Summary.EMPTY;
         }
-        String operation = toks.get(0).toUpperCase(Locale.ROOT);
+        String operation = upper(toks.get(0));
         if (!OPERATIONS.contains(operation)) {
             return Summary.EMPTY;
         }
@@ -335,7 +335,7 @@ public final class SqlSanitizer {
         for (int k = 0; k < len - 1; k++) {
             String tok = toks.get(k);
             if (tok.equals("(")) {
-                String first = toks.get(k + 1).toUpperCase(Locale.ROOT);
+                String first = upper(toks.get(k + 1));
                 subquery.set(depth++, first.equals("SELECT") || first.equals("WITH"));
                 continue;
             }
@@ -348,7 +348,7 @@ public final class SqlSanitizer {
             if (depth > 0 && !subquery.get(depth - 1)) {
                 continue; // inside a call or a column list
             }
-            String keyword = tok.toUpperCase(Locale.ROOT);
+            String keyword = upper(tok);
             if (!namesTable(operation, keyword, toks, k, depth > 0)) {
                 continue;
             }
@@ -356,10 +356,10 @@ public final class SqlSanitizer {
             if (keyword.equals("TABLE")) {
                 j = skipIfExists(toks, j);
             }
-            if (keyword.equals("UPDATE") && j < len && toks.get(j).equalsIgnoreCase("OR")) {
+            if (keyword.equals("UPDATE") && j < len && foldEq(toks.get(j), "OR")) {
                 j += 2; // SQLite's UPDATE OR IGNORE t, UPDATE OR REPLACE t
             }
-            while (j < len && TABLE_MODIFIERS.contains(toks.get(j).toUpperCase(Locale.ROOT))) {
+            while (j < len && TABLE_MODIFIERS.contains(upper(toks.get(j)))) {
                 j++;
             }
             if (j >= len || !isName(toks.get(j), sqlite)) {
@@ -415,12 +415,12 @@ public final class SqlSanitizer {
         if (afterHints != next) {
             return afterHints < len && toks.get(afterHints).equals(",") ? -1 : afterHints;
         }
-        if (tok.equalsIgnoreCase("AS")) {
+        if (foldEq(tok, "AS")) {
             if (next + 1 >= len || !isAlias(toks.get(next + 1), sqlite)) {
                 return next;
             }
             next += 2;
-        } else if (isAlias(tok, sqlite) && !CLAUSE_KEYWORDS.contains(tok.toUpperCase(Locale.ROOT))) {
+        } else if (isAlias(tok, sqlite) && !CLAUSE_KEYWORDS.contains(upper(tok))) {
             next++;
         } else {
             return next;
@@ -478,22 +478,22 @@ public final class SqlSanitizer {
     private static int skipMySqlIndexHints(List<String> toks, int i) {
         int len = toks.size();
         while (i + 2 < len) {
-            String first = toks.get(i).toUpperCase(Locale.ROOT);
+            String first = upper(toks.get(i));
             if (!first.equals("USE") && !first.equals("FORCE") && !first.equals("IGNORE")) {
                 break;
             }
-            String second = toks.get(i + 1).toUpperCase(Locale.ROOT);
+            String second = upper(toks.get(i + 1));
             if (!second.equals("INDEX") && !second.equals("KEY")) {
                 break;
             }
             int p = i + 2;
-            if (p < len && toks.get(p).equalsIgnoreCase("FOR")) {
+            if (p < len && foldEq(toks.get(p), "FOR")) {
                 p++;
-                if (p < len && toks.get(p).equalsIgnoreCase("JOIN")) {
+                if (p < len && foldEq(toks.get(p), "JOIN")) {
                     p++;
                 } else if (p + 1 < len
-                        && (toks.get(p).equalsIgnoreCase("ORDER") || toks.get(p).equalsIgnoreCase("GROUP"))
-                        && toks.get(p + 1).equalsIgnoreCase("BY")) {
+                        && (foldEq(toks.get(p), "ORDER") || foldEq(toks.get(p), "GROUP"))
+                        && foldEq(toks.get(p + 1), "BY")) {
                     p += 2;
                 } else {
                     return i;
@@ -517,7 +517,7 @@ public final class SqlSanitizer {
      */
     private static int skipTableSample(List<String> toks, int i) {
         int len = toks.size();
-        if (i + 2 >= len || !toks.get(i).equalsIgnoreCase("TABLESAMPLE")) {
+        if (i + 2 >= len || !foldEq(toks.get(i), "TABLESAMPLE")) {
             return i;
         }
         int p = i + 1;
@@ -532,7 +532,7 @@ public final class SqlSanitizer {
             return i;
         }
         p = after;
-        if (p < len && toks.get(p).equalsIgnoreCase("REPEATABLE")) {
+        if (p < len && foldEq(toks.get(p), "REPEATABLE")) {
             int rep = skipBalancedParens(toks, p + 1);
             if (rep < 0) {
                 return -1;
@@ -588,14 +588,12 @@ public final class SqlSanitizer {
     private static int skipSqliteIndexHint(List<String> toks, int i) {
         int len = toks.size();
         if (i + 2 < len
-                && toks.get(i).equalsIgnoreCase("INDEXED")
-                && toks.get(i + 1).equalsIgnoreCase("BY")
+                && foldEq(toks.get(i), "INDEXED")
+                && foldEq(toks.get(i + 1), "BY")
                 && (isName(toks.get(i + 2), true) || toks.get(i + 2).equals("?"))) {
             return i + 3;
         }
-        if (i + 1 < len
-                && toks.get(i).equalsIgnoreCase("NOT")
-                && toks.get(i + 1).equalsIgnoreCase("INDEXED")) {
+        if (i + 1 < len && foldEq(toks.get(i), "NOT") && foldEq(toks.get(i + 1), "INDEXED")) {
             return i + 2;
         }
         return i;
@@ -606,7 +604,7 @@ public final class SqlSanitizer {
      * (or derived source such as {@code MERGE/DELETE ... USING (...)}).
      */
     private static boolean namesTable(String operation, String keyword, List<String> toks, int k, boolean inSubquery) {
-        String prev = k > 0 ? toks.get(k - 1).toUpperCase(Locale.ROOT) : "";
+        String prev = k > 0 ? upper(toks.get(k - 1)) : "";
         return switch (keyword) {
             case "JOIN", "INTO", "TABLE" -> true;
             case "FROM" -> !prev.equals("DISTINCT"); // a IS DISTINCT FROM b compares values
@@ -623,17 +621,78 @@ public final class SqlSanitizer {
      */
     private static int skipIfExists(List<String> toks, int j) {
         int len = toks.size();
-        if (j >= len || !toks.get(j).equalsIgnoreCase("IF")) {
+        if (j >= len || !foldEq(toks.get(j), "IF")) {
             return j;
         }
         j++;
-        if (j < len && toks.get(j).equalsIgnoreCase("NOT")) {
+        if (j < len && foldEq(toks.get(j), "NOT")) {
             j++;
         }
-        if (j < len && toks.get(j).equalsIgnoreCase("EXISTS")) {
+        if (j < len && foldEq(toks.get(j), "EXISTS")) {
             return j + 1;
         }
         return len;
+    }
+
+    /**
+     * Simple Unicode uppercase per code point, matching Go's {@code strings.ToUpper} (which never
+     * expands single characters such as {@code ß} or {@code ﬀ} into multi-character ASCII).
+     */
+    private static String upper(String s) {
+        int len = s.length();
+        boolean allAscii = true;
+        boolean needsChange = false;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c >= 0x80) {
+                allAscii = false;
+                break;
+            }
+            if (c >= 'a' && c <= 'z') {
+                needsChange = true;
+            }
+        }
+        if (allAscii) {
+            if (!needsChange) {
+                return s;
+            }
+            char[] out = new char[len];
+            for (int i = 0; i < len; i++) {
+                char c = s.charAt(i);
+                out[i] = (c >= 'a' && c <= 'z') ? (char) (c - 32) : c;
+            }
+            return new String(out);
+        }
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; ) {
+            int cp = s.codePointAt(i);
+            sb.appendCodePoint(Character.toUpperCase(cp));
+            i += Character.charCount(cp);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Simple Unicode case-folding equality against an uppercase ASCII SQL keyword, matching Go's
+     * {@code strings.EqualFold} (rejecting Turkish dotted/dotless {@code İ}/{@code ı}).
+     */
+    private static boolean foldEq(String tok, String asciiUpperKeyword) {
+        int len = asciiUpperKeyword.length();
+        if (tok.length() != len) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            char c = tok.charAt(i);
+            char k = asciiUpperKeyword.charAt(i);
+            if (c == k || c == (char) (k | 0x20)) {
+                continue;
+            }
+            if ((k == 'K' && c == '\u212A') || (k == 'S' && c == '\u017F')) {
+                continue;
+            }
+            return false;
+        }
+        return true;
     }
 
     /**

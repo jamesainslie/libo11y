@@ -187,7 +187,7 @@ done
 # `make java-check`; this is the packaging.
 stage="$tmp/repository"
 "$mvn_cmd" -B -ntp -q -f "$java_dir/pom.xml" -Prelease -DskipTests \
-	"-Dmaven.repo.local=$tmp/m2-build" "${tail_args[@]}" -Dmaven.install.skip=true \
+	"-Dmaven.repo.local=$tmp/m2-build" ${tail_args[@]+"${tail_args[@]}"} -Dmaven.install.skip=true \
 	-DaltDeploymentRepository="libo11y-stage::file://$stage" \
 	deploy
 group_dir="$stage/ing/o11y"
@@ -400,7 +400,7 @@ EOF
 
 (
 	cd "$consumer"
-	"$mvn_cmd" -B -ntp -q "-Dmaven.repo.local=$tmp/m2" "${tail_args[@]}" \
+	"$mvn_cmd" -B -ntp -q "-Dmaven.repo.local=$tmp/m2" ${tail_args[@]+"${tail_args[@]}"} \
 		compile dependency:build-classpath -Dmdep.outputFile="$consumer/classpath.txt"
 )
 classpath="$consumer/target/classes:$(cat "$consumer/classpath.txt")"
@@ -471,15 +471,23 @@ if [[ -n "${MAVEN_GPG_PRIVATE_KEY:-}" ]]; then
 	mkdir -m 700 "$GNUPGHOME"
 	gpg --batch --quiet --import <<<"$MAVEN_GPG_PRIVATE_KEY"
 	signed=0
+	sign_inventory="$(mktemp "$tmp/sign-inventory.XXXXXX")"
+	if ! find "$stage" -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.asc' -print0 >"$sign_inventory"; then
+		rm -f -- "$sign_inventory"
+		fail "failed to scan staged artifacts for signing"
+	fi
 	while IFS= read -r -d '' file; do
 		gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 \
 			--armor --detach-sign --output "$file.asc" "$file" 3<<<"${MAVEN_GPG_PASSPHRASE:-}"
 		gpg --batch --quiet --verify "$file.asc" "$file" 2>"$tmp/gpg-verify.log" || {
 			cat "$tmp/gpg-verify.log" >&2
+			rm -f -- "$sign_inventory"
 			fail "the signature of ${file#"$stage"/} does not verify"
 		}
 		signed=$((signed + 1))
-	done < <(find "$stage" -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.asc' -print0)
+	done <"$sign_inventory"
+	rm -f -- "$sign_inventory"
+	[[ "$signed" -gt 0 ]] || fail "found no staged artifacts to sign"
 	echo "java-release-check: signed and verified $signed files"
 else
 	echo "java-release-check: MAVEN_GPG_PRIVATE_KEY is not set, so the artifacts are unsigned" >&2

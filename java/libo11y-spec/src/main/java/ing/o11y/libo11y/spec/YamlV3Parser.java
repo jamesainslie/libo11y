@@ -76,6 +76,8 @@ final class YamlV3Parser {
 
     record Document(Node root, boolean explicitStart, IdentityHashMap<AliasNode, Node> aliases) {}
 
+    record ParseResult(List<Document> documents, @Nullable SyntaxException trailingSyntaxError) {}
+
     record ScalarValue(boolean isNull, String text, boolean isString) {}
 
     private static final String LONG_TAG_PREFIX = "tag:yaml.org,2002:";
@@ -384,13 +386,26 @@ final class YamlV3Parser {
     }
 
     static List<Document> parseDocuments(String text) {
+        ParseResult result = parseStream(text);
+        if (result.trailingSyntaxError() != null) {
+            throw result.trailingSyntaxError();
+        }
+        return result.documents();
+    }
+
+    /**
+     * Parses a YAML stream into documents, holding back any syntax error in a second or later
+     * document until callers have decoded the first document (matching Go's sequential {@code
+     * yaml.Decoder.Decode}, where a first-document decode error wins).
+     */
+    static ParseResult parseStream(String text) {
         checkCharacters(text);
         checkYamlDirectives(text);
         List<Document> docs = new ArrayList<>();
         try {
             LoaderOptions opts = new LoaderOptions();
             opts.setCodePointLimit(Math.max(text.length() + 1024, 3 * 1024 * 1024));
-            opts.setNestingDepthLimit(MAX_DEPTH + 10);
+            opts.setNestingDepthLimit(MAX_DEPTH * 2 + 10);
             opts.setAllowDuplicateKeys(true);
             opts.setAllowRecursiveKeys(true);
 
@@ -401,38 +416,54 @@ final class YamlV3Parser {
             Parser parser = new ParserImpl(scanner);
             Event first = parser.getEvent();
             if (!(first instanceof StreamStartEvent)) {
-                return docs;
+                return new ParseResult(docs, null);
             }
-            while (parser.peekEvent() != null) {
-                Event ev = parser.getEvent();
-                if (ev instanceof StreamEndEvent) {
-                    break;
+            while (true) {
+                try {
+                    if (parser.peekEvent() == null) {
+                        break;
+                    }
+                    Event ev = parser.getEvent();
+                    if (ev instanceof StreamEndEvent) {
+                        break;
+                    }
+                    if (!(ev instanceof DocumentStartEvent docStart)) {
+                        throw new SyntaxException("unexpected YAML event " + ev);
+                    }
+                    DumperOptions.Version version = docStart.getVersion();
+                    if (version != null && (version.major() != 1 || version.minor() != 1)) {
+                        throw new SyntaxException("found incompatible YAML document");
+                    }
+                    Map<String, Node> anchors = new HashMap<>();
+                    IdentityHashMap<AliasNode, Node> aliases = new IdentityHashMap<>();
+                    if (parser.peekEvent() == null) {
+                        throw new SyntaxException("unexpected end of YAML stream");
+                    }
+                    Node root = composeNode(parser, anchors, aliases);
+                    Event end = parser.getEvent();
+                    if (!(end instanceof DocumentEndEvent)) {
+                        throw new SyntaxException("expected document end, got " + end);
+                    }
+                    docs.add(new Document(root, docStart.getExplicit(), aliases));
+                } catch (SyntaxException ex) {
+                    if (!docs.isEmpty()) {
+                        return new ParseResult(docs, ex);
+                    }
+                    throw ex;
+                } catch (YAMLException ex) {
+                    SyntaxException wrapped = new SyntaxException(describe(ex), ex);
+                    if (!docs.isEmpty()) {
+                        return new ParseResult(docs, wrapped);
+                    }
+                    throw wrapped;
                 }
-                if (!(ev instanceof DocumentStartEvent docStart)) {
-                    throw new SyntaxException("unexpected YAML event " + ev);
-                }
-                DumperOptions.Version version = docStart.getVersion();
-                if (version != null && (version.major() != 1 || version.minor() != 1)) {
-                    throw new SyntaxException("found incompatible YAML document");
-                }
-                Map<String, Node> anchors = new HashMap<>();
-                IdentityHashMap<AliasNode, Node> aliases = new IdentityHashMap<>();
-                if (parser.peekEvent() == null) {
-                    throw new SyntaxException("unexpected end of YAML stream");
-                }
-                Node root = composeNode(parser, anchors, aliases);
-                Event end = parser.getEvent();
-                if (!(end instanceof DocumentEndEvent)) {
-                    throw new SyntaxException("expected document end, got " + end);
-                }
-                docs.add(new Document(root, docStart.getExplicit(), aliases));
             }
         } catch (SyntaxException ex) {
             throw ex;
         } catch (YAMLException ex) {
             throw new SyntaxException(describe(ex), ex);
         }
-        return docs;
+        return new ParseResult(docs, null);
     }
 
     /**
@@ -454,24 +485,29 @@ final class YamlV3Parser {
     private static final class ComposeFrame {
         final Node container;
         final boolean isMapping;
+        final boolean flow;
 
         @Nullable
         Node pendingKey;
 
-        ComposeFrame(Node container, boolean isMapping) {
+        ComposeFrame(Node container, boolean isMapping, boolean flow) {
             this.container = container;
             this.isMapping = isMapping;
+            this.flow = flow;
         }
     }
 
     /**
-     * Composes one YAML document iteratively using an explicit frame stack so deep nesting reaches
-     * {@link #MAX_DEPTH} cleanly with a typed {@link SyntaxException} instead of overflowing the
+     * Composes one YAML document iteratively using an explicit frame stack with separate block and
+     * flow nesting counters (each capped at {@link #MAX_DEPTH}, matching Go {@code gopkg.in/yaml.v3})
+     * so deep nesting fails cleanly with a typed {@link SyntaxException} instead of overflowing the
      * JVM call stack.
      */
     private static Node composeNode(
             Parser parser, Map<String, Node> anchors, IdentityHashMap<AliasNode, Node> aliases) {
         java.util.ArrayDeque<ComposeFrame> stack = new java.util.ArrayDeque<>();
+        int blockDepth = 0;
+        int flowDepth = 0;
         while (true) {
             Event ev = parser.getEvent();
             if (ev == null) {
@@ -484,6 +520,11 @@ final class YamlV3Parser {
                     throw new SyntaxException("unexpected end of sequence");
                 }
                 stack.pop();
+                if (top.flow) {
+                    flowDepth--;
+                } else {
+                    blockDepth--;
+                }
                 completed = top.container;
             } else if (ev instanceof MappingEndEvent) {
                 ComposeFrame top = stack.peek();
@@ -491,11 +532,13 @@ final class YamlV3Parser {
                     throw new SyntaxException("unexpected end of mapping");
                 }
                 stack.pop();
+                if (top.flow) {
+                    flowDepth--;
+                } else {
+                    blockDepth--;
+                }
                 completed = top.container;
             } else {
-                if (stack.size() > MAX_DEPTH) {
-                    throw new SyntaxException("the document nests too deeply");
-                }
                 if (ev instanceof AliasEvent aliasEv) {
                     String name = aliasEv.getAnchor();
                     Node target = anchors.get(name);
@@ -515,22 +558,42 @@ final class YamlV3Parser {
                     }
                     completed = node;
                 } else if (ev instanceof SequenceStartEvent seqStart) {
+                    boolean flow = seqStart.isFlow();
+                    if (flow) {
+                        if (++flowDepth > MAX_DEPTH) {
+                            throw new SyntaxException("the document nests too deeply");
+                        }
+                    } else {
+                        if (++blockDepth > MAX_DEPTH) {
+                            throw new SyntaxException("the document nests too deeply");
+                        }
+                    }
                     String tag = seqStart.getTag();
                     String anchor = seqStart.getAnchor();
                     SequenceNode seq = new SequenceNode(tag, anchor, new ArrayList<>());
                     if (anchor != null) {
                         anchors.put(anchor, seq);
                     }
-                    stack.push(new ComposeFrame(seq, false));
+                    stack.push(new ComposeFrame(seq, false, flow));
                     continue;
                 } else if (ev instanceof MappingStartEvent mapStart) {
+                    boolean flow = mapStart.isFlow();
+                    if (flow) {
+                        if (++flowDepth > MAX_DEPTH) {
+                            throw new SyntaxException("the document nests too deeply");
+                        }
+                    } else {
+                        if (++blockDepth > MAX_DEPTH) {
+                            throw new SyntaxException("the document nests too deeply");
+                        }
+                    }
                     String tag = mapStart.getTag();
                     String anchor = mapStart.getAnchor();
                     MappingNode mp = new MappingNode(tag, anchor, new ArrayList<>());
                     if (anchor != null) {
                         anchors.put(anchor, mp);
                     }
-                    stack.push(new ComposeFrame(mp, true));
+                    stack.push(new ComposeFrame(mp, true, flow));
                     continue;
                 } else {
                     throw new SyntaxException("unexpected YAML event " + ev);

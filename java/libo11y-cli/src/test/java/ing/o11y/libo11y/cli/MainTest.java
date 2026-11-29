@@ -220,6 +220,32 @@ class MainTest {
         assertTrue(r.err().startsWith(path + ": parsing application registry: "), r.err());
     }
 
+    @Test
+    void deeplyNestedInlineMergeAndFlatAliasChainDoNotOverflowStack() throws IOException {
+        String inlineMerge = write("deep-merge.yaml", "{<<: ".repeat(3_500) + "{}" + "}".repeat(3_500));
+        Result r1 = run("registry", "check", inlineMerge);
+        assertEquals(1, r1.code(), r1.err());
+        assertEquals("", r1.err());
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("x0: &a0 {namespace: a}\n");
+        for (int i = 1; i <= 2_000; i++) {
+            sb.append("x")
+                    .append(i)
+                    .append(": &a")
+                    .append(i)
+                    .append(" {<<: *a")
+                    .append(i - 1)
+                    .append("}\n");
+        }
+        sb.append("<<: *a2000\n");
+        String flatChain = write("flat-merge.yaml", sb.toString());
+        Result r2 = run("registry", "check", flatChain);
+        assertEquals(2, r2.code(), r2.out());
+        assertEquals("", r2.out());
+        assertTrue(r2.err().startsWith(flatChain + ": parsing application registry: "), r2.err());
+    }
+
     /**
      * Each shared case's .want line maps to the Go binary's output: {@code ok N NS} is the ok line and exit
      * 0, a violation list is one stdout line per violation and exit 1, and {@code parse: KIND} is one
