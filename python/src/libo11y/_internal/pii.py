@@ -72,9 +72,23 @@ def canonical_float(value: float) -> str:
 class _Walk:
     __slots__ = ("_active", "_remaining")
 
-    def __init__(self) -> None:
-        self._remaining = MAX_COMPOSITE_NODES
-        self._active: set[int] = set()
+    def __init__(
+        self,
+        remaining: int = MAX_COMPOSITE_NODES,
+        active: set[int] | None = None,
+    ) -> None:
+        self._remaining = remaining
+        self._active: set[int] = set() if active is None else set(active)
+
+    @property
+    def remaining(self) -> int:
+        return self._remaining
+
+    def fork(self, budget: int) -> _Walk:
+        return _Walk(remaining=budget, active=self._active)
+
+    def deduct(self, spent: int) -> None:
+        self._remaining = max(self._remaining - spent, 0)
 
     def spend(self) -> bool:
         if self._remaining <= 0:
@@ -169,10 +183,37 @@ def _build_node(value: object, depth: int, walk: _Walk) -> _Node:
             for k, v in mapping_val.items():
                 ks = k if isinstance(k, str) else str(k)
                 pairs.append((ks.encode("utf-8", errors="replace"), ks, v))
-            pairs.sort(key=lambda item: item[0])
+            pairs.sort(key=lambda item: (item[0], item[1]))
             obj: dict[str, _Node] = {}
-            for _, ks, v in pairs:
-                obj[ks] = _build_node(v, depth + 1, walk)
+            i = 0
+            while i < len(pairs):
+                j = i + 1
+                ks = pairs[i][1]
+                while j < len(pairs) and pairs[j][1] == ks:
+                    j += 1
+                if j == i + 1:
+                    obj[ks] = _build_node(pairs[i][2], depth + 1, walk)
+                else:
+                    # Distinct keys rendering to the same string (e.g. 1 and "1")
+                    # receive equal sub-budgets and pick the canonical smallest JSON
+                    # encoding so insertion order never changes PII tokens, matching Go.
+                    count = j - i
+                    per_cand = max(walk.remaining // count, 0)
+                    spent = 0
+                    best: _Node | None = None
+                    best_text = ""
+                    for idx in range(i, j):
+                        sub = walk.fork(per_cand)
+                        cand = _build_node(pairs[idx][2], depth + 1, sub)
+                        spent += per_cand - max(sub.remaining, 0)
+                        cand_text = _render_json_node(cand)
+                        if best is None or cand_text < best_text:
+                            best = cand
+                            best_text = cand_text
+                    walk.deduct(spent)
+                    if best is not None:
+                        obj[ks] = best
+                i = j
             return obj
         finally:
             walk.leave(mapping_val)
@@ -198,5 +239,7 @@ def canonical_value(value: object) -> str:
 def pii_token(key: bytes, value: object) -> str:
     """Compute the keyed HMAC-SHA256 PII token for value (truncated to 128 bits)."""
     canonical = canonical_value(value)
-    digest = hmac.new(key, canonical.encode("utf-8"), hashlib.sha256).digest()[:16]
+    digest = hmac.new(key, canonical.encode("utf-8", errors="replace"), hashlib.sha256).digest()[
+        :16
+    ]
     return "hmac-sha256:" + digest.hex()

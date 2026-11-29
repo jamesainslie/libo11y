@@ -1158,3 +1158,198 @@ class UsesBadDefault:
                 )
         finally:
             sys.modules.pop(mod_name, None)
+
+
+def test_undecorated_dataclass_subclass_of_redacted_fails_closed_across_repr_and_logs() -> None:
+    @redacted
+    @dataclasses.dataclass
+    class _Creds:
+        token: Annotated[str, SECRET]
+
+    @dataclasses.dataclass
+    class _AdminCreds(_Creds):
+        otp: Annotated[str, SECRET] = "424242"
+
+    @redacted
+    @dataclasses.dataclass
+    class _DecoratedAdminCreds(_Creds):
+        otp: Annotated[str, SECRET] = "424242"
+
+    inst = _AdminCreds("hunter2")
+    assert repr(inst) == REDACTED
+    assert str(inst) == REDACTED
+    assert f"{inst}" == REDACTED
+    assert repr([inst]) == f"[{REDACTED}]"
+    assert render_redacted(inst) == REDACTED
+    with pytest.raises(TypeError, match="@redacted"):
+        to_redacted_dict(inst)
+
+    rec = start_recorder()
+    try:
+        rec.logger().warning("login %r", inst)
+        logs = rec.logs()
+        assert len(logs) == 1
+        assert logs[0].message == f"login {REDACTED}"
+        assert "hunter2" not in logs[0].message
+        assert "424242" not in logs[0].message
+    finally:
+        rec.shutdown()
+
+    dec = _DecoratedAdminCreds("hunter2")
+    assert repr(dec) == "{token:REDACTED otp:REDACTED}"
+    assert to_redacted_dict(dec) == {"token": REDACTED, "otp": REDACTED}
+
+
+def test_inherited_postponed_enclosing_scope_resolves_or_fails_closed() -> None:
+    import sys
+    import types
+
+    mod_name = "_test_r8_enclosing_scope"
+    mod = types.ModuleType(mod_name)
+    sys.modules[mod_name] = mod
+    try:
+        exec(
+            """from __future__ import annotations
+from dataclasses import dataclass
+from typing import Annotated
+from libo11y.redact import SECRET, redacted
+
+def outer_active():
+    LocalSecret = Annotated[str, SECRET]
+
+    @dataclass
+    class Base:
+        token: LocalSecret
+
+    def inner():
+        # Shadow with a non-secret name; Base must still resolve in outer_active's scope.
+        LocalSecret = str
+        del LocalSecret
+
+        @redacted
+        @dataclass
+        class Child(Base):
+            pass
+
+        return Child
+
+    return inner()
+
+def outer_exited():
+    LocalSecret = Annotated[str, SECRET]
+
+    @dataclass
+    class Base:
+        token: LocalSecret
+
+    return Base
+""",
+            mod.__dict__,
+        )
+        child_cls = mod.__dict__["outer_active"]()
+        assert to_redacted_dict(child_cls("raw-enclosing")) == {"token": REDACTED}
+
+        base_cls = mod.__dict__["outer_exited"]()
+        with pytest.raises(TypeError, match="cannot resolve inherited annotation"):
+
+            @redacted
+            @dataclasses.dataclass
+            class _DetachedChild(base_cls):  # type: ignore[valid-type,misc]
+                pass
+
+            del _DetachedChild
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_pep649_forward_ref_in_annotated_metadata_does_not_fail_open() -> None:
+    from typing import ForwardRef
+
+    @dataclasses.dataclass
+    class _UndefinedMeta:
+        token: Any
+
+    _UndefinedMeta.__dataclass_fields__["token"].type = Annotated[
+        str, ForwardRef("UNDEFINED_TAG_NAME")
+    ]
+    with pytest.raises(TypeError, match="not defined"):
+        redacted(_UndefinedMeta)
+
+    @dataclasses.dataclass
+    class _ResolvedSecretMeta:
+        token: Any
+
+    _ResolvedSecretMeta.__dataclass_fields__["token"].type = Annotated[str, ForwardRef("SECRET")]
+    cls_ok = redacted(_ResolvedSecretMeta)
+    assert to_redacted_dict(cls_ok(token="raw-pep649")) == {"token": REDACTED}
+
+
+def test_classic_generic_multilevel_same_typevar_and_unused_pep696_default() -> None:
+    import sys
+    import types
+    from typing import Generic, TypeVar
+
+    t_shared = TypeVar("t_shared")
+
+    @dataclasses.dataclass
+    class _Base(Generic[t_shared]):
+        value: t_shared
+
+    @dataclasses.dataclass
+    class _Mid(_Base[t_shared]):
+        pass
+
+    @redacted
+    @dataclasses.dataclass
+    class _Child(_Mid[Annotated[str, SECRET]]):
+        pass
+
+    assert to_redacted_dict(_Child(value="multi-level-secret")) == {"value": REDACTED}
+
+    if sys.version_info >= (3, 13):
+        mod_name = "_test_r8_unused_pep696_default"
+        mod = types.ModuleType(mod_name)
+        sys.modules[mod_name] = mod
+        try:
+            with pytest.raises(TypeError, match="unknown redaction tag"):
+                exec(
+                    """from dataclasses import dataclass
+from typing import Annotated
+from libo11y.redact import redacted
+
+type GoodUnused[T = Annotated[str, "secert"]] = str
+
+@redacted
+@dataclass
+class UsesUnusedDefault:
+    x: GoodUnused
+""",
+                    mod.__dict__,
+                )
+        finally:
+            sys.modules.pop(mod_name, None)
+
+
+def test_type_aware_protected_order_key_and_pii_surrogates_and_colliding_keys() -> None:
+    from libo11y._internal.pii import canonical_value, pii_token
+
+    # Type-aware ordering: bytes vs str with identical str() repr must not depend on order.
+    m1 = {Secret("a"): b"hi", Secret("b"): "b'hi'"}
+    m2 = {Secret("b"): "b'hi'", Secret("a"): b"hi"}
+    assert render_redacted(m1) == render_redacted(m2)
+
+    n1 = {Secret("a"): 1, Secret("b"): 1.0}
+    n2 = {Secret("b"): 1.0, Secret("a"): 1}
+    assert render_redacted(n1) == render_redacted(n2)
+
+    # Lone surrogate in PII value must not raise UnicodeEncodeError.
+    key = b"0" * 32
+    surrogate_tok = pii_token(key, "\ud800")
+    assert surrogate_tok.startswith("hmac-sha256:")
+    assert len(surrogate_tok) == len("hmac-sha256:") + 32
+    assert surrogate_tok == pii_token(key, "\ud800")
+
+    # Colliding stringified map keys must produce insertion-order-independent canonical text.
+    assert canonical_value({1: "a", "1": "z"}) == '{"1":"a"}'
+    assert canonical_value({"1": "z", 1: "a"}) == '{"1":"a"}'
+    assert canonical_value({1: "a", "1": ["a"]}) == canonical_value({"1": ["a"], 1: "a"})

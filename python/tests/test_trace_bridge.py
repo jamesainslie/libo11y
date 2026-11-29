@@ -527,3 +527,72 @@ def test_processor_dispatch_rechecks_shutdown_and_isolates_callback_exceptions()
         lp.get_logger("test").emit(body="hello")
     assert "lp2.on_emit" not in log_events
     assert "lp2.shutdown" in log_events
+
+
+def test_direct_provider_force_flush_shares_single_monotonic_deadline() -> None:
+    import time
+    from typing import Any
+
+    from opentelemetry.context import Context
+    from opentelemetry.sdk._logs import LogRecordProcessor, ReadWriteLogRecord
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    span_calls: list[tuple[str, int]] = []
+    log_calls: list[tuple[str, int]] = []
+
+    class _SlowSP(SpanProcessor):
+        def __init__(self, label: str, delay_s: float) -> None:
+            self._label = label
+            self._delay_s = delay_s
+
+        def on_start(self, span: Any, parent_context: Context | None = None) -> None:
+            del span, parent_context
+
+        def on_end(self, span: Any) -> None:
+            del span
+
+        def shutdown(self) -> None:
+            pass
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            span_calls.append((self._label, timeout_millis))
+            if self._delay_s > 0:
+                time.sleep(self._delay_s)
+            return True
+
+    class _SlowLP(LogRecordProcessor):
+        def __init__(self, label: str, delay_s: float) -> None:
+            self._label = label
+            self._delay_s = delay_s
+
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            del log_record
+
+        def shutdown(self) -> None:
+            pass
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            log_calls.append((self._label, timeout_millis))
+            if self._delay_s > 0:
+                time.sleep(self._delay_s)
+            return True
+
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="flush-deadline",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        span_processor=_SlowSP("sp1", 0.06),
+    ) as tel:
+        tel.tracer_provider.add_span_processor(_SlowSP("sp2", 0.06))
+        tel.logger_provider.add_log_record_processor(_SlowLP("lp1", 0.06))
+        tel.logger_provider.add_log_record_processor(_SlowLP("lp2", 0.06))
+
+        assert tel.tracer_provider.force_flush(20) is False
+        assert [lbl for lbl, _ in span_calls] == ["sp1"]
+        assert span_calls[0][1] <= 20
+
+        assert tel.logger_provider.force_flush(20) is False
+        assert [lbl for lbl, _ in log_calls] == ["lp1"]
+        assert log_calls[0][1] <= 20

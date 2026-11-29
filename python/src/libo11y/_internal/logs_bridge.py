@@ -6,6 +6,7 @@ runtime lives behind this module so SDK 1.45.* changes are contained in one plac
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from collections.abc import Mapping, Sequence
@@ -54,6 +55,7 @@ from libo11y._internal.exporters import (
     select_otlp_protocol,
     shutdown_exporter,
 )
+from libo11y._internal.pii import MAX_COMPOSITE_DEPTH, MAX_COMPOSITE_NODES
 from libo11y._internal.policy import SensitivityPolicy
 from libo11y.errors import ForeignProvider, O11yError
 from libo11y.options import ErrorHandler, Options, level_name
@@ -79,8 +81,184 @@ __all__ = [
 _CLASSIFIED_RECORD: ContextVar[LogRecord | None] = ContextVar(
     "libo11y_classified_log_record", default=None
 )
+_REWRITTEN_PII_PATHS: ContextVar[frozenset[tuple[str, ...]]] = ContextVar(
+    "libo11y_rewritten_pii_paths", default=frozenset()
+)
+_PRUNED_COMPOSITE_KEYS: ContextVar[frozenset[str]] = ContextVar(
+    "libo11y_pruned_composite_keys", default=frozenset()
+)
 _RESERVED_CORRELATION_KEYS: frozenset[str] = frozenset({"trace_id", "span_id"})
 span_contextmanager = _agnosticcontextmanager
+
+
+def _clone_log_value(value: Any, active: set[int] | None = None) -> Any:
+    """Deep-clone mutable attribute/body containers so downstream processors stay isolated."""
+    if isinstance(value, (bool, int, float, str, bytes)) or value is None:
+        return value
+    if isinstance(value, bytearray):
+        return bytearray(value)
+    if isinstance(value, (dict, list, tuple, set)):
+        seen: set[int] = set() if active is None else active
+        oid = id(cast(object, value))
+        if oid in seen:
+            return None
+        seen.add(oid)
+        try:
+            if isinstance(value, dict):
+                return {
+                    k: _clone_log_value(v, seen) for k, v in cast(dict[Any, Any], value).items()
+                }
+            if isinstance(value, list):
+                return [_clone_log_value(el, seen) for el in cast(list[Any], value)]
+            if isinstance(value, tuple):
+                return tuple(_clone_log_value(el, seen) for el in cast(tuple[Any, ...], value))
+            return {_clone_log_value(el, seen) for el in cast(set[Any], value)}
+        finally:
+            seen.discard(oid)
+    return value
+
+
+def _truncate_classified_value(
+    value: Any,
+    path: tuple[str, ...],
+    max_value_len: int,
+    rewritten_paths: frozenset[tuple[str, ...]],
+) -> Any:
+    """Apply max_value_len to non-rewritten string leaves while preserving full PII tokens."""
+    if path in rewritten_paths:
+        return value
+    if isinstance(value, str):
+        return value[:max_value_len] if len(value) > max_value_len else value
+    if isinstance(value, Mapping):
+        return {
+            k: _truncate_classified_value(v, (*path, str(k)), max_value_len, rewritten_paths)
+            for k, v in cast(Mapping[str, Any], value).items()
+        }
+    if isinstance(value, list):
+        return [
+            _truncate_classified_value(el, path, max_value_len, rewritten_paths)
+            for el in cast(list[Any], value)
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            _truncate_classified_value(el, path, max_value_len, rewritten_paths)
+            for el in cast(tuple[Any, ...], value)
+        )
+    return value
+
+
+def _clone_read_write_log_record(
+    source: ReadWriteLogRecord,
+    max_value_len: int | None,
+) -> ReadWriteLogRecord:
+    """Create an isolated ReadWriteLogRecord snapshot for one downstream processor."""
+    cloned_api = copy.copy(source.log_record)
+    cloned_api.body = _clone_log_value(cloned_api.body)
+    orig_attrs = cloned_api.attributes
+    if isinstance(orig_attrs, BoundedAttributes):
+        cloned_dict = {k: _clone_log_value(v) for k, v in orig_attrs.items()}
+        fresh = BoundedAttributes(
+            maxlen=orig_attrs.maxlen,
+            attributes=cloned_dict,
+            immutable=False,
+            max_value_len=None,
+        )
+        fresh.max_value_len = (
+            max_value_len if max_value_len is not None else orig_attrs.max_value_len
+        )
+        fresh.dropped = orig_attrs.dropped
+        cloned_api.attributes = fresh
+    elif isinstance(orig_attrs, Mapping):
+        cloned_api.attributes = {
+            k: _clone_log_value(v) for k, v in cast(Mapping[str, Any], orig_attrs).items()
+        }
+    clone = object.__new__(ReadWriteLogRecord)
+    clone.log_record = cloned_api
+    clone.resource = source.resource
+    clone.instrumentation_scope = source.instrumentation_scope
+    clone.limits = source.limits
+    return clone
+
+
+def _prune_composite_value(
+    value: Any,
+    key_depth: int,
+    seq_depth: int,
+    budget: list[int],
+    active: set[int],
+) -> tuple[Any, bool, bool]:
+    """Prune cycles, excessive nesting, and over-budget nodes before OTel SDK normalization."""
+    if isinstance(value, (bool, int, float, str, bytes, bytearray)) or value is None:
+        return value, True, False
+    if not isinstance(value, (Mapping, Sequence)):
+        return value, True, False
+    oid = id(cast(object, value))
+    if (
+        seq_depth >= MAX_COMPOSITE_DEPTH
+        or key_depth > MAX_COMPOSITE_DEPTH
+        or budget[0] <= 0
+        or oid in active
+    ):
+        return None, False, True
+    budget[0] -= 1
+    active.add(oid)
+    try:
+        if isinstance(value, Mapping):
+            out_map: dict[Any, Any] = {}
+            changed = False
+            for mk, mv in cast(Mapping[Any, Any], value).items():
+                if budget[0] <= 0:
+                    changed = True
+                    break
+                budget[0] -= 1
+                member, keep, member_changed = _prune_composite_value(
+                    mv, key_depth + 1, 0, budget, active
+                )
+                changed = changed or member_changed
+                if keep:
+                    out_map[mk] = member
+            return out_map, bool(out_map) or not changed, changed
+        out_list: list[Any] = []
+        changed = False
+        for el in cast(Sequence[Any], value):
+            if budget[0] <= 0:
+                changed = True
+                break
+            budget[0] -= 1
+            member, keep, member_changed = _prune_composite_value(
+                el, key_depth, seq_depth + 1, budget, active
+            )
+            changed = changed or member_changed
+            if keep:
+                out_list.append(member)
+        return out_list, bool(out_list) or not changed, changed
+    finally:
+        active.discard(oid)
+
+
+def _prune_composites_for_sdk(
+    attrs: Mapping[Any, Any],
+) -> tuple[dict[Any, Any], frozenset[str]]:
+    """Bound composite attribute graphs so SDK BoundedAttributes never raises RecursionError."""
+    out: dict[Any, Any] = {}
+    pruned_keys: set[str] = set()
+    root_id = id(attrs)
+    for raw_k, raw_v in attrs.items():
+        if not isinstance(raw_v, (Mapping, Sequence)) or isinstance(raw_v, (str, bytes, bytearray)):
+            out[raw_k] = raw_v
+            continue
+        budget = [MAX_COMPOSITE_NODES]
+        active = {root_id}
+        member, keep, _ = _prune_composite_value(raw_v, 1, 0, budget, active)
+        if keep:
+            out[raw_k] = member
+        else:
+            # Keep a benign placeholder so SDK BoundedAttributes preserves dropped_attributes
+            # count; _PolicyLogRecordProcessors removes keys in pruned_keys during classification.
+            out[raw_k] = ""
+            if isinstance(raw_k, str) and raw_k:
+                pruned_keys.add(raw_k)
+    return out, frozenset(pruned_keys)
 
 
 def severity_for_level(levelno: int) -> tuple[SeverityNumber, str]:
@@ -117,10 +295,13 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
         self,
         policy: SensitivityPolicy,
         error_handler: ErrorHandler | None = None,
+        *,
+        max_value_len: int | None = None,
     ) -> None:
         super().__init__()
         self._policy = policy
         self._error_handler: ErrorHandler | None = error_handler
+        self._max_value_len = max_value_len
         self._closed = False
 
     def _report(self, exc: Exception) -> None:
@@ -192,12 +373,18 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
 
             orig_attrs = rec.attributes
             if orig_attrs:
-                raw_attrs = {
-                    k: v for k, v in orig_attrs.items() if k not in _RESERVED_CORRELATION_KEYS
-                }
+                pruned_keys = _PRUNED_COMPOSITE_KEYS.get()
+                skip_keys = (
+                    _RESERVED_CORRELATION_KEYS | pruned_keys
+                    if pruned_keys
+                    else _RESERVED_CORRELATION_KEYS
+                )
+                raw_attrs = {k: v for k, v in orig_attrs.items() if k not in skip_keys}
                 classified = {
                     k: v
-                    for k, v in self._policy.classify_log_attributes(raw_attrs).items()
+                    for k, v in self._policy.classify_log_attributes(
+                        raw_attrs, max_value_len=self._max_value_len
+                    ).items()
                     if k not in _RESERVED_CORRELATION_KEYS
                 }
                 if isinstance(orig_attrs, BoundedAttributes):
@@ -206,35 +393,68 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
                         maxlen=orig_attrs.maxlen,
                         attributes=classified,
                         immutable=False,
-                        max_value_len=orig_attrs.max_value_len,
+                        max_value_len=None,
                     )
+                    bounded.max_value_len = self._max_value_len
                     bounded.dropped += prior_dropped
                     rec.attributes = bounded
                 else:
                     rec.attributes = classified
+        elif self._max_value_len is not None and rec.attributes:
+            rewritten = _REWRITTEN_PII_PATHS.get()
+            orig_attrs = rec.attributes
+            truncated = {
+                k: _truncate_classified_value(v, (k,), self._max_value_len, rewritten)
+                for k, v in orig_attrs.items()
+            }
+            if isinstance(orig_attrs, BoundedAttributes):
+                prior_dropped = orig_attrs.dropped
+                bounded = BoundedAttributes(
+                    maxlen=orig_attrs.maxlen,
+                    attributes=truncated,
+                    immutable=False,
+                    max_value_len=None,
+                )
+                bounded.max_value_len = self._max_value_len
+                bounded.dropped += prior_dropped
+                rec.attributes = bounded
+            else:
+                rec.attributes = truncated
 
         reset_tok = _CLASSIFIED_RECORD.set(None) if already else None
+        reset_rewritten = _REWRITTEN_PII_PATHS.set(frozenset()) if already else None
+        reset_pruned = _PRUNED_COMPOSITE_KEYS.set(frozenset())
         try:
             for processor in processors:
                 if self._closed:
                     return
                 try:
-                    processor.on_emit(log_record)
+                    # Give each processor an isolated snapshot so downstream mutations
+                    # cannot poison sibling processors or pending export batches.
+                    processor.on_emit(_clone_read_write_log_record(log_record, self._max_value_len))
                 except Exception as exc:
                     self._report(exc)
         finally:
+            _PRUNED_COMPOSITE_KEYS.reset(reset_pruned)
+            if reset_rewritten is not None:
+                _REWRITTEN_PII_PATHS.reset(reset_rewritten)
             if reset_tok is not None:
                 _CLASSIFIED_RECORD.reset(reset_tok)
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         if self._closed:
             return True
+        deadline_ns = time.monotonic_ns() + max(timeout_millis, 0) * 1_000_000
         ok = True
         for processor in self._log_record_processors:
             if self._closed:
                 return ok
+            now_ns = time.monotonic_ns()
+            if now_ns >= deadline_ns:
+                return False
+            remaining_ms = (deadline_ns - now_ns) // 1_000_000
             try:
-                if not processor.force_flush(timeout_millis):
+                if not processor.force_flush(remaining_ms):
                     ok = False
             except Exception as exc:
                 ok = False
@@ -259,7 +479,8 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
             raise ExceptionGroup("o11y: stopping log processors", errors)
 
 
-def _build_log_limits(env: EnvView) -> LogRecordLimits:
+def _build_log_limits(env: EnvView) -> tuple[LogRecordLimits, int | None]:
+    """Build SDK LogRecordLimits while deferring length truncation past PII hashing."""
     general_count = env.get_int("OTEL_ATTRIBUTE_COUNT_LIMIT", 128, minimum=0)
     general_length = env.get_int("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", -1, minimum=0)
     log_count, log_length = attribute_limits(
@@ -267,17 +488,17 @@ def _build_log_limits(env: EnvView) -> LogRecordLimits:
     )
     limits = LogRecordLimits(
         max_attributes=general_count,
-        max_attribute_length=max(general_length, 0),
+        max_attribute_length=0,
         max_log_record_attributes=log_count,
-        max_log_record_attribute_length=log_length if log_length is not None else 0,
+        max_log_record_attribute_length=0,
     )
-    # LogRecordLimits reads the process environment for a limit given as None,
-    # so the unlimited lengths are set after construction.
-    if general_length < 0:
-        limits.max_attribute_length = None
-    if log_length is None:
-        limits.max_log_record_attribute_length = None
-    return limits
+    # Defer string length truncation to _PolicyLogRecordProcessors so PII hashing always
+    # sees full attribute values and rewritten hmac-sha256 tokens are never truncated.
+    limits.max_attribute_length = None
+    limits.max_log_record_attribute_length = None
+    effective_general = general_length if general_length >= 0 else None
+    effective_log = log_length if log_length is not None else effective_general
+    return limits, effective_log
 
 
 def build_log_exporter(env: EnvView) -> tuple[LogRecordExporter | None, str]:
@@ -357,23 +578,64 @@ class _ContextPreservingLogger(logs_api.Logger):
         exception: BaseException | None = None,
     ) -> None:
         if record is not None:
+            if _CLASSIFIED_RECORD.get() is record:
+                self._inner.emit(record)
+                return
+            if isinstance(record, ReadWriteLogRecord):
+                raw_attrs = record.log_record.attributes
+                if isinstance(raw_attrs, Mapping):
+                    sanitized, pruned = _prune_composites_for_sdk(raw_attrs)
+                    cloned_api = copy.copy(record.log_record)
+                    cloned_api.attributes = sanitized
+                    cloned_rw = object.__new__(ReadWriteLogRecord)
+                    cloned_rw.log_record = cloned_api
+                    cloned_rw.resource = record.resource
+                    cloned_rw.instrumentation_scope = record.instrumentation_scope
+                    cloned_rw.limits = record.limits
+                    tok = _PRUNED_COMPOSITE_KEYS.set(pruned)
+                    try:
+                        self._inner.emit(cloned_rw)  # type: ignore[arg-type]
+                    finally:
+                        _PRUNED_COMPOSITE_KEYS.reset(tok)
+                    return
+                self._inner.emit(record)
+                return
+            if isinstance(record.attributes, Mapping):
+                sanitized, pruned = _prune_composites_for_sdk(record.attributes)
+                cloned_rec = copy.copy(record)
+                cloned_rec.attributes = sanitized
+                tok = _PRUNED_COMPOSITE_KEYS.set(pruned)
+                try:
+                    self._inner.emit(cloned_rec)
+                finally:
+                    _PRUNED_COMPOSITE_KEYS.reset(tok)
+                return
             self._inner.emit(record)
             return
         if context is not None and not context:
             # Upstream LogRecord.__init__ checks `if not context: context = get_current()`.
             # Bind INVALID_SPAN so the context is truthy while resolving to no active span.
             context = trace.set_span_in_context(trace.INVALID_SPAN, context)
-        self._inner.emit(
-            timestamp=timestamp,
-            observed_timestamp=observed_timestamp,
-            context=context,
-            severity_number=severity_number,
-            severity_text=severity_text,
-            body=body,
-            attributes=attributes,
-            event_name=event_name,
-            exception=exception,
-        )
+        pruned: frozenset[str] = frozenset()
+        emit_attrs: Attributes = attributes
+        if isinstance(attributes, Mapping):
+            sanitized, pruned = _prune_composites_for_sdk(attributes)
+            emit_attrs = sanitized
+        tok = _PRUNED_COMPOSITE_KEYS.set(pruned)
+        try:
+            self._inner.emit(
+                timestamp=timestamp,
+                observed_timestamp=observed_timestamp,
+                context=context,
+                severity_number=severity_number,
+                severity_text=severity_text,
+                body=body,
+                attributes=emit_attrs,
+                event_name=event_name,
+                exception=exception,
+            )
+        finally:
+            _PRUNED_COMPOSITE_KEYS.reset(tok)
 
     def enabled(
         self,
@@ -413,13 +675,14 @@ def build_logger_provider(
     has no processor, so an injected exporter receives nothing.
     """
     failures = ExportFailures("logs")
+    log_limits, max_value_len = _build_log_limits(env)
     provider = _LibO11yLoggerProvider(
         resource=resource,
         shutdown_on_exit=False,
         multi_log_record_processor=_PolicyLogRecordProcessors(
-            policy, error_handler=opts.error_handler
+            policy, error_handler=opts.error_handler, max_value_len=max_value_len
         ),
-        log_record_limits=_build_log_limits(env),
+        log_record_limits=log_limits,
     )
 
     # LoggerProvider reads os.environ["OTEL_SDK_DISABLED"] directly; align it
@@ -466,6 +729,7 @@ def emit_otel_log(
     attributes: Mapping[str, Any],
     span_context: SpanContext | None,
     logger_name: str,
+    rewritten_paths: frozenset[tuple[str, ...]] = frozenset(),
 ) -> None:
     """Emit a classified log record into LoggerProvider without double-counting.
 
@@ -489,9 +753,11 @@ def emit_otel_log(
         kwargs["trace_flags"] = span_context.trace_flags
     api_record = LogRecord(**kwargs)
     token = _CLASSIFIED_RECORD.set(api_record)
+    rewritten_tok = _REWRITTEN_PII_PATHS.set(rewritten_paths)
     try:
         otel_logger.emit(api_record)
     finally:
+        _REWRITTEN_PII_PATHS.reset(rewritten_tok)
         _CLASSIFIED_RECORD.reset(token)
 
 

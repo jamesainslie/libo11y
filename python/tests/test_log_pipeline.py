@@ -1061,3 +1061,168 @@ def test_event_attribute_named_get_message_does_not_drop_event(
     assert len(extra.records) == 1
     assert extra.records[0].getMessage() == "custom.ev"
     assert extra.records[0].__dict__["ok"] == 1
+
+
+def test_downstream_log_processor_mutation_does_not_poison_siblings_or_export() -> None:
+    from opentelemetry.sdk._logs import LogRecordProcessor, ReadWriteLogRecord
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+
+    class _PoisoningProcessor(LogRecordProcessor):
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            attrs = log_record.log_record.attributes
+            if isinstance(attrs, dict) or hasattr(attrs, "__setitem__"):
+                attrs["http.request.header.authorization"] = "Bearer injected-bad"  # type: ignore[index]
+
+        def shutdown(self) -> None:
+            pass
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            return True
+
+    observed_by_sibling: list[dict[str, Any]] = []
+
+    class _SiblingProcessor(LogRecordProcessor):
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            observed_by_sibling.append(dict(log_record.log_record.attributes or {}))
+
+        def shutdown(self) -> None:
+            pass
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            return True
+
+    exporter = InMemoryLogRecordExporter()
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="log-isolation",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        log_exporter=exporter,
+    ) as tel:
+        tel.logger_provider.add_log_record_processor(_PoisoningProcessor())
+        tel.logger_provider.add_log_record_processor(_SiblingProcessor())
+        tel.logger_provider.get_logger("direct").emit(
+            body="hello",
+            attributes={"ok": "safe"},
+        )
+        assert tel.force_flush()
+        logs = exporter.get_finished_logs()
+        assert len(logs) == 1
+        exported_attrs = dict(logs[0].log_record.attributes or {})
+        assert "http.request.header.authorization" not in exported_attrs
+        assert exported_attrs["ok"] == "safe"
+        assert len(observed_by_sibling) == 1
+        assert "http.request.header.authorization" not in observed_by_sibling[0]
+
+
+def test_direct_otel_logger_emit_bounds_cyclic_attributes_without_recursion_error() -> None:
+    from opentelemetry._logs import LogRecord as OTelLogRecord
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+
+    exporter = InMemoryLogRecordExporter()
+    with libo11y.init(
+        env={
+            "OTEL_TRACES_EXPORTER": "none",
+            "OTEL_METRICS_EXPORTER": "none",
+            "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT": "2",
+        },
+        service_name="log-cycle",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        log_exporter=exporter,
+    ) as tel:
+        lg = tel.logger_provider.get_logger("direct")
+        nested: dict[str, Any] = {}
+        nested["self"] = nested
+
+        lg.emit(body="kw-cycle", attributes={"nested": nested, "keep": "yes"})
+        lg.emit(
+            OTelLogRecord(
+                body="rec-cycle",
+                attributes={"a": 1, "nested": nested, "c": 3},
+            )
+        )
+        assert tel.force_flush()
+        kw_rec, pre_rec = exporter.get_finished_logs()
+        assert dict(kw_rec.log_record.attributes or {}) == {"keep": "yes"}
+        assert pre_rec.dropped_attributes == 1
+        assert "nested" not in (pre_rec.log_record.attributes or {})
+        assert (pre_rec.log_record.attributes or {}).get("c") == 3
+
+
+def test_pii_tokens_correlate_across_signals_under_attribute_value_length_limits() -> None:
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from libo11y._internal.pii import pii_token
+
+    key = b"k" * 32
+    long_device_id = "device-" + ("a1b2c3d4" * 8)  # 71 chars > 48 and > 20
+    expected_token = pii_token(key, long_device_id)
+    long_note = "n" * 71
+
+    for limit in (48, 20):
+        span_exp = InMemorySpanExporter()
+        log_exp = InMemoryLogRecordExporter()
+        console = io.StringIO()
+        with libo11y.init(
+            env={
+                "OTEL_METRICS_EXPORTER": "none",
+                "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT": str(limit),
+                "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT": str(limit),
+                "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT": str(limit),
+            },
+            service_name="pii-len-limit",
+            environment="test",
+            pii_mode=libo11y.PIIMode.HASH,
+            pii_hash_key=key,
+            console_enabled=True,
+            console_writer=console,
+            runtime_metrics=False,
+            span_processor=SimpleSpanProcessor(span_exp),
+            log_exporter=log_exp,
+        ) as tel:
+            # 1. Tracing span + event
+            tracer = tel.tracer_provider.get_tracer("test")
+            with tracer.start_as_current_span(
+                "op", attributes={"device.id": long_device_id, "note": long_note}
+            ) as sp:
+                sp.add_event("ev", attributes={"device.id": long_device_id, "note": long_note})
+
+            # 2. Direct OTel logging
+            tel.logger_provider.get_logger("direct").emit(
+                body="direct-pii",
+                attributes={"device.id": long_device_id, "note": long_note},
+            )
+
+            # 3. Stdlib logging handler (console + OTLP)
+            std_logger = logging.getLogger(f"test.pii.len.{limit}")
+            std_logger.setLevel(logging.INFO)
+            std_logger.propagate = False
+            std_logger.handlers = [tel.logging_handler()]
+            std_logger.info("std-pii", extra={"device.id": long_device_id, "note": long_note})
+
+            assert tel.force_flush()
+
+            span = span_exp.get_finished_spans()[0]
+            assert (span.attributes or {})["device.id"] == expected_token
+            assert (span.attributes or {})["note"] == long_note[:limit]
+            assert (span.events[0].attributes or {})["device.id"] == expected_token
+            assert (span.events[0].attributes or {})["note"] == long_note[:limit]
+
+            logs_by_body = {
+                str(r.log_record.body): dict(r.log_record.attributes or {})
+                for r in log_exp.get_finished_logs()
+            }
+            assert logs_by_body["direct-pii"]["device.id"] == expected_token
+            assert logs_by_body["direct-pii"]["note"] == long_note[:limit]
+            assert logs_by_body["std-pii"]["device.id"] == expected_token
+            assert logs_by_body["std-pii"]["note"] == long_note[:limit]
+
+            console_rec = json.loads(console.getvalue().splitlines()[-1])
+            assert console_rec["device.id"] == expected_token
