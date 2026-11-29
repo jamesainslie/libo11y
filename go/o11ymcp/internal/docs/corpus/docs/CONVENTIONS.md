@@ -654,7 +654,8 @@ on Linux and macOS.
   traces, metrics and logs to an in-process OTLP/HTTP receiver, and runs
   `libo11y registry check` on a valid and an invalid registry. Each Maven
   run uses a fresh local repository, so the script writes nothing into
-  `~/.m2`.
+  `~/.m2/repository` (`java/mvnw` still caches the pinned Maven distribution
+  under `~/.m2/wrapper`).
 - The Java artifacts publish to Maven Central under the `ing.o11y`
   namespace, which the owner verified once at central.sonatype.com with a
   DNS TXT record on `o11y.ing`. Maven Central takes only signed files and

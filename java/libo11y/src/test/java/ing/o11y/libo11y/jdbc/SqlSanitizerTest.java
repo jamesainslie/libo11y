@@ -458,6 +458,35 @@ class SqlSanitizerTest {
                         "MERGE",
                         "t",
                         Dialect.STANDARD),
+                arguments(
+                        "DELETE FROM t USING (a JOIN b ON a.id = b.id) WHERE t.id = a.id",
+                        "DELETE",
+                        "",
+                        Dialect.STANDARD),
+                arguments(
+                        "MERGE INTO t USING (a JOIN b ON a.id = b.id) ON t.id = a.id WHEN MATCHED THEN DELETE",
+                        "MERGE",
+                        "",
+                        Dialect.STANDARD),
+                arguments(
+                        "DELETE FROM t USING ((a JOIN b ON a.id = b.id)) WHERE t.id = a.id",
+                        "DELETE",
+                        "",
+                        Dialect.STANDARD),
+                arguments("DELETE FROM t USING (a CROSS JOIN b) WHERE t.id = a.id", "DELETE", "", Dialect.STANDARD),
+                arguments("DELETE FROM t USING (a) WHERE t.id = a.id", "DELETE", "", Dialect.STANDARD),
+                arguments(
+                        "MERGE INTO t USING (a) ON t.id = a.id WHEN MATCHED THEN DELETE",
+                        "MERGE",
+                        "",
+                        Dialect.STANDARD),
+                arguments("DELETE FROM t USING (a, b) WHERE t.id = a.id", "DELETE", "", Dialect.STANDARD),
+                arguments(
+                        "DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b ON a.id = b.id) USING (a)",
+                        "DELETE",
+                        "",
+                        Dialect.STANDARD),
+                arguments("DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)", "DELETE", "t", Dialect.STANDARD),
                 arguments("SELECT * FROM t1 USE INDEX (), t2", "SELECT", "", Dialect.MYSQL),
                 arguments("DELETE FROM unnest USING unnest(?)", "DELETE", "", Dialect.STANDARD));
     }
@@ -540,7 +569,9 @@ class SqlSanitizerTest {
                 arguments(
                         "unclosed sampling",
                         "SELECT" + " FROM t TABLESAMPLE SYSTEM ( SELECT".repeat(20_000),
-                        Dialect.STANDARD));
+                        Dialect.STANDARD),
+                arguments(
+                        "unclosed using", "DELETE t FROM t JOIN t USING (" + "id, ".repeat(50_000), Dialect.STANDARD));
         for (Arguments c : cases) {
             Object[] args = c.get();
             String name = (String) args[0];
