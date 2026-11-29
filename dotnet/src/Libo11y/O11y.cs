@@ -24,7 +24,7 @@ namespace Libo11y;
 public static class O11y
 {
     private static readonly object GlobalLock = new();
-    private static bool _globalActive;
+    private static object? _globalClaim;
 
     /// <summary>
     /// The libo11y .NET release this assembly was built from, such as <c>0.1.0</c>.
@@ -48,12 +48,40 @@ public static class O11y
     public static O11yRecord? CurrentRecord => O11yRecord.Current;
     public static IDisposable StartRecord(out O11yRecord record) => O11yRecord.Start(out record);
 
-    public static Telemetry Setup(O11yOptions options) => Build(options, isGlobal: true);
-    public static Telemetry Init(O11yOptions options) => Build(options, isGlobal: false);
+    public static Telemetry Setup(O11yOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var claim = new object();
+        lock (GlobalLock)
+        {
+            if (_globalClaim is not null) throw new AlreadySetupException();
+            _globalClaim = claim;
+        }
+
+        try
+        {
+            return Build(options, claim);
+        }
+        catch
+        {
+            ReleaseGlobalClaim(claim);
+            throw;
+        }
+    }
+
+    public static Telemetry Init(O11yOptions options) => Build(options, globalClaim: null);
 
     public static void ResetGlobalForTesting()
     {
-        lock (GlobalLock) _globalActive = false;
+        lock (GlobalLock) _globalClaim = null;
+    }
+
+    private static void ReleaseGlobalClaim(object claim)
+    {
+        lock (GlobalLock)
+        {
+            if (ReferenceEquals(_globalClaim, claim)) _globalClaim = null;
+        }
     }
 
     public static async Task<ShutdownReport> ShutdownOnSignalsAsync(
@@ -120,16 +148,16 @@ public static class O11y
         return (sampler, name);
     }
 
-    private static Telemetry Build(O11yOptions options, bool isGlobal)
+    private static Telemetry Build(O11yOptions options, object? globalClaim)
     {
-        var ownedDisposables = new List<IDisposable>();
+        var rollback = new Stack<IDisposable>();
         try
         {
-            return Build(options, isGlobal, ownedDisposables);
+            return Build(options, globalClaim, rollback);
         }
         catch
         {
-            foreach (var disposable in ownedDisposables)
+            foreach (var disposable in rollback)
             {
                 try { disposable.Dispose(); } catch { }
             }
@@ -137,15 +165,14 @@ public static class O11y
         }
     }
 
-    private static Telemetry Build(O11yOptions options, bool isGlobal, List<IDisposable> ownedDisposables)
+    private static Telemetry Build(O11yOptions options, object? globalClaim, Stack<IDisposable> rollback)
     {
         ArgumentNullException.ThrowIfNull(options);
-        if (isGlobal)
+        var ownedDisposables = new List<IDisposable>();
+        void Own(IDisposable disposable)
         {
-            lock (GlobalLock)
-            {
-                if (_globalActive) throw new AlreadySetupException();
-            }
+            rollback.Push(disposable);
+            ownedDisposables.Add(disposable);
         }
 
         var envMap = O11yEnvParser.ResolveMap(options.Env);
@@ -156,7 +183,7 @@ public static class O11y
         if (options.Env is not null && !sdkDisabled)
         {
             sdkConfiguration = new ConfigurationManager();
-            ownedDisposables.Add(sdkConfiguration);
+            Own(sdkConfiguration);
             // IConfiguration matches keys case-insensitively. Keep the exact OTEL environment names.
             sdkConfiguration.AddInMemoryCollection(envMap
                 .Where(entry => entry.Key.StartsWith("OTEL_", StringComparison.Ordinal) && entry.Key == entry.Key.ToUpperInvariant())
@@ -236,7 +263,7 @@ public static class O11y
         {
             if (mode != "otlp") return null;
             var client = OtlpHttpClient.Create(envMap, signal);
-            ownedDisposables.Add(client);
+            Own(client);
             return client;
         }
 
@@ -305,6 +332,7 @@ public static class O11y
             }
 
             tracerProvider = tb.Build();
+            rollback.Push(tracerProvider);
         }
 
         // 2. MeterProvider
@@ -376,11 +404,12 @@ public static class O11y
             }
 
             meterProvider = mb.Build();
+            rollback.Push(meterProvider);
         }
 
         // Wire o11y.schema.violations self-metric and flush buffered resource violations
         var selfMeter = new Meter("libo11y", Version);
-        ownedDisposables.Add(selfMeter);
+        Own(selfMeter);
         var violationsCounter = selfMeter.CreateCounter<long>(
             SpecMetrics.SchemaViolations,
             unit: "{violation}",
@@ -469,7 +498,7 @@ public static class O11y
                     }
                 });
             });
-            ownedDisposables.Add(bridgeFactory);
+            Own(bridgeFactory);
             otelBridgeLogger = bridgeFactory.CreateLogger("libo11y");
             logsForceFlush = ms =>
             {
@@ -496,9 +525,10 @@ public static class O11y
             builder.SetMinimumLevel(LogLevel.Trace);
             builder.AddProvider(new O11yLoggerProvider(router));
         });
+        rollback.Push(loggerFactory);
 
         // Startup canary on global setup only (before installing globals)
-        if (isGlobal)
+        if (globalClaim is not null)
         {
             var canaryAttrs = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var (key, value) in cfg)
@@ -517,33 +547,15 @@ public static class O11y
             }
             catch (Exception ex)
             {
-                try { tracerProvider?.Dispose(); } catch { }
-                try { meterProvider?.Dispose(); } catch { }
-                try { otelLoggerProvider?.Dispose(); } catch { }
-                try { loggerFactory.Dispose(); } catch { }
                 throw new CanaryRejectedException($"o11y: startup canary rejected by sink: {ex.Message}", ex);
-            }
-
-            lock (GlobalLock)
-            {
-                if (_globalActive)
-                {
-                    try { tracerProvider?.Dispose(); } catch { }
-                    try { meterProvider?.Dispose(); } catch { }
-                    try { otelLoggerProvider?.Dispose(); } catch { }
-                    try { loggerFactory.Dispose(); } catch { }
-                    throw new AlreadySetupException();
-                }
-                _globalActive = true;
-                Sdk.SetDefaultTextMapPropagator(propagator);
             }
         }
 
-        Action? onGlobalShutdown = isGlobal
-            ? () => { lock (GlobalLock) _globalActive = false; }
+        Action? onGlobalShutdown = globalClaim is not null
+            ? () => ReleaseGlobalClaim(globalClaim)
             : null;
 
-        return new Telemetry(
+        var telemetry = new Telemetry(
             tracerProvider: tracerProvider,
             meterProvider: meterProvider,
             loggerProvider: otelLoggerProvider,
@@ -559,5 +571,16 @@ public static class O11y
             shutdownTimeout: options.ShutdownTimeout,
             onGlobalShutdown: onGlobalShutdown,
             ownedDisposables: ownedDisposables);
+
+        if (globalClaim is not null)
+        {
+            lock (GlobalLock)
+            {
+                if (!ReferenceEquals(_globalClaim, globalClaim)) throw new AlreadySetupException();
+                Sdk.SetDefaultTextMapPropagator(propagator);
+            }
+        }
+
+        return telemetry;
     }
 }
