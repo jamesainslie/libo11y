@@ -604,6 +604,12 @@ o11y_err_t o11y_attr_replacement_set_value(o11y_attr_replacement_t *dst, const o
  * true. All data is deep-copied synchronously during the setter call. Setter
  * failures are sticky: if any setter call fails, the attribute is dropped
  * even if a later setter succeeds or the callback returns true.
+ *
+ * Purely cyclic, over-depth, or empty-map-only arrays on a non-hashed key are
+ * presented to the callback as an empty array placeholder across all PII modes;
+ * unless replaced with o11y_attr_replacement_set_value or renamed to a hashed
+ * PII key under O11Y_PII_HASH (which hashes the original value canonically),
+ * the placeholder is dropped after the callback returns.
  */
 typedef bool (*o11y_attr_replacer_fn)(
     void *userdata,
@@ -1146,6 +1152,9 @@ void o11y_record_destroy(o11y_record_t *rec);
 /**
  * Records attr on rec, deep-copying its key and value synchronously at call
  * time so the caller may free or reuse input buffers immediately after return.
+ * Composite capture is bounded per call (4096 composite nodes per map member,
+ * 32768 total composite nodes, depth 34) with cycle detection; nodes past the
+ * bound fail closed (dropped on non-hashed keys, "truncated" under O11Y_PII_HASH).
  */
 void o11y_record_set(o11y_record_t *rec, o11y_log_attr_t attr);
 /**

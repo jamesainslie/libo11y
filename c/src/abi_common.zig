@@ -625,43 +625,37 @@ pub const ReplacerSourceValue = union(enum) {
 };
 
 pub const ReplacerOriginalEntry = struct {
-    top_level_key: []const u8,
-    dotted_key: []const u8,
+    /// Address of the freshly-duped key slice passed into `LogPipeline`.
+    /// Every converted attribute allocates a distinct `key` in the call's arena,
+    /// and Zig's `dedupeEventAttrs` and `processAttrs` preserve `attr.key.ptr`
+    /// unchanged into `AttrReplacerTrampoline.replace`, giving exact 1:1
+    /// matching even when Zig skips arrays, deduplicates keys, or nests groups.
+    key_ptr: usize,
     source: ReplacerSourceValue,
     ancestors: [2 * o11y.pii.max_depth + 4]WalkAncestor = undefined,
     ancestor_len: usize = 0,
     dropped_if_not_hashed: bool = false,
-    consumed: bool = false,
 };
 
-/// Per-call side-table active only when `attr_replacer` is configured under
-/// `O11Y_PII_HASH`, preserving original array inputs across bounded conversion
-/// so a key-only rename to a PII attribute produces the exact canonical token.
+/// Per-call side-table active whenever `attr_replacer` is configured,
+/// preserving original array inputs across bounded conversion so a key-only
+/// rename to a hashed PII attribute produces the exact canonical token and
+/// callback placeholder behavior stays identical across all PII modes.
 pub const ReplacerContext = struct {
+    owner_trampoline: *const anyopaque,
     policy: *const Policy,
     arena: Allocator,
-    dedupe_top_level: bool = false,
     entries: std.ArrayList(ReplacerOriginalEntry) = .empty,
-
-    pub fn invalidateTopLevel(self: *ReplacerContext, key: []const u8) void {
-        for (self.entries.items) |*e| {
-            if (!e.consumed and std.mem.eql(u8, e.top_level_key, key)) {
-                e.consumed = true;
-            }
-        }
-    }
 
     pub fn recordArray(
         self: *ReplacerContext,
-        top_level_key: []const u8,
-        dotted_key: []const u8,
+        key_slice: []const u8,
         source: ReplacerSourceValue,
         walk_opt: ?*const WalkState,
         dropped_if_not_hashed: bool,
     ) Allocator.Error!void {
         var entry: ReplacerOriginalEntry = .{
-            .top_level_key = try self.arena.dupe(u8, top_level_key),
-            .dotted_key = try self.arena.dupe(u8, dotted_key),
+            .key_ptr = @intFromPtr(key_slice.ptr),
             .source = source,
             .dropped_if_not_hashed = dropped_if_not_hashed,
         };
@@ -672,13 +666,9 @@ pub const ReplacerContext = struct {
         try self.entries.append(self.arena, entry);
     }
 
-    pub fn takeMatch(self: *ReplacerContext, groups: []const []const u8, key: []const u8) ?*ReplacerOriginalEntry {
+    pub fn findByKeyPtr(self: *const ReplacerContext, key_ptr: usize) ?*const ReplacerOriginalEntry {
         for (self.entries.items) |*e| {
-            if (e.consumed) continue;
-            if (dottedKeyMatches(e.dotted_key, groups, key)) {
-                e.consumed = true;
-                return e;
-            }
+            if (e.key_ptr == key_ptr) return e;
         }
         return null;
     }
@@ -696,17 +686,6 @@ pub fn swapLocalReplacerCtx(next: ?*ReplacerContext) ?*ReplacerContext {
     return prev;
 }
 
-fn dottedKeyMatches(dotted: []const u8, groups: []const []const u8, key: []const u8) bool {
-    var pos: usize = 0;
-    for (groups) |g| {
-        if (pos + g.len + 1 > dotted.len) return false;
-        if (!std.mem.eql(u8, dotted[pos .. pos + g.len], g)) return false;
-        if (dotted[pos + g.len] != '.') return false;
-        pos += g.len + 1;
-    }
-    return std.mem.eql(u8, dotted[pos..], key);
-}
-
 fn joinDottedKey(arena: Allocator, groups: []const []const u8, key: []const u8) Allocator.Error![]const u8 {
     if (groups.len == 0) return key;
     var total: usize = key.len;
@@ -721,10 +700,6 @@ fn joinDottedKey(arena: Allocator, groups: []const []const u8, key: []const u8) 
     }
     @memcpy(out[pos .. pos + key.len], key);
     return out;
-}
-
-fn isReservedLogKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, "trace_id") or std.mem.eql(u8, key, "span_id");
 }
 
 pub fn piiKeyLessThan(keys: []const []const u8, a: usize, b: usize) bool {
@@ -820,13 +795,12 @@ pub fn convertLogValueBounded(
     depth: usize,
     walk: *WalkState,
 ) Allocator.Error!?o11y.LogValue {
-    return convertLogValueBoundedWithReplacer(arena, policy, "", prefix, v, depth, walk, null);
+    return convertLogValueBoundedWithReplacer(arena, policy, prefix, v, depth, walk, null);
 }
 
 fn convertLogValueBoundedWithReplacer(
     arena: Allocator,
     policy: *const Policy,
-    top_level_key: []const u8,
     prefix: []const u8,
     v: c.LogValue,
     depth: usize,
@@ -863,7 +837,7 @@ fn convertLogValueBoundedWithReplacer(
             for (av.items.?[0..av.len]) |item| {
                 const is_comp = item.kind == .array or item.kind == .map;
                 if (is_comp and walk.remaining == 0) break;
-                if (try convertLogValueBoundedWithReplacer(arena, policy, top_level_key, prefix, item, depth + 1, walk, replacer_ctx)) |val| {
+                if (try convertLogValueBoundedWithReplacer(arena, policy, prefix, item, depth + 1, walk, replacer_ctx)) |val| {
                     try kept.append(arena, val);
                 }
             }
@@ -873,7 +847,7 @@ fn convertLogValueBoundedWithReplacer(
         .map => blk: {
             if (depth >= o11y.pii.max_depth) break :blk null;
             const mv = v.value.map_val;
-            if (mv.len == 0 or mv.items == null) break :blk .{ .map = &.{} };
+            if (mv.len == 0 or mv.items == null) break :blk null;
             if (walk.remaining == 0) break :blk null;
             walk.remaining -= 1;
             if (!walk.enter(.map, @intFromPtr(mv.items.?), mv.len)) break :blk null;
@@ -904,16 +878,17 @@ fn convertLogValueBoundedWithReplacer(
                     const converted = if (walk.remaining == 0)
                         null
                     else
-                        try convertLogValueBoundedWithReplacer(arena, policy, top_level_key, next_prefix, src.value, depth + 1, walk, rctx);
-                    try rctx.recordArray(top_level_key, next_prefix, .{ .c_val = src.value }, walk, converted == null);
+                        try convertLogValueBoundedWithReplacer(arena, policy, next_prefix, src.value, depth + 1, walk, rctx);
+                    const key_copy = try arena.dupe(u8, member_key);
+                    try rctx.recordArray(key_copy, .{ .c_val = src.value }, walk, converted == null);
                     try kept.append(arena, .{
-                        .key = try arena.dupe(u8, member_key),
+                        .key = key_copy,
                         .value = converted orelse .{ .array = &.{} },
                     });
                     continue;
                 }
                 if (is_comp and walk.remaining == 0) continue;
-                if (try convertLogValueBoundedWithReplacer(arena, policy, top_level_key, next_prefix, src.value, depth + 1, walk, replacer_ctx)) |val| {
+                if (try convertLogValueBoundedWithReplacer(arena, policy, next_prefix, src.value, depth + 1, walk, replacer_ctx)) |val| {
                     try kept.append(arena, .{
                         .key = try arena.dupe(u8, member_key),
                         .value = val,
@@ -1010,17 +985,6 @@ pub fn convertLogAttrsWithReplacer(
     var out = try std.ArrayList(o11y.LogAttribute).initCapacity(arena, len);
     for (ptr[0..len]) |src| {
         const key = rt.cStrOrEmpty(src.key);
-        var attr_rctx = replacer_ctx;
-        if (attr_rctx) |rctx| {
-            if (rctx.dedupe_top_level) {
-                if (std.mem.eql(u8, key, o11y.spec.event_name_key)) {
-                    attr_rctx = null;
-                } else {
-                    rctx.invalidateTopLevel(key);
-                }
-            }
-            if (isReservedLogKey(key)) attr_rctx = null;
-        }
         if (isHashedKey(policy, key)) {
             var hwalk: WalkState = .{ .remaining = 2 * o11y.pii.walk_budget };
             const val = try convertLogValueHashed(arena, src.value, 0, &hwalk);
@@ -1031,17 +995,18 @@ pub fn convertLogAttrsWithReplacer(
             continue;
         }
         var walk: WalkState = .{ .remaining = composite_walk_budget };
-        if (key.len > 0 and src.value.kind == .array and attr_rctx != null) {
-            const rctx = attr_rctx.?;
-            const converted = try convertLogValueBoundedWithReplacer(arena, policy, key, key, src.value, 0, &walk, rctx);
-            try rctx.recordArray(key, key, .{ .c_val = src.value }, null, converted == null);
+        if (key.len > 0 and src.value.kind == .array and replacer_ctx != null) {
+            const rctx = replacer_ctx.?;
+            const converted = try convertLogValueBoundedWithReplacer(arena, policy, key, src.value, 0, &walk, rctx);
+            const key_copy = try arena.dupe(u8, key);
+            try rctx.recordArray(key_copy, .{ .c_val = src.value }, null, converted == null);
             out.appendAssumeCapacity(.{
-                .key = try arena.dupe(u8, key),
+                .key = key_copy,
                 .value = converted orelse .{ .array = &.{} },
             });
             continue;
         }
-        if (try convertLogValueBoundedWithReplacer(arena, policy, key, key, src.value, 0, &walk, attr_rctx)) |val| {
+        if (try convertLogValueBoundedWithReplacer(arena, policy, key, src.value, 0, &walk, replacer_ctx)) |val| {
             out.appendAssumeCapacity(.{
                 .key = try arena.dupe(u8, key),
                 .value = val,
@@ -1186,7 +1151,6 @@ fn recordValueToHashedLogValue(
 fn recordValueToBoundedLogValue(
     arena: Allocator,
     policy: *const Policy,
-    top_level_key: []const u8,
     prefix: []const u8,
     v: RecordValue,
     depth: usize,
@@ -1210,7 +1174,7 @@ fn recordValueToBoundedLogValue(
             for (items) |item| {
                 const is_comp = item == .array or item == .map;
                 if (is_comp and budget.* == 0) break;
-                if (try recordValueToBoundedLogValue(arena, policy, top_level_key, prefix, item, depth + 1, budget, replacer_ctx)) |val| {
+                if (try recordValueToBoundedLogValue(arena, policy, prefix, item, depth + 1, budget, replacer_ctx)) |val| {
                     try kept.append(arena, val);
                 }
             }
@@ -1219,7 +1183,7 @@ fn recordValueToBoundedLogValue(
         },
         .map => |entries| blk: {
             if (depth >= o11y.pii.max_depth) break :blk null;
-            if (entries.len == 0) break :blk .{ .map = &.{} };
+            if (entries.len == 0) break :blk null;
             if (budget.* == 0) break :blk null;
             budget.* -= 1;
             var kept: std.ArrayList(o11y.LogAttribute) = .empty;
@@ -1245,16 +1209,17 @@ fn recordValueToBoundedLogValue(
                     const converted = if (budget.* == 0)
                         null
                     else
-                        try recordValueToBoundedLogValue(arena, policy, top_level_key, next_prefix, src.value, depth + 1, budget, rctx);
-                    try rctx.recordArray(top_level_key, next_prefix, .{ .record_val = src.value }, null, converted == null);
+                        try recordValueToBoundedLogValue(arena, policy, next_prefix, src.value, depth + 1, budget, rctx);
+                    const key_copy = try arena.dupe(u8, src.key);
+                    try rctx.recordArray(key_copy, .{ .record_val = src.value }, null, converted == null);
                     try kept.append(arena, .{
-                        .key = try arena.dupe(u8, src.key),
+                        .key = key_copy,
                         .value = converted orelse .{ .array = &.{} },
                     });
                     continue;
                 }
                 if (is_comp and budget.* == 0) continue;
-                if (try recordValueToBoundedLogValue(arena, policy, top_level_key, next_prefix, src.value, depth + 1, budget, replacer_ctx)) |val| {
+                if (try recordValueToBoundedLogValue(arena, policy, next_prefix, src.value, depth + 1, budget, replacer_ctx)) |val| {
                     try kept.append(arena, .{
                         .key = try arena.dupe(u8, src.key),
                         .value = val,
@@ -1284,17 +1249,6 @@ pub fn recordEntriesToLogAttrsWithReplacer(
     if (entries.len == 0) return &.{};
     var out = try std.ArrayList(o11y.LogAttribute).initCapacity(arena, entries.len);
     for (entries) |entry| {
-        var attr_rctx = replacer_ctx;
-        if (attr_rctx) |rctx| {
-            if (rctx.dedupe_top_level) {
-                if (std.mem.eql(u8, entry.key, o11y.spec.event_name_key)) {
-                    attr_rctx = null;
-                } else {
-                    rctx.invalidateTopLevel(entry.key);
-                }
-            }
-            if (isReservedLogKey(entry.key)) attr_rctx = null;
-        }
         if (isHashedKey(policy, entry.key)) {
             var hbudget: usize = 2 * o11y.pii.walk_budget;
             const val = try recordValueToHashedLogValue(arena, entry.value, 0, &hbudget);
@@ -1305,17 +1259,18 @@ pub fn recordEntriesToLogAttrsWithReplacer(
             continue;
         }
         var budget: usize = composite_walk_budget;
-        if (entry.key.len > 0 and entry.value == .array and attr_rctx != null) {
-            const rctx = attr_rctx.?;
-            const converted = try recordValueToBoundedLogValue(arena, policy, entry.key, entry.key, entry.value, 0, &budget, rctx);
-            try rctx.recordArray(entry.key, entry.key, .{ .record_val = entry.value }, null, converted == null);
+        if (entry.key.len > 0 and entry.value == .array and replacer_ctx != null) {
+            const rctx = replacer_ctx.?;
+            const converted = try recordValueToBoundedLogValue(arena, policy, entry.key, entry.value, 0, &budget, rctx);
+            const key_copy = try arena.dupe(u8, entry.key);
+            try rctx.recordArray(key_copy, .{ .record_val = entry.value }, null, converted == null);
             out.appendAssumeCapacity(.{
-                .key = try arena.dupe(u8, entry.key),
+                .key = key_copy,
                 .value = converted orelse .{ .array = &.{} },
             });
             continue;
         }
-        if (try recordValueToBoundedLogValue(arena, policy, entry.key, entry.key, entry.value, 0, &budget, attr_rctx)) |val| {
+        if (try recordValueToBoundedLogValue(arena, policy, entry.key, entry.value, 0, &budget, replacer_ctx)) |val| {
             out.appendAssumeCapacity(.{
                 .key = try arena.dupe(u8, entry.key),
                 .value = val,
@@ -1387,10 +1342,14 @@ pub const AttrReplacerTrampoline = struct {
     get_ctx: *const fn () callconv(.c) ?*anyopaque = getLocalReplacerCtx,
 
     pub fn replace(ptr: ?*anyopaque, groups: []const []const u8, attr: o11y.LogAttribute, arena: Allocator) ?o11y.LogAttribute {
-        const self: *AttrReplacerTrampoline = @ptrCast(@alignCast(ptr orelse return null));
-        const rctx: ?*ReplacerContext = if (self.get_ctx()) |raw| @ptrCast(@alignCast(raw)) else null;
-        const orig_entry: ?*ReplacerOriginalEntry = if (attr.value == .array and rctx != null)
-            rctx.?.takeMatch(groups, attr.key)
+        const raw_ptr = ptr orelse return null;
+        const self: *AttrReplacerTrampoline = @ptrCast(@alignCast(raw_ptr));
+        const rctx: ?*const ReplacerContext = if (self.get_ctx()) |raw| blk: {
+            const candidate: *const ReplacerContext = @ptrCast(@alignCast(raw));
+            break :blk if (candidate.owner_trampoline == raw_ptr) candidate else null;
+        } else null;
+        const orig_entry: ?*const ReplacerOriginalEntry = if (attr.value == .array and attr.key.len > 0 and rctx != null)
+            rctx.?.findByKeyPtr(@intFromPtr(attr.key.ptr))
         else
             null;
 
