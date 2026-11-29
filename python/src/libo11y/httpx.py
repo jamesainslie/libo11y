@@ -6,7 +6,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Final
 
 import httpx
-from opentelemetry import trace
 
 from libo11y._internal.http_common import (
     ClientExchange,
@@ -16,6 +15,7 @@ from libo11y._internal.http_common import (
     protocol_version,
     sanitize_url_full,
     should_propagate,
+    strip_headers,
 )
 
 if TYPE_CHECKING:
@@ -59,7 +59,26 @@ class _Instrumentation:
     def admits(self, request: httpx.Request) -> bool:
         return self._filter is None or self._filter(request)
 
-    def begin(self, request: httpx.Request) -> ClientExchange:
+    def enforce_origin(self, request: httpx.Request) -> tuple[bool, bool]:
+        """Track the first hop's origin and strip propagated headers on cross-origin hops.
+
+        Runs before ``filter`` so even a filtered cross-origin redirect hop
+        cannot forward trace context or baggage copied by httpx from an earlier
+        hop. Returns ``(redirected, same_origin)``.
+        """
+        origin = _url_origin(request.url)
+        first_origin: object = request.extensions.get(_ORIGIN_EXTENSION)
+        if first_origin is None:
+            request.extensions[_ORIGIN_EXTENSION] = origin
+            return False, True
+        same_origin = first_origin == origin
+        if not same_origin:
+            strip_headers(self._instruments.resolve().propagator, request.headers)
+        return True, same_origin
+
+    def begin(
+        self, request: httpx.Request, *, redirected: bool, same_origin: bool
+    ) -> ClientExchange:
         """Start the client span and set the hop's trace context headers.
 
         The first hop of a request gets the trace context unless propagate_fn
@@ -76,12 +95,7 @@ class _Instrumentation:
             port=url.port,
             peer_service=self._peer_service,
         )
-        origin = _url_origin(url)
-        first_origin: object = request.extensions.get(_ORIGIN_EXTENSION)
-        redirected = first_origin is not None
-        if not redirected:
-            request.extensions[_ORIGIN_EXTENSION] = origin
-        if (not redirected or first_origin == origin) and should_propagate(self._propagate_fn, url):
+        if same_origin and should_propagate(self._propagate_fn, url):
             exchange.inject(request.headers)
         elif redirected:
             exchange.strip(request.headers)
@@ -118,15 +132,14 @@ class SyncTransport(httpx.BaseTransport):
         self._instrumentation = _Instrumentation(telemetry, filter, propagate_fn, peer_service)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        redirected, same_origin = self._instrumentation.enforce_origin(request)
         if not self._instrumentation.admits(request):
             return self._inner.handle_request(request)
-        exchange = self._instrumentation.begin(request)
-        with trace.use_span(exchange.span, record_exception=False, set_status_on_exception=False):
-            try:
-                response = self._inner.handle_request(request)
-            except Exception as exc:
-                exchange.finish(error=exc)
-                raise
+        exchange = self._instrumentation.begin(
+            request, redirected=redirected, same_origin=same_origin
+        )
+        with exchange.observe():
+            response = self._inner.handle_request(request)
             _finish(exchange, response)
             return response
 
@@ -153,15 +166,14 @@ class AsyncTransport(httpx.AsyncBaseTransport):
         self._instrumentation = _Instrumentation(telemetry, filter, propagate_fn, peer_service)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        redirected, same_origin = self._instrumentation.enforce_origin(request)
         if not self._instrumentation.admits(request):
             return await self._inner.handle_async_request(request)
-        exchange = self._instrumentation.begin(request)
-        with trace.use_span(exchange.span, record_exception=False, set_status_on_exception=False):
-            try:
-                response = await self._inner.handle_async_request(request)
-            except Exception as exc:
-                exchange.finish(error=exc)
-                raise
+        exchange = self._instrumentation.begin(
+            request, redirected=redirected, same_origin=same_origin
+        )
+        with exchange.observe():
+            response = await self._inner.handle_async_request(request)
             _finish(exchange, response)
             return response
 
