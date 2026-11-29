@@ -31,7 +31,6 @@ pub use sink::{MemoryMetricSink, MetricSink};
 
 use exemplar::ExemplarRegistry;
 use exporter::{ExemplarMetricExporter, RenamedStreams, stream_custom_name};
-use process::ProcessMetrics;
 use provider::{HistogramBucketRule, wildcard_match};
 use sink::{ConsoleMetricSink, temporality_preference};
 
@@ -204,7 +203,7 @@ fn otlp_metric_exporter(
     }
 }
 
-/// Everything needed to assemble the meter provider and process metrics.
+/// Everything needed to assemble the meter provider.
 pub(crate) struct MeterParts<'a> {
     pub(crate) resource: Resource,
     pub(crate) policy: Policy,
@@ -216,17 +215,16 @@ pub(crate) struct MeterParts<'a> {
     pub(crate) extra_sinks: Vec<Box<dyn PendingMetricExporter>>,
     pub(crate) failures: ExportFailures,
     pub(crate) disabled: bool,
-    pub(crate) runtime_metrics: bool,
 }
 
-/// Builds the classifying, exemplar-aware [`Libo11yMeterProvider`] and
-/// optional [`ProcessMetrics`].
+/// Builds the classifying, exemplar-aware [`Libo11yMeterProvider`].
 ///
-/// While the SDK is disabled no reader is registered and no runtime metrics
-/// are started, and any injected exporters or sinks are shut down immediately.
-pub(crate) fn build_meter_provider(
-    parts: MeterParts<'_>,
-) -> (Libo11yMeterProvider, ProcessMetrics) {
+/// While the SDK is disabled no reader is registered and any injected
+/// exporters or sinks are shut down immediately. Process runtime metrics are
+/// registered by the caller once the provider is stored inside an
+/// unwind-safe teardown guard, so a panicking user metric view cannot drop an
+/// unguarded provider inline.
+pub(crate) fn build_meter_provider(parts: MeterParts<'_>) -> Libo11yMeterProvider {
     let filter = ExemplarFilter::resolve(parts.exemplar_filter, parts.env);
     let registry = Arc::new(ExemplarRegistry::default());
 
@@ -325,20 +323,13 @@ pub(crate) fn build_meter_provider(
     }
 
     let sdk_provider = builder.build();
-    let provider = Libo11yMeterProvider::new(
+    Libo11yMeterProvider::new(
         sdk_provider,
         parts.policy,
         filter,
         registry,
         parts.histogram_rules,
-    );
-    let process_metrics = if parts.runtime_metrics && !parts.disabled {
-        process::register(&provider)
-    } else {
-        ProcessMetrics::default()
-    };
-
-    (provider, process_metrics)
+    )
 }
 
 #[cfg(test)]

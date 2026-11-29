@@ -2,10 +2,12 @@ package o11yrum
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -466,21 +468,18 @@ func TestAppMetricEmptyHistogramDeltas(t *testing.T) {
 	}
 }
 
-func TestAppMetricSetKeepsRacedMetrics(t *testing.T) {
-	// A metric that aggregated a point keeps its slot even when a racing
-	// request filled the last one, so it never freezes.
+func TestAppMetricSetEnforcesCap(t *testing.T) {
 	s := &appMetricSet{max: 1, known: map[string]map[appMetricID]bool{}}
 	a, b := appMetricID{"s", "a"}, appMetricID{"s", "b"}
-	if !s.room("svc", a) || !s.room("svc", b) {
-		t.Fatal("no room before either took the slot")
+	if !s.hasRoom("svc") || s.has("svc", a) {
+		t.Fatal("fresh service should have room and no known metrics")
 	}
 	s.add("svc", a)
-	s.add("svc", b)
-	if !s.room("svc", a) || !s.room("svc", b) {
-		t.Fatal("a raced metric lost its slot")
+	if !s.has("svc", a) {
+		t.Fatal("admitted metric not recorded")
 	}
-	if s.room("svc", appMetricID{"s", "c"}) {
-		t.Fatal("a new metric found room past the cap")
+	if s.hasRoom("svc") || s.has("svc", b) {
+		t.Fatal("new metric found room past the cap")
 	}
 }
 
@@ -623,5 +622,42 @@ func TestAppMetricAllowListBeforeAttributeCap(t *testing.T) {
 	v.metrics(md)
 	if got := attrs.AsRaw(); !maps.Equal(got, map[string]any{"shop.step": "pay"}) {
 		t.Fatalf("attributes %v", got)
+	}
+}
+
+func TestAppMetricLimitIsAtomicUnderConcurrency(t *testing.T) {
+	const limit = 2
+	const workers = 16
+	for range 5 {
+		p := NewMetricProducer()
+		r := newManualReader(t, p)
+		cfg, err := ParseConfig([]byte(fmt.Sprintf("aggregation: {max_metrics_per_app: %d}\n%s", limit, testConfig)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := NewHandler(WithConfig(cfg), WithMetricProducer(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range workers {
+			name := fmt.Sprintf("shop.concurrent_%d", i)
+			wg.Go(func() {
+				md, ms := appMetricsBatch()
+				addDeltaSum(ms, name, 1, nil)
+				<-start
+				_ = h.derive.appMetrics("shop-web", md)
+			})
+		}
+		close(start)
+		wg.Wait()
+		_ = h.Close()
+
+		got := flatten(collect(t, r))
+		if len(got) != limit {
+			t.Fatalf("registered %d metrics under concurrency, want exactly %d: %v", len(got), limit, got)
+		}
 	}
 }

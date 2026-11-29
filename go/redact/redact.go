@@ -170,7 +170,8 @@ const maxDepth = 32
 //
 // Non-struct values are walked the same way. Slices and arrays render as a
 // group keyed by index. Maps render as a group sorted by key text (ties
-// broken by the key's dynamic type name). Under a mask floor, when a key's
+// broken by the key's dynamic type name and then the rendered protected
+// value). Under a mask floor, when a key's
 // type may carry protection, or when two keys render the same text, map
 // entries instead render as a group keyed by sorted position, each holding
 // the protected key (masked, or REDACTED for a key whose type has tagged
@@ -430,22 +431,40 @@ func protectValue(v reflect.Value, floor protection, depth int) slog.Value {
 		positional := floor == mask
 		for it := v.MapRange(); it.Next(); {
 			entry := renderMapKey(it.Key())
-			entry.val = it.Value()
+			entry.value = protectValue(it.Value(), floor, depth+1)
 			positional = positional || entry.redacted
 			entries = append(entries, entry)
 		}
 		slices.SortStableFunc(entries, func(a, b mapEntry) int {
 			return cmp.Or(cmp.Compare(a.text, b.text), cmp.Compare(a.typeName, b.typeName))
 		})
+		// Break any remaining (text, typeName) ties (for example multiple
+		// REDACTED keys or multiple math.NaN() keys) deterministically by the
+		// rendered protected value so neither output nor PIIHash tokens depend
+		// on randomized map iteration order.
+		for i := 0; i < len(entries); {
+			j := i + 1
+			for j < len(entries) && entries[j].text == entries[i].text && entries[j].typeName == entries[i].typeName {
+				j++
+			}
+			if j > i+1 {
+				for k := i; k < j; k++ {
+					entries[k].valOrder = protectedOrderKey(entries[k].value)
+				}
+				slices.SortStableFunc(entries[i:j], func(a, b mapEntry) int {
+					return cmp.Compare(a.valOrder, b.valOrder)
+				})
+			}
+			i = j
+		}
 		for i := 1; i < len(entries) && !positional; i++ {
 			// Distinct keys with equal text (1 and int64(1)) would collide.
 			positional = entries[i].text == entries[i-1].text
 		}
 		attrs := make([]slog.Attr, 0, len(entries))
 		for pos, e := range entries {
-			value := protectValue(e.val, floor, depth+1)
 			if !positional {
-				attrs = append(attrs, slog.Attr{Key: e.text, Value: value})
+				attrs = append(attrs, slog.Attr{Key: e.text, Value: e.value})
 				continue
 			}
 			// Masked or redacted keys would collide, so entries are keyed by
@@ -456,7 +475,7 @@ func protectValue(v reflect.Value, floor protection, depth int) slog.Value {
 			}
 			attrs = append(attrs, slog.Group(strconv.Itoa(pos),
 				slog.String("key", key),
-				slog.Any("value", value)))
+				slog.Any("value", e.value)))
 		}
 		return slog.GroupValue(attrs...)
 
@@ -468,14 +487,24 @@ func protectValue(v reflect.Value, floor protection, depth int) slog.Value {
 	}
 }
 
-// mapEntry is a map key and value prepared for rendering: its text, the
-// dynamic type name used as a deterministic sort tiebreaker, whether the text
-// was redacted, and the entry's value from MapRange.
+// mapEntry is a map key and already-protected value prepared for rendering:
+// its rendered key text, the dynamic type name used as a sort tiebreaker,
+// whether the text was redacted, the protected value, and an optional
+// rendered value order key computed only when (text, typeName) tie.
 type mapEntry struct {
 	text     string
 	typeName string
 	redacted bool
-	val      reflect.Value
+	value    slog.Value
+	valOrder string
+}
+
+// protectedOrderKey renders an already-protected slog.Value using appendJSON
+// (preserving empty groups, matching MarshalJSON) so map entries that tie on
+// key text and type name sort identically across runs without consulting raw
+// secret fields.
+func protectedOrderKey(v slog.Value) string {
+	return string(appendJSON(nil, v))
 }
 
 // renderMapKey renders a map key safely. A key whose dynamic type may carry

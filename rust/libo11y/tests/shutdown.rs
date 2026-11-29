@@ -309,8 +309,13 @@ fn mid_exporter_failure_and_replacement_shut_down_injected_parts_once() {
 
 #[test]
 fn blocking_and_panicking_hooks_do_not_stall_or_abort_failed_build() {
+    const GATE_DELAY: Duration = Duration::from_secs(4);
+    const DISCARD_BOUND: Duration = Duration::from_secs(3);
+    const WAIT_BOUND: Duration = Duration::from_secs(2);
+
     let gate = Gate::default();
     let _release = Release(gate.clone());
+    gate.open_after(GATE_DELAY);
     let (metric_exp, extra_sink, log_exp) = (
         ShutdownCounter::default(),
         ShutdownCounter::default(),
@@ -331,13 +336,17 @@ fn blocking_and_panicking_hooks_do_not_stall_or_abort_failed_build() {
         .build()
         .expect_err("no service name");
     assert!(matches!(err, Error::NoServiceName), "{err}");
-    assert!(start.elapsed() < BOUND, "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < DISCARD_BOUND,
+        "build waited {:?}, expected < {DISCARD_BOUND:?}",
+        start.elapsed()
+    );
     for (name, counter) in [
-        ("metric exporter", &metric_exp),
-        ("extra metric sink", &extra_sink),
-        ("log exporter", &log_exp),
+        ("isolated failed build: metric exporter", &metric_exp),
+        ("isolated failed build: extra metric sink", &extra_sink),
+        ("isolated failed build: log exporter", &log_exp),
     ] {
-        assert_eq!(counter.count(), 1, "isolated failed build: {name}");
+        counter.wait_for(1, WAIT_BOUND, name);
     }
 
     // Replacing a panicking component does not panic or disturb the replacement.
@@ -360,5 +369,55 @@ fn blocking_and_panicking_hooks_do_not_stall_or_abort_failed_build() {
         panic!("simulated caller panic");
     }));
     assert!(unwound.is_err(), "caller panic propagates unchanged");
-    assert_eq!(sibling.count(), 1, "sibling shut down during unwind");
+    sibling.wait_for(1, WAIT_BOUND, "sibling shut down during unwind");
+}
+
+#[test]
+fn panicking_user_callbacks_during_build_do_not_abort_and_clean_up_siblings() {
+    const WAIT_BOUND: Duration = Duration::from_secs(2);
+
+    // 1. Panicking error_handler (triggered by invalid OTEL_SDK_DISABLED) runs
+    //    before providers are constructed, so panicking and healthy injected
+    //    components tear down cleanly without aborting.
+    let (metric_exp, log_exp) = (ShutdownCounter::default(), ShutdownCounter::default());
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = Sdk::builder()
+            .service_name("panic-handler")
+            .environment(Environment::Test)
+            .env_lookup(EnvLookup::from_pairs([("OTEL_SDK_DISABLED", "maybe")]))
+            .with_error_handler(|_| panic!("error handler panic"))
+            .with_span_processor(PanickingShutdown)
+            .with_metric_exporter(metric_exp.clone())
+            .with_log_exporter(log_exp.clone())
+            .build();
+    }));
+    assert!(unwound.is_err(), "error handler panic propagates");
+    metric_exp.wait_for(1, WAIT_BOUND, "panicking handler: metric exporter");
+    log_exp.wait_for(1, WAIT_BOUND, "panicking handler: log exporter");
+
+    // 2. Panicking metric view callback invoked during process-metric or
+    //    ViolationRecorder registration after the meter provider is built must
+    //    tear down the panicking meter provider and remaining exporters
+    //    without aborting.
+    for (label, disable_runtime) in [
+        ("with runtime metrics", false),
+        ("without runtime metrics", true),
+    ] {
+        let (span_exp, log_exp) = (ShutdownCounter::default(), ShutdownCounter::default());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut builder = hermetic("panic-view")
+                .with_view(|_| panic!("metric view panic"))
+                .with_metric_exporter(PanickingShutdown)
+                .with_span_processor(PanickingShutdown)
+                .with_span_exporter(span_exp.clone())
+                .with_log_exporter(log_exp.clone());
+            if disable_runtime {
+                builder = builder.without_runtime_metrics();
+            }
+            let _ = builder.build();
+        }));
+        assert!(unwound.is_err(), "{label}: metric view panic propagates");
+        span_exp.wait_for(1, WAIT_BOUND, label);
+        log_exp.wait_for(1, WAIT_BOUND, label);
+    }
 }

@@ -422,3 +422,63 @@ func TestNewHandlerClock(t *testing.T) {
 		t.Fatal("a second Close failed")
 	}
 }
+
+func TestForwardedServiceNamePreservedPastMaxValueLength(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`
+limits:
+  max_value_length: 12
+apps:
+  - service_name: checkout-frontend-web
+    origins: ["https://web.example"]
+  - service_name: checkout-frontend-ios
+    origins: ["https://ios.example"]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &recordingSink{}
+	h, err := NewHandler(WithConfig(cfg), WithSinks(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	if w := postLogs(t, h, "checkout-frontend-web", "https://web.example", "", "203.0.113.5:1000"); w.Code != 200 {
+		t.Fatalf("web logs status %d: %s", w.Code, w.Body.String())
+	}
+	if w := postLogs(t, h, "checkout-frontend-ios", "https://ios.example", "", "203.0.113.6:1000"); w.Code != 200 {
+		t.Fatalf("ios logs status %d: %s", w.Code, w.Body.String())
+	}
+	for _, tc := range []struct{ svc, origin, ip string }{
+		{"checkout-frontend-web", "https://web.example", "203.0.113.7:1000"},
+		{"checkout-frontend-ios", "https://ios.example", "203.0.113.8:1000"},
+	} {
+		td := sampleTraces()
+		td.ResourceSpans().At(0).Resource().Attributes().PutStr("service.name", tc.svc)
+		body, err := ptraceotlp.NewExportRequestFromTraces(td).MarshalJSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := send(h, http.MethodPost, "/_o11y/v1/traces", "application/json", tc.origin, tc.ip, body); w.Code != 200 {
+			t.Fatalf("%s traces status %d: %s", tc.svc, w.Code, w.Body.String())
+		}
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if len(sink.batches) != 4 {
+		t.Fatalf("got %d batches, want 4", len(sink.batches))
+	}
+	wantLogs := []string{"checkout-frontend-web", "checkout-frontend-ios"}
+	for i := range 2 {
+		v, ok := sink.batches[i].Logs.ResourceLogs().At(0).Resource().Attributes().Get("service.name")
+		if !ok || v.Str() != wantLogs[i] {
+			t.Errorf("log batch %d resource service.name = %q (ok=%v), want %q", i, v.Str(), ok, wantLogs[i])
+		}
+	}
+	for i := range 2 {
+		v, ok := sink.batches[i+2].Traces.ResourceSpans().At(0).Resource().Attributes().Get("service.name")
+		if !ok || v.Str() != wantLogs[i] {
+			t.Errorf("trace batch %d resource service.name = %q (ok=%v), want %q", i, v.Str(), ok, wantLogs[i])
+		}
+	}
+}

@@ -233,13 +233,13 @@ def _load_propagate_module(*, allow_env_bypass: bool = False) -> ModuleType:
     """
     try:
         return importlib.import_module("opentelemetry.propagate")
-    except ValueError as exc:
+    except Exception as exc:
         if not allow_env_bypass:
             raise UnknownPropagator(f"o11y: loading global propagator: {exc}") from exc
         with _PROPAGATE_IMPORT_LOCK:
             try:
                 return importlib.import_module("opentelemetry.propagate")
-            except ValueError:
+            except Exception:
                 pass
             # setup() already resolved its own propagator (for example via
             # env=HERMETIC or explicit propagators=). Bootstrap the upstream
@@ -263,15 +263,21 @@ def get_global_propagator() -> TextMapPropagator:
     """Return OpenTelemetry's global TextMapPropagator without raising on the request path.
 
     If ``opentelemetry.propagate`` has not been loaded yet and ambient
-    ``OTEL_PROPAGATORS`` contains an unknown entry, this reports the error once
-    through ``default_error_handler`` and falls back to OpenTelemetry's default
-    global propagator (or a no-op composite if loading still fails).
+    ``OTEL_PROPAGATORS`` names an unknown or broken propagator entry point,
+    this reports the error once through ``default_error_handler`` and falls
+    back to OpenTelemetry's default global propagator (or a no-op composite
+    if loading still fails).
     """
     try:
         mod = _load_propagate_module(allow_env_bypass=False)
         return cast(TextMapPropagator, mod.get_global_textmap())
-    except UnknownPropagator as exc:
-        _report_bad_global_propagator_once(exc)
+    except Exception as exc:
+        err = (
+            exc
+            if isinstance(exc, UnknownPropagator)
+            else UnknownPropagator(f"o11y: loading global propagator: {exc}")
+        )
+        _report_bad_global_propagator_once(err)
         try:
             mod = _load_propagate_module(allow_env_bypass=True)
             return cast(TextMapPropagator, mod.get_global_textmap())

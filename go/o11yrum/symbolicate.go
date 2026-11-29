@@ -470,14 +470,15 @@ type mapCache struct {
 	// nanoseconds, so a failing store logs once a minute.
 	lastLogged atomic.Int64
 
-	mu       sync.Mutex
-	lru      *list.List // of *cacheEntry, most recent first
-	entries  map[string]*list.Element
-	bytes    int64
-	missing  map[string]negativeEntry
-	negLRU   *list.List // of string keys, oldest last
-	loads    singleflight.Group
-	inFlight map[string]*flightState
+	mu        sync.Mutex
+	lru       *list.List // of *cacheEntry, most recent first
+	entries   map[string]*list.Element
+	bytes     int64
+	missing   map[string]negativeEntry
+	negLRU    *list.List // of string keys, oldest last
+	loads     singleflight.Group
+	inFlight  map[string]*flightState
+	onRelease func(key string) // test hook called after an active flight entry is removed
 }
 
 // flightState tracks per-key invalidation generations only while at least
@@ -613,10 +614,16 @@ func (c *mapCache) lookupOrBegin(ctx context.Context, key string) (*sourcemap.Ma
 
 func (c *mapCache) releaseFlight(key string, fs *flightState) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	fs.refs--
+	removed := false
 	if fs.refs == 0 && c.inFlight[key] == fs {
 		delete(c.inFlight, key)
+		removed = true
+	}
+	hook := c.onRelease
+	c.mu.Unlock()
+	if removed && hook != nil {
+		hook(key)
 	}
 }
 

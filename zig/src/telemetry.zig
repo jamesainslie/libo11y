@@ -3,6 +3,7 @@
 //! events, and concurrent shutdown.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const build_options = @import("build_options");
@@ -274,6 +275,11 @@ pub const Telemetry = struct {
     /// Set when the call that performed the shutdown has returned, after
     /// which nothing of its still uses the SDK.
     shutdown_returned: Io.Event = .unset,
+    /// Number of callers currently inside `shutdownBy`, so `deinit` waits for
+    /// waiting callers to finish reading `shutdown_report` before freeing `self`.
+    shutdown_callers: std.atomic.Value(u32) = .init(0),
+    test_waiter_woke: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
+    test_allow_waiter_read: if (builtin.is_test) ?*Io.Event else void = if (builtin.is_test) null else {},
     shutdown_report: ShutdownReport = .{},
     shutdown_tasks: [3]SignalTask = undefined,
     shutdown_tasks_started: bool = false,
@@ -281,21 +287,38 @@ pub const Telemetry = struct {
     dropped_task_started: bool = false,
 
     /// Shuts down the pipeline if not already shut down, waits for the elected
-    /// shutdown call, background shutdown tasks, and any in-flight global
-    /// `std.log` readers, then frees all owned memory.
+    /// shutdown call, any concurrent shutdown callers reading the report,
+    /// background shutdown tasks, and any in-flight global `std.log` readers,
+    /// then frees all owned memory.
     pub fn deinit(self: *Telemetry) void {
         if (!self.shutdown_started.load(.acquire)) {
             _ = self.shutdown(null);
         }
         // Always wait for the elected shutdown caller to return, even if
         // another caller won the election between the load above and
-        // `shutdown`, before reading task state or freeing owned memory.
+        // `shutdown`, and then drain any concurrent callers still reading
+        // `shutdown_report` before joining tasks or freeing owned memory.
         self.shutdown_returned.waitUncancelable(self.io);
+        self.waitShutdownCallers();
         self.joinShutdownTasks();
         if (self.global) {
             log_pipeline_mod.drainStdLogTarget(&self.log_pipeline);
         }
         self.destroyOwned();
+    }
+
+    fn waitShutdownCallers(self: *Telemetry) void {
+        const prev = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(prev);
+        var spins: u32 = 0;
+        while (self.shutdown_callers.load(.acquire) != 0) {
+            if (spins < 64) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else {
+                self.io.sleep(.fromMicroseconds(100), .awake) catch {};
+            }
+        }
     }
 
     /// Shuts down logs, metrics, and traces concurrently under one shared
@@ -368,6 +391,9 @@ pub const Telemetry = struct {
     /// Shuts down logs, metrics, and traces concurrently under `deadline`.
     /// See `shutdown` for what each caller receives.
     pub fn shutdownBy(self: *Telemetry, deadline: Deadline) ShutdownReport {
+        _ = self.shutdown_callers.fetchAdd(1, .acq_rel);
+        defer _ = self.shutdown_callers.fetchSub(1, .acq_rel);
+
         if (self.shutdown_started.swap(true, .acq_rel)) {
             // A finished shutdown wins over an expired deadline: the event
             // is checked before the clock.
@@ -378,6 +404,10 @@ pub const Telemetry = struct {
                 };
                 return .{ .logs = waiting, .metrics = waiting, .traces = waiting };
             };
+            if (builtin.is_test) {
+                if (self.test_waiter_woke) |ev| ev.set(self.io);
+                if (self.test_allow_waiter_read) |ev| ev.waitUncancelable(self.io);
+            }
             return self.shutdown_report;
         }
         defer self.shutdown_returned.set(self.io);
@@ -3169,4 +3199,88 @@ test "OTEL_RESOURCE_ATTRIBUTES keeps raw value on bad escape and reports malform
     // and missing '=' are reported as configuration warnings.
     try testing.expectEqualStrings("a%2Cb%zz", attribute.find(t.resource().attributes, "service.namespace").?.string);
     try testing.expectEqual(@as(usize, 2), cap.count);
+}
+
+test "deinit waits for a concurrent shutdown waiter to finish reading the report" {
+    const BlockingSpanProc = struct {
+        entered: Io.Event = .unset,
+        release: Io.Event = .unset,
+        io: Io,
+
+        fn onStart(_: *anyopaque, _: Context, _: *span_mod.SpanData) void {}
+        fn onEnd(_: *anyopaque, _: *const span_mod.SpanData) void {}
+        fn forceFlush(_: *anyopaque, _: Deadline) processor.ExportError!void {}
+        fn shutdown(ptr: *anyopaque, _: Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered.set(self.io);
+            self.release.waitUncancelable(self.io);
+            return error.ExportFailed;
+        }
+        const vtable: processor.SpanProcessor.VTable = .{
+            .onStart = onStart,
+            .onEnd = onEnd,
+            .forceFlush = forceFlush,
+            .shutdown = shutdown,
+        };
+    };
+
+    var proc: BlockingSpanProc = .{ .io = testing.io };
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "shutdown-waiter-svc",
+        .environment = "test",
+        .console_enabled = false,
+        .span_processor = .{ .ptr = &proc, .vtable = &BlockingSpanProc.vtable },
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+
+    var waiter_woke: Io.Event = .unset;
+    var allow_waiter_read: Io.Event = .unset;
+    t.test_waiter_woke = &waiter_woke;
+    t.test_allow_waiter_read = &allow_waiter_read;
+
+    var elected = try testing.io.concurrent(struct {
+        fn run(sdk: *Telemetry) ShutdownReport {
+            return sdk.shutdown(.fromSeconds(5));
+        }
+    }.run, .{t});
+
+    // Wait for elected shutdown to enter the blocking processor, then start a
+    // second concurrent shutdown caller that blocks on shutdown_done.
+    proc.entered.waitUncancelable(testing.io);
+    var waiter = try testing.io.concurrent(struct {
+        fn run(sdk: *Telemetry) ShutdownReport {
+            return sdk.shutdown(.fromSeconds(5));
+        }
+    }.run, .{t});
+
+    // Give the waiter a moment to enter shutdownBy, then let elected finish.
+    try testing.io.sleep(.fromMilliseconds(10), .awake);
+    proc.release.set(testing.io);
+
+    const elected_report = elected.await(testing.io);
+    try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), elected_report.traces);
+
+    // Wait until the concurrent waiter has woken from shutdown_done and is
+    // paused right before reading self.shutdown_report.
+    waiter_woke.waitUncancelable(testing.io);
+
+    var deinit_done: Io.Event = .unset;
+    var deinit_task = try testing.io.concurrent(struct {
+        fn run(sdk: *Telemetry, done: *Io.Event) void {
+            sdk.deinit();
+            done.set(testing.io);
+        }
+    }.run, .{ t, &deinit_done });
+
+    // deinit must not free self while the waiter has not yet read shutdown_report.
+    try testing.io.sleep(.fromMilliseconds(20), .awake);
+    try testing.expect(!deinit_done.isSet());
+
+    // Release the waiter so it reads shutdown_report and exits; deinit then completes.
+    allow_waiter_read.set(testing.io);
+    const waiter_report = waiter.await(testing.io);
+    try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), waiter_report.traces);
+    deinit_task.await(testing.io);
+    try testing.expect(deinit_done.isSet());
 }

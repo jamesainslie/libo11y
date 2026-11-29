@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "ab334462a71b66aed5c6df4a34378d46149a0a2ecd5eeb101815380daf8bc5de",
-      "bytes": 120345
+      "sha256": "a3009273f5761ce53940703b0cf642e61d42eea28d87b1aa95c1caf082ad1da1",
+      "bytes": 120491
     },
     {
       "path": "docs/RUM.md",
@@ -340,8 +340,8 @@
       "path": "go/o11ysql/README.md",
       "title": "o11ysql",
       "category": "readme",
-      "sha256": "1857da7d2cf6f7b2f1fbca899db1a38dd298db1d166ac65a081c58d09538c304",
-      "bytes": 1280
+      "sha256": "7f0784d4b8589bbb80bae21860f5f27d04b965c402cc08e16767db90879b33bb",
+      "bytes": 1547
     },
     {
       "path": "java/README.md",
@@ -361,15 +361,15 @@
       "path": "python/README.md",
       "title": "libo11y (Python)",
       "category": "readme",
-      "sha256": "73969a88678947f1e9d83615de2cab6ba17f448f7ff1a8f6ddc1149c6ebf42b2",
-      "bytes": 12809
+      "sha256": "ac58bc75bb29191ce9d3050c6aaeedb93ac9eea61a4fa5d7a12a79ba6678d791",
+      "bytes": 12976
     },
     {
       "path": "ruby/README.md",
       "title": "libo11y (Ruby)",
       "category": "readme",
-      "sha256": "c382127d589c2d1994a8c75088c91801b787373a227754f2f811d89bd41048c3",
-      "bytes": 14080
+      "sha256": "3828336a128cbbd931be89322f0cf1111944c845d4624cc5b9de22d2ea39bd40",
+      "bytes": 14498
     },
     {
       "path": "rust/README.md",

@@ -182,6 +182,12 @@ func TestSummarize(t *testing.T) {
 		{`DELETE FROM dst USING (VALUES (?)) AS s(id) WHERE dst.id = s.id`, "DELETE", "", sqltext.DialectStandard},
 		{`DELETE FROM dst USING (SELECT ?) AS s(id) WHERE dst.id = s.id`, "DELETE", "", sqltext.DialectStandard},
 		{`MERGE INTO t USING t ON t.id = t.id WHEN MATCHED AND EXISTS (SELECT ? FROM t a JOIN t b USING (id)) THEN DELETE`, "MERGE", "t", sqltext.DialectStandard},
+		{`DELETE t FROM t JOIN t AS t2 USING (id)`, "DELETE", "t", sqltext.DialectStandard},
+		{`DELETE FROM t USING t a JOIN t b USING (id) WHERE a.x = ?`, "DELETE", "t", sqltext.DialectStandard},
+		{`MERGE INTO t USING t a JOIN t b USING (id) ON t.id = a.id WHEN MATCHED THEN DELETE`, "MERGE", "t", sqltext.DialectStandard},
+		{`MERGE INTO dst USING ((VALUES (?))) AS s(id) ON dst.id = s.id WHEN MATCHED THEN DELETE`, "MERGE", "", sqltext.DialectStandard},
+		{`MERGE INTO dst USING (TABLE src) ON dst.id = src.id WHEN MATCHED THEN DELETE`, "MERGE", "", sqltext.DialectStandard},
+		{`DELETE FROM dst USING (TABLE src) WHERE dst.id = src.id`, "DELETE", "", sqltext.DialectStandard},
 		{`SELECT * FROM t1 USE INDEX (), t2`, "SELECT", "", sqltext.DialectMySQL},
 		{`DELETE FROM unnest USING unnest(?)`, "DELETE", "", sqltext.DialectStandard},
 	}

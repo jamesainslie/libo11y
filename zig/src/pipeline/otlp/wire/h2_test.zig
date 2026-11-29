@@ -283,7 +283,7 @@ test "foreign HEADERS and unsolicited CONTINUATION fail with ProtocolError and m
         defer testing.allocator.free(url);
         const ep = try http.Endpoint.parse(url);
         var failure: http.Failure = undefined;
-        var conn = try h2.Connection.open(testing.allocator, io, &ep, null, &failure);
+        var conn = try h2.Connection.open(testing.allocator, io, &ep, null, null, &failure);
         defer conn.close(testing.allocator, false);
 
         const req_hdrs = [_]hpack.Header{
@@ -356,7 +356,7 @@ test "early END_STREAM response during blocked upload resets half-open stream cl
     defer testing.allocator.free(url);
     const ep = try http.Endpoint.parse(url);
     var failure: http.Failure = undefined;
-    var conn = try h2.Connection.open(testing.allocator, io, &ep, null, &failure);
+    var conn = try h2.Connection.open(testing.allocator, io, &ep, null, null, &failure);
     defer conn.close(testing.allocator, true);
 
     const big_body = try testing.allocator.alloc(u8, 96 * 1024);

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -124,5 +125,77 @@ func TestCanonicalSlogInlineGroupsAreBounded(t *testing.T) {
 	}
 	if len(dagCanon) > 64<<10 {
 		t.Errorf("wide inline-group DAG canonical = %d bytes, want bounded size", len(dagCanon))
+	}
+}
+
+type countingLogValuer struct {
+	calls *atomic.Int64
+	value string
+}
+
+func (c countingLogValuer) LogValue() slog.Value {
+	c.calls.Add(1)
+	return slog.StringValue(c.value)
+}
+
+// TestCanonicalSlogWideSharedInlineGroupIsBounded pins that inlineGroups
+// bounds ordinary member visits and LogValuer resolutions during flattening,
+// so repeated references to one wide inline group cannot exceed the composite
+// walk budget.
+func TestCanonicalSlogWideSharedInlineGroupIsBounded(t *testing.T) {
+	var calls atomic.Int64
+	leaves := make([]any, 500)
+	for i := range leaves {
+		leaves[i] = slog.Any(fmt.Sprintf("k%d", i), countingLogValuer{calls: &calls, value: "v"})
+	}
+	wide := slog.Group("", leaves...)
+	refs := make([]slog.Attr, 10)
+	for i := range refs {
+		refs[i] = wide
+	}
+
+	got := canonicalSlog(slog.GroupValue(refs...))
+	if !strings.Contains(got, canonicalTruncated) {
+		t.Errorf("wide shared inline group canonical missing truncation marker")
+	}
+	if n := calls.Load(); n > compositeWalkBudget {
+		t.Errorf("inlineGroups resolved %d members, want <= %d", n, compositeWalkBudget)
+	}
+}
+
+type countingEmptyInlineGroupValuer struct {
+	calls *atomic.Int64
+}
+
+func (c countingEmptyInlineGroupValuer) LogValue() slog.Value {
+	c.calls.Add(1)
+	return slog.GroupValue()
+}
+
+// TestCanonicalSlogDepthBoundaryInlineGroupsAreBounded pins that inline groups
+// hitting maxCompositeDepth still spend budget, so a fan-out of empty-keyed
+// LogValuer groups at the depth boundary cannot exceed compositeWalkBudget.
+func TestCanonicalSlogDepthBoundaryInlineGroupsAreBounded(t *testing.T) {
+	var calls atomic.Int64
+	children := make([]any, 500)
+	for i := range children {
+		children[i] = slog.Any("", countingEmptyInlineGroupValuer{calls: &calls})
+	}
+	shared := slog.Group("", children...)
+	refs := make([]any, 500)
+	for i := range refs {
+		refs[i] = shared
+	}
+	// Wrap so shared sits right at depth == maxCompositeDepth - 1.
+	nested := slog.Group("", refs...)
+	for range maxCompositeDepth - 2 {
+		nested = slog.Group("", nested)
+	}
+	got := canonicalSlog(slog.GroupValue(nested))
+	if !strings.Contains(got, canonicalTruncated) {
+		t.Errorf("depth-boundary inline fan-out missing truncation marker")
+	}
+	if n := calls.Load(); n > compositeWalkBudget {
+		t.Errorf("depth-boundary inlineGroups resolved %d LogValuers, want <= %d", n, compositeWalkBudget)
 	}
 }

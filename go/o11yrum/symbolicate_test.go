@@ -648,7 +648,17 @@ func TestCacheCanceledCallerKeepsFlightFencedAndCleansUp(t *testing.T) {
 		started:  make(chan struct{}),
 		release:  make(chan struct{}),
 	}
+	var releaseOnce sync.Once
+	releaseStore := func() { releaseOnce.Do(func() { close(store.release) }) }
+	t.Cleanup(releaseStore)
+	released := make(chan struct{}, 1)
 	c := newMapCache(store, testSymCfg, 0, time.Now)
+	c.onRelease = func(string) {
+		select {
+		case released <- struct{}{}:
+		default:
+		}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
@@ -676,19 +686,17 @@ func TestCacheCanceledCallerKeepsFlightFencedAndCleansUp(t *testing.T) {
 
 	// Release the stale background load; the cached map must remain and the
 	// cleanup goroutine must remove the flight entry once the load completes.
-	close(store.release)
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		c.mu.Lock()
-		leftover := len(c.inFlight)
-		c.mu.Unlock()
-		if leftover == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("inFlight map retained %d entries after canceled background load finished", leftover)
-		}
-		time.Sleep(5 * time.Millisecond)
+	releaseStore()
+	select {
+	case <-released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inFlight map did not release entry after canceled background load finished")
+	}
+	c.mu.Lock()
+	leftover := len(c.inFlight)
+	c.mu.Unlock()
+	if leftover != 0 {
+		t.Fatalf("inFlight map retained %d entries after canceled background load finished", leftover)
 	}
 	if got, err, cached := c.lookup("k"); !cached || err != nil || got == nil {
 		t.Fatalf("after stale background load finished, lookup = (%v, %v, %v), want cached map", got, err, cached)

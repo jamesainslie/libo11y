@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -548,4 +550,143 @@ func (p *unresponsiveSpanProcessor) Shutdown(context.Context) error {
 	p.once.Do(func() { close(p.entered) })
 	<-p.release
 	return nil
+}
+
+type callbackCountingSpanProcessor struct {
+	onStart    atomic.Int32
+	onEnd      atomic.Int32
+	forceFlush atomic.Int32
+	shutdown   atomic.Int32
+	stopped    chan struct{}
+	once       sync.Once
+}
+
+func (p *callbackCountingSpanProcessor) OnStart(context.Context, sdktrace.ReadWriteSpan) {
+	p.onStart.Add(1)
+}
+
+func (p *callbackCountingSpanProcessor) OnEnd(sdktrace.ReadOnlySpan) {
+	p.onEnd.Add(1)
+}
+
+func (p *callbackCountingSpanProcessor) ForceFlush(context.Context) error {
+	p.forceFlush.Add(1)
+	return nil
+}
+
+func (p *callbackCountingSpanProcessor) Shutdown(context.Context) error {
+	p.shutdown.Add(1)
+	p.once.Do(func() { close(p.stopped) })
+	return nil
+}
+
+// Even when TracerProvider.Shutdown returns early on a pre-canceled context
+// without clearing its internal processor list, cached tracers and previously
+// started spans must not invoke OnStart, OnEnd, or ForceFlush on processors
+// after Shutdown has started.
+func TestShutdownStopsForwardingCallbacksAfterCanceledShutdown(t *testing.T) {
+	t.Parallel()
+	proc := &callbackCountingSpanProcessor{stopped: make(chan struct{})}
+	sdk, err := o11y.New(context.Background(),
+		o11y.WithServiceName("shutdown-no-callbacks"), o11y.WithEnvironment("test"),
+		o11y.WithoutOTELEnv(), o11y.WithoutRuntimeMetrics(), o11y.WithoutConsoleLog(),
+		o11y.WithSpanProcessor(proc))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tracer := sdk.TracerProvider().Tracer("cached")
+	_, beforeSpan := tracer.Start(context.Background(), "before")
+	if got := proc.onStart.Load(); got != 1 {
+		t.Fatalf("OnStart before shutdown = %d, want 1", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = sdk.Shutdown(ctx)
+
+	select {
+	case <-proc.stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processor Shutdown was never called after pre-canceled Shutdown")
+	}
+
+	// End the previously started span, start/end a new span on the cached
+	// tracer, and ForceFlush. None may reach the shut-down processor.
+	beforeSpan.End()
+	_, afterSpan := tracer.Start(context.Background(), "after")
+	afterSpan.End()
+	_ = sdk.ForceFlush(context.Background())
+
+	if got := proc.onStart.Load(); got != 1 {
+		t.Errorf("OnStart called after Shutdown: count = %d, want 1", got)
+	}
+	if got := proc.onEnd.Load(); got != 0 {
+		t.Errorf("OnEnd called after Shutdown: count = %d, want 0", got)
+	}
+	if got := proc.forceFlush.Load(); got != 0 {
+		t.Errorf("ForceFlush called after Shutdown: count = %d, want 0", got)
+	}
+}
+
+type callbackCountingLogExporter struct {
+	exports    atomic.Int32
+	forceFlush atomic.Int32
+	stopped    chan struct{}
+	once       sync.Once
+}
+
+func (e *callbackCountingLogExporter) Export(context.Context, []sdklog.Record) error {
+	e.exports.Add(1)
+	return nil
+}
+
+func (e *callbackCountingLogExporter) ForceFlush(context.Context) error {
+	e.forceFlush.Add(1)
+	return nil
+}
+
+func (e *callbackCountingLogExporter) Shutdown(context.Context) error {
+	e.once.Do(func() { close(e.stopped) })
+	return nil
+}
+
+// A cached LoggerProvider logger must not emit or flush through owned log
+// processors after a pre-canceled Shutdown.
+func TestShutdownStopsLogProcessorCallbacksAfterCanceledShutdown(t *testing.T) {
+	t.Parallel()
+	exp := &callbackCountingLogExporter{stopped: make(chan struct{})}
+	sdk, err := o11y.New(context.Background(),
+		o11y.WithServiceName("shutdown-no-log-callbacks"), o11y.WithEnvironment("test"),
+		o11y.WithoutOTELEnv(), o11y.WithoutRuntimeMetrics(), o11y.WithoutConsoleLog(),
+		o11y.WithLogExporter(exp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached := sdk.LoggerProvider().Logger("cached")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = sdk.Shutdown(ctx)
+
+	select {
+	case <-exp.stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("log exporter Shutdown was never called after pre-canceled Shutdown")
+	}
+
+	if cached.Enabled(context.Background(), log.EnabledParameters{}) {
+		t.Error("cached logger reported Enabled after Shutdown")
+	}
+	var rec log.Record
+	rec.SetBody(attribute.StringValue("after"))
+	cached.Emit(context.Background(), rec)
+	_ = sdk.ForceFlush(context.Background())
+
+	if got := exp.exports.Load(); got != 0 {
+		t.Errorf("log Export called after Shutdown: count = %d, want 0", got)
+	}
+	if got := exp.forceFlush.Load(); got != 0 {
+		t.Errorf("log ForceFlush called after Shutdown: count = %d, want 0", got)
+	}
 }

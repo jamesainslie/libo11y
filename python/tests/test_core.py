@@ -1126,3 +1126,55 @@ def test_invalid_otel_propagators_does_not_abort_telemetry_less_requests(
     finally:
         if saved_mod is not None:
             sys.modules["opentelemetry.propagate"] = saved_mod
+
+
+def test_broken_propagator_entry_point_does_not_abort_requests_or_hermetic_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    import httpx
+
+    from libo11y._internal import propagators
+    from libo11y.httpx import SyncTransport
+
+    real_import = importlib.import_module
+    calls = 0
+
+    def _flaky_import(name: str, package: str | None = None) -> Any:
+        nonlocal calls
+        if name == "opentelemetry.propagate":
+            otel_env: Any = real_import("opentelemetry.environment_variables")
+            if getattr(otel_env, "OTEL_PROPAGATORS", "") != "":
+                calls += 1
+                raise ModuleNotFoundError("No module named 'broken_propagator_pkg'")
+        return real_import(name, package)
+
+    saved_mod = sys.modules.pop("opentelemetry.propagate", None)
+    monkeypatch.setattr(propagators.importlib, "import_module", _flaky_import)
+    monkeypatch.setattr(propagators, "_bad_global_propagator_reported", False)
+    reported: list[Exception] = []
+    monkeypatch.setattr(propagators, "default_error_handler", reported.append)
+    try:
+        # 1. Telemetry-less middleware request succeeds and reports once.
+        mock = httpx.MockTransport(lambda _req: httpx.Response(200, text="ok"))
+        with httpx.Client(transport=SyncTransport(mock)) as client:
+            resp = client.get("http://example.test/broken-ep")
+        assert resp.status_code == 200
+        assert calls >= 1
+        assert len(reported) == 1
+        assert isinstance(reported[0], libo11y.UnknownPropagator)
+
+        # 2. Hermetic setup() also succeeds despite broken ambient propagator entry point.
+        sys.modules.pop("opentelemetry.propagate", None)
+        with libo11y.setup(
+            env=libo11y.HERMETIC,
+            service_name="broken-ep-svc",
+            environment="test",
+            console_enabled=False,
+            runtime_metrics=False,
+        ) as tel:
+            assert tel.propagator is not None
+    finally:
+        if saved_mod is not None:
+            sys.modules["opentelemetry.propagate"] = saved_mod

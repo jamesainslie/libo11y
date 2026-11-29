@@ -33,6 +33,20 @@ const DISCARD_WAIT: Duration = Duration::from_millis(500);
 /// neither stalls failed initialization nor prevents sibling components from
 /// being told to stop.
 pub(crate) fn discard_all(stops: Vec<Box<dyn FnOnce() + Send>>) {
+    discard_all_with(stops, DISCARD_WAIT, |task| {
+        std::thread::Builder::new()
+            .name("libo11y-discard".to_owned())
+            .spawn(task)
+            .map(|_| ())
+    });
+}
+
+/// Core implementation of [`discard_all`], parameterized over the wait bound
+/// and thread spawner so spawn failure can be tested deterministically.
+fn discard_all_with<S>(stops: Vec<Box<dyn FnOnce() + Send>>, wait: Duration, mut spawn: S)
+where
+    S: FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
     if stops.is_empty() {
         return;
     }
@@ -42,30 +56,30 @@ pub(crate) fn discard_all(stops: Vec<Box<dyn FnOnce() + Send>>) {
         let done = tx.clone();
         let slot = Arc::new(Mutex::new(Some(stop)));
         let worker_slot = Arc::clone(&slot);
-        let started = std::thread::Builder::new()
-            .name("libo11y-discard".to_owned())
-            .spawn(move || {
-                let _done = done;
-                if let Some(stop) = worker_slot
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                {
-                    let _ = catch_unwind(AssertUnwindSafe(stop));
-                }
-            });
-        match started {
-            Ok(_) => spawned = true,
-            Err(_) => {
-                if let Some(stop) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                    let _ = catch_unwind(AssertUnwindSafe(stop));
-                }
+        let task: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _done = done;
+            let stop = worker_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(stop) = stop {
+                let _ = catch_unwind(AssertUnwindSafe(stop));
             }
+        });
+        if spawn(task).is_ok() {
+            spawned = true;
+        } else {
+            // Keep the caller bounded and unwind-safe under thread-creation
+            // exhaustion: running or dropping the hook inline could block
+            // indefinitely or panic during an active unwind, and would
+            // delay spawning workers for the remaining sibling hooks.
+            let unrun = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            std::mem::forget(unrun);
         }
     }
     drop(tx);
     if spawned {
-        let _ = rx.recv_timeout(DISCARD_WAIT);
+        let _ = rx.recv_timeout(wait);
     }
 }
 
@@ -1437,5 +1451,81 @@ mod tests {
             assert_eq!(failure.error_type(), "timeout");
             assert_eq!(failure.to_string(), want);
         }
+    }
+
+    #[test]
+    fn discard_all_spawn_failure_stays_bounded_and_runs_siblings() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropProbe(Arc<AtomicUsize>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // When spawning the first (blocking) hook fails, discard_all_with must
+        // neither run/drop that hook inline nor skip spawning the healthy
+        // sibling hook.
+        let blocking_ran = Arc::new(AtomicUsize::new(0));
+        let blocking_dropped = Arc::new(AtomicUsize::new(0));
+        let sibling_ran = Arc::new(AtomicUsize::new(0));
+
+        let probe = DropProbe(Arc::clone(&blocking_dropped));
+        let blocking_flag = Arc::clone(&blocking_ran);
+        let sibling_flag = Arc::clone(&sibling_ran);
+        let mut attempt = 0usize;
+        let start = Instant::now();
+        discard_all_with(
+            vec![
+                Box::new(move || {
+                    let _probe = probe;
+                    blocking_flag.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_secs(30));
+                }),
+                Box::new(move || {
+                    sibling_flag.fetch_add(1, Ordering::SeqCst);
+                }),
+            ],
+            Duration::from_millis(500),
+            move |task| {
+                attempt += 1;
+                if attempt == 1 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "simulated thread limit",
+                    ))
+                } else {
+                    std::thread::Builder::new()
+                        .name("libo11y-discard-test".to_owned())
+                        .spawn(task)
+                        .map(|_| ())
+                }
+            },
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(blocking_ran.load(Ordering::SeqCst), 0);
+        assert_eq!(blocking_dropped.load(Ordering::SeqCst), 0);
+        assert_eq!(sibling_ran.load(Ordering::SeqCst), 1);
+
+        // When every spawn fails, discard_all_with returns immediately without
+        // invoking any hook inline.
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_clone = Arc::clone(&ran);
+        let start = Instant::now();
+        discard_all_with(
+            vec![Box::new(move || {
+                ran_clone.fetch_add(1, Ordering::SeqCst);
+            })],
+            Duration::from_millis(500),
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated thread limit",
+                ))
+            },
+        );
+        assert!(start.elapsed() < Duration::from_millis(250));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 }
