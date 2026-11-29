@@ -203,3 +203,88 @@ pub fn attr(attrs: &[opentelemetry::KeyValue], key: &str) -> Option<String> {
             other => other.to_string(),
         })
 }
+
+/// Counts `shutdown_with_timeout` calls on an injected span exporter, span
+/// processor, metric exporter, metric sink, or log exporter.
+#[derive(Debug, Clone, Default)]
+pub struct ShutdownCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ShutdownCounter {
+    pub fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn bump(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl SpanExporter for ShutdownCounter {
+    async fn export(&self, _: Vec<SpanData>) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        self.bump();
+        Ok(())
+    }
+}
+
+impl SpanProcessor for ShutdownCounter {
+    fn on_start(&self, _: &mut Span, _: &Context) {}
+
+    fn on_end(&self, _: SpanData) {}
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        self.bump();
+        Ok(())
+    }
+}
+
+impl PushMetricExporter for ShutdownCounter {
+    async fn export(&self, _: &ResourceMetrics) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        self.bump();
+        Ok(())
+    }
+
+    fn temporality(&self) -> opentelemetry_sdk::metrics::Temporality {
+        opentelemetry_sdk::metrics::Temporality::Cumulative
+    }
+}
+
+impl libo11y::MetricSink for ShutdownCounter {
+    async fn export(
+        &self,
+        _: opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest,
+    ) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        self.bump();
+        Ok(())
+    }
+}
+
+impl opentelemetry_sdk::logs::LogExporter for ShutdownCounter {
+    async fn export(&self, _: opentelemetry_sdk::logs::LogBatch<'_>) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        self.bump();
+        Ok(())
+    }
+}
