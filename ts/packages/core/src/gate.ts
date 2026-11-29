@@ -3,14 +3,39 @@
  * the log record processor wrapper the logger provider uses, and the check the meter and log
  * pipelines share.
  */
-import type { LogRecordProcessor } from "@opentelemetry/sdk-logs";
+import { ExportResultCode } from "@opentelemetry/core";
+import type { LogRecordExporter, LogRecordProcessor } from "@opentelemetry/sdk-logs";
 import {
   type ReadableSpan,
   type Sampler,
   SamplingDecision,
+  type SpanExporter,
   type SpanProcessor,
 } from "@opentelemetry/sdk-trace";
+import type { WatchedExporter } from "./export-watch.ts";
 import type { RecordingGate } from "./platform.ts";
+
+/** Discards buffered batches that reach the exporter while the gate is closed. */
+function gatedExporter<T>(inner: WatchedExporter<T>, gate: RecordingGate): Required<WatchedExporter<T>> {
+  return {
+    export(items, resultCallback) {
+      if (gate.recording()) inner.export(items, resultCallback);
+      else resultCallback({ code: ExportResultCode.SUCCESS });
+    },
+    forceFlush: async () => {
+      await inner.forceFlush?.();
+    },
+    shutdown: () => inner.shutdown(),
+  };
+}
+
+export function gatedSpanExporter(inner: SpanExporter, gate: RecordingGate): SpanExporter {
+  return gatedExporter(inner, gate);
+}
+
+export function gatedLogExporter(inner: LogRecordExporter, gate: RecordingGate): LogRecordExporter {
+  return gatedExporter(inner, gate);
+}
 
 /**
  * A sampler that returns NOT_RECORD while the gate is closed and asks inner otherwise. toString

@@ -130,3 +130,85 @@ test "db telemetry: query text truncated to 4096 bytes on UTF-8 boundary and inv
     const qt2 = findAttr(sp2.attributes.items, "db.query.text").?.string;
     try testing.expect(std.unicode.utf8ValidateSlice(qt2));
 }
+
+test "db telemetry: unsafe sanitization omits db.query.text but keeps operation and collection" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const pg = db.telemetry.Instrumenter.init(.{
+        .telemetry = rec.telemetry(),
+        .scope_name = "test/db",
+        .system = "postgresql",
+        .dialect = .standard,
+    });
+    const my = db.telemetry.Instrumenter.init(.{
+        .telemetry = rec.telemetry(),
+        .scope_name = "test/db",
+        .system = "mysql",
+        .dialect = .mysql,
+    });
+
+    var parent = rec.tracer("handler").start(.background, "handler", .{});
+    const pctx = o11y.Context.background.withSpan(&parent);
+    // A backslash before a quote in a plain PostgreSQL string is ambiguous
+    // under standard_conforming_strings, so the text must not be exported.
+    pg.beginQuery("SELECT 'prefix\\'private_marker'").finish(pctx, null, null);
+    pg.beginQuery("SELECT * FROM users WHERE name = 'C:\\' OR 1 = 1").finish(pctx, null, null);
+    // A MySQL versioned comment may run as SQL or be skipped by version.
+    my.beginQuery("UPDATE accounts SET a = 1 /*!50000 , b = 'private_marker' */").finish(pctx, null, null);
+    parent.end();
+
+    const sp1 = try rec.expectSpan("SELECT");
+    try testing.expectEqualStrings("SELECT", findAttr(sp1.attributes.items, "db.operation.name").?.string);
+    try testing.expectEqual(@as(?o11y.AttributeValue, null), findAttr(sp1.attributes.items, "db.query.text"));
+
+    const sp2 = try rec.expectSpan("SELECT users");
+    try testing.expectEqualStrings("SELECT", findAttr(sp2.attributes.items, "db.operation.name").?.string);
+    try testing.expectEqualStrings("users", findAttr(sp2.attributes.items, "db.collection.name").?.string);
+    try testing.expectEqual(@as(?o11y.AttributeValue, null), findAttr(sp2.attributes.items, "db.query.text"));
+
+    const sp3 = try rec.expectSpan("UPDATE accounts");
+    try testing.expectEqualStrings("UPDATE", findAttr(sp3.attributes.items, "db.operation.name").?.string);
+    try testing.expectEqualStrings("accounts", findAttr(sp3.attributes.items, "db.collection.name").?.string);
+    try testing.expectEqual(@as(?o11y.AttributeValue, null), findAttr(sp3.attributes.items, "db.query.text"));
+
+    for (rec.spans()) |sp| {
+        for (sp.attributes.items) |attr| {
+            if (attr.value == .string) {
+                try testing.expect(std.mem.indexOf(u8, attr.value.string, "private_marker") == null);
+            }
+        }
+    }
+}
+
+test "db telemetry: sqlite bracket table names the collection and aliased table lists name none" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const lite = db.telemetry.Instrumenter.init(.{
+        .telemetry = rec.telemetry(),
+        .scope_name = "test/db",
+        .system = "sqlite",
+        .dialect = .sqlite,
+    });
+    const pg = db.telemetry.Instrumenter.init(.{
+        .telemetry = rec.telemetry(),
+        .scope_name = "test/db",
+        .system = "postgresql",
+        .dialect = .standard,
+    });
+
+    var parent = rec.tracer("handler").start(.background, "handler", .{});
+    const pctx = o11y.Context.background.withSpan(&parent);
+    lite.beginQuery("SELECT * FROM [user items] WHERE id = 1").finish(pctx, null, null);
+    pg.beginQuery("SELECT a.id FROM users a, orders b").finish(pctx, null, null);
+    parent.end();
+
+    const sp1 = try rec.expectSpan("SELECT user items");
+    try testing.expectEqualStrings("user items", findAttr(sp1.attributes.items, "db.collection.name").?.string);
+    try testing.expectEqualStrings("SELECT * FROM [user items] WHERE id = ?", findAttr(sp1.attributes.items, "db.query.text").?.string);
+
+    const sp2 = try rec.expectSpan("SELECT");
+    try testing.expectEqual(@as(?o11y.AttributeValue, null), findAttr(sp2.attributes.items, "db.collection.name"));
+    try testing.expectEqualStrings("SELECT a.id FROM users a, orders b", findAttr(sp2.attributes.items, "db.query.text").?.string);
+}

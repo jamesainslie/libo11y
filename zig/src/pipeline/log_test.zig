@@ -663,5 +663,7 @@ test "SimpleLogProcessor forceFlush and shutdown respect deadlines during a slow
 
     blocking.unblock.set(io);
     emit_future.await(io);
-    try provider.shutdown(deadline.after(io, .fromSeconds(5)));
+    // The processor has shut down once, and that call timed out. A later
+    // call reports the same result, as every other processor does.
+    try testing.expectError(error.Timeout, provider.shutdown(deadline.after(io, .fromSeconds(5))));
 }

@@ -28,7 +28,7 @@ rec.logs(); // log records as the OTLP leg emitted them, already classified
 await rec.exemplars("http.server.request.duration");
 
 await rec.assertConforms(); // tier-0 identity, no secrets, event contracts
-rec.assertCorrelated(); // every log emitted inside a span carries its trace ID
+rec.assertCorrelated(); // every log emitted inside a span carries its trace and span IDs
 await rec.assertTriangle({ metric: "http.server.request.duration" });
 await rec.shutdown();
 ```
@@ -65,7 +65,7 @@ defaults:
 | `metricNames()`              | the names of every instrument with recorded data                                                                                                                                                                                  |
 | `exemplars(instrument)`      | the exemplars on the named instrument, across its data points                                                                                                                                                                     |
 | `assertConforms()`           | throws unless the tier-0 resource keys are present, no secret-classified attribute was counted or is visible in a log or span, and every registered event carries the attributes its contract requires. Call it before `shutdown` |
-| `assertCorrelated()`         | throws unless every log recorded inside a span carries that span's trace ID                                                                                                                                                       |
+| `assertCorrelated()`         | throws unless every log recorded inside a span carries that span's trace and span IDs                                                                                                                                             |
 | `assertTriangle({ metric })` | throws unless a span, a log with its trace and span IDs, and an exemplar on `metric` with the same trace ID were all recorded                                                                                                     |
 | `shutdown()`                 | shuts the telemetry down. What was recorded stays readable                                                                                                                                                                        |
 

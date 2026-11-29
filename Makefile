@@ -40,10 +40,11 @@ agents:
 	cd go/o11ymcp && go run ./cmd/agentgen -root ../..
 	cd go/o11ymcp && go generate ./internal/docs
 
-# CI gate: generated agent files and embedded docs corpus must match sources.
+# CI gate: generated agent files, embedded docs corpus, and eval policy tests must pass.
 agents-drift:
 	cd go/o11ymcp && go run ./cmd/agentgen -root ../.. -check
 	cd go/o11ymcp && go test -run '^TestCorpusMatchesRepoSources$$' -count=1 ./internal/docs
+	scripts/o11ymcp-eval-test.sh
 
 # Regenerate the ops pack's dashboards, rules and kustomization from
 # ops/internal/pack.
@@ -89,6 +90,7 @@ ts-install:
 
 ts-check: ts-install
 	cd ts && bun run lint && bun run typecheck && bun run build && bun run api:check && bun run test:bun && bun run test:node
+	node --test ts/packages/mcp/wrapper.test.mjs
 	cd ts && ./node_modules/.bin/tsc -p ../agents/examples/ts/tsconfig.json --noEmit && bun test ../agents/examples/ts/server.test.ts
 
 # The browser bundle size budgets in ts/size-budget.json: each entry and each

@@ -61,25 +61,40 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
     async flush(delivery: Delivery, keep?: (batch: OtlpBatch) => boolean) {
       if (closed) return 0;
       let sent = 0;
+      let q: PersistentQueue | undefined;
+      // Batches keep refused, as another session's that is not kept yet. Each stays leased while
+      // this flush claims, so it is not claimed again, and is released at the end for that
+      // session's own flush.
+      const skipped: string[] = [];
       try {
-        const q = await queue();
+        q = await queue();
         if (q === undefined) return 0;
         for (;;) {
           const entries = await q.claim(now(), CLAIM_BATCH, lease);
           if (entries.length === 0) return sent;
           for (const e of entries) {
             const batch: OtlpBatch = { signal: e.signal, body: e.body };
-            // The delivery keeps a retryable failure in its own retry queue, so the entry is done here.
-            if (keep === undefined || keep(batch)) {
-              await delivery.deliver(batch);
-              sent++;
+            if (keep !== undefined && !keep(batch)) {
+              skipped.push(e.id);
+              continue;
             }
+            // The delivery keeps a retryable failure in its own retry queue, so the entry is done here.
+            await delivery.deliver(batch);
+            sent++;
             await q.remove([e.id]);
           }
         }
       } catch (err) {
         diag.warn("o11y: rum: the retention flush failed", err);
         return sent;
+      } finally {
+        for (const id of skipped) {
+          try {
+            await q?.reschedule(id, now());
+          } catch (err) {
+            diag.warn("o11y: rum: releasing a retention batch failed", err);
+          }
+        }
       }
     },
     async discard(match) {

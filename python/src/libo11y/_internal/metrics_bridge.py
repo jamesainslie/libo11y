@@ -718,3 +718,12 @@ class GlobalMeterProvider(MeterProvider):
                 meter.bind(self._target)
                 self._meters[key] = meter
             return meter
+
+
+def is_global_meter_provider(provider: MeterProvider) -> bool:
+    """Report whether provider is libo11y's GlobalMeterProvider or OTel's initial proxy."""
+    from opentelemetry.metrics._internal import (
+        _ProxyMeterProvider,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    return isinstance(provider, (GlobalMeterProvider, _ProxyMeterProvider))

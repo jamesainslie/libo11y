@@ -135,7 +135,10 @@ pub const HttpReceiver = struct {
         }
 
         const address = try net.IpAddress.parse("127.0.0.1", 0);
-        r.listener = try address.listen(io, .{ .reuse_address = true });
+        // Port 0 asks the kernel for a free port, so address reuse has no
+        // purpose here. On macOS it also sets SO_REUSEPORT, which lets a
+        // second listener in another process share the port.
+        r.listener = try address.listen(io, .{});
         errdefer r.listener.deinit(io);
 
         r.accept_task = try io.concurrent(acceptLoop, .{r});

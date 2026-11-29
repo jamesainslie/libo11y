@@ -116,9 +116,10 @@ func WithServerTiming() Option {
 }
 
 // WithSpanNameFormatter replaces the default span name formatter. The
-// default names spans from the matched ServeMux pattern ("GET /users/{id}"),
-// or the normalized request method ("GET", or "HTTP" for unknown methods)
-// when no route matched. A nil format keeps the default.
+// default names spans from the normalized request method ("GET", or "HTTP"
+// for unknown methods) and the matched ServeMux route template
+// ("GET /users/{id}"), or the method alone when no route matched. A nil
+// format keeps the default.
 func WithSpanNameFormatter(format func(operation string, r *http.Request) string) Option {
 	return func(c *config) {
 		if format != nil {
@@ -364,8 +365,8 @@ func (c *config) transportOptions() []otelhttp.Option {
 	return opts
 }
 
-// defaultSpanName names spans "METHOD pattern" when a ServeMux route
-// pattern is available, and the normalized method alone otherwise, keeping
+// defaultSpanName names spans "METHOD route" when a ServeMux route
+// template is available, and the normalized method alone otherwise, keeping
 // cardinality bounded while staying human-readable. Methods outside the
 // semantic-convention set are named "HTTP", as otelhttp does, so arbitrary
 // request methods cannot mint new span names.
@@ -374,14 +375,8 @@ func defaultSpanName(_ string, r *http.Request) string {
 	if method == methodOther {
 		method = "HTTP" // semconv: unknown methods name the span "HTTP"
 	}
-	if r.Pattern != "" {
-		if strings.Contains(r.Pattern, " ") {
-			// Registered with a method. ServeMux accepts any method token
-			// there, so it may be nonstandard, but cardinality stays bounded
-			// by the registered patterns.
-			return r.Pattern
-		}
-		return method + " " + r.Pattern
+	if route := routeOf(r.Pattern); route != "" {
+		return method + " " + route
 	}
 	return method
 }

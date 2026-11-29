@@ -284,6 +284,58 @@ test "forceFlush reports a batch the exporter rejected, and only that flush" {
     try b.shutdown(deadline.after(io, .fromSeconds(5)));
 }
 
+test "an export that reports cancellation is a failed batch, and the worker keeps draining" {
+    // An exporter can return Canceled without the worker being canceled,
+    // for example when its own transport was interrupted.
+    const Sink = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        delivered: std.atomic.Value(usize) = .init(0),
+
+        fn exportFn(ptr: *anyopaque, items: []const u32, _: Deadline) processor.ExportError!void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (s.calls.fetchAdd(1, .monotonic) == 0) return error.Canceled;
+            _ = s.delivered.fetchAdd(items.len, .monotonic);
+        }
+        fn releaseFn(_: *anyopaque, _: u32) void {}
+    };
+    var s: Sink = .{};
+    const b = try B.create(testing.allocator, io, .{ .schedule_delay = .fromSeconds(60) }, .{ .ptr = &s, .exportFn = Sink.exportFn, .releaseFn = Sink.releaseFn }, .ignore, "test");
+    defer b.destroy();
+
+    b.enqueue(1);
+    try testing.expectError(error.ExportFailed, b.forceFlush(deadline.after(io, .fromSeconds(5))));
+
+    // The worker is still running: the next item is exported, not released
+    // unexported by a shutdown that reports success.
+    b.enqueue(2);
+    try b.shutdown(deadline.after(io, .fromSeconds(5)));
+    try testing.expectEqual(@as(usize, 1), s.delivered.load(.monotonic));
+}
+
+test "a later batch span processor shutdown returns the first call's result and shuts the exporter down once" {
+    const Exporter = struct {
+        shutdowns: usize = 0,
+        fn exporter(self: *@This()) processor.SpanExporter {
+            return .{ .ptr = self, .vtable = &.{ .exportSpans = exportSpans, .shutdown = shutdownFn } };
+        }
+        fn exportSpans(_: *anyopaque, _: []const *const @import("span.zig").SpanData, _: Deadline) processor.ExportError!void {}
+        fn shutdownFn(ptr: *anyopaque, _: Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.shutdowns += 1;
+            // Fails the first time only, so a second call that reached the
+            // exporter would see success.
+            if (self.shutdowns == 1) return error.ExportFailed;
+        }
+    };
+    var exp: Exporter = .{};
+    const bsp = try batch.BatchSpanProcessor.create(testing.allocator, io, exp.exporter(), .{ .config = .{ .schedule_delay = .fromSeconds(60) } });
+    defer bsp.destroy();
+    const proc = bsp.processor();
+    try testing.expectError(error.ExportFailed, proc.shutdown(deadline.after(io, .fromSeconds(5))));
+    try testing.expectError(error.ExportFailed, proc.shutdown(deadline.after(io, .fromSeconds(5))));
+    try testing.expectEqual(@as(usize, 1), exp.shutdowns);
+}
+
 test "the batch span processor exports sampled spans and shuts its exporter down" {
     var mem: InMemoryExporter = .init(testing.allocator, io);
     defer mem.deinit();

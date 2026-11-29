@@ -6,7 +6,6 @@
 
 import { AppLifecycle } from '@libo11y/react-native/internal';
 import type { ConfigCacheStorage } from '@libo11y/rum/core';
-import type { ConsentController } from '@libo11y/web/portable';
 import type { KeyValueStorage } from '@libo11y/react-native';
 import { ReactNativeDeps } from '@libo11y/react-native/internal';
 import type { ReactNativeSetupOptions } from '@libo11y/react-native';
@@ -63,7 +62,6 @@ export function reactNativeBinding(deps: ReactNativeDeps, o: ReactNativeBindingO
 export interface ReactNativeBindingOptions {
     readonly fetch?: typeof globalThis.fetch;
     readonly install: boolean;
-    readonly onConsent?: (controller: ConsentController) => void;
 }
 
 // @public

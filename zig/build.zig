@@ -343,6 +343,10 @@ pub fn build(b: *std.Build) !void {
     )) |dir| b.graph.cwdRelativePath(dir) else b.path("../conformance");
     const conformance = b.addOptions();
     conformance.addOptionPathDirectory("dir", conformance_dir);
+    // The suite applies `-Dtest-filter` itself. The compiler's filter below
+    // is taken by keeping the files it imports out of this binary, and a
+    // second one there would add to it, not narrow it.
+    conformance.addOption([]const []const u8, "filters", test_filters);
     const conformance_tests = b.addTest(.{
         // Only the suite itself. The unit tests of the files it imports run
         // in the o11y module's tests.

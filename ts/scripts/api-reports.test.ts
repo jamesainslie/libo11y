@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
+import { INDEPENDENT_PACKAGES } from "./release.ts";
 
 // The entry points for libo11y packages only. They carry no compatibility promise, so a report of a
 // public entry point must not depend on one.
@@ -16,7 +17,12 @@ interface Package {
 function packages(): Package[] {
   const packagesDir = join(import.meta.dirname, "..", "packages");
   return readdirSync(packagesDir, { withFileTypes: true })
-    .filter((e) => e.isDirectory() && existsSync(join(packagesDir, e.name, "package.json")))
+    .filter(
+      (e) =>
+        e.isDirectory() &&
+        !INDEPENDENT_PACKAGES.has(e.name) &&
+        existsSync(join(packagesDir, e.name, "package.json")),
+    )
     .map((e) => {
       const dir = join(packagesDir, e.name);
       const json = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as {

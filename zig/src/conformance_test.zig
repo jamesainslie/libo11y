@@ -44,7 +44,23 @@ fn listCases(arena: std.mem.Allocator, dir: Io.Dir, suffix: []const u8) ![]const
     return names.items;
 }
 
+/// Skips the calling test unless `-Dtest-filter` is absent or one of its
+/// values is part of the test's full name, as the compiler's own filter
+/// matches. The build cannot pass the filter to the compiler for this
+/// suite, because that filter already keeps imported files' tests out.
+fn selected(src: std.builtin.SourceLocation) error{SkipZigTest}!void {
+    const filters: []const []const u8 = @import("conformance").filters;
+    if (filters.len == 0) return;
+    var name_buf: [256]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "conformance_test.{s}", .{src.fn_name}) catch return;
+    for (filters) |filter| {
+        if (std.mem.indexOf(u8, name, filter) != null) return;
+    }
+    return error.SkipZigTest;
+}
+
 test "every application registry case" {
+    try selected(@src());
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -71,6 +87,7 @@ test "every application registry case" {
 }
 
 test "every .want file has its .yaml case" {
+    try selected(@src());
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -91,6 +108,7 @@ fn readVectors(arena: std.mem.Allocator, name: []const u8) ![]u8 {
 }
 
 test "the service.instance.id vectors" {
+    try selected(@src());
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -117,6 +135,7 @@ test "the service.instance.id vectors" {
 }
 
 test "the endpoint sanitizing vectors" {
+    try selected(@src());
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -183,6 +202,7 @@ fn vectorValue(arena: std.mem.Allocator, kind: []const u8, v: std.json.Value) !p
 }
 
 test "the PII token vectors" {
+    try selected(@src());
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

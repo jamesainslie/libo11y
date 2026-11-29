@@ -63,6 +63,14 @@ test("snapshot is a copy", () => {
   assert.deepEqual(record.snapshot(), { a: 1 });
 });
 
+test("max ignores NaN for both new and existing attributes", () => {
+  const { record } = startRecord(ROOT_CONTEXT);
+  record.max("unset", Number.NaN);
+  record.max("finite", 3);
+  record.max("finite", Number.NaN);
+  assert.deepEqual(record.snapshot(), { finite: 3 });
+});
+
 test("emitEvent sends the snapshot plus extra attributes, which win", () => {
   const { record } = startRecord(ROOT_CONTEXT);
   record.set({ a: 1, b: 2 });

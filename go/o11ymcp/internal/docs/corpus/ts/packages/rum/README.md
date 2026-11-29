@@ -72,7 +72,9 @@ given, pass `consent: { initial: "granted" }`.
 
 With `OTEL_SDK_DISABLED=true` in `env` (outside hermetic mode) RUM starts
 no session, collector, remote configuration or bootstrap replay, even
-after a grant.
+after a grant. A denied start and `telemetry.consent.revoke()` still
+remove previously stored RUM data, while a pending start touches none of
+it.
 
 ## Sessions
 
