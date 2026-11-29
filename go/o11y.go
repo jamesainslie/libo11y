@@ -78,9 +78,14 @@ import (
 // scopeName identifies telemetry emitted by this library itself.
 const scopeName = "github.com/libo11y/libo11y/go"
 
-// defaultShutdownTimeout bounds Shutdown and ForceFlush when the caller's
-// context carries no deadline of its own.
+// defaultShutdownTimeout bounds Shutdown, ForceFlush, and failed
+// initialization cleanup when the caller's context carries no deadline of its
+// own.
 const defaultShutdownTimeout = 5 * time.Second
+
+// cleanupTimeout is the default wait cap for stopAllBounded when the caller's
+// context has no deadline. Overridden only in internal tests.
+var cleanupTimeout = defaultShutdownTimeout
 
 // SDK is an initialized telemetry pipeline: tracer, meter, and logger
 // providers sharing one resource and one propagator. Build one with [New]
@@ -275,9 +280,10 @@ func newSDK(ctx context.Context, s *settings) (_ *SDK, err error) {
 // (including one from [WithSpanProcessor]), the meter provider, and any
 // unowned injected parts. Fields not yet built are skipped.
 //
-// What is guaranteed: abandon bounds its wait by ctx.Done(), so a part that
-// ignores cancellation cannot hold New or Setup past the caller's deadline,
-// and every processor, reader, and exporter has been told to stop.
+// What is guaranteed: abandon bounds its wait by ctx (or defaultShutdownTimeout
+// when ctx has no deadline), so a part that ignores cancellation cannot hold
+// New or Setup indefinitely, and every processor, reader, and exporter has been
+// told to stop.
 //
 // Each call runs user code (an injected processor, reader, or exporter),
 // so a panic from one is recovered and discarded: abandon may run while a
@@ -306,7 +312,8 @@ func (s *SDK) abandon(ctx context.Context) {
 
 // stopAllBounded runs every stop concurrently with an already-expired context,
 // calls onDone (when non-nil) once all have returned, and waits at most until
-// ctx ends so an unresponsive part cannot hang failed initialization.
+// ctx ends (or cleanupTimeout when ctx has no deadline) so an unresponsive
+// part cannot hang failed initialization or shutdown cleanup.
 func stopAllBounded(ctx context.Context, stops []func(context.Context) error, onDone func()) {
 	if len(stops) == 0 {
 		if onDone != nil {
@@ -314,6 +321,8 @@ func stopAllBounded(ctx context.Context, stops []func(context.Context) error, on
 		}
 		return
 	}
+	waitCtx, waitCancel := ensureDeadlineWith(ctx, cleanupTimeout)
+	defer waitCancel()
 	stopCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), time.Unix(0, 0))
 	done := make(chan struct{})
 	go func() {
@@ -332,7 +341,7 @@ func stopAllBounded(ctx context.Context, stops []func(context.Context) error, on
 	}()
 	select {
 	case <-done:
-	case <-ctx.Done():
+	case <-waitCtx.Done():
 	}
 }
 
@@ -957,8 +966,12 @@ func (s *SDK) ForceFlush(ctx context.Context) error {
 }
 
 func ensureDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	return ensureDeadlineWith(ctx, defaultShutdownTimeout)
+}
+
+func ensureDeadlineWith(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if _, ok := ctx.Deadline(); ok {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, defaultShutdownTimeout)
+	return context.WithTimeout(ctx, timeout)
 }
