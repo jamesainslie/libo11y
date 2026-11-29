@@ -410,6 +410,7 @@ pub fn summarize(sanitized: &str, dialect: Dialect) -> Summary {
 
     let mut collection = String::new();
     let mut subquery: Vec<bool> = Vec::new();
+    let mut seen_join = false;
     let mut k = 0;
     while k + 1 < toks.len() {
         match toks[k] {
@@ -431,9 +432,20 @@ pub fn summarize(sanitized: &str, dialect: Dialect) -> Summary {
             continue;
         }
         let keyword = toks[k].to_ascii_uppercase();
-        if !names_table(&operation, &keyword, &toks, k, !subquery.is_empty()) {
+        if !names_table(
+            &operation,
+            &keyword,
+            &toks,
+            k,
+            !subquery.is_empty(),
+            seen_join,
+            sqlite,
+        ) {
             k += 1;
             continue;
+        }
+        if keyword == "JOIN" && subquery.is_empty() {
+            seen_join = true;
         }
         let mut j = k + 1;
         if keyword == "TABLE" {
@@ -760,7 +772,15 @@ fn is_table_modifier(tok: &str) -> bool {
         || tok.eq_ignore_ascii_case("IGNORE")
 }
 
-fn names_table(operation: &str, keyword: &str, toks: &[&str], k: usize, in_subquery: bool) -> bool {
+fn names_table(
+    operation: &str,
+    keyword: &str,
+    toks: &[&str],
+    k: usize,
+    in_subquery: bool,
+    seen_join: bool,
+    sqlite: bool,
+) -> bool {
     let prev = if k > 0 {
         toks[k - 1].to_ascii_uppercase()
     } else {
@@ -775,23 +795,42 @@ fn names_table(operation: &str, keyword: &str, toks: &[&str], k: usize, in_subqu
                 return false;
             }
             if toks.get(k + 1) == Some(&"(") {
-                // Distinguish JOIN ... USING (col, ...) from derived sources
-                // such as MERGE/DELETE ... USING (VALUES|SELECT|WITH|TABLE ...).
-                let mut p = k + 1;
-                while p < toks.len() && toks[p] == "(" {
-                    p += 1;
-                }
-                let Some(next) = toks.get(p) else {
-                    return true; // fail closed on a truncated USING (
-                };
-                return next.eq_ignore_ascii_case("SELECT")
-                    || next.eq_ignore_ascii_case("WITH")
-                    || next.eq_ignore_ascii_case("VALUES")
-                    || next.eq_ignore_ascii_case("TABLE");
+                // A top-level USING (...) in DELETE or MERGE can only be a
+                // JOIN ... USING (col, ...) column list after a top-level JOIN
+                // and when the parenthesized group is a closed flat identifier
+                // list. Any other parenthesized USING source (parenthesized
+                // table, parenthesized join, VALUES, SELECT, WITH, TABLE, or
+                // truncated group) names a table source so summarize fails closed.
+                return !seen_join || !is_flat_column_list(toks, k + 1, sqlite);
             }
             true
         }
         _ => false,
+    }
+}
+
+/// Reports whether `toks[open_idx..]` starts with a closed, non-empty flat
+/// identifier list of the form `"(" name ("," name)* ")"`.
+fn is_flat_column_list(toks: &[&str], open_idx: usize, sqlite: bool) -> bool {
+    if toks.get(open_idx) != Some(&"(") {
+        return false;
+    }
+    let mut i = open_idx + 1;
+    loop {
+        if i >= toks.len() || !is_name(toks[i], sqlite) {
+            return false;
+        }
+        i += 1;
+        if i >= toks.len() {
+            return false;
+        }
+        if toks[i] == ")" {
+            return true;
+        }
+        if toks[i] != "," {
+            return false;
+        }
+        i += 1;
     }
 }
 
@@ -2432,6 +2471,90 @@ mod tests {
     }
 
     #[test]
+    fn summarize_parenthesized_using_and_keyword_join_columns() {
+        assert_summarize_cases(&[
+            (
+                "DELETE FROM t USING (a JOIN b ON a.id = b.id) WHERE t.id = a.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO t USING (a JOIN b ON a.id = b.id) ON t.id = a.id WHEN MATCHED THEN DELETE",
+                "MERGE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t USING ((a JOIN b ON a.id = b.id)) WHERE t.id = a.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t USING (a CROSS JOIN b) WHERE t.id = a.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t USING (a) WHERE t.id = a.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO t USING (a) ON t.id = a.id WHEN MATCHED THEN DELETE",
+                "MERGE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t USING (a, b) WHERE t.id = a.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b ON a.id = b.id) USING (a)",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)",
+                "DELETE",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t USING t AS a JOIN t AS b USING (values) WHERE t.values = a.values",
+                "DELETE",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO t USING t AS a JOIN t AS b USING (values) ON t.values = a.values WHEN MATCHED THEN DELETE",
+                "MERGE",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE t FROM t JOIN t AS b USING (VALUES (?))",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE t FROM t JOIN t USING (id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+        ]);
+    }
+
+    #[test]
     fn sqlite_sanitized_quoted_alias_with_index_hint() {
         let queries = [
             r#"SELECT * FROM users AS "u" INDEXED BY users_id, orders AS o"#,
@@ -2457,6 +2580,7 @@ mod tests {
             (
                 format!("SELECT{}", " FROM t FORCE INDEX ( SELECT".repeat(20_000)),
                 Dialect::Mysql,
+                "SELECT",
             ),
             (
                 format!(
@@ -2464,9 +2588,15 @@ mod tests {
                     " FROM t TABLESAMPLE SYSTEM ( SELECT".repeat(20_000)
                 ),
                 Dialect::Postgres,
+                "SELECT",
+            ),
+            (
+                format!("DELETE t FROM t JOIN t USING ({}", "id, ".repeat(50_000)),
+                Dialect::Postgres,
+                "DELETE",
             ),
         ];
-        for (query, dialect) in cases {
+        for (query, dialect, want_op) in cases {
             let start = std::time::Instant::now();
             let summary = summarize(&query, dialect);
             assert!(
@@ -2474,7 +2604,7 @@ mod tests {
                 "summarize took {:?}",
                 start.elapsed()
             );
-            assert_eq!(summary.operation, "SELECT");
+            assert_eq!(summary.operation, want_op);
             assert_eq!(summary.collection, "");
         }
     }
