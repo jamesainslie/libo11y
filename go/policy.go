@@ -270,7 +270,8 @@ func groupNode(v slog.Value, depth int, w *compositeWalk) any {
 	if depth > maxCompositeDepth || !w.spend() {
 		return canonicalTruncated
 	}
-	members, truncated := inlineGroups(v.Group(), depth, w)
+	seen := 0
+	members, truncated := inlineGroups(v.Group(), depth, w, &seen)
 	slices.SortStableFunc(members, func(a, b slog.Attr) int { return strings.Compare(a.Key, b.Key) })
 	obj := make(map[string]any, len(members))
 	for _, m := range members {
@@ -295,26 +296,36 @@ func groupNode(v slog.Value, depth int, w *compositeWalk) any {
 
 // inlineGroups returns members with every value resolved and the members of
 // each empty-keyed group in place of that group, bounded by maxCompositeDepth
-// and w's node budget so nested or recursive inline groups cannot overflow the
-// stack.
-func inlineGroups(members []slog.Attr, depth int, w *compositeWalk) ([]slog.Attr, bool) {
-	out := make([]slog.Attr, 0, len(members))
+// and w's remaining node budget (with seen counting ordinary members against
+// w.budget so repeated references to wide or depth-truncated inline groups
+// cannot exceed the composite walk budget during flattening).
+func inlineGroups(members []slog.Attr, depth int, w *compositeWalk, seen *int) ([]slog.Attr, bool) {
+	rem := max(w.budget-*seen, 0)
+	out := make([]slog.Attr, 0, min(len(members), rem))
 	truncated := false
 	for _, m := range members {
-		m.Value = m.Value.Resolve()
-		if m.Key == "" && m.Value.Kind() == slog.KindGroup {
-			if depth+1 > maxCompositeDepth {
-				truncated = true
+		if *seen >= w.budget {
+			return out, true
+		}
+		if m.Key == "" {
+			m.Value = m.Value.Resolve()
+			if m.Value.Kind() == slog.KindGroup {
+				if !w.spend() {
+					return out, true
+				}
+				if depth+1 > maxCompositeDepth {
+					truncated = true
+					continue
+				}
+				nested, nestedTrunc := inlineGroups(m.Value.Group(), depth+1, w, seen)
+				out = append(out, nested...)
+				truncated = truncated || nestedTrunc
 				continue
 			}
-			if !w.spend() {
-				return out, true
-			}
-			nested, nestedTrunc := inlineGroups(m.Value.Group(), depth+1, w)
-			out = append(out, nested...)
-			truncated = truncated || nestedTrunc
-			continue
+		} else {
+			m.Value = m.Value.Resolve()
 		}
+		*seen++
 		out = append(out, m)
 	}
 	return out, truncated
@@ -322,6 +333,14 @@ func inlineGroups(members []slog.Attr, depth int, w *compositeWalk) ([]slog.Attr
 
 // canonicalAny renders an arbitrary slog payload in the canonical form.
 func canonicalAny(x any) string { return renderCanonical(anyNode(x, 0, newCompositeWalk())) }
+
+// canonicalOrderKey returns a deterministic JSON encoding of x's canonical
+// node under budget for breaking ties between colliding rendered map keys.
+func canonicalOrderKey(x any, budget int) string {
+	w := compositeWalk{budget: max(budget, 1)}
+	raw, _ := json.Marshal(anyNode(x, 0, &w))
+	return string(raw)
+}
 
 // A canonical node is a string (a scalar's canonical text), a []any (an
 // array of nodes), or a map[string]any (an object of nodes). Composite

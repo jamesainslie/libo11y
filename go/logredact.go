@@ -317,28 +317,103 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 		}
 		slices.SortFunc(members, func(a, b member) int { return strings.Compare(a.key, b.key) })
 		kept := make(map[string]any, len(members))
-		for _, m := range members {
-			if !w.spend() {
-				changed = true // the budget is spent: drop the remaining members
+		for i := 0; i < len(members); {
+			j := i + 1
+			for j < len(members) && members[j].key == members[i].key {
+				j++
+			}
+			key := members[i].key
+			class := c.policy.lookup(attribute.Key(effectiveKey(path, key)))
+			if j == i+1 {
+				if !w.spend() {
+					changed = true // the budget is spent: drop the remaining members
+					break
+				}
+				m := members[i]
+				if c.policy.actionFor(class) != actionKeep {
+					changed = true
+					if c.policy.decideClass(spec.SignalLogs, class) == actionRewrite {
+						kept[key] = c.policy.token(canonicalAny(m.value))
+					}
+					i = j
+					continue
+				}
+				childPath := append(slices.Clone(path), key)
+				if mv, mk, mc, mok := c.classifyComposite(childPath, m.value, 0, w); mok {
+					changed = changed || mc
+					if mk {
+						kept[key] = mv
+					}
+					i = j
+					continue
+				}
+				kept[key] = m.value
+				i = j
+				continue
+			}
+			// Colliding rendered keys (such as multiple math.NaN() keys or
+			// int(1) and int64(1)) are rebuilt deterministically so every
+			// sink and run keeps the same surviving member.
+			changed = true
+			count := j - i
+			if w.budget < count {
+				w.budget = -1
 				break
 			}
-			class := c.policy.lookup(attribute.Key(effectiveKey(path, m.key)))
+			w.budget -= count
+			orderBudget := max(compositeWalkBudget/count, 1)
 			if c.policy.actionFor(class) != actionKeep {
-				changed = true
 				if c.policy.decideClass(spec.SignalLogs, class) == actionRewrite {
-					kept[m.key] = c.policy.token(canonicalAny(m.value))
+					var (
+						bestVal   any
+						bestOrder string
+						bestType  string
+					)
+					for k := i; k < j; k++ {
+						mv := members[k].value
+						order := canonicalOrderKey(mv, orderBudget)
+						typ := fmt.Sprintf("%T", mv)
+						if k == i || order < bestOrder || (order == bestOrder && typ < bestType) {
+							bestVal, bestOrder, bestType = mv, order, typ
+						}
+					}
+					kept[key] = c.policy.token(canonicalAny(bestVal))
 				}
+				i = j
 				continue
 			}
-			childPath := append(slices.Clone(path), m.key)
-			if mv, mk, mc, mok := c.classifyComposite(childPath, m.value, 0, w); mok {
-				changed = changed || mc
-				if mk {
-					kept[m.key] = mv
+			perCand := max(w.budget/count, 0)
+			basePath := w.onPath[:len(w.onPath):len(w.onPath)]
+			childPath := append(slices.Clone(path), key)
+			var (
+				hasWinner   bool
+				winnerVal   any
+				winnerOrder string
+				winnerType  string
+				spent       int
+			)
+			for k := i; k < j; k++ {
+				sub := compositeWalk{onPath: basePath, budget: perCand}
+				mv := members[k].value
+				mk := true
+				if cv, ck, _, cok := c.classifyComposite(childPath, mv, 0, &sub); cok {
+					mv, mk = cv, ck
 				}
-				continue
+				spent += perCand - max(sub.budget, 0)
+				if !mk {
+					continue
+				}
+				order := canonicalOrderKey(mv, orderBudget)
+				typ := fmt.Sprintf("%T", mv)
+				if !hasWinner || order < winnerOrder || (order == winnerOrder && typ < winnerType) {
+					hasWinner, winnerVal, winnerOrder, winnerType = true, mv, order, typ
+				}
 			}
-			kept[m.key] = m.value
+			w.budget -= spent
+			if hasWinner {
+				kept[key] = winnerVal
+			}
+			i = j
 		}
 		if !changed {
 			return x, true, false, true

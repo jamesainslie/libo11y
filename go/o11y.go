@@ -345,16 +345,42 @@ func stopQuietly(ctx context.Context, stop func(context.Context) error) {
 }
 
 // onceSpanProcessor ensures an owned span processor's Shutdown runs at most
-// once and records whether Shutdown has started, so runShutdown can stop
-// processors that TracerProvider.Shutdown skipped after context cancellation.
+// once, records whether Shutdown has started (so runShutdown can stop
+// processors that TracerProvider.Shutdown skipped after context cancellation),
+// and stops forwarding OnStart, OnEnd, and ForceFlush once shutdown begins
+// (even when TracerProvider.Shutdown returned early without clearing its
+// processor list).
 type onceSpanProcessor struct {
 	sdktrace.SpanProcessor
+	closed  atomic.Bool
 	started atomic.Bool
 	once    sync.Once
 	err     error
 }
 
+func (p *onceSpanProcessor) OnStart(parent context.Context, s sdktrace.ReadWriteSpan) {
+	if p.closed.Load() {
+		return
+	}
+	p.SpanProcessor.OnStart(parent, s)
+}
+
+func (p *onceSpanProcessor) OnEnd(s sdktrace.ReadOnlySpan) {
+	if p.closed.Load() {
+		return
+	}
+	p.SpanProcessor.OnEnd(s)
+}
+
+func (p *onceSpanProcessor) ForceFlush(ctx context.Context) error {
+	if p.closed.Load() {
+		return nil
+	}
+	return p.SpanProcessor.ForceFlush(ctx)
+}
+
 func (p *onceSpanProcessor) Shutdown(ctx context.Context) error {
+	p.closed.Store(true)
 	p.started.Store(true)
 	p.once.Do(func() {
 		p.err = p.SpanProcessor.Shutdown(ctx)
@@ -365,12 +391,35 @@ func (p *onceSpanProcessor) Shutdown(ctx context.Context) error {
 // onceLogProcessor is the log-processor counterpart to onceSpanProcessor.
 type onceLogProcessor struct {
 	sdklog.Processor
+	closed  atomic.Bool
 	started atomic.Bool
 	once    sync.Once
 	err     error
 }
 
+func (p *onceLogProcessor) OnEmit(ctx context.Context, record *sdklog.Record) error {
+	if p.closed.Load() {
+		return nil
+	}
+	return p.Processor.OnEmit(ctx, record)
+}
+
+func (p *onceLogProcessor) Enabled(ctx context.Context, param sdklog.EnabledParameters) bool {
+	if p.closed.Load() {
+		return false
+	}
+	return p.Processor.Enabled(ctx, param)
+}
+
+func (p *onceLogProcessor) ForceFlush(ctx context.Context) error {
+	if p.closed.Load() {
+		return nil
+	}
+	return p.Processor.ForceFlush(ctx)
+}
+
 func (p *onceLogProcessor) Shutdown(ctx context.Context) error {
+	p.closed.Store(true)
 	p.started.Store(true)
 	p.once.Do(func() {
 		p.err = p.Processor.Shutdown(ctx)
@@ -378,13 +427,14 @@ func (p *onceLogProcessor) Shutdown(ctx context.Context) error {
 	return p.err
 }
 
-// stopUnstartedSpanProcessors stops every owned span processor whose Shutdown
-// has not started yet (for instance after TracerProvider.Shutdown stopped
-// early on a canceled context) under an already-expired context, bounded by
-// ctx.Done().
+// stopUnstartedSpanProcessors closes every owned span processor to further
+// callbacks synchronously and stops any whose Shutdown has not started yet
+// (for instance after TracerProvider.Shutdown stopped early on a canceled
+// context) under an already-expired context, bounded by ctx.Done().
 func (s *SDK) stopUnstartedSpanProcessors(ctx context.Context) {
 	var remaining []func(context.Context) error
 	for _, p := range s.spanProcessors {
+		p.closed.Store(true)
 		if !p.started.Load() {
 			remaining = append(remaining, p.Shutdown)
 		}
@@ -397,6 +447,7 @@ func (s *SDK) stopUnstartedSpanProcessors(ctx context.Context) {
 func (s *SDK) stopUnstartedLogProcessors(ctx context.Context) {
 	var remaining []func(context.Context) error
 	for _, p := range s.logProcessors {
+		p.closed.Store(true)
 		if !p.started.Load() {
 			remaining = append(remaining, p.Shutdown)
 		}

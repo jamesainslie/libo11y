@@ -10,6 +10,17 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Span and log processor shutdown wrappers now stop forwarding `OnStart`,
+  `OnEnd`, `OnEmit`, `Enabled`, and `ForceFlush` once shutdown starts, even
+  when a canceled shutdown context causes the upstream provider to return
+  early without clearing its processor list.
+- Canonical inline-group flattening under `PIIHash` now bounds ordinary
+  member visits and `LogValuer` resolutions during flattening so repeated
+  references to wide inline groups stay within the 2,048-node budget.
+- Rebuilt maps with colliding rendered keys (such as multiple `math.NaN()`
+  keys) now resolve deterministically across log sinks, and `redact.Struct`
+  breaks equal key-text and type-name ties by the rendered protected value
+  so both output and `PIIHash` tokens are deterministic.
 - Metric view evaluation is now memoized per instrument across wrapped user
   views and the catch-all default view so a stateful custom view cannot cause
   the SDK to install an unprotected implicit default stream.
