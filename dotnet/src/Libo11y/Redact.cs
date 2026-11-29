@@ -1,5 +1,8 @@
 using System.Collections;
+using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -19,10 +22,10 @@ public sealed class O11yRedactAttribute : Attribute
 
     public O11yRedactAttribute(RedactAction action)
     {
-        Action = action;
+        Action = Enum.IsDefined(action) ? action : RedactAction.Redact;
     }
 
-    public O11yRedactAttribute(string tag)
+    public O11yRedactAttribute(string? tag)
     {
         Action = O11yRedact.ParseTag(tag);
     }
@@ -52,11 +55,21 @@ public readonly struct Masked<T>(T value) : IRedactableValue, IEquatable<Masked<
     private readonly T _value = value;
 
     public T Reveal() => _value;
-    public object AsRedacted() => O11yRedact.MaskString(_value?.ToString() ?? "");
-    public override string ToString() => O11yRedact.MaskString(_value?.ToString() ?? "");
+    public object AsRedacted() => O11yRedact.RenderMasked(_value) ?? "";
+    public override string ToString() => O11yRedact.RenderText(AsRedacted());
     public bool Equals(Masked<T> other) => EqualityComparer<T>.Default.Equals(_value, other._value);
     public override bool Equals(object? obj) => obj is Masked<T> other && Equals(other);
     public override int GetHashCode() => EqualityComparer<T>.Default.GetHashCode(_value!);
+}
+
+/// <summary>Wraps an annotated object so formatting and JSON serialization both apply redaction.</summary>
+[JsonConverter(typeof(RedactableJsonConverterFactory))]
+public sealed class RedactedValue(object? value) : IRedactableValue
+{
+    internal object? Value => value;
+
+    public object? AsRedacted() => O11yRedact.Render(value);
+    public override string ToString() => O11yRedact.RenderText(AsRedacted());
 }
 
 internal sealed class RedactableJsonConverterFactory : JsonConverterFactory
@@ -83,94 +96,249 @@ internal sealed class RedactableJsonConverterFactory : JsonConverterFactory
 public static class O11yRedact
 {
     public const string RedactedLiteral = "REDACTED";
+    private const int MaxDepth = 32;
+    private static readonly ConditionalWeakTable<Type, MemberPlan[]> MemberPlans = new();
+    private static readonly ConditionalWeakTable<Type, TypeProtection> TypePlans = new();
 
-    public static string MaskString(string value) => new('X', value.Length);
+    public static string MaskString(string value)
+    {
+        int count = 0;
+        foreach (var _ in value.EnumerateRunes()) count++;
+        return new string('X', count);
+    }
 
-    public static RedactAction ParseTag(string tag) => tag.ToLowerInvariant() switch
+    public static RedactAction ParseTag(string? tag) => tag?.ToLowerInvariant() switch
     {
         "mask" or "confidential" => RedactAction.Mask,
         "redact" or "secret" => RedactAction.Redact,
         "omit" => RedactAction.Omit,
-        _ => throw new ArgumentException($"libo11y: unknown redact tag '{tag}' (expected mask, redact, omit, confidential, or secret)", nameof(tag)),
+        _ => RedactAction.Redact,
     };
 
     public static bool HasRedactAttributes(Type type) =>
-        type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Any(p => p.GetCustomAttribute<O11yRedactAttribute>() is not null);
+        Members(type).Any(member => member.Action is not null);
 
+    /// <summary>Tests whether the value's shape can contain capture-time protection.</summary>
     public static bool IsRedactable(object? value) =>
-        value is IRedactableValue || (value is not null && HasRedactAttributes(value.GetType()));
+        value is IRedactableValue || (value is not null && TypePlans.GetValue(value.GetType(),
+            static type => new TypeProtection(MayContainProtection(type, [], 0))).Possible);
 
-    public static object? Render(object? value)
+    /// <summary>Projects the public data of a value with capture-time protection applied.</summary>
+    public static object? Render(object? value) => new Walk().Render(value, null, 0);
+
+    internal static object? RenderMasked(object? value) => new Walk().Render(value, RedactAction.Mask, 0);
+
+    internal static string RenderText(object? value) => value is string text ? text : JsonSerializer.Serialize(value);
+
+    internal static object? ProtectIfNeeded(object? value, bool inspectCollections = true)
     {
-        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        return RenderInternal(value, seen, 0);
+        if (value is not IRedactableValue && value is IEnumerable && !inspectCollections) return value;
+        if (!IsRedactable(value)) return value;
+        var walk = new Walk();
+        var rendered = walk.Render(value, null, 0);
+        return walk.Protected ? rendered : value;
     }
 
-    private static object? RenderInternal(object? value, HashSet<object> seen, int depth)
+    private sealed record TypeProtection(bool Possible);
+
+    private sealed record MemberPlan(MemberInfo Member, Type ValueType, RedactAction? Action)
     {
-        if (value is null) return null;
-        if (depth > 16) return Internal.PiiTokenizer.CanonicalTruncated;
-        if (value is IRedactableValue r) return r.AsRedacted();
-
-        if (value is string or bool or byte or sbyte or short or ushort or int or uint or long or ulong or float or double or decimal)
+        public object? GetValue(object instance) => Member switch
         {
-            return value;
-        }
+            PropertyInfo property => property.GetValue(instance),
+            FieldInfo field => field.GetValue(instance),
+            _ => throw new InvalidOperationException(),
+        };
+    }
 
-        if (!seen.Add(value)) return Internal.PiiTokenizer.CanonicalTruncated;
+    private static MemberPlan[] Members(Type type) => MemberPlans.GetValue(type, static value =>
+    {
+        const BindingFlags publicMembers = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+        var plans = new Dictionary<string, MemberPlan>(StringComparer.Ordinal);
+        for (Type? current = value; current is not null; current = current.BaseType)
+        {
+            foreach (var member in current.GetMembers(publicMembers))
+            {
+                Type? memberType = member switch
+                {
+                    PropertyInfo { GetMethod.IsPublic: true } property when property.GetIndexParameters().Length == 0 =>
+                        property.PropertyType,
+                    FieldInfo field => field.FieldType,
+                    _ => null,
+                };
+                if (memberType is null) continue;
+                var action = member.GetCustomAttribute<O11yRedactAttribute>(inherit: false)?.Action;
+                if (plans.TryGetValue(member.Name, out var existing))
+                {
+                    plans[member.Name] = existing with { Action = Strictest(existing.Action, action) };
+                }
+                else
+                {
+                    plans.Add(member.Name, new MemberPlan(member, memberType, action));
+                }
+            }
+        }
+        return [.. plans.Values];
+    });
+
+    private static RedactAction? Strictest(RedactAction? first, RedactAction? second) =>
+        first is { } action && (second is null || action > second.Value) ? first : second;
+
+    private static bool MayContainProtection(Type type, HashSet<Type> seen, int depth)
+    {
+        if (IsScalar(type)) return false;
+        if (typeof(IRedactableValue).IsAssignableFrom(type) || type == typeof(object) || type.IsInterface || type.IsAbstract)
+            return true;
+        if (depth >= MaxDepth) return true;
+        if (!seen.Add(type)) return false;
+
+        bool CouldCarryProtection(Type memberType) => !IsScalar(memberType)
+            && ((!memberType.IsValueType && !memberType.IsSealed) || MayContainProtection(memberType, seen, depth + 1));
+
         try
         {
-            if (value is IDictionary dict)
+            if (type.IsArray) return CouldCarryProtection(type.GetElementType()!);
+            if (typeof(IEnumerable).IsAssignableFrom(type))
             {
-                var result = new Dictionary<string, object?>(StringComparer.Ordinal);
-                foreach (DictionaryEntry entry in dict)
-                {
-                    result[entry.Key?.ToString() ?? ""] = RenderInternal(entry.Value, seen, depth + 1);
-                }
-                return result;
+                var elementTypes = type.GetInterfaces()
+                    .Where(iface => iface.IsGenericType && iface.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+                    .Select(iface => iface.GetGenericArguments()[0]).ToArray();
+                if (elementTypes.Length == 0 || elementTypes.Any(CouldCarryProtection)) return true;
             }
-            if (value is IEnumerable seq)
-            {
-                var list = new List<object?>();
-                foreach (object? el in seq)
-                {
-                    list.Add(RenderInternal(el, seen, depth + 1));
-                }
-                return list;
-            }
-            var type = value.GetType();
-            if (HasRedactAttributes(type))
-            {
-                var obj = new Dictionary<string, object?>(StringComparer.Ordinal);
-                foreach (var prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
-                {
-                    if (!prop.CanRead) continue;
-                    var attr = prop.GetCustomAttribute<O11yRedactAttribute>();
-                    object? pv = prop.GetValue(value);
-                    if (attr is not null)
-                    {
-                        switch (attr.Action)
-                        {
-                            case RedactAction.Omit:
-                                continue;
-                            case RedactAction.Redact:
-                                obj[prop.Name] = RedactedLiteral;
-                                continue;
-                            case RedactAction.Mask:
-                                obj[prop.Name] = MaskString(pv?.ToString() ?? "");
-                                continue;
-                        }
-                    }
-                    obj[prop.Name] = RenderInternal(pv, seen, depth + 1);
-                }
-                return obj;
-            }
-            return value;
+            return Members(type).Any(member => member.Action is not null || CouldCarryProtection(member.ValueType));
         }
         finally
         {
-            seen.Remove(value);
+            seen.Remove(type);
         }
+    }
+
+    private static bool IsScalar(Type type) => type.IsPrimitive || type.IsEnum
+        || type == typeof(string) || type == typeof(decimal) || type == typeof(byte[])
+        || type == typeof(DateTime) || type == typeof(DateTimeOffset) || type == typeof(DateOnly)
+        || type == typeof(TimeOnly) || type == typeof(TimeSpan) || type == typeof(Guid) || type == typeof(Version);
+
+    private sealed class Walk
+    {
+        private readonly HashSet<object> _active = new(ReferenceEqualityComparer.Instance);
+        private int _remaining = Internal.PiiTokenizer.MaxCompositeNodes;
+        public bool Protected { get; private set; }
+
+        public object? Render(object? value, RedactAction? floor, int depth)
+        {
+            if (_remaining <= 0 || depth > MaxDepth) return Redacted();
+            _remaining--;
+            if (floor == RedactAction.Redact) return Redacted();
+            if (value is null) return null;
+            if (value is IRedactableValue protectedValue && value is not RedactedValue)
+            {
+                Protected = true;
+                try { return protectedValue.AsRedacted(); }
+                catch { return Redacted(); }
+            }
+            if (IsScalar(value.GetType()))
+            {
+                if (floor is null) return NormalizeScalar(value);
+                Protected = true;
+                return value is byte[] bytes ? new string('X', bytes.Length)
+                    : MaskString(Convert.ToString(value, CultureInfo.InvariantCulture) ?? "");
+            }
+
+            if (!_active.Add(value)) return Redacted();
+            try
+            {
+                if (value is RedactedValue wrapper)
+                {
+                    Protected = true;
+                    return Render(wrapper.Value, floor, depth + 1);
+                }
+                if (value is IDictionary map) return RenderMap(map, floor, depth);
+                if (value is IEnumerable sequence)
+                {
+                    var list = new List<object?>();
+                    foreach (object? item in sequence)
+                    {
+                        if (!CanContinue()) break;
+                        list.Add(Render(item, floor, depth + 1));
+                    }
+                    return list;
+                }
+
+                var result = new Dictionary<string, object?>(StringComparer.Ordinal);
+                foreach (var member in Members(value.GetType()))
+                {
+                    if (!CanContinue()) break;
+                    _remaining--;
+                    var action = Strictest(member.Action, floor);
+                    if (action == RedactAction.Omit)
+                    {
+                        Protected = true;
+                        continue;
+                    }
+                    if (action == RedactAction.Redact)
+                    {
+                        result[member.Member.Name] = Redacted();
+                        continue;
+                    }
+                    try { result[member.Member.Name] = Render(member.GetValue(value), action, depth + 1); }
+                    catch { result[member.Member.Name] = Redacted(); }
+                }
+                return result;
+            }
+            catch
+            {
+                return Redacted();
+            }
+            finally
+            {
+                _active.Remove(value);
+            }
+        }
+
+        private object RenderMap(IDictionary map, RedactAction? floor, int depth)
+        {
+            var entries = new List<KeyValuePair<object?, object?>>();
+            bool plainKeys = floor is null;
+            foreach (DictionaryEntry entry in map)
+            {
+                if (!CanContinue()) break;
+                plainKeys &= entry.Key is string;
+                entries.Add(new(Render(entry.Key, floor, depth + 1), Render(entry.Value, floor, depth + 1)));
+            }
+            if (!plainKeys)
+            {
+                return entries.Select(entry => new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["key"] = entry.Key,
+                    ["value"] = entry.Value,
+                }).ToList();
+            }
+            var result = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var entry in entries)
+            {
+                if (entry.Key is string key && !result.TryAdd(key, entry.Value)) result[key] = Redacted();
+            }
+            return result;
+        }
+
+        private bool CanContinue()
+        {
+            if (_remaining > 0) return true;
+            Protected = true;
+            return false;
+        }
+
+        private string Redacted()
+        {
+            Protected = true;
+            return RedactedLiteral;
+        }
+
+        private static object NormalizeScalar(object value) => value switch
+        {
+            float number when !float.IsFinite(number) => number.ToString(CultureInfo.InvariantCulture),
+            double number when !double.IsFinite(number) => number.ToString(CultureInfo.InvariantCulture),
+            _ => value,
+        };
     }
 }

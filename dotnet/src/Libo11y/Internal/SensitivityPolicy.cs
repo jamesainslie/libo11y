@@ -162,7 +162,7 @@ public sealed class SensitivityPolicy
         bool changed = false;
         foreach (var (k, rawV) in attrs)
         {
-            object? v = O11yRedact.IsRedactable(rawV) ? O11yRedact.Render(rawV) : rawV;
+            object? v = O11yRedact.ProtectIfNeeded(rawV);
             if (!ReferenceEquals(v, rawV)) changed = true;
 
             var act = Decide(signal, k);
@@ -191,7 +191,7 @@ public sealed class SensitivityPolicy
         foreach (var kv in tags)
         {
             if (!MetricKeep(kv.Key)) continue;
-            object? val = O11yRedact.IsRedactable(kv.Value) ? O11yRedact.Render(kv.Value) : kv.Value;
+            object? val = O11yRedact.ProtectIfNeeded(kv.Value);
             list.Add(new KeyValuePair<string, object?>(kv.Key, val));
         }
         return [.. list];
@@ -218,7 +218,7 @@ public sealed class SensitivityPolicy
         foreach (var (rawKey, rawVal) in mapping)
         {
             string k = rawKey;
-            object? val = O11yRedact.IsRedactable(rawVal) ? O11yRedact.Render(rawVal) : rawVal;
+            object? val = O11yRedact.ProtectIfNeeded(rawVal, inspectCollections: false);
 
             if (replacer is not null)
             {
@@ -261,7 +261,7 @@ public sealed class SensitivityPolicy
         budget--;
 
         if (value is null) return null;
-        if (O11yRedact.IsRedactable(value)) value = O11yRedact.Render(value);
+        value = O11yRedact.ProtectIfNeeded(value, inspectCollections: false);
         if (value is null or bool or sbyte or byte or short or ushort or int or uint or long or ulong or float or double or decimal or string)
         {
             return value;
