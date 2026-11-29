@@ -307,6 +307,25 @@ if expect_status "$name" 0; then
 	fi
 fi
 
+name="rejects zero or non-positive curl timeout overrides"
+new_state badtimeout
+echo 404 >"$state/exists-code"
+status=0
+PATH="$work/bin:$PATH" FAKE_CURL_DIR="$state" \
+	JAVA_CENTRAL_REQUEST_TIMEOUT=0 \
+	env MAVEN_CENTRAL_USERNAME=user MAVEN_CENTRAL_PASSWORD=secret-token \
+	"$script" --validate-only v0.1.0 "$bundle" >"$state/out" 2>"$state/err" || status=$?
+if expect_status "$name" 2 && expect_err "$name" "JAVA_CENTRAL_REQUEST_TIMEOUT"; then
+	status=0
+	PATH="$work/bin:$PATH" FAKE_CURL_DIR="$state" \
+		JAVA_CENTRAL_UPLOAD_TIMEOUT=0 \
+		env MAVEN_CENTRAL_USERNAME=user MAVEN_CENTRAL_PASSWORD=secret-token \
+		"$script" --validate-only v0.1.0 "$bundle" >"$state/out" 2>"$state/err" || status=$?
+	if expect_status "$name (upload)" 2 && expect_err "$name (upload)" "JAVA_CENTRAL_UPLOAD_TIMEOUT"; then
+		echo "ok   $name"
+	fi
+fi
+
 if [[ "$failures" -gt 0 ]]; then
 	echo "$failures case(s) failed" >&2
 	exit 1

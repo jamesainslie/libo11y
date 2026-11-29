@@ -87,6 +87,7 @@ public final class Telemetry implements AutoCloseable {
     private final TracerProvider tracerProvider;
     private final SdkMeterProvider sdkMeterProvider;
     private final SdkLoggerProvider sdkLoggerProvider;
+    private final LoggerProvider loggerProvider;
     private final MeterProvider policyMeterProvider;
     private final ContextPropagators propagators;
     private final OpenTelemetry openTelemetry;
@@ -109,13 +110,14 @@ public final class Telemetry implements AutoCloseable {
 
     Telemetry(Parts parts) {
         this.sdkTracerProvider = parts.sdkTracerProvider();
-        // While OTEL_SDK_DISABLED switches the SDK off, the no-op provider is handed out: it
-        // records nothing, and a span it starts carries its parent's span context, so context
-        // still propagates.
+        // While OTEL_SDK_DISABLED switches the SDK off, no-op providers are handed out: they
+        // record nothing, while a span started on the no-op tracer still carries its parent's span
+        // context and propagators continue flowing trace context across process boundaries.
         this.tracerProvider = parts.disabled() ? TracerProvider.noop() : parts.sdkTracerProvider();
         this.sdkMeterProvider = parts.sdkMeterProvider();
         this.sdkLoggerProvider = parts.sdkLoggerProvider();
-        this.policyMeterProvider = parts.policyMeterProvider();
+        this.loggerProvider = parts.disabled() ? LoggerProvider.noop() : parts.sdkLoggerProvider();
+        this.policyMeterProvider = parts.disabled() ? MeterProvider.noop() : parts.policyMeterProvider();
         this.propagators = parts.propagators();
         this.resource = parts.resource();
         this.policy = parts.policy();
@@ -133,6 +135,8 @@ public final class Telemetry implements AutoCloseable {
         this.onShutdownReport = parts.onShutdownReport();
 
         TracerProvider tracers = this.tracerProvider;
+        LoggerProvider logs = this.loggerProvider;
+        MeterProvider meters = this.policyMeterProvider;
         this.openTelemetry = new OpenTelemetry() {
             @Override
             public TracerProvider getTracerProvider() {
@@ -141,12 +145,12 @@ public final class Telemetry implements AutoCloseable {
 
             @Override
             public MeterProvider getMeterProvider() {
-                return policyMeterProvider;
+                return meters;
             }
 
             @Override
             public LoggerProvider getLogsBridge() {
-                return sdkLoggerProvider;
+                return logs;
             }
 
             @Override

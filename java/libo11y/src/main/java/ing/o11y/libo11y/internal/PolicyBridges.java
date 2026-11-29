@@ -331,6 +331,53 @@ public final class PolicyBridges {
                 policy, LogRecordProcessor.composite(guarded), logLimits, List.copyOf(stops));
     }
 
+    private static CompletableResultCode shutdownGuardedConcurrently(List<GuardedStop> stops) {
+        CompletableResultCode overall = new CompletableResultCode();
+        java.util.concurrent.atomic.AtomicInteger remaining =
+                new java.util.concurrent.atomic.AtomicInteger(stops.size());
+        AtomicBoolean anyFailed = new AtomicBoolean();
+        java.util.concurrent.atomic.AtomicReference<@Nullable Throwable> firstFailure =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Runnable finishOne = () -> {
+            if (remaining.decrementAndGet() == 0) {
+                Throwable err = firstFailure.get();
+                if (err != null) {
+                    overall.failExceptionally(err);
+                } else if (anyFailed.get()) {
+                    overall.fail();
+                } else {
+                    overall.succeed();
+                }
+            }
+        };
+        for (GuardedStop stop : stops) {
+            Thread t = new Thread(
+                    () -> {
+                        try {
+                            CompletableResultCode res = stop.stop().get();
+                            res.whenComplete(() -> {
+                                if (!res.isSuccess()) {
+                                    anyFailed.set(true);
+                                    Throwable err = res.getFailureThrowable();
+                                    if (err != null) {
+                                        firstFailure.compareAndSet(null, err);
+                                    }
+                                }
+                                finishOne.run();
+                            });
+                        } catch (Throwable ex) {
+                            anyFailed.set(true);
+                            firstFailure.compareAndSet(null, ex);
+                            finishOne.run();
+                        }
+                    },
+                    "libo11y-sibling-shutdown");
+            t.setDaemon(true);
+            t.start();
+        }
+        return overall;
+    }
+
     /**
      * Wraps the injected span processors, as one composite, so onEnd receives redacted SpanData
      * while onStart sees live spans. libo11y registers one instance in front of all of them, so an
@@ -382,6 +429,9 @@ public final class PolicyBridges {
 
         @Override
         public CompletableResultCode shutdown() {
+            if (guardedStops.size() > 1) {
+                return shutdownGuardedConcurrently(guardedStops);
+            }
             return delegate.shutdown();
         }
 
@@ -655,6 +705,9 @@ public final class PolicyBridges {
 
         @Override
         public CompletableResultCode shutdown() {
+            if (guardedStops.size() > 1) {
+                return shutdownGuardedConcurrently(guardedStops);
+            }
             return delegate != null ? delegate.shutdown() : CompletableResultCode.ofSuccess();
         }
 

@@ -45,14 +45,22 @@ usage() {
 	exit 2
 }
 
+cleanup_paths=()
+cleanup() {
+	local path
+	for path in "${cleanup_paths[@]+${cleanup_paths[@]}}"; do
+		[[ -n "$path" ]] && rm -rf -- "$path"
+	done
+}
+trap cleanup EXIT
+
 verify_staged_artifacts() {
 	local consumer_repo="$1"
 	local stage="$2"
 	local verified=0
 	local file rel inventory
 	inventory="$(mktemp)"
-	# Clean up the inventory file on normal return or error exit.
-	trap 'rm -f -- "${inventory:-}"' RETURN EXIT
+	cleanup_paths+=("$inventory")
 	if ! find "$consumer_repo/ing/o11y" -type f \( -name '*.jar' -o -name '*.pom' \) -print0 >"$inventory"; then
 		fail "failed to scan consumer repository"
 	fi
@@ -74,6 +82,7 @@ verify_staged_artifacts() {
 		fi
 		verified=$((verified + 1))
 	done <"$inventory"
+	rm -f -- "$inventory"
 	[[ "$verified" -gt 0 ]] || fail "the consumer resolved no libo11y jars or POMs"
 	echo "java-release-check: the consumer's $verified libo11y jars and POMs are the staged files"
 }
@@ -89,7 +98,6 @@ sign_staged_artifacts() {
 	local signed=0
 	local sign_inventory file
 	sign_inventory="$(mktemp "$work_tmp/sign-inventory.XXXXXX")"
-	trap 'rm -f -- "${sign_inventory:-}"' RETURN EXIT
 	if ! find "$stage" -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.asc' -print0 >"$sign_inventory"; then
 		fail "failed to scan staged artifacts for signing"
 	fi
@@ -102,6 +110,7 @@ sign_staged_artifacts() {
 		}
 		signed=$((signed + 1))
 	done <"$sign_inventory"
+	rm -f -- "$sign_inventory"
 	[[ "$signed" -gt 0 ]] || fail "found no staged artifacts to sign"
 	echo "java-release-check: signed and verified $signed files"
 }
@@ -116,7 +125,7 @@ if [[ "${1:-}" == "--sign-staged-only" ]]; then
 	[[ $# -eq 2 && -n "$2" ]] || usage
 	[[ -n "${MAVEN_GPG_PRIVATE_KEY:-}" ]] || fail "MAVEN_GPG_PRIVATE_KEY is required for --sign-staged-only"
 	sign_tmp="$(mktemp -d)"
-	trap 'rm -rf -- "$sign_tmp"' EXIT
+	cleanup_paths+=("$sign_tmp")
 	sign_staged_artifacts "$2" "$sign_tmp"
 	exit 0
 fi
@@ -191,10 +200,7 @@ done
 echo "java-release-check: every POM and java/CHANGELOG.md match $plain"
 
 tmp="$(mktemp -d)"
-cleanup() {
-	rm -rf -- "$tmp"
-}
-trap cleanup EXIT
+cleanup_paths+=("$tmp")
 
 # Each Maven run below gets a fresh local repository of its own, so the
 # script writes nothing into the usual one and the consumer can only get the

@@ -282,6 +282,15 @@ class HttpObservationTomcatIntegrationTest {
                 return "ok";
             }
 
+            @GetMapping("/stream-boom")
+            void streamBoom(jakarta.servlet.http.HttpServletResponse response) throws IOException {
+                response.setStatus(200);
+                response.setContentType(MediaType.TEXT_PLAIN_VALUE);
+                response.getWriter().write("partial-body");
+                response.flushBuffer();
+                throw new IllegalStateException("secret-committed-200-boom");
+            }
+
             @GetMapping("/call-clients")
             String callClients(@RequestParam("port") int port) {
                 String url = "http://user:secret@127.0.0.1:"
@@ -705,5 +714,25 @@ class HttpObservationTomcatIntegrationTest {
         assertEquals(StatusCode.ERROR, refused.getStatus().getStatusCode());
         assertEquals("", refused.getStatus().getDescription());
         assertTrue(refused.getEvents().isEmpty());
+    }
+
+    @Test
+    void committed200ResponseThatThrowsStillRecordsServerErrorAndFailureOutcome() throws Exception {
+        try {
+            send("GET", "/stream-boom", Map.of());
+        } catch (IOException ignored) {
+            // Expected when Tomcat aborts the connection after a mid-stream throw.
+        }
+        SpanData span = awaitServerSpan();
+        assertEquals(StatusCode.ERROR, span.getStatus().getStatusCode());
+        assertEquals("", span.getStatus().getDescription());
+        assertTrue(span.getEvents().isEmpty());
+        assertEquals(
+                IllegalStateException.class.getName(), span.getAttributes().get(AttributeKey.stringKey("error.type")));
+        assertEquals(200L, span.getAttributes().get(AttributeKey.longKey("http.response.status_code")));
+
+        var summary = awaitSummary();
+        assertEquals(Spec.Outcome.FAILURE.value(), summary.attributes().get(Spec.Attributes.OUTCOME.getKey()));
+        assertEquals(IllegalStateException.class.getName(), summary.attributes().get("error.type"));
     }
 }

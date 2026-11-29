@@ -346,6 +346,26 @@ class PhaseOneMicrometerTest {
                     inboundTrace, httpSpan.getLinks().get(0).getSpanContext().getTraceId());
             assertEquals(StatusCode.UNSET, httpSpan.getStatus().getStatusCode());
             assertNull(httpSpan.getAttributes().get(AttributeKey.stringKey("error.type")));
+
+            // 4. Committed 200 HTTP server Receiver that subsequently throws MUST still record error.type + ERROR
+            ReceiverContext<Map<String, String>> http200ThrowCtx =
+                    new ReceiverContext<>((carrier, key) -> carrier.get(key));
+            http200ThrowCtx.setCarrier(Map.of());
+            Observation http200Throw = Observation.createNotStarted("http.server.stream", () -> http200ThrowCtx, obs)
+                    .lowCardinalityKeyValue("http.response.status_code", "200")
+                    .start();
+            http200Throw.error(new IllegalStateException("stream-failed-secret"));
+            http200Throw.stop();
+            SpanData streamSpan = rec.spans().stream()
+                    .filter(s -> "http.server.stream".equals(s.getName()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(StatusCode.ERROR, streamSpan.getStatus().getStatusCode());
+            assertEquals("", streamSpan.getStatus().getDescription());
+            assertEquals(List.of(), streamSpan.getEvents());
+            assertEquals(
+                    IllegalStateException.class.getName(),
+                    streamSpan.getAttributes().get(AttributeKey.stringKey("error.type")));
         }
     }
 

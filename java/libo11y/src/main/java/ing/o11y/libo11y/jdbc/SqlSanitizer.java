@@ -651,10 +651,6 @@ public final class SqlSanitizer {
             if (i >= len || !isName(toks.get(i), sqlite)) {
                 return false;
             }
-            String up = upper(toks.get(i));
-            if (up.equals("SELECT") || up.equals("WITH") || up.equals("VALUES") || up.equals("TABLE")) {
-                return false;
-            }
             i++;
             if (i >= len) {
                 return false;

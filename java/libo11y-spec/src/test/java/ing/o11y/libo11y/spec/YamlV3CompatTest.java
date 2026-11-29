@@ -210,4 +210,19 @@ class YamlV3CompatTest {
                 AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(nested));
         assertEquals("unknown-key", ex.kind());
     }
+
+    @Test
+    void secondDocumentYaml12DirectiveFailsAsSyntaxAndThirdDocumentErrorDoesNotOverrideSecondDocument() {
+        String validFirstThenYaml12Second = "schema: orders\nnamespace: orders\n...\n%YAML 1.2\n---\na: b\n";
+        AppRegistryValidator.AppRegistryParseException yaml12Ex = assertThrows(
+                AppRegistryValidator.AppRegistryParseException.class,
+                () -> AppRegistryValidator.parse(validFirstThenYaml12Second));
+        assertEquals("syntax", yaml12Ex.kind());
+
+        String validFirstValidSecondBrokenThird = "schema: orders\nnamespace: orders\n---\na: b\n---\nfoo: [\n";
+        AppRegistryValidator.AppRegistryParseException thirdDocEx = assertThrows(
+                AppRegistryValidator.AppRegistryParseException.class,
+                () -> AppRegistryValidator.parse(validFirstValidSecondBrokenThird));
+        assertEquals("second-document", thirdDocEx.kind());
+    }
 }

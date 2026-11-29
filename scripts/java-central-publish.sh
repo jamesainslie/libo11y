@@ -57,6 +57,24 @@ connect_timeout="${JAVA_CENTRAL_CONNECT_TIMEOUT:-15}"
 request_timeout="${JAVA_CENTRAL_REQUEST_TIMEOUT:-60}"
 upload_timeout="${JAVA_CENTRAL_UPLOAD_TIMEOUT:-300}"
 
+require_positive_int() {
+	local name="$1"
+	local value="$2"
+	if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+		echo "java-central-publish: $name must be a positive integer number of seconds (got '$value')" >&2
+		exit 2
+	fi
+}
+
+if [[ ! "$poll_seconds" =~ ^[0-9]+$ ]]; then
+	echo "java-central-publish: JAVA_CENTRAL_POLL_SECONDS must be a non-negative integer (got '$poll_seconds')" >&2
+	exit 2
+fi
+require_positive_int "JAVA_CENTRAL_MAX_POLLS" "$max_polls"
+require_positive_int "JAVA_CENTRAL_CONNECT_TIMEOUT" "$connect_timeout"
+require_positive_int "JAVA_CENTRAL_REQUEST_TIMEOUT" "$request_timeout"
+require_positive_int "JAVA_CENTRAL_UPLOAD_TIMEOUT" "$upload_timeout"
+
 portal="https://central.sonatype.com/api/v1/publisher"
 pom_url="https://repo1.maven.org/maven2/ing/o11y/libo11y/$plain/libo11y-$plain.pom"
 
@@ -170,7 +188,19 @@ for ((poll = 1; poll <= max_polls; poll++)); do
 		;;
 	esac
 	if [[ "$poll" -lt "$max_polls" ]]; then
-		sleep "$poll_seconds"
+		sleep_for="$poll_seconds"
+		if [[ "$poll_deadline" -gt 0 ]]; then
+			remaining=$((poll_deadline - SECONDS))
+			if [[ "$remaining" -le 0 ]]; then
+				break
+			fi
+			if [[ "$remaining" -lt "$sleep_for" ]]; then
+				sleep_for="$remaining"
+			fi
+		fi
+		if [[ "$sleep_for" -gt 0 ]]; then
+			sleep "$sleep_for"
+		fi
 	fi
 done
 fail "deployment $deployment is still $state after $max_polls checks; see https://central.sonatype.com/publishing/deployments"

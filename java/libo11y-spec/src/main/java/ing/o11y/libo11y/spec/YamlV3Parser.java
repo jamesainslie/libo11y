@@ -351,26 +351,29 @@ final class YamlV3Parser {
     private static final Pattern YAML_DIRECTIVE_RE =
             Pattern.compile("^%YAML[ \\t]+(\\d+)\\.(\\d+)(?:[ \\t]*(?:#.*)?)?$");
 
-    private static void checkYamlDirectives(String text) {
+    private static void checkYamlDirectiveLine(String line) {
+        Matcher m = YAML_DIRECTIVE_RE.matcher(line);
+        if (!m.matches()) {
+            throw new SyntaxException("found incompatible YAML directive");
+        }
+        // yaml.v3 reads at most two digits for each version number.
+        if (m.group(1).length() > 2 || m.group(2).length() > 2) {
+            throw new SyntaxException("found extremely long version number");
+        }
+        int major = Integer.parseInt(m.group(1));
+        int minor = Integer.parseInt(m.group(2));
+        if (major != 1 || minor != 1) {
+            throw new SyntaxException("found incompatible YAML document");
+        }
+    }
+
+    private static void checkYamlDirectives(String[] lines) {
         // Check %YAML directives at column 0 before the first document begins. Later documents'
         // %YAML directives are validated when parseStream reaches each DocumentStartEvent so a
         // decode error in the first document still takes precedence over a later document's error.
-        String[] lines = text.split("\\r?\\n", -1);
         for (String line : lines) {
             if (line.startsWith("%YAML")) {
-                Matcher m = YAML_DIRECTIVE_RE.matcher(line);
-                if (!m.matches()) {
-                    throw new SyntaxException("found incompatible YAML directive");
-                }
-                // yaml.v3 reads at most two digits for each version number.
-                if (m.group(1).length() > 2 || m.group(2).length() > 2) {
-                    throw new SyntaxException("found extremely long version number");
-                }
-                int major = Integer.parseInt(m.group(1));
-                int minor = Integer.parseInt(m.group(2));
-                if (major != 1 || minor != 1) {
-                    throw new SyntaxException("found incompatible YAML document");
-                }
+                checkYamlDirectiveLine(line);
             } else if (line.startsWith("%TAG")
                     || line.trim().isEmpty()
                     || line.trim().startsWith("#")) {
@@ -382,8 +385,19 @@ final class YamlV3Parser {
         }
     }
 
+    private static void checkYamlDirectivesBetween(String[] lines, int fromLineInclusive, int toLineExclusive) {
+        int start = Math.max(0, fromLineInclusive);
+        int end = Math.min(lines.length, toLineExclusive);
+        for (int i = start; i < end; i++) {
+            String line = lines[i];
+            if (line.startsWith("%YAML")) {
+                checkYamlDirectiveLine(line);
+            }
+        }
+    }
+
     static List<Document> parseDocuments(String text) {
-        ParseResult result = parseStream(text);
+        ParseResult result = parseStream(text, Integer.MAX_VALUE);
         if (result.trailingSyntaxError() != null) {
             throw result.trailingSyntaxError();
         }
@@ -391,13 +405,19 @@ final class YamlV3Parser {
     }
 
     /**
-     * Parses a YAML stream into documents, holding back any syntax error in a second or later
-     * document until callers have decoded the first document (matching Go's sequential {@code
-     * yaml.Decoder.Decode}, where a first-document decode error wins).
+     * Parses up to two YAML documents from a stream, holding back any syntax error in the second
+     * document until callers have decoded the first document (matching Go's sequential two-call
+     * {@code yaml.Decoder.Decode}, where a first-document decode error wins and parsing stops once
+     * a second document is observed).
      */
     static ParseResult parseStream(String text) {
+        return parseStream(text, 2);
+    }
+
+    private static ParseResult parseStream(String text, int maxDocs) {
         checkCharacters(text);
-        checkYamlDirectives(text);
+        String[] rawLines = text.split("\\r?\\n", -1);
+        checkYamlDirectives(rawLines);
         List<Document> docs = new ArrayList<>();
         try {
             LoaderOptions opts = new LoaderOptions();
@@ -415,7 +435,8 @@ final class YamlV3Parser {
             if (!(first instanceof StreamStartEvent)) {
                 return new ParseResult(docs, null);
             }
-            while (true) {
+            int prevDocEndLine = -1;
+            while (docs.size() < maxDocs) {
                 try {
                     if (parser.peekEvent() == null) {
                         break;
@@ -426,6 +447,12 @@ final class YamlV3Parser {
                     }
                     if (!(ev instanceof DocumentStartEvent docStart)) {
                         throw new SyntaxException("unexpected YAML event " + ev);
+                    }
+                    if (!docs.isEmpty()) {
+                        int endLineExclusive = docStart.getEndMark() != null
+                                ? docStart.getEndMark().getLine() + 1
+                                : rawLines.length;
+                        checkYamlDirectivesBetween(rawLines, prevDocEndLine + 1, endLineExclusive);
                     }
                     DumperOptions.Version version = docStart.getVersion();
                     if (version != null && (version.major() != 1 || version.minor() != 1)) {
@@ -440,6 +467,9 @@ final class YamlV3Parser {
                     Event end = parser.getEvent();
                     if (!(end instanceof DocumentEndEvent)) {
                         throw new SyntaxException("expected document end, got " + end);
+                    }
+                    if (end.getEndMark() != null) {
+                        prevDocEndLine = end.getEndMark().getLine();
                     }
                     docs.add(new Document(root, docStart.getExplicit(), aliases));
                 } catch (SyntaxException ex) {

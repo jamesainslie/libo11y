@@ -104,6 +104,11 @@
             <scope>test</scope>
         </dependency>
         <dependency>
+            <groupId>org.aspectj</groupId>
+            <artifactId>aspectjweaver</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>ing.o11y</groupId>
             <artifactId>libo11y-test</artifactId>
             <scope>test</scope>

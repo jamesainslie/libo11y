@@ -975,7 +975,7 @@ class BootPipelineIntegrationTest {
         };
         bootRunner()
                 .withBean(SpanProcessor.class, () -> slowFlushProcessor)
-                .withPropertyValues("management.opentelemetry.tracing.export.otlp.timeout=50ms")
+                .withPropertyValues("management.opentelemetry.tracing.export.timeout=50ms")
                 .run(ctx -> {
                     assertNull(ctx.getStartupFailure());
                     O11yAutoConfiguration.ExportObservers observers =
@@ -985,7 +985,296 @@ class BootPipelineIntegrationTest {
                     var report = ctx.getBean(Telemetry.class).forceFlush(Duration.ofSeconds(2));
                     assertNotNull(
                             report.traceError(),
-                            "in-flight export exceeding configured 50ms Boot OTLP timeout must be reported as failed");
+                            "in-flight export exceeding configured 50ms BatchSpanProcessor timeout must be reported as failed");
+                });
+    }
+
+    @Test
+    void hostSuppliedProvidersDoNotExportThroughFacadeWhenOpenTelemetryDisabled() {
+        InMemorySpanExporter hostSpans = InMemorySpanExporter.create();
+        InMemoryLogRecordExporter hostLogs = InMemoryLogRecordExporter.create();
+        InMemoryMetricReader hostMetrics = InMemoryMetricReader.create();
+        io.opentelemetry.sdk.trace.SdkTracerProvider hostTp = io.opentelemetry.sdk.trace.SdkTracerProvider.builder()
+                .addSpanProcessor(SimpleSpanProcessor.create(hostSpans))
+                .build();
+        io.opentelemetry.sdk.logs.SdkLoggerProvider hostLp = io.opentelemetry.sdk.logs.SdkLoggerProvider.builder()
+                .addLogRecordProcessor(SimpleLogRecordProcessor.create(hostLogs))
+                .build();
+        SdkMeterProvider hostMp =
+                SdkMeterProvider.builder().registerMetricReader(hostMetrics).build();
+        List<StructuredLogger.LogEntry> localEntries = new CopyOnWriteArrayList<>();
+
+        bootRunner()
+                .withPropertyValues("management.opentelemetry.enabled=false")
+                .withBean(io.opentelemetry.sdk.trace.SdkTracerProvider.class, () -> hostTp)
+                .withBean(io.opentelemetry.sdk.logs.SdkLoggerProvider.class, () -> hostLp)
+                .withBean(SdkMeterProvider.class, () -> hostMp)
+                .withBean(O11yOptionsCustomizer.class, () -> b -> b.addExtraLogSink(localEntries::add))
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    Telemetry telemetry = ctx.getBean(Telemetry.class);
+                    OpenTelemetry otel = ctx.getBean(OpenTelemetry.class);
+
+                    otel.getTracer("test")
+                            .spanBuilder("disabled.op")
+                            .startSpan()
+                            .end();
+                    otel.getMeter("test")
+                            .counterBuilder("disabled.counter")
+                            .build()
+                            .add(1);
+                    otel.getLogsBridge()
+                            .get("test")
+                            .logRecordBuilder()
+                            .setBody("raw")
+                            .emit();
+                    telemetry.logger().info("local.when.disabled", Map.of("k", "v"));
+                    telemetry.forceFlush(Duration.ofSeconds(2));
+
+                    assertTrue(
+                            hostSpans.getFinishedSpanItems().isEmpty(), "host tracer provider must receive no spans");
+                    assertTrue(
+                            hostLogs.getFinishedLogRecordItems().isEmpty(),
+                            "host logger provider must receive no logs");
+                    assertTrue(
+                            hostMetrics.collectAllMetrics().isEmpty(), "host meter provider must receive no metrics");
+                    assertTrue(
+                            localEntries.stream().anyMatch(e -> "local.when.disabled".equals(e.message())),
+                            "local structured logging must still work when SDK is disabled");
+                });
+    }
+
+    @Test
+    void beanInjectedProcessorsAndReadersReportInjectedInStartupCanary() {
+        InMemorySpanExporter spans = InMemorySpanExporter.create();
+        InMemoryLogRecordExporter logs = InMemoryLogRecordExporter.create();
+        InMemoryMetricReader metrics = InMemoryMetricReader.create();
+        bootRunner()
+                .withBean("customSpanProc", SpanProcessor.class, () -> SimpleSpanProcessor.create(spans))
+                .withBean("customLogProc", LogRecordProcessor.class, () -> SimpleLogRecordProcessor.create(logs))
+                .withBean("customMetricReader", io.opentelemetry.sdk.metrics.export.MetricReader.class, () -> metrics)
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    Telemetry telemetry = ctx.getBean(Telemetry.class);
+                    assertEquals("injected", telemetry.effectiveConfig().get("o11y.config.traces"));
+                    assertEquals("injected", telemetry.effectiveConfig().get("o11y.config.logs"));
+                    assertEquals("injected", telemetry.effectiveConfig().get("o11y.config.metrics"));
+                });
+    }
+
+    @Test
+    void failedPreProviderStartupBlockedSiblingRollbackAndDisabledUnattachedBeansCloseCleanly() {
+        // 1. Pre-provider failure: LogRecordProcessor bean created before SdkLoggerProviderBuilderCustomizer throws.
+        AtomicInteger preProviderLogProcClosed = new AtomicInteger();
+        LogRecordProcessor preProviderLogProc = new LogRecordProcessor() {
+            @Override
+            public void onEmit(
+                    io.opentelemetry.context.Context context, io.opentelemetry.sdk.logs.ReadWriteLogRecord logRecord) {}
+
+            @Override
+            public CompletableResultCode shutdown() {
+                preProviderLogProcClosed.incrementAndGet();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        bootRunner()
+                .withPropertyValues("libo11y.shutdown-timeout=300ms")
+                .withBean("trackedLogProc", LogRecordProcessor.class, () -> preProviderLogProc)
+                .withBean(
+                        org.springframework.boot.opentelemetry.autoconfigure.logging.SdkLoggerProviderBuilderCustomizer
+                                .class,
+                        () -> builder -> {
+                            throw new IllegalStateException("boom-before-logger-provider");
+                        })
+                .run(ctx -> assertNotNull(ctx.getStartupFailure()));
+        assertEquals(
+                1,
+                preProviderLogProcClosed.get(),
+                "pre-provider LogRecordProcessor bean must be shut down on failed startup");
+
+        // 2. Failed attach (canary failure) with a blocking SpanProcessor sibling must still shut down sibling #2.
+        AtomicInteger blockingShutdowns = new AtomicInteger();
+        AtomicInteger siblingShutdowns = new AtomicInteger();
+        SpanProcessor blockingFirst = new SpanProcessor() {
+            @Override
+            public void onStart(
+                    io.opentelemetry.context.Context parentContext, io.opentelemetry.sdk.trace.ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                blockingShutdowns.incrementAndGet();
+                try {
+                    Thread.sleep(5_000);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        SpanProcessor healthySibling = new SpanProcessor() {
+            @Override
+            public void onStart(
+                    io.opentelemetry.context.Context parentContext, io.opentelemetry.sdk.trace.ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                siblingShutdowns.incrementAndGet();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        long startNanos = System.nanoTime();
+        bootRunner()
+                .withPropertyValues("libo11y.shutdown-timeout=300ms")
+                .withBean("blockingFirst", SpanProcessor.class, () -> blockingFirst)
+                .withBean("healthySibling", SpanProcessor.class, () -> healthySibling)
+                .withBean(
+                        O11yOptionsCustomizer.class,
+                        () -> b -> b.addExtraLogSink(entry -> {
+                            if ("o11y.telemetry.configured".equals(entry.message())) {
+                                throw new IllegalStateException("reject-canary-for-sibling-test");
+                            }
+                        }))
+                .run(ctx -> assertNotNull(ctx.getStartupFailure()));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        assertEquals(1, blockingShutdowns.get(), "blocking sibling shutdown must run once");
+        assertEquals(1, siblingShutdowns.get(), "healthy sibling must still shut down during failed-attach rollback");
+        assertTrue(
+                elapsedMs < 2_500,
+                "failed-attach rollback must stay bounded by shutdownTimeout, took " + elapsedMs + "ms");
+
+        // 3. Unattached user processor bean when management.opentelemetry.enabled=false keeps Spring destroy lifecycle.
+        AtomicInteger unattachedClosed = new AtomicInteger();
+        SpanProcessor unattached = new SpanProcessor() {
+            @Override
+            public void onStart(
+                    io.opentelemetry.context.Context parentContext, io.opentelemetry.sdk.trace.ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                unattachedClosed.incrementAndGet();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        bootRunner()
+                .withPropertyValues("management.opentelemetry.enabled=false")
+                .withBean("unattachedSpanProc", SpanProcessor.class, () -> unattached)
+                .run(ctx -> assertNull(ctx.getStartupFailure()));
+        assertEquals(
+                1,
+                unattachedClosed.get(),
+                "unattached SpanProcessor bean must keep its Spring close/shutdown lifecycle when SDK is disabled");
+    }
+
+    @Test
+    void fallbackTracingObservationHandlerScopesPublicEndpointToHttpServer() {
+        InMemorySpanExporter spans = InMemorySpanExporter.create();
+        new ApplicationContextRunner()
+                .withConfiguration(
+                        AutoConfigurations.of(O11yAutoConfiguration.class, O11yObservationAutoConfiguration.class))
+                .withPropertyValues(
+                        "libo11y.service-name=fallback-public-api",
+                        "libo11y.environment=test",
+                        "libo11y.hermetic=true",
+                        "libo11y.install-logback-appender=false",
+                        "libo11y.http.public-endpoint=true")
+                .withBean(O11yOptionsCustomizer.class, () -> b -> b.addSpanProcessor(SimpleSpanProcessor.create(spans)))
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    io.micrometer.observation.ObservationRegistry registry =
+                            ctx.getBean(io.micrometer.observation.ObservationRegistry.class);
+                    String inboundTrace = "4bf92f3577b34da6a3ce929d0e0e4736";
+                    Map<String, String> headers = Map.of("traceparent", "00-" + inboundTrace + "-00f067aa0ba902b7-01");
+                    io.micrometer.observation.transport.ReceiverContext<Map<String, String>> msgCtx =
+                            new io.micrometer.observation.transport.ReceiverContext<>(
+                                    (carrier, key) -> carrier.get(key));
+                    msgCtx.setCarrier(headers);
+                    io.micrometer.observation.Observation.createNotStarted("kafka.consume", () -> msgCtx, registry)
+                            .observe(() -> {});
+                    SpanData msgSpan = spans.getFinishedSpanItems().stream()
+                            .filter(s -> "kafka.consume".equals(s.getName()))
+                            .findFirst()
+                            .orElseThrow();
+                    assertEquals(
+                            inboundTrace,
+                            msgSpan.getTraceId(),
+                            "fallback tracing handler must preserve inbound traceparent for non-HTTP receivers");
+                });
+    }
+
+    static class AnnotatedTracingService {
+        @io.micrometer.tracing.annotation.NewSpan("annotated.service.work")
+        public void failWithSecret() {
+            throw new IllegalStateException("secret-newspan-aspect-payload");
+        }
+    }
+
+    @Test
+    void autoConfiguredMethodInvocationProcessorScrubsExceptionsOnRealNewSpanBean() {
+        InMemorySpanExporter spans = InMemorySpanExporter.create();
+        bootRunner()
+                .withConfiguration(
+                        AutoConfigurations.of(org.springframework.boot.autoconfigure.aop.AopAutoConfiguration.class))
+                .withPropertyValues("management.observations.annotations.enabled=true")
+                .withBean(O11yOptionsCustomizer.class, () -> b -> b.addSpanProcessor(SimpleSpanProcessor.create(spans)))
+                .withBean(AnnotatedTracingService.class, AnnotatedTracingService::new)
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    assertTrue(
+                            ctx.containsBean("libo11yMethodInvocationProcessor"),
+                            "SafeSpanAspectConfiguration must register libo11yMethodInvocationProcessor when AspectJ is present");
+                    AnnotatedTracingService svc = ctx.getBean(AnnotatedTracingService.class);
+                    assertThrows(IllegalStateException.class, svc::failWithSecret);
+                    SpanData span = spans.getFinishedSpanItems().stream()
+                            .filter(s -> "annotated.service.work".equals(s.getName()))
+                            .findFirst()
+                            .orElseThrow();
+                    assertEquals(
+                            io.opentelemetry.api.trace.StatusCode.ERROR,
+                            span.getStatus().getStatusCode());
+                    assertEquals("", span.getStatus().getDescription());
+                    assertEquals(List.of(), span.getEvents());
+                    assertEquals(
+                            IllegalStateException.class.getName(),
+                            span.getAttributes().get(AttributeKey.stringKey("error.type")));
                 });
     }
 
