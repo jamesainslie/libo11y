@@ -300,7 +300,9 @@ public final class SensitivityPolicy implements SensitivityClassifier {
     @SuppressWarnings("ReferenceEquality")
     private @Nullable Object classifyLogValue(
             String dottedKey, @Nullable Object value, int depth, LogWalk walk, boolean countViolation) {
-        if (!walk.spend() || depth > MAX_DEPTH) {
+        // Check depth before spending budget, matching Go go/logredact.go, so nodes past
+        // MAX_DEPTH do not consume walk budget meant for later siblings.
+        if (depth > MAX_DEPTH || !walk.spend()) {
             return DROPPED_SENTINEL;
         }
         Decision top = classifyScalar(dottedKey, value, Spec.Signal.LOGS, countViolation);

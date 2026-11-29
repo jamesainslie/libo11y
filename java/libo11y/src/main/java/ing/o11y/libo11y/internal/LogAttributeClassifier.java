@@ -10,6 +10,7 @@ import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.api.common.KeyValue;
 import io.opentelemetry.api.common.Value;
 import io.opentelemetry.api.common.ValueType;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import org.jspecify.annotations.Nullable;
@@ -44,12 +45,33 @@ final class LogAttributeClassifier {
      * violation counter.
      */
     static @Nullable Attributes classify(@Nullable Attributes raw, SensitivityPolicy policy) {
-        if (raw == null || raw.isEmpty() || !mayNeedClassification(raw, policy)) {
+        return classifyInternal(raw, policy, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Classifies {@code raw} from its full, untruncated values and applies {@code maxLen} in the
+     * same bounded traversal to retained non-tokenized attributes (including {@link ValueType#BYTES}
+     * leaves), while keeping generated 44-character {@code hmac-sha256:} PII tokens intact.
+     */
+    static Attributes classifyAndLimit(Attributes raw, SensitivityPolicy policy, int maxLen) {
+        if (raw.isEmpty()) {
+            return raw;
+        }
+        Attributes out = classifyInternal(raw, policy, maxLen);
+        return out == null ? raw : out;
+    }
+
+    private static @Nullable Attributes classifyInternal(
+            @Nullable Attributes raw, SensitivityPolicy policy, int maxLen) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        if (maxLen == Integer.MAX_VALUE && !mayNeedClassification(raw, policy)) {
             return null;
         }
         AttributesBuilder out = Attributes.builder();
         boolean[] changed = {false};
-        raw.forEach((key, value) -> changed[0] |= putClassified(out, key, value, policy));
+        raw.forEach((key, value) -> changed[0] |= putClassified(out, key, value, policy, maxLen));
         return changed[0] ? out.build() : null;
     }
 
@@ -75,7 +97,7 @@ final class LogAttributeClassifier {
     // Identity on purpose: walk returns the value it was given when nothing changed.
     @SuppressWarnings("ReferenceEquality")
     private static boolean putClassified(
-            AttributesBuilder out, AttributeKey<?> key, Object value, SensitivityPolicy policy) {
+            AttributesBuilder out, AttributeKey<?> key, Object value, SensitivityPolicy policy, int maxLen) {
         String name = key.getKey();
         if (isClassified(policy, name)) {
             SensitivityPolicy.Decision d = policy.classifyScalar(name, value, Spec.Signal.LOGS, true);
@@ -87,30 +109,87 @@ final class LogAttributeClassifier {
                 return true;
             }
             // KEEP mode: a kept composite PII parent can still hold secret descendants, so keep walking.
-            if (value instanceof Value<?> v && isComposite(v)) {
-                Value<?> walked = walk(name, v, 0, new Walk(), policy);
+            if (value instanceof Value<?> v) {
+                Value<?> walked =
+                        isComposite(v) ? walk(name, v, 0, new Walk(), policy, maxLen) : limitScalarValue(v, maxLen);
                 if (walked != null) {
                     out.put(AttributeKey.valueKey(name), walked);
                 }
                 return walked != v;
             }
-            putRaw(out, key, value);
-            return false;
+            return putLimitedRaw(out, key, value, maxLen);
         }
         if (value instanceof Value<?> v) {
-            Value<?> walked = walk(name, v, 0, new Walk(), policy);
+            Value<?> walked =
+                    isComposite(v) ? walk(name, v, 0, new Walk(), policy, maxLen) : limitScalarValue(v, maxLen);
             if (walked != null) {
                 out.put(AttributeKey.valueKey(name), walked);
             }
             return walked != v;
         }
-        putRaw(out, key, value);
+        return putLimitedRaw(out, key, value, maxLen);
+    }
+
+    @SuppressWarnings({"unchecked", "ReferenceEquality"})
+    private static boolean putLimitedRaw(AttributesBuilder out, AttributeKey<?> key, Object value, int maxLen) {
+        if (maxLen == Integer.MAX_VALUE) {
+            out.put((AttributeKey<Object>) key, value);
+            return false;
+        }
+        if (key.getType() == AttributeType.STRING && value instanceof String s) {
+            if (s.length() > maxLen) {
+                out.put((AttributeKey<String>) key, s.substring(0, maxLen));
+                return true;
+            }
+            out.put((AttributeKey<String>) key, s);
+            return false;
+        }
+        if (key.getType() == AttributeType.STRING_ARRAY && value instanceof List<?> list) {
+            boolean trimmedAny = false;
+            for (Object el : list) {
+                if (el != null && String.valueOf(el).length() > maxLen) {
+                    trimmedAny = true;
+                    break;
+                }
+            }
+            if (!trimmedAny) {
+                out.put((AttributeKey<Object>) key, value);
+                return false;
+            }
+            List<String> trimmed = new ArrayList<>(list.size());
+            for (Object el : list) {
+                if (el == null) {
+                    trimmed.add(null);
+                } else {
+                    String s = String.valueOf(el);
+                    trimmed.add(s.length() <= maxLen ? s : s.substring(0, maxLen));
+                }
+            }
+            out.put((AttributeKey<List<String>>) key, trimmed);
+            return true;
+        }
+        out.put((AttributeKey<Object>) key, value);
         return false;
     }
 
-    @SuppressWarnings("unchecked")
-    private static void putRaw(AttributesBuilder out, AttributeKey<?> key, Object value) {
-        out.put((AttributeKey<Object>) key, value);
+    private static Value<?> limitScalarValue(Value<?> v, int maxLen) {
+        if (maxLen == Integer.MAX_VALUE) {
+            return v;
+        }
+        if (v.getType() == ValueType.STRING) {
+            String s = v.asString();
+            return s.length() <= maxLen ? v : Value.of(s.substring(0, maxLen));
+        }
+        if (v.getType() == ValueType.BYTES) {
+            ByteBuffer buf = ((ByteBuffer) v.getValue()).duplicate();
+            if (buf.remaining() <= maxLen) {
+                return v;
+            }
+            byte[] truncated = new byte[maxLen];
+            buf.get(truncated);
+            return Value.of(truncated);
+        }
+        return v;
     }
 
     private static boolean isComposite(Value<?> v) {
@@ -118,15 +197,16 @@ final class LogAttributeClassifier {
     }
 
     /**
-     * Classifies the members of {@code v}, held under the effective key {@code prefix}. Returns
-     * {@code v} itself when nothing changed, {@code null} when the value is dropped, and a rebuilt
-     * value otherwise.
+     * Classifies the members of {@code v}, held under the effective key {@code prefix}, and applies
+     * {@code maxLen} to retained non-tokenized scalar leaves. Returns {@code v} itself when nothing
+     * changed, {@code null} when the value is dropped, and a rebuilt value otherwise.
      */
     // Identity on purpose: walk returns the value it was given when nothing changed.
     @SuppressWarnings({"unchecked", "ReferenceEquality"})
-    private static @Nullable Value<?> walk(String prefix, Value<?> v, int depth, Walk walk, SensitivityPolicy policy) {
+    private static @Nullable Value<?> walk(
+            String prefix, Value<?> v, int depth, Walk walk, SensitivityPolicy policy, int maxLen) {
         if (!isComposite(v)) {
-            return v;
+            return limitScalarValue(v, maxLen);
         }
         if (depth >= SensitivityPolicy.MAX_DEPTH || !walk.spend()) {
             return null;
@@ -134,7 +214,7 @@ final class LogAttributeClassifier {
         boolean changed = false;
         if (v.getType() == ValueType.KEY_VALUE_LIST) {
             List<KeyValue> members = (List<KeyValue>) v.getValue();
-            List<KeyValue> kept = new ArrayList<>(members.size());
+            List<KeyValue> kept = new ArrayList<>(Math.min(members.size(), 64));
             for (KeyValue m : members) {
                 if (!walk.spend()) {
                     changed = true;
@@ -151,10 +231,10 @@ final class LogAttributeClassifier {
                         out = Value.of(String.valueOf(d.value()));
                     } else {
                         // KEEP mode: continue walking composites so a secret descendant cannot escape.
-                        out = walk(key, mv, depth + 1, walk, policy);
+                        out = walk(key, mv, depth + 1, walk, policy, maxLen);
                     }
                 } else {
-                    out = walk(key, mv, depth + 1, walk, policy);
+                    out = walk(key, mv, depth + 1, walk, policy, maxLen);
                 }
                 if (out != mv) {
                     changed = true;
@@ -169,13 +249,13 @@ final class LogAttributeClassifier {
             return kept.isEmpty() ? null : Value.of(kept.toArray(new KeyValue[0]));
         }
         List<Value<?>> elements = (List<Value<?>>) v.getValue();
-        List<Value<?>> kept = new ArrayList<>(elements.size());
+        List<Value<?>> kept = new ArrayList<>(Math.min(elements.size(), 64));
         for (Value<?> e : elements) {
             if (isComposite(e) && !walk.spend()) {
                 changed = true;
                 break;
             }
-            Value<?> out = walk(prefix, e, depth + 1, walk, policy);
+            Value<?> out = walk(prefix, e, depth + 1, walk, policy, maxLen);
             if (out != e) {
                 changed = true;
             }

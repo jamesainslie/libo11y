@@ -267,7 +267,9 @@ public final class PiiTokenizer {
     private static final List<ObjPair> EMPTY_OBJECT = Collections.unmodifiableList(new ArrayList<>(0));
 
     private static Object buildNode(@Nullable Object value, int depth, Walk walk) {
-        if (!walk.spend() || depth > MAX_COMPOSITE_DEPTH) {
+        // Check depth before spending budget, matching Go go/policy.go, so nodes past
+        // MAX_COMPOSITE_DEPTH do not consume walk budget meant for later siblings.
+        if (depth > MAX_COMPOSITE_DEPTH || !walk.spend()) {
             return CANONICAL_TRUNCATED;
         }
         if (value == null) {
