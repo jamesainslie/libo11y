@@ -12,7 +12,7 @@ from opentelemetry._logs import LogRecord
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import INVALID_SPAN, NonRecordingSpan, SpanContext, TraceFlags
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
 from libo11y.options import PIIMode
 from libo11y.spec import (
@@ -149,11 +149,17 @@ def test_assert_conforms_accepts_a_complete_event() -> None:
 
 
 def _emit_otel(rec: Recorder, body: str, span_context: SpanContext | None) -> None:
-    """Emit an SDK log record that carries span_context, or no span when it is None."""
-    span = NonRecordingSpan(span_context) if span_context is not None else INVALID_SPAN
-    rec.telemetry.logger_provider.get_logger("bridge").emit(
-        LogRecord(body=body, context=trace.set_span_in_context(span))
-    )
+    """Emit a synthetic OTLP record carrying span_context (or 0/0) under the current context."""
+    from libo11y._internal.logs_bridge import ReadWriteLogRecord
+
+    lr = LogRecord(body=body)
+    if span_context is None:
+        lr.trace_id = 0
+        lr.span_id = 0
+    else:
+        lr.trace_id = span_context.trace_id
+        lr.span_id = span_context.span_id
+    rec._log_emissions.on_emit(ReadWriteLogRecord(log_record=lr))  # pyright: ignore[reportPrivateUsage]
 
 
 def test_assert_correlated_passes_for_logs_inside_and_outside_spans() -> None:
@@ -420,3 +426,35 @@ def test_assert_triangle_fails_when_log_export_is_disabled() -> None:
             r"of one of 1 recorded span\(s\)",
         ):
             rec.assert_triangle("tri.latency")
+
+
+def test_assert_correlated_respects_explicit_empty_and_non_ambient_otel_log_contexts() -> None:
+    from opentelemetry import trace
+    from opentelemetry.context import Context
+
+    with start_recorder(service_name="direct-ctx-corr") as rec:
+        tracer = rec.telemetry.tracer_provider.get_tracer("t")
+        otel_logger = rec.telemetry.logger_provider.get_logger("direct")
+
+        with tracer.start_as_current_span("explicit-span") as explicit_sp:
+            explicit_sc = explicit_sp.get_span_context()
+            explicit_ctx = trace.set_span_in_context(explicit_sp)
+
+        with tracer.start_as_current_span("outer-span") as outer_sp:
+            outer_sc = outer_sp.get_span_context()
+            otel_logger.emit(body="ambient")
+            otel_logger.emit(body="detached", context=Context())
+            otel_logger.emit(body="explicit", context=explicit_ctx)
+
+        rec.assert_correlated()
+
+        by_body = {r.log_record.body: r.log_record for r in rec.otel_logs()}
+        assert (by_body["ambient"].trace_id, by_body["ambient"].span_id) == (
+            outer_sc.trace_id,
+            outer_sc.span_id,
+        )
+        assert (by_body["detached"].trace_id, by_body["detached"].span_id) == (0, 0)
+        assert (by_body["explicit"].trace_id, by_body["explicit"].span_id) == (
+            explicit_sc.trace_id,
+            explicit_sc.span_id,
+        )
