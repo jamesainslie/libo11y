@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import time
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from types import TracebackType
@@ -491,10 +491,50 @@ def safe_format_span_name[T](
         return None
 
 
+def split_host_port(hostport: str) -> tuple[str | None, int | None]:
+    """Split a Host or :authority header value into (host, port).
+
+    Handles ``host``, ``host:port``, ``[ipv6]``, and ``[ipv6]:port``. Returns
+    ``(None, None)`` when the value is empty or malformed.
+    """
+    value = hostport.split(",", 1)[0].strip()
+    if not value:
+        return None, None
+    if value.startswith("["):
+        end = value.find("]")
+        if end <= 1:
+            return None, None
+        host = value[1:end]
+        rest = value[end + 1 :]
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            return None, None
+        port_str = rest[1:]
+        if not port_str.isascii() or not port_str.isdigit():
+            return None, None
+        port = int(port_str)
+        return (host, port) if 1 <= port <= 65535 else (None, None)
+    if ":" in value:
+        if value.count(":") > 1:
+            return None, None
+        host, _, port_str = value.rpartition(":")
+        if not host or not port_str.isascii() or not port_str.isdigit():
+            return None, None
+        port = int(port_str)
+        return (host, port) if 1 <= port <= 65535 else (None, None)
+    return value, None
+
+
+def strip_header_names(names: Iterable[str], headers: MutableMapping[str, str]) -> None:
+    """Remove every named header from headers."""
+    for name in names:
+        headers.pop(name, None)
+
+
 def strip_headers(propagator: TextMapPropagator, headers: MutableMapping[str, str]) -> None:
     """Remove every header propagator injects, such as traceparent and baggage."""
-    for name in propagator.fields:
-        headers.pop(name, None)
+    strip_header_names(propagator.fields, headers)
 
 
 # ---------------------------------------------------------------- server requests
@@ -738,15 +778,38 @@ def should_propagate[T](propagate_fn: Callable[[T], bool] | None, destination: T
         return False
 
 
+class _RecordingHeaderSetter(Setter[MutableMapping[str, str]]):
+    """OTel Setter that forwards writes to headers and records the keys written."""
+
+    __slots__ = ("written",)
+
+    def __init__(self) -> None:
+        self.written: set[str] = set()
+
+    def set(self, carrier: MutableMapping[str, str], key: str, value: str) -> None:
+        self.written.add(key)
+        carrier[key] = value
+
+
 class ClientExchange:
     """One instrumented client request: its span and its outcome.
 
     The httpx transports and the requests adapter start it, send the request
-    with ``context`` current, and call finish once with the response status or
-    the error.
+    with ``context`` current, record response headers and duration via
+    ``record_response`` when headers arrive, and end the span once when the
+    response body finishes or closes (or call ``finish(error=...)`` if the
+    exchange fails before a response arrives).
     """
 
-    __slots__ = ("_finished", "_instruments", "_metric_attrs", "_start_ns", "context", "span")
+    __slots__ = (
+        "_finished",
+        "_headers_recorded",
+        "_instruments",
+        "_metric_attrs",
+        "_start_ns",
+        "context",
+        "span",
+    )
 
     def __init__(
         self,
@@ -759,6 +822,7 @@ class ClientExchange:
         peer_service: str | None,
     ) -> None:
         self._finished = False
+        self._headers_recorded = False
         self._instruments = instruments
         method, exact = normalize_method(method_raw)
         attrs: dict[str, AttributeValue] = {"http.request.method": method, "url.full": url_full}
@@ -778,9 +842,24 @@ class ClientExchange:
         self.context: Context = trace.set_span_in_context(self.span)
         self._start_ns = time.perf_counter_ns()
 
-    def inject(self, headers: MutableMapping[str, str]) -> None:
-        """Inject the client span's trace context and baggage into headers."""
-        self._instruments.propagator.inject(headers, context=self.context, setter=HEADER_SETTER)
+    def inject(self, headers: MutableMapping[str, str]) -> frozenset[str]:
+        """Inject the client span's trace context and baggage into headers.
+
+        Errors from the propagator or a user predicate are reported by class
+        only and never abort the outbound request. Returns the header names
+        written plus the propagator's declared fields.
+        """
+        setter = _RecordingHeaderSetter()
+        try:
+            self._instruments.propagator.inject(headers, context=self.context, setter=setter)
+        except Exception as exc:
+            default_error_handler(
+                RuntimeError(
+                    f"propagator.inject raised {type(exc).__name__}, "
+                    "trace context may be incomplete"
+                )
+            )
+        return frozenset(setter.written) | frozenset(self._instruments.propagator.fields)
 
     def strip(self, headers: MutableMapping[str, str]) -> None:
         """Remove every header the propagator injects, such as traceparent and baggage."""
@@ -789,6 +868,47 @@ class ClientExchange:
     def observe(self) -> _ObserveClientExchange:
         """Run with span active, finalizing on any Exception or BaseException."""
         return _ObserveClientExchange(self)
+
+    def record_response(
+        self,
+        *,
+        status_code: int,
+        protocol_version: str | None = None,
+    ) -> None:
+        """Record response attributes and request duration without ending the span.
+
+        Matches Go otelhttp's duration measurement point (when headers arrive)
+        while leaving the span open until response body completion or close.
+        """
+        if self._finished or self._headers_recorded:
+            return
+        self._headers_recorded = True
+        elapsed_s = (time.perf_counter_ns() - self._start_ns) / 1e9
+        span = self.span
+        metric_attrs = dict(self._metric_attrs)
+        span.set_attribute("http.response.status_code", status_code)
+        metric_attrs["http.response.status_code"] = status_code
+        if protocol_version:
+            span.set_attribute("network.protocol.version", protocol_version)
+            metric_attrs["network.protocol.version"] = protocol_version
+        if status_code >= 400:
+            error_type = error_type_for_status(status_code)
+            _mark_failed(span, None, error_type)
+            metric_attrs["error.type"] = error_type
+        self._instruments.duration.record(elapsed_s, metric_attrs, context=self.context)
+
+    def fail_body(self, error: BaseException) -> None:
+        """Record an error raised while reading the response body on the open span."""
+        if self._finished:
+            return
+        _mark_failed(self.span, error, error_type_for_exception(error))
+
+    def end_span(self) -> None:
+        """End the client span once (idempotent)."""
+        if self._finished:
+            return
+        self._finished = True
+        self.span.end()
 
     def finish(
         self,
@@ -800,28 +920,54 @@ class ClientExchange:
         """Record the outcome, measure the duration and end the span (idempotent)."""
         if self._finished:
             return
-        self._finished = True
-        elapsed_s = (time.perf_counter_ns() - self._start_ns) / 1e9
-        span = self.span
-        metric_attrs = dict(self._metric_attrs)
         try:
-            if status_code is not None:
-                span.set_attribute("http.response.status_code", status_code)
-                metric_attrs["http.response.status_code"] = status_code
-            if protocol_version:
-                span.set_attribute("network.protocol.version", protocol_version)
-                metric_attrs["network.protocol.version"] = protocol_version
-            error_type: str | None = None
-            if error is not None:
-                error_type = error_type_for_exception(error)
-            elif status_code is not None and status_code >= 400:
-                error_type = error_type_for_status(status_code)
-            if error_type is not None:
-                _mark_failed(span, error, error_type)
-                metric_attrs["error.type"] = error_type
-            self._instruments.duration.record(elapsed_s, metric_attrs, context=self.context)
+            if not self._headers_recorded:
+                self._headers_recorded = True
+                elapsed_s = (time.perf_counter_ns() - self._start_ns) / 1e9
+                span = self.span
+                metric_attrs = dict(self._metric_attrs)
+                if status_code is not None:
+                    span.set_attribute("http.response.status_code", status_code)
+                    metric_attrs["http.response.status_code"] = status_code
+                if protocol_version:
+                    span.set_attribute("network.protocol.version", protocol_version)
+                    metric_attrs["network.protocol.version"] = protocol_version
+                error_type: str | None = None
+                if error is not None:
+                    error_type = error_type_for_exception(error)
+                elif status_code is not None and status_code >= 400:
+                    error_type = error_type_for_status(status_code)
+                if error_type is not None:
+                    _mark_failed(span, error, error_type)
+                    metric_attrs["error.type"] = error_type
+                self._instruments.duration.record(elapsed_s, metric_attrs, context=self.context)
+            elif error is not None:
+                self.fail_body(error)
         finally:
-            span.end()
+            self.end_span()
+
+
+class BodySpanGuard:
+    """Record any body-read Exception or BaseException (except GeneratorExit) and end the span."""
+
+    __slots__ = ("_exchange",)
+
+    def __init__(self, exchange: ClientExchange) -> None:
+        self._exchange = exchange
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, tb
+        if exc is not None and not isinstance(exc, GeneratorExit):
+            self._exchange.fail_body(exc)
+            self._exchange.end_span()
 
 
 class _ObserveClientExchange:

@@ -303,9 +303,7 @@ async def test_connect_async_and_sync_interceptors_with_canonical_line() -> None
                 http_method="POST",
                 request_headers=Headers(dict(ctx.request_headers.items())),
             )
-            s_srv_tok = s_srv.on_start_sync(s_srv_ctx)
-            s_srv.on_end_sync(s_srv_tok, s_srv_ctx, None)
-            return req
+            return s_srv.intercept_unary_sync(lambda r, _c: r, req, s_srv_ctx)
 
         s_cli.intercept_unary_sync(_sync_call, StringValue(value="hi"), s_cli_ctx)
 

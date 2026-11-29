@@ -20,6 +20,7 @@ from libo11y._internal.http_common import (
     reset_route_slot,
     safe_format_span_name,
     set_current_route,
+    split_host_port,
 )
 from libo11y.record import start_record
 
@@ -229,16 +230,25 @@ def _request_attributes(
     scope: ASGIScope, path: str, headers: Mapping[str, str]
 ) -> dict[str, AttributeValue]:
     attrs: dict[str, AttributeValue] = {"url.path": path}
-    query: object = scope.get("query_string")
-    if isinstance(query, bytes | bytearray) and query:
-        attrs["url.query"] = bytes(query).decode("latin1")
-    server: object = scope.get("server")
-    if isinstance(server, list | tuple):
-        server_seq = cast(Sequence[object], server)
-        if server_seq and isinstance(server_seq[0], str) and server_seq[0]:
-            attrs["server.address"] = server_seq[0]
-            if len(server_seq) >= 2 and isinstance(server_seq[1], int):
-                attrs["server.port"] = server_seq[1]
+    host_header = headers.get("host") or headers.get(":authority")
+    addr, port = split_host_port(host_header) if host_header else (None, None)
+    if addr is not None:
+        attrs["server.address"] = addr
+        if port is not None:
+            attrs["server.port"] = port
+    else:
+        server: object = scope.get("server")
+        if isinstance(server, list | tuple):
+            server_seq = cast(Sequence[object], server)
+            if server_seq and isinstance(server_seq[0], str) and server_seq[0]:
+                attrs["server.address"] = server_seq[0]
+                if (
+                    len(server_seq) >= 2
+                    and isinstance(server_seq[1], int)
+                    and not isinstance(server_seq[1], bool)
+                    and server_seq[1] > 0
+                ):
+                    attrs["server.port"] = server_seq[1]
     client: object = scope.get("client")
     if isinstance(client, list | tuple):
         client_seq = cast(Sequence[object], client)

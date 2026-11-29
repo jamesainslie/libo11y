@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from contextvars import Context
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import httpx
@@ -569,3 +569,127 @@ async def test_connect_async_stream_cancellation_records_canceled_once() -> None
         assert attrs["error.type"] == "CANCELED"
         (point,) = rec.metric_points("rpc.client.call.duration")
         assert point["count"] == 1
+
+
+def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_paths() -> None:
+    import io
+    import struct
+
+    from libo11y.record import current_record, start_record
+
+    def _connect_frame(payload: bytes) -> bytes:
+        return struct.pack(">BI", 0, len(payload)) + payload
+
+    def _wsgi_stream_env(value: str) -> dict[str, Any]:
+        body = _connect_frame(f'"{value}"'.encode())
+        return {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/demo.Echo/Stream",
+            "QUERY_STRING": "",
+            "CONTENT_TYPE": "application/connect+json",
+            "CONTENT_LENGTH": str(len(body)),
+            "SERVER_NAME": "connect.test",
+            "SERVER_PORT": "8080",
+            "SERVER_PROTOCOL": "HTTP/1.1",
+            "wsgi.url_scheme": "http",
+            "wsgi.input": io.BytesIO(body),
+            "wsgi.errors": io.StringIO(),
+        }
+
+    def _stream_with_crash(request: StringValue, _ctx: RPCContext) -> Iterator[StringValue]:
+        yield StringValue(value="first")
+        if request.value == "crash":
+            raise RuntimeError("secret-panic-detail")
+        yield StringValue(value="second")
+
+    with start_recorder(service_name="connect-contract") as rec:
+        interceptor = instrument.sync_server_interceptor(
+            telemetry=rec.telemetry, canonical_line=True
+        )
+        app = _WSGIApp(
+            endpoints={
+                _path(STREAM): EndpointSync.server_stream(
+                    method=STREAM, function=_stream_with_crash
+                ),
+            },
+            interceptors=[interceptor],
+        )
+        caller_tracer = rec.telemetry.tracer_provider.get_tracer("caller")
+        with (
+            caller_tracer.start_as_current_span("caller-root") as caller_span,
+            start_record() as caller_rec,
+        ):
+            caller_sc = caller_span.get_span_context()
+
+            # 0. Direct SyncServerInterceptor close BEFORE first next(): finalizes synchronously
+            # on all Python versions (including 3.12) while leaving caller context clean.
+            from connectrpc.request import Headers as ConnectHeaders
+
+            direct_ctx: RPCContext = RequestContext(
+                method=STREAM,
+                http_method="POST",
+                request_headers=ConnectHeaders(),
+            )
+            direct_stream = interceptor.intercept_server_stream_sync(
+                _stream_with_crash, StringValue(value="success"), direct_ctx
+            )
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert current_record() is caller_rec
+            getattr(direct_stream, "close")()  # noqa: B009
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert current_record() is caller_rec
+            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 1
+
+            # 1. Close WSGI response BEFORE iterating it and release the iterable (as a WSGI
+            # server does on request exit): CPython 3.12 clears an unstarted generator's frame
+            # only when the generator reference drops, finalizing the stream on close/release.
+            statuses: list[str] = []
+            resp1 = app(
+                _wsgi_stream_env("success"),
+                lambda s, _h, _e=None: statuses.append(s) or (lambda _b: None),
+            )
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert current_record() is caller_rec
+            getattr(resp1, "close")()  # noqa: B009
+            del resp1
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert current_record() is caller_rec
+            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 2
+
+            # 2. Early close after consuming one chunk: finalizes once, caller context stays clean.
+            resp2 = app(
+                _wsgi_stream_env("success"),
+                lambda s, _h, _e=None: statuses.append(s) or (lambda _b: None),
+            )
+            it2 = iter(resp2)
+            _first_chunk = next(it2)
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            getattr(resp2, "close")()  # noqa: B009
+            del it2, resp2
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 3
+
+            # 3. Full exhaustion: finalizes once.
+            resp3 = app(
+                _wsgi_stream_env("success"),
+                lambda s, _h, _e=None: statuses.append(s) or (lambda _b: None),
+            )
+            chunks = list(resp3)
+            assert len(chunks) >= 2
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 4
+
+            # 4. Stream raises non-ConnectError: recorded as INTERNAL with empty wire message.
+            resp4 = app(
+                _wsgi_stream_env("crash"),
+                lambda s, _h, _e=None: statuses.append(s) or (lambda _b: None),
+            )
+            err_chunks = b"".join(resp4)
+            assert b"secret-panic-detail" not in err_chunks
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+
+        server_spans = [s for s in rec.spans() if s.kind is SpanKind.SERVER]
+        assert len(server_spans) == 5
+        assert (server_spans[4].attributes or {})["rpc.response.status_code"] == "INTERNAL"
+        pts = rec.metric_points("rpc.server.call.duration")
+        assert sum(p["count"] for p in pts) == 5
