@@ -8,7 +8,7 @@
 # command.
 #
 # Usage: java-release-check.sh [VERSION] [--dist DIR [--central-bundle FILE]]
-#   VERSION defaults to v0.1.0 (the leading v is optional).
+#   VERSION defaults to v0.2.0 (the leading v is optional).
 #   --dist DIR writes the release assets into DIR after the checks pass:
 #     the six jars, libo11y-java-vVERSION-maven-repository.tar.gz (the
 #     repository layout, which Maven or Gradle reads as a file:// repository)
@@ -87,7 +87,7 @@ if [[ "${1:-}" == "--verify-staged-only" ]]; then
 	exit 0
 fi
 
-version="v0.1.0"
+version="v0.2.0"
 dist=""
 central_bundle=""
 positional=0

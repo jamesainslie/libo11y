@@ -49,7 +49,7 @@ OpenTelemetry Ruby (`opentelemetry-sdk`, `opentelemetry-metrics-sdk`,
 by row. .NET (`dotnet/`, `dotnet/v0.1.0`)
 targets .NET 10 over `OpenTelemetry` 1.21.0 (`Activity`, `Meter`, `ILogger`),
 shipping `Libo11y.Spec`, `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db`,
-`Libo11y.Testing`, and `Libo11y.Cli`. Java (`java/`, `java/v0.1.0`) targets
+`Libo11y.Testing`, and `Libo11y.Cli`. Java (`java/`, `java/v0.2.0`) targets
 Java 21+ over OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer
 Tracing 1.8.0 and Spring Boot 4.2.0, shipping `libo11y-bom`, `libo11y-spec`,
 `libo11y`, `libo11y-micrometer`, `libo11y-spring-boot-starter`,
@@ -284,7 +284,7 @@ a deliberately different form or leave a gap.
 
 ## Java status
 
-The Java columns describe the `libo11y-*` Maven artifacts (`java/v0.1.0`) on
+The Java columns describe the `libo11y-*` Maven artifacts (`java/v0.2.0`) on
 Java 21 and later, built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0,
 Micrometer Tracing 1.8.0 and Spring Boot 4.2.0. The rows are the capabilities
 of the matrix above, in the same order.
@@ -434,14 +434,9 @@ them on 2026-11-28, and the next .NET release fixes them.
   from libo11y's own instrumentation.
 - The `o11y.config.*` keys differ from the registered ones.
 
-`java/v0.1.0` has this known defect. It is tracked in
-[#184](https://github.com/libo11y/libo11y/issues/184) and is being fixed
-for the next Java release.
-
-- The container detector reads the container ID from `/proc/self/cgroup`
-  only. On a cgroup v2 host it reports no `container.id`, and on a host that
-  is not a container it can report a short wrong value, such as `3` taken from
-  a systemd session scope name.
+`java/v0.1.0` had several, including cgroup v2 container ID detection
+([#184](https://github.com/libo11y/libo11y/issues/184)), which `java/v0.2.0`
+fixed. [`java/CHANGELOG.md`](../java/CHANGELOG.md) lists them.
 
 `ruby/v0.1.0` had several, which the first review of the Ruby implementation
 found and `ruby/v0.2.0` fixed. [`ruby/CHANGELOG.md`](../ruby/CHANGELOG.md)

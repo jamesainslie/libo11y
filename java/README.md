@@ -2,11 +2,6 @@
 
 Java 21+ implementation of the libo11y telemetry contract ([docs/DESIGN.md](../docs/DESIGN.md)) built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer Tracing 1.8.0, and Spring Boot 4.2.0 (spec 1.3.0).
 
-This README describes the code on `main`, which has changes that are not
-released yet. [CHANGELOG.md](CHANGELOG.md) lists them under `Unreleased`.
-The README for the latest release is at the
-[`java/v0.1.0` tag](https://github.com/libo11y/libo11y/blob/java/v0.1.0/java/README.md).
-
 ## Modules (`groupId: ing.o11y`)
 
 | Artifact | Purpose |
@@ -30,7 +25,7 @@ the dependencies:
         <dependency>
             <groupId>ing.o11y</groupId>
             <artifactId>libo11y-bom</artifactId>
-            <version>0.1.0</version>
+            <version>0.2.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -78,8 +73,8 @@ with its POM, sources and javadoc in Maven repository layout. Download and
 unpack it next to your build:
 
 ```sh
-curl -fsSLO https://github.com/libo11y/libo11y/releases/download/java/v0.1.0/libo11y-java-v0.1.0-maven-repository.tar.gz
-tar -xzf libo11y-java-v0.1.0-maven-repository.tar.gz
+curl -fsSLO https://github.com/libo11y/libo11y/releases/download/java/v0.2.0/libo11y-java-v0.2.0-maven-repository.tar.gz
+tar -xzf libo11y-java-v0.2.0-maven-repository.tar.gz
 ```
 
 Then add the directory as a repository. In Maven:
@@ -88,7 +83,7 @@ Then add the directory as a repository. In Maven:
 <repositories>
     <repository>
         <id>libo11y-release</id>
-        <url>file://${project.basedir}/libo11y-java-v0.1.0-maven-repository</url>
+        <url>file://${project.basedir}/libo11y-java-v0.2.0-maven-repository</url>
     </repository>
 </repositories>
 ```
@@ -97,7 +92,7 @@ In Gradle:
 
 ```kotlin
 repositories {
-    maven { url = uri("libo11y-java-v0.1.0-maven-repository") }
+    maven { url = uri("libo11y-java-v0.2.0-maven-repository") }
     mavenCentral()
 }
 ```
@@ -644,7 +639,7 @@ code is `INVALID_CARRIER`.
 `libo11y-cli` validates application registry files:
 
 ```sh
-java -jar libo11y-cli-0.1.0.jar registry check registry.yaml
+java -jar libo11y-cli-0.2.0.jar registry check registry.yaml
 ```
 
 The dependency jars must sit beside the CLI jar. The command prints one
