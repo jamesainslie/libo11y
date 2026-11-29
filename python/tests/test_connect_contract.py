@@ -471,3 +471,101 @@ async def test_client_transport_exception_has_one_event_and_safe_status(mode: Mo
         assert span.status.status_code is StatusCode.ERROR
         assert span.status.description is None
         assert [event.name for event in span.events] == ["exception"]
+
+
+async def test_connect_async_stream_scopes_span_context_and_supports_cross_task_close() -> None:
+    import asyncio
+
+    with start_recorder(service_name="connect-contract") as rec:
+        caller_tracer = rec.telemetry.tracer_provider.get_tracer("caller")
+        async with _client("asgi", rec) as client:
+            assert isinstance(client, ConnectClient)
+            with caller_tracer.start_as_current_span("caller-root") as caller_span:
+                caller_sc = caller_span.get_span_context()
+                responses = client.execute_server_stream(
+                    request=StringValue(value="success"), method=STREAM
+                )
+                first = await anext(responses)
+                assert first.value == "first"
+                # Between yields, caller code must see its own span, not the RPC span.
+                assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+                # Closing the async stream from another task must succeed cleanly.
+                close_fn = getattr(responses, "aclose")  # noqa: B009
+                await asyncio.create_task(close_fn())
+                assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+
+        client_spans = [s for s in rec.spans() if s.kind is SpanKind.CLIENT]
+        assert len(client_spans) == 1
+        assert client_spans[0].name == "demo.Echo/Stream"
+        (point,) = rec.metric_points("rpc.client.call.duration")
+        assert point["count"] == 1
+
+
+async def test_connect_sync_stream_scopes_span_context_and_supports_early_close() -> None:
+    with start_recorder(service_name="connect-contract") as rec:
+        caller_tracer = rec.telemetry.tracer_provider.get_tracer("caller")
+        async with _client("wsgi", rec) as client:
+            assert isinstance(client, ConnectClientSync)
+            with caller_tracer.start_as_current_span("caller-root") as caller_span:
+                caller_sc = caller_span.get_span_context()
+                responses = client.execute_server_stream(
+                    request=StringValue(value="success"), method=STREAM
+                )
+                first = next(responses)
+                assert first.value == "first"
+                assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+                getattr(responses, "close")()  # noqa: B009
+                assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+
+        client_spans = [s for s in rec.spans() if s.kind is SpanKind.CLIENT]
+        assert len(client_spans) == 1
+        assert client_spans[0].name == "demo.Echo/Stream"
+        (point,) = rec.metric_points("rpc.client.call.duration")
+        assert point["count"] == 1
+
+
+async def test_connect_async_stream_cancellation_records_canceled_once() -> None:
+    import asyncio
+
+    from connectrpc.method import IdempotencyLevel, MethodInfo, StreamType
+    from connectrpc.request import Headers, RequestContext
+
+    with start_recorder(service_name="connect-contract") as rec:
+        interceptor = instrument.client_interceptor(telemetry=rec.telemetry)
+        ctx: RequestContext[str, str] = RequestContext(
+            method=MethodInfo(
+                name="Stream",
+                service_name="demo.Echo",
+                input=str,
+                output=str,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+                stream_type=StreamType.SERVER_STREAM,
+            ),
+            http_method="POST",
+            request_headers=Headers(),
+            server_address="connect.test:8080",
+        )
+
+        async def hanging_stream(_req: str, _ctx: RequestContext[str, str]) -> AsyncIterator[str]:
+            yield "one"
+            await asyncio.sleep(10)
+
+        stream = interceptor.intercept_server_stream(hanging_stream, "req", ctx)
+        assert await anext(stream) == "one"
+
+        async def _pull_next() -> str:
+            return await anext(stream)
+
+        task: asyncio.Task[str] = asyncio.create_task(_pull_next())
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        client_spans = [s for s in rec.spans() if s.kind is SpanKind.CLIENT]
+        assert len(client_spans) == 1
+        attrs = client_spans[0].attributes or {}
+        assert attrs["rpc.response.status_code"] == "CANCELED"
+        assert attrs["error.type"] == "CANCELED"
+        (point,) = rec.metric_points("rpc.client.call.duration")
+        assert point["count"] == 1

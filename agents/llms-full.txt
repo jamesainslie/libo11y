@@ -4566,24 +4566,24 @@ current releases" lists those.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Three OTLP signals (traces, metrics, logs) | full | all three on by default | full | all three on by default, over `http/protobuf` or `http/json` | full | all three on by default, over `http/protobuf`, `http/json`, or `grpc` (own HTTP/2 client, h2c and TLS ALPN `h2`) | full | all three on by default, over `http/protobuf` (default) or `grpc` (`libo11y[grpc]`) | full | all three on by default, over `http/protobuf`, `http/json`, or `grpc` (h2c and TLS ALPN `h2`) via the Zig engine | full | all three on by default, over `http/protobuf`, `http/json`, or `grpc` (features `otlp-http` and `otlp-grpc`, both on by default) |
 | Explicit init returning an owned handle, typed init errors | full | `Setup`/`New` -> `SDK`; `ErrAlreadySetup`, `ErrNoServiceName`, `ErrNoEnvironment`, `ErrInvalidEnvironment`, `ErrPIIHashKey`, `ErrInvalidAppRegistry`, wrapped exporter errors | idiom | `setup`/`createTelemetry` -> `Telemetry`. One `O11yError` class whose `code` names the failure (`ALREADY_SETUP`, `NO_SERVICE_NAME`, `NO_ENVIRONMENT`, `INVALID_ENVIRONMENT`, `PII_HASH_KEY`, `INVALID_APP_REGISTRY`, `CANARY_REJECTED`, `UNSUPPORTED_PROTOCOL`, `EXPORTER`), with Go's messages, and two codes with no Go counterpart, `UNSUPPORTED_PROPAGATOR` and `INVALID_OPTION` | full | `o11y.setup`/`o11y.init` -> `*o11y.Telemetry`; closed error set `o11y.SetupError` (`AlreadySetup`, `NoServiceName`, `NoEnvironment`, `InvalidEnvironment`, `PIIHashKey`, `InvalidAppRegistry`, `CanaryRejected`, `UnsupportedProtocol`, `Exporter`, `OutOfMemory`) plus optional `*o11y.Diagnostic` carrying Go's message text | full | `setup`/`init` -> `Telemetry` (context manager); `O11yError` subclasses (`AlreadySetup`, `NoServiceName`, `NoEnvironment`, `InvalidEnvironment`, `PIIHashKey`, `InvalidAppRegistry`, `CanaryRejected`, `UnsupportedProtocol`, `ExporterError`, `ExportFailed`, `ForeignProvider`, `InvalidOption`, `UnknownPropagator`, `InvalidCarrier`); `setup()` installs delegating global providers once and rejects foreign host providers | full | `o11y_setup`/`o11y_init` -> `o11y_sdk_t *`; typed `o11y_err_t` enum (`O11Y_ERR_ALREADY_SETUP`, `O11Y_ERR_NO_SERVICE_NAME`, `O11Y_ERR_NO_ENVIRONMENT`, `O11Y_ERR_INVALID_ENVIRONMENT`, `O11Y_ERR_PII_HASH_KEY`, `O11Y_ERR_INVALID_APP_REGISTRY`, `O11Y_ERR_CANARY_REJECTED`, `O11Y_ERR_UNSUPPORTED_PROTOCOL`, `O11Y_ERR_UNSUPPORTED_PROPAGATOR`, `O11Y_ERR_EXPORTER`, `O11Y_ERR_OUT_OF_MEMORY`, `O11Y_ERR_INVALID_ARGUMENT`) plus optional `o11y_diagnostic_t` | full | `Builder::setup`/`Builder::build` -> `Sdk`; `#[non_exhaustive] enum Error` (`AlreadySetup`, `NoServiceName`, `NoEnvironment`, `InvalidEnvironment`, `PiiHashKey`, `ReadAppRegistry`, `ParseAppRegistry`, `InvalidAppRegistry`, `DuplicateAppNamespace`, `ForeignTracingSubscriber`, `StartupCanary`, exporter and propagator variants) naming Rust `Builder` options |
-| Idempotent bounded shutdown, per-signal errors | full | `Shutdown` runs once (atomic election), flushes all signals concurrently under one deadline (5s default), aggregates with `errors.Join`; later and concurrent callers get the same result or their own context error | idiom | every `shutdown` call returns the first call's promise, which never rejects. Logs, metrics and traces stop concurrently under one deadline (5000 ms default), and the promise resolves a `SignalReport` with one error per signal whose shutdown fails or misses the deadline. A signal whose final export the collector rejects, refuses or times out is in the report | full | `Telemetry.shutdown` runs once (atomic election), flushes logs, metrics, and traces concurrently under one deadline (5 s default), returns `ShutdownReport` with one `?ExportError` per signal, including a trace or log batch the collector rejects while the queue drains. Concurrent and later callers receive the same report, and a caller whose own deadline passes first gets `error.Timeout` for every signal | idiom | `shutdown(timeout=5.0)` / `ashutdown(timeout=5.0)` runs once (lock-elected) and `force_flush(timeout=5.0)` flushes logs, metrics, and traces concurrently under one deadline on daemon threads, returning a truth-testable `ShutdownReport` with per-signal errors and timeouts (including export rejections and in-flight batches) and emitting `o11y.telemetry.dropped` at INFO; concurrent and later callers receive the same report or their own timeout | full | `o11y_shutdown(sdk, timeout_ms, &report)` runs once (atomic election), flushes all three signals concurrently under one deadline (5000 ms default when `timeout_ms == 0`), fills `o11y_shutdown_report_t` with per-signal `o11y_err_t` | full | `Sdk::shutdown` / `shutdown_with_timeout` / `shutdown_async` runs once (atomic election), flushes logs, metrics, and traces on separate threads under one deadline (5 s default), returns `ShutdownError` aggregating per-signal failures (including final-batch export rejections) and emits `o11y.telemetry.dropped` to surviving legs |
+| Idempotent bounded shutdown, per-signal errors | full | `Shutdown` runs once (atomic election), flushes all signals concurrently under one deadline (5s default), aggregates with `errors.Join`; later and concurrent callers get the same result or their own context error | idiom | every `shutdown` call returns the first call's promise, which never rejects. Logs, metrics and traces stop concurrently under one deadline (5000 ms default), and the promise resolves a `SignalReport` with one error per signal whose shutdown fails or misses the deadline. A signal whose final export the collector rejects, refuses or times out is in the report | full | `Telemetry.shutdown` runs once (atomic election), flushes logs, metrics, and traces concurrently under one deadline (5 s default), returns `ShutdownReport` with one `?ExportError` per signal, including a trace or log batch the collector rejects while the queue drains. Every caller returns by its own deadline. A signal still shutting down at the first caller's deadline is reported as `error.Timeout`, and later callers receive that report | idiom | `shutdown(timeout=5.0)` / `ashutdown(timeout=5.0)` runs once (lock-elected) and `force_flush(timeout=5.0)` flushes logs, metrics, and traces concurrently under one deadline on daemon threads, returning a truth-testable `ShutdownReport` with per-signal errors and timeouts (including export rejections and in-flight batches) and emitting `o11y.telemetry.dropped` at INFO; concurrent and later callers receive the same report or their own timeout | full | `o11y_shutdown(sdk, timeout_ms, &report)` runs once (atomic election), flushes all three signals concurrently under one deadline (5000 ms default when `timeout_ms == 0`), fills `o11y_shutdown_report_t` with per-signal `o11y_err_t` | full | `Sdk::shutdown` / `shutdown_with_timeout` / `shutdown_async` runs once (atomic election), flushes logs, metrics, and traces on separate threads under one deadline (5 s default), returns `ShutdownError` aggregating per-signal failures (including final-batch export rejections) and emits `o11y.telemetry.dropped` to surviving legs |
 | One trace identity across logs/spans/wire | full | active span context read at emission, W3C on egress, adoption on ingress | full | the logger reads the active span context at emission, `instrumentFetch` injects W3C headers, `instrumentServe` adopts them | idiom | explicit immutable `o11y.Context` passed by value to logger, tracer, meter, and instrumentation; `o11y.bindThread(ctx)` optionally correlates `std.log` within a synchronous scope | full | `contextvars`-backed active span context read at log emission, W3C injected on egress, adopted on ingress | idiom | explicit immutable `o11y_ctx_t *` handle (`NULL` means background) passed to logger, tracer, meter, and propagators | full | `tracing` span layer and libo11y middleware meet at `opentelemetry::Context::current()`, which libo11y's log layer, exemplars, and egress instrumentation read; W3C propagation on ingress and egress |
 | Propagation independent of process globals | full | `New`-built SDKs propagate identically. The HTTP, gRPC, Gin, Connect and SQL packages take `WithSDK`, and `SDK.Capture` and `SDK.StartLinked` cover detached work. `o11yproc.Inject` and `Extract` take `WithSDK` too, and without it they use the global propagator | gap | `instrumentServe` and `instrumentFetch` take `telemetry`, and a `createTelemetry` handle supplies its own tracer, meter and propagator. The active context still needs a context manager, and OpenTelemetry JS keeps one per process, which only `setup` and the test recorder register. With a bare `createTelemetry` handle the context is not carried: a handler sees no active span, its log records carry no trace ID, and an outgoing fetch starts a new trace | full | `o11y.init`-built SDKs propagate identically without globals; `o11yhttp`, `o11yhttpz`, `o11ypg`, `o11ysqlite`, `o11y.detached`, and `o11y.proc` all take `*o11y.Telemetry` or an explicit `Propagator` | full | `init`-built handles propagate identically without globals; `asgi`, `wsgi`, `httpx`, `requests`, `grpc`, `connect`, `dbapi`, `detached`, and `proc` all accept `telemetry=` explicitly | full | `o11y_init`-built SDKs propagate identically without globals; `o11y_inject`, `o11y_extract`, and `o11y_detached_*` take `o11y_sdk_t *` explicitly, and `o11y_proc_*` operate on `o11y_ctx_t *` without globals | full | `Builder::build`-created SDKs propagate identically without globals; `libo11y-http`, `libo11y-reqwest`, `libo11y-tonic`, `libo11y-connect`, `libo11y-sqlx`, `libo11y::detached`, and `libo11y::proc` all take `&Sdk` or `&Propagator` explicitly |
 | W3C TraceContext + Baggage default propagator | full | composite, replaceable via variadic `WithPropagators`; the baggage egress filter still wraps a replacement | full | composite, replaceable through `propagators` or `OTEL_PROPAGATORS`. The baggage egress filter still wraps a replacement | full | composite W3C TraceContext + Baggage, replaceable via `Options.propagators`; the baggage egress filter wraps every configured propagator | full | composite W3C TraceContext + Baggage, replaceable via `Options.propagators`; the baggage egress filter wraps every configured propagator | full | composite W3C TraceContext + Baggage, replaceable via `o11y_options_t.propagators` (`O11Y_PROPAGATOR_TRACE_CONTEXT`, `O11Y_PROPAGATOR_BAGGAGE`, or custom `o11y_propagator_t`) or `OTEL_PROPAGATORS`; the baggage egress filter wraps every configured propagator | full | composite W3C TraceContext + Baggage, replaceable via `Builder::propagators` or `OTEL_PROPAGATORS`; the baggage egress filter wraps every configured propagator |
 | Baggage egress filter | planned | the seam exists: an inject-only filter wraps every configured propagator, including one from `WithPropagators`, and extraction is never altered. Its predicate allows every key, and no public option sets it yet | planned | the same seam around every configured propagator, including one from `propagators`. Its predicate allows every key, and no public option sets it yet | full | inject-only filter wraps every configured propagator; defaults to allowing every key, configurable through `Options.baggage_egress_allow` | full | inject-only filter wraps every configured propagator; defaults to allowing every key, configurable through `Options.baggage_egress_allow` | full | inject-only filter wraps every configured propagator; defaults to allowing every key, configurable through `o11y_options_t.baggage_egress_allow` | planned | the same inject-only filter seam wraps every configured propagator, including replacements and `OTEL_PROPAGATORS`; extraction is unaltered, predicate allows every key, and no public builder option sets it yet |
 | Standard env interop (OTEL_*) | full | delegated to autoexport and resource detection; no proprietary env vars. Two standard variables are not honored: `OTEL_PROPAGATORS`, so propagators are set with `WithPropagators`, and `OTEL_SDK_DISABLED`. Because exporter selection is autoexport's, `OTEL_METRICS_EXPORTER=prometheus` starts upstream's Prometheus exporter and its scrape endpoint | idiom | upstream exporters read `OTEL_EXPORTER_OTLP_*` and upstream detectors read the resource variables. libo11y reads `OTEL_SDK_DISABLED`, `OTEL_*_EXPORTER`, the `OTEL_EXPORTER_OTLP_*PROTOCOL` variables, `OTEL_TRACES_SAMPLER` with `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_*`, `OTEL_BLRP_*` and the metric export variables itself, because in OpenTelemetry JS 3.x only sdk-node maps them and it exports no helper for it. No proprietary variables. `OTEL_PROPAGATORS` is read too. It takes `tracecontext`, `baggage` and `none`, any other name is a typed error, and the `propagators` option beats it. An exporter variable that lists several values uses the first. An unsupported exporter, or an unsupported protocol on a signal routed to OTLP, is a typed error. `OTEL_SDK_DISABLED=true` is the one variable that beats options: it also turns off exporters injected in code, runtime metrics and exemplars | idiom | explicit `o11y.Env` (`.map` from Zig 0.17's `std.process.Init.environ_map`, `.pairs`, `.entries`, or `.hermetic`); never reads ambient process env. Reads `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_*_EXPORTER`, `OTEL_EXPORTER_OTLP_*` (including per-signal protocol, endpoint, headers, timeout, compression, TLS, and metrics temporality), `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_*`, `OTEL_BLRP_*`, and `OTEL_METRIC_EXPORT_*`. `OTEL_PROPAGATORS` is not read yet, so propagators are set via `Options.propagators`. An exporter variable that lists several values uses the first, and a blank one means `otlp`. Only `otlp` and `none` are exporters: `console`, `prometheus` and any other name fail setup with `error.Exporter`, and an unsupported protocol with `error.UnsupportedProtocol`. An invalid sampler, sampler argument or exemplar filter value is reported to the error handler and the default applies | full | reads `os.environ` by default or an explicit `Mapping[str, str]` via `env=` (explicit mappings isolate OTLP transport headers, TLS, timeouts, and compression from ambient env; blank values count as unset); honors `OTEL_SDK_DISABLED`, `OTEL_PROPAGATORS`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_*_EXPORTER`, `OTEL_EXPORTER_OTLP_*` (protocol, endpoint, headers, timeout, compression, TLS, metrics temporality), `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_*`, `OTEL_BLRP_*`, and `OTEL_METRIC_EXPORT_*`; unsupported exporters, protocols, or propagators raise typed `O11yError` subclasses | full | `o11y_options_t.env_mode` defaults to `O11Y_ENV_PROCESS` (reads only `OTEL_*` variables from POSIX `environ` or macOS `_NSGetEnviron()` at setup without retaining host env) and also accepts `O11Y_ENV_PAIRS`, `O11Y_ENV_ENTRIES`, and `O11Y_ENV_HERMETIC`; honors the same full `OTEL_*` surface as Zig plus `OTEL_PROPAGATORS` (`tracecontext`, `baggage`, `none`; unknown values fail with `O11Y_ERR_UNSUPPORTED_PROPAGATOR`, and `o11y_options_t.propagators` beats it) | full | honors standard `OTEL_*` variables (`OTEL_SDK_DISABLED`, `OTEL_PROPAGATORS`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_{TRACES,METRICS,LOGS}_EXPORTER`, `OTEL_EXPORTER_OTLP_*` including timeouts, certificates/mTLS, and temporality, `OTEL_TRACES_SAMPLER*`, `OTEL_SPAN_{ATTRIBUTE,EVENT,LINK}_COUNT_LIMIT`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_{SCHEDULE_DELAY,MAX_QUEUE_SIZE,MAX_EXPORT_BATCH_SIZE}`, `OTEL_BLRP_{SCHEDULE_DELAY,MAX_QUEUE_SIZE,MAX_EXPORT_BATCH_SIZE}`, `OTEL_METRIC_EXPORT_INTERVAL`); `OTEL_{BSP,BLRP,METRIC}_EXPORT_TIMEOUT` and `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` are not supported by upstream 0.33.1 (use `OTEL_EXPORTER_OTLP_*TIMEOUT`), explicit `OTEL_EXPORTER_OTLP_*_COMPRESSION=none` still falls back to ambient compression on upstream trace/log exporters, and `*-bin` gRPC metadata values require valid base64 for tonic; rejects `prometheus` and unknown exporters/protocols/propagators with typed errors; no proprietary `LIBO11Y_*` variables |
-| Hermetic mode independent of OTEL_* | full | `WithoutOTELEnv`: options and library defaults only, un-injected signals disabled, environment resource keys the library resource does not define shadowed with empty values; the experimental `OTEL_GO_X_PER_SERIES_START_TIMESTAMPS` and `OTEL_GO_X_DEPRECATED_RUNTIME_METRICS` switches have no overriding option and still apply | full | `hermetic: true`. Options and library defaults only, and a signal with nothing injected is off. No environment shadowing is needed (see the TypeScript-only rows) | full | `.env = .hermetic` (the default of `Options.env`). Options and library defaults only, un-injected signals disabled, no ambient env ever touched, and no environment shadowing needed | idiom | `env=libo11y.HERMETIC`: options and library defaults only, un-injected signals disabled, no ambient env merged; two upstream SDK reads (`OTEL_SDK_DISABLED` in `LoggerProvider`, `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` in OTLP exporters) have no constructor override (see Python-only rows) | full | `env_mode = O11Y_ENV_HERMETIC`. Options and library defaults only, un-injected signals disabled, no ambient env touched, and no environment shadowing needed | full | `Builder::without_otel_env()`: options and library defaults only, un-injected signals disabled, every SDK knob pinned in code, no `OTEL_*` read and no environment shadowing needed |
+| Hermetic mode independent of OTEL_* | full | `WithoutOTELEnv`: options and library defaults only, un-injected signals disabled, environment resource keys the library resource does not define shadowed with empty values; the experimental `OTEL_GO_X_PER_SERIES_START_TIMESTAMPS` and `OTEL_GO_X_DEPRECATED_RUNTIME_METRICS` switches have no overriding option and still apply | full | `hermetic: true`. Options and library defaults only, and a signal with nothing injected is off. No environment shadowing is needed (see the TypeScript-only rows) | full | `.env = .hermetic` (the default of `Options.env`). Options and library defaults only, un-injected signals disabled, no ambient env ever touched, and no environment shadowing needed | idiom | `env=libo11y.HERMETIC`: options and library defaults only, un-injected signals disabled, no ambient env merged, and providers/propagators isolated from ambient `OTEL_SDK_DISABLED` and `OTEL_PROPAGATORS`; one upstream read (`OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` in OTLP exporters) has no constructor override (see Python-only rows) | full | `env_mode = O11Y_ENV_HERMETIC`. Options and library defaults only, un-injected signals disabled, no ambient env touched, and no environment shadowing needed | full | `Builder::without_otel_env()`: options and library defaults only, un-injected signals disabled, every SDK knob pinned in code, no `OTEL_*` read and no environment shadowing needed |
 | Init canary (sink-verified startup) | full | `o11y.telemetry.configured` event forced through the pipeline in `Setup`; a synchronously-rejecting sink fails Setup; `New` runs no canary | full | `setup` forces `o11y.telemetry.configured` through the pipeline before it installs any global. A sink that rejects it synchronously fails setup with `CANARY_REJECTED`. `createTelemetry` runs no canary | full | `o11y.setup` forces `o11y.telemetry.configured` through the log pipeline before installing globals; a rejecting sink fails `setup` with `error.CanaryRejected`; `o11y.init` runs no canary | full | `setup` forces `o11y.telemetry.configured` through the log pipeline before installing globals; a rejecting sink fails `setup` with `CanaryRejected` and leaves globals intact; `init` runs no canary | full | `o11y_setup` takes the setup guard first, forces `o11y.telemetry.configured` through the log pipeline, and releases the guard on `O11Y_ERR_CANARY_REJECTED`; `o11y_init` runs no canary | full | `Builder::setup` forces `o11y.telemetry.configured` through the log pipeline before installing globals; a rejecting sink fails setup with `Error::StartupCanary`; `Builder::build` runs no canary |
 | Effective-config line | full | startup event with `o11y.config.*` attributes (endpoints without userinfo, query, or fragment) + `SDK.EffectiveConfig()` | full | the canary's `o11y.config.*` attributes, with endpoints sanitized as Go sanitizes them (`conformance/vectors/endpoint-sanitize.json`), and `Telemetry.effectiveConfig()`. The exporter values are the resolved routes, where Go echoes the raw variable | full | startup event with `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) + `Telemetry.effectiveConfig()` | full | startup event with `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) + `Telemetry.effective_config()` | full | startup event with `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) + `o11y_effective_config(sdk)` | full | startup event with `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) + `Sdk::effective_config()` |
 | Always-emit mechanism for audit records | full | `o11y.ForceEmit(ctx)` context marker bypassing level gates | full | `forceEmit(ctx?)` from `@libo11y/core` returns a context that bypasses level gates | full | `o11y.forceEmit(ctx)` returns a context value whose log records bypass level gates on every leg | idiom | `libo11y.force_emit()` context manager (`contextvars`) bypasses the libo11y handler's level gate across all legs; records dropped by the originating stdlib logger's own level cannot reach any handler (`Telemetry.event()` is the structural path) | full | `o11y_ctx_with_force_emit(ctx)` returns a context handle whose log records bypass level gates on every leg | full | `libo11y::force_emit_context` / `with_force_emit` marks an OpenTelemetry `Context` so log records bypass level gates on every leg |
 | Attribute replacer across all slog sinks | full | `WithAttrReplacer`, uniform on the console, OTLP slog, and extra sinks; records from other bridges on `SDK.LoggerProvider` do not pass through it | full | `attrReplacer`, applied on the console and OTLP legs before classification. Records from other bridges on `Telemetry.loggerProvider` do not pass through it | full | `Options.attr_replacer`, applied on console, OTLP, and extra sinks before sensitivity classification | idiom | `Options.attr_replacer` applied on console, OTLP, and extra `logging.Handler` legs before sensitivity classification; direct `_logs` API records bypass it as in Go | full | `o11y_options_t.attr_replacer_fn` callback, applied on console, OTLP, and extra sinks before sensitivity classification | full | `Builder::with_attr_replacer`, applied once at fan-out across console, OTLP, and extra `LogSink`s before per-leg sensitivity classification; records from other bridges on `Sdk::logger_provider()` do not pass through it |
-| Capture-time redaction | full | `slog.LogValuer` + `o11y` struct tags (`mask`, `redact`, `omit`, and the synonyms `confidential` and `secret`; any other tag fails closed to `redact`) via `redact.Secret`, `redact.Masked`, `redact.Struct`. `Secret`, `Masked` and `Struct` guard the slog, fmt and JSON surfaces. Cycles and depth fail closed | planned | no counterpart of the `redact` package yet. Key-based classification still applies to every signal | idiom | `o11y.redact.Secret(T)`, `o11y.redact.Masked(T)`, `o11y.redact.Struct(T)` guarding `std.fmt`, `std.json`, and the logger; field tags (`mask`, `confidential`, `redact`, `secret`, `omit`) are checked at comptime, so an unknown tag is a compile error rather than a runtime fallback | idiom | `libo11y.redact.Secret[T]`, `Masked[T]`, and `@redacted` dataclass decorator (`Annotated[T, "mask"|"redact"|"omit"|"confidential"|"secret"]`); unknown tags raise `TypeError` at class definition time; guards `str`, `repr`, `format`, JSON, and `logging` | idiom | `o11y_log_kv_secret`, `o11y_log_kv_masked`, `o11y_redact_secret`, and `o11y_redact_mask` (C11 has no reflection or struct tags; key-based classification also applies to every signal) | full | `libo11y::redact::{Secret, Masked, Redact}` and `#[derive(Redact)]` (`libo11y-macros`) with `#[o11y(...)]` (`mask`, `redact`, `omit`, `confidential`, `secret`; unknown fails closed to `redact`, strictest wins through nesting), guarding `Debug`, `Display`, `serde::Serialize`, and `tracing` fields recorded with `%` or `?` |
+| Capture-time redaction | full | `slog.LogValuer` + `o11y` struct tags (`mask`, `redact`, `omit`, and the synonyms `confidential` and `secret`; any other tag fails closed to `redact`) via `redact.Secret`, `redact.Masked`, `redact.Struct`. `Secret`, `Masked` and `Struct` guard the slog, fmt and JSON surfaces. Cycles and depth fail closed | planned | no counterpart of the `redact` package yet. Key-based classification still applies to every signal | idiom | `o11y.redact.Secret(T)`, `o11y.redact.Masked(T)`, `o11y.redact.Struct(T)` guarding `std.fmt` (the `{f}` specifier; `{any}` is Zig's structural formatter and no type can opt out of it), `std.json`, and the logger; field tags (`mask`, `confidential`, `redact`, `secret`, `omit`) are checked at comptime, so an unknown tag is a compile error rather than a runtime fallback | idiom | `libo11y.redact.Secret[T]`, `Masked[T]`, and `@redacted` dataclass decorator (`Annotated[T, "mask"|"redact"|"omit"|"confidential"|"secret"]`); unknown tags raise `TypeError` at class definition time; guards `str`, `repr`, `format`, JSON, and `logging` | idiom | `o11y_log_kv_secret`, `o11y_log_kv_masked`, `o11y_redact_secret`, and `o11y_redact_mask` (C11 has no reflection or struct tags; key-based classification also applies to every signal) | full | `libo11y::redact::{Secret, Masked, Redact}` and `#[derive(Redact)]` (`libo11y-macros`) with `#[o11y(...)]` (`mask`, `redact`, `omit`, `confidential`, `secret`; unknown fails closed to `redact`, strictest wins through nesting), guarding `Debug`, `Display`, `serde::Serialize`, and `tracing` fields recorded with `%` or `?` |
 | Middleware: HTTP server | full | `o11yhttp` over otelhttp, route-aware names, stable HTTP semconv, `WithPublicEndpoint`, `WithServerTiming` (HTML responses) and `WithCanonicalLine` | idiom | `instrumentServe` wraps fetch-style handlers (`Bun.serve`, Hono, Elysia, `node:http` adapters) with route-aware names, stable HTTP semconv, `publicEndpoint`, `serverTiming` and `canonicalLine` | full | `o11yhttp.Server` wrapping `std.http.Server` with route-aware names, stable HTTP semconv, `http.server.request.duration` with exemplars, `public_endpoint`, `ignore_paths`, `filter`, `server_timing` (HTML responses, unless `server_timing_html_only = false`), and `canonical_line` | full | `libo11y.asgi` (ASGI 3: Starlette, FastAPI, Django) and `libo11y.wsgi` (WSGI: Flask, Django) with route templates, stable HTTP semconv, `http.server.request.duration` with exemplars, `public_endpoint`, `ignore_paths`, `filter`, `server_timing` (`text/html` only), and `canonical_line` | excluded | C11 has no standard HTTP server library to wrap; applications use `o11y_extract`, `o11y_tracer_start`, `o11y_meter`, and `o11y_record_*` directly | full | `libo11y-http` `ServerLayer` (Tower / `http` 1) with route-aware names, stable HTTP semconv 1.41.0, `http.server.request.duration` with exemplars, `with_public_endpoint`, `with_ignore_paths`, `with_filter`, `with_server_timing`, `with_tls`, `with_canonical_line` (recording status `499` on the canonical line, and `error.type="canceled"` on the span and metric for canceled requests), and panic recording |
 | Middleware: HTTP client | full | `o11yhttp.NewTransport` | idiom | `instrumentFetch` wraps a fetch function and never patches `globalThis.fetch`, so it also works on Bun. `propagate` decides injection per destination, and `peerService` names the callee | full | `o11yhttp.Client` wrapping `std.http.Client` (`fetch` and `request`) with W3C injection, cross-origin redirect header stripping, `propagate_fn`, `peer_service`, and `http.client.request.duration` with exemplars | full | `libo11y.httpx` (`SyncTransport`, `AsyncTransport`) and `libo11y.requests` (`HTTPAdapter`, `mount(session)`, never patches `requests` globally) with W3C injection, URL credential stripping, `propagate_fn`, `peer_service`, and `http.client.request.duration` with exemplars | excluded | C11 has no standard HTTP client library to wrap; applications use `o11y_inject` and `o11y_tracer_start` directly | full | `libo11y-http` `ClientLayer` (Tower) and `libo11y-reqwest` `O11yMiddleware` (`reqwest-middleware` 0.5) with W3C injection, `with_ignore_paths`, `with_filter`, and `http.client.request.duration` with exemplars |
 | Middleware: gRPC | full | `o11ygrpc` stats handlers (server + client), `WithPublicEndpoint`, `WithIgnoreHealthChecks` | planned | no gRPC instrumentation yet | excluded | Zig has no mature gRPC server or client framework to wrap (OTLP/gRPC export is built in) | full | `libo11y.grpc` (`libo11y[grpc]`): sync and `grpc.aio` server/client interceptors for all four call shapes (`aio_client_interceptors()` for `grpc.aio` channels, server supports `context.write()`), `rpc.server.call.duration` and `rpc.client.call.duration` in seconds with exemplars, optional client `server_address` and `server_port`, `public_endpoint`, `ignore_health_checks`, and Go role-specific status mapping | excluded | C11 has no standard gRPC framework to wrap (OTLP/gRPC export is built in) | full | `libo11y-tonic` Tower server and client layers emitting `rpc.*` semconv 1.41.0 spans and metrics with exemplars, `with_public_endpoint`, and `with_ignore_health_checks` |
 | Middleware: alternative web framework | full | `o11ygin` (nested module, Gin): `WithFilter`, `WithIgnorePaths`, `WithSpanNameFormatter`, `WithServerTiming`; no public-endpoint option (otelgin has no mechanism for it) and no canonical line yet | idiom | no per-framework package. `instrumentServe` covers every fetch-style framework, and `setRoute` sets `http.route` for frameworks that route inside their own handler, such as TanStack Start | full | `o11yhttpz` (lazy, `-Dhttpz=true`) middleware for `karlseguin/http.zig` with `route`/`extractRouteData`/`setRoute`, `public_endpoint`, `ignore_paths`, `filter`, `server_timing` (HTML responses, unless `server_timing_html_only = false`), and `canonical_line` | idiom | no per-framework package needed: `libo11y.asgi` covers Starlette, FastAPI, and ASGI Django; `libo11y.wsgi` covers Flask and WSGI Django; `set_route` supports custom routers | excluded | no single standard C11 web framework to wrap | idiom | `libo11y-http` `axum` feature reads `axum::extract::MatchedPath` automatically on `ServerLayer` (keeping `with_public_endpoint`, `with_ignore_paths`, and `with_canonical_line`) |
 | Middleware: Connect RPC | full | `o11yconnect` (nested module, otelconnect, connect-go v1): server and client interceptors, adopt by default, `WithPublicEndpoint`, `WithIgnoreHealthChecks`, `WithCanonicalLine` (needs `WithSDK`); a panicking handler marks the server span Error; `rpc.system.name` reports the wire protocol (`connectrpc` or `grpc`) | planned | not implemented yet | excluded | no Connect RPC implementation exists for Zig | full | `libo11y.connect` (`libo11y[connect]`, `connectrpc` 0.13): async and sync server and client `MetadataInterceptor` for unary and streaming RPCs, reports `connectrpc` or `grpc` from the wire protocol, `public_endpoint`, `ignore_health_checks`, canonical log line with `telemetry=`, and unhandled handler exceptions mark the server span Error | excluded | no Connect RPC implementation exists for C | full | `libo11y-connect` server and client instrumentation (`connectrpc` / `grpc`), `with_public_endpoint`, `with_ignore_health_checks`, and `with_canonical_line` |
-| Database client instrumentation | full | `o11ysql` (nested module, libo11y's own connector wrapper): semconv client spans only under a parent, `db.client.operation.duration` with exemplars, pool metrics from `sql.DB.Stats`; sanitized `db.query.text` only for `postgresql`, `sqlite`, `mysql`, and `mariadb` | planned | not implemented yet | full | `o11ypg` (lazy, `-Dpg=true`, `pg.zig`) and `o11ysqlite` (lazy, `-Dsqlite=true`, `zig-sqlite`): parent-gated client spans, `db.client.operation.duration` with exemplars, PostgreSQL and SQLite SQL sanitizers, error codes, and observable pool metrics in `o11ypg` | full | `libo11y.dbapi` (DB-API 2.0 `wrap`, `sqlite3` built in, `psycopg` 3 via `libo11y[psycopg]`): parent-gated client spans, `db.client.operation.duration` with exemplars, SQL literal sanitization for `postgresql`, `sqlite`, `mysql`, and `mariadb`, and `register_pool_metrics` for `psycopg_pool` | planned | no C database client wrapper yet | full | `libo11y-sqlx` (`O11yPool`, `O11yConnection`, `O11yTransaction` over `sqlx` 0.9, MSRV 1.94): parent-gated client spans, sanitized `db.query.text` (with `IN (?, ?, ...)` list collapsing) for `postgresql`, `sqlite`, `mysql`, and `mariadb`, `db.client.operation.duration` with exemplars, and pool gauges |
+| Database client instrumentation | full | `o11ysql` (nested module, libo11y's own connector wrapper): semconv client spans only under a parent, `db.client.operation.duration` with exemplars, pool metrics from `sql.DB.Stats`; sanitized `db.query.text` only for `postgresql`, `sqlite`, `mysql`, and `mariadb` | planned | not implemented yet | full | `o11ypg` (lazy, `-Dpg=true`, `pg.zig`) and `o11ysqlite` (lazy, `-Dsqlite=true`, `zig-sqlite`): parent-gated client spans, `db.client.operation.duration` with exemplars, PostgreSQL and SQLite SQL sanitizers that omit `db.query.text` when a statement's literal boundaries depend on server settings, as Go's do, error codes, and observable pool metrics in `o11ypg` | full | `libo11y.dbapi` (DB-API 2.0 `wrap`, `sqlite3` built in, `psycopg` 3 via `libo11y[psycopg]`): parent-gated client spans, `db.client.operation.duration` with exemplars, SQL literal sanitization for `postgresql`, `sqlite`, `mysql`, and `mariadb`, and `register_pool_metrics` for `psycopg_pool` | planned | no C database client wrapper yet | full | `libo11y-sqlx` (`O11yPool`, `O11yConnection`, `O11yTransaction` over `sqlx` 0.9, MSRV 1.94): parent-gated client spans, sanitized `db.query.text` (with `IN (?, ?, ...)` list collapsing) for `postgresql`, `sqlite`, `mysql`, and `mariadb`, `db.client.operation.duration` with exemplars, and pool gauges |
 | Detached work (jobs, queues) | full | `Capture` -> `Carrier` (text and SQL serializable, at most 32 KiB, egress-filtered baggage), `StartLinked` starts a linked root span and merges the carrier's baggage; `SDK.Capture`, `SDK.StartLinked` for `New` | planned | not implemented yet | full | `o11y.detached` (`Carrier` up to 32 KiB with `marshalText`/`unmarshalText`, egress-filtered baggage, `captureFrom`/`startLinked` and `Telemetry.captureDetached`/`startLinked`) | full | `libo11y.detached`: `copy_context` (sync and `async def`), `Carrier` (32 KiB bound enforced on construction and serialization, Go-compatible text encoding, egress-filtered baggage), `capture`, `restore_baggage`, and `start_linked` | full | `o11y_detached_capture`, `o11y_detached_marshal`, `o11y_detached_unmarshal`, and `o11y_detached_start_linked` (up to 32 KiB, egress-filtered baggage) | full | `libo11y::detached` (`Carrier` with text and serde forms, 32 KiB bound, Go's encoding byte for byte, egress-filtered baggage, `capture`, `start_linked`, and `Sdk::capture`/`start_linked`) |
 | Child-process and framed-socket propagation | full | `o11yproc`: `TRACEPARENT`/`TRACESTATE` environment carriers, `Inject`/`Extract` over `map[string]string` | planned | not implemented yet | full | `o11y.proc`: `envEntries`/`injectEnvMap`/`clearEnvMap`/`extractEnv` for `TRACEPARENT`/`TRACESTATE`, plus SDK-scoped `inject`/`extract` over string maps | full | `libo11y.proc`: `env_carrier`, `child_env`, `extract_env` (`TRACEPARENT`/`TRACESTATE`, never baggage), and `inject_frame`/`extract_frame` over string maps | full | `o11y_proc_env_entries` and `o11y_proc_extract_env` for `TRACEPARENT`/`TRACESTATE`, plus `o11y_inject`/`o11y_extract` over `o11y_carrier_t` for framed sockets and string-pair carriers | full | `libo11y::proc`: `TRACEPARENT`/`TRACESTATE` carriers for `std::process::Command` and maps, taking `&Sdk` or `&Propagator` explicitly (no global-only dependency) |
 | Application attribute registry at runtime | full | `WithAppRegistry(fs.FS, path)`: validated at init, keys classified like spec keys on every signal; sensitivity only, not cardinality | full | the `registry` option (raw or compiled) and `loadAppRegistry(path)`, validated at init with Go's messages. Sensitivity only, not cardinality | full | `Options.app_registries` (`.file`, `.bytes`, or a parsed `.registry`): strict YAML parser and Go-compatible validator, keys classified like spec keys on every signal; sensitivity only, not cardinality | full | `Options.app_registry` (file path or sequence of paths): strict YAML parser and Go-compatible validator passing all 46 conformance cases; keys classified on every signal (sensitivity only, not cardinality) | full | `o11y_options_t.app_registries` (`o11y_app_registry_source_t` file path or YAML bytes): strict YAML parser and Go-compatible validator, keys classified like spec keys on every signal; sensitivity only, not cardinality | full | `Builder::app_registry` and `Builder::app_registry_file` (`AppRegistry::from_path` / `from_bytes`), strict YAML parser and Go-compatible validator, keys classified like spec keys on every signal; sensitivity only, not cardinality |
@@ -4659,7 +4659,7 @@ OpenTelemetry Python SDK 1.45 shapes a deliberately different form.
 | Capability | Python status | Python form and reason |
 |---|---|---|
 | Private `opentelemetry.sdk._logs` isolation | idiom | OpenTelemetry Python 1.45.x keeps its logs API and SDK under the private `opentelemetry._logs` and `opentelemetry.sdk._logs` namespaces. Every library import is isolated inside `libo11y._internal.logs_bridge` (enforced by `scripts/python-hygiene.sh`), alongside pinned SDK compatibility shims (`_ProxyMeterProvider`, `ProxyLoggerProvider`, `_agnosticcontextmanager`, `_on_ending`, and gRPC transport initialization), and `pyproject.toml` pins `opentelemetry-sdk==1.45.*` |
-| Hermetic mode upstream SDK reads | gap | `env=libo11y.HERMETIC` passes every configurable setting explicitly, but two reads inside `opentelemetry-sdk==1.45.*` have no constructor override: `LoggerProvider` reads `OTEL_SDK_DISABLED` (libo11y detects a disabled logger provider under `HERMETIC` and raises `O11yError` rather than silently dropping logs), and OTLP exporters read `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` (affects only SDK internal self-metrics) |
+| Hermetic mode upstream SDK reads | gap | `env=libo11y.HERMETIC` and explicit `env=` mappings isolate all configurable settings plus `OTEL_SDK_DISABLED` and `OTEL_PROPAGATORS`, leaving one upstream read inside `opentelemetry-sdk==1.45.*` without a constructor override: OTLP exporters read `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` (affects only SDK internal self-metrics) |
 | Batch export timeouts in OTel Python 1.45 | gap | `opentelemetry-sdk==1.45.*` accepts `OTEL_BSP_EXPORT_TIMEOUT` and `OTEL_BLRP_EXPORT_TIMEOUT` on its batch processors but does not enforce them internally, and its `force_flush()` ignores its timeout argument. `libo11y` bounds the caller's wait independently from the transport's `OTEL_EXPORTER_OTLP_*TIMEOUT` |
 | OpenTelemetry SDK log routing | idiom | Log records emitted under the `opentelemetry` logger tree never re-enter the libo11y console, OTLP, or extra-handler pipeline; warnings and errors go to `error_handler` rate limited to 5 at once and then one every 30 seconds, and lower levels are dropped |
 | Daemon-thread shutdown past deadline | idiom | Python cannot cancel a blocked OS thread. `shutdown()`, `ashutdown()`, and `force_flush()` flush all three signals concurrently on daemon threads under one deadline and return `ShutdownReport` promptly on timeout so the interpreter never hangs on exit |
@@ -4863,8 +4863,39 @@ or Spring Boot shape a deliberately different form or leave a gap.
 ## Known defects in the current releases
 
 These are places where a release breaks a rule of the design contract.
-Each one is a defect to fix, not a decision. `ts/v0.2.1` fixed the last
-TypeScript ones, which [`ts/CHANGELOG.md`](../ts/CHANGELOG.md) describes.
+Each one is a defect to fix, not a decision.
+
+`ts/v0.4.0` has these known defects in its released packages (`core`,
+`server`, `web`, `webext`, `spec` and `test`). The TypeScript council
+reviews found them on 2026-11-28, and the next TypeScript release
+(`ts/v0.5.0`) fixes them; [`ts/CHANGELOG.md`](../ts/CHANGELOG.md)
+describes each fix under `Unreleased`.
+
+- Consent revocation did not invalidate the active grant epoch on spans,
+  in-flight fetch/XHR duration metrics, injected span/log exporters,
+  cumulative metrics or in-flight delivery retries; a denied start did not
+  clear an existing offline queue, and `delivery.clear()` waited on
+  in-flight network sends before clearing durable storage.
+- `OTEL_SDK_DISABLED=true` did not install a no-op tracer provider, did
+  not shut down discarded injected exporters/processors, and still allowed
+  platform retry-queue drains and webext worker batch acceptance.
+- `shutdown({ timeoutMillis })` did not bound web/webext delivery drains
+  or lease rescheduling by the caller's deadline, and a failed `setupWith`
+  could flush buffered records or wait on hung exporters.
+- Log sensitivity could expand an `Error` under a classified key into
+  `exception.*`, `attrReplacer` could add top-level `trace_id`/`span_id`,
+  an injected `logProcessor` disabled the platform OTLP log exporter,
+  `WideRecord.max(NaN)` overwrote finite maxima, and `assertCorrelated`
+  did not check `span_id`.
+- `instrumentServe` sent an all-zero `Server-Timing` traceparent on
+  invalid span contexts, server `instrumentFetch` did not redact
+  presigned-URL signature query keys, browser fetch/XHR instrumentation
+  could fail requests on telemetry errors, and `@libo11y/webext` did not
+  remove traced `onMessage` listeners on shutdown.
+- Compiled app registries were not validated at setup, exemplar series did
+  not preserve attribute value types or renamed metric views, integer
+  `OTEL_*` variables accepted trailing junk, and OTLP endpoint/protocol
+  precedence and strict `http/json` validation diverged from the contract.
 
 `dotnet/v0.1.0` has these known defects. The first council review found
 them on 2026-11-28, and the next .NET release fixes them.
@@ -4944,12 +4975,13 @@ on 2026-11-28, and the next Python release (`python/v0.2.0`) fixes them:
 
 # libo11y RUM
 
-This document defines the architecture, data model, wire contracts, and
-conventions of libo11y RUM. The conventions entered the libo11y specification
-in spec 1.1.0, and later additions are tagged with their specification version
-below. The canonical definitions live in [`spec/registry`](../spec/registry),
-which is authoritative where this document differs. All RUM registry groups
-currently have development stability.
+This document describes the architecture, data model, wire contracts, and
+current implementations of libo11y RUM. The conventions entered the libo11y
+specification in spec 1.1.0, and later additions are tagged with their
+specification version below. [SPEC.md](SPEC.md) defines the normative
+recording and timing requirements, and [`spec/registry`](../spec/registry) is
+authoritative for signal names, attributes, and requirements. All RUM registry
+groups currently have development stability.
 
 ## Scope
 
@@ -4959,21 +4991,28 @@ network requests, errors, vitals, and optional session replay; the RUM gateway
 validates and processes incoming telemetry.
 
 RUM clients emit spans, events, and optional delta-temporality application
-metrics through the standard OpenTelemetry API and send them to the RUM
-gateway over OTLP. The gateway validates incoming batches and forwards traces
-and logs to configured OTLP sinks. When a metrics producer is configured, it
-derives standard RUM metrics from view summaries, re-aggregates accepted
-application metrics, and exports both through its metrics exporter. For
-applications with replay ingest enabled, the optional session replay collector
-uploads allowlist-scrubbed segments to a separate gateway endpoint for object
-storage. Every RUM implementation follows the `o11y.rum.*` conventions in the
-libo11y specification.
+metrics through the standard OpenTelemetry API and send configured signals to
+the RUM gateway over OTLP (for example, configuring `endpoint: "/_o11y"` in
+browser setup). The gateway validates incoming batches and forwards traces
+and logs to configured OTLP sinks. With a metric producer configured, it
+derives standard RUM metrics from validated view summaries after configured
+sinks accept the log batch, and re-aggregates accepted delta application
+metrics into cumulative series; `o11yrum-gateway` exports both through the
+metric reader selected by `OTEL_METRICS_EXPORTER`. For applications with
+replay ingest enabled, the optional session replay collector uploads
+allowlist-scrubbed segments to a separate gateway endpoint for object storage.
+Every RUM implementation follows the `o11y.rum.*` conventions in the libo11y
+specification.
 
 Privacy defaults are described under [Privacy](#privacy). Application code
 selects which collectors to install and configures sampling rates. Client
-implementations use upstream OpenTelemetry instrumentation packages such as
-`opentelemetry-js-contrib` where they meet the specification, and provide
-libo11y-maintained collectors for the remaining signals.
+implementations build on the OpenTelemetry API and SDKs and use upstream
+instrumentation where it meets the specification. The current packages provide
+libo11y-maintained collectors: fetch and XHR instrumentation for browsers and
+extensions, document-load instrumentation for browsers and extension pages
+(rejected in content scripts), network instrumentation and app-start spans for
+React Native, and RUM collectors using `web-vitals` for browser Web Vitals and
+optional `@rrweb/record` for browser session replay.
 
 ## Platform support
 
@@ -4986,7 +5025,7 @@ platforms. The Go RUM module runs the gateway.
 | Core | `go` | `@libo11y/server` | `@libo11y/web` | `@libo11y/webext` | `@libo11y/react-native` (preview) | `Libo11y` Swift package (planned) | `libo11y-android` (planned) |
 | RUM | gateway `go/o11yrum` | not applicable | `@libo11y/rum` | `@libo11y/rum/webext` | `@libo11y/rum-react-native` (in development) | `Libo11yRUM` (planned) | `libo11y-rum-android` (planned) |
 
-Release milestones for the RUM and browser packages:
+Release milestones for the packages in the table above:
 
 - `@libo11y/web` and `@libo11y/webext` first shipped in `ts/v0.2.1`.
 - `go/o11yrum` first shipped in `go/o11yrum/v0.1.0` alongside the
@@ -4997,14 +5036,14 @@ Release milestones for the RUM and browser packages:
   (`@libo11y/rum-tanstack-router`), Connect (`@libo11y/rum-connect`), and the
   source map uploader `@libo11y/sourcemaps`.
 - Session replay (`@libo11y/rum-replay`) is an optional collector for browser
-  RUM installed via `replay()`. It selects sessions using its own sample rate,
-  recording head-sampled sessions and (with `onRetain` enabled)
-  non-head-sampled sessions eligible for later retention with rrweb behind the
-  libo11y scrubber. It uploads segments only for
-  [retained sessions](#session-sampling), masks all text by default, and drops
-  input values and input events. It first shipped in `ts/v0.4.0`, paired with
-  gateway replay storage in `go/o11yrum/v0.2.0` (see
-  [Session replay](#session-replay)).
+  RUM, installed via `replay()`. It records with rrweb behind the libo11y
+  scrubber. Using its own sample rate, it records head-sampled sessions and,
+  with `onRetain` enabled, non-head-sampled sessions eligible for later
+  retention. It uploads segments only for
+  [retained sessions](#session-sampling), masks DOM text by default (processing
+  stylesheet content separately), and drops input values and input events. It
+  first shipped in `ts/v0.4.0`, paired with gateway replay storage in
+  `go/o11yrum/v0.2.0` (see [Session replay](#session-replay)).
 - `@libo11y/react-native` first shipped in `ts/v0.4.0` as a preview.
 - `@libo11y/rum-react-native` is under development in
   `ts/packages/rum-react-native` and targeted for the next TypeScript release.
@@ -5029,30 +5068,41 @@ flowchart LR
   V --> R[resource load]
   V --> E[error]
   V --> W[vital]
-  A -.->|when active| F
+  A -.->|fallback parent| F
   F -->|traceparent| B[backend trace]
   R -.->|Server-Timing traceparent| B
 ```
 
 A session groups one or more views (a page or route on the web, or a screen on
-mobile). Each view associates actions, network requests, errors, and vitals
-recorded while it is active. An action represents a user interaction and links
-to the network requests and route transitions it triggers. Instrumented fetch
-and XHR requests inject W3C `traceparent` for same-origin requests and allowed
-cross-origin requests so backends that extract it join the request's trace.
-The resource timing collector records non-fetch browser loads such as scripts,
-stylesheets, and images, linking a resource span to the server span when the
-browser exposes a valid `Server-Timing` `traceparent` entry.
+mobile). RUM associates actions, errors, and requests with their view. In the
+browser, Web Vitals reports use the original load view or the
+back/forward-cache restore view according to the report's navigation type,
+including reports that arrive after a soft navigation. An eligible resource
+timing that starts before `loadEventEnd`, or is recorded while `loadEventEnd`
+is still zero, belongs to the tracked load view; later resource timings belong
+to the current view. An action represents a user interaction; fetch and XHR spans
+fall back to an open action span as parent (see [Span shapes](#span-shapes)
+for the exact parent and link rules). With W3C propagation enabled,
+instrumented fetch and XHR requests send `traceparent` to the same origin and
+to permitted cross-origin destinations, allowing backends that extract it to
+join the propagated trace (XHR preserves a caller-supplied `traceparent`). The
+resource timing collector records eligible HTTP(S) resource loads such as
+scripts, stylesheets, and images (excluding `fetch`, `xmlhttprequest`,
+`beacon`, non-HTTP(S) URLs, and ignored URLs), linking a resource span to the
+server span when the browser exposes a valid `Server-Timing` `traceparent`
+entry.
 
-Every RUM span and event carries `session.id`. All RUM spans (including
-resource spans) and view-scoped events (`o11y.rum.error`,
-`o11y.rum.frustration`, `o11y.rum.view.summary`, and `browser.web_vital`) also
-carry `o11y.rum.view.id`; session start and end events omit it. The Grafana
-session explorer in the ops pack ([`ops`](../ops/README.md)) queries Loki and
-Tempo by `session.id` and uses `o11y.rum.view.id` to narrow results to a
-view. Metrics omit both attributes because both identifiers have unbounded
-cardinality. The registry defines span shapes for views, actions, and app
-loads; resource spans do not currently have a registered span shape.
+Registered RUM span shapes, resource spans, and view-scoped events
+(`o11y.rum.error`, `o11y.rum.frustration`, `o11y.rum.view.summary`, and
+`browser.web_vital`) carry both `session.id` and `o11y.rum.view.id`. Session
+start and end events carry `session.id` and omit `o11y.rum.view.id`. The
+browser also attaches `session.id` and `o11y.rum.view.id` to instrumented
+request spans when the corresponding session and view are available. The
+Grafana session explorer in the ops pack ([`ops`](../ops/README.md)) queries
+Loki and Tempo by `session.id` and uses `o11y.rum.view.id` to narrow results
+to a view. Metrics omit both attributes because both identifiers have
+unbounded cardinality. The registry defines span shapes for views, actions,
+and app loads; resource spans do not currently have a registered span shape.
 
 ## Conventions
 
@@ -5076,13 +5126,13 @@ and apply across all RUM platforms.
 | `o11y.rum.view.id` | string | internal | unbounded | random identifier for a single view instance within a session |
 | `o11y.rum.view.kind` | string | public | enum | `initial`, `soft`, `bfcache_restore`, `prerender`, `screen` |
 | `o11y.rum.action.type` | string | public | enum | `click`, `tap`, `long_press`, `swipe`, `scroll`, `submit`, `key_press`, `custom` |
-| `o11y.rum.action.name` | string | internal | bounded | in the browser, the closest `data-o11y` label or an interactive element's `aria-label`, omitted inside `[data-o11y-mask]`; excludes user-entered text |
+| `o11y.rum.action.name` | string | internal | bounded | the element's `data-o11y` label or a privacy-safe accessible name (the browser reads only `data-o11y` or, when absent, `aria-label` on an eligible element, as described below) |
 | `o11y.rum.frustration.type` | string | public | enum | `rage`, `dead`, `error` |
 | `o11y.rum.error.source` | string | public | enum | `uncaught`, `unhandled_rejection`, `console`, `boundary`, `resource`, `csp`, `network`, `crash`, `anr`, `hang`, `custom` |
-| `o11y.rum.error.fingerprint` | string | internal | bounded | stable grouping key computed by the gateway's symbolication stage from exception type, message, and available stack frames |
+| `o11y.rum.error.fingerprint` | string | internal | bounded | stable grouping key computed by the gateway's symbolication stage when an object store is configured (see below) |
 | `o11y.rum.element.selector` | string | internal | unbounded | selector or view identifier of the UI element |
 | `o11y.rum.element.text` | string | pii | unbounded | visible text of the UI element |
-| `o11y.rum.device.class` | string | public | enum | `desktop`, `mobile`, `tablet`, `tv`, `bot`, `unknown` |
+| `o11y.rum.device.class` | string | public | enum | `desktop`, `mobile`, `tablet`, `tv`, `bot`, `unknown` (derived by the gateway from the user agent for browsers when absent, and set to `bot` for bot user agents; native clients can supply it) |
 | `o11y.rum.connection.type` | string | public | enum | `wifi`, `cellular`, `ethernet`, `offline`, `unknown` |
 | `o11y.rum.connection.effective` | string | public | enum | `slow-2g`, `2g`, `3g`, `4g` |
 | `o11y.rum.vital.rating` | string | public | enum | `good`, `needs-improvement`, `poor` |
@@ -5091,6 +5141,21 @@ and apply across all RUM platforms.
 | `o11y.rum.config.version` | string | public | bounded | version identifier of the remote configuration active for the session |
 | `o11y.rum.span.shape` | string | public | enum | `view`, `action`, `app_load` (spec 1.3.0) |
 | `o11y.rum.app.update_id` | string | public | bounded | over-the-air update identifier for a mobile app, such as an Expo Updates ID; absent for the embedded bundle (spec 1.3.0) |
+
+To compute `o11y.rum.action.name`, the browser resolves the action element
+first (the submitted element on `submit`, or the closest interactive ancestor
+or target otherwise). If that resolved element is on or inside
+`[data-o11y-mask]`, the name is omitted. Otherwise, the collector uses the
+nearest `data-o11y` value, or falls back to `aria-label` on an interactive
+resolved element only when `data-o11y` is absent. It collapses and trims
+whitespace, omits blank results, and truncates to 64 UTF-16 code units.
+
+To compute `o11y.rum.error.fingerprint`, the gateway's symbolication stage
+(when an object store is configured) hashes `exception.type` together with the
+normalized script paths and function names of up to five URL-bearing stack
+frames, omitting line and column numbers. When no URL-bearing frames are
+present, it hashes `exception.type` together with up to 256 UTF-8 bytes of the
+digit-folded message.
 
 The view summary group `registry.o11y.rum.summary` in
 [`spec/registry/attributes/rum-summary.yaml`](../spec/registry/attributes/rum-summary.yaml)
@@ -5104,7 +5169,7 @@ zero.
 |---|---|---|
 | `o11y.rum.summary.seq` | int | zero-based index of the summary within its view |
 | `o11y.rum.summary.time_on_view` | double | seconds the view was visible during the interval |
-| `o11y.rum.summary.requests` | int | requests initiated by the view |
+| `o11y.rum.summary.requests` | int | instrumented HTTP client requests started during the view, excluding the document fetch |
 | `o11y.rum.summary.long_animation_frames` | int | long animation frames observed on the view |
 | `o11y.rum.summary.errors.<source>` | int | error count for one `o11y.rum.error.source` value (one attribute per enum member) |
 | `o11y.rum.summary.frustrations.<type>` | int | frustration count for one `o11y.rum.frustration.type` value (one attribute per enum member) |
@@ -5128,14 +5193,14 @@ The detail group `registry.o11y.rum.detail` in
 [`spec/registry/attributes/rum-detail.yaml`](../spec/registry/attributes/rum-detail.yaml)
 defines the additional attributes exported for retained sessions (spec 1.3.0).
 Breadcrumbs are attached to `o11y.rum.error`. Vital attribution attributes are
-attached to the upstream `browser.web_vital` event, which in semconv 1.41.0
-carries only the vital name, value, delta, and ID. Resource and Server-Timing
-attributes are attached to resource spans. All durations are reported in
-seconds.
+attached to the upstream `browser.web_vital` event, whose semconv 1.41.0 body
+carries `name`, `value`, `delta`, and `id`. Resource and Server-Timing
+attributes are attached to resource spans. Numeric vital and Server-Timing
+durations are reported in seconds, while breadcrumb ages use milliseconds.
 
 | Attribute | Type | Sensitivity | Cardinality | Meaning |
 |---|---|---|---|---|
-| `o11y.rum.error.breadcrumbs` | string | internal | unbounded | actions, view changes, and requests preceding an error, oldest first, one per line as `<kind> <label> -<age>ms`; request labels include method, host, and status, excluding paths |
+| `o11y.rum.error.breadcrumbs` | string | internal | unbounded | actions, view changes, and requests preceding an error, oldest first, one per line as `<kind> <label> -<age>ms`; HTTP breadcrumbs include method, host, and status or `failed` (excluding paths), and RPC breadcrumbs use the RPC method |
 | `o11y.rum.vital.attribution.input_delay`, `.processing_duration`, `.presentation_delay` | double | public | unbounded | INP attribution timings |
 | `o11y.rum.vital.attribution.interaction_type` | string | public | enum | INP interaction type: `pointer` or `keyboard` |
 | `o11y.rum.vital.attribution.time_to_first_byte` | double | public | unbounded | LCP and FCP time-to-first-byte attribution |
@@ -5170,39 +5235,59 @@ from `@libo11y/spec`).
 | Shape | Records | Required attributes | Conditionally required |
 |---|---|---|---|
 | `view` | each view | `o11y.rum.span.shape`, `o11y.rum.platform`, `o11y.rum.view.name`, `o11y.rum.view.id`, `o11y.rum.view.kind`, `session.id` | none |
-| `action` | each user action | `o11y.rum.span.shape`, `o11y.rum.action.type`, `o11y.rum.view.id`, `session.id` | `o11y.rum.action.name`, when the element has an eligible `data-o11y` label or `aria-label` outside `[data-o11y-mask]` |
+| `action` | each user action | `o11y.rum.span.shape`, `o11y.rum.action.type`, `o11y.rum.view.id`, `session.id` | `o11y.rum.action.name`, when the element has a `data-o11y` label or a privacy-safe accessible name (in the browser: `data-o11y`, or `aria-label` on an eligible element when `data-o11y` is absent) |
 | `app_load` | document load on the web, app start on mobile | `o11y.rum.span.shape`, `o11y.rum.platform`, `o11y.rum.view.id`, `session.id` | none |
 
-Spec 1.3.0 specifies the start and end boundaries for `view` and `action`
-spans.
+Browser and extension pages implement the spec 1.3.0 timing boundaries for
+`view` and `action` spans as follows (content scripts handle initial views
+differently; see [Extensions](#extensions)):
 
 | Shape | Starts | Ends |
 |---|---|---|
-| `view`, initial | as a child of `app_load` | at the first paint after the routed view renders |
-| `view`, soft navigation | as a root span, at the route change | at the first paint after the new route renders, capped at 10 seconds |
-| `action` | as a root span, at the user interaction | at its last observed activity (see below), capped at 10 seconds |
+| `view`, load (`initial` or `prerender`) | at navigation start, as a child of `app_load` when available | at the first paint (or next task under the fallback) after the routed view renders; spec cap 10 seconds (see below) |
+| `view`, soft navigation | as a root span, at the route change | at the first paint (or next task under the fallback) after the new route renders, capped at 10 seconds |
+| `action` (live DOM action) | as a root span, at the user interaction | at its last observed activity (see below), or at the configured deadline cap (default 10 seconds) |
 
-The browser view collector caps all view spans at 10 seconds, closing them
-earlier if the view ends. Without an explicit render notification (such as a
-router adapter), the initial view ends at the completed navigation's
-`loadEventEnd` or at the first paint after the `load` event. Back/forward
-cache restores (`bfcache_restore`) start as root spans. The initial view span
-starts as a root span if `app_load` is still unavailable 1 second after the
-view span is due to end. A `view` span measures the transition into a view
-rather than total dwell time; dwell time is reported on
-`o11y.rum.view.summary`. Requests initiated while an action is open are
-recorded as children of the action span. The action span links to its view
-span when the view's span context is available, and a view transition caused
-by an action links back to that action span.
+The specification caps view spans at 10 seconds, and the browser view
+collector schedules a 10-second cap timer. An unfinished view span ends early
+when its view closes (for example when a new view starts) or when the
+collector stops. Whenever view completion waits for a paint, a hidden document
+or an environment without `requestAnimationFrame` falls back to the next task
+(`setTimeout(..., 0)`).
 
-An `action` span ends at the timestamp of its last observed activity (its
-start, a child request's start or completion, a DOM mutation, or a view
-start). By default, the browser action collector closes the span once no child
-request is pending and 100 ms have elapsed without activity (configurable via
-`idleMillis`, with a configurable 10-second `capMillis`), excluding the quiet
-window from the span duration. Starting a new action closes any currently open
-action span immediately. Programmatic actions (`rum.addAction`) are recorded
-as zero-duration instant spans.
+A router adapter signals rendering with `rum.viewRendered()` (which takes no
+arguments): during collection, the browser normally ends the span after the
+next paint (or next task under the fallback), and when collection starts after
+a prior render notification, the SDK can use the internally recorded timestamp
+if it falls within the view. With history tracking enabled and no explicit
+render notification, the initial view ends at `loadEventEnd` when navigation
+completed before the view collector started (in the current implementation,
+even if `loadEventEnd` is more than 10 seconds after navigation start), and
+otherwise ends at the first paint after the `load` event; a soft navigation
+ends at the first paint after 100 ms without DOM mutations.
+
+Back/forward cache restores (`bfcache_restore`) start as root spans. If
+`app_load` is unavailable when a load view (`initial` or `prerender`) is due
+to end, the collector waits up to 1 second for its context (closing earlier on
+shutdown) and emits the span as a root if `app_load` is still unavailable. A
+`view` span measures the transition into a view rather than visible dwell
+time; visible time is reported on `o11y.rum.view.summary`. Fetch and XHR spans
+use an existing active span as parent when present, and otherwise fall back to
+the open action span. An action span links to its view span when the view's
+span context is available, and a soft view created by history tracking or
+`rum.startView()` links back to an action span that is still recording when
+navigation starts.
+
+When an action settles on idle, the span ends at the timestamp of its last
+observed activity (its start, a child request's start or completion, a DOM
+mutation, or a view start). By default, the browser action collector settles
+once no child request is pending and 100 ms have elapsed without activity
+(configurable via `idleMillis`), excluding the quiet window from the span
+duration; a separate deadline cap (default 10 seconds, configurable via
+`capMillis`) ends a still-open span at the cap timestamp. Starting a new
+action closes any currently open action span immediately at its last activity.
+Programmatic actions (`rum.addAction`) and buffered bootstrap clicks replayed
+after RUM starts are recorded as zero-duration instant spans.
 
 Clients name these spans `view <o11y.rum.view.name>`,
 `action <o11y.rum.action.type>`, and `app_load`. Span names are intended for
@@ -5225,17 +5310,24 @@ entries with non-empty names and finite durations are recorded as
 ### Session sampling
 
 A session is *retained* when it is head-sampled at start or when an error or
-frustration signal later promotes it. Only retained sessions export detailed
-telemetry: spans, events other than view summaries, and session replay
-segments. While consent is granted, clients emit `o11y.rum.view.summary` for
-every view regardless of whether the session is retained. On close, page hide,
-or client shutdown, each applicable tracked view emits a summary if it has not
-emitted one yet or has unsent counts, newly accrued visible time, or
-previously unreported vitals. Tracked views include open views plus up to ten
-recently closed views (and a load view pinned until its late vitals commit on
-hide), so vitals committed after a view closes are still flushed. Each vital
-appears at most once per view in summaries; retained sessions can also emit
-updated `browser.web_vital` detail events.
+frustration signal later promotes it. Through SDK-managed export, only
+retained sessions export detailed telemetry: spans, events other than view
+summaries, and session replay segments (an application-supplied
+`spanProcessor` runs outside SDK-managed retention routing and is responsible
+for any retention rules it needs). While consent is granted, clients emit
+`o11y.rum.view.summary` for every view regardless of whether the session is
+retained. On view close, page hide, or client shutdown, each applicable
+tracked view emits a summary if it has not emitted one yet or has unsent
+counts, newly accrued visible time, or vitals committed to the summary
+accumulator since its last summary. Page hide commits held vitals before
+flushing summaries; client shutdown stops the vitals collector (discarding any
+uncommitted held vitals) before flushing summaries already accumulated. The
+accumulator keeps open views plus up to ten unpinned recently closed views;
+when the vitals collector holds a report for a still-tracked view, it pins
+that view until the held vital commits on hide (pinning has no effect if the
+view was already pruned), so late reports update summaries while their view
+remains tracked. Each vital appears at most once per view in summaries;
+retained sessions can also emit updated `browser.web_vital` detail events.
 
 All clients evaluate head sampling deterministically from `session.id` so tabs
 sharing a session and implementations across languages reach the same
@@ -5251,38 +5343,48 @@ sampled = fnv1a32(utf8(session.id)) / 2^32 < sessionSampleRate
 head-samples no sessions and `1` head-samples every session.
 
 For sessions that are not head-sampled, detailed spans and events are held in
-a shared IndexedDB retention buffer across the session's tabs (falling back to
-an in-memory queue where IndexedDB is unavailable; default 2 MiB and 15
-minutes, configurable via `retention.maxBytes` and `retention.maxAgeMillis`).
-If an error or frustration signal occurs, the session becomes retained,
-flushes the buffered records, and exports subsequent detail records. If the
-session ends without being retained, its buffered records are discarded.
+a retention buffer (default 2 MiB and 15 minutes, configurable via
+`retention.maxBytes` and `retention.maxAgeMillis`). Browser tabs on the same
+origin share an IndexedDB retention queue (falling back to an in-memory queue
+where IndexedDB is unavailable); extension content scripts use an in-memory
+queue. In React Native, `setupRumExpo` uses persistent file storage by
+default, while `setupRumReactNative` defaults to in-memory storage unless a
+storage adapter is configured. If an error or frustration signal occurs, the
+session becomes retained, flushes eligible buffered records, and exports
+subsequent detail records. During a flush of the shared queue, each claimed
+batch is sent only if every session it contains is eligible and is removed
+from the queue afterward, so a flush can discard batches from competing
+sessions before they expire. If a session ends without being retained, its
+remaining buffered records are discarded.
 
 ### Multi-tab sessions
 
-When multiple tabs detect session expiration concurrently, each tab closes the
-expired session, creates a replacement session, and converges on the most
-recently created session ID during a 500 ms election window. Only the tab
-whose new session wins the election emits `o11y.rum.session.end` for the
-expired session. When an unretained session expires, the client removes
-batches containing that session's ID from the shared retention buffer.
+When tabs or extension contexts exchange competing session records, they
+converge on the session with the latest start time (breaking equal start times
+in favor of the lexicographically smaller ID). When multiple tabs detect
+session expiration concurrently, each tab closes the expired session and
+creates a replacement session. For a retained expired session, the tab waits
+500 ms and emits `o11y.rum.session.end` only if its replacement session is
+still current. When an unretained session expires, the client removes batches
+containing that session's ID from the shared retention buffer.
 
-The same coordination applies when multiple contexts initialize concurrently
-with no stored session, such as a browser extension's side panel and content
-script. A client emits `o11y.rum.session.start` for a retained session only
-after the 500 ms election window completes and confirms that its session
-remains the shared session. If the page becomes hidden before the window
-elapses, it flushes a pending start event provided its session is still
-current. For non-retained sessions, `o11y.rum.session.start` is written to the
-retention buffer immediately; sessions that lose the election are not retained
-and therefore are not exported.
+A locally created head-sampled session uses the same 500 ms delay before
+emitting `o11y.rum.session.start`, confirming its session remains current when
+multiple contexts initialize concurrently with no stored session (such as an
+extension's side panel and content script), with an early check on page hide.
+For a non-head-sampled session, the client buffers `o11y.rum.session.start`
+immediately and can flush it if the session is retained; sessions that lose
+the election without being retained are abandoned. Either detailed telemetry
+or a promoted session's start event can reach the gateway before contexts
+converge on the winning session.
 
 ### Gateway wire contract
 
-RUM clients send OTLP/HTTP requests to `POST /_o11y/v1/traces`,
-`POST /_o11y/v1/logs`, and `POST /_o11y/v1/metrics`, passing request metadata
-in query parameters because `navigator.sendBeacon` cannot attach custom HTTP
-headers:
+The RUM gateway exposes OTLP/HTTP ingest routes at `POST /_o11y/v1/traces`,
+`POST /_o11y/v1/logs`, and `POST /_o11y/v1/metrics` (clients export each
+signal only when its endpoint is configured, such as `endpoint: "/_o11y"` in
+browser setup), and clients pass request metadata in query parameters because
+`navigator.sendBeacon` cannot attach custom HTTP headers:
 
 - `sent_at`: client Unix timestamp in milliseconds at transmission time
   (updated on each retry).
@@ -5292,8 +5394,10 @@ headers:
 
 Application metrics emitted through the OpenTelemetry Meter API must use delta
 temporality; the gateway accepts only delta sums and delta explicit-bucket
-histograms. Accepted application metrics are re-aggregated into the gateway's
-own metrics exporter and dropped when no metrics producer is configured.
+histograms. When a metric producer is configured, the gateway re-aggregates
+accepted points into cumulative series by application and permitted labels
+(dropping exemplars), and `o11yrum-gateway` exports them through its configured
+metric reader; without a metric producer, accepted points are dropped.
 
 Session replay segments are uploaded to
 `POST /_o11y/v1/replay?service=<service.name>&session=<session.id>&segment=<index>&sent_at=<unix-ms>`
@@ -5303,29 +5407,49 @@ a gzipped JSON envelope containing scrubbed rrweb events (starting with rrweb
 metadata followed by a full DOM snapshot), the views active during the
 segment, and the request spans started during the segment. `segment` is the
 segment's zero-based index within the session (`o11y.rum.replay.segment`),
-coordinated across all tabs sharing the session.
+coordinated across tabs via shared `localStorage` and Web Locks (with an
+in-memory per-context fallback if a storage operation fails).
 
 ### Extensions
 
 In a Manifest V3 browser extension, extension pages and content scripts record
 RUM telemetry and forward records to the background service worker, which
-configures export and grants storage access. All contexts share a single
-session via `chrome.storage.session`, and remote configuration is cached in
-`chrome.storage.local`. The platform attribute is set to `webext`.
+configures export and grants content scripts access to `chrome.storage.session`
+via `allowRumSessionInContentScripts`. Extension pages share a single session
+through `chrome.storage.session`, and content scripts join that shared session
+once the service worker opens `chrome.storage.session` to them (otherwise each
+content script keeps its own in-memory session). Remote configuration is cached
+in `chrome.storage.local` and requires an absolute `http` or `https` URL. The
+platform attribute is set to `webext`.
 
-Because a content script executes inside a host page's document, its telemetry
-is isolated to extension-owned state: it records a single view named
-`content-script` by default (configurable via `content.viewName`) whose span
-carries only the host page's `url.domain` (no full URL), actions scoped to the
-extension's UI root, and errors originating from extension scripts. It does
-not record vitals, resources, long animation frames, `app_load`, or session
-replay, since those reflect the host page rather than the extension.
+Because a content script executes inside a host page's document, its scope
+filters recorded events to extension-owned triggers. It starts its initial
+view when RUM begins collection with the fixed view name `content-script`
+(configurable via `content.viewName`) and ignores host-page route changes,
+though a back/forward-cache restore or an explicit `rum.startView()` call can
+create another view. When the view collector is installed, that initial view
+starts as a root span, is immediately marked rendered, and carries only the
+host page's `url.domain` (no full URL). DOM action events are filtered to
+`content.uiRoot` (and omitted when `content.uiRoot` is unset), though the
+action collector's `MutationObserver` watches the document root, so host-page
+DOM mutations can still affect action settlement and frustration detection.
+The error collector filters browser error events (`error`,
+`unhandledrejection`, and `securitypolicyviolation`, including element load
+failures) by extension origin; separately, it records network errors for the
+content script's own instrumented requests that finish without an HTTP status
+(excluding aborts), and optional `console.error` capture runs in the content
+script's console when enabled. A content script does not record vitals,
+resources, long animation frames, `app_load`, or session replay, since those
+reflect the host page rather than the extension.
 
 ### Remote configuration
 
-Clients with remote configuration enabled fetch
+The gateway serves remote configuration at
 `GET /_o11y/v1/config?service=<service.name>` (plus `&client_token=<token>`
-when configured) after consent is granted, without credentials. The gateway
+when configured). Clients with remote configuration enabled derive the config
+URL from the configured export endpoint or use an explicit
+`remoteConfig({ url })` override, fetching it after consent is granted without
+credentials. The gateway
 returns `{"version": "<version>", "config": {...}}` with the version quoted in
 the `ETag` header (16 hexadecimal digits from the built-in file-backed
 provider), `304` when `If-None-Match` matches, and `404` when no configuration
@@ -5334,17 +5458,23 @@ clients interpret supported keys and ignore unknown ones:
 
 | Key | Type | Meaning |
 |---|---|---|
-| `enabled` | boolean | `false` stops RUM collectors and ends the current view immediately (kill switch); removing it or setting it to `true` resumes collection while consent is granted |
+| `enabled` | boolean | `false` stops RUM collectors and ends the current view immediately (underlying platform instrumentation follows its own settings); removing it or setting it to `true` resumes RUM collection while consent is granted |
 | `sessionSampleRate` | number, 0 to 1 | head-sampling rate for new sessions, clamped to the bounds set in application code (default bounds allow no change) |
 | `collectors` | object of booleans | `false` disables a collector installed by the application; `true` cannot add a collector the application did not install |
 | `replay` | object | replay overrides, restricted to stricter settings than code defaults: `enabled: false`, a lower `sampleRate` within code limits, `onRetain: false`, additional `mask` and `block` selectors, and `unmask` intersected with the application's configured list |
 
-Sampling and collector changes take effect on the next session rather than the
-active session, whereas `enabled` takes effect immediately as noted above.
-Each session records its active configuration version in
-`o11y.rum.config.version` on `o11y.rum.session.start` and on view summaries.
-Remote configuration cannot relax masking or privacy restrictions configured
-in code.
+A new session records the newest known configuration version. For a session
+that carries a configuration version, a client looks up that version and falls
+back to the newest available document if the requested version is unavailable;
+when the matching document arrives later, the client reapplies the settings
+and reconciles collectors without restarting collectors that remain enabled. A
+session started without a configuration version keeps the settings supplied by
+application code. A running replay recording keeps the settings it started
+with. Changes to `enabled` take effect immediately as noted above.
+`o11y.rum.session.start` records the configuration version stored on the
+session record when present, while `o11y.rum.view.summary` records the version
+from the applied settings at emission. Remote configuration cannot relax
+masking or privacy restrictions configured in code.
 
 ### Metrics
 
@@ -5352,16 +5482,21 @@ Platform-neutral RUM metrics are defined in
 [`spec/registry/metrics/rum.yaml`](../spec/registry/metrics/rum.yaml), and
 browser metrics are defined in
 [`spec/registry/metrics/rum-browser.yaml`](../spec/registry/metrics/rum-browser.yaml).
-All metric labels have `bounded` or `enum` cardinality. Bold labels below are
-required. Because a single gateway serves multiple applications, the gateway
-attaches `service.name` from the reporting application.
+All metric labels have `bounded` or `enum` cardinality. Bold labels in the
+table below are required on regular series. Because a single gateway serves
+multiple applications, the gateway attaches `service.name` from the reporting
+application. When an application exceeds the gateway's per-metric series cap,
+additional measurements roll into an overflow series carrying only
+`service.name` and `otel.metric.overflow=true` (omitting labels such as
+`o11y.rum.view.name`).
 
-The gateway derives all standard RUM metrics from `o11y.rum.view.summary`
-events; clients do not export these metrics directly. Section 6 of
-[SPEC.md](SPEC.md) defines the attribute-to-metric mapping and the threshold
-table used to compute `o11y.rum.vital.rating`. Generated code exposes a
-constant for each metric name, such as `spec.MetricRUMVitalLCP` in Go and
-`METRIC_RUM_VITAL_LCP` in TypeScript.
+With a metric producer configured, the gateway derives all standard RUM
+metrics from validated `o11y.rum.view.summary` events after configured sinks
+accept the log batch; clients do not export these metrics directly. Section 6
+of [SPEC.md](SPEC.md) defines the attribute-to-metric mapping and the
+threshold table used to compute `o11y.rum.vital.rating`. Generated code
+exposes a constant for each metric name, such as `spec.MetricRUMVitalLCP` in
+Go and `METRIC_RUM_VITAL_LCP` in TypeScript.
 
 | Metric | Instrument | Unit | Labels |
 |---|---|---|---|
@@ -5389,21 +5524,28 @@ browser vitals collector also emits the upstream semantic convention event
 `browser.web_vital` for retained sessions; that event is owned by OpenTelemetry
 semantic conventions and is not duplicated in the libo11y registry.
 
-In semconv 1.41.0, `browser.web_vital` carries `name`, `value`, `delta`, and
-`id` in the log record body. libo11y RUM emits `name` in lowercase (`lcp`,
-`inp`, `cls`, `fcp`, `ttfb`) and expresses `value` and `delta` in seconds for
-timing vitals and as a unitless score for CLS. It attaches `session.id` and
-the load view's `o11y.rum.view.id`, plus `o11y.rum.vital.attribution.*`
-attributes from `registry.o11y.rum.detail` and `o11y.rum.element.selector`
-when available. This event omits vital ratings.
+In semconv 1.41.0, the body of `browser.web_vital` carries `name`, `value`,
+`delta`, and `id`. Semconv lists `cls`, `fid`, `inp`, and `lcp` as well-known
+names and permits custom names; libo11y emits lowercase `cls`, `inp`, and
+`lcp`, reports `fcp` and `ttfb` as custom names, and does not collect `fid`.
+It expresses `value` and `delta` in seconds for timing vitals and as a
+unitless score for CLS. As attributes, it attaches `session.id` and the
+corresponding load or back/forward-cache restore view's `o11y.rum.view.id`,
+plus `o11y.rum.vital.attribution.*` attributes from `registry.o11y.rum.detail`
+and `o11y.rum.element.selector` when available. This event omits vital
+ratings.
 
 | Event | Records | Required attributes | Optional attributes |
 |---|---|---|---|
-| `o11y.rum.error` | an error captured by RUM | `o11y.rum.error.source`, `exception.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.error.fingerprint`, `o11y.rum.error.breadcrumbs`, `o11y.rum.replay.segment` (when the local replay uploader has allocated a segment for the session) |
-| `o11y.rum.frustration` | a frustration signal on a UI element | `o11y.rum.frustration.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.element.selector`, `o11y.rum.replay.segment` (when the local replay uploader has allocated a segment for the session) |
-| `o11y.rum.session.start` | session start | `session.id`, `o11y.rum.platform` | `o11y.rum.config.version` (attached by clients when remote configuration is active; not yet declared in the registry event group) |
+| `o11y.rum.error` | an error captured by RUM | `o11y.rum.error.source`, `exception.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.error.fingerprint` (computed by the gateway when an object store is configured), `o11y.rum.error.breadcrumbs`, `o11y.rum.replay.segment` (attached by the replay collector once the local uploader has allocated a segment for the session; not yet declared in the registry event group) |
+| `o11y.rum.frustration` | a frustration signal on a UI element | `o11y.rum.frustration.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.element.selector`, `o11y.rum.replay.segment` (attached by the replay collector once the local uploader has allocated a segment for the session; not yet declared in the registry event group) |
+| `o11y.rum.session.start` | session start | `session.id`, `o11y.rum.platform` | `o11y.rum.config.version` (from the session record when present; not yet declared in the registry event group) |
 | `o11y.rum.session.end` | session end | `session.id`, `o11y.rum.session.retained` | none |
-| `o11y.rum.view.summary` | per-view count and visible-time deltas, plus newly reported vitals (spec 1.3.0) | `o11y.rum.platform`, `o11y.rum.view.id`, `o11y.rum.view.name`, `o11y.rum.view.kind`, `session.id`, `o11y.rum.summary.seq`, `o11y.rum.summary.time_on_view` | `o11y.rum.device.class`, `o11y.rum.connection.effective`, `o11y.rum.config.version`, and the count and vital attributes of `registry.o11y.rum.summary` |
+| `o11y.rum.view.summary` | per-view count and visible-time deltas, plus newly reported vitals (spec 1.3.0) | `o11y.rum.platform`, `o11y.rum.view.id`, `o11y.rum.view.name`, `o11y.rum.view.kind`, `session.id`, `o11y.rum.summary.seq`, `o11y.rum.summary.time_on_view` | `o11y.rum.device.class`, `o11y.rum.connection.effective`, `o11y.rum.config.version` (from the applied settings at emission when present), and the count and vital attributes of `registry.o11y.rum.summary` |
+
+In addition to the registry attributes above, the browser error collector
+sends `exception.message` and, when available, `exception.stacktrace` on
+`o11y.rum.error`.
 
 ## Extending the conventions
 
@@ -5425,12 +5567,14 @@ Introducing a new span shape also requires updating the spec checker, as
 
 ## Session replay
 
-Session replay captures DOM state and mutations for retained sessions so a
-replay player can reconstruct page rendering over time. The browser collector
-is provided by `replay()` in `@libo11y/rum-replay`, and `go/o11yrum` handles
-ingestion, secondary scrubbing, object storage, retrieval, and erasure.
-Implementation details live in the collector
-[README](../ts/packages/rum-replay/README.md) and the gateway
+Session replay records DOM snapshots and mutations for head-sampled sessions
+selected by its sample rate so a replay player can reconstruct page rendering
+over time. With `onRetain` enabled, it also records selected non-head-sampled
+sessions and buffers lead-up segments until retention; segments upload only
+after a session is retained. The browser collector is provided by `replay()` in
+`@libo11y/rum-replay`, and `go/o11yrum` handles ingestion, secondary scrubbing,
+object storage, retrieval, and erasure. Implementation details live in the
+collector [README](../ts/packages/rum-replay/README.md) and the gateway
 [README](../go/o11yrum/README.md#session-replay). This section defines the
 wire and privacy contract between them.
 
@@ -5439,26 +5583,31 @@ wire and privacy contract between them.
 The collector captures DOM snapshots and mutations using rrweb pinned at 2.2.2
 and passes every event through the libo11y allowlist scrubber before buffering.
 Any event type, field, or attribute not explicitly permitted by the allowlist
-is dropped. The gateway applies the same scrubbing rules on ingest, and both
-implementations are verified against shared conformance vectors in
-[`conformance/rum-replay`](../conformance/rum-replay).
+is dropped. Both the client and gateway enforce the shared allowlists and URL
+rules (verified against shared conformance vectors in
+[`conformance/rum-replay`](../conformance/rum-replay)); the client evaluates
+configured CSS mask, unmask, and block selectors against the live DOM, while
+the gateway evaluates the stored segment tree, enforces fixed masks and block
+markers, and masks DOM text by default.
 
 | Recorded | Excluded |
 |---|---|
 | DOM structure, mutations, scroll position, viewport size, and pointer movement | Input values (`value`, `checked`, `selected`) and input events |
-| Masked text (every non-ASCII-whitespace character replaced with `*`) | Unmasked text inside form controls, editable content, `[data-o11y-mask]`, or configured mask selectors (text in `input`, `select`, `option`, and mask selectors is always masked; text in `textarea` and editable content is dropped) |
-| Unmasked text matching selectors configured in `privacy.unmask` in application code | Content inside `[data-o11y-block]` or configured block selectors, replaced with an empty placeholder |
-| Allowlisted attributes; text-bearing values are masked by default and follow the element's unmask rules where permitted | All non-allowlisted attributes, including `on*` event handlers and `data-*` attributes other than libo11y's `data-o11y*` markers |
+| Masked DOM text (every non-ASCII-whitespace character replaced with `*`; stylesheet content is processed separately below) | Unmasked text inside form controls, editable content, `[data-o11y-mask]`, or configured mask selectors (text in `input`, `select`, `option`, and mask selectors is always masked; text in `textarea` and editable content is dropped) |
+| Unmasked text matching selectors configured in `privacy.unmask` in application code | Content inside `[data-o11y-block]` or configured block selectors, replaced with an empty placeholder (which can retain `class` and element dimensions) |
+| Allowlisted attributes; the masked attribute set (`title`, `alt`, `placeholder`, `label`, `content`, `summary`, `abbr`, and text-bearing ARIA attributes such as `aria-label` and `aria-description`) is masked by default and follows the element's unmask rules where permitted, while structural and marker attributes (including `data-o11y`) are kept literal | All non-allowlisted attributes, including `on*` event handlers and `data-*` attributes other than `data-o11y`, `data-o11y-mask`, `data-o11y-unmask`, and `data-o11y-block` |
 | HTTP(S) URLs keeping scheme, host, path up to the first `;`, and allowlisted query parameters; relative URLs remain relative; fragment-only references matching `^#[A-Za-z_:][A-Za-z0-9_:-]{0,63}$` are kept | Path parameters after `;`, non-allowlisted query parameters, other URL fragments, userinfo, and non-HTTP(S) schemes |
-| Stylesheets and CSS attributes with recognized URLs rewritten by the URL rules above | Canvas pixel data, fonts, console logs, custom events, and plugin events |
+| Stylesheets and CSS attributes with recognized URLs rewritten by the URL rules above | Canvas pixel data, rrweb font events, console logs, custom events, and plugin events |
 
 Replay can retain allowlisted URL paths, CSS strings, `id`, `class`, `name`,
-and SVG geometry; use `[data-o11y-block]` or `privacy.block` for elements that
-expose personal data through those fields. DOM markup alone cannot unmask
-text, and remote configuration can only make replay privacy rules stricter.
-Recording, buffering, and scheduling uploads occur only while consent is
-`granted`; revoking consent clears local replay buffers and scheduled retries,
-while previously stored objects are removed through the replay erasure API.
+`data-o11y`, and SVG geometry; use `[data-o11y-block]` or `privacy.block` for
+elements that
+expose personal data through children or other attributes, and keep personal
+data out of a blocked element's `class` (which the placeholder can retain).
+DOM markup alone cannot unmask text, and remote configuration can only make
+replay privacy rules stricter. Recording, buffering, and scheduling uploads
+occur only while consent is `granted`; see [Privacy](#privacy) for revocation
+and erasure behavior.
 
 ### Segments and numbering
 
@@ -5468,11 +5617,13 @@ segment and a failed upload affects only that time window. An open segment
 closes after 30 seconds, at 10,000 events, when the serialized length of
 events after the opening snapshot reaches 1,048,576 UTF-16 code units, on a
 new rrweb metadata event, when the page becomes hidden, on session change, or
-when the recorder stops (stopping during teardown discards any segment not
-already handed off for upload). After a segment closes, the recorder waits for
-the next event before requesting a new snapshot. The collector emits the first
-segment even without an incremental event; subsequent segments require at
-least one incremental event.
+when an `onRetain`-buffered session is promoted to retained.
+When the collector stops (for example on shutdown or consent revocation), it
+discards the open segment and any queued uploads and cancels pending retries.
+After a segment closes, the recorder waits for the next event before
+requesting a new snapshot. The collector emits the first segment even without
+an incremental event; subsequent segments require at least one incremental
+event.
 
 Replay requires Web Locks, `CompressionStream`, and `localStorage` access at
 startup; if any is unavailable, replay stays off. `o11y.rum.replay.segment`
@@ -5512,14 +5663,17 @@ non-2xx response (including other 4xx and 5xx statuses) drops the segment.
 
 ### Storage, retention, and the read API
 
-On ingest, the gateway re-runs the allowlist scrubber and masks all text by
-default regardless of client configuration. Setting
+On ingest, the gateway re-runs the allowlist scrubber and masks DOM text by
+default (processing stylesheet content under the URL rules) regardless of
+client configuration. Setting
 `replay.unmasked_text: true` for an application in gateway configuration
 preserves text unmasked by the client; the gateway still masks or drops text
 under form controls, editable content, and `[data-o11y-mask]`, and enforces
 `[data-o11y-block]`, while configured CSS mask selectors remain enforced by the
-client. The gateway adjusts timestamps for clock skew using `sent_at` and
-writes two objects per segment to the configured object store:
+client. When a valid `sent_at` differs from request arrival time by at least
+`edge.clock_skew_threshold` (default 1 second), the gateway shifts timestamps
+for clock skew, then writes two objects per segment to the configured object
+store:
 `replay/<namespace>/<session.id>/<segment>.json.gz` (the envelope) and
 `replay/<namespace>/<session.id>/<segment>.meta.json` (segment metadata),
 where `<segment>` is zero-padded to 6 digits in both keys and `<namespace>` is
@@ -5529,19 +5683,21 @@ existing objects for the same segment index.
 
 Segments expire `replay.retention` (default 30 days) after the gateway stores
 them (`stored_at`). The read API omits expired segments from listings and
-returns `404` when fetching them, while the deletion endpoint can still erase
-expired objects that remain in storage; expired objects are otherwise removed
-by a sweeper or object-store lifecycle policy.
+returns `404` when fetching them. Expired objects can remain in storage until
+the gateway's sweeper (if enabled), an operator-configured object-store
+lifecycle policy, or an explicit erasure request through the deletion endpoint
+removes them.
 
-The read API is internal-only. The gateway serves it on a dedicated listener
-(`replay.read_listen`) authenticated with bearer tokens loaded from
-`replay.read_token_file` (reloaded on `SIGHUP`). It provides endpoints to list
-a session's segments and fetch a segment envelope (for subject access
-requests), and to delete all objects for a session (for erasure requests). A
-server-side player backend calls this API; a standalone UI player is not
-currently shipped, and the end-to-end test suite (`make rum-e2e`) verifies
-round-trip playback using `@rrweb/replay`. In the sequence diagram below, read
-API paths omit the common `/v1/replay/{service}/` prefix.
+The read API uses a dedicated, bearer-authenticated listener intended for
+internal deployment. Configure `replay.read_listen` (which must bind to an
+address that does not overlap the ingest listener) and
+`replay.read_token_file` (reloaded on `SIGHUP`) to enable it. It provides
+endpoints to list a session's segments and fetch a segment envelope (for
+subject access requests),
+and to delete all objects for a session (for erasure requests). A replay player can call this API from its backend; a standalone UI player is
+not currently shipped, and the end-to-end test suite (`make rum-e2e`) verifies
+round-trip playback using `@rrweb/replay`. In the sequence diagram below, read API paths
+omit the common `/v1/replay/{service}/` prefix.
 
 ```mermaid
 sequenceDiagram
@@ -5566,23 +5722,31 @@ sequenceDiagram
 
 ## Privacy
 
-RUM starts its collectors only after consent is `granted` (on its first start,
-the browser resource collector can read performance timings already buffered
-by the browser). Revoking consent stops recording and clears local telemetry
-buffers, local replay segments, and scheduled replay retries; previously
-stored replay objects are removed via the replay erasure API.
+RUM starts its collectors only after consent is `granted`. On their first
+start, the browser resource timing and long animation frame collectors request
+performance entries already buffered by the browser, which can include
+activity from before consent was granted. On first grant, the Web Vitals
+collector can also report measurements from before consent, including FCP from
+buffered paint entries and TTFB from the original navigation. After consent is
+granted, document-load instrumentation can also emit `app_load` and
+`documentFetch` spans whose timestamps predate consent. Revoking consent stops
+collection, clears local telemetry buffers and local replay queues, and cancels
+scheduled replay retries. An operator can erase previously stored replay objects
+through the gateway's authenticated replay deletion endpoint.
 
 `o11y.rum.element.text` is classified as `pii` because visible UI text can
 contain names, addresses, or other personal data; the sensitivity policy
-therefore drops it under the default `drop` PII mode. Built-in RUM collectors
-omit form input values. The action collector reads `data-o11y` and eligible
-`aria-label` attributes, so application code should keep user-entered text out
-of those labels.
+therefore drops it under the default `drop` PII mode. Built-in RUM collectors do not read form input values directly, though
+exception messages and enabled `console.error` capture can still record values
+that application code includes in them. The action collector reads `data-o11y`
+and eligible `aria-label` attributes, so application code should keep
+user-entered text out of those labels.
 
 Session replay preserves eligible form element structure while dropping input
-values and input events, masks all text by default, applies allowlist
-scrubbing on both client and gateway, and prohibits DOM markup or remote
-configuration from weakening privacy rules (see
+values and input events, masks DOM text by default (processing stylesheet
+content separately), applies allowlist scrubbing on both client and gateway,
+and prohibits DOM markup or remote configuration from weakening privacy rules
+(see
 [What is recorded](#what-is-recorded) and
 [Storage, retention, and the read API](#storage-retention-and-the-read-api)).
 
@@ -7271,13 +7435,13 @@ are in [`CHANGELOG.md`](CHANGELOG.md).
 Install the command:
 
 ```sh
-go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.2.0
+go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.3.0
 ```
 
 Or run the container image, built for `linux/amd64` and `linux/arm64`:
 
 ```sh
-docker pull ghcr.io/jamesainslie/o11yrum-gateway:0.2.0
+docker pull ghcr.io/jamesainslie/o11yrum-gateway:0.3.0
 ```
 
 Each release tags the image `X.Y.Z`. A release without a `-prerelease`
@@ -7287,11 +7451,11 @@ digest. Every
 image carries build provenance, which you can check before you mirror it:
 
 ```sh
-gh attestation verify oci://ghcr.io/jamesainslie/o11yrum-gateway:0.2.0 --repo jamesainslie/libo11y
+gh attestation verify oci://ghcr.io/jamesainslie/o11yrum-gateway:0.3.0 --repo jamesainslie/libo11y
 ```
 
 Use the module as a library with `go get
-github.com/jamesainslie/libo11y/go/o11yrum@v0.2.0`. It requires
+github.com/jamesainslie/libo11y/go/o11yrum@v0.3.0`. It requires
 `github.com/jamesainslie/libo11y/go` v0.4.0 or later.
 
 ## Running the gateway
@@ -7455,6 +7619,12 @@ request. Frames past that budget count as `skipped`. `o11yrum.symbolication.fram
 counts frames by `o11yrum.result`: `hit`, `unmapped`, `miss`, `error` and
 `skipped`. `o11yrum.sourcemaps.uploads` counts uploads by outcome. A
 failing store is logged at most once a minute.
+
+External Go tools can call the same symbolicator and fingerprint logic
+directly through `Symbolicator`: `NewSymbolicator(store, cfg)` resolves
+maps from an `ObjectStore` using the gateway key layout, and
+`NewDirSymbolicator(dir, cfg)` resolves `.map` files from a local build
+output directory.
 
 ## Session replay
 
@@ -8799,9 +8969,7 @@ Output format, streams, and exit codes (0 valid, 1 violations, 2 parse or usage 
 - **Policy scope (shared with Go, TypeScript, and Zig):** Key-based classification does not inspect log message bodies, span names, span status descriptions, span event names, instrumentation scope attributes, map-valued members on spans/metrics, attributes read at `on_start`, or baggage. Use `libo11y.redact` (`Secret`, `Masked`, `@redacted`) for capture-time protection of sensitive values under unclassified keys.
 - **Shutdown threads past deadline:** Python cannot cancel a blocked OS thread. If a signal exporter misses the `shutdown_timeout` (default 5 seconds), `shutdown()` returns promptly with a timeout error in `ShutdownReport` while the flush continues on a daemon thread (the interpreter exits without waiting for it). A concurrent caller may return its own timeout while the leader finishes.
 - **Batch export timeouts in OTel Python 1.45:** `opentelemetry-sdk==1.45.*` accepts `OTEL_BSP_EXPORT_TIMEOUT` and `OTEL_BLRP_EXPORT_TIMEOUT` on its batch processors but does not enforce them internally, and its `force_flush()` ignores the timeout argument. `libo11y` bounds the caller's wait independently from the underlying transport's `OTEL_EXPORTER_OTLP_*TIMEOUT`.
-- **Hermetic mode upstream SDK reads:** Passing `env=libo11y.HERMETIC` passes every configurable setting explicitly so ambient `OTEL_*` variables cannot leak into tests. Two reads inside `opentelemetry-sdk==1.45.*` cannot be overridden via arguments:
-  1. `LoggerProvider` reads `OTEL_SDK_DISABLED`; a hermetic SDK detects if `OTEL_SDK_DISABLED=true` disabled its logger provider and raises `O11yError` rather than silently dropping logs.
-  2. OTLP exporters read `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED`, which only adds SDK self-metrics and changes no application telemetry.
+- **Hermetic mode upstream SDK reads:** Passing `env=libo11y.HERMETIC` (or an explicit `env=` mapping) passes every configurable setting explicitly and aligns the upstream `TracerProvider`, `MeterProvider`, and `LoggerProvider` disabled flags with the resolved `env` mapping so ambient `OTEL_SDK_DISABLED` and `OTEL_PROPAGATORS` cannot break import or telemetry recording. One remaining read inside `opentelemetry-sdk==1.45.*` has no constructor override: OTLP exporters read `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED`, which only adds SDK self-metrics and changes no application telemetry.
 - **Private logs SDK:** `opentelemetry._logs` and `opentelemetry.sdk._logs` are private in OTel Python 1.45.x. Every library import is isolated inside `libo11y._internal.logs_bridge` (enforced by `scripts/python-hygiene.sh`), and `opentelemetry-sdk` is pinned to `==1.45.*`.
 
 ---
@@ -9218,6 +9386,7 @@ ts/
   packages/web/        @libo11y/web, with its Playwright specs and fixture server in browser/
   packages/webext/     @libo11y/webext, with its Playwright specs and test extension in browser/
   packages/rum/        @libo11y/rum, with its Playwright specs and fixtures in browser/
+  packages/rum-replay/ @libo11y/rum-replay, session replay collector and scrubber, with browser/ specs
   packages/rum-*/      the RUM adapters for React, TanStack Router and Connect, each with browser/ specs
   packages/sourcemaps/ @libo11y/sourcemaps, with the gateway end-to-end journey in src/e2e/
   packages/react-native/ @libo11y/react-native, tested under Node and Bun with fakes for React Native
@@ -9739,6 +9908,35 @@ the reasons.
 
 ---
 
+<!-- source: ts/packages/mcp/README.md -->
+
+# `@libo11y/mcp`
+
+npm binary wrapper for `libo11y-mcp`, the Model Context Protocol (MCP) server for libo11y and libo11y RUM. It installs the prebuilt native Go binary for your operating system and CPU architecture via `optionalDependencies` (`@libo11y/mcp-linux-x64`, `@libo11y/mcp-linux-arm64`, `@libo11y/mcp-darwin-x64`, `@libo11y/mcp-darwin-arm64`, `@libo11y/mcp-win32-x64`, `@libo11y/mcp-win32-arm64`) and executes it with stdio inherited.
+
+## Usage
+
+```sh
+npx -y @libo11y/mcp@0.1.0
+```
+
+Flags pass straight through to `libo11y-mcp`:
+
+- `npx -y @libo11y/mcp@0.1.0 -version`
+- `npx -y @libo11y/mcp@0.1.0 --http :8080 --read-only`
+
+Set `LIBO11Y_MCP_BINARY=/path/to/libo11y-mcp` to override the resolved binary path during local development or testing.
+
+## Release cadence
+
+`@libo11y/mcp` and its platform packages version independently of the lockstep `@libo11y/*` TypeScript libraries. They release together with `go/o11ymcp` from `go/o11ymcp/vX.Y.Z` tags. Until their first npm publish, install from the tarballs attached to the `go/o11ymcp/v0.1.0` GitHub Release, or install directly with Go:
+
+```sh
+go install github.com/jamesainslie/libo11y/go/o11ymcp/cmd/libo11y-mcp@v0.1.0
+```
+
+---
+
 <!-- source: ts/packages/react-native/README.md -->
 
 # @libo11y/react-native
@@ -10205,7 +10403,8 @@ option.
   credentials and uninstrumented, one at a time and in order. Segment
   numbers count per session across tabs, under a Web Lock. `429` and `503`
   retry after `Retry-After` and a network error retries after 5 seconds,
-  for at most three attempts. Any other non-2xx status drops the segment.
+  for at most three attempts. Each attempt is aborted after 10 seconds and
+  counts as a network error. Any other non-2xx status drops the segment.
   At most 4 segments and 4 MiB wait to upload; the oldest goes first past
   either bound.
 - **Errors point at the replay.** While a session uploads, its
@@ -10415,13 +10614,15 @@ instrumentTanStackRouter(router, telemetry.rum);
 
 A soft view starts under RUM's default name, the path with ID-like
 segments as `$id`, and takes its route template when the navigation
-resolved. A breadcrumb recorded at the view's start keeps the default
-name.
+resolved. RUM renames the view's breadcrumb once the route template is
+known.
 
 Nothing is recorded while consent is not granted. When consent is granted
-after the router rendered, the view RUM starts then keeps its default name
-and its view span ends at its 10 second cap. The next navigation is named
-and timed as usual.
+after the router rendered and the browser is still on that path, RUM
+applies the router's saved route name and render time to the view it
+starts then. If the path changed before consent was granted, that view
+keeps its default name and ends at its 10 second cap, and the next
+navigation is named and timed as usual.
 
 ## View names
 
@@ -10510,7 +10711,9 @@ given, pass `consent: { initial: "granted" }`.
 
 With `OTEL_SDK_DISABLED=true` in `env` (outside hermetic mode) RUM starts
 no session, collector, remote configuration or bootstrap replay, even
-after a grant.
+after a grant. A denied start and `telemetry.consent.revoke()` still
+remove previously stored RUM data, while a pending start touches none of
+it.
 
 ## Sessions
 
@@ -11533,7 +11736,7 @@ rec.logs(); // log records as the OTLP leg emitted them, already classified
 await rec.exemplars("http.server.request.duration");
 
 await rec.assertConforms(); // tier-0 identity, no secrets, event contracts
-rec.assertCorrelated(); // every log emitted inside a span carries its trace ID
+rec.assertCorrelated(); // every log emitted inside a span carries its trace and span IDs
 await rec.assertTriangle({ metric: "http.server.request.duration" });
 await rec.shutdown();
 ```
@@ -11570,7 +11773,7 @@ defaults:
 | `metricNames()`              | the names of every instrument with recorded data                                                                                                                                                                                  |
 | `exemplars(instrument)`      | the exemplars on the named instrument, across its data points                                                                                                                                                                     |
 | `assertConforms()`           | throws unless the tier-0 resource keys are present, no secret-classified attribute was counted or is visible in a log or span, and every registered event carries the attributes its contract requires. Call it before `shutdown` |
-| `assertCorrelated()`         | throws unless every log recorded inside a span carries that span's trace ID                                                                                                                                                       |
+| `assertCorrelated()`         | throws unless every log recorded inside a span carries that span's trace and span IDs                                                                                                                                             |
 | `assertTriangle({ metric })` | throws unless a span, a log with its trace and span IDs, and an exemplar on `metric` with the same trace ID were all recorded                                                                                                     |
 | `shutdown()`                 | shuts the telemetry down. What was recorded stays readable                                                                                                                                                                        |
 
@@ -12502,7 +12705,10 @@ self-metric.
   across `std.fmt`, `std.json`, and the logger. Tags apply through nested
   structs, tagged unions, optionals, slices and arrays. A value the walk
   cannot look inside, such as an untagged union or an error union, renders
-  as `"REDACTED"`.
+  as `"REDACTED"`. Format a wrapper with `{f}`, as in
+  `try w.print("{f}", .{secret})`. `{any}` is Zig's structural formatter: it
+  prints the fields of any value, a wrapper's included, and no type can opt
+  out of it.
 
 ## Documented gaps and caveats
 
@@ -12530,8 +12736,26 @@ self-metric.
   failure seen while the call ran, without the collector's message. The
   error handler (`Options.error_handler`, or stderr by default) receives
   each failure with its detail.
+- **Shutdown deadline:** every `Telemetry.shutdown` caller returns by its
+  own deadline. A signal that is still shutting down then, for example
+  because an injected processor ignores its deadline, is reported as
+  `error.Timeout`. Its shutdown keeps running, and `Telemetry.deinit` waits
+  for it, because the SDK cannot be freed under a task that still uses it.
+  When the `Io` cannot start a task for a signal, that signal shuts down on
+  the calling task, where only its own deadline handling bounds it.
 - **`o11y.shutdownOnSignals`:** POSIX only, and a compile error for a
-  Windows target. One call may be active per process at a time.
+  Windows target. One call may be active per process at a time. Canceling
+  the calling task ends the wait, and the shutdown then runs as it does
+  after a signal. With no signal that can be caught, only cancellation ends
+  the wait.
+- **`db.query.text`:** `o11ypg` and `o11ysqlite` record sanitized query
+  text. They omit it when a statement has a construct whose literal or
+  comment boundaries depend on server settings the client cannot see, such
+  as an odd run of backslashes before a quote in a plain PostgreSQL string.
+  The operation and collection names are still recorded.
+- **OTLP/gRPC retries:** the only server throttle read is
+  `google.rpc.RetryInfo`, as in Go's `otlptracegrpc`. `grpc-retry-pushback-ms`
+  and `retry-after` are not.
 - **Application registry files:** setup reads at most 4 MiB of a registry
   file and rejects a larger one with `error.InvalidAppRegistry`. Pass a
   larger registry as `.bytes` or as a parsed `.registry`.
@@ -12563,11 +12787,12 @@ make zig-integrations-check  # enables -Dhttpz=true -Dpg=true -Dsqlite=true (Deb
 make zig-release-check       # consumer tarball smoke test against in-process OTLP receiver
 ```
 
-To run some of the tests, give a filter in the package directory. It
-matches test names by substring and can be repeated:
+To run some of the tests, give a filter. It matches test names by
+substring, can be repeated, and works from the repository root and from
+`zig/`. The conformance suite follows it too:
 
 ```sh
-cd zig && zig build test -Dtest-filter="shutdown"
+zig build test -Dtest-filter="shutdown"
 ```
 
 Set `O11YPG_TEST_DSN` (for example

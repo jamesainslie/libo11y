@@ -18,6 +18,11 @@
  * injects its own spanExporter keeps it, routed by session; one that injects only a spanProcessor
  * keeps sole charge of span export.
  *
+ * Only spans and log records routed to OTLP wait in the retention buffer, which sends through the
+ * platform's delivery. Those of the console route, and those of an exporter the app injected, wait
+ * in memory instead (holdingSpanExporter, holdingLogExporter) and go to their own exporter once
+ * their session is kept.
+ *
  * Consent. Closing the gate stops RUM at once, in the gate listener, so a grant that follows a
  * revoke before the revoke hooks finish starts RUM again. The revoke hook then removes the stored
  * session, the configuration cache and the retention buffer, and waits for stores that write
@@ -26,7 +31,8 @@
  * pending start touches no RUM storage.
  *
  * OTEL_SDK_DISABLED=true (outside hermetic mode) disables RUM as core disables its providers: no
- * session, collector, remote configuration or bootstrap replay starts, on a grant or otherwise.
+ * session, collector, remote configuration or bootstrap replay starts, on a grant or otherwise. A
+ * denied start and a revoke still remove what an earlier page stored.
  */
 import { type LogAttributes, O11yError, type SignalReport, type Telemetry } from "@libo11y/core";
 import {
@@ -82,7 +88,15 @@ import { recordError } from "./errors/record.ts";
 import type { Rum, RumOptions } from "./options.ts";
 import { createPendingSpans, type PendingSpans } from "./pending-spans.ts";
 import { createRetentionBuffer, RETENTION_QUEUE_DEFAULTS } from "./retention/buffer.ts";
-import { holdingSpanExporter, retainingSpanExporter, withRetention } from "./retention/exporters.ts";
+import {
+  type Holding,
+  type HoldingLogExporter,
+  type HoldingSpanExporter,
+  holdingLogExporter,
+  holdingSpanExporter,
+  retainingLogExporter,
+  retainingSpanExporter,
+} from "./retention/exporters.ts";
 import { sessionsIn } from "./retention/sessions.ts";
 import { createSessionManager } from "./session/manager.ts";
 import { resolveSettings } from "./settings.ts";
@@ -304,6 +318,19 @@ function naturalTracesRoute(
   throw new O11yError("EXPORTER", `o11y: building span exporter: unknown exporter ${value}`);
 }
 
+/**
+ * The logs route core resolves: none in hermetic mode or with the SDK disabled, else the first
+ * value of OTEL_LOGS_EXPORTER, default otlp. Core refuses an unknown value itself.
+ */
+function naturalLogsRoute(hermetic: boolean, env: Readonly<Record<string, string>>): string {
+  if (hermetic || (env.OTEL_SDK_DISABLED ?? "").trim().toLowerCase() === "true") return "none";
+  const first = (env.OTEL_LOGS_EXPORTER ?? "")
+    .split(",")
+    .map((v) => v.trim().toLowerCase())
+    .find((v) => v !== "");
+  return first ?? "otlp";
+}
+
 /** The remote configuration URL: base, else the export endpoint next to /v1/<signal>, with the service and client token. */
 function configUrl(
   base: string | undefined,
@@ -353,15 +380,19 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
   let killed = false;
   let settings: RumSettings = resolved;
   /**
-   * The document the current session started under, once known. The cache holds only the newest
-   * document and the one before it, so newer documents may push this one out while the session runs.
+   * The document the current session started under, once known. Newer documents push it out of the
+   * cache's newest two while the session runs, so it is kept here and pinned in the cache, where a
+   * reload or another tab resuming the session finds it.
    */
   let pinned: { readonly id: string; readonly doc: RemoteConfigDocument } | undefined;
   const sessionDocument = (s: SessionState | undefined): RemoteConfigDocument | undefined => {
     if (remote === undefined || s === undefined) return undefined;
     if (pinned?.id === s.id && pinned.doc.version === s.configVersion) return pinned.doc;
     const doc = remote.find(s.configVersion);
-    if (doc !== undefined) pinned = { id: s.id, doc };
+    if (doc !== undefined) {
+      pinned = { id: s.id, doc };
+      remote.pin?.(doc);
+    }
     return doc;
   };
   const forSession = (s: SessionState | undefined): RumSettings =>
@@ -533,10 +564,19 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     readonly attrs: () => LogAttributes | undefined;
   }>();
   const ignoreUrls = options.instrumentations?.ignoreUrls ?? [];
-  // The retention buffer sends through the platform's delivery, so the spans an app's own exporter
-  // would get wait in memory instead, and go to that exporter once their session is kept.
-  const held = appExporter === undefined ? undefined : holdingSpanExporter(appExporter, routing.decide);
+  // The retention buffer sends through the platform's delivery, so the spans and log records an
+  // app's own exporter or a console exporter would get wait in memory instead, and go to that
+  // exporter once their session is kept. A release that comes after a revoke exports nothing.
+  const holdOpts = { allowed: () => controller?.recording() === true };
+  let held: HoldingSpanExporter | undefined =
+    appExporter === undefined ? undefined : holdingSpanExporter(appExporter, routing.decide, holdOpts);
   let spanTarget: SpanExporter | undefined = held;
+  const appLogExporter = options.logExporter;
+  let heldLogs: HoldingLogExporter | undefined =
+    appLogExporter === undefined ? undefined : holdingLogExporter(appLogExporter, routing.decide, holdOpts);
+  /** The logs route core resolves, once the platform's env is known. */
+  let logsRoute = "otlp";
+  const holders = (): Holding[] => [held, heldLogs].filter((h) => h !== undefined);
   const wrappers: RumWrappers = {
     consentController: (c) => {
       controller = c;
@@ -548,20 +588,31 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
       endpoints = po.endpoints;
       ownUrls = OTLP_SIGNALS.flatMap((s) => (po.endpoints[s] === undefined ? [] : [po.endpoints[s]]));
       sdkDisabled = sdkDisabledIn(options.hermetic === true, env);
+      logsRoute = naturalLogsRoute(options.hermetic === true, env);
       if (forward && appExporter === undefined) {
         const route = naturalTracesRoute(options.hermetic === true, env);
         // Core checks the protocol only of a route it builds, and traces reach it injected.
-        if (route === "otlp" && po.endpoints.traces !== undefined) checkTracesProtocol(env);
-        const inner =
-          route === "console"
-            ? new ConsoleSpanExporter()
-            : route === "otlp" && po.endpoints.traces !== undefined
-              ? createSpanExporter(po.delivery, po.mode === undefined ? {} : { mode: po.mode })
-              : undefined;
-        spanTarget = inner === undefined ? undefined : retainingSpanExporter(inner, routing);
+        if (route === "otlp") checkTracesProtocol(env);
+        if (route === "console") {
+          held = holdingSpanExporter(new ConsoleSpanExporter(), routing.decide, holdOpts);
+          spanTarget = held;
+        } else if (route === "otlp" && po.endpoints.traces !== undefined) {
+          const inner = createSpanExporter(po.delivery, po.mode === undefined ? {} : { mode: po.mode });
+          spanTarget = retainingSpanExporter(inner, routing);
+        } else spanTarget = undefined;
       }
     },
-    exporterSet: (set) => withRetention(set, routing),
+    // Traces reach core injected, so the set's span exporter goes unused. Only OTLP log records wait
+    // in the retention buffer; console ones wait in memory.
+    exporterSet: (set) => {
+      const logs = set.logExporter;
+      if (logs === undefined) return set;
+      if (logsRoute === "console") {
+        heldLogs = holdingLogExporter(logs, routing.decide, holdOpts);
+        return { ...set, logExporter: heldLogs };
+      }
+      return { ...set, logExporter: retainingLogExporter(logs, routing) };
+    },
     onRequestStart: onStart,
   };
 
@@ -618,6 +669,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
         contextManager: () =>
           rumContextManager((options.contextManager ?? createContextManager)(), () => active),
         ...(forward ? { spanExporter: forwardingSpanExporter(() => spanTarget, pending) } : {}),
+        ...(heldLogs === undefined ? {} : { logExporter: heldLogs }),
       },
       wrappers,
     );
@@ -906,7 +958,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
   const flushRetention = async (): Promise<void> => {
     reportFlush(t, "rum: retention flush", await t.forceFlush());
     await settled();
-    if (gate.recording()) held?.release();
+    if (gate.recording()) for (const h of holders()) h.release();
     if (delivery !== undefined && gate.recording()) await retention.flush(delivery, keep);
   };
   // Session end: when tabs rotate an expired session at the same moment, each ends
@@ -967,7 +1019,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     } else if (e.type === "end" && e.local) {
       const ended = e.session;
       if (ended.retained === undefined) {
-        held?.discard(ended.id);
+        for (const h of holders()) h.discard(ended.id);
         void (async () => {
           await settled();
           await retention.discard((b) => sessionsIn(b)?.has(ended.id) === true);
@@ -1001,11 +1053,10 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     views.end();
     session.clear();
     pinned = undefined;
-    held?.discard();
+    for (const h of holders()) h.discard();
   };
   /** Removes the configuration cache, opening its storage when this page has not. */
   const clearConfigCache = async (): Promise<void> => {
-    if (rc === undefined) return;
     const connection = remote ?? (await opening);
     if (connection !== undefined) {
       connection.clear();
@@ -1032,7 +1083,6 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     await sessionStore.flush?.();
   };
   const offRevoke = gate.onRevoke(async () => {
-    if (sdkDisabled) return;
     await settled();
     // A grant may already have followed the revoke; its session's records are not to be removed.
     if (!gate.recording()) await forgetStored();
@@ -1117,11 +1167,13 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
       const report = await webShutdown(opts);
       views.close();
       session.close();
-      // Buffer writes get what is left of the same deadline.
-      const left = Math.max(0, deadline - (Date.now() - started));
-      const done = await within(left, settled());
+      // A holding exporter whose shutdown outlived core's deadline still stops its exporter. Buffer
+      // writes, and then the holding exporters' stops, get what is left of the same deadline.
+      const closing = Promise.all(holders().map((h) => h.close()));
+      const left = (): number => Math.max(0, deadline - (Date.now() - started));
+      const done = await within(left(), settled());
+      await within(left(), closing);
       retention.close();
-      held?.discard();
       if (done) return report;
       return {
         ok: false,
@@ -1140,7 +1192,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
   // that happens while the session loads, between the two, is not recorded.
   const replay = deps.bootstrap?.();
   // A denied start removes what an earlier page stored, as revoking would.
-  if (!sdkDisabled && gate.consent.state() === "denied") await forgetStored();
+  if (gate.consent.state() === "denied") await forgetStored();
   if (!sdkDisabled && gate.recording()) {
     await startAll();
     // A scoped context (a content script) shares its world with no page bootstrap of its own: what

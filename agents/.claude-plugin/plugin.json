@@ -1,0 +1,21 @@
+{
+  "name": "libo11y",
+  "version": "0.1.0",
+  "description": "Consumer and contributor skills plus the libo11y MCP server for adopting, querying, and troubleshooting libo11y and libo11y RUM.",
+  "author": {
+    "name": "James Ainslie",
+    "url": "https://github.com/jamesainslie"
+  },
+  "homepage": "https://o11y.ing",
+  "repository": "https://github.com/jamesainslie/libo11y",
+  "license": "Apache-2.0",
+  "keywords": [
+    "opentelemetry",
+    "observability",
+    "rum",
+    "telemetry",
+    "libo11y"
+  ],
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json"
+}

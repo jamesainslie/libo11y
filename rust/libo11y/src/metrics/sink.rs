@@ -542,33 +542,73 @@ const METRIC_MAX_RETRIES: u32 = 3;
 const METRIC_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 #[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
 const METRIC_MAX_BACKOFF: Duration = Duration::from_secs(5);
-#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
-const METRIC_MAX_THROTTLE: Duration = Duration::from_secs(30);
 
-/// Computes a jittered exponential backoff delay for retry `attempt` (0-based),
-/// honoring an optional server-supplied throttle delay (`Retry-After` or
-/// `grpc-retry-pushback-ms`). Returns `None` if waiting would exhaust
-/// `remaining` before another attempt could start.
+/// Tells the OTLP metric sinks that the SDK has begun shutting down.
+///
+/// The SDK's periodic readers wait for an export in progress before they run
+/// their final export, so a sink sleeping before a retry would hold the whole
+/// shutdown. Once triggered, a sink stops retrying and returns the failure it
+/// has, while still making the first attempt of any later export, so the
+/// final shutdown export is still sent.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MetricRetryDrain {
+    draining: Arc<AtomicBool>,
+    #[cfg(feature = "otlp-grpc")]
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl MetricRetryDrain {
+    /// Interrupts every retry wait and skips the retries still to come.
+    pub(crate) fn trigger(&self) {
+        self.draining.store(true, Ordering::Release);
+        #[cfg(feature = "otlp-grpc")]
+        self.notify.notify_waiters();
+    }
+
+    #[cfg_attr(
+        not(any(feature = "otlp-http", feature = "otlp-grpc")),
+        allow(dead_code, reason = "used by OTLP HTTP and gRPC sinks")
+    )]
+    fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+}
+
+/// How a wait before a retry ended.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryWait {
+    /// The delay passed; retry.
+    Elapsed,
+    /// The sink was shut down.
+    Shutdown,
+    /// The SDK began shutting down; return the last failure without retrying.
+    Draining,
+}
+
+/// Computes the delay before retry `attempt` (0-based). An explicit server
+/// delay (`Retry-After`, `google.rpc.RetryInfo` or `grpc-retry-pushback-ms`)
+/// acts as a floor over the jittered exponential backoff, matching
+/// `opentelemetry-go`, so a zero or past hint never collapses retries into an
+/// immediate burst and a longer hint is never shortened. Returns `None` if
+/// waiting would exhaust `remaining` before another attempt could start.
 #[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
 fn next_retry_delay(
     attempt: u32,
     server_delay: Option<Duration>,
     remaining: Duration,
 ) -> Option<Duration> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     if remaining.is_zero() {
         return None;
     }
-    let delay = if let Some(hint) = server_delay {
-        hint.min(METRIC_MAX_THROTTLE)
-    } else {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let base = METRIC_INITIAL_BACKOFF
-            .saturating_mul(1u32 << attempt.min(10))
-            .min(METRIC_MAX_BACKOFF);
-        let half = base / 2;
-        let jitter = jitter_up_to(half, COUNTER.fetch_add(1, Ordering::Relaxed));
-        half.saturating_add(jitter)
-    };
+    let base = METRIC_INITIAL_BACKOFF
+        .saturating_mul(1u32 << attempt.min(10))
+        .min(METRIC_MAX_BACKOFF);
+    let half = base / 2;
+    let jitter = jitter_up_to(half, COUNTER.fetch_add(1, Ordering::Relaxed));
+    let backoff = half.saturating_add(jitter);
+    let delay = server_delay.map_or(backoff, |hint| hint.max(backoff));
     (delay < remaining).then_some(delay)
 }
 
@@ -598,24 +638,279 @@ fn remaining_before(deadline: Option<Instant>, fallback: Duration) -> Duration {
     deadline.map_or(fallback, |d| d.saturating_duration_since(Instant::now()))
 }
 
-/// Sleeps up to `delay` in bounded slices, returning `false` early if
-/// `shutdown` becomes set.
-#[cfg(feature = "otlp-http")]
-fn sleep_blocking_or_shutdown(delay: Duration, shutdown: &AtomicBool) -> bool {
-    const SLICE: Duration = Duration::from_millis(25);
-    let Some(until) = Instant::now().checked_add(delay) else {
-        return !shutdown.load(Ordering::Acquire);
-    };
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            return false;
-        }
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return true;
-        }
-        std::thread::sleep(left.min(SLICE));
+/// Reports whether the sink was shut down or the SDK began draining.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn retry_stopped(shutdown: &AtomicBool, drain: &MetricRetryDrain) -> Option<RetryWait> {
+    if shutdown.load(Ordering::Acquire) {
+        Some(RetryWait::Shutdown)
+    } else if drain.is_draining() {
+        Some(RetryWait::Draining)
+    } else {
+        None
     }
+}
+
+/// Sleeps up to `delay` in bounded slices, returning early if the sink is
+/// shut down or the SDK begins draining.
+#[cfg(feature = "otlp-http")]
+fn sleep_blocking_until_retry(
+    mut remaining: Duration,
+    shutdown: &AtomicBool,
+    drain: &MetricRetryDrain,
+) -> RetryWait {
+    const SLICE: Duration = Duration::from_millis(25);
+    while !remaining.is_zero() {
+        if let Some(stopped) = retry_stopped(shutdown, drain) {
+            return stopped;
+        }
+        let started = Instant::now();
+        std::thread::sleep(remaining.min(SLICE));
+        remaining = remaining.saturating_sub(started.elapsed());
+    }
+    retry_stopped(shutdown, drain).unwrap_or(RetryWait::Elapsed)
+}
+
+/// Waits up to `delay`, returning early when `shutdown_notify` or the drain
+/// wakes the task and the sink is shut down or the SDK is draining.
+#[cfg(feature = "otlp-grpc")]
+async fn sleep_until_retry(
+    delay: Duration,
+    shutdown: &AtomicBool,
+    shutdown_notify: &tokio::sync::Notify,
+    drain: &MetricRetryDrain,
+) -> RetryWait {
+    use std::task::Poll;
+
+    let mut on_shutdown = std::pin::pin!(shutdown_notify.notified());
+    let mut on_drain = std::pin::pin!(drain.notify.notified());
+    // Register both waiters before checking the flags so a wake between the
+    // check and the wait is never missed.
+    on_shutdown.as_mut().enable();
+    on_drain.as_mut().enable();
+    if let Some(stopped) = retry_stopped(shutdown, drain) {
+        return stopped;
+    }
+    let woken = std::future::poll_fn(|cx| {
+        if on_shutdown.as_mut().poll(cx).is_ready() || on_drain.as_mut().poll(cx).is_ready() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    let _ = tokio::time::timeout(delay, woken).await;
+    retry_stopped(shutdown, drain).unwrap_or(RetryWait::Elapsed)
+}
+
+/// Parses an HTTP `Retry-After` value (RFC 9110 section 10.2.3): either
+/// `delay-seconds` or an HTTP-date, measured from `now`. A date in the past
+/// yields [`Duration::ZERO`]; an unparseable value yields `None`.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn parse_retry_after(raw: &str, now: SystemTime) -> Option<Duration> {
+    let raw = raw.trim();
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.parse::<u64>().ok().map(Duration::from_secs);
+    }
+    let target = parse_http_date(raw, now)?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+/// Parses an HTTP-date (RFC 9110 section 5.6.7) in any of its three formats:
+/// IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), obsolete RFC 850
+/// (`Sunday, 06-Nov-94 08:49:37 GMT`) and ANSI C `asctime()`
+/// (`Sun Nov  6 08:49:37 1994`). The day name is checked for syntax only.
+/// Two-digit RFC 850 years resolve relative to `now` using RFC 9110 section
+/// 5.6.7's rolling 50-year future window.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn parse_http_date(raw: &str, now: SystemTime) -> Option<SystemTime> {
+    const SHORT_DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const LONG_DAYS: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    let is_day = |days: &[&str], s: &str| days.iter().any(|d| d.eq_ignore_ascii_case(s));
+
+    let (year, rfc850_yy, month, day, time) = if let Some((weekday, rest)) = raw.split_once(", ") {
+        let rest = rest.strip_suffix(" GMT")?;
+        if is_day(&SHORT_DAYS, weekday) {
+            // IMF-fixdate: "06 Nov 1994 08:49:37".
+            let mut parts = rest.split(' ');
+            let day = fixed_digits(parts.next()?, 2)?;
+            let month = month_number(parts.next()?)?;
+            let year = fixed_digits(parts.next()?, 4)?;
+            let time = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            (Some(year), None, month, day, time)
+        } else if is_day(&LONG_DAYS, weekday) {
+            // RFC 850: "06-Nov-94 08:49:37".
+            let (date, time) = rest.split_once(' ')?;
+            let mut parts = date.split('-');
+            let day = fixed_digits(parts.next()?, 2)?;
+            let month = month_number(parts.next()?)?;
+            let yy = fixed_digits(parts.next()?, 2)?;
+            if parts.next().is_some() {
+                return None;
+            }
+            (None, Some(yy), month, day, time)
+        } else {
+            return None;
+        }
+    } else {
+        // asctime: "Sun Nov  6 08:49:37 1994", the day padded with a space.
+        let mut parts = raw.split_ascii_whitespace();
+        if !is_day(&SHORT_DAYS, parts.next()?) {
+            return None;
+        }
+        let month = month_number(parts.next()?)?;
+        let day_raw = parts.next()?;
+        let day = fixed_digits(day_raw, day_raw.len().clamp(1, 2))?;
+        let time = parts.next()?;
+        let year = fixed_digits(parts.next()?, 4)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        (Some(year), None, month, day, time)
+    };
+
+    let mut clock = time.split(':');
+    let hour = fixed_digits(clock.next()?, 2)?;
+    let minute = fixed_digits(clock.next()?, 2)?;
+    let second = fixed_digits(clock.next()?, 2)?;
+    let valid_second = second <= 59 || (hour == 23 && minute == 59 && second == 60);
+    if clock.next().is_some() || hour > 23 || minute > 59 || !valid_second {
+        return None;
+    }
+    let year = match (year, rfc850_yy) {
+        (Some(year), _) => year,
+        (None, Some(yy)) => resolve_rfc850_year(yy, month, day, hour, minute, second, now)?,
+        (None, None) => return None,
+    };
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+
+    let days = days_from_civil(i64::from(year), month, day);
+    let secs = days * 86_400 + i64::from(hour * 3600 + minute * 60 + second);
+    match u64::try_from(secs) {
+        Ok(secs) => UNIX_EPOCH.checked_add(Duration::from_secs(secs)),
+        Err(_) => UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs())),
+    }
+}
+
+/// Resolves a two-digit RFC 850 year relative to `now` per RFC 9110 section
+/// 5.6.7: a timestamp that appears to be more than 50 years in the future maps
+/// to the most recent past century with the same last two digits.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn resolve_rfc850_year(
+    yy: u32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    now: SystemTime,
+) -> Option<u32> {
+    let (now_year, now_month, now_day, now_hour, now_minute, now_second) =
+        utc_from_system_time(now);
+    let century = now_year.div_euclid(100) * 100;
+    let limit = (
+        now_year + 50,
+        now_month,
+        now_day,
+        now_hour,
+        now_minute,
+        now_second,
+    );
+    let mut candidate = century + i64::from(yy);
+    if (candidate, month, day, hour, minute, second) > limit {
+        candidate -= 100;
+    } else if (candidate + 100, month, day, hour, minute, second) <= limit {
+        candidate += 100;
+    }
+    u32::try_from(candidate).ok()
+}
+
+/// Extracts `(year, month, day, hour, minute, second)` in UTC from `time` using
+/// Howard Hinnant's `civil_from_days`.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn utc_from_system_time(time: SystemTime) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(i64::MAX),
+    };
+    let days = secs.div_euclid(86_400);
+    let rem = u32::try_from(secs.rem_euclid(86_400)).unwrap_or(0);
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let doe = shifted.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let base_year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = base_year + i64::from(month <= 2);
+    (
+        year,
+        u32::try_from(month).unwrap_or(1),
+        u32::try_from(day).unwrap_or(1),
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+    )
+}
+
+/// Parses exactly `len` ASCII digits.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn fixed_digits(s: &str, len: usize) -> Option<u32> {
+    if s.len() != len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// The month number (1 to 12) of an English three-letter month name.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn month_number(name: &str) -> Option<u32> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let index = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(name))?;
+    u32::try_from(index + 1).ok()
+}
+
+/// The number of days in `month` (1 to 12) of the Gregorian `year`.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+const fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => {
+            29
+        }
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Days from 1970-01-01 to the Gregorian date `year-month-day`, after Howard
+/// Hinnant's `days_from_civil`.
+#[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month = i64::from(month);
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// Reports whether an HTTP transport error is transient and eligible for retry.
@@ -627,20 +922,107 @@ fn is_retryable_http_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
 }
 
-/// Reports whether a gRPC status code is retryable per the OTLP exporter
-/// specification.
+/// Reports whether a gRPC status code is always retryable per the OTLP
+/// exporter specification. `RESOURCE_EXHAUSTED` is retryable only with a
+/// `google.rpc.RetryInfo` detail; see [`grpc_retry`].
 #[cfg(feature = "otlp-grpc")]
 const fn is_retryable_grpc_code(code: tonic::Code) -> bool {
     matches!(
         code,
         tonic::Code::Cancelled
             | tonic::Code::DeadlineExceeded
-            | tonic::Code::ResourceExhausted
             | tonic::Code::Aborted
             | tonic::Code::OutOfRange
             | tonic::Code::Unavailable
             | tonic::Code::DataLoss
     )
+}
+
+/// The parts of `google.rpc.Status` the sink reads.
+#[cfg(feature = "otlp-grpc")]
+#[derive(Clone, PartialEq, prost::Message)]
+struct RpcStatus {
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<ProtoAny>,
+}
+
+/// `google.protobuf.Any`.
+#[cfg(feature = "otlp-grpc")]
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoAny {
+    #[prost(string, tag = "1")]
+    type_url: String,
+    #[prost(bytes = "vec", tag = "2")]
+    value: Vec<u8>,
+}
+
+/// `google.rpc.RetryInfo`.
+#[cfg(feature = "otlp-grpc")]
+#[derive(Clone, PartialEq, prost::Message)]
+struct RetryInfo {
+    #[prost(message, optional, tag = "1")]
+    retry_delay: Option<ProtoDuration>,
+}
+
+/// `google.protobuf.Duration`.
+#[cfg(feature = "otlp-grpc")]
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+struct ProtoDuration {
+    #[prost(int64, tag = "1")]
+    seconds: i64,
+    #[prost(int32, tag = "2")]
+    nanos: i32,
+}
+
+/// Decodes the `google.rpc.RetryInfo` detail from a status's
+/// `grpc-status-details-bin` bytes. `None` means the status carries no
+/// `RetryInfo`; a present one with a missing or non-positive delay yields
+/// [`Duration::ZERO`].
+#[cfg(feature = "otlp-grpc")]
+fn retry_info_delay(details: &[u8]) -> Option<Duration> {
+    use prost::Message as _;
+
+    if details.is_empty() {
+        return None;
+    }
+    let status = RpcStatus::decode(details).ok()?;
+    let detail = status
+        .details
+        .iter()
+        .find(|any| any.type_url.rsplit('/').next() == Some("google.rpc.RetryInfo"))?;
+    let info = RetryInfo::decode(detail.value.as_slice()).ok()?;
+    let delay = info.retry_delay.and_then(|d| {
+        let secs = u64::try_from(d.seconds).ok()?;
+        let nanos = u32::try_from(d.nanos).ok().filter(|&n| n <= 999_999_999)?;
+        Some(Duration::new(secs, nanos))
+    });
+    Some(delay.unwrap_or(Duration::ZERO))
+}
+
+/// Decides whether and when to retry a failed gRPC export, as Go's
+/// `otlpmetricgrpc` does: the always-retryable codes retry, and
+/// `RESOURCE_EXHAUSTED` retries only when the status carries a
+/// `google.rpc.RetryInfo` detail saying recovery is possible. A negative or
+/// unparseable `grpc-retry-pushback-ms` forbids the retry whatever else the
+/// status says. A positive `RetryInfo` delay comes first, then the metadata
+/// hints, then the default backoff.
+#[cfg(feature = "otlp-grpc")]
+fn grpc_retry(status: &tonic::Status) -> GrpcRetryHint {
+    let retry_info = retry_info_delay(status.details());
+    let retryable = match status.code() {
+        tonic::Code::ResourceExhausted => retry_info.is_some(),
+        code => is_retryable_grpc_code(code),
+    };
+    if !retryable {
+        return GrpcRetryHint::NoRetry;
+    }
+    match grpc_retry_hint(status.metadata()) {
+        GrpcRetryHint::NoRetry => GrpcRetryHint::NoRetry,
+        hint => match retry_info {
+            Some(delay) if !delay.is_zero() => GrpcRetryHint::Delay(delay),
+            _ => hint,
+        },
+    }
 }
 
 /// Server-supplied gRPC retry pushback directive.
@@ -657,16 +1039,19 @@ enum GrpcRetryHint {
 }
 
 /// Extracts an optional server retry directive from gRPC error metadata
-/// (`grpc-retry-pushback-ms` per gRFC A6, else `retry-after` in seconds).
+/// (`grpc-retry-pushback-ms` per gRFC A6, else `retry-after` as seconds or
+/// an HTTP-date).
 #[cfg(feature = "otlp-grpc")]
 fn grpc_retry_hint(metadata: &tonic::metadata::MetadataMap) -> GrpcRetryHint {
-    if let Some(raw) = metadata
-        .get("grpc-retry-pushback-ms")
-        .and_then(|v| v.to_str().ok())
-    {
-        return match raw.trim().parse::<i64>() {
-            Ok(ms) if ms >= 0 => {
-                GrpcRetryHint::Delay(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+    if let Some(val) = metadata.get("grpc-retry-pushback-ms") {
+        // gRFC A6 defines grpc-retry-pushback-ms as a non-negative base-10
+        // signed 32-bit integer (0..=i32::MAX); negative, unparseable, or
+        // out-of-range values forbid retries.
+        return match val.to_str().ok().map(str::trim) {
+            Some(raw) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+                raw.parse::<i32>().map_or(GrpcRetryHint::NoRetry, |ms| {
+                    GrpcRetryHint::Delay(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+                })
             }
             _ => GrpcRetryHint::NoRetry,
         };
@@ -674,10 +1059,8 @@ fn grpc_retry_hint(metadata: &tonic::metadata::MetadataMap) -> GrpcRetryHint {
     metadata
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map_or(GrpcRetryHint::Default, |secs| {
-            GrpcRetryHint::Delay(Duration::from_secs(secs))
-        })
+        .and_then(|s| parse_retry_after(s, SystemTime::now()))
+        .map_or(GrpcRetryHint::Default, GrpcRetryHint::Delay)
 }
 
 /// OTLP/HTTP metric sink supporting `http/protobuf` and `http/json`, gzip
@@ -694,6 +1077,7 @@ pub(crate) struct OtlpHttpMetricSink {
     temporality: Temporality,
     error_handler: crate::diagnostics::ErrorHandler,
     shutdown: AtomicBool,
+    drain: MetricRetryDrain,
 }
 
 #[cfg(feature = "otlp-http")]
@@ -713,11 +1097,13 @@ impl fmt::Debug for OtlpHttpMetricSink {
 
 #[cfg(feature = "otlp-http")]
 impl OtlpHttpMetricSink {
-    /// Builds an OTLP/HTTP metric sink from `export` and `env`.
+    /// Builds an OTLP/HTTP metric sink from `export` and `env` whose retries
+    /// stop once `drain` is triggered.
     pub(crate) fn new(
         export: &SignalExport,
         env: &EnvLookup,
         error_handler: crate::diagnostics::ErrorHandler,
+        drain: MetricRetryDrain,
     ) -> Result<Self, BoxError> {
         validate_http_endpoint("metrics", &export.endpoint)?;
         let tls = export.tls.load()?;
@@ -754,6 +1140,7 @@ impl OtlpHttpMetricSink {
             temporality: temporality_preference(env),
             error_handler,
             shutdown: AtomicBool::new(false),
+            drain,
         })
     }
 
@@ -806,50 +1193,53 @@ impl OtlpHttpMetricSink {
             if self.compression == Compression::Gzip {
                 req = req.header(reqwest::header::CONTENT_ENCODING, "gzip");
             }
-            let response = match req.send() {
-                Ok(resp) => resp,
+            let (failure, retryable, server_delay) = match req.send() {
+                Ok(response) if response.status().is_success() => {
+                    return handle_http_partial_success(
+                        response,
+                        self.protocol,
+                        &self.error_handler,
+                    );
+                }
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| parse_retry_after(s, SystemTime::now()));
+                    (
+                        OTelSdkError::InternalFailure(format!(
+                            "OTLP/HTTP metric export rejected with HTTP {status}"
+                        )),
+                        matches!(status, 429 | 502 | 503 | 504),
+                        retry_after,
+                    )
+                }
                 Err(err) => {
                     let retryable = is_retryable_http_error(&err);
-                    let safe_err = err.without_url();
-                    if retryable && attempt < METRIC_MAX_RETRIES {
-                        let left = remaining_before(deadline, self.timeout);
-                        if let Some(delay) = next_retry_delay(attempt, None, left) {
-                            if !sleep_blocking_or_shutdown(delay, &self.shutdown) {
-                                return Err(OTelSdkError::AlreadyShutdown);
-                            }
-                            continue;
-                        }
-                    }
-                    return Err(OTelSdkError::InternalFailure(format!(
-                        "OTLP/HTTP metric export failed: {safe_err}"
-                    )));
+                    (
+                        OTelSdkError::InternalFailure(format!(
+                            "OTLP/HTTP metric export failed: {}",
+                            err.without_url()
+                        )),
+                        retryable,
+                        None,
+                    )
                 }
             };
-            let status = response.status();
-            if status.is_success() {
-                handle_http_partial_success(response, self.protocol, &self.error_handler);
-                return Ok(());
+            if !retryable || attempt == METRIC_MAX_RETRIES {
+                return Err(failure);
             }
-            let retryable = matches!(status.as_u16(), 429 | 502 | 503 | 504);
-            if retryable && attempt < METRIC_MAX_RETRIES {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(Duration::from_secs);
-                let left = remaining_before(deadline, self.timeout);
-                if let Some(delay) = next_retry_delay(attempt, retry_after, left) {
-                    if !sleep_blocking_or_shutdown(delay, &self.shutdown) {
-                        return Err(OTelSdkError::AlreadyShutdown);
-                    }
-                    continue;
-                }
+            let left = remaining_before(deadline, self.timeout);
+            let Some(delay) = next_retry_delay(attempt, server_delay, left) else {
+                return Err(failure);
+            };
+            match sleep_blocking_until_retry(delay, &self.shutdown, &self.drain) {
+                RetryWait::Elapsed => {}
+                RetryWait::Shutdown => return Err(OTelSdkError::AlreadyShutdown),
+                RetryWait::Draining => return Err(failure),
             }
-            return Err(OTelSdkError::InternalFailure(format!(
-                "OTLP/HTTP metric export rejected with HTTP {}",
-                status.as_u16()
-            )));
         }
         Err(OTelSdkError::InternalFailure(
             "OTLP/HTTP metric export exhausted retries".to_owned(),
@@ -894,6 +1284,7 @@ pub(crate) struct OtlpGrpcMetricSink {
     error_handler: crate::diagnostics::ErrorHandler,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
+    drain: MetricRetryDrain,
 }
 
 #[cfg(feature = "otlp-grpc")]
@@ -931,11 +1322,13 @@ pub(crate) fn normalize_grpc_endpoint(raw: &str, insecure: bool) -> String {
 
 #[cfg(feature = "otlp-grpc")]
 impl OtlpGrpcMetricSink {
-    /// Builds an OTLP/gRPC metric sink lazily on the current Tokio runtime.
+    /// Builds an OTLP/gRPC metric sink lazily on the current Tokio runtime,
+    /// whose retries stop once `drain` is triggered.
     pub(crate) fn new(
         export: &SignalExport,
         env: &EnvLookup,
         error_handler: crate::diagnostics::ErrorHandler,
+        drain: MetricRetryDrain,
     ) -> Result<Self, BoxError> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| -> BoxError {
             "OTLP over grpc needs a Tokio runtime: build the SDK inside one and keep it running while the SDK exports".into()
@@ -975,6 +1368,7 @@ impl OtlpGrpcMetricSink {
             error_handler,
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+            drain,
         })
     }
 }
@@ -991,6 +1385,7 @@ impl MetricSink for OtlpGrpcMetricSink {
         let timeout = self.timeout;
         let shutdown = Arc::clone(&self.shutdown);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
+        let drain = self.drain.clone();
         let error_handler = Arc::clone(&self.error_handler);
         let handle = self.runtime.spawn(async move {
             use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
@@ -1019,8 +1414,12 @@ impl MetricSink for OtlpGrpcMetricSink {
                     }
                     *req.metadata_mut() = tonic::metadata::MetadataMap::from_headers(headers);
                 }
-                match client.export(req).await {
-                    Ok(response) => {
+                // Tonic's request timeout ends once the response headers
+                // arrive, so bound the whole call, body and trailers
+                // included, by what is left of the export deadline.
+                let status = match tokio::time::timeout(remaining, client.export(req)).await {
+                    Err(_elapsed) => return Err(OTelSdkError::Timeout(timeout)),
+                    Ok(Ok(response)) => {
                         if let Some(partial) = response.into_inner().partial_success {
                             report_partial_success(
                                 &error_handler,
@@ -1030,33 +1429,27 @@ impl MetricSink for OtlpGrpcMetricSink {
                         }
                         return Ok(());
                     }
-                    Err(status) => {
-                        if is_retryable_grpc_code(status.code()) && attempt < METRIC_MAX_RETRIES {
-                            let server_delay = match grpc_retry_hint(status.metadata()) {
-                                GrpcRetryHint::NoRetry => None,
-                                GrpcRetryHint::Delay(d) => Some(Some(d)),
-                                GrpcRetryHint::Default => Some(None),
-                            };
-                            if let Some(hint) = server_delay {
-                                let left = remaining_before(deadline, timeout);
-                                if let Some(delay) = next_retry_delay(attempt, hint, left) {
-                                    let mut notified = std::pin::pin!(shutdown_notify.notified());
-                                    notified.as_mut().enable();
-                                    if shutdown.load(Ordering::Acquire) {
-                                        return Err(OTelSdkError::AlreadyShutdown);
-                                    }
-                                    let _ = tokio::time::timeout(delay, notified).await;
-                                    if shutdown.load(Ordering::Acquire) {
-                                        return Err(OTelSdkError::AlreadyShutdown);
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                        return Err(OTelSdkError::InternalFailure(format!(
-                            "OTLP/gRPC metric export failed: {status}"
-                        )));
-                    }
+                    Ok(Err(status)) => status,
+                };
+                let failure = OTelSdkError::InternalFailure(format!(
+                    "OTLP/gRPC metric export failed: {status}"
+                ));
+                if attempt == METRIC_MAX_RETRIES {
+                    return Err(failure);
+                }
+                let server_delay = match grpc_retry(&status) {
+                    GrpcRetryHint::NoRetry => return Err(failure),
+                    GrpcRetryHint::Delay(d) => Some(d),
+                    GrpcRetryHint::Default => None,
+                };
+                let left = remaining_before(deadline, timeout);
+                let Some(delay) = next_retry_delay(attempt, server_delay, left) else {
+                    return Err(failure);
+                };
+                match sleep_until_retry(delay, &shutdown, &shutdown_notify, &drain).await {
+                    RetryWait::Elapsed => {}
+                    RetryWait::Shutdown => return Err(OTelSdkError::AlreadyShutdown),
+                    RetryWait::Draining => return Err(failure),
                 }
             }
             Err(OTelSdkError::InternalFailure(
@@ -1087,48 +1480,58 @@ impl MetricSink for OtlpGrpcMetricSink {
 #[cfg(feature = "otlp-http")]
 const MAX_PARTIAL_SUCCESS_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Decodes an OTLP/HTTP `ExportMetricsServiceResponse` body and reports any
-/// non-empty `partial_success` directly to `error_handler` without failing or
-/// retrying the export.
+/// Reads and decodes an OTLP/HTTP `ExportMetricsServiceResponse` body,
+/// reporting any non-empty `partial_success` directly to `error_handler`.
+/// Read errors, bodies larger than [`MAX_PARTIAL_SUCCESS_BODY_BYTES`], and
+/// malformed non-empty payloads fail the export without retrying, matching
+/// `opentelemetry-go`.
 #[cfg(feature = "otlp-http")]
 fn handle_http_partial_success(
     response: reqwest::blocking::Response,
     protocol: crate::export::Protocol,
     error_handler: &crate::diagnostics::ErrorHandler,
-) {
+) -> OTelSdkResult {
     use io::Read as _;
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceResponse;
     use prost::Message as _;
 
     let mut body = Vec::new();
-    if response
-        .take(MAX_PARTIAL_SUCCESS_BODY_BYTES)
+    response
+        .take(MAX_PARTIAL_SUCCESS_BODY_BYTES + 1)
         .read_to_end(&mut body)
-        .is_err()
-        || body.is_empty()
-    {
-        return;
+        .map_err(|err| {
+            let fallback = err.to_string();
+            let detail = err
+                .into_inner()
+                .and_then(|inner| inner.downcast::<reqwest::Error>().ok())
+                .map_or(fallback, |req| req.without_url().to_string());
+            OTelSdkError::InternalFailure(format!(
+                "reading OTLP/HTTP metric response body: {detail}"
+            ))
+        })?;
+    if u64::try_from(body.len()).unwrap_or(u64::MAX) > MAX_PARTIAL_SUCCESS_BODY_BYTES {
+        return Err(OTelSdkError::InternalFailure(format!(
+            "OTLP/HTTP metric response body exceeded {MAX_PARTIAL_SUCCESS_BODY_BYTES} bytes"
+        )));
     }
-    let decoded: Result<ExportMetricsServiceResponse, String> =
-        if protocol == crate::export::Protocol::HttpJson {
-            serde_json::from_slice(&body).map_err(|err| err.to_string())
-        } else {
-            ExportMetricsServiceResponse::decode(body.as_slice()).map_err(|err| err.to_string())
-        };
-    match decoded {
-        Ok(resp) => {
-            if let Some(partial) = resp.partial_success {
-                report_partial_success(error_handler, "HttpMetricsClient.PartialSuccess", &partial);
-            }
-        }
-        Err(err) => {
-            tracing::debug!(
-                name: "HttpMetricsClient.ResponseParseError",
-                target: "opentelemetry-otlp",
-                error = %err,
-            );
-        }
+    if body.is_empty() {
+        return Ok(());
     }
+    let resp: ExportMetricsServiceResponse = if protocol == crate::export::Protocol::HttpJson {
+        serde_json::from_slice(&body).map_err(|err| {
+            OTelSdkError::InternalFailure(format!("decoding OTLP/HTTP JSON metric response: {err}"))
+        })?
+    } else {
+        ExportMetricsServiceResponse::decode(body.as_slice()).map_err(|err| {
+            OTelSdkError::InternalFailure(format!(
+                "decoding OTLP/HTTP protobuf metric response: {err}"
+            ))
+        })?
+    };
+    if let Some(partial) = resp.partial_success {
+        report_partial_success(error_handler, "HttpMetricsClient.PartialSuccess", &partial);
+    }
+    Ok(())
 }
 
 /// Reports a non-empty collector partial-success response directly to the SDK's
@@ -1329,8 +1732,13 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 tls: crate::export::tls::TlsFiles::default(),
             };
-            let err = OtlpHttpMetricSink::new(&export, &EnvLookup::empty(), Arc::clone(&noop))
-                .expect_err("malformed endpoint must fail init");
+            let err = OtlpHttpMetricSink::new(
+                &export,
+                &EnvLookup::empty(),
+                Arc::clone(&noop),
+                MetricRetryDrain::default(),
+            )
+            .expect_err("malformed endpoint must fail init");
             let msg = err.to_string();
             assert!(
                 msg.contains("invalid OTLP/HTTP metrics endpoint"),
@@ -1361,7 +1769,13 @@ mod tests {
             timeout: Duration::from_secs(2),
             tls: crate::export::tls::TlsFiles::default(),
         };
-        let sink = OtlpHttpMetricSink::new(&export, &EnvLookup::empty(), noop).expect("sink");
+        let sink = OtlpHttpMetricSink::new(
+            &export,
+            &EnvLookup::empty(),
+            noop,
+            MetricRetryDrain::default(),
+        )
+        .expect("sink");
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("rt");
@@ -1434,8 +1848,13 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 tls: crate::export::tls::TlsFiles::default(),
             };
-            let sink =
-                OtlpHttpMetricSink::new(&export, &EnvLookup::empty(), handler).expect("sink");
+            let sink = OtlpHttpMetricSink::new(
+                &export,
+                &EnvLookup::empty(),
+                handler,
+                MetricRetryDrain::default(),
+            )
+            .expect("sink");
 
             // No tracing subscriber is installed: delivery must still reach
             // the error handler directly.
@@ -1585,8 +2004,13 @@ mod tests {
             timeout: Duration::from_secs(5),
             tls: crate::export::tls::TlsFiles::default(),
         };
-        let sink =
-            OtlpGrpcMetricSink::new(&export, &EnvLookup::empty(), handler).expect("grpc sink");
+        let sink = OtlpGrpcMetricSink::new(
+            &export,
+            &EnvLookup::empty(),
+            handler,
+            MetricRetryDrain::default(),
+        )
+        .expect("grpc sink");
 
         sink.export(ExportMetricsServiceRequest::default())
             .await
@@ -1617,6 +2041,7 @@ mod tests {
             &export,
             &EnvLookup::empty(),
             crate::diagnostics::default_handler(),
+            MetricRetryDrain::default(),
         )
         .expect("http sink");
         let rendered = format!("{sink:?}");
@@ -1672,6 +2097,7 @@ mod tests {
             &export,
             &EnvLookup::empty(),
             crate::diagnostics::default_handler(),
+            MetricRetryDrain::default(),
         )
         .expect("http sink");
         let res = std::pin::pin!(sink.export(ExportMetricsServiceRequest::default()));
@@ -1708,6 +2134,7 @@ mod tests {
             &short_export,
             &EnvLookup::empty(),
             crate::diagnostics::default_handler(),
+            MetricRetryDrain::default(),
         )
         .expect("short sink");
         let started = Instant::now();
@@ -1785,6 +2212,7 @@ mod tests {
             &export,
             &EnvLookup::empty(),
             crate::diagnostics::default_handler(),
+            MetricRetryDrain::default(),
         )
         .expect("grpc sink");
         sink.export(ExportMetricsServiceRequest::default())
@@ -1822,6 +2250,7 @@ mod tests {
             &export2,
             &EnvLookup::empty(),
             crate::diagnostics::default_handler(),
+            MetricRetryDrain::default(),
         )
         .expect("grpc sink");
         sink2
@@ -1845,5 +2274,382 @@ mod tests {
             grpc_retry_hint(&delay_meta),
             GrpcRetryHint::Delay(Duration::from_millis(250))
         );
+
+        let mut plus_meta = tonic::metadata::MetadataMap::new();
+        plus_meta.insert("grpc-retry-pushback-ms", "+250".parse().expect("meta"));
+        assert_eq!(grpc_retry_hint(&plus_meta), GrpcRetryHint::NoRetry);
+
+        let mut raw_headers = http::HeaderMap::new();
+        raw_headers.insert(
+            http::header::HeaderName::from_static("grpc-retry-pushback-ms"),
+            http::HeaderValue::from_bytes(&[0xff]).expect("raw bytes"),
+        );
+        raw_headers.insert(
+            http::header::HeaderName::from_static("retry-after"),
+            http::HeaderValue::from_static("1"),
+        );
+        let non_ascii_meta = tonic::metadata::MetadataMap::from_headers(raw_headers);
+        assert_eq!(grpc_retry_hint(&non_ascii_meta), GrpcRetryHint::NoRetry);
+    }
+
+    #[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+    #[test]
+    fn retry_after_parses_seconds_and_all_three_http_date_formats() {
+        // 1994-11-06T08:49:37Z, the RFC 9110 example.
+        let date = UNIX_EPOCH + Duration::from_secs(784_111_777);
+        let before = date - Duration::from_secs(90);
+        for raw in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "  Sun, 06 Nov 1994 08:49:37 GMT  ",
+        ] {
+            assert_eq!(parse_http_date(raw.trim(), before), Some(date), "{raw:?}");
+            assert_eq!(
+                parse_retry_after(raw, before),
+                Some(Duration::from_secs(90)),
+                "{raw:?}"
+            );
+        }
+
+        // A date in the past means retry now.
+        assert_eq!(
+            parse_retry_after(
+                "Sun, 06 Nov 1994 08:49:37 GMT",
+                date + Duration::from_secs(5)
+            ),
+            Some(Duration::ZERO)
+        );
+        // Delay-seconds.
+        assert_eq!(
+            parse_retry_after(" 120 ", before),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(parse_retry_after("0", before), Some(Duration::ZERO));
+        // RFC 850 two-digit years use RFC 9110 section 5.6.7's rolling 50-year
+        // future window relative to `now`.
+        let now_2026 = UNIX_EPOCH + Duration::from_secs(1_767_225_600); // 2026-01-01T00:00:00Z
+        assert_eq!(
+            parse_http_date("Thursday, 01-Jan-26 00:00:00 GMT", now_2026),
+            Some(now_2026)
+        );
+        // 49 years in the future from 2026 -> 2075 (not 1975).
+        assert_eq!(
+            parse_http_date("Tuesday, 01-Jan-75 00:00:00 GMT", now_2026),
+            parse_http_date("Tue, 01 Jan 2075 00:00:00 GMT", now_2026)
+        );
+        // 51 years in the future from 2026 -> 1977 (most recent past century).
+        assert_eq!(
+            parse_http_date("Saturday, 01-Jan-77 00:00:00 GMT", now_2026),
+            parse_http_date("Sat, 01 Jan 1977 00:00:00 GMT", now_2026)
+        );
+        // Full-timestamp 50-year RFC 850 cutoff relative to 2026-01-01 00:00:00.
+        assert_eq!(
+            parse_http_date("Wednesday, 01-Jan-76 00:00:00 GMT", now_2026),
+            parse_http_date("Wed, 01 Jan 2076 00:00:00 GMT", now_2026)
+        );
+        assert_eq!(
+            parse_http_date("Thursday, 01-Jan-76 00:00:01 GMT", now_2026),
+            parse_http_date("Thu, 01 Jan 1976 00:00:01 GMT", now_2026)
+        );
+        assert_eq!(
+            parse_http_date("Friday, 02-Jan-76 00:00:00 GMT", now_2026),
+            parse_http_date("Fri, 02 Jan 1976 00:00:00 GMT", now_2026)
+        );
+        // Century rollover from 2099: yy=00 -> 2100.
+        let now_2099 = parse_http_date("Thu, 01 Jan 2099 00:00:00 GMT", now_2026).expect("2099");
+        assert_eq!(
+            parse_http_date("Friday, 01-Jan-00 00:00:00 GMT", now_2099),
+            parse_http_date("Fri, 01 Jan 2100 00:00:00 GMT", now_2099)
+        );
+        // Leap days and UTC leap seconds (23:59:60).
+        assert!(parse_http_date("Tue, 29 Feb 2000 00:00:00 GMT", before).is_some());
+        assert!(parse_http_date("Thu, 29 Feb 2024 23:59:59 GMT", now_2026).is_some());
+        assert_eq!(
+            parse_http_date("Sat, 31 Dec 2016 23:59:60 GMT", now_2026),
+            parse_http_date("Sun, 01 Jan 2017 00:00:00 GMT", now_2026)
+        );
+
+        for invalid in [
+            "",
+            "-5",
+            "+5",
+            "1.5",
+            "soon",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 6 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 94 08:49:37 GMT",
+            "Sun, 06 Foo 1994 08:49:37 GMT",
+            "Xyz, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 31 Apr 1994 08:49:37 GMT",
+            "Mon, 29 Feb 1900 00:00:00 GMT",
+            "Sun, 00 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 24:00:00 GMT",
+            "Sun, 06 Nov 1994 08:60:37 GMT",
+            "Sun, 06 Nov 1994 08:49:60 GMT",
+            "Sun, 06 Nov 1994 08:49 GMT",
+            "Sun, 06 Nov 1994 08:49:37:00 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT extra",
+            "Sunday, 06-Nov-1994 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 94",
+            "Sun Nov 123 08:49:37 1994",
+            "Sun Nov  6 08:49:37 1994 extra",
+        ] {
+            assert_eq!(parse_retry_after(invalid, before), None, "{invalid:?}");
+        }
+    }
+
+    #[cfg(any(feature = "otlp-http", feature = "otlp-grpc"))]
+    #[test]
+    fn explicit_server_delays_are_never_shortened() {
+        let budget = Duration::from_secs(45);
+        // A delay beyond the budget skips the retry instead of retrying early.
+        assert_eq!(
+            next_retry_delay(0, Some(Duration::from_secs(60)), budget),
+            None
+        );
+        assert_eq!(next_retry_delay(0, Some(budget), budget), None);
+        // A delay inside the budget is used as a floor over backoff, even past 30 seconds.
+        assert_eq!(
+            next_retry_delay(0, Some(Duration::from_secs(40)), budget),
+            Some(Duration::from_secs(40))
+        );
+        // A zero server delay never collapses retries below the jittered backoff floor.
+        let floored = next_retry_delay(2, Some(Duration::ZERO), budget).expect("floored backoff");
+        assert!(
+            floored >= Duration::from_millis(200) && floored <= Duration::from_millis(400),
+            "expected attempt-2 backoff floor in 200ms..=400ms, got {floored:?}"
+        );
+        // Without a server delay the backoff stays capped.
+        for attempt in 0..8 {
+            let delay = next_retry_delay(attempt, None, budget).expect("backoff fits");
+            assert!(delay <= METRIC_MAX_BACKOFF, "{delay:?}");
+        }
+        assert_eq!(next_retry_delay(0, None, Duration::ZERO), None);
+    }
+
+    #[cfg(feature = "otlp-grpc")]
+    fn retry_info_status(
+        code: tonic::Code,
+        type_url: &str,
+        delay: Option<ProtoDuration>,
+    ) -> tonic::Status {
+        use prost::Message as _;
+
+        let details = RpcStatus {
+            details: vec![ProtoAny {
+                type_url: type_url.to_owned(),
+                value: RetryInfo { retry_delay: delay }.encode_to_vec(),
+            }],
+        }
+        .encode_to_vec();
+        tonic::Status::with_details(code, "throttled", details.into())
+    }
+
+    #[cfg(feature = "otlp-grpc")]
+    #[test]
+    fn grpc_retry_decodes_retry_info_and_gates_resource_exhausted() {
+        const FULL: &str = "type.googleapis.com/google.rpc.RetryInfo";
+        let quarter = Some(ProtoDuration {
+            seconds: 0,
+            nanos: 250_000_000,
+        });
+
+        // Bare RESOURCE_EXHAUSTED is not retried, even with metadata hints.
+        let mut bare = tonic::Status::resource_exhausted("full");
+        bare.metadata_mut()
+            .insert("grpc-retry-pushback-ms", "100".parse().expect("meta"));
+        assert_eq!(grpc_retry(&bare), GrpcRetryHint::NoRetry);
+
+        // RetryInfo makes RESOURCE_EXHAUSTED retryable and sets the delay.
+        let exhausted = retry_info_status(tonic::Code::ResourceExhausted, FULL, quarter);
+        assert_eq!(
+            grpc_retry(&exhausted),
+            GrpcRetryHint::Delay(Duration::from_millis(250))
+        );
+        // A bare type URL names the same message.
+        let short = retry_info_status(
+            tonic::Code::ResourceExhausted,
+            "google.rpc.RetryInfo",
+            quarter,
+        );
+        assert_eq!(
+            grpc_retry(&short),
+            GrpcRetryHint::Delay(Duration::from_millis(250))
+        );
+        // RetryInfo without a positive delay falls back to the default backoff.
+        let no_delay = retry_info_status(tonic::Code::ResourceExhausted, FULL, None);
+        assert_eq!(grpc_retry(&no_delay), GrpcRetryHint::Default);
+        let negative = retry_info_status(
+            tonic::Code::ResourceExhausted,
+            FULL,
+            Some(ProtoDuration {
+                seconds: -1,
+                nanos: 0,
+            }),
+        );
+        assert_eq!(grpc_retry(&negative), GrpcRetryHint::Default);
+        let bad_nanos = retry_info_status(
+            tonic::Code::ResourceExhausted,
+            FULL,
+            Some(ProtoDuration {
+                seconds: 1,
+                nanos: 1_500_000_000,
+            }),
+        );
+        assert_eq!(grpc_retry(&bad_nanos), GrpcRetryHint::Default);
+        // Another detail type is not RetryInfo.
+        let other = retry_info_status(
+            tonic::Code::ResourceExhausted,
+            "type.googleapis.com/google.rpc.QuotaFailure",
+            quarter,
+        );
+        assert_eq!(grpc_retry(&other), GrpcRetryHint::NoRetry);
+
+        // UNAVAILABLE honors the RetryInfo delay over metadata hints.
+        let mut unavailable = retry_info_status(
+            tonic::Code::Unavailable,
+            FULL,
+            Some(ProtoDuration {
+                seconds: 2,
+                nanos: 5,
+            }),
+        );
+        unavailable
+            .metadata_mut()
+            .insert("grpc-retry-pushback-ms", "100".parse().expect("meta"));
+        assert_eq!(
+            grpc_retry(&unavailable),
+            GrpcRetryHint::Delay(Duration::new(2, 5))
+        );
+        // A zero RetryInfo delay leaves the pushback hint in charge.
+        let mut zero = retry_info_status(tonic::Code::Unavailable, FULL, None);
+        zero.metadata_mut()
+            .insert("grpc-retry-pushback-ms", "300".parse().expect("meta"));
+        assert_eq!(
+            grpc_retry(&zero),
+            GrpcRetryHint::Delay(Duration::from_millis(300))
+        );
+
+        // Non-retryable codes stay non-retryable with RetryInfo.
+        let invalid = retry_info_status(tonic::Code::InvalidArgument, FULL, quarter);
+        assert_eq!(grpc_retry(&invalid), GrpcRetryHint::NoRetry);
+        // Garbage details are no RetryInfo.
+        let garbage = tonic::Status::with_details(
+            tonic::Code::ResourceExhausted,
+            "full",
+            vec![0xff, 0xff, 0xff].into(),
+        );
+        assert_eq!(grpc_retry(&garbage), GrpcRetryHint::NoRetry);
+    }
+
+    #[cfg(feature = "otlp-grpc")]
+    #[test]
+    fn grpc_retry_pushback_enforces_signed_32_bit_range_and_veto() {
+        const FULL: &str = "type.googleapis.com/google.rpc.RetryInfo";
+        let quarter = Some(ProtoDuration {
+            seconds: 0,
+            nanos: 250_000_000,
+        });
+
+        // The largest signed 32-bit pushback is accepted; anything above i32::MAX vetoes.
+        let mut max_pushback = tonic::Status::unavailable("busy");
+        max_pushback.metadata_mut().insert(
+            "grpc-retry-pushback-ms",
+            "2147483647".parse().expect("meta"),
+        );
+        assert_eq!(
+            grpc_retry(&max_pushback),
+            GrpcRetryHint::Delay(Duration::from_millis(2_147_483_647))
+        );
+
+        // A negative, unparseable, or > i32::MAX pushback vetoes the retry despite RetryInfo.
+        for veto in ["-1", "soon", "2147483648"] {
+            for code in [tonic::Code::Unavailable, tonic::Code::ResourceExhausted] {
+                let mut status = retry_info_status(code, FULL, quarter);
+                status
+                    .metadata_mut()
+                    .insert("grpc-retry-pushback-ms", veto.parse().expect("meta"));
+                assert_eq!(
+                    grpc_retry(&status),
+                    GrpcRetryHint::NoRetry,
+                    "{code:?} {veto}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn http_metric_sink_drain_ends_retry_wait_but_keeps_first_attempts() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let responses: [&[u8]; 2] = [
+                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ];
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response);
+                drop(stream);
+                let _ = arrived_tx.send(());
+            }
+        });
+
+        let export = SignalExport {
+            route: crate::export::Route::Otlp,
+            protocol: crate::export::Protocol::HttpProtobuf,
+            endpoint: format!("http://{addr}/v1/metrics"),
+            timeout: Duration::from_secs(10),
+            tls: crate::export::tls::TlsFiles::default(),
+        };
+        let drain = MetricRetryDrain::default();
+        let sink = Arc::new(
+            OtlpHttpMetricSink::new(
+                &export,
+                &EnvLookup::empty(),
+                crate::diagnostics::default_handler(),
+                drain.clone(),
+            )
+            .expect("http sink"),
+        );
+        let export_once = |sink: &OtlpHttpMetricSink| {
+            let res = std::pin::pin!(sink.export(ExportMetricsServiceRequest::default()));
+            let waker = std::task::Waker::noop();
+            let std::task::Poll::Ready(out) = res.poll(&mut std::task::Context::from_waker(waker))
+            else {
+                panic!("http sink export is ready");
+            };
+            out
+        };
+
+        let retrying = Arc::clone(&sink);
+        let started = Instant::now();
+        let first = std::thread::spawn(move || export_once(&retrying));
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first attempt");
+        drain.trigger();
+        let out = first.join().expect("export thread");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drain did not end the 5s retry wait: {:?}",
+            started.elapsed()
+        );
+        let Err(OTelSdkError::InternalFailure(message)) = out else {
+            panic!("expected the 503 failure, got {out:?}");
+        };
+        assert!(message.contains("503"), "{message}");
+
+        // While draining, a new export still makes its first attempt.
+        export_once(&sink).expect("final export after drain");
+        server.join().expect("server");
     }
 }

@@ -527,7 +527,7 @@ pub const Connection = struct {
         tls_config: ?*const http.TlsConfig,
         failure: *http.Failure,
     ) OpenError!*Connection {
-        const stream = connect(io, endpoint) catch |err| {
+        const stream = http.connect(io, endpoint) catch |err| {
             failure.* = classifyConnect(err);
             return if (failure.kind == .canceled) error.Canceled else error.ConnectFailed;
         };
@@ -1087,14 +1087,6 @@ pub fn validateTrailers(headers: []const hpack.Header) bool {
         if (!hpack.validHeaderName(h.name) or !hpack.validHeaderValue(h.value)) return false;
     }
     return true;
-}
-
-fn connect(io: Io, endpoint: *const http.Endpoint) net.HostName.ConnectError!net.Stream {
-    if (net.IpAddress.parse(endpoint.host, endpoint.port)) |address| {
-        return address.connect(io, .{ .mode = .stream });
-    } else |_| {}
-    const host = net.HostName.init(endpoint.host) catch return error.UnknownHostName;
-    return host.connect(io, endpoint.port, .{ .mode = .stream });
 }
 
 fn classifyConnect(err: net.HostName.ConnectError) http.Failure {

@@ -13,9 +13,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from opentelemetry import _logs as logs_api
+from opentelemetry import context as context_api
 from opentelemetry import metrics, trace
 from opentelemetry._logs import LogRecord, SeverityNumber
 from opentelemetry._logs._internal import ProxyLoggerProvider
+from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter as HttpLogExporter
 from opentelemetry.metrics._internal import _ProxyMeterProvider  # pyright: ignore[reportPrivateUsage]
@@ -72,7 +74,10 @@ __all__ = [
     "span_contextmanager",
 ]
 
-_ALREADY_CLASSIFIED: ContextVar[bool] = ContextVar("libo11y_log_already_classified", default=False)
+_CLASSIFIED_RECORD: ContextVar[LogRecord | None] = ContextVar(
+    "libo11y_classified_log_record", default=None
+)
+_RESERVED_CORRELATION_KEYS: frozenset[str] = frozenset({"trace_id", "span_id"})
 span_contextmanager = _agnosticcontextmanager
 
 _SEVERITY_MAP: dict[int, tuple[SeverityNumber, str]] = {
@@ -111,12 +116,44 @@ class PolicyLogRecordProcessor(LogRecordProcessor):
         self._policy = policy
 
     def on_emit(self, log_record: ReadWriteLogRecord) -> None:
-        if not _ALREADY_CLASSIFIED.get():
-            rec = log_record.log_record
-            if rec.attributes:
-                classified = self._policy.classify_log_attributes(rec.attributes)
-                rec.attributes = classified
-        self._inner.on_emit(log_record)
+        rec = log_record.log_record
+        already = _CLASSIFIED_RECORD.get() is rec
+        if not already:
+            ctx = rec.context or context_api.get_current()
+            sc = trace.get_current_span(ctx).get_span_context()
+            rec.trace_id = sc.trace_id
+            rec.span_id = sc.span_id
+            rec.trace_flags = sc.trace_flags
+
+            orig_attrs = rec.attributes
+            if orig_attrs:
+                raw_attrs = {
+                    k: v for k, v in orig_attrs.items() if k not in _RESERVED_CORRELATION_KEYS
+                }
+                classified = {
+                    k: v
+                    for k, v in self._policy.classify_log_attributes(raw_attrs).items()
+                    if k not in _RESERVED_CORRELATION_KEYS
+                }
+                if isinstance(orig_attrs, BoundedAttributes):
+                    prior_dropped = orig_attrs.dropped
+                    bounded = BoundedAttributes(
+                        maxlen=orig_attrs.maxlen,
+                        attributes=classified,
+                        immutable=False,
+                        max_value_len=orig_attrs.max_value_len,
+                    )
+                    bounded.dropped += prior_dropped
+                    rec.attributes = bounded
+                else:
+                    rec.attributes = classified
+
+        reset_tok = _CLASSIFIED_RECORD.set(None) if already else None
+        try:
+            self._inner.on_emit(log_record)
+        finally:
+            if reset_tok is not None:
+                _CLASSIFIED_RECORD.reset(reset_tok)
 
     def shutdown(self) -> None:
         self._inner.shutdown()
@@ -215,10 +252,15 @@ def build_logger_provider(
         log_record_limits=_build_log_limits(env),
     )
 
-    # Upstream gap check: LoggerProvider always reads os.environ["OTEL_SDK_DISABLED"]
-    # directly. In hermetic mode, fail fast if ambient OTEL_SDK_DISABLED turned it off.
-    if env.hermetic and getattr(provider, "_disabled", False):
-        raise O11yError(f"o11y: hermetic LoggerProvider was disabled by ambient {SDK_DISABLED}")
+    # LoggerProvider reads os.environ["OTEL_SDK_DISABLED"] directly; align it
+    # with our resolved EnvView so explicit env= and HERMETIC stay authoritative.
+    if disabled:
+        provider._disabled = True  # pyright: ignore[reportPrivateUsage]
+    else:
+        if getattr(provider, "_disabled", False):
+            provider._disabled = False  # pyright: ignore[reportPrivateUsage]
+        if getattr(provider, "_disabled", False):
+            raise O11yError(f"o11y: LoggerProvider was disabled by ambient {SDK_DISABLED}")
 
     if disabled or not opts.log_export:
         return LogPipeline(provider, "none", failures)
@@ -281,11 +323,12 @@ def emit_otel_log(
         kwargs["trace_id"] = span_context.trace_id
         kwargs["span_id"] = span_context.span_id
         kwargs["trace_flags"] = span_context.trace_flags
-    token = _ALREADY_CLASSIFIED.set(True)
+    api_record = LogRecord(**kwargs)
+    token = _CLASSIFIED_RECORD.set(api_record)
     try:
-        otel_logger.emit(LogRecord(**kwargs))
+        otel_logger.emit(api_record)
     finally:
-        _ALREADY_CLASSIFIED.reset(token)
+        _CLASSIFIED_RECORD.reset(token)
 
 
 class _GlobalLogger(logs_api.Logger):

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -219,11 +220,12 @@ func (p *sensitivityPolicy) kv(signal spec.Signal, kv attribute.KeyValue) (attri
 // for example {"a":"x","b":"2"}; nested composites nest, as in
 // [{"ip":"1"}]. Go pointers render as what they point to, and Go map keys
 // that are not strings render with %+v, as otelslog renders them. Byte
-// slices render as standard base64 on both paths, and slog values with a
-// text form (net.IP, net.HardwareAddr, and other encoding.TextMarshaler or
-// fmt.Stringer types) render as that text. Values with no counterpart on the
-// other path (slog times, durations, and arbitrary types) fall back to their
-// own String rendering.
+// slices render as standard base64 on both paths, time.Duration and
+// time.Time render as nanoseconds and Unix nanoseconds (matching otelslog),
+// and other slog values with a text form (net.IP, net.HardwareAddr, and
+// other encoding.TextMarshaler or fmt.Stringer types) render as that text.
+// Arbitrary types with no counterpart on the other path fall back to their
+// own String or %+v rendering.
 //
 // The form deliberately does not encode the type, so values that render to
 // the same text share a token: the string "1", the integer 1, and the float
@@ -380,6 +382,10 @@ func slogNode(v slog.Value) any {
 		return canonicalFloat(v.Float64())
 	case slog.KindString:
 		return v.String()
+	case slog.KindDuration:
+		return strconv.FormatInt(v.Duration().Nanoseconds(), 10)
+	case slog.KindTime:
+		return strconv.FormatInt(v.Time().UnixNano(), 10)
 	case slog.KindAny:
 		return anyNode(v.Any(), 0, newCompositeWalk())
 	default:
@@ -395,13 +401,15 @@ func slogNode(v slog.Value) any {
 const canonicalTruncated = "truncated"
 
 // anyNode builds the canonical node of an arbitrary slog payload: plain byte
-// slices as base64; types with a text form (encoding.TextMarshaler, then
-// fmt.Stringer) as that text, so a net.IP or net.HardwareAddr matches the
-// string a span would carry for it; non-nil pointers as what they point to;
-// other slices and arrays as an array of their elements; maps as an object,
-// keys rendered as a log bridge renders them and visited in sorted order so
-// truncation is deterministic; scalars through their slog value; and
-// anything else (structs, for example) with %+v, as otelslog renders it.
+// slices as base64; time.Duration and time.Time (and non-nil pointers to
+// them) as nanoseconds and Unix nanoseconds, matching otelslog; other types
+// with a text form (encoding.TextMarshaler, then fmt.Stringer) as that text,
+// so a net.IP or net.HardwareAddr matches the string a span would carry for
+// it; non-nil pointers as what they point to; other slices and arrays as an
+// array of their elements; maps as an object, keys rendered as a log bridge
+// renders them and visited in sorted order so truncation is deterministic;
+// scalars through their slog value; and anything else (structs, for example)
+// with %+v, as otelslog renders it.
 //
 // The walk w bounds the rendering like the classifier's composite walk: a
 // value whose rendering exceeds it is truncated, so its token is stable.
@@ -416,6 +424,20 @@ func anyNode(x any, depth int, w *compositeWalk) any {
 	}
 	if b, ok := x.([]byte); ok {
 		return base64.StdEncoding.EncodeToString(b)
+	}
+	switch val := x.(type) {
+	case time.Duration:
+		return strconv.FormatInt(val.Nanoseconds(), 10)
+	case *time.Duration:
+		if val != nil {
+			return strconv.FormatInt(val.Nanoseconds(), 10)
+		}
+	case time.Time:
+		return strconv.FormatInt(val.UnixNano(), 10)
+	case *time.Time:
+		if val != nil {
+			return strconv.FormatInt(val.UnixNano(), 10)
+		}
 	}
 	if text, ok := textForm(x); ok {
 		return text

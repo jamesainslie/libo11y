@@ -6,10 +6,11 @@
  * else (a failure, a bad body, a request that takes longer than REQUEST_TIMEOUT_MILLIS) keeps what
  * the client has.
  *
- * The newest document and the one before it are cached in localStorage under CONFIG_STORAGE_KEY,
- * so a later page can apply the document of the session it resumes (find). setupRum creates the
- * client only once consent is granted, so nothing is stored before. clear (on revoke) removes the
- * cache, and a response still in flight is then not cached.
+ * The newest document, the one before it and the documents running sessions were pinned to (pin)
+ * are cached in localStorage under CONFIG_STORAGE_KEY, so a later page or another tab can apply the
+ * document of the session it resumes (find) even after newer documents arrived. setupRum creates
+ * the client only once consent is granted, so nothing is stored before. clear (on revoke) removes
+ * the cache, and a response still in flight is then not cached.
  */
 import { O11yError } from "@libo11y/core";
 import type { RumSettings } from "../contracts/runtime.ts";
@@ -26,6 +27,8 @@ export const CONFIG_STORAGE_KEY = "libo11y.rum.config";
 export const REQUEST_TIMEOUT_MILLIS = 10_000;
 /** The default refresh interval while the page is visible. */
 export const DEFAULT_REFRESH_MILLIS = 300_000;
+/** The most documents pin keeps. Past it the one pinned longest ago is dropped first. */
+export const PINNED_MAX = 8;
 
 /** The timers the client runs on. */
 export interface RemoteConfigTimers {
@@ -37,11 +40,17 @@ export interface RemoteConfigClient {
   /** The newest document known: from the cache of an earlier page, then from each fetch. */
   current(): RemoteConfigDocument | undefined;
   /**
-   * The newest document, or the one before it, whose version is version: the document a session
-   * started under. Undefined for undefined (a session that started without one) and for a version
-   * the client no longer has, never a document of another version.
+   * The newest document, the one before it or a pinned document whose version is version: the
+   * document a session started under. Undefined for undefined (a session that started without one)
+   * and for a version the client no longer has, never a document of another version.
    */
   find(version: string | undefined): RemoteConfigDocument | undefined;
+  /**
+   * Keeps doc in the cache while newer documents arrive, so a reload or another tab resuming the
+   * session that runs under it still finds it. At most PINNED_MAX documents are kept. clear removes
+   * them. Optional, for a client written before it.
+   */
+  pin?(doc: RemoteConfigDocument): void;
   /** Fetches now. Resolves true when the newest document changed. Never rejects. */
   refresh(): Promise<boolean>;
   /** Refreshes now and every refreshMillis while visible, calling onChange when the newest document changed. */
@@ -64,18 +73,32 @@ interface Cache {
   readonly etag?: string;
   readonly body?: unknown;
   readonly prior?: unknown;
+  /** The pinned documents, pinned longest ago first. */
+  readonly pinned?: unknown;
 }
 
 interface State {
   etag: string | undefined;
   doc: RemoteConfigDocument | undefined;
   prior: RemoteConfigDocument | undefined;
+  /** The pinned documents, each version once, pinned longest ago first. */
+  pinned: readonly RemoteConfigDocument[];
 }
 
 const wire = (d: RemoteConfigDocument): unknown => {
   const { version, ...config } = d;
   return { version, config };
 };
+
+/** The document of version in s, if s has one. */
+const known = (s: State, version: string): RemoteConfigDocument | undefined =>
+  [s.doc, s.prior, ...s.pinned].find((d) => d?.version === version);
+
+/** pinned with doc added last, in place of a document of its version, the newest PINNED_MAX kept. */
+const pinning = (
+  pinned: readonly RemoteConfigDocument[],
+  doc: RemoteConfigDocument,
+): RemoteConfigDocument[] => [...pinned.filter((d) => d.version !== doc.version), doc].slice(-PINNED_MAX);
 
 export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigClient {
   let state: State | undefined;
@@ -84,21 +107,30 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
   /** The request in flight, and the generation it belongs to. */
   let inflight: { readonly gen: number; readonly done: Promise<boolean> } | undefined;
 
-  const load = (): State => {
-    if (state !== undefined) return state;
+  /** What storage holds now, without touching the state in memory. */
+  const readStorage = (): State => {
     let cache: Cache = {};
     try {
       const raw = o.storage?.getItem(CONFIG_STORAGE_KEY);
-      if (raw != null) cache = JSON.parse(raw) as Cache;
+      if (raw != null) cache = (JSON.parse(raw) as Cache | null) ?? {};
     } catch {
       cache = {};
     }
-    const doc = parseRemoteConfig(cache?.body);
-    state = {
+    const doc = parseRemoteConfig(cache.body);
+    let pinned: RemoteConfigDocument[] = [];
+    for (const raw of Array.isArray(cache.pinned) ? cache.pinned : []) {
+      const d = parseRemoteConfig(raw);
+      if (d !== undefined) pinned = pinning(pinned, d);
+    }
+    return {
       etag: doc !== undefined && typeof cache.etag === "string" ? cache.etag : undefined,
       doc,
-      prior: parseRemoteConfig(cache?.prior),
+      prior: parseRemoteConfig(cache.prior),
+      pinned,
     };
+  };
+  const load = (): State => {
+    state ??= readStorage();
     return state;
   };
   const save = (s: State): void => {
@@ -106,6 +138,7 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
       ...(s.etag === undefined ? {} : { etag: s.etag }),
       ...(s.doc === undefined ? {} : { body: wire(s.doc) }),
       ...(s.prior === undefined ? {} : { prior: wire(s.prior) }),
+      ...(s.pinned.length === 0 ? {} : { pinned: s.pinned.map(wire) }),
     };
     try {
       o.storage?.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cache));
@@ -150,9 +183,11 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
       o.timers.clearTimeout(timer);
     }
     if (gen !== generation) return false;
+    // What the client holds now: documents may have been pinned while the request ran.
+    const cur = load();
     if (got.status === 404) {
-      if (s.doc === undefined) return false;
-      state = { etag: undefined, doc: undefined, prior: s.doc };
+      if (cur.doc === undefined) return false;
+      state = { etag: undefined, doc: undefined, prior: cur.doc, pinned: cur.pinned };
       save(state);
       return true;
     }
@@ -160,8 +195,8 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     const doc = parseRemoteConfig(got.body);
     if (doc === undefined) return false;
     const etag = got.etag ?? `"${doc.version}"`;
-    const changed = doc.version !== s.doc?.version;
-    state = changed ? { etag, doc, prior: s.doc ?? s.prior } : { ...s, etag };
+    const changed = doc.version !== cur.doc?.version;
+    state = changed ? { etag, doc, prior: cur.doc ?? cur.prior, pinned: cur.pinned } : { ...cur, etag };
     save(state);
     return changed;
   };
@@ -183,13 +218,23 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     current: () => load().doc,
     find(version) {
       if (version === undefined) return undefined;
-      const known = (s: State): RemoteConfigDocument | undefined =>
-        s.doc?.version === version ? s.doc : s.prior?.version === version ? s.prior : undefined;
-      const here = known(load());
+      const live = load();
+      const here = known(live, version);
       if (here !== undefined) return here;
-      // Another tab may have cached the document a session it started runs under.
-      state = undefined;
-      return known(load());
+      // Another tab may have cached the document a session it started runs under. What storage
+      // holds replaces the state in memory only when it has that document, and never drops the
+      // live document for none (storage that is missing, or a write that failed).
+      const stored = readStorage();
+      const there = known(stored, version);
+      if (there === undefined) return undefined;
+      state = stored.doc === undefined ? { ...live, pinned: stored.pinned } : stored;
+      return there;
+    },
+    pin(doc) {
+      const s = load();
+      if (s.pinned[s.pinned.length - 1] === doc) return;
+      state = { ...s, pinned: pinning(s.pinned, doc) };
+      save(state);
     },
     refresh,
     start(onChange) {
@@ -216,7 +261,7 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     },
     clear() {
       generation++;
-      state = { etag: undefined, doc: undefined, prior: undefined };
+      state = { etag: undefined, doc: undefined, prior: undefined, pinned: [] };
       try {
         o.storage?.removeItem(CONFIG_STORAGE_KEY);
       } catch {

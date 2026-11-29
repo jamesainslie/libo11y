@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/otel/attribute"
@@ -204,5 +205,96 @@ func TestOTLPLegTokenMatchesConsoleForTextValues(t *testing.T) {
 	otlpToken := logAttrs(exp.snapshot()[0])["host.ip"]
 	if !strings.HasPrefix(consoleToken, "hmac-sha256:") || otlpToken != consoleToken {
 		t.Errorf("OTLP token %q != console token %q", otlpToken, consoleToken)
+	}
+}
+
+// Direct emission through SDK.LoggerProvider() must still carry the spec's
+// required record fields: non-zero Timestamp and ObservedTimestamp, a
+// defined SeverityNumber, and non-empty SeverityText.
+func TestDirectLoggerProviderRecordGetsRequiredDefaults(t *testing.T) {
+	t.Parallel()
+	exp := &memLogExporter{}
+	sdk, _, _, _ := newHermetic(t, o11y.WithLogExporter(exp), o11y.WithoutConsoleLog())
+	logger := sdk.LoggerProvider().Logger("direct")
+
+	var bare log.Record
+	bare.SetBody(attribute.StringValue("bare"))
+	logger.Emit(context.Background(), bare)
+
+	var sevOnly log.Record
+	sevOnly.SetBody(attribute.StringValue("warn-no-text"))
+	sevOnly.SetSeverity(log.SeverityWarn)
+	logger.Emit(context.Background(), sevOnly)
+
+	ts := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	var explicit log.Record
+	explicit.SetBody(attribute.StringValue("explicit"))
+	explicit.SetTimestamp(ts)
+	explicit.SetObservedTimestamp(ts.Add(time.Second))
+	explicit.SetSeverity(log.SeverityError)
+	explicit.SetSeverityText("CRITICAL")
+	logger.Emit(context.Background(), explicit)
+
+	if err := sdk.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	recs := exp.snapshot()
+	if len(recs) != 3 {
+		t.Fatalf("got %d records, want 3", len(recs))
+	}
+	if recs[0].ObservedTimestamp().IsZero() {
+		t.Error("bare record ObservedTimestamp is zero")
+	}
+	if recs[0].Timestamp().IsZero() {
+		t.Error("bare record Timestamp is zero")
+	}
+	if recs[0].Severity() != log.SeverityInfo {
+		t.Errorf("bare record Severity = %v, want SeverityInfo", recs[0].Severity())
+	}
+	if recs[0].SeverityText() != "INFO" {
+		t.Errorf("bare record SeverityText = %q, want INFO", recs[0].SeverityText())
+	}
+	if recs[1].Severity() != log.SeverityWarn || recs[1].SeverityText() != "WARN" {
+		t.Errorf("sevOnly record Severity/Text = %v/%q, want WARN/WARN", recs[1].Severity(), recs[1].SeverityText())
+	}
+	if !recs[2].Timestamp().Equal(ts) || !recs[2].ObservedTimestamp().Equal(ts.Add(time.Second)) {
+		t.Errorf("explicit timestamps overwritten: ts=%v obs=%v", recs[2].Timestamp(), recs[2].ObservedTimestamp())
+	}
+	if recs[2].Severity() != log.SeverityError || recs[2].SeverityText() != "CRITICAL" {
+		t.Errorf("explicit severity overwritten: %v/%q", recs[2].Severity(), recs[2].SeverityText())
+	}
+}
+
+// A PII group containing time.Duration or time.Time members must produce
+// the same token on libo11y's slog pipeline as on the otelslog bridge.
+func TestBridgeAndSlogHashDurationAndTimeGroupIdentically(t *testing.T) {
+	t.Parallel()
+	exp := &memLogExporter{}
+	sdk, _, _, _ := newHermetic(t, o11y.WithLogExporter(exp), o11y.WithoutConsoleLog(),
+		o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+	d := time.Second
+	ts := time.Date(2026, 11, 28, 12, 34, 56, 789, time.UTC)
+	grp := slog.Group("host.ip", slog.Duration("d", d), slog.Time("t", ts))
+	mp := slog.Any("host.mac", map[string]any{"d": d, "t": ts, "dp": &d, "tp": &ts})
+
+	sdk.Logger().Info("own", grp, mp)
+	third := otelslog.NewLogger("thirdparty", otelslog.WithLoggerProvider(sdk.LoggerProvider()))
+	third.Info("bridged", grp, mp)
+
+	if err := sdk.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	recs := exp.snapshot()
+	if len(recs) != 2 {
+		t.Fatalf("got %d records, want 2", len(recs))
+	}
+	ownAttrs, bridgeAttrs := logAttrs(recs[0]), logAttrs(recs[1])
+	for _, key := range []string{"host.ip", "host.mac"} {
+		if !strings.HasPrefix(ownAttrs[key], "hmac-sha256:") {
+			t.Fatalf("own %s = %q, want token", key, ownAttrs[key])
+		}
+		if ownAttrs[key] != bridgeAttrs[key] {
+			t.Errorf("%s token mismatch: slog=%q bridge=%q", key, ownAttrs[key], bridgeAttrs[key])
+		}
 	}
 }

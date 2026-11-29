@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
+import selectors
 import signal
 import threading
 import time
 from collections.abc import Awaitable, Callable, Generator, Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from types import FrameType
 
 from libo11y.telemetry import ShutdownReport, Telemetry
@@ -61,6 +63,52 @@ def _budget(telemetry: Telemetry, timeout: float | None) -> float:
     return budget
 
 
+def _wait_for_signal_or_stop(
+    signals: Iterable[signal.Signals] | None,
+    stop_event: threading.Event | None,
+) -> None:
+    """Wait without acquiring locks in the signal handler.
+
+    Calling ``threading.Event.set()`` inside a signal handler on the main thread
+    can self-deadlock if the signal interrupts ``threading.Event.wait()`` while
+    the main thread holds the Event's non-reentrant condition lock. Writing one
+    byte to a non-blocking self-pipe is lock-free.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        if stop_event is None:
+            raise RuntimeError("signal shutdown requires the main thread or an explicit stop_event")
+        stop_event.wait()
+        return
+
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(read_fd, False)
+        os.set_blocking(write_fd, False)
+
+        def wake() -> None:
+            with suppress(OSError):
+                os.write(write_fd, b"\x01")
+
+        with (
+            _signal_handlers(signals, wake, has_stop_event=stop_event is not None),
+            selectors.DefaultSelector() as selector,
+        ):
+            selector.register(read_fd, selectors.EVENT_READ)
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    return
+                ready = selector.select(0.05 if stop_event is not None else None)
+                if ready:
+                    with suppress(OSError):
+                        os.read(read_fd, 64)
+                    return
+    finally:
+        with suppress(OSError):
+            os.close(read_fd)
+        with suppress(OSError):
+            os.close(write_fd)
+
+
 def shutdown_on_signals(
     telemetry: Telemetry,
     *,
@@ -75,9 +123,7 @@ def shutdown_on_signals(
     If the callback raises, telemetry shuts down before the exception propagates.
     """
     budget = _budget(telemetry, timeout)
-    triggered = stop_event if stop_event is not None else threading.Event()
-    with _signal_handlers(signals, triggered.set, has_stop_event=stop_event is not None):
-        triggered.wait()
+    _wait_for_signal_or_stop(signals, stop_event)
 
     deadline = time.monotonic() + budget
     try:

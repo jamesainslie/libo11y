@@ -1312,6 +1312,7 @@ dependencies = [
  "async-trait",
  "flate2",
  "gethostname",
+ "h2",
  "hmac",
  "http",
  "libo11y-macros",

@@ -234,7 +234,10 @@ self-metric.
   across `std.fmt`, `std.json`, and the logger. Tags apply through nested
   structs, tagged unions, optionals, slices and arrays. A value the walk
   cannot look inside, such as an untagged union or an error union, renders
-  as `"REDACTED"`.
+  as `"REDACTED"`. Format a wrapper with `{f}`, as in
+  `try w.print("{f}", .{secret})`. `{any}` is Zig's structural formatter: it
+  prints the fields of any value, a wrapper's included, and no type can opt
+  out of it.
 
 ## Documented gaps and caveats
 
@@ -262,8 +265,26 @@ self-metric.
   failure seen while the call ran, without the collector's message. The
   error handler (`Options.error_handler`, or stderr by default) receives
   each failure with its detail.
+- **Shutdown deadline:** every `Telemetry.shutdown` caller returns by its
+  own deadline. A signal that is still shutting down then, for example
+  because an injected processor ignores its deadline, is reported as
+  `error.Timeout`. Its shutdown keeps running, and `Telemetry.deinit` waits
+  for it, because the SDK cannot be freed under a task that still uses it.
+  When the `Io` cannot start a task for a signal, that signal shuts down on
+  the calling task, where only its own deadline handling bounds it.
 - **`o11y.shutdownOnSignals`:** POSIX only, and a compile error for a
-  Windows target. One call may be active per process at a time.
+  Windows target. One call may be active per process at a time. Canceling
+  the calling task ends the wait, and the shutdown then runs as it does
+  after a signal. With no signal that can be caught, only cancellation ends
+  the wait.
+- **`db.query.text`:** `o11ypg` and `o11ysqlite` record sanitized query
+  text. They omit it when a statement has a construct whose literal or
+  comment boundaries depend on server settings the client cannot see, such
+  as an odd run of backslashes before a quote in a plain PostgreSQL string.
+  The operation and collection names are still recorded.
+- **OTLP/gRPC retries:** the only server throttle read is
+  `google.rpc.RetryInfo`, as in Go's `otlptracegrpc`. `grpc-retry-pushback-ms`
+  and `retry-after` are not.
 - **Application registry files:** setup reads at most 4 MiB of a registry
   file and rejects a larger one with `error.InvalidAppRegistry`. Pass a
   larger registry as `.bytes` or as a parsed `.registry`.
@@ -295,11 +316,12 @@ make zig-integrations-check  # enables -Dhttpz=true -Dpg=true -Dsqlite=true (Deb
 make zig-release-check       # consumer tarball smoke test against in-process OTLP receiver
 ```
 
-To run some of the tests, give a filter in the package directory. It
-matches test names by substring and can be repeated:
+To run some of the tests, give a filter. It matches test names by
+substring, can be repeated, and works from the repository root and from
+`zig/`. The conformance suite follows it too:
 
 ```sh
-cd zig && zig build test -Dtest-filter="shutdown"
+zig build test -Dtest-filter="shutdown"
 ```
 
 Set `O11YPG_TEST_DSN` (for example

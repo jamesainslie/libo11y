@@ -242,7 +242,7 @@ test "foreign HEADERS and unsolicited CONTINUATION fail with ProtocolError and m
     const Mode = enum { foreign_headers, unsolicited_continuation, foreign_continuation };
     inline for (.{ Mode.foreign_headers, Mode.unsolicited_continuation, Mode.foreign_continuation }) |mode| {
         const address = try net.IpAddress.parse("127.0.0.1", 0);
-        var listener = try address.listen(io, .{ .reuse_address = true });
+        var listener = try address.listen(io, .{});
         defer listener.deinit(io);
         const port = listener.socket.address.getPort();
 
@@ -301,7 +301,7 @@ test "foreign HEADERS and unsolicited CONTINUATION fail with ProtocolError and m
 test "early END_STREAM response during blocked upload resets half-open stream cleanly" {
     const io = testing.io;
     const address = try net.IpAddress.parse("127.0.0.1", 0);
-    var listener = try address.listen(io, .{ .reuse_address = true });
+    var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
 

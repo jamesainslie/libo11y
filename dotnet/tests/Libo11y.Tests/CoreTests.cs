@@ -69,7 +69,13 @@ public sealed class CoreTests : IDisposable
         {
             ServiceName = "checkout",
             Environment = "production",
-            Env = O11yEnv.Hermetic,
+            Env = new Dictionary<string, string>
+            {
+                ["OTEL_TRACES_EXPORTER"] = "none",
+                ["OTEL_METRICS_EXPORTER"] = "none",
+                ["OTEL_LOGS_EXPORTER"] = "none",
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = "https://app:token@collector.example/base?key=private",
+            },
             ConsoleWriter = console,
             RuntimeMetrics = false,
         });
@@ -78,8 +84,14 @@ public sealed class CoreTests : IDisposable
             O11y.Setup(new O11yOptions { ServiceName = "checkout", Environment = "production", Env = O11yEnv.Hermetic }));
 
         string outText = console.ToString();
-        Assert.Contains(SpecEvents.TelemetryConfigured, outText);
-        Assert.Contains("o11y.config.service.name", outText);
+        using var canary = JsonDocument.Parse(outText);
+        Assert.Equal(SpecEvents.TelemetryConfigured, canary.RootElement.GetProperty(SpecConstants.EventNameKey).GetString());
+        Assert.Equal("checkout", canary.RootElement.GetProperty("service.name").GetString());
+        Assert.Equal("none", canary.RootElement.GetProperty("o11y.config.traces").GetString());
+        Assert.Equal("traceparent,tracestate,baggage", canary.RootElement.GetProperty("o11y.config.propagators").GetString());
+        Assert.Equal("https://collector.example/base", canary.RootElement.GetProperty("o11y.config.endpoint").GetString());
+        Assert.False(canary.RootElement.TryGetProperty("o11y.config.service.name", out _));
+        Assert.DoesNotContain("private", outText);
         Assert.True(tel.Shutdown().IsOk);
 
         // Broken sink rejects canary

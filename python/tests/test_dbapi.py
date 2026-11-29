@@ -21,33 +21,38 @@ def test_sqltext_sanitize_and_summarize_dialects() -> None:
         "WHERE email = 'alice@example.com' AND bio = E'it\\'s ok' "
         "AND note = $tag$secret 'value'$tag$ AND id = $1 AND age > 42 -- comment\n"
     )
-    san = sanitize(q_pg, Dialect.STANDARD)
+    san, safe = sanitize(q_pg, Dialect.STANDARD)
+    assert safe is True
     assert "alice@example.com" not in san
     assert "secret" not in san
     assert "42" not in san
     assert "comment" not in san
     assert "inner" not in san
     assert "$1" in san
-    assert summarize(san) == ("SELECT", "public.Users")
+    assert summarize(san, Dialect.STANDARD) == ("SELECT", "public.Users")
 
     # SQLite: double-quoted identifiers treated as literals, ?1 and :name kept.
     q_sq = 'SELECT name FROM orders WHERE secret = "val" AND id = ?1 AND k = :user_id AND n = 0x1F'
-    san_sq = sanitize(q_sq, Dialect.SQLITE)
+    san_sq, safe_sq = sanitize(q_sq, Dialect.SQLITE)
+    assert safe_sq is True
     assert '"val"' not in san_sq
     assert "0x1F" not in san_sq
     assert "?1" in san_sq
     assert ":user_id" in san_sq
-    assert summarize(san_sq) == ("SELECT", "orders")
+    assert summarize(san_sq, Dialect.SQLITE) == ("SELECT", "orders")
 
     # Multi-table join yields empty collection; WITH yields empty operation; SHOW yields empty col.
-    assert summarize(sanitize("SELECT * FROM a JOIN b ON a.id = b.id")) == ("SELECT", "")
-    assert summarize(sanitize("WITH cte AS (SELECT 1) SELECT * FROM cte")) == ("", "")
-    assert summarize(sanitize("SHOW TABLES FROM mydb")) == ("SHOW", "")
-    assert summarize(sanitize("UPDATE ONLY accounts SET balance = 0 WHERE id = 1")) == (
+    assert summarize(sanitize("SELECT * FROM a JOIN b ON a.id = b.id")[0]) == ("SELECT", "")
+    assert summarize(sanitize("WITH cte AS (SELECT 1) SELECT * FROM cte")[0]) == ("", "")
+    assert summarize(sanitize("SHOW TABLES FROM mydb")[0]) == ("SHOW", "")
+    assert summarize(sanitize("UPDATE ONLY accounts SET balance = 0 WHERE id = 1")[0]) == (
         "UPDATE",
         "accounts",
     )
-    assert summarize(sanitize("CREATE TABLE IF NOT EXISTS items (id INT)")) == ("CREATE", "items")
+    assert summarize(sanitize("CREATE TABLE IF NOT EXISTS items (id INT)")[0]) == (
+        "CREATE",
+        "items",
+    )
 
     # UTF-8 truncation cuts cleanly on character boundaries.
     long_text = "é" * 3000  # 6000 UTF-8 bytes

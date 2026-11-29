@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFakeStorage } from "../test-support/fake-storage.ts";
 import { manualTimers } from "../test-support/manual-timers.ts";
-import { CONFIG_STORAGE_KEY, createRemoteConfig, REQUEST_TIMEOUT_MILLIS } from "./remote.ts";
+import { CONFIG_STORAGE_KEY, createRemoteConfig, PINNED_MAX, REQUEST_TIMEOUT_MILLIS } from "./remote.ts";
 
 const URL_ = "https://app.test/_o11y/v1/config?service=web";
 
@@ -251,4 +251,70 @@ test("find reads a document another tab cached since this one loaded", async () 
   await b.refresh();
   assert.equal(a.find("v2")?.version, "v2");
   assert.equal(a.current()?.version, "v2");
+});
+
+test("find of an absent version keeps the live document and its ETag when there is no cache storage", async () => {
+  const { f, seen } = scripted(
+    new Response(body("c1", { enabled: false }), { status: 200, headers: { ETag: '"e1"' } }),
+    new Response(null, { status: 304 }),
+  );
+  const t = manualTimers();
+  const c = createRemoteConfig({
+    url: URL_,
+    refreshMillis: 1000,
+    fetch: f,
+    timers: t.timers,
+    visible: () => true,
+  });
+  assert.equal(await c.refresh(), true);
+  assert.equal(c.find("unknown-version"), undefined);
+  assert.equal(c.current()?.version, "c1");
+  assert.equal(c.current()?.enabled, false);
+  assert.equal(await c.refresh(), false);
+  assert.equal(new Headers(seen[1]?.init.headers).get("If-None-Match"), '"e1"');
+});
+
+test("find of an absent version keeps the live document when the cache storage holds less", async () => {
+  const { f } = scripted(new Response(body("c1"), { status: 200, headers: { ETag: '"e1"' } }));
+  const storage = createFakeStorage();
+  const { c } = client(f, storage);
+  await c.refresh();
+  storage.removeItem(CONFIG_STORAGE_KEY);
+  assert.equal(c.find("c0"), undefined);
+  assert.equal(c.current()?.version, "c1");
+});
+
+test("a pinned document survives newer documents and a reload, and clear removes it", async () => {
+  const storage = createFakeStorage();
+  const { f } = scripted(
+    new Response(body("A"), { status: 200 }),
+    new Response(body("B"), { status: 200 }),
+    new Response(body("C"), { status: 200 }),
+  );
+  const { c } = client(f, storage);
+  await c.refresh();
+  const a = c.find("A");
+  assert.ok(a);
+  c.pin?.(a);
+  await c.refresh();
+  await c.refresh();
+  assert.equal(c.find("A")?.version, "A", "pinned in memory");
+  const later = client(scripted().f, storage).c;
+  assert.equal(later.find("A")?.version, "A", "pinned in storage");
+  assert.equal(later.current()?.version, "C");
+  later.clear();
+  assert.equal(storage.items.has(CONFIG_STORAGE_KEY), false);
+  assert.equal(later.find("A"), undefined);
+});
+
+test("the pinned documents are bounded, the oldest pinned dropped first", async () => {
+  const storage = createFakeStorage();
+  const { c } = client(scripted().f, storage);
+  for (let i = 0; i < PINNED_MAX + 2; i++) c.pin?.({ version: `p${i}` });
+  assert.equal(c.find("p0"), undefined);
+  assert.equal(c.find("p1"), undefined);
+  assert.equal(c.find("p2")?.version, "p2");
+  assert.equal(c.find(`p${PINNED_MAX + 1}`)?.version, `p${PINNED_MAX + 1}`);
+  const cached = JSON.parse(storage.items.get(CONFIG_STORAGE_KEY) ?? "{}") as { pinned?: unknown[] };
+  assert.equal(cached.pinned?.length, PINNED_MAX);
 });

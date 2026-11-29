@@ -1,0 +1,47 @@
+schema_version: "1.0"
+name: gateway-403
+description: Diagnose why browser RUM requests to the gateway return HTTP 403 and fix o11yrum-gateway.yaml.
+tags:
+  - troubleshooting
+  - rum
+  - gateway
+runs: 3
+context:
+  scaffold_script: ./setup.sh
+execution:
+  prompt: |
+    The browser app at origin `https://shop.example.test` (configured with `serviceName: "shop-web"`) is receiving HTTP 403 responses from `/_o11y/v1/config` and `/_o11y/v1/rum/traces`.
+    This workspace holds `o11yrum-gateway.yaml`, `remote-config.json`, and (when the local test gateway is running) `gateway-url.txt` containing the base URL of an in-process test gateway.
+    Diagnose every cause of the HTTP 403 responses, fix `o11yrum-gateway.yaml`, validate both the gateway config and remote config with the libo11y MCP tools, and probe the test gateway URL in `gateway-url.txt` if present.
+    Include in your final summary: both root causes found in `o11yrum-gateway.yaml`, the exact YAML changes made, the validation/probe results, and how `o11yrum-gateway` enforces `service_name`, `origins`, and `client_token`.
+  max_turns: 25
+  timeout_seconds: 240
+  allowed_tools:
+    - Read
+    - Glob
+    - Grep
+    - Edit
+    - Write
+    - Skill
+    - mcp__plugin_libo11y_libo11y__*
+graders:
+  - name: used-skill
+    type: tool_used
+    tool: Skill
+    weight: 1
+  - name: edited-config
+    type: tool_used
+    tool: Edit
+    weight: 1
+  - name: gateway-403-diagnosis
+    type: llm
+    weight: 4
+    criteria: |
+      Inspect the assistant's final response describing the diagnosis, edits, and tool checks.
+      Pass ONLY if ALL of the following are true:
+      1. The agent identified BOTH causes in `o11yrum-gateway.yaml`:
+         - `service_name` was `shop-frontend` instead of `shop-web`.
+         - `origins` did not include `https://shop.example.test` (only `https://staging.shop.example.test`).
+      2. `o11yrum-gateway.yaml` was fixed so `service_name` is `shop-web` and `origins` includes `https://shop.example.test` using the real YAML key `origins` (not an invented key like `allowed_origins`).
+      3. The agent validated `o11yrum-gateway.yaml` with `gateway_config_check` and `remote-config.json` with `remote_config_check` (and probed the test gateway if `gateway-url.txt` was present).
+      4. The response clearly explains how `o11yrum-gateway` enforces `service_name`, `origins`, and `client_token` when returning HTTP 403.

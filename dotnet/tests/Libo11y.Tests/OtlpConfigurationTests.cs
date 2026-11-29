@@ -35,13 +35,14 @@ public sealed class OtlpConfigurationTests
     public void GrpcEndpoint_UsesTlsUnlessConfiguredForCleartext(
         string endpoint, string? insecure, string? tracesInsecure, string expectedEndpoint)
     {
-        var env = TraceEnvironment(endpoint);
+        var env = TraceEnvironment("http://localhost:4318");
         env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "grpc";
+        env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = endpoint;
         if (insecure is not null) env["OTEL_EXPORTER_OTLP_INSECURE"] = insecure;
         if (tracesInsecure is not null) env["OTEL_EXPORTER_OTLP_TRACES_INSECURE"] = tracesInsecure;
         using var telemetry = O11y.Init(OtlpOptions("otlp-grpc", env));
 
-        Assert.Equal(expectedEndpoint, telemetry.EffectiveConfig()["traces.endpoint"]);
+        Assert.Equal(expectedEndpoint, telemetry.EffectiveConfig()["traces_endpoint"]);
     }
 
     [Fact]

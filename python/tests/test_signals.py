@@ -175,3 +175,35 @@ def test_off_main_thread_accepts_an_explicit_event(telemetry: libo11y.Telemetry)
     thread.join(2.0)
     assert not thread.is_alive()
     assert reports[0].ok
+
+
+def test_sync_signal_delivery_wakes_without_deadlocking() -> None:
+    import subprocess
+    import sys
+
+    if not hasattr(signal, "SIGUSR1"):
+        pytest.skip("SIGUSR1 not available")
+
+    script = (
+        "import os, signal, threading, time\n"
+        "import libo11y\n"
+        "tel = libo11y.init(\n"
+        "    env=libo11y.HERMETIC, service_name='sig-test', environment='test',\n"
+        "    console_enabled=False, runtime_metrics=False,\n"
+        ")\n"
+        "called = []\n"
+        "def sender():\n"
+        "    time.sleep(0.03)\n"
+        "    os.kill(os.getpid(), signal.SIGUSR1)\n"
+        "t = threading.Thread(target=sender, daemon=True)\n"
+        "t.start()\n"
+        "report = libo11y.shutdown_on_signals(\n"
+        "    tel,\n"
+        "    signals=(signal.SIGUSR1,),\n"
+        "    before_shutdown=lambda: called.append('before'),\n"
+        "    stop_event=threading.Event(),\n"
+        ")\n"
+        "assert report.ok\n"
+        "assert called == ['before']\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=10)

@@ -244,6 +244,37 @@ test "RESOURCE_EXHAUSTED (8) retries only when RetryInfo throttle is present" {
     }
 }
 
+test "only RetryInfo throttles a retry, as in Go's otlptracegrpc" {
+    // A pushback trailer is gRPC's own retry hint. Go's OTLP exporter does
+    // not read it, so it neither forbids a retry of UNAVAILABLE...
+    {
+        var r = try GrpcReceiver.start(testing.allocator, testing.io, .{
+            .replies = &.{
+                .{ .grpc_status = @backingInt(grpc.StatusCode.unavailable), .retry_pushback_ms = "-1" },
+            },
+        });
+        defer r.stop();
+        var t = try newTransport(r, .{ .endpoint = "", .method = test_method, .retry = fast_retry });
+        defer t.destroy();
+        var resp = try t.send("x", soon());
+        resp.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), r.requestCount());
+    }
+    // ...nor makes RESOURCE_EXHAUSTED retryable.
+    {
+        var r = try GrpcReceiver.start(testing.allocator, testing.io, .{
+            .replies = &.{
+                .{ .grpc_status = @backingInt(grpc.StatusCode.resource_exhausted), .retry_pushback_ms = "20" },
+            },
+        });
+        defer r.stop();
+        var t = try newTransport(r, .{ .endpoint = "", .method = test_method, .retry = fast_retry });
+        defer t.destroy();
+        try testing.expectError(error.Rejected, t.send("x", soon()));
+        try testing.expectEqual(@as(usize, 1), r.requestCount());
+    }
+}
+
 test "INVALID_ARGUMENT (3) fails immediately without retry and reports decoded message" {
     var r = try GrpcReceiver.start(testing.allocator, testing.io, .{
         .replies = &.{

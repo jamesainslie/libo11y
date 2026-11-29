@@ -291,53 +291,114 @@ func (s *symbolicator) resolve(ctx context.Context, rel release, attrs pcommon.M
 // symbolicate resolves tr's frames in place and reports whether any
 // resolved.
 func (s *symbolicator) symbolicate(ctx context.Context, rel release, tr *stacktrace.Trace, tally frameTally, budget *loadBudget) bool {
-	if !validSegment(rel.version) || (rel.updateID != "" && !validSegment(rel.updateID)) || rel.namespace == "" {
+	if !validSegment(rel.version) || (rel.updateID != "" && !validSegment(rel.updateID)) || !validSegment(rel.namespace) {
 		tally[frameSkipped] += int64(len(tr.Frames))
 		return false
 	}
+	_, anyResolved := resolveTrace(ctx, s.cache, tr, func(scriptPath string) string {
+		return sourcemapKey(rel.namespace, rel.version, rel.updateID, scriptPath)
+	}, budget, tally)
+	return anyResolved
+}
+
+// resolveTrace resolves tr's frames in place against cache, applies caller
+// call-site function names, and returns per-frame statuses along with
+// whether any frame resolved. keyFor maps a normalized script path to its
+// cache key. budget and tally are optional.
+func resolveTrace(
+	ctx context.Context,
+	cache *mapCache,
+	tr *stacktrace.Trace,
+	keyFor func(scriptPath string) string,
+	budget *loadBudget,
+	tally frameTally,
+) ([]SymbolicatedFrame, bool) {
+	frames := initialSymbolicatedFrames(tr.Frames)
 	resolved := make([]bool, len(tr.Frames))
 	names := make([]string, len(tr.Frames)) // the name mapped at each frame's own position
 	anyResolved := false
+
 	for i, f := range tr.Frames {
 		if f.URL == "" || f.Line == 0 || f.Column == 0 {
-			tally[frameSkipped]++
+			if tally != nil {
+				tally[frameSkipped]++
+			}
 			continue
 		}
-		key := sourcemapKey(rel.namespace, rel.version, rel.updateID, normalizeScriptPath(f.URL))
-		m, err, cached := s.cache.lookup(key)
+		key := keyFor(normalizeScriptPath(f.URL))
+		m, err, cached := cache.lookup(key)
 		if !cached {
-			if !budget.allow(key) {
-				tally[frameSkipped]++
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			} else if budget != nil && !budget.allow(key) {
+				if tally != nil {
+					tally[frameSkipped]++
+				}
 				continue
+			} else {
+				m, err = cache.get(ctx, key)
 			}
-			m, err = s.cache.get(ctx, key)
 		}
 		switch {
 		case err != nil:
-			tally[frameError]++
+			frames[i].Status = FrameError
+			frames[i].Error = err.Error()
+			if tally != nil {
+				tally[frameError]++
+			}
 			continue
 		case m == nil:
-			tally[frameMiss]++
+			frames[i].Status = FrameMiss
+			if tally != nil {
+				tally[frameMiss]++
+			}
 			continue
 		}
 		pos, ok := m.Lookup(f.Line, f.Column)
 		if !ok {
-			tally[frameUnmapped]++
+			frames[i].Status = FrameUnmapped
+			if tally != nil {
+				tally[frameUnmapped]++
+			}
 			continue
 		}
 		tr.Frames[i].URL, tr.Frames[i].Line, tr.Frames[i].Column = pos.Source, pos.Line, pos.Column
+		frames[i].Source = pos.Source
+		frames[i].Line = pos.Line
+		frames[i].Column = pos.Column
+		frames[i].Status = FrameHit
 		names[i], resolved[i], anyResolved = pos.Name, true, true
-		tally[frameHit]++
+		if tally != nil {
+			tally[frameHit]++
+		}
 	}
+
 	// The name mapped at a call site is the original name of the function
 	// called there, so frame i takes the name found at its caller, frame
 	// i+1.
 	for i := 0; i+1 < len(tr.Frames); i++ {
 		if resolved[i] && resolved[i+1] && names[i+1] != "" {
 			tr.Frames[i].Function = names[i+1]
+			frames[i].Function = names[i+1]
 		}
 	}
-	return anyResolved
+	return frames, anyResolved
+}
+
+func initialSymbolicatedFrames(parsed []stacktrace.Frame) []SymbolicatedFrame {
+	frames := make([]SymbolicatedFrame, len(parsed))
+	for i, f := range parsed {
+		frames[i] = SymbolicatedFrame{
+			Function:         f.Function,
+			OriginalFunction: f.Function,
+			OriginalURL:      f.URL,
+			OriginalLine:     f.Line,
+			OriginalColumn:   f.Column,
+			Raw:              f.Raw,
+			Status:           FrameSkipped,
+		}
+	}
+	return frames
 }
 
 // truncateLines cuts s to at most n bytes at a line boundary, so a
@@ -460,19 +521,29 @@ func newMapCache(store ObjectStore, cfg SymbolicationConfig, maxBytes int64, now
 }
 
 // get returns the parsed map under key, nil with no error when there is
-// none, or an error when it cannot be read or parsed.
+// none, or an error when it cannot be read or parsed. It starts no store
+// read if ctx has already ended, and stops waiting on a shared load if ctx
+// ends while the load is in flight.
 func (c *mapCache) get(ctx context.Context, key string) (*sourcemap.Map, error) {
 	if m, err, ok := c.lookup(key); ok {
 		return m, err
 	}
-	v, err, _ := c.loads.Do(key, func() (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ch := c.loads.DoChan(key, func() (any, error) {
 		if m, err, ok := c.lookup(key); ok {
 			return m, err
 		}
 		return c.load(ctx, key)
 	})
-	m, _ := v.(*sourcemap.Map)
-	return m, err
+	select {
+	case res := <-ch:
+		m, _ := res.Val.(*sourcemap.Map)
+		return m, res.Err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // lookup answers from memory when it can.

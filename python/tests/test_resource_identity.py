@@ -154,3 +154,9 @@ def test_blank_identity_options_do_not_shadow_the_environment() -> None:
         assert attrs["deployment.environment.name"] == "staging"
         assert attrs["service.version"] == "3.1.0"
         assert attrs["service.namespace"] == "shop"
+
+
+def test_blank_resource_attribute_service_version_uses_fallback() -> None:
+    with _init(resource_attributes={"service.version": "   "}) as tel:
+        assert tel.resource.attributes["service.version"] == "0.0.0-unknown"
+        assert "o11y.config.service_version_fallback=true" in tel.effective_config()

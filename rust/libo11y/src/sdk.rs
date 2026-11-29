@@ -25,11 +25,11 @@ use crate::export::failures::ExportFailures;
 use crate::layer::{Parts, PartsCell, layers};
 use crate::lifecycle::{
     Busy, DEFAULT_SHUTDOWN_TIMEOUT, FlushError, Op, ShutdownCell, ShutdownError, SignalFailure,
-    Step, run_steps,
+    Step, run_steps, run_steps_after_open,
 };
 use crate::log_layer::LogPipeline;
-use crate::metrics::Libo11yMeterProvider;
 use crate::metrics::process::ProcessMetrics;
+use crate::metrics::{Libo11yMeterProvider, MetricRetryDrain};
 use crate::propagation::Propagator;
 use crate::summary::Summary;
 use crate::{Builder, Policy, Violations};
@@ -62,6 +62,9 @@ pub(crate) struct Inner {
     pub(crate) meter_provider: Libo11yMeterProvider,
     pub(crate) _process_metrics: ProcessMetrics,
     pub(crate) metric_failures: ExportFailures,
+    /// Stops the OTLP metric sinks' retries when shutdown begins, so a
+    /// periodic reader waiting on a retrying export reaches its final export.
+    pub(crate) metric_retry_drain: MetricRetryDrain,
     pub(crate) logger_provider: Option<SdkLoggerProvider>,
     pub(crate) log_failures: ExportFailures,
     pub(crate) log_pipeline: Arc<LogPipeline>,
@@ -239,7 +242,13 @@ impl Sdk {
                 .load(Ordering::Acquire)
                 .then_some(crate::setup::ReleaseOnDrop);
             let deadline = Instant::now().checked_add(timeout);
-            let failures = run_steps(Op::Shutdown, self.steps(Op::Shutdown), timeout);
+            // Open every failure window before waking sleeping metric retries,
+            // so an export interrupted by shutdown cannot fail before the
+            // metric window starts recording.
+            let failures =
+                run_steps_after_open(Op::Shutdown, self.steps(Op::Shutdown), timeout, || {
+                    self.0.metric_retry_drain.trigger();
+                });
             self.report_dropped(&failures, deadline);
             ShutdownError::from_failures(failures).map_or(Ok(()), Err)
         })
@@ -357,6 +366,7 @@ impl Sdk {
         if !self.0.shutdown.claim_finished() {
             return;
         }
+        self.0.metric_retry_drain.trigger();
         let inner = Arc::clone(&self.0);
         let _ = std::thread::Builder::new()
             .name("libo11y-abandon".to_owned())
