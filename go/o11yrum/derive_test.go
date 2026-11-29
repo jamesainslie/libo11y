@@ -28,6 +28,10 @@ func flatten(sms []metricdata.ScopeMetrics) map[string]float64 {
 				for _, p := range data.DataPoints {
 					out[seriesKey(m.Name, p.Attributes.ToSlice())] = p.Value
 				}
+			case metricdata.Sum[int64]:
+				for _, p := range data.DataPoints {
+					out[seriesKey(m.Name, p.Attributes.ToSlice())] = float64(p.Value)
+				}
 			case metricdata.Histogram[float64]:
 				for _, p := range data.DataPoints {
 					out[seriesKey(m.Name, p.Attributes.ToSlice())+"#count"] = float64(p.Count)

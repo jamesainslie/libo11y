@@ -10,12 +10,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Cumulative sums and histograms in `internal/aggregate` now establish a known
+  immutable `StartTime` strictly before their first exported end timestamp so
+  the first nonzero cumulative point is never treated as an unknown-start
+  reset, and integer app sum deltas now accumulate and export as exact
+  `int64` (`metricdata.Sum[int64]`) with overflow checking instead of rounding
+  through `float64`.
 - App metric admission, aggregation, and export now preserve the full
   sanitized instrumentation scope tuple (`Name`, `Version`, `SchemaURL`, and
-  sanitized `Attributes`) instead of collapsing distinct scopes to `Name`.
-- OTLP/HTTP sink export now returns a permanent error when a collector's
-  HTTP 200 response (raw or gzip-decompressed) exceeds the 64 KiB cap instead
-  of silently discarding partial-success rejections.
+  sanitized `Attributes`) capped in canonical key order so scope identity
+  never depends on wire attribute order.
+- OTLP/HTTP sink export now requires HTTP `200 OK`, returns a permanent error
+  when a collector's response (raw or gzip-decompressed) exceeds the 64 KiB
+  cap or fails OTLP decoding, and still accepts valid empty protobuf `200`
+  responses (including when labeled `Content-Encoding: gzip`).
 - OTLP/HTTP ingest error responses now encode a `google.rpc.Status` message in
   the request's OTLP encoding (`application/x-protobuf` or `application/json`)
   instead of plain text, preserving HTTP status codes, CORS headers, and
