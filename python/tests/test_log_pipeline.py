@@ -1489,3 +1489,74 @@ def test_log_enrichment_hashes_pii_before_applying_length_limits() -> None:
         assert str(baseline_attrs[_PII_KEY]).startswith("hmac-sha256:")
         assert enriched_attrs[_PII_KEY] == baseline_attrs[_PII_KEY]
         assert enriched_attrs["app.status"] == "rea"
+
+
+@pytest.mark.parametrize("prebuilt", [False, True])
+def test_direct_log_classifies_fields_inside_protected_dataclasses(prebuilt: bool) -> None:
+    from libo11y.redact import redacted
+
+    @redacted
+    @dataclass
+    class Host:
+        ip: str
+        role: str
+
+    attributes: dict[str, Any] = {"host": Host(ip="192.0.2.42", role="worker")}
+    with start_recorder() as rec:
+        logger = rec.telemetry.logger_provider.get_logger("direct")
+        if prebuilt:
+            logger.emit(LogRecord(body="worker ready", attributes=attributes))
+        else:
+            logger.emit(body="worker ready", attributes=attributes)
+
+        [emitted] = rec.otel_logs()
+        assert dict(emitted.log_record.attributes or {}) == {"host": {"role": "worker"}}
+
+
+def test_direct_log_hash_matches_stdlib_for_composite_with_mixed_key_types() -> None:
+    attributes: dict[str, Any] = {_PII_KEY: {1: "first", "1": "second"}}
+    with start_recorder(pii_mode=libo11y.PIIMode.HASH, pii_hash_key=_HASH_KEY) as rec:
+        rec.logger("worker").info("stdlib", extra=attributes)
+        rec.telemetry.logger_provider.get_logger("direct").emit(body="otel", attributes=attributes)
+
+        stdlib, direct = rec.otel_logs()
+        stdlib_token = dict(stdlib.log_record.attributes or {})[_PII_KEY]
+        assert str(stdlib_token).startswith("hmac-sha256:")
+        assert dict(direct.log_record.attributes or {})[_PII_KEY] == stdlib_token
+
+
+def test_direct_log_exports_protected_bodies_over_otlp() -> None:
+    from libo11y.testing import OTLPHTTPReceiver
+
+    with OTLPHTTPReceiver() as receiver:
+        with libo11y.init(
+            env={
+                "OTEL_TRACES_EXPORTER": "none",
+                "OTEL_METRICS_EXPORTER": "none",
+                "OTEL_LOGS_EXPORTER": "otlp",
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": receiver.endpoint,
+            },
+            service_name="worker",
+            environment="test",
+            console_enabled=False,
+            runtime_metrics=False,
+        ) as tel:
+            logger = tel.logger_provider.get_logger("direct")
+            body: Any = Secret("fixture")
+            logger.emit(body=body)
+            logger.emit(body={"message": body})
+            assert tel.force_flush()
+
+        bodies = [
+            record.body
+            for request in receiver.received().log_requests
+            for resource in request.resource_logs
+            for scope in resource.scope_logs
+            for record in scope.log_records
+        ]
+        direct, nested = bodies
+        assert direct.string_value == "REDACTED"
+        [entry] = nested.kvlist_value.values
+        assert entry.key == "message"
+        assert entry.value.string_value == "REDACTED"

@@ -1390,6 +1390,24 @@ def test_attr_replacer_pre_scrubs_sets_and_frozensets() -> None:
     assert "pw-secret" not in repr(seen)
 
 
+def test_redacted_dataclass_renders_set_members_as_protected_values() -> None:
+    @redacted
+    @dataclasses.dataclass(frozen=True)
+    class Worker:
+        name: str
+        key: Annotated[str, SECRET]
+
+    @redacted
+    @dataclasses.dataclass
+    class Team:
+        workers: frozenset[Worker]
+
+    team = Team(frozenset({Worker("west", "fixture"), Worker("east", "fixture")}))
+    assert render_redacted(team) == {
+        "workers": [{"name": "east", "key": REDACTED}, {"name": "west", "key": REDACTED}],
+    }
+
+
 def test_mixin_omitting_super_init_subclass_does_not_leak_inherited_redacted_fields() -> None:
     from libo11y.redact import OMIT
 
