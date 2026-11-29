@@ -194,7 +194,12 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   (leaking rather than running inline any hook whose worker thread cannot be
   spawned); isolate injected and batch span processors independently during
   both explicit SDK shutdown/flush and `Sdk::abandon` with per-processor busy
-  serialization, shared shutdown completion/result tracking, and combined
+  serialization (shared with direct `SdkTracerProvider::force_flush()`, which
+  returns `"still running from an earlier call"` while a flush is already
+  active on that processor, and with direct `SdkTracerProvider::shutdown_with_timeout()`
+  and provider drop, which stay bounded and convert processor shutdown panics
+  into `OTelSdkError::InternalFailure`), shared shutdown completion/result
+  tracking, caller-deadline export-failure draining, and combined
   panic-plus-export-error reporting so a panicking or blocked custom span
   processor cannot prevent buffered spans from flushing, drop batch export
   errors, pile up flush threads, or race shutdown against an active flush; and
