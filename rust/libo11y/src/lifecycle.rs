@@ -90,6 +90,22 @@ pub(crate) fn discard_one(stop: Box<dyn FnOnce() + Send>) {
     discard_all(vec![stop]);
 }
 
+/// Shuts down `component` by reference inside one `catch_unwind` and then
+/// drops `component` inside a second `catch_unwind`, disposing of any caught
+/// panic payloads safely.
+///
+/// Keeping ownership outside the shutdown `catch_unwind` prevents a component
+/// whose `shutdown_with_timeout` and `Drop` both panic from causing a
+/// double-panic process abort when discarded.
+pub(crate) fn shutdown_then_drop<T>(component: T, shutdown: impl FnOnce(&T)) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| shutdown(&component))) {
+        drop_panic_payload(payload);
+    }
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(component))) {
+        drop_panic_payload(payload);
+    }
+}
+
 /// Which call a failure belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -433,7 +449,7 @@ impl StepOutcome {
 /// step worker on completion or the caller at its deadline), so outcomes from
 /// processors that finished in time are never discarded when a sibling
 /// processor remains blocked past the caller deadline.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct StepProgress(Arc<Mutex<StepOutcome>>);
 
 impl StepProgress {
@@ -2014,6 +2030,47 @@ mod tests {
             failures[0]
                 .errors()
                 .any(|err| err.to_string().contains("sibling processor error")),
+            "{failures:?}"
+        );
+    }
+
+    #[test]
+    fn caller_deadline_drains_step_progress_while_step_blocks() {
+        let progress = StepProgress::default();
+        let worker_progress = progress.clone();
+        let (recorded_tx, recorded_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let failures = run_steps(
+            Op::Shutdown,
+            vec![Step {
+                signal: Signal::Traces,
+                busy: None,
+                failures: None,
+                progress: Some(progress),
+                run: Box::new(move |_| {
+                    worker_progress.record_error(Arc::new(OTelSdkError::InternalFailure(
+                        "partial processor error before deadline".to_owned(),
+                    )) as SharedError);
+                    let _ = recorded_tx.send(());
+                    let _ = release_rx.recv();
+                    StepOutcome::default()
+                }),
+            }],
+            Duration::from_millis(80),
+        );
+        recorded_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker recorded partial error before deadline");
+        drop(release_tx);
+
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].signal(), Signal::Traces);
+        assert!(failures[0].is_timeout(), "{failures:?}");
+        assert_eq!(failures[0].error_type(), "export_error");
+        assert!(
+            failures[0].errors().any(|err| err
+                .to_string()
+                .contains("partial processor error before deadline")),
             "{failures:?}"
         );
     }

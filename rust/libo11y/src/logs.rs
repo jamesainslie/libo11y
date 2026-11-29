@@ -49,7 +49,9 @@ impl<E: LogExporter + 'static> PendingLogExporter for PendingLog<E> {
     }
 
     fn discard(self: Box<Self>) {
-        let _ = self.0.shutdown_with_timeout(Duration::ZERO);
+        crate::lifecycle::shutdown_then_drop(self.0, |exporter| {
+            let _ = exporter.shutdown_with_timeout(Duration::ZERO);
+        });
     }
 }
 

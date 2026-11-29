@@ -24,7 +24,7 @@ use crate::diagnostics::{ErrorHandler, TelemetryError, default_handler};
 use crate::export::failures::ExportFailures;
 use crate::export::{Route, Selection, SelectionInputs, SignalExport};
 use crate::layer::Parts;
-use crate::lifecycle::{ShutdownCell, discard_all, discard_one};
+use crate::lifecycle::{ShutdownCell, discard_all, discard_one, shutdown_then_drop};
 use crate::log_layer::{AttrReplacer, LevelHandle, LogPipeline, LogSink};
 use crate::logs::{PendingLog, PendingLogExporter, build_logger_provider};
 use crate::metrics::process::ProcessMetrics;
@@ -162,7 +162,9 @@ impl Settings {
         }
         if let Some(processor) = self.span_processor.take() {
             stops.push(Box::new(move || {
-                let _ = processor.shutdown_with_timeout(Duration::ZERO);
+                shutdown_then_drop(processor, |p| {
+                    let _ = p.shutdown_with_timeout(Duration::ZERO);
+                });
             }));
         }
         if let Some(exporter) = self.metric_exporter.take() {
@@ -381,7 +383,9 @@ impl Builder {
     pub fn with_span_processor<P: SpanProcessor + 'static>(mut self, processor: P) -> Self {
         if let Some(old) = self.settings.span_processor.replace(Box::new(processor)) {
             discard_one(Box::new(move || {
-                let _ = old.shutdown_with_timeout(Duration::ZERO);
+                shutdown_then_drop(old, |p| {
+                    let _ = p.shutdown_with_timeout(Duration::ZERO);
+                });
             }));
         }
         self
@@ -987,13 +991,17 @@ impl Drop for BuiltProviders {
         let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(4);
         if let Some(logger) = self.logger.take() {
             stops.push(Box::new(move || {
-                let _ = logger.shutdown_with_timeout(Duration::ZERO);
+                shutdown_then_drop(logger, |l| {
+                    let _ = l.shutdown_with_timeout(Duration::ZERO);
+                });
             }));
         }
         if let Some(meter) = self.meter.take() {
             self.metric_retry_drain.trigger();
             stops.push(Box::new(move || {
-                let _ = meter.shutdown_with_timeout(Duration::ZERO);
+                shutdown_then_drop(meter, |m| {
+                    let _ = m.shutdown_with_timeout(Duration::ZERO);
+                });
             }));
         }
         if let Some(tracer) = self.tracer.take() {
