@@ -92,16 +92,21 @@ pub(crate) fn discard_one(stop: Box<dyn FnOnce() + Send>) {
 
 /// Shuts down `component` by reference inside one `catch_unwind` and then
 /// drops `component` inside a second `catch_unwind`, disposing of any caught
-/// panic payloads safely.
+/// panic payloads only after `component` has been dropped.
 ///
 /// Keeping ownership outside the shutdown `catch_unwind` prevents a component
 /// whose `shutdown_with_timeout` and `Drop` both panic from causing a
-/// double-panic process abort when discarded.
+/// double-panic process abort when discarded, and deferring shutdown-payload
+/// disposal until after `drop(component)` prevents a shutdown panic payload
+/// whose destructor waits on a resource freed by `component`'s destructor from
+/// stalling component cleanup indefinitely.
 pub(crate) fn shutdown_then_drop<T>(component: T, shutdown: impl FnOnce(&T)) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| shutdown(&component))) {
+    let shutdown_payload = catch_unwind(AssertUnwindSafe(|| shutdown(&component))).err();
+    let drop_payload = catch_unwind(AssertUnwindSafe(move || drop(component))).err();
+    if let Some(payload) = shutdown_payload {
         drop_panic_payload(payload);
     }
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(component))) {
+    if let Some(payload) = drop_payload {
         drop_panic_payload(payload);
     }
 }
@@ -483,6 +488,17 @@ impl StepProgress {
     fn take(&self) -> StepOutcome {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> StepOutcome {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        StepOutcome {
+            errors: state.errors.clone(),
+            timeout: state.timeout,
+            still_running: state.still_running,
+            panicked: state.panicked,
+        }
+    }
 }
 
 impl From<OTelSdkResult> for StepOutcome {
@@ -530,7 +546,7 @@ impl std::error::Error for ProviderPanickedError {}
 
 /// Drops a caught panic payload without letting a panicking `Drop` impl unwind
 /// out of a lifecycle worker or suppress its failure report.
-fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+pub(crate) fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
     if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(secondary);
     }
@@ -2038,30 +2054,49 @@ mod tests {
     fn caller_deadline_drains_step_progress_while_step_blocks() {
         let progress = StepProgress::default();
         let worker_progress = progress.clone();
+        let slot = Arc::new(Mutex::new(StepSlot::Open {
+            window: None,
+            progress: Some(progress),
+        }));
         let (recorded_tx, recorded_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let failures = run_steps(
-            Op::Shutdown,
-            vec![Step {
-                signal: Signal::Traces,
-                busy: None,
-                failures: None,
-                progress: Some(progress),
-                run: Box::new(move |_| {
-                    worker_progress.record_error(Arc::new(OTelSdkError::InternalFailure(
-                        "partial processor error before deadline".to_owned(),
-                    )) as SharedError);
-                    let _ = recorded_tx.send(());
-                    let _ = release_rx.recv();
-                    StepOutcome::default()
-                }),
-            }],
-            Duration::from_millis(80),
-        );
+        let worker_slot = Arc::clone(&slot);
+        let worker = std::thread::spawn(move || {
+            worker_progress.record_error(Arc::new(OTelSdkError::InternalFailure(
+                "partial processor error before deadline".to_owned(),
+            )) as SharedError);
+            let _ = recorded_tx.send(());
+            let _ = release_rx.recv();
+            let mut guard = worker_slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if let StepSlot::Open { window, progress } = &mut *guard {
+                let partial = progress
+                    .take()
+                    .map_or_else(StepOutcome::default, |p| p.take());
+                let outcome = finish_step_outcome(partial, window.take());
+                *guard = StepSlot::Finished(outcome);
+            }
+        });
+
+        // Establish publication before draining the still-open StepSlot.
         recorded_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("worker recorded partial error before deadline");
+            .expect("worker published partial error before drain");
+
+        let failures = collect_step_outcomes(
+            Op::Shutdown,
+            vec![Arc::clone(&slot)],
+            vec![Signal::Traces],
+            Duration::from_millis(80),
+        );
+        assert!(
+            matches!(
+                *slot.lock().unwrap_or_else(PoisonError::into_inner),
+                StepSlot::Finished(None)
+            ),
+            "drained slot must transition to Finished"
+        );
         drop(release_tx);
+        worker.join().expect("worker joined");
 
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert_eq!(failures[0].signal(), Signal::Traces);
@@ -2072,6 +2107,65 @@ mod tests {
                 .to_string()
                 .contains("partial processor error before deadline")),
             "{failures:?}"
+        );
+    }
+
+    #[test]
+    fn shutdown_then_drop_runs_component_drop_before_dropping_shutdown_panic_payload() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct WaitingPayload {
+            component_dropped: Arc<(Mutex<bool>, Condvar)>,
+            payload_dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for WaitingPayload {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.component_dropped;
+                let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let (guard, _) = cv
+                    .wait_timeout_while(guard, Duration::from_secs(2), |done| !*done)
+                    .unwrap_or_else(PoisonError::into_inner);
+                assert!(
+                    *guard,
+                    "component destructor must run before shutdown panic payload drops"
+                );
+                self.payload_dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct Component(Arc<(Mutex<bool>, Condvar)>);
+
+        impl Drop for Component {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.0;
+                *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                cv.notify_all();
+            }
+        }
+
+        let component_dropped = Arc::new((Mutex::new(false), Condvar::new()));
+        let payload_dropped = Arc::new(AtomicBool::new(false));
+
+        let dropped_for_payload = Arc::clone(&component_dropped);
+        let payload_flag = Arc::clone(&payload_dropped);
+        shutdown_then_drop(Component(Arc::clone(&component_dropped)), move |_| {
+            std::panic::panic_any(WaitingPayload {
+                component_dropped: dropped_for_payload,
+                payload_dropped: payload_flag,
+            });
+        });
+
+        assert!(
+            *component_dropped
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            "component destructor ran"
+        );
+        assert!(
+            payload_dropped.load(Ordering::SeqCst),
+            "shutdown panic payload dropped after component destructor signaled"
         );
     }
 }

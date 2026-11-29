@@ -22,7 +22,7 @@ use libo11y_spec::{Signal, go_quote};
 use crate::diagnostics::TelemetryError;
 use crate::env::EnvLookup;
 use crate::export::failures::{ExportFailures, ObservedSpanExporter, SharedError};
-use crate::lifecycle::{Busy, STILL_RUNNING_MARKER, StepOutcome, StepProgress};
+use crate::lifecycle::{Busy, STILL_RUNNING_MARKER, StepOutcome, StepProgress, drop_panic_payload};
 use crate::violations::ViolationRecorder;
 use crate::{Decision, Policy, Violations};
 
@@ -191,7 +191,7 @@ enum ProcessorShutdownState {
     #[default]
     Idle,
     Running {
-        observers: Vec<StepProgress>,
+        observers: Vec<(StepProgress, Duration)>,
     },
     Done(StoredShutdownOutcome),
 }
@@ -294,14 +294,6 @@ impl Drop for UnwindFinishGuard<'_> {
     }
 }
 
-/// Drops a caught panic payload without letting a panicking `Drop` impl unwind
-/// or suppress the outcome.
-fn drop_panic_payload(payload: Box<dyn Any + Send>) {
-    if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-        std::mem::forget(secondary);
-    }
-}
-
 impl SharedSpanProcessor {
     fn new<P: SpanProcessor + 'static>(processor: P) -> Self {
         Self(Arc::new(OnceSpanProcessor {
@@ -339,8 +331,12 @@ impl SharedSpanProcessor {
     /// attaches `progress` as an observer when another caller is currently
     /// running shutdown so completion publishes immediately into `progress`,
     /// or immediately records the stored outcome when shutdown already
-    /// finished.
-    fn begin_or_observe_shutdown(&self, progress: &StepProgress) -> ObserveShutdownClaim {
+    /// finished (using `report_timeout` for observed timeout outcomes).
+    fn begin_or_observe_shutdown(
+        &self,
+        progress: &StepProgress,
+        report_timeout: Duration,
+    ) -> ObserveShutdownClaim {
         let mut state = self
             .0
             .shutdown
@@ -354,13 +350,13 @@ impl SharedSpanProcessor {
                 ObserveShutdownClaim::Run
             }
             ProcessorShutdownState::Running { observers } => {
-                observers.push(progress.clone());
+                observers.push((progress.clone(), report_timeout));
                 ObserveShutdownClaim::Wait
             }
             ProcessorShutdownState::Done(outcome) => {
                 let outcome = outcome.clone();
                 drop(state);
-                record_processor_outcome(progress, outcome.into_processor_outcome());
+                record_observed_outcome(progress, &outcome, report_timeout);
                 ObserveShutdownClaim::AlreadyRecorded
             }
         }
@@ -422,8 +418,8 @@ impl SharedSpanProcessor {
         if let ProcessorShutdownState::Running { observers } = prev
             && let ProcessorShutdownState::Done(ref stored) = *state
         {
-            for observer in observers {
-                record_processor_outcome(&observer, stored.clone().into_processor_outcome());
+            for (observer, report_timeout) in observers {
+                record_observed_outcome(&observer, stored, report_timeout);
             }
         }
         drop(state);
@@ -689,7 +685,7 @@ impl TracePipeline {
         let mut to_run = Vec::with_capacity(self.processors.len());
         let mut to_wait = Vec::new();
         for (i, processor) in self.processors.iter().enumerate() {
-            match processor.begin_or_observe_shutdown(progress) {
+            match processor.begin_or_observe_shutdown(progress, report_timeout) {
                 ObserveShutdownClaim::Run => to_run.push((i, processor.clone())),
                 ObserveShutdownClaim::Wait => to_wait.push(processor.clone()),
                 ObserveShutdownClaim::AlreadyRecorded => {}
@@ -899,6 +895,24 @@ fn record_processor_outcome(progress: &StepProgress, outcome: ProcessorOutcome) 
             progress.record_error(Arc::new(err) as SharedError);
         }
         ProcessorOutcome::Panicked => progress.record_panic(),
+    }
+}
+
+/// Publishes an observed shutdown's stored outcome into `progress`, formatting
+/// an observed timeout with the observing caller's `report_timeout` rather than
+/// another caller's deadline.
+fn record_observed_outcome(
+    progress: &StepProgress,
+    outcome: &StoredShutdownOutcome,
+    report_timeout: Duration,
+) {
+    match outcome {
+        StoredShutdownOutcome::Ok => {}
+        StoredShutdownOutcome::Timeout(_) => progress.record_timeout(report_timeout),
+        StoredShutdownOutcome::Err(msg) => {
+            progress.record_error(Arc::new(OTelSdkError::InternalFailure(msg.clone())));
+        }
+        StoredShutdownOutcome::Panicked => progress.record_panic(),
     }
 }
 
@@ -1508,5 +1522,198 @@ mod tests {
         assert!(batch.contains("max_queue_size: 2048"), "{batch}");
         assert!(batch.contains("scheduled_delay: 5s"), "{batch}");
         assert!(batch.contains("max_export_batch_size: 512"), "{batch}");
+    }
+
+    #[derive(Debug)]
+    struct GatedTestProcessor {
+        entered: mpsc::Sender<()>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+        outcome: fn() -> OTelSdkResult,
+    }
+
+    impl SpanProcessor for GatedTestProcessor {
+        fn on_start(&self, _: &mut Span, _: &Context) {}
+        fn on_end(&self, _: SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            let _ = self.entered.send(());
+            if let Some(rx) = self
+                .release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                let _ = rx.recv();
+            }
+            (self.outcome)()
+        }
+    }
+
+    #[test]
+    fn observed_direct_shutdown_publishes_failure_into_progress_while_sibling_blocks() {
+        let (p0_entered_tx, p0_entered_rx) = mpsc::channel();
+        let (p0_release_tx, p0_release_rx) = mpsc::channel();
+        let (p1_entered_tx, p1_entered_rx) = mpsc::channel();
+        let (p1_release_tx, p1_release_rx) = mpsc::channel();
+
+        let p0 = SharedSpanProcessor::new(GatedTestProcessor {
+            entered: p0_entered_tx,
+            release: Mutex::new(Some(p0_release_rx)),
+            outcome: || {
+                Err(OTelSdkError::InternalFailure(
+                    "direct p0 failure".to_owned(),
+                ))
+            },
+        });
+        let p1 = SharedSpanProcessor::new(GatedTestProcessor {
+            entered: p1_entered_tx,
+            release: Mutex::new(Some(p1_release_rx)),
+            outcome: || Ok(()),
+        });
+        let pipeline = TracePipeline {
+            provider: SdkTracerProvider::builder()
+                .with_span_processor(p0.clone())
+                .with_span_processor(p1.clone())
+                .build(),
+            processors: vec![p0.clone(), p1],
+        };
+
+        let p0_for_direct = p0.clone();
+        let direct =
+            std::thread::spawn(move || p0_for_direct.shutdown_with_timeout(Duration::from_secs(5)));
+        p0_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("p0 entered direct shutdown");
+
+        let progress = StepProgress::default();
+        let pipeline_progress = progress.clone();
+        let pipeline_for_thread = pipeline.clone();
+        let shutdown_thread = std::thread::spawn(move || {
+            pipeline_for_thread.shutdown_with_timeout(
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                &pipeline_progress,
+            )
+        });
+        // Waiting for p1 to enter proves TracePipeline attached `progress` as
+        // an observer on p0 and is now blocked waiting on claimed sibling p1.
+        p1_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("p1 entered pipeline shutdown");
+
+        drop(p0_release_tx);
+        let direct_err = direct
+            .join()
+            .expect("direct p0 thread joined")
+            .expect_err("p0 returned error");
+        assert!(direct_err.to_string().contains("direct p0 failure"));
+
+        // Direct thread completion establishes happens-before after
+        // `finish_shutdown` published into `progress`, while p1 is still blocked.
+        let snapshot = progress.snapshot();
+        assert!(
+            snapshot
+                .errors
+                .iter()
+                .any(|err| err.to_string().contains("direct p0 failure")),
+            "observed failure must publish into StepProgress while sibling blocks: {snapshot:?}"
+        );
+
+        drop(p1_release_tx);
+        let _ = shutdown_thread.join().expect("pipeline shutdown joined");
+    }
+
+    #[test]
+    fn prior_done_direct_shutdown_publishes_failure_before_unclaimed_sibling_finishes() {
+        let (p0_entered_tx, _p0_entered_rx) = mpsc::channel();
+        let (p1_entered_tx, p1_entered_rx) = mpsc::channel();
+        let (p1_release_tx, p1_release_rx) = mpsc::channel();
+
+        let p0 = SharedSpanProcessor::new(GatedTestProcessor {
+            entered: p0_entered_tx,
+            release: Mutex::new(None),
+            outcome: || {
+                Err(OTelSdkError::InternalFailure(
+                    "prior p0 direct failure".to_owned(),
+                ))
+            },
+        });
+        let p1 = SharedSpanProcessor::new(GatedTestProcessor {
+            entered: p1_entered_tx,
+            release: Mutex::new(Some(p1_release_rx)),
+            outcome: || Ok(()),
+        });
+        let pipeline = TracePipeline {
+            provider: SdkTracerProvider::builder()
+                .with_span_processor(p0.clone())
+                .with_span_processor(p1.clone())
+                .build(),
+            processors: vec![p0.clone(), p1],
+        };
+
+        // Finish p0 directly while leaving sibling p1 Idle so TracePipeline
+        // must claim p1 into `to_run`.
+        let direct_err = p0
+            .shutdown_with_timeout(Duration::from_secs(5))
+            .expect_err("p0 failed");
+        assert!(direct_err.to_string().contains("prior p0 direct failure"));
+
+        let progress = StepProgress::default();
+        let pipeline_progress = progress.clone();
+        let pipeline_for_thread = pipeline.clone();
+        let shutdown_thread = std::thread::spawn(move || {
+            pipeline_for_thread.shutdown_with_timeout(
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                &pipeline_progress,
+            )
+        });
+        p1_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("unclaimed sibling p1 entered pipeline shutdown");
+
+        // p0's prior Done failure is already in `progress` while claimed
+        // sibling p1 remains blocked.
+        let snapshot = progress.snapshot();
+        assert!(
+            snapshot
+                .errors
+                .iter()
+                .any(|err| err.to_string().contains("prior p0 direct failure")),
+            "prior Done failure must be published before claimed sibling finishes: {snapshot:?}"
+        );
+
+        drop(p1_release_tx);
+        let _ = shutdown_thread.join().expect("pipeline shutdown joined");
+    }
+
+    #[test]
+    fn observed_timeout_uses_observing_callers_report_timeout() {
+        let (p0_entered_tx, _p0_entered_rx) = mpsc::channel();
+        let p0 = SharedSpanProcessor::new(GatedTestProcessor {
+            entered: p0_entered_tx,
+            release: Mutex::new(None),
+            outcome: || Err(OTelSdkError::Timeout(Duration::from_secs(5))),
+        });
+        let pipeline = TracePipeline {
+            provider: SdkTracerProvider::builder()
+                .with_span_processor(p0.clone())
+                .build(),
+            processors: vec![p0.clone()],
+        };
+
+        let _ = p0.shutdown_with_timeout(Duration::from_secs(5));
+        let progress = StepProgress::default();
+        let _ = pipeline.shutdown_with_timeout(
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            &progress,
+        );
+        assert_eq!(
+            progress.snapshot().timeout,
+            Some(Duration::from_millis(200))
+        );
     }
 }
