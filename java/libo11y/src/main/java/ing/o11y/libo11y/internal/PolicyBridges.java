@@ -616,6 +616,11 @@ public final class PolicyBridges {
             LongCounter c = delegate.build();
             return new LongCounter() {
                 @Override
+                public boolean isEnabled() {
+                    return c.isEnabled();
+                }
+
+                @Override
                 public void add(long value) {
                     c.add(value);
                 }
@@ -668,6 +673,11 @@ public final class PolicyBridges {
         public DoubleCounter build() {
             DoubleCounter c = delegate.build();
             return new DoubleCounter() {
+                @Override
+                public boolean isEnabled() {
+                    return c.isEnabled();
+                }
+
                 @Override
                 public void add(double value) {
                     c.add(value);
@@ -727,6 +737,11 @@ public final class PolicyBridges {
             LongUpDownCounter c = delegate.build();
             return new LongUpDownCounter() {
                 @Override
+                public boolean isEnabled() {
+                    return c.isEnabled();
+                }
+
+                @Override
                 public void add(long value) {
                     c.add(value);
                 }
@@ -779,6 +794,11 @@ public final class PolicyBridges {
         public DoubleUpDownCounter build() {
             DoubleUpDownCounter c = delegate.build();
             return new DoubleUpDownCounter() {
+                @Override
+                public boolean isEnabled() {
+                    return c.isEnabled();
+                }
+
                 @Override
                 public void add(double value) {
                     c.add(value);
@@ -844,6 +864,11 @@ public final class PolicyBridges {
             DoubleHistogram h = delegate.build();
             return new DoubleHistogram() {
                 @Override
+                public boolean isEnabled() {
+                    return h.isEnabled();
+                }
+
+                @Override
                 public void record(double value) {
                     h.record(value);
                 }
@@ -893,6 +918,11 @@ public final class PolicyBridges {
             LongHistogram h = delegate.build();
             return new LongHistogram() {
                 @Override
+                public boolean isEnabled() {
+                    return h.isEnabled();
+                }
+
+                @Override
                 public void record(long value) {
                     h.record(value);
                 }
@@ -940,6 +970,11 @@ public final class PolicyBridges {
         public DoubleGauge build() {
             DoubleGauge g = delegate.build();
             return new DoubleGauge() {
+                @Override
+                public boolean isEnabled() {
+                    return g.isEnabled();
+                }
+
                 @Override
                 public void set(double value) {
                     g.set(value);
@@ -993,6 +1028,11 @@ public final class PolicyBridges {
         public LongGauge build() {
             LongGauge g = delegate.build();
             return new LongGauge() {
+                @Override
+                public boolean isEnabled() {
+                    return g.isEnabled();
+                }
+
                 @Override
                 public void set(long value) {
                     g.set(value);
