@@ -252,10 +252,15 @@ def build_logger_provider(
         log_record_limits=_build_log_limits(env),
     )
 
-    # Upstream gap check: LoggerProvider always reads os.environ["OTEL_SDK_DISABLED"]
-    # directly. In hermetic mode, fail fast if ambient OTEL_SDK_DISABLED turned it off.
-    if env.hermetic and getattr(provider, "_disabled", False):
-        raise O11yError(f"o11y: hermetic LoggerProvider was disabled by ambient {SDK_DISABLED}")
+    # LoggerProvider reads os.environ["OTEL_SDK_DISABLED"] directly; align it
+    # with our resolved EnvView so explicit env= and HERMETIC stay authoritative.
+    if disabled:
+        provider._disabled = True  # pyright: ignore[reportPrivateUsage]
+    else:
+        if getattr(provider, "_disabled", False):
+            provider._disabled = False  # pyright: ignore[reportPrivateUsage]
+        if getattr(provider, "_disabled", False):
+            raise O11yError(f"o11y: LoggerProvider was disabled by ambient {SDK_DISABLED}")
 
     if disabled or not opts.log_export:
         return LogPipeline(provider, "none", failures)

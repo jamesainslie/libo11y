@@ -219,7 +219,7 @@ The script path is the URL's path, so one upload serves every origin and
 unknown app and an app without uploads all answer 401, and each failed
 attempt spends the client's rate limit. Authenticated uploads are not
 rate limited. `@libo11y/sourcemaps` and its `libo11y-sourcemaps` command
-upload a build's maps. That package is not on npm yet.
+upload a build's maps.
 
 Each frame is looked up by the resource's `service.version` and
 `o11y.rum.app.update_id` (a record's own update ID wins). A resolved frame

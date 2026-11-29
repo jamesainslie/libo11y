@@ -134,9 +134,10 @@ telemetry.consent.grant();
 ```
 
 `endpoint` points at the gateway, and `clientToken` is the app's public
-token for it. The RUM packages are not on npm yet. Until their first npm
-publish, they install from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0).
+token for it. `@libo11y/rum`, its adapters, `@libo11y/rum-replay`, and
+`@libo11y/sourcemaps` install directly from npm (and are also attached as
+tarballs to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 The gateway installs with `go install` or as the
 `ghcr.io/jamesainslie/o11yrum-gateway` image, as
 [Installation (Go)](#installation-go) shows. Every RUM group in the
@@ -308,14 +309,11 @@ OpenTelemetry JS 3.x. `@libo11y/server` and `@libo11y/test` run on Bun
 by default they record nothing until the application grants consent.
 `@libo11y/rum`, its adapters `@libo11y/rum-react`,
 `@libo11y/rum-tanstack-router` and `@libo11y/rum-connect`, and
-`@libo11y/sourcemaps` first ship in `ts/v0.3.0`. `@libo11y/rum-replay`
-and `@libo11y/react-native`, the platform for React Native apps on
-Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native` is a
-preview whose API can change in a minor release. These seven packages
-are not on npm yet. Until their first npm publish, they install from the
-tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs.
+`@libo11y/sourcemaps` first ship in `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native`, the platform for React
+Native apps on Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native`
+is a preview whose API can change in a minor release. All thirteen shipped
+packages are published on npm at `0.4.0` (and attached as tarballs to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native`, RUM for React Native apps over
 `@libo11y/react-native`, is in development and has not shipped yet. It
 first ships in the next TypeScript release.
@@ -759,9 +757,8 @@ The TypeScript packages release in lockstep. One `ts/vX.Y.Z` tag publishes
 npm trusted publishing. The first version on npm is 0.1.1, and
 `@libo11y/web` and `@libo11y/webext` join at 0.2.1. The RUM packages and
 `@libo11y/sourcemaps` first ship in `ts/v0.3.0`, and
-`@libo11y/rum-replay` and `@libo11y/react-native` in `ts/v0.4.0`. None of
-them is on npm yet, so they install from the latest release's tarballs
-until their first publish.
+`@libo11y/rum-replay` and `@libo11y/react-native` in `ts/v0.4.0`; all
+seven join npm at `0.4.0`.
 The TypeScript packages implement spec 1.3.0. Each
 TypeScript release is listed in [`ts/CHANGELOG.md`](ts/CHANGELOG.md).
 Trusted publishing cannot create a package on npm, so a release leaves a
@@ -1871,8 +1868,6 @@ Core OpenTelemetry platform for React Native 0.88+ on Hermes (preview, first shi
 npm install @libo11y/react-native
 ```
 
-Until its first npm publish, install from the `ts/v0.4.0` GitHub Release tarball (`libo11y-react-native-0.4.0.tgz`).
-
 ## Expo setup
 
 Import `setupExpo` from `@libo11y/react-native/expo` (requires Expo SDK 58+ peer packages `expo-application`, `expo-device`, `expo-file-system`, `expo-updates`). It wires device file storage (`expoFileStorage`), native `service.version`, `o11y.rum.app.update_id`, and `o11y.rum.device.class` automatically.
@@ -2447,7 +2442,7 @@ sum by (o11yrum_app) (rate(o11yrum_symbolication_frames_total[15m]))
 
 # RUM Framework Adapters (React, TanStack Router, Connect)
 
-All three adapters release in lockstep with `@libo11y/rum` on `ts/v*` (install from the `ts/v0.4.0` GitHub Release tarballs until their first npm publish).
+All three adapters release in lockstep with `@libo11y/rum` on `ts/v*` and are published on npm at `0.4.0`.
 
 ## React (`@libo11y/rum-react`)
 
@@ -2529,7 +2524,7 @@ export async function initRumWithConnect() {
 
 # Browser RUM (`@libo11y/rum`)
 
-Real User Monitoring for web apps built on `@libo11y/web`. First ships in `ts/v0.3.0` (install from the `ts/v0.4.0` GitHub Release tarball until its first npm publish).
+Real User Monitoring for web apps built on `@libo11y/web`. First ships in `ts/v0.3.0` and published on npm at `0.4.0`.
 
 ## Install
 
@@ -2737,7 +2732,7 @@ export function initExpoRumTelemetry() {
 
 # Session Replay (`@libo11y/rum-replay`)
 
-Privacy-first DOM session replay for `@libo11y/rum`. First ships in `ts/v0.4.0` alongside gateway replay storage in `go/o11yrum/v0.2.0` (install from the `ts/v0.4.0` GitHub Release tarball until its first npm publish).
+Privacy-first DOM session replay for `@libo11y/rum`. First ships in `ts/v0.4.0` alongside gateway replay storage in `go/o11yrum/v0.2.0` and published on npm at `0.4.0`.
 
 ## Browser setup
 
@@ -2843,8 +2838,6 @@ Upload JavaScript source maps at build time so `o11yrum-gateway` symbolicates mi
 ```sh
 npm install --save-dev @libo11y/sourcemaps
 ```
-
-Until its first npm publish, install from the `ts/v0.4.0` GitHub Release tarball (`libo11y-sourcemaps-0.4.0.tgz`).
 
 ## CLI upload in CI
 
@@ -3636,8 +3629,9 @@ The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
 ## Java toolchain
 
 The Java reactor in `java/` targets Java 21 and builds with Maven 3.9. Its
-parent POM imports `spring-boot-dependencies` 4.2.0, which manages
-OpenTelemetry Java 1.68.0, Micrometer 1.18.0 and Micrometer Tracing 1.8.0.
+parent POM imports the OpenTelemetry Java 1.68.0, Micrometer 1.18.0 and
+Micrometer Tracing 1.8.0 BOMs ahead of `spring-boot-dependencies` 4.2.0, so
+those three versions come from their own BOMs and not from Spring Boot.
 The seven artifacts under the `ing.o11y` group share one version:
 `libo11y-bom`, `libo11y-spec`, `libo11y`, `libo11y-micrometer`,
 `libo11y-spring-boot-starter`, `libo11y-test` and `libo11y-cli`. On NixOS
@@ -3667,12 +3661,13 @@ on Linux and macOS.
   Spring Boot suites, the CLI test, and an OTLP/HTTP wire test against an
   in-process receiver.
 - **Hygiene gate.** `scripts/java-hygiene.sh` rejects `System.out` and
-  `System.err` printing and `printStackTrace` outside tests, the CLI and
-  generated code.
+  `System.err` printing and `printStackTrace` outside tests and generated
+  code. `scripts/java-hygiene_test.sh` tests the gate against fixture trees.
 - **Packaging.** The `release` Maven profile attaches the sources and
-  javadoc jars. Javadoc runs with `doclint` on, apart from the
-  missing-comment check, so a malformed doc comment fails the release
-  build. `project.build.outputTimestamp` fixes the timestamp of every jar
+  javadoc jars. Javadoc runs with every `doclint` check on and fails on a
+  warning, so a malformed or missing doc comment on public API fails the
+  release build. The `internal` package is left out of the Javadoc.
+  `project.build.outputTimestamp` fixes the timestamp of every jar
   entry. `libo11y-bom` has no parent POM, so importing it brings in only the
   libo11y versions.
 - **Prose and commits.** Never use the em dash character anywhere in Java
@@ -3773,9 +3768,7 @@ on Linux and macOS.
   `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect` and
   `@libo11y/sourcemaps` first ship in `ts/v0.3.0`, which implements spec
   1.3.0, and `@libo11y/rum-replay` and `@libo11y/react-native` in
-  `ts/v0.4.0`. They are new to npm, so they install from the tarballs
-  attached to the latest `ts/` GitHub Release until their first npm
-  publish. Every package keeps
+  `ts/v0.4.0`; all seven join npm at `0.4.0`. Every package keeps
   `"private": true` in the source tree, and `release.ts pack` drops it
   from each packed `package.json`, so only packed tarballs publish.
   `make release-check` also runs `scripts/ts-release-check.sh` for
@@ -4570,7 +4563,7 @@ current releases" lists those.
 | W3C TraceContext + Baggage default propagator | full | composite, replaceable via variadic `WithPropagators`; the baggage egress filter still wraps a replacement | full | composite, replaceable through `propagators` or `OTEL_PROPAGATORS`. The baggage egress filter still wraps a replacement | full | composite W3C TraceContext + Baggage, replaceable via `Options.propagators`; the baggage egress filter wraps every configured propagator | full | composite W3C TraceContext + Baggage, replaceable via `Options.propagators`; the baggage egress filter wraps every configured propagator | full | composite W3C TraceContext + Baggage, replaceable via `o11y_options_t.propagators` (`O11Y_PROPAGATOR_TRACE_CONTEXT`, `O11Y_PROPAGATOR_BAGGAGE`, or custom `o11y_propagator_t`) or `OTEL_PROPAGATORS`; the baggage egress filter wraps every configured propagator | full | composite W3C TraceContext + Baggage, replaceable via `Builder::propagators` or `OTEL_PROPAGATORS`; the baggage egress filter wraps every configured propagator |
 | Baggage egress filter | planned | the seam exists: an inject-only filter wraps every configured propagator, including one from `WithPropagators`, and extraction is never altered. Its predicate allows every key, and no public option sets it yet | planned | the same seam around every configured propagator, including one from `propagators`. Its predicate allows every key, and no public option sets it yet | full | inject-only filter wraps every configured propagator; defaults to allowing every key, configurable through `Options.baggage_egress_allow` | full | inject-only filter wraps every configured propagator; defaults to allowing every key, configurable through `Options.baggage_egress_allow` | full | inject-only filter wraps every configured propagator; defaults to allowing every key, configurable through `o11y_options_t.baggage_egress_allow` | planned | the same inject-only filter seam wraps every configured propagator, including replacements and `OTEL_PROPAGATORS`; extraction is unaltered, predicate allows every key, and no public builder option sets it yet |
 | Standard env interop (OTEL_*) | full | delegated to autoexport and resource detection; no proprietary env vars. Two standard variables are not honored: `OTEL_PROPAGATORS`, so propagators are set with `WithPropagators`, and `OTEL_SDK_DISABLED`. Because exporter selection is autoexport's, `OTEL_METRICS_EXPORTER=prometheus` starts upstream's Prometheus exporter and its scrape endpoint | idiom | upstream exporters read `OTEL_EXPORTER_OTLP_*` and upstream detectors read the resource variables. libo11y reads `OTEL_SDK_DISABLED`, `OTEL_*_EXPORTER`, the `OTEL_EXPORTER_OTLP_*PROTOCOL` variables, `OTEL_TRACES_SAMPLER` with `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_*`, `OTEL_BLRP_*` and the metric export variables itself, because in OpenTelemetry JS 3.x only sdk-node maps them and it exports no helper for it. No proprietary variables. `OTEL_PROPAGATORS` is read too. It takes `tracecontext`, `baggage` and `none`, any other name is a typed error, and the `propagators` option beats it. An exporter variable that lists several values uses the first. An unsupported exporter, or an unsupported protocol on a signal routed to OTLP, is a typed error. `OTEL_SDK_DISABLED=true` is the one variable that beats options: it also turns off exporters injected in code, runtime metrics and exemplars | idiom | explicit `o11y.Env` (`.map` from Zig 0.17's `std.process.Init.environ_map`, `.pairs`, `.entries`, or `.hermetic`); never reads ambient process env. Reads `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_*_EXPORTER`, `OTEL_EXPORTER_OTLP_*` (including per-signal protocol, endpoint, headers, timeout, compression, TLS, and metrics temporality), `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_*`, `OTEL_BLRP_*`, and `OTEL_METRIC_EXPORT_*`. `OTEL_PROPAGATORS` is not read yet, so propagators are set via `Options.propagators`. An exporter variable that lists several values uses the first, and a blank one means `otlp`. Only `otlp` and `none` are exporters: `console`, `prometheus` and any other name fail setup with `error.Exporter`, and an unsupported protocol with `error.UnsupportedProtocol`. An invalid sampler, sampler argument or exemplar filter value is reported to the error handler and the default applies | full | reads `os.environ` by default or an explicit `Mapping[str, str]` via `env=` (explicit mappings isolate OTLP transport headers, TLS, timeouts, and compression from ambient env; blank values count as unset); honors `OTEL_SDK_DISABLED`, `OTEL_PROPAGATORS`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_*_EXPORTER`, `OTEL_EXPORTER_OTLP_*` (protocol, endpoint, headers, timeout, compression, TLS, metrics temporality), `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_*`, `OTEL_BLRP_*`, and `OTEL_METRIC_EXPORT_*`; unsupported exporters, protocols, or propagators raise typed `O11yError` subclasses | full | `o11y_options_t.env_mode` defaults to `O11Y_ENV_PROCESS` (reads only `OTEL_*` variables from POSIX `environ` or macOS `_NSGetEnviron()` at setup without retaining host env) and also accepts `O11Y_ENV_PAIRS`, `O11Y_ENV_ENTRIES`, and `O11Y_ENV_HERMETIC`; honors the same full `OTEL_*` surface as Zig plus `OTEL_PROPAGATORS` (`tracecontext`, `baggage`, `none`; unknown values fail with `O11Y_ERR_UNSUPPORTED_PROPAGATOR`, and `o11y_options_t.propagators` beats it) | full | honors standard `OTEL_*` variables (`OTEL_SDK_DISABLED`, `OTEL_PROPAGATORS`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_{TRACES,METRICS,LOGS}_EXPORTER`, `OTEL_EXPORTER_OTLP_*` including timeouts, certificates/mTLS, and temporality, `OTEL_TRACES_SAMPLER*`, `OTEL_SPAN_{ATTRIBUTE,EVENT,LINK}_COUNT_LIMIT`, `OTEL_METRICS_EXEMPLAR_FILTER`, `OTEL_BSP_{SCHEDULE_DELAY,MAX_QUEUE_SIZE,MAX_EXPORT_BATCH_SIZE}`, `OTEL_BLRP_{SCHEDULE_DELAY,MAX_QUEUE_SIZE,MAX_EXPORT_BATCH_SIZE}`, `OTEL_METRIC_EXPORT_INTERVAL`); `OTEL_{BSP,BLRP,METRIC}_EXPORT_TIMEOUT` and `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` are not supported by upstream 0.33.1 (use `OTEL_EXPORTER_OTLP_*TIMEOUT`), explicit `OTEL_EXPORTER_OTLP_*_COMPRESSION=none` still falls back to ambient compression on upstream trace/log exporters, and `*-bin` gRPC metadata values require valid base64 for tonic; rejects `prometheus` and unknown exporters/protocols/propagators with typed errors; no proprietary `LIBO11Y_*` variables |
-| Hermetic mode independent of OTEL_* | full | `WithoutOTELEnv`: options and library defaults only, un-injected signals disabled, environment resource keys the library resource does not define shadowed with empty values; the experimental `OTEL_GO_X_PER_SERIES_START_TIMESTAMPS` and `OTEL_GO_X_DEPRECATED_RUNTIME_METRICS` switches have no overriding option and still apply | full | `hermetic: true`. Options and library defaults only, and a signal with nothing injected is off. No environment shadowing is needed (see the TypeScript-only rows) | full | `.env = .hermetic` (the default of `Options.env`). Options and library defaults only, un-injected signals disabled, no ambient env ever touched, and no environment shadowing needed | idiom | `env=libo11y.HERMETIC`: options and library defaults only, un-injected signals disabled, no ambient env merged; two upstream SDK reads (`OTEL_SDK_DISABLED` in `LoggerProvider`, `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` in OTLP exporters) have no constructor override (see Python-only rows) | full | `env_mode = O11Y_ENV_HERMETIC`. Options and library defaults only, un-injected signals disabled, no ambient env touched, and no environment shadowing needed | full | `Builder::without_otel_env()`: options and library defaults only, un-injected signals disabled, every SDK knob pinned in code, no `OTEL_*` read and no environment shadowing needed |
+| Hermetic mode independent of OTEL_* | full | `WithoutOTELEnv`: options and library defaults only, un-injected signals disabled, environment resource keys the library resource does not define shadowed with empty values; the experimental `OTEL_GO_X_PER_SERIES_START_TIMESTAMPS` and `OTEL_GO_X_DEPRECATED_RUNTIME_METRICS` switches have no overriding option and still apply | full | `hermetic: true`. Options and library defaults only, and a signal with nothing injected is off. No environment shadowing is needed (see the TypeScript-only rows) | full | `.env = .hermetic` (the default of `Options.env`). Options and library defaults only, un-injected signals disabled, no ambient env ever touched, and no environment shadowing needed | idiom | `env=libo11y.HERMETIC`: options and library defaults only, un-injected signals disabled, no ambient env merged, and providers/propagators isolated from ambient `OTEL_SDK_DISABLED` and `OTEL_PROPAGATORS`; one upstream read (`OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` in OTLP exporters) has no constructor override (see Python-only rows) | full | `env_mode = O11Y_ENV_HERMETIC`. Options and library defaults only, un-injected signals disabled, no ambient env touched, and no environment shadowing needed | full | `Builder::without_otel_env()`: options and library defaults only, un-injected signals disabled, every SDK knob pinned in code, no `OTEL_*` read and no environment shadowing needed |
 | Init canary (sink-verified startup) | full | `o11y.telemetry.configured` event forced through the pipeline in `Setup`; a synchronously-rejecting sink fails Setup; `New` runs no canary | full | `setup` forces `o11y.telemetry.configured` through the pipeline before it installs any global. A sink that rejects it synchronously fails setup with `CANARY_REJECTED`. `createTelemetry` runs no canary | full | `o11y.setup` forces `o11y.telemetry.configured` through the log pipeline before installing globals; a rejecting sink fails `setup` with `error.CanaryRejected`; `o11y.init` runs no canary | full | `setup` forces `o11y.telemetry.configured` through the log pipeline before installing globals; a rejecting sink fails `setup` with `CanaryRejected` and leaves globals intact; `init` runs no canary | full | `o11y_setup` takes the setup guard first, forces `o11y.telemetry.configured` through the log pipeline, and releases the guard on `O11Y_ERR_CANARY_REJECTED`; `o11y_init` runs no canary | full | `Builder::setup` forces `o11y.telemetry.configured` through the log pipeline before installing globals; a rejecting sink fails setup with `Error::StartupCanary`; `Builder::build` runs no canary |
 | Effective-config line | full | startup event with `o11y.config.*` attributes (endpoints without userinfo, query, or fragment) + `SDK.EffectiveConfig()` | full | the canary's `o11y.config.*` attributes, with endpoints sanitized as Go sanitizes them (`conformance/vectors/endpoint-sanitize.json`), and `Telemetry.effectiveConfig()`. The exporter values are the resolved routes, where Go echoes the raw variable | full | startup event with `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) + `Telemetry.effectiveConfig()` | full | startup event with `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) + `Telemetry.effective_config()` | full | startup event with `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) + `o11y_effective_config(sdk)` | full | startup event with `o11y.config.*` attributes (endpoints sanitized per `conformance/vectors/endpoint-sanitize.json`) + `Sdk::effective_config()` |
 | Always-emit mechanism for audit records | full | `o11y.ForceEmit(ctx)` context marker bypassing level gates | full | `forceEmit(ctx?)` from `@libo11y/core` returns a context that bypasses level gates | full | `o11y.forceEmit(ctx)` returns a context value whose log records bypass level gates on every leg | idiom | `libo11y.force_emit()` context manager (`contextvars`) bypasses the libo11y handler's level gate across all legs; records dropped by the originating stdlib logger's own level cannot reach any handler (`Telemetry.event()` is the structural path) | full | `o11y_ctx_with_force_emit(ctx)` returns a context handle whose log records bypass level gates on every leg | full | `libo11y::force_emit_context` / `with_force_emit` marks an OpenTelemetry `Context` so log records bypass level gates on every leg |
@@ -4657,7 +4650,7 @@ OpenTelemetry Python SDK 1.45 shapes a deliberately different form.
 | Capability | Python status | Python form and reason |
 |---|---|---|
 | Private `opentelemetry.sdk._logs` isolation | idiom | OpenTelemetry Python 1.45.x keeps its logs API and SDK under the private `opentelemetry._logs` and `opentelemetry.sdk._logs` namespaces. Every library import is isolated inside `libo11y._internal.logs_bridge` (enforced by `scripts/python-hygiene.sh`), alongside pinned SDK compatibility shims (`_ProxyMeterProvider`, `ProxyLoggerProvider`, `_agnosticcontextmanager`, `_on_ending`, and gRPC transport initialization), and `pyproject.toml` pins `opentelemetry-sdk==1.45.*` |
-| Hermetic mode upstream SDK reads | gap | `env=libo11y.HERMETIC` passes every configurable setting explicitly, but two reads inside `opentelemetry-sdk==1.45.*` have no constructor override: `LoggerProvider` reads `OTEL_SDK_DISABLED` (libo11y detects a disabled logger provider under `HERMETIC` and raises `O11yError` rather than silently dropping logs), and OTLP exporters read `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` (affects only SDK internal self-metrics) |
+| Hermetic mode upstream SDK reads | gap | `env=libo11y.HERMETIC` and explicit `env=` mappings isolate all configurable settings plus `OTEL_SDK_DISABLED` and `OTEL_PROPAGATORS`, leaving one upstream read inside `opentelemetry-sdk==1.45.*` without a constructor override: OTLP exporters read `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` (affects only SDK internal self-metrics) |
 | Batch export timeouts in OTel Python 1.45 | gap | `opentelemetry-sdk==1.45.*` accepts `OTEL_BSP_EXPORT_TIMEOUT` and `OTEL_BLRP_EXPORT_TIMEOUT` on its batch processors but does not enforce them internally, and its `force_flush()` ignores its timeout argument. `libo11y` bounds the caller's wait independently from the transport's `OTEL_EXPORTER_OTLP_*TIMEOUT` |
 | OpenTelemetry SDK log routing | idiom | Log records emitted under the `opentelemetry` logger tree never re-enter the libo11y console, OTLP, or extra-handler pipeline; warnings and errors go to `error_handler` rate limited to 5 at once and then one every 30 seconds, and lower levels are dropped |
 | Daemon-thread shutdown past deadline | idiom | Python cannot cancel a blocked OS thread. `shutdown()`, `ashutdown()`, and `force_flush()` flush all three signals concurrently on daemon threads under one deadline and return `ShutdownReport` promptly on timeout so the interpreter never hangs on exit |
@@ -5048,10 +5041,11 @@ Release milestones for the packages in the table above:
   It returns the same `Rum` handle interface as `@libo11y/rum`, allowing the
   React and Connect adapters to work without modification.
 
-`@libo11y/rum`, its adapters, `@libo11y/sourcemaps`, `@libo11y/rum-replay`,
-and `@libo11y/react-native` are not yet published to npm. Until their initial
-npm publish, install them from the tarballs attached to the `ts/v0.4.0` GitHub
-Release.
+All shipped browser, extension, replay, source-map, and React Native packages
+(`@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
+`@libo11y/rum-connect`, `@libo11y/sourcemaps`, `@libo11y/rum-replay`, and
+`@libo11y/react-native`) are published on npm at `0.4.0` and also attached as
+tarballs to the `ts/v0.4.0` GitHub Release.
 
 ## Data model
 
@@ -7636,7 +7630,7 @@ The script path is the URL's path, so one upload serves every origin and
 unknown app and an app without uploads all answer 401, and each failed
 attempt spends the client's rate limit. Authenticated uploads are not
 rate limited. `@libo11y/sourcemaps` and its `libo11y-sourcemaps` command
-upload a build's maps. That package is not on npm yet.
+upload a build's maps.
 
 Each frame is looked up by the resource's `service.version` and
 `o11y.rum.app.update_id` (a record's own update ID wins). A resolved frame
@@ -8079,13 +8073,18 @@ requires.
 
 Java 21+ implementation of the libo11y telemetry contract ([docs/DESIGN.md](../docs/DESIGN.md)) built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer Tracing 1.8.0, and Spring Boot 4.2.0 (spec 1.3.0).
 
+This README describes the code on `main`, which has changes that are not
+released yet. [CHANGELOG.md](CHANGELOG.md) lists them under `Unreleased`.
+The README for the latest release is at the
+[`java/v0.1.0` tag](https://github.com/jamesainslie/libo11y/blob/java/v0.1.0/java/README.md).
+
 ## Modules (`groupId: ing.o11y`)
 
 | Artifact | Purpose |
 |---|---|
 | `libo11y-bom` | Bill of Materials aligning all `libo11y-*` modules |
-| `libo11y-spec` | Generated spec constants, enums, validation tables, and strict `yaml.v3`-compatible application registry validator |
-| `libo11y` | Core Java 21+ SDK (`O11y.setup` / `O11y.init`, `Telemetry`, `ShutdownReport`, `O11yException`, `SensitivityPolicy`, `Redact`, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `Signals`, SLF4J/Logback bridge, `O11yDataSource`, `O11yHttpClient`) |
+| `libo11y-spec` | Generated spec constants, closed Java enums, typed attribute keys, validation tables, and strict `yaml.v3`-compatible application registry validator |
+| `libo11y` | Core Java 21+ SDK (`O11y.setup` / `O11y.init`, `Telemetry`, `ShutdownReport`, `O11yException`, `SensitivityClassifier`, `Redact`, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `Signals`, SLF4J/Logback bridge, `O11yDataSource`, `O11yHttpClient`) |
 | `libo11y-micrometer` | Single-pipeline Micrometer `O11yMeterRegistry` (with `SensitivityMeterFilter` and trace-based exemplars), `O11yMicrometerTracing`, and `O11yObservationHandler` |
 | `libo11y-spring-boot-starter` | Spring Boot 4 auto-configuration (`@ConfigurationProperties("libo11y")` with configuration metadata, `SmartLifecycle` graceful shutdown, `O11yFailureAnalyzer`, MVC `O11yServletFilter`, `O11yRestClientInterceptor` for `RestClient` and `RestTemplate`, `DataSource` instrumentation that keeps the bean type and never connects at startup) |
 | `libo11y-test` | Hermetic `O11yRecorder`, JUnit 5 `O11yExtension`, `assertConforms` / `assertCorrelated` / `assertTriangle`, and the in-process `OtlpHttpReceiver`, which decodes OTLP/HTTP protobuf into the `opentelemetry-proto` types |
@@ -8123,6 +8122,24 @@ the dependencies:
 ```
 
 The artifacts are on Maven Central, so no repository needs declaring.
+
+Every jar declares an `Automatic-Module-Name` in its manifest:
+
+| Artifact | Module name |
+|---|---|
+| `libo11y-spec` | `ing.o11y.libo11y.spec` |
+| `libo11y` | `ing.o11y.libo11y` |
+| `libo11y-micrometer` | `ing.o11y.libo11y.micrometer` |
+| `libo11y-spring-boot-starter` | `ing.o11y.libo11y.spring` |
+| `libo11y-test` | `ing.o11y.libo11y.test` |
+| `libo11y-cli` | `ing.o11y.libo11y.cli` |
+
+The public API carries JSpecify nullness annotations. Every package is
+`@NullMarked`, and a parameter, return value or field that can be null is
+`@Nullable`. Each jar depends on `org.jspecify:jspecify` 1.0.1. The parent
+POM imports the OpenTelemetry 1.68.0, Micrometer 1.18.0 and Micrometer
+Tracing 1.8.0 BOMs ahead of Spring Boot's, so the modules are built against
+those versions.
 
 ### Installing from a GitHub Release
 
@@ -8311,6 +8328,39 @@ try (Telemetry telemetry = O11y.setup(O11yOptions.builder()
 }
 ```
 
+## Typed spec API
+
+`libo11y-spec` generates `Spec` from the registry. Each attribute key in
+`Spec.Attributes` is a `Spec.Key<T>`, where `T` is the key's registry type:
+`String`, `Long`, `Double`, `Boolean`, or the enum of a closed value set. A
+template key such as `Spec.Attributes.LABEL` (`o11y.label`) is a
+`Spec.TemplateKey<T>`, and `of(suffix)` builds the typed key for
+`<prefix>.<suffix>`. `getKey()` returns the attribute name as a `String`.
+
+Each closed value set, such as `Spec.Outcome`, is a Java enum. `value()` and
+`toString()` return the wire string. `fromValue(String)` returns an
+`Optional` that is empty for null or an unlisted value, and `isValid(String)`
+and `WIRE_VALUES` check untrusted input. `Spec.DeploymentEnvironment` stays
+an open set of `String` constants, because an application can register more
+environments. `REGISTERED` and `isRegistered(String)` cover the ones the
+spec lists.
+
+`O11yRecord.set(Spec.Key<T>, T)` checks the value against the key's type at
+compile time and stores an enum as its wire string. `add(Spec.Key<Long>,
+long)` and `max(Spec.Key<Double>, double)` accept only a key of that type,
+and `setOutcome` takes a `Spec.Outcome`:
+
+```java
+O11yRecord.current()
+        .set(Spec.Attributes.DURATION, 0.25)
+        .set(Spec.Attributes.LABEL.of("region"), "emea")
+        .setOutcome(Spec.Outcome.FAILURE);
+```
+
+`set(Spec.Attributes.DURATION, "slow")` and `setOutcome("failure")` do not
+compile. The `String` forms of `set`, `add` and `max` still take any key,
+such as one from an application registry.
+
 ## Setup and shutdown
 
 - `O11y.setup` builds a `Telemetry` handle, runs the `o11y.telemetry.configured`
@@ -8399,6 +8449,16 @@ reads none of these variables. Only options and library defaults apply, and a
 signal with nothing injected exports nothing. `env(Map)` reads the given map
 instead of the process environment. `-Dotel.*` system properties are not read.
 
+## Container ID
+
+The resource carries `container.id` when libo11y finds one, following the
+OpenTelemetry Java container detectors. On cgroup v1 it reads the ID from
+`/proc/self/cgroup`. On cgroup v2, where that file names no container, it
+reads `/proc/self/mountinfo` and takes a CRI-O scope, then a containerd
+cgroup, then the ID in a mount root under a `containers` directory, as
+Docker writes. Only a 64-digit lowercase hex ID is accepted, so a host that
+is not a container gets no `container.id`.
+
 ## Sensitivity and redaction
 
 The registry classifies every attribute key. libo11y applies that
@@ -8418,11 +8478,24 @@ classification to spans, metrics and logs before anything is exported.
   global provider applies the policy to data points and exemplars.
   `O11yOptions.Builder.addView` registers a view, and the policy still applies
   to the stream the view produces.
+- `Telemetry.policy()` returns the handle's `SensitivityClassifier`, which
+  answers `sensitivityOf(key)` and `isMetricDisallowed(key)`.
+  `SensitivityMeterFilter` takes one to strip Micrometer tags.
 - `Redact.Secret`, `Redact.Masked` and `@Redact.O11yRedact` protect a value
   when it is captured. A protected value renders as `REDACTED`, as a run of
   `X` of the same length, or as nothing. A record's generated `toString()`
   still prints raw component values. Keep such a value in `Secret` or
   `Masked`, or log the record through the structured logger, which scrubs it.
+- `Redact.scrub` renders a `Throwable` as its `toString()`, masked under a
+  mask, when nothing reachable from it could carry protection. That covers
+  its fields, its cause chain and its suppressed errors. Otherwise it renders
+  `REDACTED`, because the exception's message may fold a protected value into
+  its text.
+- Application registries add classifications for an application's own keys.
+  `O11yOptions.Builder.addAppRegistryFile` reads a file,
+  `addAppRegistryYaml` takes the text, and `addAppRegistryBytes` takes the
+  raw bytes, such as a classpath resource. Bytes are decoded as a registry
+  file is, so invalid UTF-8 fails setup with `INVALID_APP_REGISTRY`.
 
 ## Logging
 
@@ -8437,6 +8510,10 @@ classification to spans, metrics and logs before anything is exported.
   installation to close restores them. Message arguments are scrubbed before
   the message is formatted. An ERROR record with a throwable carries
   `error.type` and `exception.stacktrace`.
+- Events from the `io.opentelemetry` logger namespace, the SDK's own
+  diagnostics, reach the console and the extra sinks but stay off the OTLP
+  log leg. An export failure the SDK logs would otherwise be queued for
+  export again on each failed export.
 - `O11yRecord.current()` never returns null. Outside a request it returns a
   record that ignores writes. `O11yRecord.fromContext(context)` returns null
   when no record is active.
@@ -8501,7 +8578,9 @@ record. The code that started the record sets those.
 
 `Detached.capture` stores the current trace context and baggage in a carrier
 for work that runs later, such as a queued job. `Detached.startLinked` starts
-a new root span linked to the captured one and restores the baggage.
+a new root span linked to the captured one and restores the baggage. Unless
+the caller passes a `Tracer`, the span uses the `libo11y` instrumentation
+scope, as the structured logger does.
 `Carrier.marshal()` writes the same text format as the Go implementation, so
 one language can capture a carrier and another can resume from it.
 `Carrier.unmarshal` rejects a malformed carrier with an `O11yException` whose
@@ -8585,7 +8664,7 @@ try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
 }
 ```
 
-## Not in this release
+## Not implemented
 
 - No gRPC or Connect RPC instrumentation.
 - No Spring WebFlux instrumentation. The HTTP server instrumentation covers
@@ -8596,12 +8675,26 @@ try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
 ## Building locally
 
 ```sh
-make java-check          # compile with lint warnings as errors, and run every suite
+make java-check          # check formatting, compile with every gate, and run every suite
+make java-format         # rewrite the sources in the enforced format
 make java-release-check  # build the release artifacts and run a consumer against them
 ```
 
-Both need JDK 21 and Maven 3.9. [docs/CONVENTIONS.md](../docs/CONVENTIONS.md)
-describes the toolchain and the release steps.
+`make java-check` compiles with lint warnings as errors and runs Error Prone,
+NullAway on main code, the Maven Enforcer rules and a Spotless format check
+before the test suites. `make java-format` fixes what the format check
+reports.
+
+To build one module, include the modules it depends on with `-am`, as in
+`mvn -pl libo11y-cli -am test` from `java/`. Without `-am`, a libo11y module
+it depends on can resolve to a published jar in the local Maven repository,
+and the enforcer fails the build when that happens.
+`java/mvnw` downloads and runs the pinned Maven, 3.10.2, after checking its
+SHA-256.
+
+The builds need JDK 21 and Maven 3.9 or later.
+[docs/CONVENTIONS.md](../docs/CONVENTIONS.md) describes the toolchain and the
+release steps.
 
 ---
 
@@ -8915,9 +9008,7 @@ Output format, streams, and exit codes (0 valid, 1 violations, 2 parse or usage 
 - **Policy scope (shared with Go, TypeScript, and Zig):** Key-based classification does not inspect log message bodies, span names, span status descriptions, span event names, instrumentation scope attributes, map-valued members on spans/metrics, attributes read at `on_start`, or baggage. Use `libo11y.redact` (`Secret`, `Masked`, `@redacted`) for capture-time protection of sensitive values under unclassified keys.
 - **Shutdown threads past deadline:** Python cannot cancel a blocked OS thread. If a signal exporter misses the `shutdown_timeout` (default 5 seconds), `shutdown()` returns promptly with a timeout error in `ShutdownReport` while the flush continues on a daemon thread (the interpreter exits without waiting for it). A concurrent caller may return its own timeout while the leader finishes.
 - **Batch export timeouts in OTel Python 1.45:** `opentelemetry-sdk==1.45.*` accepts `OTEL_BSP_EXPORT_TIMEOUT` and `OTEL_BLRP_EXPORT_TIMEOUT` on its batch processors but does not enforce them internally, and its `force_flush()` ignores the timeout argument. `libo11y` bounds the caller's wait independently from the underlying transport's `OTEL_EXPORTER_OTLP_*TIMEOUT`.
-- **Hermetic mode upstream SDK reads:** Passing `env=libo11y.HERMETIC` passes every configurable setting explicitly so ambient `OTEL_*` variables cannot leak into tests. Two reads inside `opentelemetry-sdk==1.45.*` cannot be overridden via arguments:
-  1. `LoggerProvider` reads `OTEL_SDK_DISABLED`; a hermetic SDK detects if `OTEL_SDK_DISABLED=true` disabled its logger provider and raises `O11yError` rather than silently dropping logs.
-  2. OTLP exporters read `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED`, which only adds SDK self-metrics and changes no application telemetry.
+- **Hermetic mode upstream SDK reads:** Passing `env=libo11y.HERMETIC` (or an explicit `env=` mapping) passes every configurable setting explicitly and aligns the upstream `TracerProvider`, `MeterProvider`, and `LoggerProvider` disabled flags with the resolved `env` mapping so ambient `OTEL_SDK_DISABLED` and `OTEL_PROPAGATORS` cannot break import or telemetry recording. One remaining read inside `opentelemetry-sdk==1.45.*` has no constructor override: OTLP exporters read `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED`, which only adds SDK self-metrics and changes no application telemetry.
 - **Private logs SDK:** `opentelemetry._logs` and `opentelemetry.sdk._logs` are private in OTel Python 1.45.x. Every library import is isolated inside `libo11y._internal.logs_bridge` (enforced by `scripts/python-hygiene.sh`), and `opentelemetry-sdk` is pinned to `==1.45.*`.
 
 ---
@@ -9260,10 +9351,9 @@ each release.
 `@libo11y/rum-connect` and `@libo11y/sourcemaps` first ship in
 `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native` first ship
 in `ts/v0.4.0`. `@libo11y/react-native` is a preview: its API can change
-in a minor release. These seven packages are not on npm yet. Until their
-first npm publish, they install from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs.
+in a minor release. All thirteen shipped packages are published on npm at
+`0.4.0` (and attached as tarballs to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native` is in development and has not shipped yet.
 It first ships in the next TypeScript release.
 Every package implements spec 1.3.0.
@@ -9293,9 +9383,9 @@ platform instead:
 ```sh
 npm install @libo11y/web      # pages
 npm install @libo11y/webext   # Manifest V3 service workers, content scripts and extension pages
-npm install @libo11y/rum      # RUM over @libo11y/web (release tarball until it reaches npm)
-npm install @libo11y/rum-react @libo11y/rum-tanstack-router @libo11y/rum-connect   # RUM adapters (release tarballs until they reach npm)
-npm install @libo11y/rum-replay   # session replay for RUM (release tarball until it reaches npm)
+npm install @libo11y/rum      # RUM over @libo11y/web
+npm install @libo11y/rum-react @libo11y/rum-tanstack-router @libo11y/rum-connect   # RUM adapters
+npm install @libo11y/rum-replay   # session replay for RUM
 ```
 
 The [web README](packages/web/README.md) and the
@@ -9877,7 +9967,7 @@ Set `LIBO11Y_MCP_BINARY=/path/to/libo11y-mcp` to override the resolved binary pa
 
 ## Release cadence
 
-`@libo11y/mcp` and its platform packages version independently of the lockstep `@libo11y/*` TypeScript libraries. They release together with `go/o11ymcp` from `go/o11ymcp/vX.Y.Z` tags. Until their first npm publish, install from the tarballs attached to the `go/o11ymcp/v0.1.0` GitHub Release, or install directly with Go:
+`@libo11y/mcp` and its platform packages version independently of the lockstep `@libo11y/*` TypeScript libraries. They release together with `go/o11ymcp` from `go/o11ymcp/vX.Y.Z` tags, with tarballs also attached to each GitHub Release. You can also install directly with Go:
 
 ```sh
 go install github.com/jamesainslie/libo11y/go/o11ymcp/cmd/libo11y-mcp@v0.1.0
@@ -9945,16 +10035,14 @@ imports none of them. Tested on Expo SDK 58 only.
 
 ## Status
 
-A preview. The package first ships in `ts/v0.4.0`, and its API can change
-in a minor release until the RUM package for React Native,
-`@libo11y/rum-react-native`, ships on top of it. It is not on npm yet.
-Until its first npm publish, install it from the tarball attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URL:
+A preview. The package first ships in `ts/v0.4.0`, is published on npm at
+`0.4.0` (and attached as a tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)),
+and its API can change in a minor release until the RUM package for React
+Native, `@libo11y/rum-react-native`, ships on top of it:
 
 ```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-react-native-0.4.0.tgz
+npm install @libo11y/react-native
 ```
 
 ---
@@ -9980,17 +10068,10 @@ and 2.x transports.
 
 ## Status
 
-The package first ships in `ts/v0.3.0`, and it releases with
-`@libo11y/rum` at the same version. Neither is on npm yet. Until their
-first npm publish, install both from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-connect-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
+the same version, and is published on npm at `0.4.0` (also attached as a
+tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 
@@ -10154,7 +10235,7 @@ not that tap's child.
 
 ## Status
 
-In development. The package is not released and not on npm. It first
+In development. The package has no installable release yet and first
 ships in the next TypeScript release, after `ts/v0.4.0`. Errors, taps
 and the Expo Router adapter come in later steps.
 
@@ -10178,17 +10259,10 @@ It needs React 18.3 or 19 as a peer dependency.
 
 ## Status
 
-The package first ships in `ts/v0.3.0`, and it releases with
-`@libo11y/rum` at the same version. Neither is on npm yet. Until their
-first npm publish, install both from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-react-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
+the same version, and is published on npm at `0.4.0` (also attached as a
+tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 
@@ -10275,19 +10349,16 @@ pinned exactly) and passes every event through libo11y's own scrubber
 before anything is buffered. Text is masked by default, and input values
 are never recorded.
 
+```sh
+npm install @libo11y/rum @libo11y/rum-replay
+```
+
 ## Status
 
-The package first ships in `ts/v0.4.0`, and it releases with
-`@libo11y/rum` at the same version. Neither is on npm yet. Until their
-first npm publish, install both from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-replay-0.4.0.tgz
-```
+The package first ships in `ts/v0.4.0`, releases with `@libo11y/rum` at
+the same version, and is published on npm at `0.4.0` (also attached as a
+tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 The RUM gateway stores what it uploads from `go/o11yrum/v0.2.0` on, once
 an app enables replay; see
@@ -10506,17 +10577,10 @@ Its tests run against `@tanstack/router-core` 1.171 and
 
 ## Status
 
-The package first ships in `ts/v0.3.0`, and it releases with
-`@libo11y/rum` at the same version. Neither is on npm yet. Until their
-first npm publish, install both from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-tanstack-router-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
+the same version, and is published on npm at `0.4.0` (also attached as a
+tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 
@@ -10599,15 +10663,9 @@ npm install @libo11y/rum
 
 ## Status
 
-The package first ships in `ts/v0.3.0`. It is not on npm yet. Until its
-first npm publish, install it from the tarball attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URL:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
+(also attached as a tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 The package has the core (sessions, consent, sampling, the retention
 buffer and view summaries), the `views()`, `actions()`, `errors()`,
@@ -11455,15 +11513,9 @@ fingerprint. It runs on Bun 1.3.13 and Node 24.
 npm install --save-dev @libo11y/sourcemaps
 ```
 
-The package first ships in `ts/v0.3.0`. It is not on npm yet. Until its
-first npm publish, install it from the tarball attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URL:
-
-```sh
-npm install --save-dev \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-sourcemaps-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
+(also attached as a tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 The gateway stores each map under the app's `service.name`, the release's
 `service.version`, the over-the-air update ID when there is one, and the

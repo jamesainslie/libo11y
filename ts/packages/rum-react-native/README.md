@@ -108,6 +108,6 @@ not that tap's child.
 
 ## Status
 
-In development. The package is not released and not on npm. It first
+In development. The package has no installable release yet and first
 ships in the next TypeScript release, after `ts/v0.4.0`. Errors, taps
 and the Expo Router adapter come in later steps.
