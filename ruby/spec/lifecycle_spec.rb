@@ -1028,6 +1028,100 @@ RSpec.describe "Telemetry lifecycle" do
       expect([r_third.shutdowns, r_first.shutdowns]).to eq([1, 1])
     end
 
+    it "preserves distinct scoped instruments, post-super store retries, custom collect args, partial sanitization, and injected periodic failures" do
+      require "bigdecimal"
+      handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false
+      )
+      begin
+        # Same meter name/version with distinct scope attributes stay separate on late registration.
+        c_scope_a = handle.meter("svc", version: "1.0", attributes: { "scope.id" => "a" }).create_counter("hits")
+        c_scope_b = handle.meter("svc", version: "1.0", attributes: { "scope.id" => "b" }).create_counter("hits")
+        expect(handle.meter("norm")).to equal(handle.meter("norm", version: "", attributes: {}))
+
+        # Custom reader whose collect takes keyword arguments still accepts them after registration.
+        kw_reader = Class.new(OpenTelemetry::SDK::Metrics::Export::MetricReader) do
+          def collect(limit: nil)
+            items = super()
+            limit ? items.first(limit) : items
+          end
+        end.new
+        handle.meter_provider.add_metric_reader(kw_reader)
+
+        c_scope_a.add(10)
+        c_scope_b.add(20)
+        expect(kw_reader.collect.select { |m| m.name == "hits" }.size).to eq(2)
+        expect(kw_reader.collect(limit: 1).size).to eq(1)
+
+        # Store that calls super and then raises once does not duplicate streams on retry,
+        # and already sanitizes BigDecimal measurements while partial.
+        post_super_store = Class.new(OpenTelemetry::SDK::Metrics::State::MetricStore) do
+          def initialize
+            super
+            @calls = 0
+            @failed = false
+          end
+
+          def add_metric_stream(stream)
+            super
+            @calls += 1
+            return unless @calls == 2 && !@failed
+
+            @failed = true
+            raise "after super boom"
+          end
+        end.new
+        partial_reader = Class.new do
+          attr_reader :metric_store
+
+          def initialize(store) = @metric_store = store
+          def collect = @metric_store.collect
+          def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end.new(post_super_store)
+
+        expect { handle.meter_provider.add_metric_reader(partial_reader) }.to raise_error(RuntimeError, "after super boom")
+        c_scope_a.add(BigDecimal("1.5"))
+        partial_hits = partial_reader.collect.select { |m| m.name == "hits" }
+        expect(partial_hits.flat_map(&:data_points).map(&:value)).to all(be_a(Float))
+
+        expect { handle.meter_provider.add_metric_reader(partial_reader) }.not_to raise_error
+        c_scope_a.add(1)
+        c_scope_b.add(2)
+        expect(partial_reader.collect.select { |m| m.name == "hits" }.size).to eq(2)
+      ensure
+        handle.shutdown
+      end
+
+      failing_exporter = Class.new do
+        def export(_metrics, timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          OpenTelemetry::SDK::Metrics::Export::FAILURE
+        end
+
+        def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new
+      periodic = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(
+        exporter: failing_exporter, export_interval_millis: 60_000
+      )
+      periodic_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: periodic
+      )
+      periodic_handle.meter("m").create_counter("c_fail").add(1)
+      expect(periodic_handle.force_flush(timeout: 5)).to be(false)
+      periodic_handle.meter("m").create_counter("c_fail").add(1)
+      report = periodic_handle.shutdown(timeout: 5)
+      expect(report.ok?).to be(false)
+      expect(report.metrics_error).to be_a(Libo11y::ExporterError)
+    end
+
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
       mp = OpenTelemetry::SDK::Metrics::MeterProvider
       expect(mp.const_defined?(:READER_OWNERS, false)).to be(true)

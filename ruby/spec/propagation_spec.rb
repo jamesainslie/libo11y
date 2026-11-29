@@ -440,9 +440,11 @@ RSpec.describe "Propagation beyond a request" do
       empty_prop_filtered = Libo11y::Detached::Carrier.new(traceparent, "", "k=v;;p,=bad")
       expect(Libo11y::Detached::Carrier.unmarshal_text(empty_prop_filtered.marshal_text).baggage).to eq("k=v;;p")
 
-      ws_prop = Libo11y::Detached::Carrier.new(traceparent, "", "a=1; ,k=v;\t,c=3; ;p,b=2")
-      expect(Libo11y::Detached::Carrier.unmarshal_text(ws_prop.marshal_text).baggage).to eq("b=2")
-      expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(ws_prop))).to eq("b" => "2")
+      ws_prop = Libo11y::Detached::Carrier.new(traceparent, "", "a=1; ,k=v;\t,c=3; ;p,b=2; p = 1 ")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(ws_prop.marshal_text).baggage).to eq("b=2; p = 1 ")
+      restored_ws = Libo11y::Detached.restore_baggage(ws_prop)
+      expect(OpenTelemetry::Baggage.values(context: restored_ws)).to eq("b" => "2")
+      expect(OpenTelemetry::Baggage.raw_entries(context: restored_ws)["b"].metadata).to eq("p=1")
     end
 
     it "does not fail a request, an outbound call or the handle's own inject and extract" do

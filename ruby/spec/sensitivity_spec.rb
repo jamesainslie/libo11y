@@ -839,52 +839,87 @@ RSpec.describe "Sensitivity classification on every signal" do
       end
     end
 
-    it "allows in-place edits in attr_replacer while re-capturing injected Secrets and isolating replacer errors" do
+    it "allows in-place edits in attr_replacer while re-capturing injected Secrets, bounding deep mutations, and isolating replacer errors" do
       seen_child = nil
+      deep = { "leaf" => "ok" }
+      15_000.times { deep = { "n" => deep } }
+      dag = { "leaf" => "ok" }
+      22.times { dag = { "l" => dag, "r" => dag } }
+
       replacer = lambda do |_groups, key, value|
         if key == "req" && value.is_a?(Hash)
           value.delete("token")
-          value["child"]["injected"] = Libo11y::Redact::Secret.new("pw") if value["child"].is_a?(Hash)
+          if value["child"].is_a?(Hash)
+            value["child"]["injected"] = Libo11y::Redact::Secret.new("pw")
+            value["child"]["deep"] = deep
+            value["child"]["dag"] = dag
+          end
         elsif key == "child" && value.is_a?(Hash)
           seen_child = value.dup
-        elsif key == "boom"
-          raise "replacer error"
+        elsif key == "http.request.header.authorization"
+          Integer(value)
+        elsif key == "malformed"
+          return "not-a-pair"
         end
         [key, value]
       end
 
       errors = []
       previous = OpenTelemetry.error_handler
-      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << [exception, message] }
       begin
         Libo11y::Testing.start_recorder(attr_replacer: replacer) do |rec|
           req = { "token" => "abc", "path" => "/x", "child" => { "ok" => "1" } }
-          rec.telemetry.logger.info("edit", { "req" => req, "boom" => 1, "keep" => "yes" })
+          rec.telemetry.logger.info(
+            "edit",
+            {
+              "req" => req,
+              "http.request.header.authorization" => "Bearer dummy-secret",
+              "malformed" => "x",
+              "keep" => "yes"
+            }
+          )
 
-          expect(seen_child).to eq("ok" => "1", "injected" => "REDACTED")
-          expect(rec.logs.last.attributes).to eq("req.path" => "/x", "req.child.ok" => "1", "req.child.injected" => "REDACTED", "keep" => "yes")
-          expect(errors).to include("replacer error")
+          expect(seen_child["ok"]).to eq("1")
+          expect(seen_child["injected"]).to eq("REDACTED")
+          expect(rec.logs.last.attributes).to include("req.path" => "/x", "req.child.ok" => "1", "req.child.injected" => "REDACTED", "keep" => "yes")
+          expect(rec.logs.last.attributes).not_to include("http.request.header.authorization", "malformed")
+          expect(errors.map(&:first)).to all(be_nil)
+          expect(errors.map(&:last)).to include(
+            "libo11y: attr_replacer raised ArgumentError",
+            "libo11y: attr_replacer returned String, expected [key, value] or nil"
+          )
+          expect(errors.to_s).not_to include("Bearer dummy-secret")
         end
       ensure
         OpenTelemetry.error_handler = previous
       end
     end
 
-    it "keeps distinct nested mixed-type metric arrays separate and avoids reallocating clean metric attribute hashes" do
+    it "snapshots mutable metric attributes, keeps mixed-type arrays distinct, and avoids clean-path allocations" do
       Libo11y::Testing.start_recorder do |rec|
         counter = rec.telemetry.meter("m").create_counter("c_nested")
-        counter.add(1, attributes: { "meta" => [1, "x"] })
-        counter.add(2, attributes: { "meta" => %w[1 x] })
+        reused_arr = ["x"]
+        reused_str = +"a"
+        counter.add(1, attributes: { "meta" => [1, "x"], "arr" => reused_arr, "str" => reused_str })
+        reused_arr[0] = "y"
+        reused_str.replace("b")
+        counter.add(2, attributes: { "meta" => %w[1 x], "arr" => ["y"], "str" => "b" })
 
         metric = rec.metrics.find { |m| m.name == "c_nested" }
-        expect(metric.data_points.map { |dp| [dp.attributes["meta"], dp.value] }).to contain_exactly(
-          [[1, "x"], 1],
-          [%w[1 x], 2]
+        expect(metric.data_points.map { |dp| [dp.attributes["meta"], dp.attributes["arr"], dp.attributes["str"], dp.value] }).to contain_exactly(
+          [[1, "x"], ["x"], "a", 1],
+          [%w[1 x], ["y"], "b", 2]
         )
       end
 
       clean = { "a" => [1, "x"] }
       expect(Libo11y::Internal::SensitivityPolicy.otel_safe_flat_value(clean)).to equal(clean)
+      10.times { Libo11y::Internal::SensitivityPolicy.otel_safe_flat_value(clean) }
+      before = GC.stat(:total_allocated_objects)
+      1000.times { Libo11y::Internal::SensitivityPolicy.otel_safe_flat_value(clean) }
+      after = GC.stat(:total_allocated_objects)
+      expect(after - before).to be < 50
     end
   end
 end

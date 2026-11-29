@@ -724,6 +724,7 @@ RSpec.describe "What reaches the wire and the SDK" do
           runtime_metrics: false,
           log_processors: [batch_sub],
           metric_reader: injected_reader,
+          histogram_buckets: { "h_bd" => [BigDecimal("0.5"), Rational(3, 2)] },
           env: { "OTEL_TRACES_EXPORTER" => "none" }
         )
         begin

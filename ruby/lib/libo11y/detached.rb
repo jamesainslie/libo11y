@@ -287,7 +287,12 @@ module Libo11y
       def normalize_metadata(raw_meta)
         return nil if raw_meta.nil? || raw_meta.empty?
 
-        cleaned = raw_meta.split(";", -1).reject(&:empty?).join(";")
+        cleaned = raw_meta.split(";", -1).filter_map do |segment|
+          next if segment.empty?
+
+          key, value = trim_ows(segment).split("=", 2)
+          value.nil? ? trim_ows(key) : "#{trim_ows(key)}=#{trim_ows(value)}"
+        end.join(";")
         cleaned.empty? ? nil : cleaned
       end
 

@@ -681,6 +681,9 @@ module Libo11y
           @inner.add_metric_stream(stream)
           @lock.synchronize { @attached[key] = true }
           nil
+        rescue StandardError
+          @lock.synchronize { @attached[key] = true } if stream_accepted?(@inner, stream)
+          raise
         end
 
         def method_missing(name, ...)
@@ -693,7 +696,24 @@ module Libo11y
 
         def self.key_for(stream)
           scope = stream.instrumentation_scope
-          [scope&.name.to_s, scope&.version.to_s, stream.name.to_s, stream.instrument_kind, stream.unit.to_s, stream.description.to_s]
+          [
+            scope&.name.to_s,
+            scope&.version.to_s,
+            scope&.attributes || {},
+            stream.name.to_s,
+            stream.instrument_kind,
+            stream.unit.to_s,
+            stream.description.to_s
+          ]
+        end
+
+        private
+
+        def stream_accepted?(store, stream)
+          return false unless store.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
+
+          streams = store.instance_variable_get(:@metric_streams)
+          streams.is_a?(Array) && streams.any? { |existing| existing.equal?(stream) }
         end
       end
 
@@ -701,8 +721,54 @@ module Libo11y
       # collected by both built-in and user-injected readers sanitizes
       # overflowing integers, BigDecimal, and Rational values before export.
       module SanitizedCollect
-        def collect
+        def collect(...)
           Sanitize.sanitize_metrics(super)
+        end
+      end
+
+      # Prepended onto PeriodicMetricReader instances registered with libo11y
+      # so rejected or timed-out exports on user-injected readers propagate to
+      # Telemetry#force_flush and Telemetry#shutdown.
+      module ObservedPeriodicReader
+        FLUSH_RESULT_KEY = :libo11y_periodic_export_result
+
+        def force_flush(timeout: nil)
+          prev = Thread.current[FLUSH_RESULT_KEY]
+          slot = []
+          Thread.current[FLUSH_RESULT_KEY] = slot
+          begin
+            status = super
+            return status unless status == OpenTelemetry::SDK::Metrics::Export::SUCCESS
+
+            slot.find { |code| !code.nil? && code != OpenTelemetry::SDK::Metrics::Export::SUCCESS } || status
+          ensure
+            Thread.current[FLUSH_RESULT_KEY] = prev
+          end
+        end
+
+        private
+
+        def export(timeout: nil)
+          result = super
+          Thread.current[FLUSH_RESULT_KEY]&.push(result)
+          record_observed_export_result(result)
+          result
+        rescue StandardError => e
+          @libo11y_export_failures&.record(e) unless @exporter.is_a?(ObservedExporter)
+          raise
+        end
+
+        def record_observed_export_result(result)
+          failures = @libo11y_export_failures
+          return if failures.nil? || @exporter.is_a?(ObservedExporter)
+          return if result.nil? || result == OpenTelemetry::SDK::Metrics::Export::SUCCESS
+
+          error = if result == OpenTelemetry::SDK::Metrics::Export::TIMEOUT
+                    Timeout::Error.new("the metrics export timed out")
+                  else
+                    ExporterError.new("the metrics export failed")
+                  end
+          failures.record(error)
         end
       end
 
@@ -952,17 +1018,28 @@ module Libo11y
           @closed = false
         end
 
+        EMPTY_SCOPE_ATTRIBUTES = {}.freeze
+        private_constant :EMPTY_SCOPE_ATTRIBUTES
+
         def meter(name, version: nil, attributes: nil)
           safe_name = Bridges.scrub_utf8(name)
-          safe_version = Bridges.scrub_utf8(version)
+          safe_version = Bridges.scrub_utf8(version) || ""
           safe_attributes = Bridges.scrub_otel_value(attributes, homogeneous_arrays: true)
-          key = [safe_name, safe_version, safe_attributes]
+          norm_attributes = if safe_attributes.nil?
+                              EMPTY_SCOPE_ATTRIBUTES
+                            elsif safe_attributes.frozen?
+                              safe_attributes
+                            else
+                              safe_attributes.dup.freeze
+                            end
+          key = [safe_name, safe_version, norm_attributes]
           @mutex.synchronize do
             @meters[key] ||= PolicyMeter.new(
-              @inner.meter(safe_name, version: safe_version, attributes: safe_attributes),
+              @inner.meter(safe_name, version: safe_version, attributes: norm_attributes),
               @policy,
               scope_name: safe_name,
-              scope_version: safe_version
+              scope_version: safe_version,
+              scope_attributes: norm_attributes
             )
           end
         end
@@ -971,8 +1048,8 @@ module Libo11y
         # o11y.schema.violations) so a retried late reader attaches to it too.
         #
         # @api private
-        def track_internal_instrument(instrument, scope_name:, scope_version:, name:, unit:, description:)
-          key = [scope_name.to_s, scope_version.to_s, name.to_s, instrument.instrument_kind, unit.to_s, description.to_s]
+        def track_internal_instrument(instrument, scope_name:, scope_version:, name:, unit:, description:, scope_attributes: EMPTY_SCOPE_ATTRIBUTES)
+          key = [scope_name.to_s, scope_version.to_s, scope_attributes, name.to_s, instrument.instrument_kind, unit.to_s, description.to_s]
           @mutex.synchronize { @internal_instruments << [key, instrument] }
         end
 
@@ -1007,6 +1084,8 @@ module Libo11y
         def register_new_reader(raw)
           isolated = Ownership.reader_for_provider(raw, @failures)
           Ownership.claim_reader(raw, self, part_owner: @owner, sdk_provider: @inner)
+          ensure_sanitized_collect(raw)
+          ensure_observed_periodic_reader(raw)
           isolated.start_tracking_streams!
           begin
             @inner.add_metric_reader(isolated)
@@ -1015,12 +1094,12 @@ module Libo11y
               @partial_readers[raw] = isolated
             else
               isolated.stop_tracking_streams!
+              clear_observed_periodic_reader(raw)
               Ownership.release_reader(raw, self, sdk_provider: @inner)
             end
             raise
           end
           isolated.stop_tracking_streams!
-          ensure_sanitized_collect(raw)
           @readers[raw] = true
         end
 
@@ -1028,6 +1107,19 @@ module Libo11y
           return unless raw.respond_to?(:collect) && !raw.frozen? && !raw.is_a?(SanitizedCollect)
 
           raw.singleton_class.prepend(SanitizedCollect)
+        end
+
+        def ensure_observed_periodic_reader(raw)
+          return unless raw.is_a?(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) && !raw.frozen?
+
+          raw.instance_variable_set(:@libo11y_export_failures, @failures)
+          raw.singleton_class.prepend(ObservedPeriodicReader) unless raw.is_a?(ObservedPeriodicReader)
+        end
+
+        def clear_observed_periodic_reader(raw)
+          return unless raw.is_a?(ObservedPeriodicReader) && !raw.frozen?
+
+          raw.instance_variable_set(:@libo11y_export_failures, nil)
         end
 
         def attach_partial_reader(raw, partial)
@@ -1039,7 +1131,6 @@ module Libo11y
             instrument.register_with_new_metric_store(partial.metric_store, default_aggregation: config)
           end
           partial.stop_tracking_streams!
-          ensure_sanitized_collect(raw)
           @partial_readers.delete(raw)
           @readers[raw] = true
         end
@@ -1099,11 +1190,12 @@ module Libo11y
       class PolicyMeter
         include QuietInspect
 
-        def initialize(inner, policy, scope_name: nil, scope_version: nil)
+        def initialize(inner, policy, scope_name: nil, scope_version: nil, scope_attributes: nil)
           @inner = inner
           @policy = policy
           @scope_name = scope_name.to_s
           @scope_version = scope_version.to_s
+          @scope_attributes = scope_attributes || {}
           @mutex = Mutex.new
           @seen_names = {}
           @instruments = {}.compare_by_identity
@@ -1178,7 +1270,7 @@ module Libo11y
 
           @mutex.synchronize do
             canonical_name = (@seen_names[name.to_s.downcase] ||= name.to_s)
-            key = [@scope_name, @scope_version, canonical_name, instrument.instrument_kind, unit.to_s, description.to_s]
+            key = [@scope_name, @scope_version, @scope_attributes, canonical_name, instrument.instrument_kind, unit.to_s, description.to_s]
             @instruments[instrument] = key
           end
         end
@@ -1365,7 +1457,7 @@ module Libo11y
           updated = exemplars.map do |ex|
             val_changed = coerce_number?(ex.value)
             attrs = ex.filtered_attributes
-            scrubbed = attrs ? scrub_otel_value(attrs, homogeneous_arrays: true) : attrs
+            scrubbed = attrs ? LogCapture.otel_safe_flat_value(attrs) : attrs
             attrs_changed = !scrubbed.equal?(attrs)
             if val_changed || attrs_changed
               changed = true
@@ -1390,7 +1482,10 @@ module Libo11y
         def histogram_fields_need_coercion?(data_point)
           return false unless data_point.respond_to?(:sum=)
 
-          %i[sum min max].any? { |field| coerce_number?(data_point.public_send(field)) }
+          return true if %i[sum min max].any? { |field| coerce_number?(data_point.public_send(field)) }
+
+          data_point.respond_to?(:explicit_bounds=) && data_point.explicit_bounds.is_a?(Array) &&
+            data_point.explicit_bounds.any? { |bound| coerce_number?(bound) }
         end
 
         def coerce_histogram_fields!(copy)
@@ -1398,6 +1493,10 @@ module Libo11y
             val = copy.public_send(field)
             copy.public_send(:"#{field}=", val.to_f) if coerce_number?(val)
           end
+          return unless copy.respond_to?(:explicit_bounds=) && copy.explicit_bounds.is_a?(Array)
+          return unless copy.explicit_bounds.any? { |bound| coerce_number?(bound) }
+
+          copy.explicit_bounds = copy.explicit_bounds.map { |bound| coerce_number?(bound) ? bound.to_f : bound }
         end
       end
 
