@@ -232,14 +232,16 @@ The Ruby gem in `ruby/` targets Ruby 3.3 and 3.4 on OpenTelemetry Ruby
   `ruby: <type>: <description>` and release tags use `ruby/vX.Y.Z`.
 ## Java toolchain
 
-The Java reactor in `java/` targets Java 21 and builds with Maven 3.9. Its
+The Java reactor in `java/` targets Java 21 and builds by default through
+`java/mvnw`, which pins Maven 3.10.2 by SHA-256 (Maven 3.9 is the minimum
+when overriding `JAVA_MVN` or `JAVA_RELEASE_MVN`). Its
 parent POM imports the OpenTelemetry Java 1.68.0, Micrometer 1.18.0 and
 Micrometer Tracing 1.8.0 BOMs ahead of `spring-boot-dependencies` 4.2.0, so
 those three versions come from their own BOMs and not from Spring Boot.
 The seven artifacts under the `ing.o11y` group share one version:
 `libo11y-bom`, `libo11y-spec`, `libo11y`, `libo11y-micrometer`,
 `libo11y-spring-boot-starter`, `libo11y-test` and `libo11y-cli`. On NixOS
-development machines the toolchain comes from `nix-shell -p jdk21 maven`.
+development machines the toolchain comes from `nix-shell -p jdk21`.
 CI installs Temurin 21 with `actions/setup-java` and runs `make java-check`
 on Linux and macOS.
 
@@ -258,9 +260,9 @@ on Linux and macOS.
   later, a pinned version for every plugin, converging dependencies with no
   duplicate declarations and no `SNAPSHOT` dependency. Each module also
   fails when a libo11y module it uses did not come from the reactor, so
-  build one module with `mvn -pl <module> -am`. `java/mvnw` pins Maven
+  build one module with `./mvnw -pl <module> -am`. `java/mvnw` pins Maven
   3.10.2, the version CI runs.
-- **Tests.** `make java-check` runs `mvn -B test` over the reactor: JUnit 5
+- **Tests.** `make java-check` runs `./mvnw -B test` over the reactor: JUnit 5
   unit tests, the shared `conformance/` cases and vectors, the Micrometer and
   Spring Boot suites, the CLI test, and an OTLP/HTTP wire test against an
   in-process receiver.
@@ -773,9 +775,9 @@ install that version locally. Keep the two in step when adding a gate.
 | `make dotnet-release-check` | validates `dotnet/Directory.Build.props` and `dotnet/CHANGELOG.md` at `DOTNET_RELEASE_VERSION`, packs every `Libo11y.*` package, restores a throwaway consumer from them that exports a span, a metric and a log record to an in-process OTLP/HTTP receiver, and installs the `Libo11y.Cli` tool and runs `libo11y registry check`. It needs the .NET 10 SDK, and nuget.org for the third-party dependencies |
 | `make ruby-check` | the Ruby gem: the locked bundle, RSpec (unit, shared conformance, integration and OTLP/HTTP wire suites), RuboCop, and the hygiene check. CI runs it in the `ruby` job on Linux and macOS across Ruby 3.3 and 3.4 |
 | `make ruby-release-check` | `scripts/ruby-release-check.sh` at `RUBY_RELEASE_VERSION`: `version.rb` and the changelog section, a strict gem build, the gem's file list, an install into a throwaway gem home, and a consumer smoke test against the recorder, an in-process OTLP/HTTP receiver and the installed CLI. It installs the gem's dependencies from RubyGems.org. `make release-check` runs it |
-| `make java-check` | the Java reactor: `mvn -B test` with `-Xlint`, Error Prone and NullAway warnings as errors, the Maven Enforcer rules and the Spotless format check (unit, shared conformance, Micrometer, Spring Boot, CLI and OTLP/HTTP wire suites) and the hygiene check. CI runs it in the `java` job on Linux and macOS |
+| `make java-check` | the Java reactor: `./mvnw -B test` (Maven 3.10.2, verified by SHA-256) with `-Xlint`, Error Prone and NullAway warnings as errors, the Maven Enforcer rules and the Spotless format check (unit, shared conformance, Micrometer, Spring Boot, CLI and OTLP/HTTP wire suites), the hygiene check, and the staged-artifact check tests. CI runs it in the `java` job on Linux and macOS |
 | `make java-format` | rewrites the Java sources with Spotless (palantir-java-format), the format `make java-check` enforces |
-| `make java-release-check` | `scripts/java-release-check.sh` at `JAVA_RELEASE_VERSION`: every POM and the changelog, the jars with sources and javadoc in a Maven repository layout, and a throwaway consumer that resolves them from that layout (each libo11y jar and POM it used must match the staged file), exports all three signals to an in-process OTLP/HTTP receiver and runs the CLI. Needs JDK 21 and Maven 3.9 |
+| `make java-release-check` | `scripts/java-release-check.sh` at `JAVA_RELEASE_VERSION`: every POM and the changelog, the jars with sources and javadoc in a Maven repository layout, and a throwaway consumer that resolves them from that layout (each libo11y jar and POM it used must match the staged file), exports all three signals to an in-process OTLP/HTTP receiver and runs the CLI. Needs JDK 21 (defaults to `./mvnw`; Maven 3.9 is the minimum when overriding `JAVA_RELEASE_MVN`) |
 | `make java-central-publish-test` | `scripts/java-central-publish.sh` against a fake `curl`: the skip for a version Maven Central already serves, the upload and the wait for the deployment, the validate-only mode, and each failure. CI runs it in the `java` job |
 | `make ruby-gem-plan-test` | `scripts/ruby-gem-plan.sh`, which decides in the release workflow whether a gem version pushes to RubyGems.org, against a fake curl (needs jq). CI runs it in the `spec` job |
 | `make vuln` | `govulncheck` on every Go module; runs last because it depends on the advisory database and the toolchain's patch level |
@@ -785,10 +787,11 @@ install that version locally. Keep the two in step when adding a gate.
   1.26 or 1.27 line, or `make vuln` reports them. This document names no
   patch version, because each new advisory moves it.
 - Rust (planned): clippy pedantic, `unsafe_code = "forbid"`, cargo-deny.
-- Java: JDK 21 and Maven 3.9. CI runs `make java-check` on Linux and macOS:
-  `mvn -B test` with `-Xlint`, Error Prone and NullAway warnings as errors,
-  the Maven Enforcer rules and the Spotless format check, and
-  `scripts/java-hygiene.sh`.
+- Java: JDK 21 and `java/mvnw` (Maven 3.10.2, verified by SHA-256; Maven 3.9
+  is the minimum for an explicit `JAVA_MVN` override). CI runs `make java-check`
+  on Linux and macOS: `./mvnw -B test` with `-Xlint`, Error Prone and NullAway
+  warnings as errors, the Maven Enforcer rules and the Spotless format check,
+  and `scripts/java-hygiene.sh`.
 - Zig: Zig 0.17.1. On NixOS development machines it comes from
   home-manager with mitchellh/zig-overlay. mise does not manage Zig on
   any machine. CI installs it with `mlugg/setup-zig`, pinned by commit,
