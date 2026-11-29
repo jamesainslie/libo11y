@@ -44,6 +44,7 @@ import io.opentelemetry.api.metrics.ObservableMeasurement;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
 import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.logs.LogLimits;
 import io.opentelemetry.sdk.logs.LogRecordProcessor;
 import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
 import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
@@ -277,16 +278,23 @@ public final class PolicyBridges {
 
         private final SensitivityPolicy policy;
         private final LogRecordProcessor delegate;
+        private final LogLimits logLimits;
         /** Whether the delegate could set attributes, so every record needs the classifying view. */
         private final boolean delegateMaySetAttributes;
 
         public PolicyLogRecordProcessor(SensitivityPolicy policy, LogRecordProcessor delegate) {
+            this(policy, delegate, LogLimits.getDefault());
+        }
+
+        public PolicyLogRecordProcessor(SensitivityPolicy policy, LogRecordProcessor delegate, LogLimits logLimits) {
             this.policy = policy;
             this.delegate = delegate;
+            this.logLimits = logLimits != null ? logLimits : LogLimits.getDefault();
             // LogRecordProcessor.composite returns a lone processor itself, so libo11y's own batch
-            // processor alone is told apart from a chain that holds an injected processor.
-            this.delegateMaySetAttributes =
-                    !(delegate instanceof BatchLogRecordProcessor || delegate instanceof SimpleLogRecordProcessor);
+            // processor (wrapped in OrderedFlush.Logs) is told apart from a chain with injected processors.
+            this.delegateMaySetAttributes = !(delegate instanceof BatchLogRecordProcessor
+                    || delegate instanceof SimpleLogRecordProcessor
+                    || (delegate instanceof OrderedFlush.Logs ordered && ordered.wrapsSdkExportProcessor()));
         }
 
         /**
@@ -312,7 +320,7 @@ public final class PolicyBridges {
                 return;
             }
             Attributes attrs = clean == null ? logRecord.getAttributes() : clean;
-            delegate.onEmit(downstream, new ClassifiedLogRecord(logRecord, policy, attrs));
+            delegate.onEmit(downstream, new ClassifiedLogRecord(logRecord, policy, attrs, logLimits));
         }
 
         @Override

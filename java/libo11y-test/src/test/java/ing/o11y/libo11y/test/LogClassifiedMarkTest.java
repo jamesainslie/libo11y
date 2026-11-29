@@ -82,4 +82,59 @@ class LogClassifiedMarkTest {
                     out.getAttributes().get(AttributeKey.stringKey("app.kept")).equals("yes"));
         }
     }
+
+    @Test
+    void policyProcessorPassesUnchangedRecordsThroughOrderedFlushBatchProcessor() {
+        List<LogRecordData> exported = new CopyOnWriteArrayList<>();
+        io.opentelemetry.sdk.logs.export.LogRecordExporter exporter =
+                new io.opentelemetry.sdk.logs.export.LogRecordExporter() {
+                    @Override
+                    public io.opentelemetry.sdk.common.CompletableResultCode export(
+                            java.util.Collection<LogRecordData> logs) {
+                        exported.addAll(logs);
+                        return io.opentelemetry.sdk.common.CompletableResultCode.ofSuccess();
+                    }
+
+                    @Override
+                    public io.opentelemetry.sdk.common.CompletableResultCode flush() {
+                        return io.opentelemetry.sdk.common.CompletableResultCode.ofSuccess();
+                    }
+
+                    @Override
+                    public io.opentelemetry.sdk.common.CompletableResultCode shutdown() {
+                        return io.opentelemetry.sdk.common.CompletableResultCode.ofSuccess();
+                    }
+                };
+        io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor batch =
+                io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor.builder(exporter)
+                        .build();
+        try {
+            ing.o11y.libo11y.internal.OrderedFlush.Logs ordered =
+                    new ing.o11y.libo11y.internal.OrderedFlush.Logs(batch);
+            ing.o11y.libo11y.internal.SensitivityPolicy policy =
+                    new ing.o11y.libo11y.internal.SensitivityPolicy(PiiMode.DROP, null, List.of());
+            PolicyBridges.PolicyLogRecordProcessor processor =
+                    new PolicyBridges.PolicyLogRecordProcessor(policy, ordered);
+            io.opentelemetry.sdk.logs.SdkLoggerProvider provider = io.opentelemetry.sdk.logs.SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(processor)
+                    .build();
+            try {
+                provider.get("test")
+                        .logRecordBuilder()
+                        .setBody("clean")
+                        .setAttribute(AttributeKey.stringKey("app.ok"), "1")
+                        .emit();
+                provider.forceFlush().join(5, java.util.concurrent.TimeUnit.SECONDS);
+                assertEquals(1, exported.size());
+                assertTrue(
+                        !exported.get(0).getClass().getName().contains("ClassifiedLogRecord"),
+                        "clean record behind OrderedFlush.Logs(BatchLogRecordProcessor) should pass through untouched: "
+                                + exported.get(0).getClass().getName());
+            } finally {
+                provider.shutdown();
+            }
+        } finally {
+            batch.shutdown();
+        }
+    }
 }

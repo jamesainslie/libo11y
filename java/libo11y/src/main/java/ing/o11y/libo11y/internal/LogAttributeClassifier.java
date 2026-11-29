@@ -10,11 +10,8 @@ import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.api.common.KeyValue;
 import io.opentelemetry.api.common.Value;
 import io.opentelemetry.api.common.ValueType;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -81,13 +78,21 @@ final class LogAttributeClassifier {
             AttributesBuilder out, AttributeKey<?> key, Object value, SensitivityPolicy policy) {
         String name = key.getKey();
         if (isClassified(policy, name)) {
-            SensitivityPolicy.Decision d = policy.classifyScalar(name, plain(value, 0), Spec.Signal.LOGS, true);
+            SensitivityPolicy.Decision d = policy.classifyScalar(name, value, Spec.Signal.LOGS, true);
             if (d.drop()) {
                 return true;
             }
             if (tokenizes(policy, name)) {
                 out.put(AttributeKey.stringKey(name), String.valueOf(d.value()));
                 return true;
+            }
+            // KEEP mode: a kept composite PII parent can still hold secret descendants, so keep walking.
+            if (value instanceof Value<?> v && isComposite(v)) {
+                Value<?> walked = walk(name, v, 0, new Walk(), policy);
+                if (walked != null) {
+                    out.put(AttributeKey.valueKey(name), walked);
+                }
+                return walked != v;
             }
             putRaw(out, key, value);
             return false;
@@ -139,13 +144,14 @@ final class LogAttributeClassifier {
                 Value<?> mv = m.getValue();
                 Value<?> out;
                 if (isClassified(policy, key)) {
-                    SensitivityPolicy.Decision d = policy.classifyScalar(key, plain(mv, 0), Spec.Signal.LOGS, true);
+                    SensitivityPolicy.Decision d = policy.classifyScalar(key, mv, Spec.Signal.LOGS, true);
                     if (d.drop()) {
                         out = null;
                     } else if (tokenizes(policy, key)) {
                         out = Value.of(String.valueOf(d.value()));
                     } else {
-                        out = mv;
+                        // KEEP mode: continue walking composites so a secret descendant cannot escape.
+                        out = walk(key, mv, depth + 1, walk, policy);
                     }
                 } else {
                     out = walk(key, mv, depth + 1, walk, policy);
@@ -181,47 +187,5 @@ final class LogAttributeClassifier {
             return v;
         }
         return kept.isEmpty() ? null : Value.of(kept);
-    }
-
-    /**
-     * Renders an attribute value as the plain Java value {@link PiiTokenizer} canonicalizes, so a
-     * token over an OpenTelemetry {@link Value} matches the token over the same value logged as a
-     * Java map or list. Past the tokenizer's depth bound it yields the tokenizer's own truncation
-     * marker.
-     */
-    @SuppressWarnings("unchecked")
-    private static @Nullable Object plain(Object value, int depth) {
-        if (!(value instanceof Value<?> v)) {
-            return value;
-        }
-        if (depth > PiiTokenizer.MAX_COMPOSITE_DEPTH) {
-            return PiiTokenizer.CANONICAL_TRUNCATED;
-        }
-        return switch (v.getType()) {
-            case STRING, BOOLEAN, LONG, DOUBLE -> v.getValue();
-            case EMPTY -> null;
-            case BYTES -> {
-                ByteBuffer buf = ((ByteBuffer) v.getValue()).duplicate();
-                byte[] bytes = new byte[buf.remaining()];
-                buf.get(bytes);
-                yield bytes;
-            }
-            case ARRAY -> {
-                List<Value<?>> elements = (List<Value<?>>) v.getValue();
-                List<Object> out = new ArrayList<>(elements.size());
-                for (Value<?> e : elements) {
-                    out.add(plain(e, depth + 1));
-                }
-                yield out;
-            }
-            case KEY_VALUE_LIST -> {
-                List<KeyValue> members = (List<KeyValue>) v.getValue();
-                Map<String, Object> out = new LinkedHashMap<>();
-                for (KeyValue m : members) {
-                    out.put(m.getKey(), plain(m.getValue(), depth + 1));
-                }
-                yield out;
-            }
-        };
     }
 }

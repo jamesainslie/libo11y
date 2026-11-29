@@ -1,35 +1,44 @@
 package ing.o11y.libo11y.internal;
 
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.AttributeType;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
+import io.opentelemetry.api.common.KeyValue;
 import io.opentelemetry.api.common.Value;
 import io.opentelemetry.api.logs.Severity;
 import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.sdk.common.InstrumentationScopeInfo;
+import io.opentelemetry.sdk.logs.LogLimits;
 import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
 import io.opentelemetry.sdk.logs.data.Body;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.resources.Resource;
+import java.util.ArrayList;
+import java.util.List;
 import org.jspecify.annotations.Nullable;
 
 /**
  * The view of a log record that processors and exporters behind the policy see. The SDK's record
  * cannot remove an attribute, so the classified attributes live here, and every read
  * ({@link #getAttributes()}, {@link #getAttribute(AttributeKey)}, {@link #toLogRecordData()})
- * returns them. An attribute a downstream processor sets is classified before it is stored, and is
- * visible to the processors after it, as the SDK documents for its own record.
+ * returns them. An attribute a downstream processor sets is classified and bounded by the
+ * configured {@link LogLimits} before it is stored, and is visible to the processors after it, as
+ * the SDK documents for its own record.
  */
 final class ClassifiedLogRecord implements ReadWriteLogRecord {
     private final ReadWriteLogRecord delegate;
     private final SensitivityPolicy policy;
+    private final LogLimits logLimits;
     private final Object lock = new Object();
     private Attributes attributes; // guarded by lock
     private int added; // guarded by lock
 
-    ClassifiedLogRecord(ReadWriteLogRecord delegate, SensitivityPolicy policy, Attributes classified) {
+    ClassifiedLogRecord(
+            ReadWriteLogRecord delegate, SensitivityPolicy policy, Attributes classified, LogLimits logLimits) {
         this.delegate = delegate;
         this.policy = policy;
+        this.logLimits = logLimits;
         this.attributes = classified;
     }
 
@@ -41,14 +50,86 @@ final class ClassifiedLogRecord implements ReadWriteLogRecord {
         Attributes single = Attributes.of(key, value);
         Attributes clean = LogAttributeClassifier.classify(single, policy);
         Attributes put = clean == null ? single : clean;
+        int maxCount = logLimits.getMaxNumberOfAttributes();
+        int maxLen = logLimits.getMaxAttributeValueLength();
         synchronized (lock) {
+            boolean existed = attributes.asMap().keySet().stream()
+                    .anyMatch(k -> k.getKey().equals(key.getKey()));
+            if (put.isEmpty()) {
+                if (existed) {
+                    AttributesBuilder b = attributes.toBuilder();
+                    b.removeIf(k -> k.getKey().equals(key.getKey()));
+                    attributes = b.build();
+                }
+                return this;
+            }
+            if (!existed) {
+                added++;
+                if (attributes.size() >= maxCount) {
+                    return this;
+                }
+            }
             AttributesBuilder b = attributes.toBuilder();
             b.removeIf(k -> k.getKey().equals(key.getKey()));
-            b.putAll(put);
+            putLimited(b, put, maxLen);
             attributes = b.build();
-            added++;
         }
         return this;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void putLimited(AttributesBuilder out, Attributes put, int maxLen) {
+        if (maxLen == Integer.MAX_VALUE) {
+            out.putAll(put);
+            return;
+        }
+        put.forEach((k, v) -> {
+            if (k.getType() == AttributeType.STRING && v instanceof String s) {
+                out.put((AttributeKey<String>) k, truncate(s, maxLen));
+            } else if (k.getType() == AttributeType.STRING_ARRAY && v instanceof List<?> list) {
+                List<String> trimmed = new ArrayList<>(list.size());
+                for (Object el : list) {
+                    trimmed.add(el == null ? null : truncate(String.valueOf(el), maxLen));
+                }
+                out.put((AttributeKey<List<String>>) k, trimmed);
+            } else if (k.getType() == AttributeType.VALUE && v instanceof Value<?> val) {
+                out.put((AttributeKey<Value<?>>) k, truncateValue(val, maxLen));
+            } else {
+                out.put((AttributeKey<Object>) k, v);
+            }
+        });
+    }
+
+    private static String truncate(String s, int maxLen) {
+        return s.length() <= maxLen ? s : s.substring(0, maxLen);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Value<?> truncateValue(Value<?> v, int maxLen) {
+        return switch (v.getType()) {
+            case STRING -> {
+                String s = v.asString();
+                yield s.length() <= maxLen ? v : Value.of(s.substring(0, maxLen));
+            }
+            case ARRAY -> {
+                List<Value<?>> els = (List<Value<?>>) v.getValue();
+                List<Value<?>> out = new ArrayList<>(els.size());
+                for (Value<?> el : els) {
+                    out.add(truncateValue(el, maxLen));
+                }
+                yield Value.of(out);
+            }
+            case KEY_VALUE_LIST -> {
+                List<KeyValue> kvs = (List<KeyValue>) v.getValue();
+                KeyValue[] out = new KeyValue[kvs.size()];
+                for (int i = 0; i < kvs.size(); i++) {
+                    KeyValue kv = kvs.get(i);
+                    out[i] = KeyValue.of(kv.getKey(), truncateValue(kv.getValue(), maxLen));
+                }
+                yield Value.of(out);
+            }
+            default -> v;
+        };
     }
 
     @Override

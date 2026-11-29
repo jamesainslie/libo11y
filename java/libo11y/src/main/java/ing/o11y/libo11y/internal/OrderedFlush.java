@@ -4,6 +4,8 @@ import io.opentelemetry.context.Context;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.logs.LogRecordProcessor;
 import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
+import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
+import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
 import io.opentelemetry.sdk.trace.ReadWriteSpan;
 import io.opentelemetry.sdk.trace.ReadableSpan;
 import io.opentelemetry.sdk.trace.SpanProcessor;
@@ -144,6 +146,11 @@ public final class OrderedFlush {
             return stopped.compareAndSet(false, true)
                     ? flushThenShutdown(delegate::forceFlush, delegate::shutdown)
                     : delegate.shutdown();
+        }
+
+        /** Reports whether this wrapper delegates directly to an SDK export processor that never mutates records. */
+        boolean wrapsSdkExportProcessor() {
+            return delegate instanceof BatchLogRecordProcessor || delegate instanceof SimpleLogRecordProcessor;
         }
 
         @Override

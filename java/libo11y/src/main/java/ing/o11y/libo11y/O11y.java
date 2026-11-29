@@ -622,8 +622,8 @@ public final class O11y {
             }
             logProcessors.addAll(options.logRecordProcessors());
             if (!logProcessors.isEmpty()) {
-                PolicyBridges.PolicyLogRecordProcessor policyProcessor =
-                        new PolicyBridges.PolicyLogRecordProcessor(policy, LogRecordProcessor.composite(logProcessors));
+                PolicyBridges.PolicyLogRecordProcessor policyProcessor = new PolicyBridges.PolicyLogRecordProcessor(
+                        policy, LogRecordProcessor.composite(logProcessors), limits);
                 classifiedMark = policyProcessor.classifiedMark();
                 loggerBuilder.addLogRecordProcessor(policyProcessor);
             }

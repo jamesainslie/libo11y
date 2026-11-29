@@ -1,6 +1,8 @@
 package ing.o11y.libo11y;
 
 import ing.o11y.libo11y.internal.PiiTokenizer;
+import io.opentelemetry.api.common.KeyValue;
+import io.opentelemetry.api.common.Value;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -17,13 +19,29 @@ import java.lang.reflect.RecordComponent;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URL;
+import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.MonthDay;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.Period;
+import java.time.Year;
+import java.time.YearMonth;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.temporal.TemporalAccessor;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
@@ -46,7 +64,9 @@ import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -267,10 +287,11 @@ public final class Redact {
      *       Under a mask, a map becomes a map keyed by sorted position, each entry holding the
      *       masked key and the protected value, so masked keys cannot collide.
      *   <li>holders, which render as what they hold: {@link Optional} and its primitive forms
-     *       ({@code null} when empty), {@link Reference}, {@link AtomicReference} and {@link
-     *       AtomicBoolean}, and a {@link Future} that completed with a value. A failed future
-     *       renders its error, and a future without a value yet renders {@code null}. A map entry
-     *       renders as a map with that one entry.
+     *       ({@code null} when empty), {@link Reference}, {@link AtomicReference}, {@link
+     *       AtomicBoolean}, {@link AtomicInteger}, {@link AtomicLong}, and a {@link Future} that
+     *       completed with a value. A failed future renders its error, and a future without a
+     *       value yet renders {@code null}. A map entry renders as a map with that one entry.
+     *       OpenTelemetry {@link Value} trees unwrap through their public type and value API.
      *   <li>any other JDK object renders as {@value #REDACTED}. A JDK record is walked as a record.
      * </ul>
      *
@@ -288,7 +309,41 @@ public final class Redact {
      * @return the protected form, or {@code null} for a {@code null} value
      */
     public static @Nullable Object scrub(@Nullable Object value) {
-        return new Walk().protect(value, Level.PASSTHROUGH, 0);
+        return new Walk(null).protect(value, Level.PASSTHROUGH, 0);
+    }
+
+    /** Shared node budget for bounded capture-time scrubbing on the structured logging path. */
+    static final class Budget {
+        private int remaining;
+
+        Budget(int maxNodes) {
+            this.remaining = maxNodes;
+        }
+
+        boolean hasRemaining() {
+            return remaining > 0;
+        }
+
+        int remaining() {
+            return remaining;
+        }
+
+        boolean spend() {
+            if (remaining <= 0) {
+                return false;
+            }
+            remaining--;
+            return true;
+        }
+    }
+
+    /**
+     * Scrubs {@code value} while capping visited nodes at {@code budget}, stopping container
+     * traversal as soon as the budget is spent so a DAG-shaped input cannot allocate unboundedly
+     * before {@code SensitivityPolicy.classifyLogMap} runs.
+     */
+    static @Nullable Object scrubBounded(@Nullable Object value, Budget budget) {
+        return new Walk(budget).protect(value, Level.PASSTHROUGH, 0);
     }
 
     /** Protection levels, ordered so the stricter level compares greater and wins through nesting. */
@@ -316,10 +371,27 @@ public final class Redact {
 
     private static final class Walk {
         private final Set<Object> active = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final @Nullable Budget budget;
+
+        Walk() {
+            this(null);
+        }
+
+        Walk(@Nullable Budget budget) {
+            this.budget = budget;
+        }
+
+        private boolean spend() {
+            return budget == null || budget.spend();
+        }
+
+        private boolean hasBudget() {
+            return budget == null || budget.hasRemaining();
+        }
 
         @Nullable
         Object protect(@Nullable Object value, Level floor, int depth) {
-            if (floor.compareTo(Level.REDACT) >= 0 || depth > MAX_DEPTH) {
+            if (floor.compareTo(Level.REDACT) >= 0 || depth > MAX_DEPTH || !spend()) {
                 return REDACTED;
             }
             if (value == null) {
@@ -341,7 +413,8 @@ public final class Redact {
             if (value instanceof Masked<?> m) {
                 Object inner = m.expose();
                 // Strictest wins: the mask is a floor, so a Secret or a redacted field inside stays so.
-                return inner == null ? "" : protectNonNull(inner, floor.max(Level.MASK), depth);
+                // Recurse through protect so nested wrappers still consume depth and node budget.
+                return inner == null ? "" : protect(inner, floor.max(Level.MASK), depth + 1);
             }
             if (isScalar(value)) {
                 return floor == Level.MASK ? maskValue(value) : value;
@@ -362,20 +435,29 @@ public final class Redact {
                 return REDACTED; // a cycle
             }
             try {
+                if (value instanceof Value<?> otelValue) {
+                    return protectOtelValue(otelValue, floor, depth);
+                }
                 if (value instanceof Map<?, ?> map) {
                     return protectMap(map, floor, depth);
                 }
                 if (value instanceof Iterable<?> iter) {
                     List<Object> out = new ArrayList<>();
                     for (Object el : iter) {
+                        if (!hasBudget()) {
+                            break;
+                        }
                         out.add(protect(el, floor, depth + 1));
                     }
                     return out;
                 }
                 if (cls.isArray()) {
                     int n = Array.getLength(value);
-                    List<Object> out = new ArrayList<>(n);
+                    List<Object> out = new ArrayList<>(Math.min(n, 64));
                     for (int i = 0; i < n; i++) {
+                        if (!hasBudget()) {
+                            break;
+                        }
                         out.add(protect(Array.get(value, i), floor, depth + 1));
                     }
                     return out;
@@ -385,6 +467,10 @@ public final class Redact {
                 }
                 if (isPlatformClass(cls)) {
                     return protectPlatform(value, floor, depth);
+                }
+                if (hasOpaquePlatformSuperclass(cls)) {
+                    // Inherited JDK state cannot be walked safely across module boundaries; fail closed.
+                    return REDACTED;
                 }
                 if (mayCarryProtection(cls)) {
                     return protectFields(value, cls, floor, depth);
@@ -396,6 +482,96 @@ public final class Redact {
             return floor == Level.MASK && !REDACTED.equals(text) ? mask(text) : text;
         }
 
+        @SuppressWarnings("unchecked")
+        private @Nullable Object protectOtelValue(Value<?> v, Level floor, int depth) {
+            return switch (v.getType()) {
+                case EMPTY -> null;
+                case STRING -> {
+                    String s = (String) v.getValue();
+                    yield floor == Level.MASK ? mask(s) : s;
+                }
+                case BOOLEAN -> {
+                    Boolean b = (Boolean) v.getValue();
+                    yield floor == Level.MASK ? maskValue(b) : b;
+                }
+                case LONG -> {
+                    Long l = (Long) v.getValue();
+                    yield floor == Level.MASK ? maskValue(l) : l;
+                }
+                case DOUBLE -> {
+                    Double d = (Double) v.getValue();
+                    yield floor == Level.MASK ? maskValue(d) : d;
+                }
+                case BYTES -> {
+                    ByteBuffer buf = ((ByteBuffer) v.getValue()).duplicate();
+                    byte[] bytes = new byte[buf.remaining()];
+                    buf.get(bytes);
+                    if (floor == Level.PASSTHROUGH) {
+                        yield bytes;
+                    }
+                    List<Object> out = new ArrayList<>(Math.min(bytes.length, 64));
+                    for (byte b : bytes) {
+                        if (!hasBudget()) {
+                            break;
+                        }
+                        out.add(protect(b, floor, depth + 1));
+                    }
+                    yield out;
+                }
+                case ARRAY -> {
+                    List<Value<?>> elements = (List<Value<?>>) v.getValue();
+                    List<@Nullable Object> out = new ArrayList<>(Math.min(elements.size(), 64));
+                    for (Value<?> el : elements) {
+                        if (!hasBudget()) {
+                            break;
+                        }
+                        out.add(protect(el, floor, depth + 1));
+                    }
+                    yield out;
+                }
+                case KEY_VALUE_LIST -> {
+                    List<KeyValue> members = (List<KeyValue>) v.getValue();
+                    if (floor != Level.MASK) {
+                        Map<String, @Nullable Object> out = new LinkedHashMap<>(Math.min(members.size(), 64));
+                        for (KeyValue kv : members) {
+                            if (!hasBudget()) {
+                                break;
+                            }
+                            if (kv == null || kv.getKey() == null) {
+                                continue;
+                            }
+                            out.put(kv.getKey(), protect(kv.getValue(), floor, depth + 1));
+                        }
+                        yield out;
+                    }
+                    int limit = budget == null ? Integer.MAX_VALUE : budget.remaining();
+                    List<KeyedValue> entries = new ArrayList<>(Math.min(members.size(), Math.min(limit, 64)));
+                    for (KeyValue kv : members) {
+                        if (entries.size() >= limit) {
+                            break;
+                        }
+                        if (kv == null || kv.getKey() == null) {
+                            continue;
+                        }
+                        entries.add(new KeyedValue(kv.getKey(), false, kv.getValue()));
+                    }
+                    entries.sort(Comparator.comparing(KeyedValue::text, Redact::compareUtf8));
+                    Map<String, Object> out = new LinkedHashMap<>(entries.size());
+                    for (int i = 0; i < entries.size(); i++) {
+                        if (!hasBudget()) {
+                            break;
+                        }
+                        KeyedValue e = entries.get(i);
+                        Map<String, Object> entry = new LinkedHashMap<>();
+                        entry.put("key", mask(e.text()));
+                        entry.put("value", protect(e.value(), floor, depth + 1));
+                        out.put(Integer.toString(i), entry);
+                    }
+                    yield out;
+                }
+            };
+        }
+
         /**
          * Renders a map. Under no protection, entries are keyed by their key text, in the map's
          * own order, as Go's log classifier walks a map: the key text is what the sensitivity
@@ -405,24 +581,38 @@ public final class Redact {
          * holds the masked key and the protected value, so masked keys cannot collide.
          */
         private Map<String, Object> protectMap(Map<?, ?> map, Level floor, int depth) {
-            List<KeyedValue> entries = new ArrayList<>(map.size());
+            if (floor != Level.MASK) {
+                Map<String, List<@Nullable Object>> byText = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> e : map.entrySet()) {
+                    if (!hasBudget()) {
+                        break;
+                    }
+                    Object key = e.getKey();
+                    boolean redacted = key != null && !isScalar(key) && !isClean(key);
+                    String text = redacted ? REDACTED : String.valueOf(key);
+                    byText.computeIfAbsent(text, k -> new ArrayList<>(1)).add(protect(e.getValue(), floor, depth + 1));
+                }
+                Map<String, Object> out = new LinkedHashMap<>(byText.size());
+                byText.forEach((text, values) -> out.put(text, values.size() == 1 ? values.get(0) : values));
+                return out;
+            }
+            int limit = budget == null ? Integer.MAX_VALUE : budget.remaining();
+            List<KeyedValue> entries = new ArrayList<>(Math.min(map.size(), Math.min(limit, 64)));
             for (Map.Entry<?, ?> e : map.entrySet()) {
+                if (entries.size() >= limit) {
+                    break;
+                }
                 Object key = e.getKey();
                 boolean redacted = key != null && !isScalar(key) && !isClean(key);
                 String text = redacted ? REDACTED : String.valueOf(key);
                 entries.add(new KeyedValue(text, redacted, e.getValue()));
             }
-            Map<String, Object> out = new LinkedHashMap<>();
-            if (floor != Level.MASK) {
-                Map<String, List<@Nullable Object>> byText = new LinkedHashMap<>();
-                for (KeyedValue e : entries) {
-                    byText.computeIfAbsent(e.text(), k -> new ArrayList<>(1)).add(protect(e.value(), floor, depth + 1));
-                }
-                byText.forEach((text, values) -> out.put(text, values.size() == 1 ? values.get(0) : values));
-                return out;
-            }
             entries.sort(Comparator.comparing(KeyedValue::text, Redact::compareUtf8));
+            Map<String, Object> out = new LinkedHashMap<>(entries.size());
             for (int i = 0; i < entries.size(); i++) {
+                if (!hasBudget()) {
+                    break;
+                }
                 KeyedValue e = entries.get(i);
                 Map<String, Object> entry = new LinkedHashMap<>();
                 entry.put("key", e.redacted() ? e.text() : mask(e.text()));
@@ -442,11 +632,36 @@ public final class Redact {
                 one.put(e.getKey(), e.getValue());
                 return protectMap(one, floor, depth);
             }
-            List<@Nullable Object> elements = atomicElements(value);
-            if (elements != null) {
-                List<@Nullable Object> out = new ArrayList<>(elements.size());
-                for (Object el : elements) {
-                    out.add(protect(el, floor, depth + 1));
+            if (value instanceof AtomicReferenceArray<?> a) {
+                int n = a.length();
+                List<@Nullable Object> out = new ArrayList<>(Math.min(n, 64));
+                for (int i = 0; i < n; i++) {
+                    if (!hasBudget()) {
+                        break;
+                    }
+                    out.add(protect(a.get(i), floor, depth + 1));
+                }
+                return out;
+            }
+            if (value instanceof AtomicIntegerArray a) {
+                int n = a.length();
+                List<@Nullable Object> out = new ArrayList<>(Math.min(n, 64));
+                for (int i = 0; i < n; i++) {
+                    if (!hasBudget()) {
+                        break;
+                    }
+                    out.add(protect(a.get(i), floor, depth + 1));
+                }
+                return out;
+            }
+            if (value instanceof AtomicLongArray a) {
+                int n = a.length();
+                List<@Nullable Object> out = new ArrayList<>(Math.min(n, 64));
+                for (int i = 0; i < n; i++) {
+                    if (!hasBudget()) {
+                        break;
+                    }
+                    out.add(protect(a.get(i), floor, depth + 1));
                 }
                 return out;
             }
@@ -603,13 +818,15 @@ public final class Redact {
             if (value instanceof Map.Entry<?, ?> e) {
                 return isClean(e.getKey(), budget, depth + 1) && isClean(e.getValue(), budget, depth + 1);
             }
-            List<@Nullable Object> elements = atomicElements(value);
-            if (elements != null) {
-                for (Object el : elements) {
-                    if (!isClean(el, budget, depth + 1)) {
+            if (value instanceof AtomicReferenceArray<?> a) {
+                for (int i = 0, n = a.length(); i < n; i++) {
+                    if (!isClean(a.get(i), budget, depth + 1)) {
                         return false;
                     }
                 }
+                return true;
+            }
+            if (value instanceof AtomicIntegerArray || value instanceof AtomicLongArray) {
                 return true;
             }
             Object held = heldValue(value);
@@ -675,6 +892,12 @@ public final class Redact {
         if (value instanceof AtomicBoolean b) {
             return b.get();
         }
+        if (value instanceof AtomicInteger i) {
+            return i.get();
+        }
+        if (value instanceof AtomicLong l) {
+            return l.get();
+        }
         if (value instanceof Future<?> f) {
             return switch (f.state()) {
                 case SUCCESS -> f.resultNow();
@@ -685,38 +908,96 @@ public final class Redact {
         return NOT_A_HOLDER;
     }
 
-    /** Returns the elements of a JDK atomic array, or {@code null} for any other value. */
-    private static @Nullable List<@Nullable Object> atomicElements(Object value) {
-        if (value instanceof AtomicReferenceArray<?> a) {
-            List<@Nullable Object> out = new ArrayList<>(a.length());
-            for (int i = 0; i < a.length(); i++) {
-                out.add(a.get(i));
-            }
-            return out;
-        }
-        if (value instanceof AtomicIntegerArray a) {
-            List<@Nullable Object> out = new ArrayList<>(a.length());
-            for (int i = 0; i < a.length(); i++) {
-                out.add(a.get(i));
-            }
-            return out;
-        }
-        if (value instanceof AtomicLongArray a) {
-            List<@Nullable Object> out = new ArrayList<>(a.length());
-            for (int i = 0; i < a.length(); i++) {
-                out.add(a.get(i));
-            }
-            return out;
-        }
-        return null;
-    }
+    private static final Set<Class<?>> SAFE_FINAL_PLATFORM_CLASSES = Set.of(
+            String.class,
+            Boolean.class,
+            Character.class,
+            Byte.class,
+            Short.class,
+            Integer.class,
+            Long.class,
+            Float.class,
+            Double.class,
+            UUID.class,
+            URI.class,
+            URL.class,
+            Locale.class,
+            Currency.class,
+            Instant.class,
+            LocalDate.class,
+            LocalTime.class,
+            LocalDateTime.class,
+            ZonedDateTime.class,
+            OffsetDateTime.class,
+            OffsetTime.class,
+            Duration.class,
+            Period.class,
+            ZoneOffset.class,
+            Year.class,
+            YearMonth.class,
+            MonthDay.class,
+            OptionalInt.class,
+            OptionalLong.class,
+            OptionalDouble.class,
+            AtomicBoolean.class,
+            AtomicIntegerArray.class,
+            AtomicLongArray.class);
 
     private static boolean isScalar(Object value) {
-        return value instanceof String
-                || value instanceof Number
-                || value instanceof Boolean
-                || value instanceof Character
-                || value instanceof Enum<?>;
+        Class<?> cls = value.getClass();
+        if (cls == String.class
+                || cls == Boolean.class
+                || cls == Character.class
+                || cls == Byte.class
+                || cls == Short.class
+                || cls == Integer.class
+                || cls == Long.class
+                || cls == Float.class
+                || cls == Double.class
+                || cls == BigInteger.class
+                || cls == BigDecimal.class) {
+            return true;
+        }
+        if (value instanceof Enum<?>) {
+            return isPlatformClass(cls) || !mayCarryProtection(cls);
+        }
+        return false;
+    }
+
+    /**
+     * Reports whether {@code cls} is a non-platform class whose superclass chain includes a JDK
+     * class other than {@link Object}, {@link Enum}, {@link Record}, or {@link Number} (all of
+     * which carry no opaque mutable user-object state). A subclass of {@link java.util.EventObject},
+     * {@link Date}, or another stateful platform class fails closed because platform state cannot
+     * be reflectively walked.
+     */
+    private static boolean hasOpaquePlatformSuperclass(Class<?> cls) {
+        if (isPlatformClass(cls)) {
+            return false;
+        }
+        for (Class<?> c = cls.getSuperclass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            if (isPlatformClass(c)) {
+                return c != Enum.class && c != Record.class && c != Number.class;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isKnownSafeFinalPlatformClass(Class<?> c) {
+        return SAFE_FINAL_PLATFORM_CLASSES.contains(c)
+                || (c.isEnum() && isPlatformClass(c) && Modifier.isFinal(c.getModifiers()));
+    }
+
+    private static boolean isKnownPlatformContainerOrHolder(Class<?> raw) {
+        return isPlatformClass(raw)
+                && (Map.class.isAssignableFrom(raw)
+                        || Iterable.class.isAssignableFrom(raw)
+                        || Map.Entry.class.isAssignableFrom(raw)
+                        || raw == Optional.class
+                        || Reference.class.isAssignableFrom(raw)
+                        || raw == AtomicReference.class
+                        || raw == AtomicReferenceArray.class
+                        || Future.class.isAssignableFrom(raw));
     }
 
     /** Masks a value's text, rendering floats the way Go does so the mask has Go's length. */
@@ -796,19 +1077,23 @@ public final class Redact {
     }
 
     /**
-     * Reports whether a field declared as {@code c} can hold a value whose class adds protection
-     * that {@code c}'s own fields do not show: a user class that is not final (records and enums
-     * are), any {@link Throwable} type that is not final, and a platform generic class used raw.
+     * Reports whether a field declared as {@code c} can hold a value whose runtime class adds
+     * protection that {@code c}'s own fields do not show: any non-final class (including non-final
+     * JDK types such as {@link Number}, {@link Date}, {@link Record}, {@link java.util.EventObject},
+     * {@link java.util.Properties}, and {@link Throwable}) and any final JDK class outside the
+     * known-safe leaf allowlist.
      */
     private static boolean isOpenFieldType(Class<?> c) {
         if (c.isPrimitive() || c.isArray() || c.isEnum() || c.isRecord()) {
             return false;
         }
-        boolean subclassable = !Modifier.isFinal(c.getModifiers());
-        if (isPlatformClass(c)) {
-            return (subclassable && Throwable.class.isAssignableFrom(c)) || c.getTypeParameters().length > 0;
+        if (!Modifier.isFinal(c.getModifiers())) {
+            return true;
         }
-        return subclassable;
+        if (isPlatformClass(c)) {
+            return !isKnownSafeFinalPlatformClass(c);
+        }
+        return false;
     }
 
     private static boolean scanType(Type type, Set<Type> seen, int depth) {
@@ -823,9 +1108,13 @@ public final class Redact {
             return false;
         }
         if (type instanceof ParameterizedType p) {
-            // A platform generic such as Map<K, V> or Optional<T> holds what its arguments name.
-            boolean platform = p.getRawType() instanceof Class<?> raw && isPlatformClass(raw);
-            if (!platform && scanType(p.getRawType(), seen, depth + 1)) {
+            // A known platform container or holder such as Map<K, V> or Optional<T> holds what its
+            // type arguments name. Any other platform generic fails closed.
+            if (p.getRawType() instanceof Class<?> raw && isPlatformClass(raw)) {
+                if (!isKnownPlatformContainerOrHolder(raw)) {
+                    return true;
+                }
+            } else if (scanType(p.getRawType(), seen, depth + 1)) {
                 return true;
             }
             for (Type arg : p.getActualTypeArguments()) {
@@ -866,13 +1155,15 @@ public final class Redact {
         if (c.isPrimitive()) {
             return false;
         }
-        boolean open = c.isInterface() || (Modifier.isAbstract(c.getModifiers()) && !c.isEnum() && !isPlatformClass(c));
-        if (c == Object.class || open) {
+        if (c == Object.class || c.isInterface() || (Modifier.isAbstract(c.getModifiers()) && !c.isEnum())) {
             // What the field holds is unknown until run time.
             return true;
         }
         if (isPlatformClass(c)) {
-            return false;
+            return !isKnownSafeFinalPlatformClass(c);
+        }
+        if (hasOpaquePlatformSuperclass(c)) {
+            return true;
         }
         if (c.isRecord()) {
             for (RecordComponent comp : c.getRecordComponents()) {
@@ -881,6 +1172,17 @@ public final class Redact {
                 }
             }
             return false;
+        }
+        if (c.isEnum()) {
+            Object[] constants = c.getEnumConstants();
+            if (constants != null) {
+                for (Object constant : constants) {
+                    Class<?> constantClass = constant.getClass();
+                    if (constantClass != c && scanType(constantClass, seen, depth + 1)) {
+                        return true;
+                    }
+                }
+            }
         }
         for (Field f : instanceFields(c)) {
             if (f.isAnnotationPresent(O11yRedact.class) || scanType(f.getGenericType(), seen, depth + 1)) {
