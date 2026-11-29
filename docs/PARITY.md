@@ -41,7 +41,7 @@ The Rust columns describe the eleven-crate `rust/` workspace (`rust/v0.1.0`:
 1.88; `libo11y-sqlx` requires 1.94), `tracing` 0.1.44, and OpenTelemetry Rust
 0.33.1.
 
-Ruby (`ruby/`, `ruby/v0.2.0`) targets Ruby 3.3+ over
+Ruby (`ruby/`, `ruby/v0.3.0`) targets Ruby 3.3+ over
 OpenTelemetry Ruby (`opentelemetry-sdk`, `opentelemetry-metrics-sdk`,
 `opentelemetry-logs-sdk`), shipping Rack, `Net::HTTP`, DB, `Detached`,
 `ChildProcess`, `Redact`, `exe/libo11y`, and `Libo11y::Testing` (`Recorder` and
@@ -203,7 +203,7 @@ These rows record where the Rust ecosystem, OpenTelemetry Rust 0.33.1, or
 
 ## Ruby status
 
-The Ruby columns describe the `libo11y` gem (`ruby/v0.2.0`) on Ruby 3.3 and
+The Ruby columns describe the `libo11y` gem (`ruby/v0.3.0`) on Ruby 3.3 and
 3.4, built on OpenTelemetry Ruby (`opentelemetry-sdk` 1.13,
 `opentelemetry-metrics-sdk` 0.22 and `opentelemetry-logs-sdk` 0.8). The rows
 are the capabilities of the matrix above, in the same order.

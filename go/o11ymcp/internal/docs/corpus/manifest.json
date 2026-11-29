@@ -4,7 +4,7 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "457b44eb5662c71d38175c65908f94bfaa1114813a5b61834646d454aa715cb1",
+      "sha256": "d7c7a837400f4218eda6ba0d91f03f5e8215778d7f7bb04514609238af8611a4",
       "bytes": 37684
     },
     {
@@ -270,7 +270,7 @@
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "b9bb564ea01659c8313514501195ecda8821a408050f24fbb03283297a96b2c2",
+      "sha256": "830ea457a5c7b4368ce94e9ae55d5d1eea569211d5e039e2c0a67612471a542f",
       "bytes": 59177
     },
     {
@@ -284,7 +284,7 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "f58a8d441e1618cefd2295ed465f3db551c213586430047cf6b6364539a3a984",
+      "sha256": "573d98d54c72b0a5cdc2e21a50c982d0c1a8d9ce384adc3c505ea5823b5fdd02",
       "bytes": 126857
     },
     {
