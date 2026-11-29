@@ -169,15 +169,26 @@ def parse_log_level(value: int | str | None) -> int:
     DEBUG, INFO, WARN, WARNING, ERROR, CRITICAL and FATAL. Any other name
     raises InvalidOption.
     """
-    if value is None:
+    raw = cast(object, value)
+    if raw is None:
         return logging.INFO
-    if isinstance(value, int):
-        return value
-    level = _LEVEL_NAMES.get(value.strip().upper())
+    if isinstance(raw, bool):
+        raise InvalidOption(
+            "log_level",
+            f"expected an int or level name string, got {raw!r}",
+        )
+    if isinstance(raw, int):
+        return raw
+    if not isinstance(raw, str):
+        raise InvalidOption(
+            "log_level",
+            f"expected an int or level name string, got {raw!r}",
+        )
+    level = _LEVEL_NAMES.get(raw.strip().upper())
     if level is None:
         raise InvalidOption(
             "log_level",
-            f"unknown level name {value!r} (use DEBUG, INFO, WARN, ERROR or FATAL)",
+            f"unknown level name {raw!r} (use DEBUG, INFO, WARN, ERROR or FATAL)",
         )
     return level
 

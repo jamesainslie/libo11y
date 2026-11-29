@@ -8,7 +8,7 @@ GO_TEST_P ?= 4
 # gate runs on each module separately.
 GO_MODULES := go go/o11ygin go/o11yconnect go/o11ysql go/o11yrum go/o11ymcp ops
 
-.PHONY: spec-check spec-generate spec-drift ops-generate ops-check ops-integration-up ops-integration-down ops-integration ops-promtool-test ops-release-check ops-release-check-test test lint vet tidy-check vuln release-check zig-release-check python-release-check rust-release-check rust-release-check-test c-release-check dotnet-release-check o11yrum-release-check print-o11yrum-release-version o11yrum-image o11ymcp-release-check print-o11ymcp-release-version o11ymcp-image schema-published schema-published-test release-notes-test release-tag-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ts-install ts-check ts-size ts-browser-test ts-rn-check rum-e2e rust-check rust-msrv zig-check zig-integrations-check zig-hygiene-test python-check python-hygiene-test c-check c-sanitize ruby-check ruby-release-check ruby-gem-plan-test dotnet-check java-check java-hygiene-test java-release-check java-central-publish-test ci
+.PHONY: spec-check spec-generate spec-drift ops-generate ops-check ops-integration-up ops-integration-down ops-integration ops-promtool-test ops-release-check ops-release-check-test test lint vet tidy-check vuln release-check zig-release-check python-release-check rust-release-check rust-release-check-test c-release-check dotnet-release-check o11yrum-release-check print-o11yrum-release-version o11yrum-image o11ymcp-release-check print-o11ymcp-release-version o11ymcp-image schema-published schema-published-test release-notes-test release-tag-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ts-install ts-check ts-size ts-browser-test ts-rn-check rum-e2e rust-check rust-msrv zig-check zig-integrations-check zig-hygiene-test python-check python-hygiene-test c-check c-sanitize ruby-check ruby-release-check ruby-gem-plan-test dotnet-check java-check java-format java-hygiene-test java-release-check java-central-publish-test ci
 
 # Validate the spec registry against the libo11y policy suite (naming,
 # ownership, sensitivity, cardinality, events, units).
@@ -32,6 +32,19 @@ spec-drift: spec-generate
 	git diff --exit-code -- $(GENERATED)
 	@untracked="$$(git ls-files --others --exclude-standard -- $(GENERATED))"; \
 	if [ -n "$$untracked" ]; then echo "untracked generated files:"; echo "$$untracked"; exit 1; fi
+
+# Regenerate skill generated sections, agents/llms.txt, agents/llms-full.txt,
+# and the embedded docs corpus in go/o11ymcp.
+.PHONY: agents agents-drift
+agents:
+	cd go/o11ymcp && go run ./cmd/agentgen -root ../..
+	cd go/o11ymcp && go generate ./internal/docs
+
+# CI gate: generated agent files, embedded docs corpus, and eval policy tests must pass.
+agents-drift:
+	cd go/o11ymcp && go run ./cmd/agentgen -root ../.. -check
+	cd go/o11ymcp && go test -run '^TestCorpusMatchesRepoSources$$' -count=1 ./internal/docs
+	scripts/o11ymcp-eval-test.sh
 
 # Regenerate the ops pack's dashboards, rules and kustomization from
 # ops/internal/pack.
@@ -77,6 +90,8 @@ ts-install:
 
 ts-check: ts-install
 	cd ts && bun run lint && bun run typecheck && bun run build && bun run api:check && bun run test:bun && bun run test:node
+	node --test ts/packages/mcp/wrapper.test.mjs
+	cd ts && ./node_modules/.bin/tsc -p ../agents/examples/ts/tsconfig.json --noEmit && bun test ../agents/examples/ts/server.test.ts
 
 # The browser bundle size budgets in ts/size-budget.json: each entry and each
 # collector delta, minified and gzip-compressed, against its budget.
@@ -130,6 +145,7 @@ rust-check:
 	cd rust && cargo clippy --workspace --all-targets --all-features -j $(RUST_JOBS) -- -D warnings
 	cd rust && cargo test --workspace --all-features -j $(RUST_JOBS) -- --test-threads=$(RUST_JOBS)
 	cd rust && RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features -j $(RUST_JOBS)
+	cd agents/examples/rust && cargo test -j $(RUST_JOBS) -- --test-threads=$(RUST_JOBS)
 
 # The minimum supported Rust version, rust-version in rust/Cargo.toml.
 RUST_MSRV ?= 1.88
@@ -145,6 +161,7 @@ vet:
 
 test:
 	@set -e; for m in $(GO_MODULES); do echo "go test: $$m"; (cd $$m && go test -race -p $(GO_TEST_P) -count=1 ./...); done
+	@echo "go test: agents/examples/go"; (cd agents/examples/go && go test -race -p $(GO_TEST_P) -count=1 ./...)
 
 lint:
 	@set -e; for m in $(GO_MODULES); do echo "golangci-lint: $$m"; (cd $$m && golangci-lint run ./...); done
@@ -200,7 +217,7 @@ JAVA_RELEASE_VERSION ?= v0.1.0
 # o11yrum-release-check.sh validates and the release workflow requires to
 # match the tag. Moves only in a release commit, together with the
 # script's default and a dated go/o11yrum/CHANGELOG.md section.
-O11YRUM_RELEASE_VERSION ?= v0.3.0
+O11YRUM_RELEASE_VERSION ?= v0.4.0
 
 # The o11ymcp MCP server module's own version line (go/o11ymcp/vX.Y.Z),
 # which o11ymcp-release-check.sh validates and the release workflow
@@ -406,6 +423,7 @@ zig-check: zig-hygiene-test
 	$(ZIG_FMT)
 	zig build test -j$(ZIG_BUILD_J) -Doptimize=Debug
 	zig build test -j$(ZIG_BUILD_J) -Doptimize=ReleaseSafe
+	cd agents/examples/zig && zig build test -j$(ZIG_BUILD_J)
 	scripts/zig-hygiene.sh
 
 # Optional Zig integration suites (o11yhttpz, o11ypg, o11ysqlite) in Debug and
@@ -429,10 +447,11 @@ PYTHON_LD_PATH := $(if $(wildcard /run/current-system/sw/share/nix-ld/lib),LD_LI
 # lint, strict typecheck, tests with branch coverage, and the hygiene gate.
 python-check: python-hygiene-test
 	cd python && uv sync --frozen --all-extras --dev
-	cd python && uv run --frozen --no-sync ruff format --check src tests
-	cd python && uv run --frozen --no-sync ruff check src tests
-	cd python && uv run --frozen --no-sync pyright
+	cd python && uv run --frozen --no-sync ruff format --check src tests ../agents/examples/python
+	cd python && uv run --frozen --no-sync ruff check src tests ../agents/examples/python
+	cd python && uv run --frozen --no-sync pyright src tests ../agents/examples/python
 	cd python && $(PYTHON_LD_PATH) uv run --frozen --no-sync pytest -n $(PYTHON_WORKERS) --cov=libo11y --cov-branch
+	cd python && $(PYTHON_LD_PATH) uv run --frozen --no-sync pytest ../agents/examples/python
 	scripts/python-hygiene.sh
 
 # Test python-hygiene.sh against fixture trees.
@@ -457,6 +476,8 @@ c-check:
 	set -eu; \
 	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include c/examples/quickstart.c c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/qs-static"; \
 	"$$tmp/qs-static"; \
+	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include agents/examples/c/quickstart.c c/zig-out/lib/libo11ytest.a c/zig-out/lib/libo11y.a -lpthread -lm -o "$$tmp/agents-c"; \
+	"$$tmp/agents-c"; \
 	cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include c/examples/quickstart.c -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/qs-shared"; \
 	"$$tmp/qs-shared"; \
 	printf '%s\n' \
@@ -546,7 +567,7 @@ c-sanitize:
 # check with its test.
 ruby-check: ruby-hygiene-test
 	cd ruby && (bundle check || BUNDLE_FROZEN=true bundle install)
-	cd ruby && bundle exec rspec
+	cd ruby && bundle exec rspec && bundle exec rspec ../agents/examples/ruby/quickstart_spec.rb
 	cd ruby && bundle exec rubocop --format simple
 	scripts/ruby-hygiene.sh ruby/lib
 
@@ -564,10 +585,13 @@ dotnet-check:
 	cd dotnet && dotnet build Libo11y.sln --configuration Release -maxcpucount:$(DOTNET_MAXCPU) --disable-build-servers
 	cd dotnet && dotnet test Libo11y.sln --configuration Release --no-build
 	cd dotnet && dotnet run --project src/Libo11y.Cli --configuration Release --no-build -- registry check ../conformance/appregistry/valid.yaml
+	cd agents/examples/dotnet && dotnet test Examples.csproj --configuration Release -maxcpucount:$(DOTNET_MAXCPU) --disable-build-servers
 	scripts/dotnet-hygiene.sh dotnet/src
 
-# Java Maven reactor (java/): compile on Java 21 with -Xlint:all minus the
-# processing, serial and try categories, and -Werror; run all unit, shared
+# Java Maven reactor (java/): compile on Java 21 with -Xlint:all minus the try
+# category (and processing in the Spring Boot starter), Error Prone, NullAway
+# on main code, and -Werror, under the Maven Enforcer rules, after a Spotless
+# format check (make java-format fixes it); run all unit, shared
 # conformance, Micrometer, Spring Boot, CLI, and OTLP wire suites; run the CLI
 # from the built classes against a valid registry; then the hygiene gate and
 # its test.
@@ -575,7 +599,16 @@ java-check: java-hygiene-test
 	cd java && mvn -B test dependency:build-classpath -Dmdep.includeScope=runtime -Dmdep.outputFile=target/runtime-classpath.txt
 	@out="$$(java -cp "java/libo11y-cli/target/classes:$$(cat java/libo11y-cli/target/runtime-classpath.txt)" ing.o11y.libo11y.cli.Main registry check conformance/appregistry/valid.yaml)" || { echo "java-check: the CLI rejected conformance/appregistry/valid.yaml" >&2; exit 1; }; \
 	case "$$out" in "conformance/appregistry/valid.yaml: ok ("*) echo "$$out" ;; *) echo "java-check: unexpected CLI output: $$out" >&2; exit 1 ;; esac
+	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	cp="java/libo11y-spec/target/classes:java/libo11y/target/classes:java/libo11y-test/target/classes:$$(cat java/libo11y-test/target/runtime-classpath.txt)"; \
+	javac --release 21 -Xlint:all,-processing,-serial,-try -Werror -cp "$$cp" -d "$$tmp" agents/examples/java/QuickstartExample.java && \
+	java -cp "$$tmp:$$cp" QuickstartExample
 	scripts/java-hygiene.sh java
+
+# Rewrite the Java sources in the palantir-java-format style that
+# java-check enforces through Spotless.
+java-format:
+	cd java && mvn -B spotless:apply
 
 # Test java-hygiene.sh against fixture trees.
 java-hygiene-test:
@@ -583,4 +616,4 @@ java-hygiene-test:
 
 # vuln runs last: it depends on the advisory database and the toolchain's
 # patch level, so local runs exercise every other gate first.
-ci: lint vet test tidy-check spec-check spec-drift ops-check ops-integration ts-check ts-size ts-browser-test ts-rn-check rum-e2e o11yrum-image o11ymcp-image rust-check rust-msrv zig-check python-check c-check ruby-check dotnet-check java-check schema-published-test release-notes-test release-tag-test ops-promtool-test ops-release-check-test rust-release-check-test java-central-publish-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ruby-gem-plan-test release-check vuln
+ci: lint vet test tidy-check spec-check spec-drift agents-drift ops-check ops-integration ts-check ts-size ts-browser-test ts-rn-check rum-e2e o11yrum-image o11ymcp-image rust-check rust-msrv zig-check python-check c-check ruby-check dotnet-check java-check schema-published-test release-notes-test release-tag-test ops-promtool-test ops-release-check-test rust-release-check-test java-central-publish-test ts-browser-bundle-test ts-rn-bundle-test ts-npm-plan-test ruby-gem-plan-test release-check vuln

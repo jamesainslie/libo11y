@@ -6,10 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import ing.o11y.libo11y.O11yRecord;
+import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.common.KeyValue;
+import io.opentelemetry.api.common.Value;
+import io.opentelemetry.api.logs.Severity;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
 import io.opentelemetry.api.trace.SpanKind;
@@ -17,7 +21,10 @@ import io.opentelemetry.api.trace.TraceFlags;
 import io.opentelemetry.api.trace.TraceState;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
+import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.common.InstrumentationScopeInfo;
+import io.opentelemetry.sdk.logs.LogRecordProcessor;
+import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
 import io.opentelemetry.sdk.metrics.data.DoubleExemplarData;
@@ -29,6 +36,9 @@ import io.opentelemetry.sdk.metrics.internal.data.ImmutableSumData;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.testing.logs.TestLogRecordData;
 import io.opentelemetry.sdk.testing.trace.TestSpanData;
+import io.opentelemetry.sdk.trace.ReadWriteSpan;
+import io.opentelemetry.sdk.trace.ReadableSpan;
+import io.opentelemetry.sdk.trace.SpanProcessor;
 import io.opentelemetry.sdk.trace.data.EventData;
 import io.opentelemetry.sdk.trace.data.LinkData;
 import io.opentelemetry.sdk.trace.data.SpanData;
@@ -37,6 +47,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
@@ -66,12 +77,17 @@ class AssertConformsTest {
     @Test
     void conformingTelemetryOnEverySignalPasses(O11yRecorder rec) {
         Telemetry t = rec.telemetry();
-        Span span = t.tracer("app").spanBuilder("op").setAttribute("order.id", "o-1").startSpan();
+        Span span = t.tracer("app")
+                .spanBuilder("op")
+                .setAttribute("order.id", "o-1")
+                .startSpan();
         try (Scope ignored = span.makeCurrent()) {
             span.addEvent("step", Attributes.of(AttributeKey.stringKey("step.name"), "charge"));
             t.logger().info("inside", Map.of("order.id", "o-1"));
             t.event(Spec.Events.REQUEST_SUMMARY, completeSummary());
-            t.meter("app").histogramBuilder("app.latency").build()
+            t.meter("app")
+                    .histogramBuilder("app.latency")
+                    .build()
                     .record(0.5, Attributes.of(AttributeKey.stringKey("region"), "eu"), Context.current());
         } finally {
             span.end();
@@ -83,7 +99,12 @@ class AssertConformsTest {
 
     @Test
     void secretOnSpanFailsThroughTheViolationCounter(O11yRecorder rec) {
-        rec.telemetry().tracer("app").spanBuilder("op").setAttribute(SECRET_KEY, "Bearer x").startSpan().end();
+        rec.telemetry()
+                .tracer("app")
+                .spanBuilder("op")
+                .setAttribute(SECRET_KEY, "Bearer x")
+                .startSpan()
+                .end();
         // The pipeline dropped it: nothing is in the clear.
         assertEquals(null, rec.spans().get(0).getAttributes().get(AttributeKey.stringKey(SECRET_KEY)));
         AssertionError err = conformanceFailure(rec);
@@ -101,7 +122,8 @@ class AssertConformsTest {
     void secretOnResourceFailsAndNamesTheOptions() {
         try (O11yRecorder rec = O11yRecorder.start(b -> b.resourceAttribute(SECRET_KEY, "Bearer x"))) {
             AssertionError err = conformanceFailure(rec);
-            assertTrue(err.getMessage().contains("put a secret-classified attribute on the resource"), err.getMessage());
+            assertTrue(
+                    err.getMessage().contains("put a secret-classified attribute on the resource"), err.getMessage());
         }
     }
 
@@ -123,8 +145,10 @@ class AssertConformsTest {
     void emptyRequestSummaryFailsForEachMissingAttribute(O11yRecorder rec) {
         rec.telemetry().event(Spec.Events.REQUEST_SUMMARY, Map.of());
         AssertionError err = conformanceFailure(rec);
-        for (String req : List.of("http.request.method", "http.response.status_code", "o11y.outcome", "o11y.duration")) {
-            assertTrue(err.getMessage().contains("event o11y.request.summary: missing required attribute " + req),
+        for (String req :
+                List.of("http.request.method", "http.response.status_code", "o11y.outcome", "o11y.duration")) {
+            assertTrue(
+                    err.getMessage().contains("event o11y.request.summary: missing required attribute " + req),
                     err.getMessage());
         }
     }
@@ -142,8 +166,10 @@ class AssertConformsTest {
     void requiredTemplateNeedsAKeyAfterThePrefix(O11yRecorder rec) {
         rec.telemetry().event(Spec.Events.TELEMETRY_CONFIGURED, Map.of("o11y.config", "x"));
         AssertionError err = conformanceFailure(rec);
-        assertTrue(err.getMessage().contains(
-                "event o11y.telemetry.configured: missing required template attribute o11y.config.<key>"),
+        assertTrue(
+                err.getMessage()
+                        .contains(
+                                "event o11y.telemetry.configured: missing required template attribute o11y.config.<key>"),
                 err.getMessage());
     }
 
@@ -186,8 +212,10 @@ class AssertConformsTest {
     void secretOnSpanAttributesInTheClearFails(O11yRecorder rec) {
         rec.spanExporter().export(List.of(spanWith(secretAttrs(), List.of(), List.of())));
         AssertionError err = conformanceFailure(rec);
-        assertTrue(err.getMessage().contains(
-                "span \"leaky\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+        assertTrue(
+                err.getMessage()
+                        .contains("span \"leaky\" carries secret-classified attribute \"" + SECRET_KEY
+                                + "\" in the clear"),
                 err.getMessage());
     }
 
@@ -196,7 +224,8 @@ class AssertConformsTest {
         EventData ev = EventData.create(1L, "retry", secretAttrs());
         rec.spanExporter().export(List.of(spanWith(Attributes.empty(), List.of(ev), List.of())));
         AssertionError err = conformanceFailure(rec);
-        assertTrue(err.getMessage().contains("span \"leaky\" event \"retry\" carries secret-classified attribute"),
+        assertTrue(
+                err.getMessage().contains("span \"leaky\" event \"retry\" carries secret-classified attribute"),
                 err.getMessage());
     }
 
@@ -206,8 +235,8 @@ class AssertConformsTest {
                 SpanContext.create(TRACE_ID, SPAN_ID, TraceFlags.getSampled(), TraceState.getDefault()), secretAttrs());
         rec.spanExporter().export(List.of(spanWith(Attributes.empty(), List.of(), List.of(link))));
         AssertionError err = conformanceFailure(rec);
-        assertTrue(err.getMessage().contains("span \"leaky\" link carries secret-classified attribute"),
-                err.getMessage());
+        assertTrue(
+                err.getMessage().contains("span \"leaky\" link carries secret-classified attribute"), err.getMessage());
     }
 
     @Test
@@ -230,30 +259,125 @@ class AssertConformsTest {
                 .build();
         rec.logExporter().export(List.of(leaked));
         AssertionError err = conformanceFailure(rec);
-        assertTrue(err.getMessage().contains(
-                "log record \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+        assertTrue(
+                err.getMessage()
+                        .contains("log record \"login\" carries secret-classified attribute \"" + SECRET_KEY
+                                + "\" in the clear"),
                 err.getMessage());
+    }
+
+    private static LogRecordData logRecordWith(O11yRecorder rec, Attributes attrs) {
+        return TestLogRecordData.builder()
+                .setResource(rec.telemetry().resource())
+                .setInstrumentationScopeInfo(InstrumentationScopeInfo.create("bridge"))
+                .setTimestamp(1L, java.util.concurrent.TimeUnit.NANOSECONDS)
+                .setBody("login")
+                .setAttributes(attrs)
+                .build();
+    }
+
+    private static List<String> logProblems(O11yRecorder rec, List<LogRecordData> records, Map<String, Object> attrs) {
+        List<String> problems = new ArrayList<>();
+        StructuredLogger.LogEntry entry =
+                new StructuredLogger.LogEntry(java.time.Instant.EPOCH, Severity.INFO, "login", null, "", "", "", attrs);
+        ConformanceChecks.checkLogs(rec.telemetry().policy(), records, List.of(entry), problems);
+        return problems;
+    }
+
+    @Test
+    void secretNestedInAKeyValueListLogAttributeFails(O11yRecorder rec) {
+        Attributes attrs = Attributes.of(
+                AttributeKey.valueKey("http"),
+                Value.of(KeyValue.of("request.header.authorization", Value.of("Bearer x"))));
+        List<String> problems = logProblems(rec, List.of(logRecordWith(rec, attrs)), Map.of());
+        assertEquals(
+                List.of("log record \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void secretInAMapInsideAnArrayLogAttributeFails(O11yRecorder rec) {
+        Value<?> header = Value.of(KeyValue.of("header.authorization", Value.of("Bearer x")));
+        Attributes attrs = Attributes.of(AttributeKey.valueKey("http.request"), Value.of(List.of(header, header)));
+        List<String> problems = logProblems(rec, List.of(logRecordWith(rec, attrs)), Map.of());
+        assertEquals(
+                List.of("log record \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void compositeUnderASecretLogAttributeKeyFails(O11yRecorder rec) {
+        Attributes attrs = Attributes.of(
+                AttributeKey.valueKey("http.request"),
+                Value.of(KeyValue.of("header.authorization", Value.of(KeyValue.of("scheme", Value.of("Bearer"))))));
+        List<String> problems = logProblems(rec, List.of(logRecordWith(rec, attrs)), Map.of());
+        assertEquals(
+                List.of("log record \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void secretInAMapInsideAListOnALogEntryFails(O11yRecorder rec) {
+        Map<String, Object> header = Map.of("header.authorization", "Bearer x");
+        List<String> problems = logProblems(rec, List.of(), Map.of("http.request", List.of(header, header)));
+        assertEquals(
+                List.of("log entry \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void secretInAMapInsideAnArrayOnALogEntryFails(O11yRecorder rec) {
+        Object[] headers = {Map.of("header.authorization", "Bearer x")};
+        List<String> problems = logProblems(rec, List.of(), Map.of("http.request", headers));
+        assertEquals(
+                List.of("log entry \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void compositeUnderASecretKeyOnALogEntryFails(O11yRecorder rec) {
+        List<String> problems =
+                logProblems(rec, List.of(), Map.of(SECRET_KEY, Map.of("scheme", "Bearer", "token", "x")));
+        assertEquals(
+                List.of("log entry \"login\" carries secret-classified attribute \"" + SECRET_KEY + "\" in the clear"),
+                problems);
+    }
+
+    @Test
+    void cleanNestedLogAttributesPass(O11yRecorder rec) {
+        Attributes attrs = Attributes.of(
+                AttributeKey.valueKey("http"),
+                Value.of(KeyValue.of("request.method", Value.of(List.of(Value.of("GET"))))));
+        Map<String, Object> nested = new LinkedHashMap<>();
+        nested.put("request.method", List.of(Map.of("verb", "GET")));
+        nested.put("optional", null);
+        List<String> problems = logProblems(rec, List.of(logRecordWith(rec, attrs)), Map.of("http", nested));
+        assertEquals(List.of(), problems);
     }
 
     private static MetricData sumWithExemplar(Attributes pointAttrs, Attributes exemplarAttrs) {
         DoubleExemplarData ex = ImmutableDoubleExemplarData.create(
-                exemplarAttrs, 2L,
-                SpanContext.create(TRACE_ID, SPAN_ID, TraceFlags.getSampled(), TraceState.getDefault()), 1.0);
+                exemplarAttrs,
+                2L,
+                SpanContext.create(TRACE_ID, SPAN_ID, TraceFlags.getSampled(), TraceState.getDefault()),
+                1.0);
         return ImmutableMetricData.createDoubleSum(
                 Resource.empty(),
                 InstrumentationScopeInfo.create("app"),
                 "app.total",
                 "",
                 "1",
-                ImmutableSumData.create(true, AggregationTemporality.CUMULATIVE,
+                ImmutableSumData.create(
+                        true,
+                        AggregationTemporality.CUMULATIVE,
                         List.of(ImmutableDoublePointData.create(1L, 2L, pointAttrs, 1.0, List.of(ex)))));
     }
 
     @Test
     void secretOnExemplarFilteredAttributesFails(O11yRecorder rec) {
         List<String> problems = new ArrayList<>();
-        ConformanceChecks.checkMetrics(rec.telemetry().policy(),
-                List.of(sumWithExemplar(Attributes.empty(), secretAttrs())), problems);
+        ConformanceChecks.checkMetrics(
+                rec.telemetry().policy(), List.of(sumWithExemplar(Attributes.empty(), secretAttrs())), problems);
         assertEquals(1, problems.size(), problems.toString());
         assertTrue(problems.get(0).contains("exemplar"), problems.toString());
         assertTrue(problems.get(0).contains(SECRET_KEY), problems.toString());
@@ -262,8 +386,10 @@ class AssertConformsTest {
     @Test
     void piiOnExemplarFilteredAttributesFailsUnlessKept(O11yRecorder rec) {
         List<String> problems = new ArrayList<>();
-        ConformanceChecks.checkMetrics(rec.telemetry().policy(),
-                List.of(sumWithExemplar(Attributes.empty(), Attributes.of(AttributeKey.stringKey("device.id"), "dev-123"))),
+        ConformanceChecks.checkMetrics(
+                rec.telemetry().policy(),
+                List.of(sumWithExemplar(
+                        Attributes.empty(), Attributes.of(AttributeKey.stringKey("device.id"), "dev-123"))),
                 problems);
         assertEquals(1, problems.size(), problems.toString());
     }
@@ -271,8 +397,8 @@ class AssertConformsTest {
     @Test
     void secretOnMetricPointFails(O11yRecorder rec) {
         List<String> problems = new ArrayList<>();
-        ConformanceChecks.checkMetrics(rec.telemetry().policy(),
-                List.of(sumWithExemplar(secretAttrs(), Attributes.empty())), problems);
+        ConformanceChecks.checkMetrics(
+                rec.telemetry().policy(), List.of(sumWithExemplar(secretAttrs(), Attributes.empty())), problems);
         assertEquals(1, problems.size(), problems.toString());
         assertTrue(problems.get(0).contains("metric app.total"), problems.toString());
     }
@@ -280,7 +406,8 @@ class AssertConformsTest {
     @Test
     void cleanExemplarPasses(O11yRecorder rec) {
         List<String> problems = new ArrayList<>();
-        ConformanceChecks.checkMetrics(rec.telemetry().policy(),
+        ConformanceChecks.checkMetrics(
+                rec.telemetry().policy(),
                 List.of(sumWithExemplar(Attributes.empty(), Attributes.of(AttributeKey.stringKey("region"), "eu"))),
                 problems);
         assertEquals(List.of(), problems);
@@ -290,7 +417,8 @@ class AssertConformsTest {
 
     @Test
     void customEnvironmentFromExtraEnvironmentsPasses() {
-        try (O11yRecorder rec = O11yRecorder.start(b -> b.addExtraEnvironment("perf").environment("perf"))) {
+        try (O11yRecorder rec =
+                O11yRecorder.start(b -> b.addExtraEnvironment("perf").environment("perf"))) {
             assertDoesNotThrow(rec::assertConforms);
         }
     }
@@ -307,8 +435,10 @@ class AssertConformsTest {
     void missingTierZeroAttributeFails() {
         try (O11yRecorder rec = O11yRecorder.start(b -> b.strictIdentity(false).environment(""))) {
             AssertionError err = conformanceFailure(rec);
-            assertTrue(err.getMessage().contains(
-                    "resource missing required tier-0 attribute \"deployment.environment.name\""), err.getMessage());
+            assertTrue(
+                    err.getMessage()
+                            .contains("resource missing required tier-0 attribute \"deployment.environment.name\""),
+                    err.getMessage());
         }
     }
 
@@ -318,20 +448,91 @@ class AssertConformsTest {
     void bufferedSpanIsFlushedBeforeTheChecks() {
         io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter batched =
                 io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter.create();
-        try (O11yRecorder rec = O11yRecorder.start(b -> b.addSpanProcessor(
-                io.opentelemetry.sdk.trace.export.BatchSpanProcessor.builder(batched)
+        try (O11yRecorder rec = O11yRecorder.start(
+                b -> b.addSpanProcessor(io.opentelemetry.sdk.trace.export.BatchSpanProcessor.builder(batched)
                         .setScheduleDelay(java.time.Duration.ofHours(1))
                         .build()))) {
-            rec.telemetry().tracer("app").spanBuilder("op").setAttribute(SECRET_KEY, "x").startSpan().end();
+            rec.telemetry()
+                    .tracer("app")
+                    .spanBuilder("op")
+                    .setAttribute(SECRET_KEY, "x")
+                    .startSpan()
+                    .end();
             assertEquals(0, batched.getFinishedSpanItems().size());
             conformanceFailure(rec);
             assertEquals(1, batched.getFinishedSpanItems().size());
         }
     }
 
+    private static SpanProcessor spanProcessorFlushing(Supplier<CompletableResultCode> flush) {
+        return new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode forceFlush() {
+                return flush.get();
+            }
+        };
+    }
+
+    @Test
+    void failedTraceFlushFailsTheChecks() {
+        try (O11yRecorder rec =
+                O11yRecorder.start(b -> b.addSpanProcessor(spanProcessorFlushing(CompletableResultCode::ofFailure)))) {
+            AssertionError err = conformanceFailure(rec);
+            assertTrue(
+                    err.getMessage().contains("flushing the trace and log pipelines before the checks failed"),
+                    err.getMessage());
+        }
+    }
+
+    @Test
+    void timedOutLogFlushFailsTheChecks() {
+        // Completed only after the assertion, so closing the recorder does not wait on it too.
+        CompletableResultCode pending = new CompletableResultCode();
+        LogRecordProcessor stuck = new LogRecordProcessor() {
+            @Override
+            public void onEmit(Context context, ReadWriteLogRecord logRecord) {}
+
+            @Override
+            public CompletableResultCode forceFlush() {
+                return pending;
+            }
+        };
+        try (O11yRecorder rec = O11yRecorder.start(b -> b.addLogRecordProcessor(stuck))) {
+            rec.telemetry().event(Spec.Events.REQUEST_SUMMARY, Map.of());
+            AssertionError err = conformanceFailure(rec);
+            pending.succeed();
+            assertTrue(
+                    err.getMessage().contains("flushing the trace and log pipelines before the checks timed out"),
+                    err.getMessage());
+            // The checks still run after a failed flush, so every problem is reported at once.
+            assertTrue(err.getMessage().contains("missing required attribute"), err.getMessage());
+        }
+    }
+
     @Test
     void reportsEveryProblemAtOnce(O11yRecorder rec) {
-        rec.telemetry().tracer("app").spanBuilder("op").setAttribute(SECRET_KEY, "x").startSpan().end();
+        rec.telemetry()
+                .tracer("app")
+                .spanBuilder("op")
+                .setAttribute(SECRET_KEY, "x")
+                .startSpan()
+                .end();
         rec.telemetry().event(Spec.Events.REQUEST_SUMMARY, Map.of());
         AssertionError err = conformanceFailure(rec);
         assertTrue(err.getMessage().startsWith("libo11y conformance check failed"), err.getMessage());

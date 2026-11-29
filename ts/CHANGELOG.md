@@ -125,6 +125,15 @@ adhere to [Semantic Versioning](https://semver.org/).
 - `@libo11y/webext`: the manifest version is now the detected
   `service.version`, below `OTEL_RESOURCE_ATTRIBUTES` in `env` and the
   `serviceVersion` option. In 0.4.0 it beat `OTEL_RESOURCE_ATTRIBUTES`.
+- `@libo11y/web/portable`: exports `shutdownWithin`, which
+  `@libo11y/react-native` uses to bound delivery shutdown against the
+  caller's deadline, and `DeliveryOptions.disabled` to prevent queue
+  draining when `OTEL_SDK_DISABLED=true`.
+- `@libo11y/rum`: `SessionStore` and `ConfigCacheStorage` add an optional
+  `flush()` method that `revoke()` awaits so asynchronous stores (such as
+  `@libo11y/rum-react-native` and `@libo11y/rum/webext`) finish removing
+  stored data before revocation completes. `RemoteConfigClient` adds an
+  optional `pin()` method and `RumPlatformOptions` adds `logExporter`.
 
 ### Fixed
 
@@ -204,6 +213,57 @@ adhere to [Semantic Versioning](https://semver.org/).
   sync with package manifests.
 - The release packer rejects declarations and source maps left by
   removed source files.
+- `@libo11y/core`: `WideRecord.max()` ignores `NaN`, matching Go's
+  `Record.Max`. Consent gating wraps SDK-managed span and log exporters
+  (including injected and console exporters) so a revocation flush drops
+  buffered records instead of exporting them.
+- `@libo11y/test`: `assertCorrelated()` checks `span_id` alongside
+  `trace_id`, matching Go's `AssertCorrelated` and `docs/SPEC.md`.
+- `@libo11y/web`, `@libo11y/webext` and `@libo11y/react-native`: consent
+  revocation invalidates the active grant epoch so spans and fetch/XHR
+  duration metrics started before a revoke are dropped even if they end
+  after a later regrant, in-flight sends started before a revoke are not
+  retried after a regrant, and `delivery.clear()` aborts any in-flight
+  drain send immediately and waits only for racing queue writes before
+  clearing durable storage. `shutdown({ timeoutMillis })` bounds lease
+  rescheduling to the caller's deadline, `ConsoleMetricExporter` enforces
+  the consent boundary across revoke and regrant, and
+  `OTEL_SDK_DISABLED=true` stops retry-queue drains and webext worker
+  batch acceptance while keeping hermetic mode independent.
+- `@libo11y/react-native` and `@libo11y/rum-react-native`: cumulative
+  metrics enforce the consent boundary across revoke and regrant, a
+  `denied` start clears persisted queue and RUM storage before setup
+  resolves, `revoke()` starts clearing the delivery queue before flushing
+  and awaits asynchronous storage removal through `@libo11y/rum/core`
+  without leaking consent listeners on shutdown, and
+  `shutdown({ timeoutMillis })` bounds delivery teardown to the caller's
+  deadline.
+- `@libo11y/rum`: `OTEL_SDK_DISABLED=true` suppresses collectors,
+  sessions, remote config polling, bootstrap replay and replay uploads;
+  a `denied` start or `revoke()` erases stored session, config cache and
+  retention buffer regardless of `OTEL_SDK_DISABLED` or whether
+  `rum.remoteConfig` is configured; console-routed and injected span and
+  log exporters hold unkept records in memory (serialized and accounted
+  for in shutdown) instead of routing through HTTP retention; retention
+  flush preserves batches belonging to other still-eligible sessions;
+  `shutdown({ timeoutMillis })` bounds teardown of pending delivery and
+  promoted exports; remote config lookup requires an exact version match,
+  preserves the live document and ETag on misses, and persists pinned
+  session documents across reloads and tabs while applying immediate kill
+  switches; unsupported OTLP trace protocols fail setup with
+  `UNSUPPORTED_PROTOCOL` even without an endpoint; and `composeProcessors`
+  forwards `onEnding`.
+- `@libo11y/rum-replay`: replay segments compute `start` and `end` as the
+  minimum and maximum event timestamps so a delayed checkout never emits
+  `start > end`; segment numbering keeps bounded per-session counters
+  across tabs and mid-session storage failures; the uploader bounds
+  admission before compression, enforces `maxQueue` and `maxQueueBytes`
+  strictly including the active upload, attaches an `AbortController`
+  timeout per attempt and aborts on `clear()`; and replay stays off if a
+  resumed session names an unresolved remote config version.
+- `@libo11y/webext`: content script `shutdown()` removes traced
+  `onMessage` listeners registered through `createTracedMessaging`,
+  matching worker shutdown.
 
 ## [0.4.0] - 2026-11-27
 

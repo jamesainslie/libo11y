@@ -17,6 +17,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Records the export failures of one signal so a shutdown or flush can report them. The batch
@@ -39,6 +40,8 @@ public final class ExportFailures {
 
     /** Raised for an export that failed without saying why. */
     public static final class ExportFailedException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
         ExportFailedException(String message) {
             super(message);
         }
@@ -70,7 +73,7 @@ public final class ExportFailures {
          * did, the failure itself when one export failed, and otherwise an
          * {@link ExportFailedException} that counts them and carries the first few as suppressed.
          */
-        public synchronized Throwable close() {
+        public synchronized @Nullable Throwable close() {
             open.remove(this);
             if (count == 0) {
                 return null;
@@ -78,8 +81,8 @@ public final class ExportFailures {
             if (count == 1) {
                 return failures.get(0);
             }
-            ExportFailedException all = new ExportFailedException(String.format(
-                    Locale.ROOT, "%d %s exports failed", count, signal));
+            ExportFailedException all =
+                    new ExportFailedException(String.format(Locale.ROOT, "%d %s exports failed", count, signal));
             failures.forEach(all::addSuppressed);
             return all;
         }
@@ -104,9 +107,9 @@ public final class ExportFailures {
         return result;
     }
 
-    private <T> T rethrowAfterRecording(RuntimeException ex) {
+    private RuntimeException recorded(RuntimeException ex) {
         record(ex);
-        throw ex;
+        return ex;
     }
 
     /** Wraps {@code delegate} so its failed exports are recorded. */
@@ -117,7 +120,7 @@ public final class ExportFailures {
                 try {
                     return watch(delegate.export(spans));
                 } catch (RuntimeException ex) {
-                    return rethrowAfterRecording(ex);
+                    throw recorded(ex);
                 }
             }
 
@@ -146,7 +149,7 @@ public final class ExportFailures {
                 try {
                     return watch(delegate.export(logs));
                 } catch (RuntimeException ex) {
-                    return rethrowAfterRecording(ex);
+                    throw recorded(ex);
                 }
             }
 
@@ -175,7 +178,7 @@ public final class ExportFailures {
                 try {
                     return watch(delegate.export(metrics));
                 } catch (RuntimeException ex) {
-                    return rethrowAfterRecording(ex);
+                    throw recorded(ex);
                 }
             }
 

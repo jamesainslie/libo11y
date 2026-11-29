@@ -484,3 +484,38 @@ func TestReplacerCannotRenameToCorrelationKeys(t *testing.T) {
 		t.Errorf("nested = %v, want its own trace_id kept", records[0]["nested"])
 	}
 }
+
+// WithGroup("trace_id") or WithGroup("span_id") cannot emit a second
+// top-level correlation key on the record. A nested group of the same name
+// inside another group is untouched.
+func TestWithGroupCannotForgeCorrelationKeys(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	handler := fanout.New(fanout.Config{
+		Legs: []slog.Handler{fanout.Correlate(slog.NewJSONHandler(&buf, nil))},
+	})
+	sc := spanContext(t)
+	ctx := trace.ContextWithSpanContext(context.Background(), sc)
+
+	slog.New(handler).WithGroup(fanout.TraceIDKey).InfoContext(ctx, "m1", "x", "forged-trace")
+	slog.New(handler).WithGroup(fanout.SpanIDKey).With("x", "forged-span").InfoContext(ctx, "m2")
+	slog.New(handler).WithGroup("outer").WithGroup(fanout.TraceIDKey).InfoContext(ctx, "m3", "x", "nested-ok")
+
+	if strings.Contains(buf.String(), "forged") {
+		t.Errorf("WithGroup emitted forged correlation key: %s", buf.String())
+	}
+	records := parseJSONLines(t, &buf)
+	if len(records) != 3 {
+		t.Fatalf("got %d records, want 3", len(records))
+	}
+	for i, rec := range records {
+		if rec[fanout.TraceIDKey] != sc.TraceID().String() || rec[fanout.SpanIDKey] != sc.SpanID().String() {
+			t.Errorf("record %d correlation = %v/%v, want span's", i, rec[fanout.TraceIDKey], rec[fanout.SpanIDKey])
+		}
+	}
+	outer, _ := records[2]["outer"].(map[string]any)
+	nested, _ := outer[fanout.TraceIDKey].(map[string]any)
+	if nested["x"] != "nested-ok" {
+		t.Errorf("nested outer.trace_id = %v, want x=nested-ok", outer)
+	}
+}

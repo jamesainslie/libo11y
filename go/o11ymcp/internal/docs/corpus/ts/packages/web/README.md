@@ -81,20 +81,20 @@ never rejects, and every later call returns the first call's promise.
 
 In `pending` and `denied`, core records nothing. The sampler returns
 `NOT_RECORD`, metric measurements and observable callbacks are skipped, and
-no log record reaches the OTLP leg. A span that started while consent was
-granted and ends after a revoke is dropped. Nothing is buffered, so nothing
-from before the grant is sent after it. The console sink is not gated, because
+no log record reaches the OTLP leg. A span that started under an earlier
+grant is dropped when it ends, even after a regrant. Nothing is buffered
+while the recording gate is closed. The console sink is not gated, because
 nothing leaves the device through it. The `fetch` and XHR instrumentation
-create no span and inject no header while consent is not granted.
+create spans and inject headers only while the recording gate is open.
 
 - `consent.grant()` moves to `granted` and returns the new state. It
   returns `denied` when a respected privacy signal refuses it.
 - `consent.revoke()` moves to `denied` before it returns. It then clears
-  the IndexedDB queue at once and flushes the SDK buffers into the closed
+  the IndexedDB queue and flushes the SDK buffers into the closed
   gate, where they are dropped. The queue is cleared whether the flush
   succeeds, fails or runs to its deadline. The promise resolves when the
-  queues are clear and never rejects. A request already on the wire is not
-  recalled.
+  queues are clear and never rejects. A request already on the wire can
+  finish. Its batch is discarded if the result arrives after revocation.
 - A `grant()` while a revocation is still clearing the queues and flushing
   shows at once: `state()` returns `granted` and the subscribers hear it.
   Recording and sending start only when every revocation in progress has

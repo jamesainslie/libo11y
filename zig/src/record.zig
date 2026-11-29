@@ -220,21 +220,34 @@ fn attrsFromAny(arena: Allocator, attrs: anytype) Allocator.Error![]const log_re
     @compileError("expected struct or []const log_record.KeyValue, got " ++ @typeName(T));
 }
 
+/// Copies `v` into `arena`. The copy is bounded the way the log record
+/// copy is, by `log_record.max_value_depth` levels and
+/// `log_record.max_value_nodes` nodes, so a value that contains itself
+/// ends. What lies past either bound is left empty.
 fn copyLogValue(arena: Allocator, v: log_record.Value) Allocator.Error!log_record.Value {
+    var nodes: usize = log_record.max_value_nodes;
+    return copyBounded(arena, v, log_record.max_value_depth, &nodes);
+}
+
+fn copyBounded(arena: Allocator, v: log_record.Value, depth_left: u32, nodes_left: *usize) Allocator.Error!log_record.Value {
+    if (nodes_left.* == 0) return .empty;
+    nodes_left.* -= 1;
     return switch (v) {
         .empty, .bool, .int, .double => v,
         .string => |s| .{ .string = try arena.dupe(u8, s) },
         .bytes => |b| .{ .bytes = try arena.dupe(u8, b) },
         .array => |items| blk: {
+            if (depth_left == 0) break :blk .empty;
             const out = try arena.alloc(log_record.Value, items.len);
-            for (out, items) |*dst, item| dst.* = try copyLogValue(arena, item);
+            for (out, items) |*dst, item| dst.* = try copyBounded(arena, item, depth_left - 1, nodes_left);
             break :blk .{ .array = out };
         },
         .map => |pairs| blk: {
+            if (depth_left == 0) break :blk .empty;
             const out = try arena.alloc(log_record.KeyValue, pairs.len);
             for (out, pairs) |*dst, p| dst.* = .{
                 .key = try arena.dupe(u8, p.key),
-                .value = try copyLogValue(arena, p.value),
+                .value = try copyBounded(arena, p.value, depth_left - 1, nodes_left),
             };
             break :blk .{ .map = out };
         },
@@ -317,4 +330,20 @@ test "Record.set deep-clones LogValue strings, bytes, arrays, and maps" {
     const payload = log_record.find(snap, "payload").?.map;
     try testing.expectEqualStrings("original_val", log_record.find(payload, "inner_key").?.string);
     try testing.expectEqualStrings("rawbytes", log_record.find(payload, "bin").?.bytes);
+}
+
+test "a Record copies a value that contains itself in bounded work" {
+    var rec = Record.init(testing.allocator, testing.io);
+    defer rec.deinit();
+
+    var members: [1]log_record.KeyValue = undefined;
+    const itself: log_record.Value = .{ .map = &members };
+    members[0] = .{ .key = "again", .value = itself };
+
+    // Without a bound the copy recurses until the stack runs out.
+    rec.setAttrs(@as([]const log_record.KeyValue, &.{.{ .key = "loop", .value = itself }}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const snap = try rec.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.len);
 }

@@ -3,25 +3,33 @@ package ing.o11y.libo11y.spec;
 import ing.o11y.libo11y.spec.generated.GoPrintRanges;
 import java.util.Locale;
 
-/** Go strconv.Quote (%q) implementation backed by specgen's GoPrintRanges table. */
+/**
+ * Go's {@code strconv.Quote} (the {@code %q} verb), so error messages and CLI output quote values
+ * byte for byte as the Go reference does. It is backed by the generated {@link GoPrintRanges}
+ * table.
+ */
 public final class GoQuote {
     private GoQuote() {}
 
+    /**
+     * Reports whether Go's {@code unicode.IsPrint} accepts a code point, which decides whether
+     * {@link #quote} writes it as is or escapes it.
+     *
+     * @param codepoint a Unicode code point
+     * @return {@code true} when Go prints it unescaped
+     */
     public static boolean isPrintable(int codepoint) {
-        int[] ranges = GoPrintRanges.RANGES;
-        int lo = 0;
-        int hi = ranges.length;
-        while (lo < hi) {
-            int mid = (lo + hi) >>> 1;
-            if (ranges[mid] < codepoint) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        return lo < ranges.length && ((lo & 1) == 1 || ranges[lo] == codepoint);
+        return GoPrintRanges.isPrint(codepoint);
     }
 
+    /**
+     * Returns {@code s} in double quotes with Go's escapes: {@code \"} and {@code \\}, the C
+     * escapes such as {@code \n}, and {@code \xNN}, <code>&#92;uNNNN</code> or {@code \UNNNNNNNN} for
+     * every other code point Go does not print.
+     *
+     * @param s the string to quote
+     * @return the quoted string
+     */
     public static String quote(String s) {
         StringBuilder sb = new StringBuilder(s.length() + 2);
         sb.append('"');

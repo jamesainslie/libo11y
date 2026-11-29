@@ -21,6 +21,7 @@ import {
   sentMethod,
   serverAttributes,
   spanName,
+  trackRequestConsent,
   urlAttributes,
   XHR_SETTER,
 } from "./http-common.ts";
@@ -55,8 +56,12 @@ function startXhrSpan(
   opened: Opened & { readonly url: URL },
   instruments: HttpInstruments,
   telemetry: Telemetry | undefined,
-): { readonly span: Span; readonly finish: (outcome: Outcome) => void } {
-  const { tracer, histogram } = instruments;
+): {
+  readonly span: Span;
+  readonly finish: (outcome: Outcome) => void;
+  readonly grant: ReturnType<typeof trackRequestConsent>;
+} {
+  const { tracer, histogram, consent } = instruments;
   const start = performance.now();
   const raw = opened.method;
   const { method } = normalizeMethod(raw);
@@ -74,6 +79,7 @@ function startXhrSpan(
   const onLoadEnd = (): void => finish({ kind: "loadend" });
   for (const type of FAILURE_EVENTS) xhr.addEventListener(type, onFailure);
   xhr.addEventListener("loadend", onLoadEnd);
+  const grant = trackRequestConsent(consent);
   let ended = false;
   const finish = (outcome: Outcome): void => {
     if (ended) return;
@@ -83,7 +89,12 @@ function startXhrSpan(
     // A throw from a span processor or an instrument never replaces the response or the XHR's own
     // error, and never escapes a loadend listener.
     try {
-      end(outcome);
+      try {
+        end(outcome);
+      } finally {
+        grant.unsubscribe();
+        span.end();
+      }
     } catch (err) {
       reportError(telemetry, "installXhrInstrumentation: ending the request's telemetry failed", err);
     }
@@ -109,6 +120,7 @@ function startXhrSpan(
       span.setAttribute("error.type", errorType);
       span.setStatus({ code: SpanStatusCode.ERROR });
     }
+    if (!grant.recording()) return;
     histogram.record(
       (performance.now() - start) / 1000,
       {
@@ -119,9 +131,8 @@ function startXhrSpan(
       },
       trace.setSpan(ROOT_CONTEXT, span),
     );
-    span.end();
   };
-  return { span, finish };
+  return { span, finish, grant };
 }
 
 /** Whether installXhrInstrumentation's patch is on the prototype. */
@@ -224,7 +235,7 @@ export function installXhrInstrumentationWith(
       Reflect.apply(originalSend, this, args);
       return;
     }
-    const { span, finish, resolved } = started;
+    const { span, finish, grant, resolved } = started;
     opened.finish = (outcome) => {
       opened.finish = undefined;
       finish(outcome);
@@ -234,7 +245,7 @@ export function installXhrInstrumentationWith(
     const spanContext = trace.setSpan(context.active(), span);
     // setRequestHeader appends to a header already set, so a caller's traceparent would be sent
     // twice; the caller's context wins, and the span is still recorded.
-    if (opened.callerTraceparent !== true && shouldPropagate(url, propagateTo)) {
+    if (grant.recording() && opened.callerTraceparent !== true && shouldPropagate(url, propagateTo)) {
       try {
         // XHR headers cannot be removed, so wait for the propagator to finish before applying them.
         const headers: [string, string][] = [];

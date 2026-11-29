@@ -2,6 +2,7 @@ package ing.o11y.libo11y.jdbc;
 
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.jdbc.SqlSanitizer.Dialect;
+import ing.o11y.libo11y.jdbc.SqlSanitizer.Sanitized;
 import ing.o11y.libo11y.jdbc.SqlSanitizer.Summary;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -19,7 +20,6 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
-import java.nio.charset.StandardCharsets;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -32,6 +32,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.logging.Logger;
 import javax.sql.DataSource;
+import org.jspecify.annotations.Nullable;
 
 /**
  * JDBC {@link DataSource} wrapper that follows the database client semantic conventions, matching
@@ -46,7 +47,10 @@ import javax.sql.DataSource;
  * db.operation.name}, {@code db.collection.name} when the statement names exactly one table, and
  * {@code db.query.text} with every literal replaced by {@code ?}, every comment removed, and cut to
  * at most 4096 UTF-8 bytes on a character boundary. {@code db.query.text} is recorded only for
- * {@code postgresql}, {@code sqlite}, {@code mysql}, and {@code mariadb}; see {@link SqlSanitizer}.
+ * {@code postgresql}, {@code sqlite}, {@code mysql}, and {@code mariadb}, and is omitted when the
+ * statement contains a construct whose literal or comment boundaries depend on server settings or
+ * version, such as a backslash before a quote in a plain string or a MySQL versioned comment; see
+ * {@link SqlSanitizer}.
  *
  * <p>An error sets the span status to Error and adds {@code error.type} (the exception's class name)
  * to the span and the metric. The exception message is never recorded, because driver messages often
@@ -55,7 +59,8 @@ import javax.sql.DataSource;
  * <p>A {@link Statement} batch built with {@code addBatch} is summarized as one operation: {@code
  * db.operation.batch.size} counts the statements, {@code db.operation.name} is {@code BATCH} followed
  * by the shared operation, if any, and {@code db.query.text} holds the shared sanitized text, or the
- * sanitized texts joined by {@code "; "}, within the same 4096-byte bound.
+ * sanitized texts joined by {@code "; "}, within the same 4096-byte bound. When the text of any
+ * statement in the batch is omitted, the batch has no {@code db.query.text}.
  */
 public final class O11yDataSource implements DataSource {
     private static final AttributeKey<String> DB_SYSTEM = AttributeKey.stringKey("db.system.name");
@@ -79,21 +84,20 @@ public final class O11yDataSource implements DataSource {
     private static final char REPLACEMENT = (char) 0xFFFD;
 
     private static final Set<String> EXEC_METHODS = Set.of(
-            "execute", "executeQuery", "executeUpdate", "executeBatch",
-            "executeLargeUpdate", "executeLargeBatch");
+            "execute", "executeQuery", "executeUpdate", "executeBatch", "executeLargeUpdate", "executeLargeBatch");
 
     private final DataSource delegate;
-    private final String dbNamespace;
+    private final @Nullable String dbNamespace;
     private final Tracer tracer;
     private final DoubleHistogram durationHistogram;
     /** The database system, or {@code null} until it is read from the first connection's URL. */
-    private volatile DbSystem system;
+    private volatile @Nullable DbSystem system;
 
     /** A {@code db.system.name} value and its lexer, which is {@code null} when no lexer is known. */
-    private record DbSystem(String name, Dialect dialect) {
+    private record DbSystem(String name, SqlSanitizer.@Nullable Dialect dialect) {
         static final DbSystem OTHER = new DbSystem(OTHER_SQL, null);
 
-        static DbSystem of(String name) {
+        static DbSystem of(@Nullable String name) {
             return name == null || name.isEmpty() ? OTHER : new DbSystem(name, SqlSanitizer.dialectFor(name));
         }
 
@@ -107,7 +111,8 @@ public final class O11yDataSource implements DataSource {
     }
 
     /** What the telemetry records about one operation. {@code text} is {@code null} when omitted. */
-    private record Description(String operation, String collection, String text, long batchSize) {}
+    private record Description(
+            String operation, String collection, @Nullable String text, long batchSize) {}
 
     /**
      * Wraps {@code delegate}, recording each statement as a {@code dbSystem} operation.
@@ -118,17 +123,20 @@ public final class O11yDataSource implements DataSource {
      *     empty means {@code other_sql}
      * @param dbNamespace the {@code db.namespace} value, or {@code null} to leave it off
      */
-    public O11yDataSource(DataSource delegate, Telemetry telemetry, String dbSystem, String dbNamespace) {
+    public O11yDataSource(
+            DataSource delegate, Telemetry telemetry, @Nullable String dbSystem, @Nullable String dbNamespace) {
         this(delegate, telemetry, DbSystem.of(dbSystem), dbNamespace);
     }
 
-    private O11yDataSource(DataSource delegate, Telemetry telemetry, DbSystem system, String dbNamespace) {
+    private O11yDataSource(
+            DataSource delegate, Telemetry telemetry, @Nullable DbSystem system, @Nullable String dbNamespace) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         Objects.requireNonNull(telemetry, "telemetry");
         this.system = system;
         this.dbNamespace = dbNamespace == null || dbNamespace.isEmpty() ? null : dbNamespace;
         this.tracer = telemetry.tracer("libo11y.jdbc");
-        this.durationHistogram = telemetry.meter("libo11y.jdbc")
+        this.durationHistogram = telemetry
+                .meter("libo11y.jdbc")
                 .histogramBuilder("db.client.operation.duration")
                 .setDescription("Duration of database client operations.")
                 .setUnit("s")
@@ -147,7 +155,8 @@ public final class O11yDataSource implements DataSource {
      * @param dbNamespace the {@code db.namespace} value, or {@code null} to leave it off
      * @return the instrumented data source
      */
-    public static O11yDataSource detectingSystem(DataSource delegate, Telemetry telemetry, String dbNamespace) {
+    public static O11yDataSource detectingSystem(
+            DataSource delegate, Telemetry telemetry, @Nullable String dbNamespace) {
         return new O11yDataSource(delegate, telemetry, (DbSystem) null, dbNamespace);
     }
 
@@ -157,7 +166,7 @@ public final class O11yDataSource implements DataSource {
      * @param url a JDBC URL such as {@code jdbc:postgresql://host/db}; may be {@code null}
      * @return the {@code db.system.name} value
      */
-    static String systemForJdbcUrl(String url) {
+    static String systemForJdbcUrl(@Nullable String url) {
         if (url == null) {
             return OTHER_SQL;
         }
@@ -199,15 +208,23 @@ public final class O11yDataSource implements DataSource {
         return wrapConnection(delegate.getConnection(username, password));
     }
 
-    private Connection wrapConnection(Connection conn) {
+    /**
+     * Instruments a connection the application borrowed from the delegate some other way, such as
+     * through the rest of a proxy chain around it, exactly as {@link #getConnection()} instruments
+     * its own. When the system is read from the URL, a connection wrapped here can be the one it is
+     * read from.
+     *
+     * @param conn a connection from the delegate
+     * @return the instrumented connection
+     */
+    public Connection wrapConnection(Connection conn) {
+        Objects.requireNonNull(conn, "conn");
         DbSystem sys = system;
         if (sys == null) {
             sys = detect(conn);
         }
         return (Connection) Proxy.newProxyInstance(
-                Connection.class.getClassLoader(),
-                new Class<?>[] {Connection.class},
-                new ConnectionHandler(conn, sys));
+                Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, new ConnectionHandler(conn, sys));
     }
 
     /** Reads the system from the connection's URL and keeps it for every later connection. */
@@ -228,11 +245,9 @@ public final class O11yDataSource implements DataSource {
         return detected;
     }
 
-    private Statement wrapStatement(Statement stmt, String fixedSql, DbSystem sys, Class<?> iface) {
+    private Statement wrapStatement(Statement stmt, @Nullable String fixedSql, DbSystem sys, Class<?> iface) {
         return (Statement) Proxy.newProxyInstance(
-                iface.getClassLoader(),
-                new Class<?>[] {iface},
-                new StatementHandler(stmt, fixedSql, sys));
+                iface.getClassLoader(), new Class<?>[] {iface}, new StatementHandler(stmt, fixedSql, sys));
     }
 
     private final class ConnectionHandler implements InvocationHandler {
@@ -266,18 +281,20 @@ public final class O11yDataSource implements DataSource {
         }
     }
 
-    private static String firstString(Object[] args) {
+    private static @Nullable String firstString(Object @Nullable [] args) {
         return args != null && args.length > 0 && args[0] instanceof String s ? s : null;
     }
 
     /** Sanitizes and summarizes one statement under the system's lexer. */
-    private static Description describe(String sql, DbSystem sys) {
+    private static Description describe(@Nullable String sql, DbSystem sys) {
         if (sql == null) {
             return new Description("", "", null, 0);
         }
-        String sanitized = wellFormed(SqlSanitizer.sanitizeText(sql, sys.lexer()));
-        Summary summary = SqlSanitizer.summarize(sanitized);
-        String text = sys.queryText() ? truncate(sanitized, MAX_QUERY_TEXT_BYTES) : null;
+        Sanitized raw = SqlSanitizer.sanitizeText(sql, sys.lexer());
+        String sanitized = wellFormed(raw.text());
+        Summary summary = SqlSanitizer.summarize(sanitized, sys.lexer());
+        // Text the lexer reports ambiguous under server settings or version it cannot see is omitted.
+        String text = sys.queryText() && raw.safe() ? truncate(sanitized, MAX_QUERY_TEXT_BYTES) : null;
         return new Description(summary.operation(), summary.collection(), text, 0);
     }
 
@@ -343,19 +360,22 @@ public final class O11yDataSource implements DataSource {
     private static final class Batch {
         private final DbSystem sys;
         private long size;
-        private String operation;
+        private String operation = "";
         private boolean sameOperation;
-        private String collection;
+        private String collection = "";
         private boolean sameCollection;
-        private String firstText;
+        private @Nullable String firstText;
         private boolean sameText;
+        /** Whether a statement's text was omitted, which omits the text of the whole batch. */
+        private boolean textOmitted;
+
         private final StringBuilder joined = new StringBuilder();
 
         Batch(DbSystem sys) {
             this.sys = sys;
         }
 
-        synchronized void add(String sql) {
+        synchronized void add(@Nullable String sql) {
             Description d = describe(sql, sys);
             if (size == 0) {
                 operation = d.operation();
@@ -370,7 +390,8 @@ public final class O11yDataSource implements DataSource {
                 sameText &= Objects.equals(firstText, d.text());
             }
             size++;
-            if (d.text() != null && joined.length() <= MAX_QUERY_TEXT_BYTES) {
+            textOmitted |= d.text() == null;
+            if (!textOmitted && d.text() != null && joined.length() <= MAX_QUERY_TEXT_BYTES) {
                 // Each char takes at least one UTF-8 byte, so this many chars always covers the bound.
                 if (size > 1) {
                     joined.append("; ");
@@ -381,11 +402,12 @@ public final class O11yDataSource implements DataSource {
 
         synchronized void clear() {
             size = 0;
+            textOmitted = false;
             joined.setLength(0);
         }
 
         /** Describes the batch and resets it, as JDBC resets a batch once it has been executed. */
-        synchronized Description drain(String fixedSql) {
+        synchronized Description drain(@Nullable String fixedSql) {
             Description d;
             if (size == 0) {
                 d = describe(fixedSql, sys);
@@ -393,7 +415,8 @@ public final class O11yDataSource implements DataSource {
                 d = new Description(operation, collection, firstText, 0);
             } else {
                 String op = sameOperation && !operation.isEmpty() ? "BATCH " + operation : "BATCH";
-                String text = sameText ? firstText : sys.queryText() ? truncate(joined.toString(), MAX_QUERY_TEXT_BYTES) : null;
+                String text =
+                        textOmitted ? null : sameText ? firstText : truncate(joined.toString(), MAX_QUERY_TEXT_BYTES);
                 d = new Description(op, sameCollection ? collection : "", text, size);
             }
             clear();
@@ -403,11 +426,11 @@ public final class O11yDataSource implements DataSource {
 
     private final class StatementHandler implements InvocationHandler {
         private final Statement target;
-        private final String fixedSql;
+        private final @Nullable String fixedSql;
         private final DbSystem sys;
         private final Batch batch;
 
-        StatementHandler(Statement target, String fixedSql, DbSystem sys) {
+        StatementHandler(Statement target, @Nullable String fixedSql, DbSystem sys) {
             this.target = target;
             this.fixedSql = fixedSql;
             this.sys = sys;
@@ -457,7 +480,6 @@ public final class O11yDataSource implements DataSource {
             }
 
             Span span = null;
-            Scope scope = null;
             if (Span.current().getSpanContext().isValid()) {
                 SpanBuilder sb = tracer.spanBuilder(spanName(d))
                         .setSpanKind(SpanKind.CLIENT)
@@ -469,11 +491,13 @@ public final class O11yDataSource implements DataSource {
                     sb.setAttribute(DB_BATCH_SIZE, d.batchSize());
                 }
                 span = sb.startSpan();
-                scope = span.makeCurrent();
             }
 
+            // The duration is recorded in the span's context, after the scope has closed.
+            Context context =
+                    span == null ? Context.current() : Context.current().with(span);
             long startNanos = System.nanoTime();
-            try {
+            try (Scope ignored = context.makeCurrent()) {
                 return method.invoke(target, args);
             } catch (InvocationTargetException ex) {
                 Throwable cause = ex.getTargetException();
@@ -486,10 +510,7 @@ public final class O11yDataSource implements DataSource {
                 throw cause;
             } finally {
                 double seconds = (System.nanoTime() - startNanos) / 1_000_000_000.0;
-                durationHistogram.record(seconds, metricAttrs.build(), Context.current());
-                if (scope != null) {
-                    scope.close();
-                }
+                durationHistogram.record(seconds, metricAttrs.build(), context);
                 if (span != null) {
                     span.end();
                 }
@@ -506,12 +527,12 @@ public final class O11yDataSource implements DataSource {
     }
 
     @Override
-    public PrintWriter getLogWriter() throws SQLException {
+    public @Nullable PrintWriter getLogWriter() throws SQLException {
         return delegate.getLogWriter();
     }
 
     @Override
-    public void setLogWriter(PrintWriter out) throws SQLException {
+    public void setLogWriter(@Nullable PrintWriter out) throws SQLException {
         delegate.setLogWriter(out);
     }
 

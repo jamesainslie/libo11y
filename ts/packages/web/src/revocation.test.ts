@@ -6,9 +6,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { exemplarStoreOf } from "@libo11y/core/testing";
 import { context, trace } from "@opentelemetry/api";
+import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  MeterProvider,
+  MetricReader,
+  PeriodicExportingMetricReader,
+} from "@opentelemetry/sdk-metrics";
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import type { Delivery, SendRequest, SendResult } from "./contracts/transport.ts";
 import type { WebSetupOptions, WebTelemetry } from "./options.ts";
-import { defaultSetupDeps, type SetupDeps, setupWithDeps } from "./setup.ts";
+import { createTelemetry, defaultSetupDeps, type SetupDeps, setupWithDeps } from "./setup.ts";
 import { createFakeQueue, createFakeTransport } from "./test-support/index.ts";
 import { createDelivery } from "./transport/delivery.ts";
 
@@ -115,6 +124,110 @@ function nanos(v: unknown): bigint {
   return BigInt(String(v));
 }
 
+test("revocation drops buffered spans and logs before calling injected exporters", async () => {
+  const spanExporter = new InMemorySpanExporter();
+  const logExporter = new InMemoryLogRecordExporter();
+  const web = await createTelemetry({
+    ...OPTIONS,
+    hermetic: true,
+    transport: { offlineQueue: false },
+    spanExporter,
+    logExporter,
+  });
+  try {
+    const tracer = web.tracerProvider.getTracer("t");
+    tracer.startSpan("before").end();
+    web.logger.info("before");
+    assert.deepEqual(spanExporter.getFinishedSpans(), []);
+    assert.deepEqual(logExporter.getFinishedLogRecords(), []);
+
+    await web.consent.revoke();
+    assert.deepEqual(
+      [spanExporter.getFinishedSpans().length, logExporter.getFinishedLogRecords().length],
+      [0, 0],
+    );
+
+    web.consent.grant();
+    tracer.startSpan("after").end();
+    web.logger.info("after");
+    await web.forceFlush();
+    assert.deepEqual(
+      spanExporter.getFinishedSpans().map((span) => span.name),
+      ["after"],
+    );
+    assert.deepEqual(
+      logExporter.getFinishedLogRecords().map((record) => record.body),
+      ["after"],
+    );
+  } finally {
+    await web.shutdown();
+  }
+});
+
+test("an injected metric reader exports only measurements made since revocation", async () => {
+  const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+  const metricReader = new PeriodicExportingMetricReader({ exporter });
+  const web = await createTelemetry({
+    ...OPTIONS,
+    hermetic: true,
+    transport: { offlineQueue: false },
+    metricReader,
+  });
+  try {
+    const counter = web.meterProvider.getMeter("m").createCounter("injected.counter");
+    counter.add(9);
+    await web.consent.revoke();
+    assert.deepEqual(exporter.getMetrics(), []);
+
+    web.consent.grant();
+    await web.forceFlush();
+    assert.deepEqual(exporter.getMetrics(), []);
+
+    counter.add(1);
+    await web.forceFlush();
+    const values = exporter
+      .getMetrics()
+      .flatMap((metrics) =>
+        metrics.scopeMetrics.flatMap((scope) =>
+          scope.metrics
+            .filter((metric) => metric.descriptor.name === "injected.counter")
+            .flatMap((metric) => metric.dataPoints.map((point) => point.value)),
+        ),
+      );
+    assert.deepEqual(values, [1]);
+    await web.consent.revoke();
+    assert.equal((await web.shutdown()).ok, true);
+  } finally {
+    await web.shutdown();
+  }
+});
+
+test("an injected reader drops metrics from additional producers while denied", async () => {
+  class PullReader extends MetricReader {
+    protected async onForceFlush(): Promise<void> {}
+    protected async onShutdown(): Promise<void> {}
+  }
+  const producer = new PullReader();
+  const source = new MeterProvider({ readers: [producer] });
+  source.getMeter("external").createCounter("external.counter").add(9);
+  const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+  const metricReader = new PeriodicExportingMetricReader({ exporter, metricProducers: [producer] });
+  const web = await createTelemetry({
+    ...OPTIONS,
+    hermetic: true,
+    consent: { initial: "denied" },
+    transport: { offlineQueue: false },
+    metricReader,
+  });
+  try {
+    assert.equal((await web.shutdown()).ok, true);
+    assert.deepEqual(exporter.getMetrics(), []);
+  } finally {
+    await web.shutdown();
+    await source.shutdown();
+  }
+});
+
 test("an immediate regrant exports no span, log record or metric point from before the revoke", async () => {
   const { web, collector } = await start();
   try {
@@ -141,6 +254,38 @@ test("an immediate regrant exports no span, log record or metric point from befo
     }
   } finally {
     await web.shutdown();
+  }
+});
+
+test("console metrics export only measurements made since revocation", async () => {
+  const printed: unknown[] = [];
+  const originalDir = console.dir;
+  console.dir = (entry?: unknown) => {
+    printed.push(entry);
+  };
+  let web: WebTelemetry | undefined;
+  const values = (): number[] =>
+    printed.flatMap((entry) => {
+      const metric = entry as { descriptor?: { name?: string }; dataPoints?: { value: number }[] };
+      return metric?.descriptor?.name === "console.counter"
+        ? (metric.dataPoints ?? []).map((point) => point.value)
+        : [];
+    });
+  try {
+    ({ web } = await start({ env: { OTEL_METRICS_EXPORTER: "console" } }));
+    const counter = web.meterProvider.getMeter("m").createCounter("console.counter");
+    counter.add(10);
+    await web.consent.revoke();
+    web.consent.grant();
+    await web.forceFlush();
+    assert.deepEqual(values(), []);
+
+    counter.add(2);
+    await web.forceFlush();
+    assert.deepEqual(values(), [2]);
+  } finally {
+    console.dir = originalDir;
+    await web?.shutdown();
   }
 });
 

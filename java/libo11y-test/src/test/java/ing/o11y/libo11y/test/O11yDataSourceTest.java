@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 import ing.o11y.libo11y.O11y;
 import ing.o11y.libo11y.jdbc.O11yDataSource;
@@ -25,10 +26,14 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class O11yDataSourceTest {
     private static final AttributeKey<String> SYSTEM = AttributeKey.stringKey("db.system.name");
@@ -71,23 +76,22 @@ class O11yDataSourceTest {
 
         private Connection connection() {
             DatabaseMetaData md = (DatabaseMetaData) Proxy.newProxyInstance(
-                    DatabaseMetaData.class.getClassLoader(), new Class<?>[] {DatabaseMetaData.class},
+                    DatabaseMetaData.class.getClassLoader(),
+                    new Class<?>[] {DatabaseMetaData.class},
                     (p, m, a) -> m.getName().equals("getURL") ? url : null);
             return (Connection) Proxy.newProxyInstance(
                     Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (p, m, a) -> {
-                        switch (m.getName()) {
-                            case "getMetaData":
+                        return switch (m.getName()) {
+                            case "getMetaData" -> {
                                 if (metadataFails) {
                                     throw new SQLException("connection is broken");
                                 }
-                                return md;
-                            case "createStatement":
-                                return statement(Statement.class);
-                            case "prepareStatement":
-                                return statement(PreparedStatement.class);
-                            default:
-                                return null;
-                        }
+                                yield md;
+                            }
+                            case "createStatement" -> statement(Statement.class);
+                            case "prepareStatement" -> statement(PreparedStatement.class);
+                            default -> null;
+                        };
                     });
         }
 
@@ -126,7 +130,8 @@ class O11yDataSourceTest {
     }
 
     private SpanData dbSpan() {
-        List<SpanData> spans = rec.spans().stream().filter(s -> !s.getName().equals("parent")).toList();
+        List<SpanData> spans =
+                rec.spans().stream().filter(s -> !s.getName().equals("parent")).toList();
         assertEquals(1, spans.size(), "db spans: " + spans);
         return spans.get(0);
     }
@@ -154,7 +159,8 @@ class O11yDataSourceTest {
         assertFalse(span.toString().contains("123-45-6789"), span.toString());
         assertNull(span.getAttributes().get(AttributeKey.stringKey("db.response.status_code")));
 
-        HistogramPointData point = durationMetric().getHistogramData().getPoints().iterator().next();
+        HistogramPointData point =
+                durationMetric().getHistogramData().getPoints().iterator().next();
         assertEquals("java.sql.SQLException", point.getAttributes().get(ERROR_TYPE));
     }
 
@@ -189,7 +195,8 @@ class O11yDataSourceTest {
 
         runInParent(ds, "SELECT 1");
 
-        HistogramPointData point = durationMetric().getHistogramData().getPoints().iterator().next();
+        HistogramPointData point =
+                durationMetric().getHistogramData().getPoints().iterator().next();
         assertEquals(List.of(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0), point.getBoundaries());
     }
 
@@ -203,9 +210,11 @@ class O11yDataSourceTest {
         assertEquals("SELECT orders", span.getName());
         assertEquals("SELECT", span.getAttributes().get(OPERATION));
         assertEquals("orders", span.getAttributes().get(COLLECTION));
-        assertEquals("  SELECT id FROM orders WHERE total = ?", span.getAttributes().get(QUERY_TEXT));
+        assertEquals(
+                "  SELECT id FROM orders WHERE total = ?", span.getAttributes().get(QUERY_TEXT));
 
-        HistogramPointData point = durationMetric().getHistogramData().getPoints().iterator().next();
+        HistogramPointData point =
+                durationMetric().getHistogramData().getPoints().iterator().next();
         assertEquals("orders", point.getAttributes().get(COLLECTION));
         assertEquals("SELECT", point.getAttributes().get(OPERATION));
     }
@@ -237,11 +246,19 @@ class O11yDataSourceTest {
     void spansOnlyUnderAParentButTheMetricAlways() throws SQLException {
         FakeDb db = new FakeDb();
         O11yDataSource ds = new O11yDataSource(db.dataSource(), rec.telemetry(), "postgresql", null);
-        try (Connection c = ds.getConnection(); Statement st = c.createStatement()) {
+        try (Connection c = ds.getConnection();
+                Statement st = c.createStatement()) {
             st.execute("SELECT 1");
         }
         assertTrue(rec.spans().isEmpty(), "spans: " + rec.spans());
-        assertEquals(1L, durationMetric().getHistogramData().getPoints().iterator().next().getCount());
+        assertEquals(
+                1L,
+                durationMetric()
+                        .getHistogramData()
+                        .getPoints()
+                        .iterator()
+                        .next()
+                        .getCount());
 
         rec.reset();
         Span parent = rec.telemetry().tracer("test").spanBuilder("parent").startSpan();
@@ -255,6 +272,129 @@ class O11yDataSourceTest {
         SpanData span = dbSpan();
         assertEquals(parent.getSpanContext().getSpanId(), span.getParentSpanId());
         assertTrue(rec.exemplars().stream().anyMatch(e -> e.spanId().equals(span.getSpanId())));
+    }
+
+    /**
+     * Go {@code TestAmbiguousQueryTextIsOmitted}: a statement whose literal or comment boundaries
+     * depend on server settings or version the client cannot see gets no {@code db.query.text}, but
+     * keeps the span name and attributes summarized from the text before the ambiguity.
+     */
+    static Stream<Arguments> ambiguousQueryText() {
+        return Stream.of(
+                arguments(
+                        "pg backslash quote in plain string",
+                        "postgresql",
+                        "SELECT id FROM users WHERE x = 'it\\'s secret' AND y = 'tail'",
+                        "SELECT users",
+                        null),
+                arguments(
+                        "pg trailing backslash in plain string",
+                        "postgresql",
+                        "SELECT id FROM users WHERE x = 'C:\\' AND y = 'secret'",
+                        "SELECT users",
+                        null),
+                arguments(
+                        "pg explicit escape string is unambiguous",
+                        "postgresql",
+                        "SELECT id FROM users WHERE x = E'it\\'s secret'",
+                        "SELECT users",
+                        "SELECT id FROM users WHERE x = ?"),
+                arguments(
+                        "mysql backslash single quote",
+                        "mysql",
+                        "SELECT id FROM users WHERE x = 'C:\\', 'secret'",
+                        "SELECT users",
+                        null),
+                arguments(
+                        "mysql backslash double quote",
+                        "mysql",
+                        "SELECT id FROM users WHERE x = \"a\\\"secret\"",
+                        "SELECT users",
+                        null),
+                arguments(
+                        "mysql versioned comment",
+                        "mysql",
+                        "SELECT /*!50000 secret_comment */ id FROM users",
+                        "SELECT",
+                        null),
+                arguments(
+                        "mariadb versioned comment",
+                        "mariadb",
+                        "SELECT /*M!100100 'a*/secret' */ id FROM users",
+                        "SELECT",
+                        null),
+                arguments(
+                        "sqlite backslash is never an escape",
+                        "sqlite",
+                        "SELECT id FROM users WHERE x = 'C:\\' AND y = 'secret'",
+                        "SELECT users",
+                        "SELECT id FROM users WHERE x = ? AND y = ?"),
+                arguments(
+                        "sqlite bracket table name",
+                        "sqlite",
+                        "SELECT id FROM [users] WHERE id = 1",
+                        "SELECT users",
+                        "SELECT id FROM [users] WHERE id = ?"),
+                arguments(
+                        "aliased comma table list omits collection",
+                        "postgresql",
+                        "SELECT a.id FROM users a, orders b WHERE a.id = 1",
+                        "SELECT",
+                        "SELECT a.id FROM users a, orders b WHERE a.id = ?"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource
+    void ambiguousQueryText(String name, String system, String sql, String wantSpan, String wantText)
+            throws SQLException {
+        FakeDb db = new FakeDb();
+        O11yDataSource ds = new O11yDataSource(db.dataSource(), rec.telemetry(), system, null);
+
+        SpanData span = runInParent(ds, sql);
+
+        assertEquals(wantSpan, span.getName(), name);
+        assertEquals(wantText, span.getAttributes().get(QUERY_TEXT), name);
+        assertFalse(span.toString().contains("secret"), span.toString());
+    }
+
+    @Test
+    void batchWithAnAmbiguousStatementGetsNoQueryText() throws SQLException {
+        FakeDb db = new FakeDb();
+        O11yDataSource ds = new O11yDataSource(db.dataSource(), rec.telemetry(), "mysql", null);
+        Span parent = rec.telemetry().tracer("test").spanBuilder("parent").startSpan();
+        try (Scope ignored = parent.makeCurrent();
+                Connection c = ds.getConnection();
+                Statement st = c.createStatement()) {
+            st.addBatch("INSERT INTO t (a) VALUES ('alice')");
+            st.addBatch("INSERT INTO t (a) VALUES ('it\\'s secret')");
+            st.addBatch("INSERT INTO t (a) VALUES ('bob')");
+            st.executeBatch();
+        } finally {
+            parent.end();
+        }
+        SpanData span = dbSpan();
+        assertEquals("BATCH INSERT t", span.getName());
+        assertEquals(3L, span.getAttributes().get(BATCH_SIZE));
+        assertNull(span.getAttributes().get(QUERY_TEXT));
+        assertFalse(span.toString().contains("secret"), span.toString());
+    }
+
+    @Test
+    void singleAmbiguousBatchStatementGetsNoQueryText() throws SQLException {
+        FakeDb db = new FakeDb();
+        O11yDataSource ds = new O11yDataSource(db.dataSource(), rec.telemetry(), "mysql", null);
+        Span parent = rec.telemetry().tracer("test").spanBuilder("parent").startSpan();
+        try (Scope ignored = parent.makeCurrent();
+                Connection c = ds.getConnection();
+                Statement st = c.createStatement()) {
+            st.addBatch("INSERT /*!50000 IGNORE */ INTO t (a) VALUES ('secret')");
+            st.executeBatch();
+        } finally {
+            parent.end();
+        }
+        SpanData span = dbSpan();
+        assertEquals("INSERT", span.getName());
+        assertNull(span.getAttributes().get(QUERY_TEXT));
     }
 
     @Test
@@ -300,7 +440,9 @@ class O11yDataSourceTest {
         assertEquals("BATCH", span.getAttributes().get(OPERATION));
         assertNull(span.getAttributes().get(COLLECTION));
         assertEquals(2L, span.getAttributes().get(BATCH_SIZE));
-        assertEquals("INSERT INTO t (a) VALUES (?); UPDATE u SET b = ?", span.getAttributes().get(QUERY_TEXT));
+        assertEquals(
+                "INSERT INTO t (a) VALUES (?); UPDATE u SET b = ?",
+                span.getAttributes().get(QUERY_TEXT));
     }
 
     @Test

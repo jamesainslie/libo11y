@@ -1,10 +1,12 @@
 package ing.o11y.libo11y;
 
 import ing.o11y.libo11y.internal.SensitivityPolicy;
+import ing.o11y.libo11y.internal.SeverityNames;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
+import io.opentelemetry.api.common.Value;
 import io.opentelemetry.api.logs.LogRecordBuilder;
 import io.opentelemetry.api.logs.Logger;
 import io.opentelemetry.api.logs.Severity;
@@ -15,6 +17,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,37 +29,54 @@ import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
+import org.jspecify.annotations.Nullable;
 
 /**
- * Structured logger emitting correlated JSON console records, OTLP log records,
- * and optional extra sinks through a single {@link SensitivityPolicy}.
+ * The structured logger of a {@link Telemetry} handle. Each record is redacted at capture time
+ * ({@link Redact}), classified once by the handle's sensitivity policy, correlated with the active
+ * span, and then written to every leg: a JSON line on the console, each extra sink, and the OTLP
+ * log pipeline. A failing console or extra sink never reaches the caller. The logger is immutable
+ * and thread-safe; {@link #with} returns a child that binds more attributes.
  */
 public final class StructuredLogger {
     /** Top-level keys only the correlation layer writes, on every leg (spec section 4, "Record fields"). */
     private static final Set<String> RESERVED_KEYS = Set.of("trace_id", "span_id");
 
     /** Top-level console keys the console line writes itself; a caller attribute never shadows them. */
-    private static final Set<String> CONSOLE_FIELDS = Set.of("time", "level", "msg", "trace_id", "span_id", "trace_flags");
+    private static final Set<String> CONSOLE_FIELDS =
+            Set.of("time", "level", "msg", "trace_id", "span_id", "trace_flags");
 
     private static final java.util.logging.Logger INTERNAL =
             java.util.logging.Logger.getLogger(StructuredLogger.class.getName());
 
+    /**
+     * One classified record, as the console leg and the extra sinks receive it.
+     *
+     * @param timestamp when the record was emitted
+     * @param severity its severity
+     * @param message its message, empty when it has none
+     * @param eventName its event name, or {@code null} for an ordinary log record
+     * @param traceId the active span's trace ID in hex, or empty outside a span
+     * @param spanId the active span's ID in hex, or empty outside a span
+     * @param traceFlags the active span's trace flags in hex, or empty outside a span
+     * @param attributes the attributes after redaction and the sensitivity policy, unmodifiable
+     */
     public record LogEntry(
             Instant timestamp,
             Severity severity,
             String message,
-            String eventName,
+            @Nullable String eventName,
             String traceId,
             String spanId,
             String traceFlags,
             Map<String, Object> attributes) {}
 
-    private final Logger otelLogger;
+    private final @Nullable Logger otelLogger;
     private final SensitivityPolicy policy;
     private final Severity minLevel;
     private final boolean consoleEnabled;
-    private final OutputStream consoleOutput;
-    private final BiFunction<String, Object, Object> attrReplacer;
+    private final @Nullable OutputStream consoleOutput;
+    private final @Nullable BiFunction<String, @Nullable Object, @Nullable Object> attrReplacer;
     private final List<Consumer<LogEntry>> extraSinks;
     private final Map<String, Object> boundAttrs;
     private final AtomicBoolean sinkFailureReported;
@@ -64,28 +84,37 @@ public final class StructuredLogger {
     private final UnaryOperator<Context> classifiedMark;
 
     StructuredLogger(
-            Logger otelLogger,
+            @Nullable Logger otelLogger,
             SensitivityPolicy policy,
-            Severity minLevel,
+            @Nullable Severity minLevel,
             boolean consoleEnabled,
-            OutputStream consoleOutput,
-            BiFunction<String, Object, Object> attrReplacer,
-            List<Consumer<LogEntry>> extraSinks,
-            Map<String, Object> boundAttrs,
+            @Nullable OutputStream consoleOutput,
+            @Nullable BiFunction<String, @Nullable Object, @Nullable Object> attrReplacer,
+            @Nullable List<Consumer<LogEntry>> extraSinks,
+            @Nullable Map<String, Object> boundAttrs,
             UnaryOperator<Context> classifiedMark) {
-        this(otelLogger, policy, minLevel, consoleEnabled, consoleOutput, attrReplacer, extraSinks, boundAttrs,
-                new AtomicBoolean(), classifiedMark);
+        this(
+                otelLogger,
+                policy,
+                minLevel,
+                consoleEnabled,
+                consoleOutput,
+                attrReplacer,
+                extraSinks,
+                boundAttrs,
+                new AtomicBoolean(),
+                classifiedMark);
     }
 
     private StructuredLogger(
-            Logger otelLogger,
+            @Nullable Logger otelLogger,
             SensitivityPolicy policy,
-            Severity minLevel,
+            @Nullable Severity minLevel,
             boolean consoleEnabled,
-            OutputStream consoleOutput,
-            BiFunction<String, Object, Object> attrReplacer,
-            List<Consumer<LogEntry>> extraSinks,
-            Map<String, Object> boundAttrs,
+            @Nullable OutputStream consoleOutput,
+            @Nullable BiFunction<String, @Nullable Object, @Nullable Object> attrReplacer,
+            @Nullable List<Consumer<LogEntry>> extraSinks,
+            @Nullable Map<String, Object> boundAttrs,
             AtomicBoolean sinkFailureReported,
             UnaryOperator<Context> classifiedMark) {
         this.sinkFailureReported = sinkFailureReported;
@@ -100,70 +129,158 @@ public final class StructuredLogger {
         this.boundAttrs = boundAttrs == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(boundAttrs));
     }
 
-    public StructuredLogger with(Map<String, Object> attrs) {
+    /**
+     * Returns a child logger that adds {@code attrs} to every record, after this logger's own
+     * bound attributes. A record's own attribute beats a bound one with the same key.
+     *
+     * @param attrs the attributes to bind, or {@code null} for none
+     * @return the child logger
+     */
+    public StructuredLogger with(@Nullable Map<String, Object> attrs) {
         Map<String, Object> merged = new LinkedHashMap<>(boundAttrs);
         if (attrs != null) {
             merged.putAll(attrs);
         }
         return new StructuredLogger(
-                otelLogger, policy, minLevel, consoleEnabled, consoleOutput, attrReplacer, extraSinks, merged,
-                sinkFailureReported, classifiedMark);
+                otelLogger,
+                policy,
+                minLevel,
+                consoleEnabled,
+                consoleOutput,
+                attrReplacer,
+                extraSinks,
+                merged,
+                sinkFailureReported,
+                classifiedMark);
     }
 
-    public StructuredLogger with(String key, Object value) {
+    /**
+     * Returns a child logger that adds one attribute to every record.
+     *
+     * @param key the attribute key
+     * @param value the attribute value; a {@code null} value is left off every record
+     * @return the child logger
+     */
+    public StructuredLogger with(String key, @Nullable Object value) {
         Map<String, Object> merged = new LinkedHashMap<>(boundAttrs);
         merged.put(key, value);
         return new StructuredLogger(
-                otelLogger, policy, minLevel, consoleEnabled, consoleOutput, attrReplacer, extraSinks, merged,
-                sinkFailureReported, classifiedMark);
+                otelLogger,
+                policy,
+                minLevel,
+                consoleEnabled,
+                consoleOutput,
+                attrReplacer,
+                extraSinks,
+                merged,
+                sinkFailureReported,
+                classifiedMark);
     }
 
+    /**
+     * Logs a {@code DEBUG} record, as {@link #log} does.
+     *
+     * @param message the message
+     */
     public void debug(String message) {
         log(Severity.DEBUG, message, Map.of());
     }
 
-    public void debug(String message, Map<String, Object> attrs) {
+    /**
+     * Logs a {@code DEBUG} record with attributes, as {@link #log} does.
+     *
+     * @param message the message
+     * @param attrs the attributes, or {@code null}
+     */
+    public void debug(String message, @Nullable Map<String, Object> attrs) {
         log(Severity.DEBUG, message, attrs);
     }
 
+    /**
+     * Logs an {@code INFO} record, as {@link #log} does.
+     *
+     * @param message the message
+     */
     public void info(String message) {
         log(Severity.INFO, message, Map.of());
     }
 
-    public void info(String message, Map<String, Object> attrs) {
+    /**
+     * Logs an {@code INFO} record with attributes, as {@link #log} does.
+     *
+     * @param message the message
+     * @param attrs the attributes, or {@code null}
+     */
+    public void info(String message, @Nullable Map<String, Object> attrs) {
         log(Severity.INFO, message, attrs);
     }
 
+    /**
+     * Logs a {@code WARN} record, as {@link #log} does.
+     *
+     * @param message the message
+     */
     public void warn(String message) {
         log(Severity.WARN, message, Map.of());
     }
 
-    public void warn(String message, Map<String, Object> attrs) {
+    /**
+     * Logs a {@code WARN} record with attributes, as {@link #log} does.
+     *
+     * @param message the message
+     * @param attrs the attributes, or {@code null}
+     */
+    public void warn(String message, @Nullable Map<String, Object> attrs) {
         log(Severity.WARN, message, attrs);
     }
 
+    /**
+     * Logs an {@code ERROR} record, as {@link #log} does.
+     *
+     * @param message the message
+     */
     public void error(String message) {
         log(Severity.ERROR, message, Map.of());
     }
 
-    public void error(String message, Map<String, Object> attrs) {
+    /**
+     * Logs an {@code ERROR} record with attributes, as {@link #log} does.
+     *
+     * @param message the message
+     * @param attrs the attributes, or {@code null}
+     */
+    public void error(String message, @Nullable Map<String, Object> attrs) {
         log(Severity.ERROR, message, attrs);
     }
 
     /**
      * Emits an event: a record named {@code eventName}, carrying it as {@code event.name}, and
      * force-emitted, so it is exempt from the level gate (spec section 4, "Events").
+     *
+     * @param eventName the event name, also the record's message
+     * @param attrs the event's attributes, or {@code null}
      */
-    public void event(String eventName, Map<String, Object> attrs) {
+    public void event(String eventName, @Nullable Map<String, Object> attrs) {
         emit(Context.current(), Severity.INFO, eventName, eventName, attrs, true);
     }
 
-    /** Emits an ordinary record, subject to the level gate unless the context carries {@link ForceEmit}. */
-    public void log(Severity severity, String message, Map<String, Object> attrs) {
+    /**
+     * Emits an ordinary record in the current context, subject to the minimum level unless the
+     * context carries {@link ForceEmit}.
+     *
+     * @param severity the record's severity
+     * @param message the message
+     * @param attrs the attributes, or {@code null}
+     */
+    public void log(Severity severity, String message, @Nullable Map<String, Object> attrs) {
         emit(Context.current(), severity, message, null, attrs, false);
     }
 
-    /** Reports whether this logger writes the console JSON leg. */
+    /**
+     * Reports whether this logger writes the console JSON leg.
+     *
+     * @return {@code true} when the console leg is on and has a stream
+     */
     public boolean consoleEnabled() {
         return consoleEnabled && consoleOutput != null;
     }
@@ -172,13 +289,21 @@ public final class StructuredLogger {
      * Emits one record on every leg. {@code bypassLevelGate} force-emits it, as for an event; a
      * record is also force-emitted when {@code context} carries {@link ForceEmit}. A failing extra
      * sink or console write never reaches the caller.
+     *
+     * @param context the context whose span the record is correlated with, or {@code null} for the
+     *     current one
+     * @param severity the record's severity
+     * @param message the message, or {@code null} for none
+     * @param eventName the event name, or {@code null} for an ordinary record
+     * @param attrs the attributes, or {@code null}
+     * @param bypassLevelGate {@code true} to write the record whatever the minimum level
      */
     public void emit(
-            Context context,
+            @Nullable Context context,
             Severity severity,
-            String message,
-            String eventName,
-            Map<String, Object> attrs,
+            @Nullable String message,
+            @Nullable String eventName,
+            @Nullable Map<String, Object> attrs,
             boolean bypassLevelGate) {
         emitRecord(context, severity, message, eventName, attrs, bypassLevelGate, false, true);
     }
@@ -194,24 +319,39 @@ public final class StructuredLogger {
      * @param message the record's message
      * @param attrs the record's attributes, or null
      */
-    public void emitLocal(Context context, Severity severity, String message, Map<String, Object> attrs) {
+    public void emitLocal(
+            @Nullable Context context, Severity severity, String message, @Nullable Map<String, Object> attrs) {
         emitRecord(context, severity, message, null, attrs, false, false, false);
+    }
+
+    /**
+     * Force-emits a record, classified as every record is, on the console leg and the extra sinks
+     * only, never on the OTLP log leg: libo11y's own shutdown diagnostics, which must not feed a
+     * log pipeline that is stopping or that failed.
+     */
+    void emitLocalForced(
+            @Nullable Context context,
+            Severity severity,
+            String message,
+            @Nullable String eventName,
+            @Nullable Map<String, Object> attrs) {
+        emitRecord(context, severity, message, eventName, attrs, true, false, false);
     }
 
     /**
      * Emits the startup canary: force-emitted, and a console or extra sink failure is thrown, so
      * {@link O11y#setup} can fail with {@code CANARY_REJECTED}.
      */
-    void emitStartupCanary(Context context, String eventName, Map<String, Object> attrs) {
+    void emitStartupCanary(@Nullable Context context, String eventName, @Nullable Map<String, Object> attrs) {
         emitRecord(context, Severity.INFO, eventName, eventName, attrs, true, true, true);
     }
 
     private void emitRecord(
-            Context context,
+            @Nullable Context context,
             Severity severity,
-            String message,
-            String eventName,
-            Map<String, Object> attrs,
+            @Nullable String message,
+            @Nullable String eventName,
+            @Nullable Map<String, Object> attrs,
             boolean bypassLevelGate,
             boolean failOnSinkError,
             boolean toOtlp) {
@@ -270,8 +410,10 @@ public final class StructuredLogger {
                     consoleOutput.flush();
                 } catch (IOException ex) {
                     if (failOnSinkError) {
-                        throw new O11yException(O11yException.ErrorCode.CANARY_REJECTED,
-                                "console sink rejected startup canary: " + ex.getMessage(), ex);
+                        throw new O11yException(
+                                O11yException.ErrorCode.CANARY_REJECTED,
+                                "console sink rejected startup canary: " + ex.getMessage(),
+                                ex);
                     }
                     reportSinkFailure("console", ex);
                 }
@@ -292,10 +434,11 @@ public final class StructuredLogger {
 
         // 3. OTLP log leg
         if (otelLogger != null && toOtlp) {
-            LogRecordBuilder builder = otelLogger.logRecordBuilder()
+            LogRecordBuilder builder = otelLogger
+                    .logRecordBuilder()
                     .setTimestamp(now)
                     .setSeverity(severity)
-                    .setSeverityText(severity.name())
+                    .setSeverityText(SeverityNames.slogName(severity))
                     .setBody(entry.message())
                     // Marked as classified so the policy processor does not tokenize a token again.
                     .setContext(classifiedMark.apply(ctx));
@@ -325,39 +468,67 @@ public final class StructuredLogger {
             if (v == null) {
                 continue;
             }
-            if (v instanceof Map<?, ?> nested) {
-                Map<String, Object> typed = new LinkedHashMap<>();
-                nested.forEach((nk, nv) -> typed.put(String.valueOf(nk), nv));
-                flattenForOtel(key, typed, ab);
-            } else if (v instanceof Boolean b) {
-                ab.put(AttributeKey.booleanKey(key), b);
-            } else if (v instanceof Long l) {
-                ab.put(AttributeKey.longKey(key), l);
-            } else if (v instanceof Integer i) {
-                ab.put(AttributeKey.longKey(key), i.longValue());
-            } else if (v instanceof Double d) {
-                ab.put(AttributeKey.doubleKey(key), d);
-            } else if (v instanceof Float f) {
-                ab.put(AttributeKey.doubleKey(key), f.doubleValue());
-            } else if (v instanceof List<?> list) {
-                putList(ab, key, list);
-            } else {
-                ab.put(AttributeKey.stringKey(key), String.valueOf(v));
+            switch (v) {
+                case Map<?, ?> nested -> {
+                    Map<String, Object> typed = new LinkedHashMap<>();
+                    nested.forEach((nk, nv) -> typed.put(String.valueOf(nk), nv));
+                    flattenForOtel(key, typed, ab);
+                }
+                case Boolean b -> ab.put(AttributeKey.booleanKey(key), b);
+                case Long l -> ab.put(AttributeKey.longKey(key), l);
+                case Integer i -> ab.put(AttributeKey.longKey(key), i.longValue());
+                case Short sh -> ab.put(AttributeKey.longKey(key), sh.longValue());
+                case Byte by -> ab.put(AttributeKey.longKey(key), by.longValue());
+                case Double d -> ab.put(AttributeKey.doubleKey(key), d);
+                case Float f -> ab.put(AttributeKey.doubleKey(key), f.doubleValue());
+                // A bytes value, as Go's otelslog bridge exports a []byte.
+                case byte[] bytes -> ab.put(AttributeKey.valueKey(key), Value.of(bytes));
+                case List<?> list -> putList(ab, key, list);
+                default -> ab.put(AttributeKey.stringKey(key), String.valueOf(v));
             }
         }
     }
 
-    /** Puts a homogeneous list of integers, floats or booleans as a typed array, and any other list as strings. */
+    /**
+     * Puts a homogeneous list of integers, floats or booleans as a typed array. A list holding a
+     * null or a byte array, which no typed array can carry, becomes a list value whose null
+     * elements are empty values, as Go's otelslog bridge exports a nil element. Any other list
+     * becomes strings.
+     */
     private static void putList(AttributesBuilder ab, String key, List<?> list) {
-        if (!list.isEmpty() && list.stream().allMatch(StructuredLogger::isIntegral)) {
-            ab.put(AttributeKey.longArrayKey(key), list.stream().map(o -> ((Number) o).longValue()).toList());
+        if (list.stream().anyMatch(o -> o == null || o instanceof byte[])) {
+            ab.put(
+                    AttributeKey.valueKey(key),
+                    Value.of(list.stream().map(StructuredLogger::elementValue).toList()));
+        } else if (!list.isEmpty() && list.stream().allMatch(StructuredLogger::isIntegral)) {
+            ab.put(
+                    AttributeKey.longArrayKey(key),
+                    list.stream().map(o -> ((Number) o).longValue()).toList());
         } else if (!list.isEmpty() && list.stream().allMatch(o -> o instanceof Double || o instanceof Float)) {
-            ab.put(AttributeKey.doubleArrayKey(key), list.stream().map(o -> ((Number) o).doubleValue()).toList());
+            ab.put(
+                    AttributeKey.doubleArrayKey(key),
+                    list.stream().map(o -> ((Number) o).doubleValue()).toList());
         } else if (!list.isEmpty() && list.stream().allMatch(o -> o instanceof Boolean)) {
-            ab.put(AttributeKey.booleanArrayKey(key), list.stream().map(o -> (Boolean) o).toList());
+            ab.put(
+                    AttributeKey.booleanArrayKey(key),
+                    list.stream().map(o -> (Boolean) o).toList());
         } else {
-            ab.put(AttributeKey.stringArrayKey(key), list.stream().map(String::valueOf).toList());
+            ab.put(
+                    AttributeKey.stringArrayKey(key),
+                    list.stream().map(String::valueOf).toList());
         }
+    }
+
+    private static Value<?> elementValue(@Nullable Object o) {
+        return switch (o) {
+            case null -> Value.empty();
+            case byte[] bytes -> Value.of(bytes);
+            case Boolean b -> Value.of(b);
+            case Double d -> Value.of(d);
+            case Float f -> Value.of(f.doubleValue());
+            case String s -> Value.of(s);
+            default -> isIntegral(o) ? Value.of(((Number) o).longValue()) : Value.of(String.valueOf(o));
+        };
     }
 
     private static boolean isIntegral(Object o) {
@@ -368,12 +539,15 @@ public final class StructuredLogger {
      * Formats one console JSON line. The line's own fields come first; a caller attribute named
      * like one of them ({@code time}, {@code level}, {@code msg}, {@code trace_id}, {@code span_id},
      * {@code trace_flags}) is left off the line, so it can never shadow the real value.
+     *
+     * @param entry the record
+     * @return the JSON object, without a trailing newline
      */
     public static String formatJson(LogEntry entry) {
         StringBuilder sb = new StringBuilder(256);
         sb.append('{');
         appendField(sb, "time", entry.timestamp().toString(), false);
-        appendField(sb, "level", entry.severity().name(), true);
+        appendField(sb, "level", SeverityNames.slogName(entry.severity()), true);
         appendField(sb, "msg", entry.message(), true);
         if (!entry.traceId().isEmpty()) {
             appendField(sb, "trace_id", entry.traceId(), true);
@@ -402,7 +576,7 @@ public final class StructuredLogger {
         appendJsonString(sb, val);
     }
 
-    private static void appendJsonValue(StringBuilder sb, Object val) {
+    private static void appendJsonValue(StringBuilder sb, @Nullable Object val) {
         if (val == null) {
             sb.append("null");
         } else if (val instanceof Boolean b) {
@@ -421,6 +595,9 @@ public final class StructuredLogger {
             } else {
                 appendJsonString(sb, f.toString());
             }
+        } else if (val instanceof byte[] bytes) {
+            // Base64, as Go's encoding/json writes a []byte.
+            appendJsonString(sb, Base64.getEncoder().encodeToString(bytes));
         } else if (val instanceof Map<?, ?> m) {
             sb.append('{');
             boolean first = true;

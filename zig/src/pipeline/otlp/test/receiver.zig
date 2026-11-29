@@ -145,7 +145,7 @@ pub const Receiver = struct {
         errdefer r.freeTls();
 
         const address = try net.IpAddress.parse("127.0.0.1", 0);
-        r.listener = try address.listen(io, .{ .reuse_address = true });
+        r.listener = try address.listen(io, .{});
         errdefer r.listener.deinit(io);
         r.accept_task = try io.concurrent(acceptLoop, .{r});
         return r;

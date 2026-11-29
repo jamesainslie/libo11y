@@ -49,11 +49,13 @@ class ObservationNestingTest {
     @Test
     void childFailureDoesNotFailTheEnclosingRecord() {
         try (O11yRecord wide = O11yRecord.start(t, Spec.Events.REQUEST_SUMMARY)) {
-            assertThrows(IllegalStateException.class, () -> Observation.createNotStarted("cache.get", observations)
-                    .lowCardinalityKeyValue("cache.name", "users")
-                    .observe(() -> {
-                        throw new IllegalStateException("miss");
-                    }));
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> Observation.createNotStarted("cache.get", observations)
+                            .lowCardinalityKeyValue("cache.name", "users")
+                            .observe(() -> {
+                                throw new IllegalStateException("miss");
+                            }));
             // The request recovered from the cache miss and succeeded.
             wide.setOutcome(Spec.Outcome.SUCCESS);
             wide.set(Spec.Attributes.DURATION, 1.25);
@@ -76,7 +78,7 @@ class ObservationNestingTest {
             try (Observation.Scope ignored = outer.openScope()) {
                 Observation.createNotStarted("inner", observations)
                         .lowCardinalityKeyValue("inner.step", "load")
-                        .observe(() -> { });
+                        .observe(() -> {});
             } finally {
                 outer.stop();
             }
@@ -94,7 +96,7 @@ class ObservationNestingTest {
             Observation.createNotStarted("inner", observations)
                     .lowCardinalityKeyValue(Spec.Attributes.OUTCOME.getKey(), Spec.Outcome.FAILURE.value())
                     .highCardinalityKeyValue(Spec.Attributes.DURATION.getKey(), "9")
-                    .observe(() -> { });
+                    .observe(() -> {});
         }
 
         Map<String, Object> attrs = summary();
@@ -104,8 +106,9 @@ class ObservationNestingTest {
 
     @Test
     void standaloneObservationOwnsItsOutcomeAndDuration() {
-        assertThrows(IllegalStateException.class, () -> Observation.createNotStarted("job.run", observations)
-                .observe(() -> {
+        assertThrows(
+                IllegalStateException.class,
+                () -> Observation.createNotStarted("job.run", observations).observe(() -> {
                     throw new IllegalStateException("boom");
                 }));
 
@@ -116,6 +119,8 @@ class ObservationNestingTest {
         assertEquals(1, events.size());
         assertEquals(Spec.Outcome.FAILURE.value(), events.get(0).get(Spec.Attributes.OUTCOME.getKey()));
         assertEquals(IllegalStateException.class.getName(), events.get(0).get("error.type"));
-        assertEquals(Double.class, events.get(0).get(Spec.Attributes.DURATION.getKey()).getClass());
+        assertEquals(
+                Double.class,
+                events.get(0).get(Spec.Attributes.DURATION.getKey()).getClass());
     }
 }

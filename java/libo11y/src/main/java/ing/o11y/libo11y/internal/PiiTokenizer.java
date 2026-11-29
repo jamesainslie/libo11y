@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Set;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import org.jspecify.annotations.Nullable;
 
 /** Canonical PII rendering and HMAC-SHA256 tokenization matching conformance/vectors/pii-hash.json. */
 public final class PiiTokenizer {
@@ -51,6 +52,8 @@ public final class PiiTokenizer {
         }
     }
 
+    // Never compared or hashed: entries are only sorted by utf8Key.
+    @SuppressWarnings("ArrayRecordComponent")
     private record Entry(byte[] utf8Key, String key, Object val) {}
 
     private record ObjPair(String key, Object value) {}
@@ -144,7 +147,7 @@ public final class PiiTokenizer {
     }
 
     /** Returns the nearer one-significant-digit decimal that parses back to value, or null. */
-    private static BigDecimal oneDigitForm(double value) {
+    private static @Nullable BigDecimal oneDigitForm(double value) {
         BigDecimal exact = new BigDecimal(value);
         BigDecimal best = null;
         for (RoundingMode mode : new RoundingMode[] {RoundingMode.FLOOR, RoundingMode.CEILING}) {
@@ -153,7 +156,11 @@ public final class PiiTokenizer {
                 continue;
             }
             if (best == null
-                    || candidate.subtract(exact).abs().compareTo(best.subtract(exact).abs()) < 0) {
+                    || candidate
+                                    .subtract(exact)
+                                    .abs()
+                                    .compareTo(best.subtract(exact).abs())
+                            < 0) {
                 best = candidate;
             }
         }
@@ -199,7 +206,8 @@ public final class PiiTokenizer {
         return sb.toString();
     }
 
-    @SuppressWarnings("unchecked")
+    // Identity on purpose: EMPTY_OBJECT marks an empty JSON object, which an empty array equals.
+    @SuppressWarnings({"unchecked", "ReferenceEquality"})
     private static String renderJsonNode(Object node) {
         if (node instanceof String s) {
             return encodeJsonString(s);
@@ -233,7 +241,7 @@ public final class PiiTokenizer {
 
     private static final List<ObjPair> EMPTY_OBJECT = Collections.unmodifiableList(new ArrayList<>(0));
 
-    private static Object buildNode(Object value, int depth, Walk walk) {
+    private static Object buildNode(@Nullable Object value, int depth, Walk walk) {
         if (depth > MAX_COMPOSITE_DEPTH || !walk.spend()) {
             return CANONICAL_TRUNCATED;
         }
@@ -243,7 +251,10 @@ public final class PiiTokenizer {
         if (value instanceof Boolean b) {
             return b ? "true" : "false";
         }
-        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long
+        if (value instanceof Byte
+                || value instanceof Short
+                || value instanceof Integer
+                || value instanceof Long
                 || value instanceof BigInteger) {
             return value.toString();
         }
@@ -317,7 +328,7 @@ public final class PiiTokenizer {
         return value.toString();
     }
 
-    public static String canonicalValue(Object value) {
+    public static String canonicalValue(@Nullable Object value) {
         Object node = buildNode(value, 0, new Walk());
         if (node instanceof String s) {
             return s;
@@ -325,7 +336,7 @@ public final class PiiTokenizer {
         return renderJsonNode(node);
     }
 
-    public static String token(byte[] key, Object value) {
+    public static String token(byte[] key, @Nullable Object value) {
         String canonical = canonicalValue(value);
         try {
             Mac mac = Mac.getInstance("HmacSHA256");

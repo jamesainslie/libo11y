@@ -13,33 +13,61 @@ import java.util.Set;
 public final class SpecTables {
     private SpecTables() {}
 
+    /** How sensitive an attribute's value is, which decides what each signal may carry. */
     public enum Sensitivity {
+        /** Safe to show anyone. */
         PUBLIC,
+        /** Operational detail for the service's own operators; the default for an unregistered key. */
         INTERNAL,
+        /** Personal data: dropped, tokenized or kept per the PII mode, and never put on a metric unless kept. */
         PII,
+        /** A credential or secret: dropped from every signal. */
         SECRET
     }
 
+    /** How many distinct values an attribute takes, which decides whether it may label a metric. */
     public enum Cardinality {
+        /** A closed set the registry lists. */
         ENUM,
+        /** A small set that does not grow with traffic. */
         BOUNDED,
+        /** A set that grows with traffic, such as an ID. */
         UNBOUNDED
     }
 
+    /** How strongly the specification asks for an attribute. */
     public enum Requirement {
+        /** Always present. */
         REQUIRED,
+        /** Present when the condition in its registry entry holds. */
         CONDITIONALLY_REQUIRED,
+        /** Present when the information is available. */
         RECOMMENDED,
+        /** Present only when the application turns it on. */
         OPT_IN
     }
 
+    /** The OpenTelemetry instrument a registered metric uses. */
     public enum InstrumentKind {
+        /** A monotonic sum. */
         COUNTER,
+        /** A distribution of measurements. */
         HISTOGRAM,
+        /** The last observed value. */
         GAUGE,
+        /** A sum that goes up and down. */
         UP_DOWN_COUNTER
     }
 
+    /**
+     * A resource attribute the specification defines.
+     *
+     * @param key the attribute key
+     * @param tier the resource tier that defines it, such as {@code "tier0"}
+     * @param requirement how strongly the specification asks for it
+     * @param source where its value comes from, or the empty string
+     * @param role what it identifies, or the empty string
+     */
     public record ResourceAttr(
             String key,
             String tier,
@@ -47,30 +75,57 @@ public final class SpecTables {
             String source,
             String role) {}
 
+    /**
+     * An event the specification defines.
+     *
+     * @param name the event name
+     * @param required the attributes every such event carries
+     * @param requiredTemplates the template prefixes every such event carries at least one key under
+     */
     public record EventInfo(
             String name,
             List<String> required,
             List<String> requiredTemplates) {}
 
+    /**
+     * A metric the specification defines.
+     *
+     * @param name the metric name
+     * @param instrument the instrument it uses
+     * @param unit its UCUM unit
+     */
     public record MetricInfo(
             String name,
             InstrumentKind instrument,
             String unit) {}
 
+    /** Every resource attribute the specification defines, by key, in tier order. */
     public static final Map<String, ResourceAttr> RESOURCE = buildResource();
+    /** The tier-0 resource attributes every resource must carry. */
     public static final List<String> REQUIRED_TIER0 = List.of("service.name", "service.version", "deployment.environment.name", "telemetry.sdk.name", "telemetry.sdk.language", "telemetry.sdk.version");
+    /** The registered values of {@code deployment.environment.name}. */
     public static final Set<String> ENVIRONMENT_VALUES = Set.copyOf(List.of("production", "staging", "development", "test"));
+    /** The sensitivity class of every registered attribute, by key. */
     public static final Map<String, Sensitivity> SENSITIVITY_OF = buildSensitivity();
+    /** The cardinality class of every registered attribute, by key. */
     public static final Map<String, Cardinality> CARDINALITY_OF = buildCardinality();
+    /** Deprecated attribute keys, each mapped to the key that replaces it. */
     public static final Map<String, String> LEGACY_KEYS = buildLegacyKeys();
     /** The registry type of every attribute that has a key in {@code Spec.Attributes}: string, boolean, int, double, enum or template[...]. */
     public static final Map<String, String> ATTRIBUTE_TYPES = buildAttributeTypes();
+    /** The resource attributes copied onto metric data points as labels. */
     public static final List<String> METRIC_RESOURCE_LABELS = List.of("service.name", "service.namespace", "service.instance.id", "deployment.environment.name", "service.version");
+    /** Every event the specification defines, by name. */
     public static final Map<String, EventInfo> EVENTS = buildEvents();
+    /** Every metric the specification defines, by name. */
     public static final Map<String, MetricInfo> METRICS = buildMetrics();
+    /** The attributes each server-side span kind must carry, by span kind. */
     public static final Map<String, List<String>> SPAN_REQUIRED = buildSpanRequired();
+    /** The attributes each RUM span must carry, by RUM span name. */
     public static final Map<String, List<String>> RUM_SPAN_REQUIRED = buildRumSpanRequired();
+    /** The schema identifier an application registry file declares. */
     public static final String APP_REGISTRY_SCHEMA = "libo11y.app-registry/v1";
+    /** The attribute namespaces an application registry may not declare. */
     public static final Set<String> APP_RESERVED_NAMESPACES = buildAppReservedNamespaces();
 
     private static Map<String, ResourceAttr> buildResource() {

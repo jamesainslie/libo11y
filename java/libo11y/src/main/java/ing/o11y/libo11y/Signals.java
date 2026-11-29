@@ -4,8 +4,12 @@ import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import org.jspecify.annotations.Nullable;
 
-/** Signal-driven graceful shutdown helper running beforeShutdown prior to bounded telemetry flush. */
+/**
+ * Graceful shutdown on JVM exit: a shutdown hook, which SIGTERM and SIGINT also run, that runs a
+ * callback and then shuts telemetry down within one time budget.
+ */
 public final class Signals {
     private static final Duration DEFAULT_BUDGET = Duration.ofSeconds(5);
 
@@ -24,51 +28,62 @@ public final class Signals {
      * sink, or through java.util.logging when it is off, as {@link Telemetry#close()} does; an
      * {@link Error} the callback throws, such as {@link OutOfMemoryError}, is rethrown from the
      * hook after the shutdown.
+     *
+     * @param telemetry the handle to shut down
+     * @param timeout the whole hook's budget, or {@code null} for 5 seconds
+     * @param beforeShutdown work to run first, such as draining a server, or {@code null}
+     * @return the registered hook, for {@link Runtime#removeShutdownHook(Thread)}
      */
-    public static Thread shutdownOnSignals(Telemetry telemetry, Duration timeout, Runnable beforeShutdown) {
-        Duration budget = (timeout == null || timeout.isNegative() || timeout.isZero())
-                ? DEFAULT_BUDGET
-                : timeout;
+    public static Thread shutdownOnSignals(
+            Telemetry telemetry, @Nullable Duration timeout, @Nullable Runnable beforeShutdown) {
+        Duration budget = (timeout == null || timeout.isNegative() || timeout.isZero()) ? DEFAULT_BUDGET : timeout;
         AtomicBoolean ran = new AtomicBoolean(false);
-        Thread hook = new Thread(() -> {
-            if (!ran.compareAndSet(false, true)) {
-                return;
-            }
-            long deadlineNanos = System.nanoTime() + budget.toNanos();
-            AtomicReference<Throwable> callbackFailure = new AtomicReference<>();
-            boolean callbackDone = true;
-            if (beforeShutdown != null) {
-                Thread before = Thread.ofPlatform().daemon().name("libo11y-before-shutdown").start(() -> {
-                    try {
-                        beforeShutdown.run();
-                    } catch (Throwable t) {
-                        callbackFailure.set(t);
+        Thread hook = new Thread(
+                () -> {
+                    if (!ran.compareAndSet(false, true)) {
+                        return;
                     }
-                });
-                try {
-                    TimeUnit.NANOSECONDS.timedJoin(before, budget.toNanos() / 2);
-                    callbackDone = !before.isAlive();
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                    callbackDone = false;
-                }
-            }
-            long remaining = Math.max(1L, deadlineNanos - System.nanoTime());
-            ShutdownReport report = telemetry.shutdown(Duration.ofNanos(remaining));
-            if (!report.isOk()) {
-                telemetry.reportFailure(report);
-            }
-            Throwable failure = callbackFailure.get();
-            if (failure != null) {
-                telemetry.reportProblem("shutdown callback failed: " + failure);
-                if (failure instanceof Error error) {
-                    throw error;
-                }
-            } else if (!callbackDone) {
-                telemetry.reportProblem("shutdown callback did not finish within half the "
-                        + budget.toMillis() + " ms budget; telemetry was shut down without waiting for it");
-            }
-        }, "libo11y-shutdown-hook");
+                    long deadlineNanos = System.nanoTime() + budget.toNanos();
+                    AtomicReference<Throwable> callbackFailure = new AtomicReference<>();
+                    boolean callbackDone = true;
+                    if (beforeShutdown != null) {
+                        Thread before = Thread.ofPlatform()
+                                .daemon()
+                                .name("libo11y-before-shutdown")
+                                .start(() -> {
+                                    try {
+                                        beforeShutdown.run();
+                                    } catch (Throwable t) {
+                                        callbackFailure.set(t);
+                                    }
+                                });
+                        try {
+                            TimeUnit.NANOSECONDS.timedJoin(before, budget.toNanos() / 2);
+                            callbackDone = !before.isAlive();
+                        } catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            callbackDone = false;
+                        }
+                    }
+                    long remaining = Math.max(1L, deadlineNanos - System.nanoTime());
+                    ShutdownReport report = telemetry.shutdown(Duration.ofNanos(remaining));
+                    if (!report.isOk()) {
+                        telemetry.reportFailure(report, deadlineNanos);
+                    }
+                    Throwable failure = callbackFailure.get();
+                    if (failure != null) {
+                        telemetry.reportProblem("shutdown callback failed: " + failure, deadlineNanos);
+                        if (failure instanceof Error error) {
+                            throw error;
+                        }
+                    } else if (!callbackDone) {
+                        telemetry.reportProblem(
+                                "shutdown callback did not finish within half the " + budget.toMillis()
+                                        + " ms budget; telemetry was shut down without waiting for it",
+                                deadlineNanos);
+                    }
+                },
+                "libo11y-shutdown-hook");
         Runtime.getRuntime().addShutdownHook(hook);
         return hook;
     }

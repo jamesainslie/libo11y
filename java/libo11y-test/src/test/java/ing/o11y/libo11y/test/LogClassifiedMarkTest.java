@@ -35,7 +35,8 @@ class LogClassifiedMarkTest {
 
     private static LogRecordData exported(O11yRecorder rec, String body) {
         return rec.logs().stream()
-                .filter(l -> body.equals(l.getBodyValue() == null ? null : l.getBodyValue().asString()))
+                .filter(l -> body.equals(
+                        l.getBodyValue() == null ? null : l.getBodyValue().asString()))
                 .findFirst()
                 .orElseThrow();
     }
@@ -57,7 +58,10 @@ class LogClassifiedMarkTest {
             assertEquals(1, capture.contexts.size());
             Context reached = capture.contexts.get(0);
 
-            rec.telemetry().loggerProvider().get("other.bridge").logRecordBuilder()
+            rec.telemetry()
+                    .loggerProvider()
+                    .get("other.bridge")
+                    .logRecordBuilder()
                     .setContext(reached)
                     .setBody("forged")
                     .setAttribute(AUTH, "Bearer topsecret")
@@ -74,7 +78,8 @@ class LogClassifiedMarkTest {
             rec.telemetry().logger().info("own secret", Map.of(AUTH.getKey(), "Bearer topsecret", "app.kept", "yes"));
             LogRecordData out = exported(rec, "own secret");
             assertNull(out.getAttributes().get(AUTH));
-            assertTrue(out.getAttributes().get(AttributeKey.stringKey("app.kept")).equals("yes"));
+            assertTrue(
+                    out.getAttributes().get(AttributeKey.stringKey("app.kept")).equals("yes"));
         }
     }
 }

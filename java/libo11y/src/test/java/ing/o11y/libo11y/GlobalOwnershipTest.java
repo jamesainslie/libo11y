@@ -27,12 +27,14 @@ class GlobalOwnershipTest {
     }
 
     private static O11yOptions.Builder options(CollectingSpanExporter spans) {
-        return TestReaders.baseOptions(new CollectingReader())
-                .addSpanProcessor(SimpleSpanProcessor.create(spans));
+        return TestReaders.baseOptions(new CollectingReader()).addSpanProcessor(SimpleSpanProcessor.create(spans));
     }
 
     private static void globalSpan(String name) {
-        GlobalOpenTelemetry.getTracer("global-ownership").spanBuilder(name).startSpan().end();
+        GlobalOpenTelemetry.getTracer("global-ownership")
+                .spanBuilder(name)
+                .startSpan()
+                .end();
     }
 
     @Test
@@ -46,7 +48,8 @@ class GlobalOwnershipTest {
         GlobalOpenTelemetry.set(foreign);
         try {
             CollectingSpanExporter mine = new CollectingSpanExporter();
-            O11yException ex = assertThrows(O11yException.class, () -> O11y.setup(options(mine).build()));
+            O11yException ex = assertThrows(
+                    O11yException.class, () -> O11y.setup(options(mine).build()));
             assertEquals(O11yException.ErrorCode.ALREADY_SETUP, ex.code());
             assertTrue(ex.getMessage().contains("GlobalOpenTelemetry"), ex.getMessage());
             assertNull(O11y.global());
@@ -94,9 +97,11 @@ class GlobalOwnershipTest {
                 throw new IOException("sink down");
             }
         };
-        O11yException ex = assertThrows(O11yException.class, () -> O11y.setup(options(new CollectingSpanExporter())
-                .consoleOutput(rejecting)
-                .build()));
+        O11yException ex = assertThrows(
+                O11yException.class,
+                () -> O11y.setup(options(new CollectingSpanExporter())
+                        .consoleOutput(rejecting)
+                        .build()));
         assertEquals(O11yException.ErrorCode.CANARY_REJECTED, ex.code());
         assertTrue(GlobalOpenTelemetry.isSet(), "a failed setup cleared a global it never installed");
         assertNull(O11y.global());
@@ -113,8 +118,11 @@ class GlobalOwnershipTest {
     void aSecondSetupIsRejectedAndItsInjectedPartsAreStopped() {
         Telemetry a = O11y.setup(options(new CollectingSpanExporter()).build());
         TestParts.StoppableSpanExporter injected = new TestParts.StoppableSpanExporter();
-        O11yException ex = assertThrows(O11yException.class, () -> O11y.setup(
-                TestReaders.baseOptions(new CollectingReader()).spanExporter(injected).build()));
+        O11yException ex = assertThrows(
+                O11yException.class,
+                () -> O11y.setup(TestReaders.baseOptions(new CollectingReader())
+                        .spanExporter(injected)
+                        .build()));
         assertEquals(O11yException.ErrorCode.ALREADY_SETUP, ex.code());
         assertTrue(injected.shutdownCalled(), "the rejected setup leaked its injected exporter");
         assertSame(a, O11y.global());

@@ -1,0 +1,33 @@
+{
+  "name": "@libo11y/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local stdio and read-only HTTP MCP server binary wrapper for libo11y and libo11y RUM.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "libo11y-mcp": "./cli.js"
+  },
+  "files": [
+    "cli.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jamesainslie/libo11y.git",
+    "directory": "ts/packages/mcp"
+  },
+  "homepage": "https://o11y.ing",
+  "optionalDependencies": {
+    "@libo11y/mcp-linux-x64": "0.1.0",
+    "@libo11y/mcp-linux-arm64": "0.1.0",
+    "@libo11y/mcp-darwin-x64": "0.1.0",
+    "@libo11y/mcp-darwin-arm64": "0.1.0",
+    "@libo11y/mcp-win32-x64": "0.1.0",
+    "@libo11y/mcp-win32-arm64": "0.1.0"
+  }
+}

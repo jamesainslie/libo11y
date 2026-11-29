@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.LoggerFactory;
 import org.slf4j.event.KeyValuePair;
 import org.slf4j.helpers.MessageFormatter;
@@ -28,7 +29,7 @@ import org.slf4j.helpers.MessageFormatter;
 /**
  * Logback appender routing standard SLF4J calls (including SLF4J 2.x fluent {@code addKeyValue}
  * and MDC attributes) through {@link Telemetry#logger()} with automatic trace correlation
- * and {@code SensitivityPolicy} enforcement.
+ * and the handle's sensitivity policy.
  *
  * <p>{@link #install(Telemetry)} attaches a new appender to the root logger and returns it; closing
  * it detaches exactly that appender. While libo11y's console leg is enabled, an installation also
@@ -46,19 +47,27 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
     private static final String NAME_PREFIX = "LIBO11Y-";
     /** The logger namespace of the OpenTelemetry SDK, its exporters and its instrumentation. */
     private static final String OTEL_NAMESPACE = "io.opentelemetry";
+
     private static final AtomicLong SEQUENCE = new AtomicLong();
     private static final ThreadLocal<Boolean> APPENDING = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final Set<O11yLogbackAppender> INSTALLED = ConcurrentHashMap.newKeySet();
 
     /** Console appenders detached while any installation owns the console; shared by all of them. */
     private static final Object CONSOLE_LOCK = new Object();
+
     private static List<Appender<ILoggingEvent>> detachedConsoles = List.of(); // guarded by CONSOLE_LOCK
     private static int consoleOwners; // guarded by CONSOLE_LOCK
 
     private final Telemetry telemetry;
-    private Logger root; // guarded by CONSOLE_LOCK
+    private @Nullable Logger root; // guarded by CONSOLE_LOCK
     private boolean ownsConsole; // guarded by CONSOLE_LOCK
 
+    /**
+     * Creates an appender that writes through {@code telemetry}'s structured logger. It is not
+     * attached to any logger; {@link #install(Telemetry)} creates, starts and attaches one.
+     *
+     * @param telemetry the handle to log through
+     */
     public O11yLogbackAppender(Telemetry telemetry) {
         this.telemetry = telemetry;
         setName(NAME_PREFIX + SEQUENCE.incrementAndGet());
@@ -68,8 +77,11 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
      * Installs a new appender on the Logback root logger and returns it, or returns {@code null}
      * when Logback is not the SLF4J backend. Close the returned appender to uninstall it; that
      * leaves every other installation in place.
+     *
+     * @param telemetry the handle to log through
+     * @return the installed appender, or {@code null} when Logback is not the SLF4J backend
      */
-    public static O11yLogbackAppender install(Telemetry telemetry) {
+    public static @Nullable O11yLogbackAppender install(Telemetry telemetry) {
         if (!(LoggerFactory.getILoggerFactory() instanceof LoggerContext lc)) {
             return null;
         }
@@ -183,13 +195,7 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
             telemetry.logger().emitLocal(Context.current(), severity, formatMessage(event), attrs);
             return;
         }
-        telemetry.logger().emit(
-                Context.current(),
-                severity,
-                formatMessage(event),
-                null,
-                attrs,
-                false);
+        telemetry.logger().emit(Context.current(), severity, formatMessage(event), null, attrs, false);
     }
 
     /** Reports whether {@code loggerName} is {@code io.opentelemetry} or a logger below it. */
@@ -209,7 +215,7 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
         if (args == null || args.length == 0) {
             return event.getFormattedMessage();
         }
-        Object[] scrubbed = new Object[args.length];
+        @Nullable Object[] scrubbed = new @Nullable Object[args.length];
         for (int i = 0; i < args.length; i++) {
             scrubbed[i] = Redact.scrub(args[i]);
         }

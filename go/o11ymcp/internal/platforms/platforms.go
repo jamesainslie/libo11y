@@ -108,7 +108,7 @@ func Catalog() []Entry {
 			DocPath:  "ts/packages/rum/README.md",
 			Packages: []Package{
 				{Name: "@libo11y/web", Product: "core", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "npm", Install: "npm install @libo11y/web"},
-				{Name: "@libo11y/rum", Product: "rum", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "npm", Install: "npm install @libo11y/rum", Notes: "Also available as tarball on ts/v0.4.0 GitHub Release until first npm publish"},
+				{Name: "@libo11y/rum", Product: "rum", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "npm", Install: "npm install @libo11y/rum"},
 				{Name: "@libo11y/rum-react", Product: "rum", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "npm", Install: "npm install @libo11y/rum-react", Notes: "React error boundary and hooks"},
 				{Name: "@libo11y/rum-tanstack-router", Product: "rum", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "npm", Install: "npm install @libo11y/rum-tanstack-router", Notes: "TanStack Router view tracking"},
 				{Name: "@libo11y/rum-connect", Product: "rum", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "npm", Install: "npm install @libo11y/rum-connect", Notes: "Connect RPC request naming"},

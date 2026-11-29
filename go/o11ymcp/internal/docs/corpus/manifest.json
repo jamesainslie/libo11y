@@ -4,22 +4,274 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "58d6dfeba1ef6a45088d80c1993b544199b6c959db8461fc32e74de5b5155fec",
-      "bytes": 37717
+      "sha256": "0726a6fc80387494586561aa7c39a9809b2ca9162288552ede66162550189e3b",
+      "bytes": 37619
+    },
+    {
+      "path": "agents/skills/libo11y-contributing/SKILL.md",
+      "title": "Contributing to libo11y",
+      "category": "skill",
+      "sha256": "7d8f9d553353b0dc3f3c865cd4ad40648474d9e0139c587677bc587d5a2f71db",
+      "bytes": 1136
+    },
+    {
+      "path": "agents/skills/libo11y-contributing/references/ci.md",
+      "title": "CI Gates, Hygiene Scripts, and Local Verification",
+      "category": "skill",
+      "sha256": "82fa67c60816047fd57500fc3e12afe34a22b9e0ab4a0412ae74a912223c3087",
+      "bytes": 2951
+    },
+    {
+      "path": "agents/skills/libo11y-contributing/references/docs.md",
+      "title": "Documentation Register and Writing Rules",
+      "category": "skill",
+      "sha256": "95a4d2b2e9a72cfbae4124bb07633c1789b5e5121f6970b80777ff1b2a07bf16",
+      "bytes": 2400
+    },
+    {
+      "path": "agents/skills/libo11y-contributing/references/releases.md",
+      "title": "Releases and Tag Routes",
+      "category": "skill",
+      "sha256": "d6ac545da35dd11db1e343e2e05cb67fe57d631bfb53bbcd7437357f498fd89e",
+      "bytes": 4120
+    },
+    {
+      "path": "agents/skills/libo11y-contributing/references/repo-map.md",
+      "title": "Repository Map",
+      "category": "skill",
+      "sha256": "360e2053ce6c1073f84e567879b2fc3b1b32d89bda965682294136a67fe4d760",
+      "bytes": 5015
+    },
+    {
+      "path": "agents/skills/libo11y-contributing/references/spec-changes.md",
+      "title": "Changing the Telemetry Specification",
+      "category": "skill",
+      "sha256": "da0c3dbe87982bc43d8cc25663c14cc29bfc4d916f92d9b42a29edb010b85844",
+      "bytes": 2402
+    },
+    {
+      "path": "agents/skills/libo11y/SKILL.md",
+      "title": "libo11y",
+      "category": "skill",
+      "sha256": "7be98adc9a5c11db0a9972c837953eac7de268f3c808b9c4ed49702142c9001f",
+      "bytes": 4684
+    },
+    {
+      "path": "agents/skills/libo11y/references/concepts.md",
+      "title": "libo11y Concepts and Data Model",
+      "category": "skill",
+      "sha256": "a996251ad84972a5a836088cfd1a35ae83b8dd75fad0377ee5a868ef7b9d7c49",
+      "bytes": 10783
+    },
+    {
+      "path": "agents/skills/libo11y/references/conventions.md",
+      "title": "Conventions, Sensitivity, and Application Attribute Registries",
+      "category": "skill",
+      "sha256": "165f210ebcaff306687984be4e933eb329160752108a87c18e5c36ae0f18d6f7",
+      "bytes": 7974
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/browser.md",
+      "title": "Browser Core (`@libo11y/web`)",
+      "category": "skill",
+      "sha256": "d7f187547e33dd10ff6c738ff8d6859a759b0e0892be1d0676a0498d969682c5",
+      "bytes": 2147
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/c.md",
+      "title": "C (C11)",
+      "category": "skill",
+      "sha256": "a8c1e7d4e976c9211eead31b17da2511a08f379e1305f80379dfc3777740435c",
+      "bytes": 3315
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/dotnet.md",
+      "title": ".NET / C# (`Libo11y`)",
+      "category": "skill",
+      "sha256": "5e5b651aec7c528fbfb047299285eddff7a17e9af79706b78289e3d55e1573de",
+      "bytes": 2147
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/go.md",
+      "title": "Go (`github.com/jamesainslie/libo11y/go`)",
+      "category": "skill",
+      "sha256": "b216dd366457a032fb1e0c17ea95e851e0d6a872c9bf2a65742d31a407e19686",
+      "bytes": 5517
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/java.md",
+      "title": "Java (`ing.o11y:libo11y`)",
+      "category": "skill",
+      "sha256": "89f2fc4cb2f91b9b65654d5fc1eee0ec33027ab148a215625e2961a2cc9eb750",
+      "bytes": 2953
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/python.md",
+      "title": "Python (`libo11y`)",
+      "category": "skill",
+      "sha256": "f2ce91d4e2c58e0ca1f536f82f8983bf8a0542d89f5352353b01273213c214fb",
+      "bytes": 3103
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/react-native.md",
+      "title": "React Native and Expo (`@libo11y/react-native`)",
+      "category": "skill",
+      "sha256": "57d1e06e4c3c3c7958c36a963e30878b8efce019c2e20de2eec76d598dbd09a2",
+      "bytes": 1592
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/ruby.md",
+      "title": "Ruby (`libo11y`)",
+      "category": "skill",
+      "sha256": "e9bae378db077f546c98f3e34b7253b2171f518bfbeb21c770b7267b43ac2c06",
+      "bytes": 2496
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/rust.md",
+      "title": "Rust (`libo11y`)",
+      "category": "skill",
+      "sha256": "34dcfa2d675aebb028084b4890496265701c4324ab221ccd971507ec3ee8b3f8",
+      "bytes": 3017
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/typescript.md",
+      "title": "TypeScript on Bun and Node (`@libo11y/server`)",
+      "category": "skill",
+      "sha256": "a537e7c15052945369f4a84058d4a4fdeaa5b757ede9154a0abe92fe3f30d646",
+      "bytes": 3581
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/webext.md",
+      "title": "Manifest V3 Browser Extension (`@libo11y/webext`)",
+      "category": "skill",
+      "sha256": "32256afc5b5d5522685cd02ff14eb009c304e4a4693c25e29f32bfdf5d0de3dd",
+      "bytes": 2203
+    },
+    {
+      "path": "agents/skills/libo11y/references/platforms/zig.md",
+      "title": "Zig (`libo11y-zig`)",
+      "category": "skill",
+      "sha256": "32dff8392c61019d96eb649598fe31a0afb64b30aa476d3f905b36ad740e72fa",
+      "bytes": 2755
+    },
+    {
+      "path": "agents/skills/libo11y/references/querying.md",
+      "title": "Querying libo11y Telemetry (PromQL, LogQL, TraceQL)",
+      "category": "skill",
+      "sha256": "ae837c45af7edebd612ff7eafa964497152e695a12396e296a0fe3a912963dd6",
+      "bytes": 5399
+    },
+    {
+      "path": "agents/skills/libo11y/references/rum/adapters.md",
+      "title": "RUM Framework Adapters (React, TanStack Router, Connect)",
+      "category": "skill",
+      "sha256": "2fd9308b8a073905a69426c98fdf7306e7cd9b06654b278bea148b6f35a1ff53",
+      "bytes": 2696
+    },
+    {
+      "path": "agents/skills/libo11y/references/rum/browser.md",
+      "title": "Browser RUM (`@libo11y/rum`)",
+      "category": "skill",
+      "sha256": "2711467db5b1edf2180c9dc34a15377dfabdbc4f1ccac7bb2a3e4209bbe4179e",
+      "bytes": 2945
+    },
+    {
+      "path": "agents/skills/libo11y/references/rum/extensions.md",
+      "title": "Manifest V3 Extension RUM (`@libo11y/rum/webext`)",
+      "category": "skill",
+      "sha256": "9078e8ebbb8678b71118a639eb32e579a75ca9cd940d7c87f3c5dd043aa76172",
+      "bytes": 2206
+    },
+    {
+      "path": "agents/skills/libo11y/references/rum/gateway.md",
+      "title": "RUM Gateway (`go/o11yrum` / `o11yrum-gateway`)",
+      "category": "skill",
+      "sha256": "236dd3bd74689e701db6ecc919ef2701defaaf435ca78b4315d190dad5239ee5",
+      "bytes": 2558
+    },
+    {
+      "path": "agents/skills/libo11y/references/rum/react-native.md",
+      "title": "React Native RUM (`@libo11y/rum-react-native`)",
+      "category": "skill",
+      "sha256": "9780fa3215d1b2cc439f7defc6e30f9ac617533d4d474f4d17764177c47a4935",
+      "bytes": 1896
+    },
+    {
+      "path": "agents/skills/libo11y/references/rum/replay.md",
+      "title": "Session Replay (`@libo11y/rum-replay`)",
+      "category": "skill",
+      "sha256": "db6d3e5889e9ae1ac2d2262ade8caf2586e6fc669ae008c7cb8f9214c14f40e6",
+      "bytes": 2899
+    },
+    {
+      "path": "agents/skills/libo11y/references/rum/server-timing.md",
+      "title": "`Server-Timing` Trace Linking (Backend to Browser)",
+      "category": "skill",
+      "sha256": "cd001d1a16e9aaef488081b4e1155ebd7440e5979c1086988951c1f31f9c5382",
+      "bytes": 2051
+    },
+    {
+      "path": "agents/skills/libo11y/references/rum/sourcemaps.md",
+      "title": "Source Maps (`@libo11y/sourcemaps`) and Gateway Symbolication",
+      "category": "skill",
+      "sha256": "4d6f765941abfbbdb927d8a653764a4135ee9602a92403be117b4d297a225b1b",
+      "bytes": 1776
+    },
+    {
+      "path": "agents/skills/libo11y/references/troubleshooting/dropped-labels.md",
+      "title": "Troubleshooting: Application Metric Labels Are Dropped",
+      "category": "skill",
+      "sha256": "7519b5a63b79c6b7ccdb0fa9dc90c84160b7e61c6603bec68d2bb59c0509c81b",
+      "bytes": 2079
+    },
+    {
+      "path": "agents/skills/libo11y/references/troubleshooting/gateway-403.md",
+      "title": "Troubleshooting: RUM Gateway Returns HTTP 403",
+      "category": "skill",
+      "sha256": "40402aaea70f0081f748944b3e5d993f4eb2f09620b6c48ea220ceec8c9660fe",
+      "bytes": 1878
+    },
+    {
+      "path": "agents/skills/libo11y/references/troubleshooting/no-data.md",
+      "title": "Troubleshooting: No Data Arrives",
+      "category": "skill",
+      "sha256": "68a418f57fdb6dbb5bab29ac4fe9dd714908d644e471ff9829b83e1e64f37ad1",
+      "bytes": 2230
+    },
+    {
+      "path": "agents/skills/libo11y/references/troubleshooting/registry-check.md",
+      "title": "Troubleshooting: `libo11y registry check` Fails",
+      "category": "skill",
+      "sha256": "2498c672dfd45aee8906cc509aac0a04ad7e137f37d516a6c6b4ee68f5a8cc71",
+      "bytes": 1821
+    },
+    {
+      "path": "agents/skills/libo11y/references/troubleshooting/symbolication.md",
+      "title": "Troubleshooting: Stacks Do Not Symbolicate",
+      "category": "skill",
+      "sha256": "eacfa95c2645695c40b70d9a9ffb99cce8b470b3bb0ce1c2a9cae754a15ee638",
+      "bytes": 2138
+    },
+    {
+      "path": "agents/skills/libo11y/references/troubleshooting/trace-linking.md",
+      "title": "Troubleshooting: Browser Trace Does Not Join Backend Trace",
+      "category": "skill",
+      "sha256": "a0cde2e6b0f61419d4afee63cb91c094917679aa364336554a280fb92a836aa3",
+      "bytes": 2497
     },
     {
       "path": "c/README.md",
       "title": "libo11y for C11",
       "category": "readme",
-      "sha256": "3e656b1d3cee7686fb6a0fc1a2ede2d10cc1590fa01dccfec803dd33ddcbed33",
-      "bytes": 18081
+      "sha256": "0cb04b9b24a398d7ea14ad7274d1e2a21a1a6d677acbb551b956aaeb1100d26b",
+      "bytes": 18082
     },
     {
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "b8607da646eee8444fbdc076e1bb79e097f4cae80bbbd8076814d6418107bc3f",
-      "bytes": 57145
+      "sha256": "cd5fed0238f2a4ecf9e5b431d841db843558a666cf905fcd5ef293deb0b73b43",
+      "bytes": 58591
     },
     {
       "path": "docs/DESIGN.md",
@@ -32,15 +284,15 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "3dafbb2a833998358dc1315f03044b2ce5b7c007d630b9dab4de0a6d23b5c7d9",
-      "bytes": 113222
+      "sha256": "ed3b652d572bcb68c20c293b796844a34989a84ded35849339f3682aa3d9f21d",
+      "bytes": 115316
     },
     {
       "path": "docs/RUM.md",
       "title": "libo11y RUM",
       "category": "docs",
-      "sha256": "886a9cd0f066ef2cc65939371b343a5f2a3a00aacf19f714fe17baa6e4b995ee",
-      "bytes": 40726
+      "sha256": "94f91fb7753f9936eace204c28747c0278d927b85c27c5daa1736a7a8477fa0e",
+      "bytes": 51371
     },
     {
       "path": "docs/SPEC.md",
@@ -67,15 +319,22 @@
       "path": "go/README.md",
       "title": "libo11y for Go",
       "category": "readme",
-      "sha256": "00dc6b6753f3547fb926adf4ae9ee9acc643ce3c235cf8b698460f79b7a8158b",
-      "bytes": 42597
+      "sha256": "8c1f47fc08f9fedb794a4b091c075de21638d08db5290ef11008747d1b55d5f8",
+      "bytes": 42988
+    },
+    {
+      "path": "go/o11ymcp/README.md",
+      "title": "libo11y-mcp",
+      "category": "readme",
+      "sha256": "800f43c29b3d13770d602723beca051c48d436ee3cdb84aa260fcdccf8a2a190",
+      "bytes": 846
     },
     {
       "path": "go/o11yrum/README.md",
       "title": "o11yrum",
       "category": "readme",
-      "sha256": "71682de9ce474c81f737f12e9dd19f300a62e9bf4c6939a741440adc87f1586a",
-      "bytes": 28395
+      "sha256": "3575057a47e7ed8c148c615ee43fc411208270d367f806649f41648854aa4ba5",
+      "bytes": 31462
     },
     {
       "path": "go/o11ysql/README.md",
@@ -88,8 +347,8 @@
       "path": "java/README.md",
       "title": "libo11y Java",
       "category": "readme",
-      "sha256": "075201c0a9027719ef920576c35cc13e7b5e4138f588bbd25a9d52b150c5d306",
-      "bytes": 26286
+      "sha256": "eeecdd49acefdcc9cf9f56c08b371aeb5e0010e5623c4495e3132f007bbd6a61",
+      "bytes": 33210
     },
     {
       "path": "ops/README.md",
@@ -102,8 +361,8 @@
       "path": "python/README.md",
       "title": "libo11y (Python)",
       "category": "readme",
-      "sha256": "696348272727b22840ca4e2454b1a01e15cef2c6db07dfdf3afce83fede98268",
-      "bytes": 11746
+      "sha256": "c85eeede6136f0d38cbe615ef76eb3d548cda47dcddf892a576b0908d0470f1a",
+      "bytes": 11758
     },
     {
       "path": "ruby/README.md",
@@ -158,8 +417,8 @@
       "path": "ts/README.md",
       "title": "libo11y for TypeScript",
       "category": "readme",
-      "sha256": "749385f5cbb99d10f5537379b4070bdd69a0401702bccbb5b8e562a15f42c170",
-      "bytes": 15097
+      "sha256": "e1c0ab1014d7deaf3df56c4086836bae50091f0391ce02286c55966e321bca23",
+      "bytes": 15026
     },
     {
       "path": "ts/packages/core/README.md",
@@ -169,53 +428,60 @@
       "bytes": 29219
     },
     {
+      "path": "ts/packages/mcp/README.md",
+      "title": "`@libo11y/mcp`",
+      "category": "readme",
+      "sha256": "6c5c4ff8c0ece581a2996a19df4b7918e15090d59cb13167c0a4d9cb1cd31ff0",
+      "bytes": 1139
+    },
+    {
       "path": "ts/packages/react-native/README.md",
       "title": "@libo11y/react-native",
       "category": "readme",
-      "sha256": "7126c867fb2db280c8d7c77a5747c34def3cd9b0275b47582573765ea5afa56b",
-      "bytes": 2705
+      "sha256": "e145dd0c91411bd81a025652f765e82b9a7a3af995402df4eed574519b7c9dd5",
+      "bytes": 2563
     },
     {
       "path": "ts/packages/rum-connect/README.md",
       "title": "@libo11y/rum-connect",
       "category": "readme",
-      "sha256": "89680c800f5932ba8ecd2fec699983031b7ba28741137302a723f70594e52bec",
-      "bytes": 2894
+      "sha256": "4318e1fa04a46df3f76adaebd2a684c5a5f212360a8c7766140f4a9ef1e072f7",
+      "bytes": 2605
     },
     {
       "path": "ts/packages/rum-react-native/README.md",
       "title": "@libo11y/rum-react-native",
       "category": "readme",
-      "sha256": "4606398b3de308768823e9d8d7d74c046e0c5111d8637cd0049f1526137c0319",
+      "sha256": "7af34102dac4b3f5166880374d1e2bc25b686b206fdbaff51a70e747c6e62288",
       "bytes": 5154
     },
     {
       "path": "ts/packages/rum-react/README.md",
       "title": "@libo11y/rum-react",
       "category": "readme",
-      "sha256": "61474a65ab5c950ebd5e1c5c224878a004523e74bb28190f873d1911b67923f6",
-      "bytes": 3327
+      "sha256": "85b04d5bf2bf7546f98feab5ebff4c23addb27dacd520b3a2df2b7bdbccbd855",
+      "bytes": 3040
     },
     {
       "path": "ts/packages/rum-replay/README.md",
       "title": "@libo11y/rum-replay",
       "category": "readme",
-      "sha256": "42e0110fd5ddb6479e9fe738eaf13908d978fcc8c63709c089a9af34ffc00755",
-      "bytes": 15578
+      "sha256": "4902fa76b7aae481fb200eac4c0cf982a964d40f3836d3902bd9cabee746569c",
+      "bytes": 15420
     },
     {
       "path": "ts/packages/rum-tanstack-router/README.md",
       "title": "@libo11y/rum-tanstack-router",
       "category": "readme",
-      "sha256": "5d81421b8d60ccfb68f97b58eff78127a3cf2852374b6909db935ec4f5e45d17",
-      "bytes": 3893
+      "sha256": "072e3cc3a84fd0d4cf6afd7bcc1b39c956ca0dedf784f74b42ec2fcf6d55d9e3",
+      "bytes": 3745
     },
     {
       "path": "ts/packages/rum/README.md",
       "title": "@libo11y/rum",
       "category": "readme",
-      "sha256": "6cf8a9e991bad1f567ab20d0cb48bd1b5bfeb11424bc25f5bc6bad62f1c084d2",
-      "bytes": 21139
+      "sha256": "94d9d404a25f727004a073cdf1c3260b4a10a2b62ad5047dc4b5f3d422be42a0",
+      "bytes": 22005
     },
     {
       "path": "ts/packages/server/README.md",
@@ -228,8 +494,8 @@
       "path": "ts/packages/sourcemaps/README.md",
       "title": "@libo11y/sourcemaps",
       "category": "readme",
-      "sha256": "497b17e886d8991f8bb80ef2cf83778545402d890bf98c795a80cd2ef3cbafb7",
-      "bytes": 4910
+      "sha256": "6ff2ebd58046ae8a318bebe50209afe0e484dcc4f1ba2c5cd00e35ef36411ea7",
+      "bytes": 4718
     },
     {
       "path": "ts/packages/spec/README.md",
@@ -242,29 +508,29 @@
       "path": "ts/packages/test/README.md",
       "title": "@libo11y/test",
       "category": "readme",
-      "sha256": "76ac94272cceeeb350d64692354b0cf4c2ad3ef090a2ce2256f7096d071e549e",
-      "bytes": 7734
+      "sha256": "e04da1e5f5a30b2507b235bfd3e7fa64285928ddca9f891af32c4496c572cc55",
+      "bytes": 7744
     },
     {
       "path": "ts/packages/web/README.md",
       "title": "@libo11y/web",
       "category": "readme",
-      "sha256": "b5ee19e1054db818adab48cc2c3908ec15a357ea0ce92a9b9851cd3ba6d3569e",
-      "bytes": 20793
+      "sha256": "aa631d3d0af6f233e7b44243083465dc0a091c51239742193cb671f5bd4582e6",
+      "bytes": 20840
     },
     {
       "path": "ts/packages/webext/README.md",
       "title": "@libo11y/webext",
       "category": "readme",
-      "sha256": "c22faf7a28ce51cbd617ba786162081d9f8a2c34c4bf96eb195b7255574c6b90",
-      "bytes": 13261
+      "sha256": "b280bfbf0ce30a582879fe614805b9179332583c9761460f166bda6152f41a54",
+      "bytes": 13329
     },
     {
       "path": "zig/README.md",
       "title": "libo11y Zig",
       "category": "readme",
-      "sha256": "589de533dbc3eb7afbecb19bc862e878eef13748a45ce56a7999c879bcb5e8a4",
-      "bytes": 14302
+      "sha256": "3f25f168febaed9471052e60e29bba270a8792cd9d7ab3888c087fde861b80f3",
+      "bytes": 15751
     }
   ]
 }

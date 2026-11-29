@@ -2,11 +2,12 @@
 
 package ing.o11y.libo11y.spec.generated;
 
-/** Generated Unicode printable-range pairs matching Go's unicode.IsPrint. */
+/** Generated Unicode printable ranges matching Go's unicode.IsPrint. */
 public final class GoPrintRanges {
     private GoPrintRanges() {}
 
-    public static final int[] RANGES = new int[] {
+    /** Inclusive {@code [low, high]} code point pairs, in ascending order, that Go's unicode.IsPrint accepts. */
+    private static final int[] RANGES = new int[] {
         32, 126,
         161, 172,
         174, 887,
@@ -719,4 +720,24 @@ public final class GoPrintRanges {
         201552, 205743,
         917760, 917999,
     };
+
+    /**
+     * Reports whether Go's {@code unicode.IsPrint} accepts a code point.
+     *
+     * @param codePoint a Unicode code point
+     * @return {@code true} when Go prints it unescaped
+     */
+    public static boolean isPrint(int codePoint) {
+        int lo = 0;
+        int hi = RANGES.length;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (RANGES[mid] < codePoint) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo < RANGES.length && ((lo & 1) == 1 || RANGES[lo] == codePoint);
+    }
 }

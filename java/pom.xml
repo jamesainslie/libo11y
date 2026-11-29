@@ -52,9 +52,27 @@
         <project.build.outputTimestamp>2026-11-28T00:00:00Z</project.build.outputTimestamp>
         <maven.compiler.release>21</maven.compiler.release>
         <spring-boot.version>4.2.0</spring-boot.version>
+        <!-- The OpenTelemetry, Micrometer and Micrometer Tracing lines libo11y is built and
+             tested on. Their BOMs are imported ahead of Spring Boot's, so these versions win
+             for the modules that do not use Spring Boot and for every consumer of this POM. -->
+        <opentelemetry.version>1.68.0</opentelemetry.version>
+        <micrometer.version>1.18.0</micrometer.version>
+        <micrometer-tracing.version>1.8.0</micrometer-tracing.version>
         <!-- OTLP protobuf bindings for the libo11y-test receiver. Built on the
              same protobuf-java line Spring Boot manages (4.36.x). -->
         <opentelemetry-proto.version>1.11.1-alpha</opentelemetry-proto.version>
+        <!-- The JSpecify nullness annotations every module's public API carries:
+             the version Spring Boot 4.2.0 manages. -->
+        <jspecify.version>1.0.1</jspecify.version>
+        <!-- Static analysis run inside javac on main and test code. Error Prone needs
+             the jdk.compiler exports in .mvn/jvm.config. -->
+        <!-- The javac lint set for main and test code; warnings fail the build (-Werror).
+             try stays off: try (Scope ignored = span.makeCurrent()) is the OpenTelemetry
+             idiom, javac warns that the resource is never referenced, and Java 21 has no
+             unnamed variable to say so. The Spring Boot starter also turns processing off. -->
+        <libo11y.javac.lint>-Xlint:all,-try</libo11y.javac.lint>
+        <errorprone.version>2.52.0</errorprone.version>
+        <nullaway.version>0.14.3</nullaway.version>
         <maven-compiler-plugin.version>3.14.0</maven-compiler-plugin.version>
         <maven-surefire-plugin.version>3.5.3</maven-surefire-plugin.version>
         <maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
@@ -62,6 +80,12 @@
         <maven-javadoc-plugin.version>3.12.0</maven-javadoc-plugin.version>
         <maven-install-plugin.version>3.2.0</maven-install-plugin.version>
         <maven-deploy-plugin.version>3.2.0</maven-deploy-plugin.version>
+        <maven-clean-plugin.version>3.5.0</maven-clean-plugin.version>
+        <maven-resources-plugin.version>3.5.0</maven-resources-plugin.version>
+        <maven-site-plugin.version>3.22.0</maven-site-plugin.version>
+        <maven-dependency-plugin.version>3.11.0</maven-dependency-plugin.version>
+        <maven-enforcer-plugin.version>3.7.0</maven-enforcer-plugin.version>
+        <spotless-maven-plugin.version>3.11.0</spotless-maven-plugin.version>
     </properties>
 
     <modules>
@@ -77,11 +101,37 @@
     <dependencyManagement>
         <dependencies>
             <dependency>
+                <groupId>io.opentelemetry</groupId>
+                <artifactId>opentelemetry-bom</artifactId>
+                <version>${opentelemetry.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.micrometer</groupId>
+                <artifactId>micrometer-bom</artifactId>
+                <version>${micrometer.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.micrometer</groupId>
+                <artifactId>micrometer-tracing-bom</artifactId>
+                <version>${micrometer-tracing.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-dependencies</artifactId>
                 <version>${spring-boot.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.jspecify</groupId>
+                <artifactId>jspecify</artifactId>
+                <version>${jspecify.version}</version>
             </dependency>
             <dependency>
                 <groupId>io.opentelemetry.proto</groupId>
@@ -131,11 +181,49 @@
                     <configuration>
                         <release>${maven.compiler.release}</release>
                         <parameters>true</parameters>
+                        <!-- Test code: Error Prone without NullAway. Tests share their packages
+                             with main code, so they read as @NullMarked, and they pass null on
+                             purpose. -->
                         <compilerArgs>
-                            <arg>-Xlint:all,-processing,-serial,-try</arg>
+                            <arg>${libo11y.javac.lint}</arg>
                             <arg>-Werror</arg>
+                            <arg>-XDcompilePolicy=simple</arg>
+                            <!-- Error Prone needs this on JDK 21 to read type-use annotations
+                                 from class files. -->
+                            <arg>-XDaddTypeAnnotationsToSymbol=true</arg>
+                            <arg>--should-stop=ifError=FLOW</arg>
+                            <arg>-Xplugin:ErrorProne -Xep:NullAway:OFF</arg>
                         </compilerArgs>
+                        <annotationProcessorPaths>
+                            <path>
+                                <groupId>com.google.errorprone</groupId>
+                                <artifactId>error_prone_core</artifactId>
+                                <version>${errorprone.version}</version>
+                            </path>
+                            <path>
+                                <groupId>com.uber.nullaway</groupId>
+                                <artifactId>nullaway</artifactId>
+                                <version>${nullaway.version}</version>
+                            </path>
+                        </annotationProcessorPaths>
                     </configuration>
+                    <executions>
+                        <execution>
+                            <!-- Main code: the same arguments, and NullAway checks the JSpecify
+                                 annotations of every @NullMarked package as errors. -->
+                            <id>default-compile</id>
+                            <configuration>
+                                <compilerArgs>
+                                    <arg>${libo11y.javac.lint}</arg>
+                                    <arg>-Werror</arg>
+                                    <arg>-XDcompilePolicy=simple</arg>
+                                    <arg>-XDaddTypeAnnotationsToSymbol=true</arg>
+                                    <arg>--should-stop=ifError=FLOW</arg>
+                                    <arg>-Xplugin:ErrorProne -Xep:NullAway:ERROR -XepOpt:NullAway:OnlyNullMarked=true -XepOpt:NullAway:JSpecifyMode=true</arg>
+                                </compilerArgs>
+                            </configuration>
+                        </execution>
+                    </executions>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
@@ -151,6 +239,11 @@
                             <manifest>
                                 <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
                             </manifest>
+                            <!-- A stable module name on the module path. Every jar module sets
+                                 libo11y.module.name; scripts/java-release-check.sh checks each. -->
+                            <manifestEntries>
+                                <Automatic-Module-Name>${libo11y.module.name}</Automatic-Module-Name>
+                            </manifestEntries>
                         </archive>
                     </configuration>
                 </plugin>
@@ -164,7 +257,13 @@
                     <artifactId>maven-javadoc-plugin</artifactId>
                     <version>${maven-javadoc-plugin.version}</version>
                     <configuration>
-                        <doclint>all,-missing</doclint>
+                        <!-- Every public and protected member of the public API needs a doc
+                             comment: a missing one fails the release build. The internal
+                             packages are implementation detail, so they are left out of the
+                             published Javadoc and of the check. -->
+                        <doclint>all</doclint>
+                        <failOnWarnings>true</failOnWarnings>
+                        <excludePackageNames>ing.o11y.libo11y.internal</excludePackageNames>
                         <quiet>true</quiet>
                     </configuration>
                 </plugin>
@@ -178,8 +277,128 @@
                     <artifactId>maven-deploy-plugin</artifactId>
                     <version>${maven-deploy-plugin.version}</version>
                 </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-clean-plugin</artifactId>
+                    <version>${maven-clean-plugin.version}</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-resources-plugin</artifactId>
+                    <version>${maven-resources-plugin.version}</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-site-plugin</artifactId>
+                    <version>${maven-site-plugin.version}</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-dependency-plugin</artifactId>
+                    <version>${maven-dependency-plugin.version}</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-enforcer-plugin</artifactId>
+                    <version>${maven-enforcer-plugin.version}</version>
+                </plugin>
+                <plugin>
+                    <groupId>com.diffplug.spotless</groupId>
+                    <artifactId>spotless-maven-plugin</artifactId>
+                    <version>${spotless-maven-plugin.version}</version>
+                    <configuration>
+                        <java>
+                            <includes>
+                                <include>src/main/java/**/*.java</include>
+                                <include>src/test/java/**/*.java</include>
+                            </includes>
+                            <excludes>
+                                <exclude>src/main/java/ing/o11y/libo11y/spec/generated/**</exclude>
+                            </excludes>
+                            <!-- Four-space indents and 120 columns, the style the code was
+                                 written in. The generated spec package is left as specgen
+                                 writes it. -->
+                            <palantirJavaFormat>
+                                <version>2.103.0</version>
+                                <style>PALANTIR</style>
+                            </palantirJavaFormat>
+                            <importOrder>
+                                <order>\#,</order>
+                            </importOrder>
+                            <removeUnusedImports/>
+                        </java>
+                    </configuration>
+                </plugin>
             </plugins>
         </pluginManagement>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>enforce-build-rules</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[21,)</version>
+                                </requireJavaVersion>
+                                <requireMavenVersion>
+                                    <version>[3.9,)</version>
+                                </requireMavenVersion>
+                                <!-- A release build must not depend on the defaults of the Maven
+                                     version that runs it. -->
+                                <requirePluginVersions>
+                                    <phases>clean,deploy</phases>
+                                </requirePluginVersions>
+                                <dependencyConvergence/>
+                                <banDuplicatePomDependencyVersions/>
+                                <!-- The version moves only in a release commit and is never a
+                                     SNAPSHOT, so this holds on every build. -->
+                                <requireReleaseDeps>
+                                    <onlyWhenRelease>true</onlyWhenRelease>
+                                </requireReleaseDeps>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <!-- Records the file each dependency resolved to, as the property
+                     groupId:artifactId:type, for the reactor-siblings check in the modules.
+                     It runs once the module has compiled, when a sibling in the reactor
+                     resolves to its own target directory. -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>record-dependency-paths</id>
+                        <phase>compile</phase>
+                        <goals>
+                            <goal>properties</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <!-- Fails the build on unformatted code before it compiles; make java-format
+                     (mvn spotless:apply) rewrites it. -->
+                <groupId>com.diffplug.spotless</groupId>
+                <artifactId>spotless-maven-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>check-formatting</id>
+                        <phase>process-sources</phase>
+                        <goals>
+                            <goal>check</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
     </build>
 
     <profiles>

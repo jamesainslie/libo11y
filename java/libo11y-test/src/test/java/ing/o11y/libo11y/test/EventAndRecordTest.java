@@ -93,7 +93,10 @@ class EventAndRecordTest {
         try (O11yRecorder rec = O11yRecorder.start()) {
             try (O11yRecord wide = O11yRecord.start(rec.telemetry(), null)) {
                 O11yRecord.current().add("db.queries", 2).add("db.queries", 3);
-                O11yRecord.current().max("app.slowest", 1.5).max("app.slowest", 0.5).max("app.slowest", 2.5);
+                O11yRecord.current()
+                        .max("app.slowest", 1.5)
+                        .max("app.slowest", 0.5)
+                        .max("app.slowest", 2.5);
                 O11yRecord.current().set("app.kind", "x").add("app.kind", 4);
                 O11yRecord.current().set("app.peak", "y").max("app.peak", 0.25);
                 Map<String, Object> snap = wide.snapshot();

@@ -398,3 +398,122 @@ func TestSlogStructUnderClassifiedKeyTokenMatchesBridge(t *testing.T) {
 		t.Errorf("console %q, OTLP leg %q, bridge %q: want one token", consoleToken, ownToken, bridgeToken)
 	}
 }
+
+// An attribute.Value map or slice (including pointers and Go slices/maps of
+// them) logged via slog.Any must be classified on its dotted member keys on
+// every sink and match a third-party otelslog bridge.
+func TestSlogAttributeValueCompositeClassifiedOnEverySink(t *testing.T) {
+	t.Parallel()
+	table := map[attribute.Key]spectables.Sensitivity{"host.net.ip": spectables.PII}
+	attrMap := attribute.MapValue(
+		attribute.String("ip", "10.9.9.9"),
+		attribute.String("name", "web-1"),
+	)
+	nestedAttrMap := attribute.MapValue(
+		attribute.KeyValue{Key: "net", Value: attribute.MapValue(attribute.String("ip", "10.9.9.9"))},
+		attribute.String("name", "web-1"),
+	)
+	attrSlice := attribute.SliceValue(
+		attribute.MapValue(attribute.String("ip", "10.9.9.9"), attribute.String("name", "web-1")),
+		attribute.MapValue(attribute.String("ip", "10.9.9.8")),
+	)
+	cases := map[string]struct {
+		value      any
+		classified string
+	}{
+		"attr map":          {attrMap, "host.ip"},
+		"nested attr map":   {nestedAttrMap, "host.net.ip"},
+		"attr slice":        {attrSlice, "host.ip"},
+		"ptr to attr map":   {&attrMap, "host.ip"},
+		"slice of attr val": {[]attribute.Value{attrMap}, "host.ip"},
+		"map of attr val":   {map[string]attribute.Value{"net": attribute.MapValue(attribute.String("ip", "10.9.9.9")), "name": attribute.StringValue("web-1")}, "host.net.ip"},
+	}
+	modes := map[string][]o11y.Option{
+		"drop": nil,
+		"hash": {o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey)},
+	}
+	for name, tc := range cases {
+		for mode, opts := range modes {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				exp := &memLogExporter{}
+				extra, captured := newSlogCapture()
+				sdk, _, _, console := newHermetic(t, append(opts,
+					o11y.WithLogExporter(exp), o11y.WithExtraLogHandler(extra),
+					o11y.WithSensitivityForTest(table))...)
+				sdk.Logger().Info("own", slog.Any("host", tc.value))
+				otelslog.NewLogger("thirdparty", otelslog.WithLoggerProvider(sdk.LoggerProvider())).
+					Info("bridged", slog.Any("host", tc.value))
+				if err := sdk.ForceFlush(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				lines := strings.Split(strings.TrimSpace(console.String()), "\n")
+				recs := exp.snapshot()
+				extras := captured()
+				if len(lines) != 1 || len(recs) != 2 || len(extras) != 1 {
+					t.Fatalf("console %d, OTLP %d, extra %d records; want 1, 2, 1", len(lines), len(recs), len(extras))
+				}
+				if strings.Contains(lines[0], "10.9.9.") {
+					t.Errorf("console leaked raw PII: %s", lines[0])
+				}
+				var extraLine bytes.Buffer
+				if err := slog.NewJSONHandler(&extraLine, nil).Handle(context.Background(), extras[0]); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(extraLine.String(), "10.9.9.") {
+					t.Errorf("extra sink leaked raw PII: %s", extraLine.String())
+				}
+				own := hostOfRecord(recs[0])
+				bridge := hostOfRecord(recs[1])
+				if got := own["host.name"]; len(got) != 1 || got[0] != "web-1" {
+					t.Errorf("OTLP leg lost host.name: %v", own)
+				}
+				if !slices.Equal(own[tc.classified], bridge[tc.classified]) {
+					t.Errorf("OTLP leg %s = %v, bridge = %v", tc.classified, own[tc.classified], bridge[tc.classified])
+				}
+				if mode == "hash" {
+					if len(own[tc.classified]) == 0 {
+						t.Errorf("OTLP leg dropped %s under PIIHash; want token", tc.classified)
+					}
+					for _, v := range own[tc.classified] {
+						if !strings.HasPrefix(v, "hmac-sha256:") {
+							t.Errorf("OTLP leg %s = %q, want hmac-sha256 token", tc.classified, v)
+						}
+					}
+				} else if len(own[tc.classified]) != 0 {
+					t.Errorf("OTLP leg kept %s = %v under PIIDrop", tc.classified, own[tc.classified])
+				}
+			})
+		}
+	}
+}
+
+// An attribute.Value map under a classified key hashes via attrNode on the
+// slog path so console, OTLP leg, and third-party bridges share one token.
+func TestSlogAttributeValueUnderClassifiedKeyTokenMatchesBridge(t *testing.T) {
+	t.Parallel()
+	val := attribute.MapValue(attribute.String("v4", "10.9.9.9"), attribute.Int("port", 22))
+	for name, payload := range map[string]any{
+		"value":   val,
+		"pointer": &val,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			exp := &memLogExporter{}
+			sdk, _, _, console := newHermetic(t, o11y.WithLogExporter(exp),
+				o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+			sdk.Logger().Info("own", slog.Any("host.ip", payload))
+			otelslog.NewLogger("thirdparty", otelslog.WithLoggerProvider(sdk.LoggerProvider())).
+				Info("bridged", slog.Any("host.ip", payload))
+			if err := sdk.ForceFlush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			consoleToken, _ := consoleRecords(t, console)[0]["host.ip"].(string)
+			recs := exp.snapshot()
+			ownToken, bridgeToken := logAttrs(recs[0])["host.ip"], logAttrs(recs[1])["host.ip"]
+			if !strings.HasPrefix(consoleToken, "hmac-sha256:") || ownToken != consoleToken || bridgeToken != consoleToken {
+				t.Errorf("console %q, OTLP leg %q, bridge %q: want one token", consoleToken, ownToken, bridgeToken)
+			}
+		})
+	}
+}

@@ -52,13 +52,14 @@ import java.util.function.DoubleSupplier;
 import java.util.function.Supplier;
 import java.util.function.ToDoubleFunction;
 import java.util.function.ToLongFunction;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Idiomatic Micrometer {@link MeterRegistry} routed directly into {@link Telemetry}'s single
  * OpenTelemetry {@code MeterProvider} pipeline:
  * <ul>
  *   <li>Zero dual-export split: Micrometer and OTel instruments share one resource and OTLP pipeline.</li>
- *   <li>Enforces {@code SensitivityPolicy} via {@link SensitivityMeterFilter} and the policy meter.</li>
+ *   <li>Enforces the handle's sensitivity policy via {@link SensitivityMeterFilter} and the policy meter.</li>
  *   <li>Propagates {@link Context#current()} on every measurement so trace-based exemplars attach natively.</li>
  *   <li>Uses seconds ({@link TimeUnit#SECONDS}) as base time unit to match OpenTelemetry semantic conventions.</li>
  * </ul>
@@ -80,17 +81,31 @@ import java.util.function.ToLongFunction;
  */
 public final class O11yMeterRegistry extends MeterRegistry implements AutoCloseable {
     /** Seconds buckets the semantic conventions advise for {@code http.server.request.duration}. */
-    private static final List<Double> DEFAULT_SECONDS_BUCKETS = List.of(
-            0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0);
+    private static final List<Double> DEFAULT_SECONDS_BUCKETS =
+            List.of(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0);
+
     private static final TimeUnit BASE_TIME_UNIT = TimeUnit.SECONDS;
     private static final String BASE_TIME_UNIT_SYMBOL = "s";
 
     private final io.opentelemetry.api.metrics.Meter otelMeter;
 
+    /**
+     * Creates a registry that exports through {@code telemetry} on the system clock.
+     *
+     * @param telemetry the handle whose sensitivity-enforcing meter provider receives every meter
+     */
     public O11yMeterRegistry(Telemetry telemetry) {
         this(telemetry, Clock.SYSTEM);
     }
 
+    /**
+     * Creates a registry that exports through {@code telemetry} under the instrumentation scope
+     * {@code libo11y.micrometer}, with a {@link SensitivityMeterFilter} for the handle's policy
+     * already registered.
+     *
+     * @param telemetry the handle whose sensitivity-enforcing meter provider receives every meter
+     * @param clock the clock Micrometer times with
+     */
     public O11yMeterRegistry(Telemetry telemetry, Clock clock) {
         super(clock);
         this.otelMeter = telemetry.meter("libo11y.micrometer");
@@ -139,7 +154,8 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     }
 
     @Override
-    protected Timer newTimer(Meter.Id id, DistributionStatisticConfig distributionStatisticConfig, PauseDetector pauseDetector) {
+    protected Timer newTimer(
+            Meter.Id id, DistributionStatisticConfig distributionStatisticConfig, PauseDetector pauseDetector) {
         if (isClosed()) {
             return new NoopTimer(id);
         }
@@ -155,7 +171,8 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     }
 
     @Override
-    protected DistributionSummary newDistributionSummary(Meter.Id id, DistributionStatisticConfig distributionStatisticConfig, double scale) {
+    protected DistributionSummary newDistributionSummary(
+            Meter.Id id, DistributionStatisticConfig distributionStatisticConfig, double scale) {
         if (isClosed()) {
             return new NoopDistributionSummary(id);
         }
@@ -201,12 +218,14 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
             return new NoopGauge(id);
         }
         O11yGauge<T> gauge = new O11yGauge<>(id, obj, valueFunction);
-        gauge.callbacks.add(gaugeCallback(id.getName(), id.getDescription(), id.getBaseUnit(), toAttributes(id), gauge::value));
+        gauge.callbacks.add(
+                gaugeCallback(id.getName(), id.getDescription(), id.getBaseUnit(), toAttributes(id), gauge::value));
         return gauge;
     }
 
     @Override
-    protected <T> TimeGauge newTimeGauge(Meter.Id id, T obj, TimeUnit valueFunctionUnit, ToDoubleFunction<T> valueFunction) {
+    protected <T> TimeGauge newTimeGauge(
+            Meter.Id id, T obj, TimeUnit valueFunctionUnit, ToDoubleFunction<T> valueFunction) {
         if (isClosed()) {
             return new NoopTimeGauge(id);
         }
@@ -242,8 +261,13 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         Attributes attrs = toAttributes(id);
         timer.callbacks.add(longSumCallback(
                 id.getName() + ".count", id.getDescription(), "{invocation}", attrs, true, timer::count));
-        timer.callbacks.add(doubleSumCallback(id.getName() + ".sum", id.getDescription(), BASE_TIME_UNIT_SYMBOL,
-                attrs, true, () -> timer.totalTime(BASE_TIME_UNIT)));
+        timer.callbacks.add(doubleSumCallback(
+                id.getName() + ".sum",
+                id.getDescription(),
+                BASE_TIME_UNIT_SYMBOL,
+                attrs,
+                true,
+                () -> timer.totalTime(BASE_TIME_UNIT)));
         return timer;
     }
 
@@ -256,8 +280,13 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         Attributes attrs = toAttributes(id);
         timer.callbacks.add(longSumCallback(
                 id.getName() + ".active", id.getDescription(), "{tasks}", attrs, false, timer::activeTasks));
-        timer.callbacks.add(doubleSumCallback(id.getName() + ".duration", id.getDescription(), BASE_TIME_UNIT_SYMBOL,
-                attrs, false, () -> timer.duration(BASE_TIME_UNIT)));
+        timer.callbacks.add(doubleSumCallback(
+                id.getName() + ".duration",
+                id.getDescription(),
+                BASE_TIME_UNIT_SYMBOL,
+                attrs,
+                false,
+                () -> timer.duration(BASE_TIME_UNIT)));
         return timer;
     }
 
@@ -288,16 +317,16 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         String name = id.getName() + "." + suffix;
         return switch (statistic) {
             case TOTAL, TOTAL_TIME, COUNT ->
-                    doubleSumCallback(name, id.getDescription(), id.getBaseUnit(), attrs, true, m::getValue);
+                doubleSumCallback(name, id.getDescription(), id.getBaseUnit(), attrs, true, m::getValue);
             case ACTIVE_TASKS ->
-                    doubleSumCallback(name, id.getDescription(), id.getBaseUnit(), attrs, false, m::getValue);
+                doubleSumCallback(name, id.getDescription(), id.getBaseUnit(), attrs, false, m::getValue);
             case DURATION, MAX, VALUE, UNKNOWN ->
-                    gaugeCallback(name, id.getDescription(), id.getBaseUnit(), attrs, m::getValue);
+                gaugeCallback(name, id.getDescription(), id.getBaseUnit(), attrs, m::getValue);
         };
     }
 
     private Runnable gaugeCallback(
-            String name, String description, String unit, Attributes attrs, DoubleSupplier value) {
+            String name, @Nullable String description, @Nullable String unit, Attributes attrs, DoubleSupplier value) {
         var builder = otelMeter.gaugeBuilder(name);
         if (description != null) {
             builder.setDescription(description);
@@ -315,7 +344,12 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     }
 
     private Runnable doubleSumCallback(
-            String name, String description, String unit, Attributes attrs, boolean monotonic, DoubleSupplier value) {
+            String name,
+            @Nullable String description,
+            @Nullable String unit,
+            Attributes attrs,
+            boolean monotonic,
+            DoubleSupplier value) {
         if (monotonic) {
             var builder = otelMeter.counterBuilder(name).ofDoubles();
             if (description != null) {
@@ -349,7 +383,12 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     }
 
     private Runnable longSumCallback(
-            String name, String description, String unit, Attributes attrs, boolean monotonic, DoubleSupplier value) {
+            String name,
+            @Nullable String description,
+            @Nullable String unit,
+            Attributes attrs,
+            boolean monotonic,
+            DoubleSupplier value) {
         if (monotonic) {
             var builder = otelMeter.counterBuilder(name);
             if (description != null) {
@@ -458,7 +497,11 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
     private static final class O11yFunctionTimer<T> extends CumulativeFunctionTimer<T> {
         final Callbacks callbacks = new Callbacks();
 
-        O11yFunctionTimer(Meter.Id id, T obj, ToLongFunction<T> countFunction, ToDoubleFunction<T> totalTimeFunction,
+        O11yFunctionTimer(
+                Meter.Id id,
+                T obj,
+                ToLongFunction<T> countFunction,
+                ToDoubleFunction<T> totalTimeFunction,
                 TimeUnit totalTimeFunctionUnit) {
             super(id, obj, countFunction, totalTimeFunction, totalTimeFunctionUnit, BASE_TIME_UNIT);
         }
@@ -528,7 +571,11 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         private final DoubleAdder totalSeconds = new DoubleAdder();
         private final TimeWindowMax max;
 
-        O11yTimer(Meter.Id id, Clock clock, DistributionStatisticConfig config, DoubleHistogram histogram,
+        O11yTimer(
+                Meter.Id id,
+                Clock clock,
+                DistributionStatisticConfig config,
+                DoubleHistogram histogram,
                 Attributes attrs) {
             super(id);
             this.clock = clock;
@@ -543,15 +590,15 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
                 return;
             }
             long nanos = unit.toNanos(amount);
-            double seconds = TimeUtils.nanosToUnit(nanos, BASE_TIME_UNIT);
+            double seconds = TimeUtils.nanosToUnit((double) nanos, BASE_TIME_UNIT);
             count.increment();
             totalSeconds.add(seconds);
-            max.record(nanos, TimeUnit.NANOSECONDS);
+            max.record((double) nanos, TimeUnit.NANOSECONDS);
             histogram.record(seconds, attrs, Context.current());
         }
 
         @Override
-        public <T> T record(Supplier<T> f) {
+        public <T extends @Nullable Object> T record(Supplier<T> f) {
             long start = clock.monotonicTime();
             try {
                 return f.get();
@@ -561,7 +608,7 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         }
 
         @Override
-        public <T> T recordCallable(Callable<T> f) throws Exception {
+        public <T extends @Nullable Object> T recordCallable(Callable<T> f) throws Exception {
             long start = clock.monotonicTime();
             try {
                 return f.call();
@@ -614,8 +661,13 @@ public final class O11yMeterRegistry extends MeterRegistry implements AutoClosea
         private final DoubleAdder total = new DoubleAdder();
         private final TimeWindowMax max;
 
-        O11yDistributionSummary(Meter.Id id, Clock clock, DistributionStatisticConfig config,
-                DoubleHistogram histogram, Attributes attrs, double scale) {
+        O11yDistributionSummary(
+                Meter.Id id,
+                Clock clock,
+                DistributionStatisticConfig config,
+                DoubleHistogram histogram,
+                Attributes attrs,
+                double scale) {
             super(id);
             this.histogram = histogram;
             this.attrs = attrs;

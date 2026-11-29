@@ -165,7 +165,7 @@ export function conformanceProblems(input: ConformanceInput): string[] {
 }
 
 /**
- * Go AssertCorrelated: a record emitted while a span was active must carry that span's trace ID.
+ * Go AssertCorrelated: a record emitted while a span was active must carry its trace and span IDs.
  * "active" is the caller's active span at emission, not the context the emitter passed.
  */
 export function correlationProblems(logs: readonly CapturedLog[]): string[] {
@@ -174,12 +174,17 @@ export function correlationProblems(logs: readonly CapturedLog[]): string[] {
     if (active === undefined) continue;
     if (log.traceId === undefined) {
       problems.push(`o11ytest: correlated record ${goQuote(log.body)} has no trace_id attribute`);
-      continue;
-    }
-    if (log.traceId !== active.traceId) {
+    } else if (log.traceId !== active.traceId) {
       problems.push(
         `o11ytest: record ${goQuote(log.body)} trace_id ${goQuote(log.traceId)} does not match its span ` +
           goQuote(active.traceId),
+      );
+    }
+    if (log.spanId === undefined) {
+      problems.push(`o11ytest: correlated record ${goQuote(log.body)} has no span_id attribute`);
+    } else if (log.spanId !== active.spanId) {
+      problems.push(
+        `o11ytest: record ${goQuote(log.body)} span_id ${goQuote(log.spanId)} does not match its span ${goQuote(active.spanId)}`,
       );
     }
   }

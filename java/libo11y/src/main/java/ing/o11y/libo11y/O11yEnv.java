@@ -3,8 +3,12 @@ package ing.o11y.libo11y;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.jspecify.annotations.Nullable;
 
-/** Environment-map sentinel and helpers for hermetic vs process-env initialization. */
+/**
+ * The environment-map sentinel that makes a {@link Telemetry} handle hermetic: unaffected by the
+ * process's {@code OTEL_*} variables.
+ */
 public final class O11yEnv {
     private O11yEnv() {}
 
@@ -14,7 +18,16 @@ public final class O11yEnv {
      */
     public static final Map<String, String> HERMETIC = Collections.unmodifiableMap(new LinkedHashMap<>());
 
-    public static boolean isHermetic(Map<String, String> env) {
+    /**
+     * Reports whether {@code env} is the {@link #HERMETIC} sentinel itself. Another empty map is
+     * not: it means an environment with no variables set.
+     *
+     * @param env the environment map from the options, or {@code null}
+     * @return {@code true} only for the sentinel instance
+     */
+    // Identity on purpose: only the sentinel itself is hermetic, not an equal empty map.
+    @SuppressWarnings("ReferenceEquality")
+    public static boolean isHermetic(@Nullable Map<String, String> env) {
         return env == HERMETIC;
     }
 }

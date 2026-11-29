@@ -47,10 +47,14 @@ class SensitivityAndExemplarTest {
     @Test
     void filterDropsSecretAndPiiTagsAndKeepsPublicOnes() {
         try (O11yRecorder rec = start()) {
-            SensitivityMeterFilter filter = new SensitivityMeterFilter(rec.telemetry().policy());
-            Meter.Id id = new Meter.Id("shop.orders", Tags.of(
-                    "shop.api_secret", "s", "shop.region", "eu", "shop.customer_email", "a@b.c", "other", "x"),
-                    null, null, Meter.Type.COUNTER);
+            SensitivityMeterFilter filter =
+                    new SensitivityMeterFilter(rec.telemetry().policy());
+            Meter.Id id = new Meter.Id(
+                    "shop.orders",
+                    Tags.of("shop.api_secret", "s", "shop.region", "eu", "shop.customer_email", "a@b.c", "other", "x"),
+                    null,
+                    null,
+                    Meter.Type.COUNTER);
 
             Meter.Id mapped = filter.map(id);
 
@@ -61,7 +65,8 @@ class SensitivityAndExemplarTest {
     @Test
     void filterReturnsTheSameIdWhenNothingIsClassified() {
         try (O11yRecorder rec = start()) {
-            SensitivityMeterFilter filter = new SensitivityMeterFilter(rec.telemetry().policy());
+            SensitivityMeterFilter filter =
+                    new SensitivityMeterFilter(rec.telemetry().policy());
             Meter.Id id = new Meter.Id("shop.orders", Tags.of("shop.region", "eu"), null, null, Meter.Type.COUNTER);
 
             assertEquals(id, filter.map(id));
@@ -70,20 +75,23 @@ class SensitivityAndExemplarTest {
 
     @Test
     void registryDropsClassifiedTagsFromAsyncMeters() {
-        try (O11yRecorder rec = start(); O11yMeterRegistry registry = new O11yMeterRegistry(rec.telemetry())) {
+        try (O11yRecorder rec = start();
+                O11yMeterRegistry registry = new O11yMeterRegistry(rec.telemetry())) {
             Gauge.builder("shop.cart.size", new AtomicLong(2), AtomicLong::doubleValue)
                     .tag("shop.region", "eu")
                     .tag("shop.customer_email", "a@b.c")
                     .register(registry);
 
-            assertEquals(Attributes.of(AttributeKey.stringKey("shop.region"), "eu"),
+            assertEquals(
+                    Attributes.of(AttributeKey.stringKey("shop.region"), "eu"),
                     CollectedMetrics.collect(rec).point("shop.cart.size").getAttributes());
         }
     }
 
     @Test
     void timerRecordedInASampledSpanCarriesAnExemplar() {
-        try (O11yRecorder rec = start(); O11yMeterRegistry registry = new O11yMeterRegistry(rec.telemetry())) {
+        try (O11yRecorder rec = start();
+                O11yMeterRegistry registry = new O11yMeterRegistry(rec.telemetry())) {
             Telemetry t = rec.telemetry();
             Timer timer = Timer.builder("shop.checkout.duration").register(registry);
             Span span = t.tracer("shop").spanBuilder("checkout").startSpan();
@@ -93,20 +101,27 @@ class SensitivityAndExemplarTest {
                 span.end();
             }
 
-            HistogramPointData p = (HistogramPointData) CollectedMetrics.collect(rec).point("shop.checkout.duration");
+            HistogramPointData p =
+                    (HistogramPointData) CollectedMetrics.collect(rec).point("shop.checkout.duration");
             List<? extends ExemplarData> exemplars = p.getExemplars();
             assertEquals(1, exemplars.size(), () -> "exemplars: " + exemplars);
-            assertEquals(span.getSpanContext().getTraceId(), exemplars.get(0).getSpanContext().getTraceId());
-            assertEquals(span.getSpanContext().getSpanId(), exemplars.get(0).getSpanContext().getSpanId());
+            assertEquals(
+                    span.getSpanContext().getTraceId(),
+                    exemplars.get(0).getSpanContext().getTraceId());
+            assertEquals(
+                    span.getSpanContext().getSpanId(),
+                    exemplars.get(0).getSpanContext().getSpanId());
         }
     }
 
     @Test
     void timerRecordedOutsideASpanCarriesNoExemplar() {
-        try (O11yRecorder rec = start(); O11yMeterRegistry registry = new O11yMeterRegistry(rec.telemetry())) {
+        try (O11yRecorder rec = start();
+                O11yMeterRegistry registry = new O11yMeterRegistry(rec.telemetry())) {
             Timer.builder("shop.checkout.duration").register(registry).record(120, TimeUnit.MILLISECONDS);
 
-            HistogramPointData p = (HistogramPointData) CollectedMetrics.collect(rec).point("shop.checkout.duration");
+            HistogramPointData p =
+                    (HistogramPointData) CollectedMetrics.collect(rec).point("shop.checkout.duration");
             assertTrue(p.getExemplars().isEmpty(), () -> "exemplars: " + p.getExemplars());
         }
     }

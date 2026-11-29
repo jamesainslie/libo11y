@@ -47,16 +47,42 @@ adhere to [Semantic Versioning](https://semver.org/).
 - `o11ysql`: `Wrap(nil)` panics immediately with an explicit message and
   its doc comment now says so.
 - `Shutdown` no longer waits past its deadline for a part that ignores its
-  context. An injected span processor, metric reader, or exporter whose
-  own shutdown blocked held the first caller until it returned, and
-  `Shutdown` could then report success. A signal that is still running
-  when the context ends is now reported as `did not finish`, wrapping the
-  context's error, and every later call returns that result. The signals
-  stop under a deadline a little ahead of the caller's (a tenth of the
-  time left, at most 100 ms), so a signal that only runs out of time still
-  reports its own error. The result is published before the
-  `o11y.telemetry.dropped` events are written, so a slow log sink no
-  longer holds other callers.
+  context or for a blocking dropped-event log sink. An injected span
+  processor, metric reader, or exporter whose own shutdown blocked held
+  the first caller until it returned, and `Shutdown` could then report
+  success. A signal that is still running when the context ends is now
+  reported as `did not finish`, wrapping the context's error, and every
+  later call returns that result. The signals stop under a deadline a
+  little ahead of the caller's (a tenth of the time left, at most 100 ms),
+  so a signal that only runs out of time still reports its own error. The
+  result is published before the `o11y.telemetry.dropped` events are
+  written, and the initiating caller waits for those best-effort writes
+  at most until its own context ends.
+- Records emitted directly through `SDK.LoggerProvider()` now receive
+  default `ObservedTimestamp`, `Timestamp`, `Severity` (`INFO`),
+  `SeverityText`, and `Body` (`""`) values when unset, matching
+  `docs/SPEC.md` section 4.
+- `attribute.Value` maps and slices (and pointers or slices holding them)
+  passed through `slog.Any` are now walked on their dotted member keys on
+  every slog sink and canonicalized through `attrNode` under classified
+  keys, matching third-party log bridges.
+- `Shutdown` now recovers panics from extra log sinks during best-effort
+  `o11y.telemetry.dropped` emission so a panicking sink cannot crash the
+  process or skip drop reporting for remaining failed signals.
+- PII hashing now matches `otelslog` for `uint64` values above
+  `math.MaxInt64` across top-level attributes, slog groups, and Go maps,
+  and renders `error` values under classified keys via `Error()` (with panic
+  recovery) so they share tokens with spans and bridges.
+- A blank or whitespace-only `service.version` passed through
+  `WithResourceAttributes` after `WithServiceVersion` now falls back to
+  `0.0.0-unknown` and sets `o11y.config.service_version_fallback=true`.
+- PII hashing now canonicalizes `time.Duration` as nanoseconds and
+  `time.Time` as Unix nanoseconds on the slog path, so slog groups and
+  maps containing durations or timestamps hash identically to the
+  `otelslog` bridge.
+- Opening a top-level slog group with `WithGroup("trace_id")` or
+  `WithGroup("span_id")` no longer emits a second top-level correlation
+  key.
 - The `o11y.telemetry.dropped` event is written on a context that cannot
   end. It was written on the shutdown context, which has usually ended
   when a signal misses the deadline, so a log sink that refuses a record
@@ -96,6 +122,19 @@ adhere to [Semantic Versioning](https://semver.org/).
   `"1s"`), matching direct `time.Duration` fields and the text surface.
 - Updated `PIIAllow` godoc and stale `go/README.md` entries for
   `WithLogExporter`, `WithErrorHandler`, and `o11y.rum.element.text`.
+- `o11yhttp`: when a route matches, the default span name formatter now
+  combines the normalized request method (or `HTTP` for unknown methods)
+  with `http.route`, so `HEAD` requests on a `GET` route and host-qualified
+  ServeMux patterns do not carry the registered method or host in the
+  span name.
+- `o11ysql`: SQLite collection inference now skips `INDEXED BY <index>`
+  and `NOT INDEXED` hints before checking for a table-list comma.
+- `o11yhttp`: a panicking handler on a matched ServeMux route now still
+  renames the server span with the configured span name formatter before
+  re-panicking, matching normal completion.
+- `o11ysql`: SQLite collection inference now accepts `?` as a sanitized
+  double-quoted table alias before `INDEXED BY` / `NOT INDEXED` hints and
+  table-list commas.
 
 ## [0.4.0] - 2026-11-27
 

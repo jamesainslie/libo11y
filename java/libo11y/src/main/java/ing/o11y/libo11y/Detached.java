@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Detached work propagation for jobs, queued messages and async workers.
@@ -120,13 +121,13 @@ public final class Detached {
          * kept in their original order, so damaged tracing data never makes stored work
          * unreadable. Baggage text over 8192 bytes is dropped whole.
          *
-         * @param text the serialized carrier
+         * @param text the serialized carrier; {@code null} or empty gives the empty carrier
          * @return the carrier
          * @throws O11yException with {@link O11yException.ErrorCode#INVALID_CARRIER} when the text
          *     is longer than {@link #MAX_CARRIER_BYTES}, is not a query string, or holds no valid
          *     W3C traceparent
          */
-        public static Carrier unmarshal(String text) {
+        public static Carrier unmarshal(@Nullable String text) {
             if (text == null || text.isEmpty()) {
                 return EMPTY;
             }
@@ -135,8 +136,8 @@ public final class Detached {
                 throw invalid(bytes + " bytes exceeds the " + MAX_CARRIER_BYTES + " byte limit");
             }
             Map<String, String> values = parseQuery(text);
-            SpanContext sc = parseTraceparent(
-                    values.getOrDefault(TRACEPARENT, ""), values.getOrDefault(TRACESTATE, ""));
+            SpanContext sc =
+                    parseTraceparent(values.getOrDefault(TRACEPARENT, ""), values.getOrDefault(TRACESTATE, ""));
             if (!sc.isValid()) {
                 throw invalid("no valid traceparent");
             }
@@ -150,7 +151,7 @@ public final class Detached {
         }
 
         @Override
-        public boolean equals(Object o) {
+        public boolean equals(@Nullable Object o) {
             return o instanceof Carrier c
                     && traceparent.equals(c.traceparent)
                     && tracestate.equals(c.tracestate)
@@ -207,7 +208,7 @@ public final class Detached {
      * @param context the context to capture, or null for the current context
      * @return the carrier, empty when the context holds no valid span context
      */
-    public static Carrier capture(Telemetry telemetry, Context context) {
+    public static Carrier capture(Telemetry telemetry, @Nullable Context context) {
         Context ctx = context == null ? Context.current() : context;
         SpanContext sc = Span.fromContext(ctx).getSpanContext();
         if (!sc.isValid()) {
@@ -227,7 +228,7 @@ public final class Detached {
      * @return the started span and the scope that made it current
      * @see #startLinked(Telemetry, Context, String, Carrier)
      */
-    public static LinkedSpan startLinked(Telemetry telemetry, String spanName, Carrier carrier) {
+    public static LinkedSpan startLinked(Telemetry telemetry, String spanName, @Nullable Carrier carrier) {
         return startLinked(telemetry, Context.current(), spanName, carrier);
     }
 
@@ -245,25 +246,47 @@ public final class Detached {
      * @param carrier the captured operation, or null
      * @return the started span and the scope that made it current
      */
-    public static LinkedSpan startLinked(Telemetry telemetry, Context context, String spanName, Carrier carrier) {
+    public static LinkedSpan startLinked(
+            Telemetry telemetry, @Nullable Context context, String spanName, @Nullable Carrier carrier) {
         return startLinked(context, telemetry.tracer("libo11y"), spanName, carrier);
     }
 
     /**
      * {@link #startLinked(Telemetry, Context, String, Carrier)} under {@link Context#current()}
-     * with a caller-chosen tracer.
+     * with a caller-chosen tracer: the span carries that tracer's instrumentation scope.
      *
-     * @param telemetry unused, kept for symmetry with the other overloads
      * @param tracer the tracer that starts the span
      * @param spanName the span name
      * @param carrier the captured operation, or null
      * @return the started span and the scope that made it current
      */
-    public static LinkedSpan startLinked(Telemetry telemetry, Tracer tracer, String spanName, Carrier carrier) {
+    public static LinkedSpan startLinked(Tracer tracer, String spanName, @Nullable Carrier carrier) {
         return startLinked(Context.current(), tracer, spanName, carrier);
     }
 
-    private static LinkedSpan startLinked(Context context, Tracer tracer, String spanName, Carrier carrier) {
+    /**
+     * {@link #startLinked(Tracer, String, Carrier)} with a {@code telemetry} argument it never
+     * reads.
+     *
+     * @param telemetry unused
+     * @param tracer the tracer that starts the span
+     * @param spanName the span name
+     * @param carrier the captured operation, or null
+     * @return the started span and the scope that made it current
+     * @deprecated {@code telemetry} is never read. Use {@link #startLinked(Tracer, String,
+     *     Carrier)}, which does the same.
+     */
+    @Deprecated
+    // @InlineMe would need Error Prone's annotations at run time, a dependency libo11y does not take
+    // for one deprecated overload.
+    @SuppressWarnings("InlineMeSuggester")
+    public static LinkedSpan startLinked(
+            Telemetry telemetry, Tracer tracer, String spanName, @Nullable Carrier carrier) {
+        return startLinked(tracer, spanName, carrier);
+    }
+
+    private static LinkedSpan startLinked(
+            @Nullable Context context, Tracer tracer, String spanName, @Nullable Carrier carrier) {
         Carrier c = carrier == null ? Carrier.EMPTY : carrier;
         Context base = restoreBaggage(context == null ? Context.current() : context, c.baggage);
         SpanBuilder builder = tracer.spanBuilder(spanName).setNoParent();
@@ -272,7 +295,10 @@ public final class Detached {
             builder.addLink(linked);
         }
         Span span = builder.startSpan();
-        return new LinkedSpan(span, base.with(span).makeCurrent());
+        // The returned LinkedSpan owns the scope and closes it in its close().
+        @SuppressWarnings("MustBeClosedChecker")
+        Scope scope = base.with(span).makeCurrent();
+        return new LinkedSpan(span, scope);
     }
 
     private static O11yException invalid(String detail) {
@@ -283,7 +309,8 @@ public final class Detached {
 
     private static Carrier newCarrier(SpanContext sc, String bag) {
         String traceparent = "00-" + sc.getTraceId() + "-" + sc.getSpanId() + "-"
-                + String.format(java.util.Locale.ROOT, "%02x", sc.getTraceFlags().asByte() & 0x03);
+                + String.format(
+                        java.util.Locale.ROOT, "%02x", sc.getTraceFlags().asByte() & 0x03);
         StringBuilder ts = new StringBuilder();
         sc.getTraceState().forEach((k, v) -> {
             if (ts.length() > 0) {
@@ -407,7 +434,8 @@ public final class Detached {
         if (at < 0) {
             return traceStateKeyPart(key, 255, false);
         }
-        return traceStateKeyPart(key.substring(0, at), 240, true) && traceStateKeyPart(key.substring(at + 1), 13, false);
+        return traceStateKeyPart(key.substring(0, at), 240, true)
+                && traceStateKeyPart(key.substring(at + 1), 13, false);
     }
 
     private static boolean traceStateKeyPart(String key, int maxRest, boolean tenant) {
@@ -450,8 +478,13 @@ public final class Detached {
     private static void queryEscape(String s, StringBuilder out) {
         for (byte raw : s.getBytes(StandardCharsets.UTF_8)) {
             int b = raw & 0xff;
-            if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-                    || b == '-' || b == '_' || b == '.' || b == '~') {
+            if ((b >= 'A' && b <= 'Z')
+                    || (b >= 'a' && b <= 'z')
+                    || (b >= '0' && b <= '9')
+                    || b == '-'
+                    || b == '_'
+                    || b == '.'
+                    || b == '~') {
                 out.append((char) b);
             } else if (b == ' ') {
                 out.append('+');
@@ -495,7 +528,7 @@ public final class Detached {
      * Go's url.QueryUnescape (plus as space) or url.PathUnescape (plus kept). Returns null on a
      * malformed escape. Invalid UTF-8 decodes to U+FFFD.
      */
-    private static String unescape(String s, boolean plusIsSpace) {
+    private static @Nullable String unescape(String s, boolean plusIsSpace) {
         if (s.indexOf('%') < 0 && (!plusIsSpace || s.indexOf('+') < 0)) {
             return s;
         }
@@ -594,7 +627,7 @@ public final class Detached {
         return new Parsed(members, failed);
     }
 
-    private static Member parseMember(String member) {
+    private static @Nullable Member parseMember(String member) {
         String keyValue = member;
         String metadata = "";
         int semi = member.indexOf(';');
@@ -668,7 +701,8 @@ public final class Detached {
 
     private static String normalizeMetadata(String metadata) {
         if (metadata.isEmpty()
-                || (metadata.charAt(0) != ';' && metadata.charAt(metadata.length() - 1) != ';'
+                || (metadata.charAt(0) != ';'
+                        && metadata.charAt(metadata.length() - 1) != ';'
                         && !metadata.contains(";;"))) {
             return metadata;
         }
@@ -710,7 +744,7 @@ public final class Detached {
 
     /** RFC 7230 token characters, Go's safeKeyCharset. */
     private static boolean isKeyChar(int c) {
-        if (c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
             return true;
         }
         return c < 0x80 && "!#$%&'*+-.^_`|~".indexOf(c) >= 0;
@@ -718,8 +752,11 @@ public final class Detached {
 
     /** W3C baggage-octet, Go's safeValueCharset. */
     private static boolean isValueChar(int c) {
-        return c == 0x21 || (c >= 0x23 && c <= 0x2b) || (c >= 0x2d && c <= 0x3a)
-                || (c >= 0x3c && c <= 0x5b) || (c >= 0x5d && c <= 0x7e);
+        return c == 0x21
+                || (c >= 0x23 && c <= 0x2b)
+                || (c >= 0x2d && c <= 0x3a)
+                || (c >= 0x3c && c <= 0x5b)
+                || (c >= 0x5d && c <= 0x7e);
     }
 
     /** Go's validBaggage: the raw members Parse keeps, in their original order, once each. */

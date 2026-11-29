@@ -23,6 +23,9 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
+	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 func TestVersionFlag(t *testing.T) {
@@ -57,6 +60,7 @@ func TestCheckConfigRefuses(t *testing.T) {
 		"no environment":      {app, "environment is required"},
 		"unknown environment": {"environment: prod\n" + app, "environment \"prod\""},
 		"bad sink":            {"environment: test\nsinks: {otlp: {endpoint: \"http://c:4318\", compression: zstd}}\n" + app, "compression"},
+		"bad sink protocol":   {"environment: test\nsinks: {otlp: {protocol: http/json}}\n" + app, "protocol"},
 		"missing remote file": {"environment: test\napps:\n  - {service_name: a, origins: [\"https://a\"], remote_config_file: nope.json}\n", "remote config for a"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -338,6 +342,7 @@ func TestSinkEndpointFromEnvironment(t *testing.T) {
 	if cfg.Sinks.OTLP.Endpoint != "http://collector.example:4318" || sink == nil {
 		t.Fatalf("endpoint %q sink %v", cfg.Sinks.OTLP.Endpoint, sink)
 	}
+	_ = sink.Close()
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	if _, sink, err = load(path); err != nil || sink != nil {
 		t.Fatalf("without an endpoint: sink %v err %v", sink, err)
@@ -352,30 +357,66 @@ func TestSinkFromEnvironmentHonoursProtocolAndHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example:4318")
-	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Basic%20abc,X-Scope-OrgID=from-env, X-Extra = 1 ")
-	cfg, _, err := load(path)
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Basic%20abc,x-scope-orgid=from-env, X-Extra = 1 ")
+	cfg, sink, err := load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = sink.Close()
 	h := cfg.Sinks.OTLP.Headers
-	if h["Authorization"] != "Basic abc" || h["X-Scope-OrgID"] != "from-config" || h["X-Extra"] != "1" {
+	if h["Authorization"] != "Basic abc" || h["X-Scope-OrgID"] != "from-config" || h["X-Extra"] != "1" || len(h) != 3 {
 		t.Errorf("headers %v", h)
 	}
 
-	for _, proto := range []string{"grpc", "http/json"} {
+	for _, proto := range []string{"http/json", "thrift"} {
 		t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", proto)
 		if _, _, err := load(path); err == nil || !strings.Contains(err.Error(), proto) {
 			t.Errorf("protocol %s: err = %v", proto, err)
 		}
 	}
-	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
-	if _, _, err := load(path); err != nil {
-		t.Errorf("http/protobuf: %v", err)
+	for _, proto := range []string{"http/protobuf", "grpc"} {
+		t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", proto)
+		cfg, sink, err := load(path)
+		if err != nil {
+			t.Errorf("%s: %v", proto, err)
+			continue
+		}
+		_ = sink.Close()
+		if cfg.Sinks.OTLP.Protocol != proto {
+			t.Errorf("protocol %q, want %q", cfg.Sinks.OTLP.Protocol, proto)
+		}
 	}
+	// A protocol set in the configuration wins over the environment variable.
+	protoPath := filepath.Join(t.TempDir(), "proto.yaml")
+	writeTestFile(t, protoPath, "environment: test\napps:\n  - {service_name: a, origins: [\"https://a\"]}\nsinks: {otlp: {protocol: http/protobuf}}\n")
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+	cfg, sink, err = load(protoPath)
+	if err != nil {
+		t.Fatalf("config protocol override: %v", err)
+	}
+	_ = sink.Close()
+	if cfg.Sinks.OTLP.Protocol != "http/protobuf" {
+		t.Errorf("protocol %q, want http/protobuf", cfg.Sinks.OTLP.Protocol)
+	}
+
 	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "")
-	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "novalue")
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "secret-token-without-equals")
 	if _, _, err := load(path); err == nil || !strings.Contains(err.Error(), "OTEL_EXPORTER_OTLP_HEADERS") {
 		t.Errorf("malformed headers: err = %v", err)
+	} else if strings.Contains(err.Error(), "secret-token-without-equals") {
+		t.Errorf("malformed headers error leaked raw value: %v", err)
+	}
+
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=a,authorization=b")
+	if _, _, err := load(path); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Errorf("duplicate case-insensitive headers: err = %v", err)
+	}
+
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=sk%Q9secret")
+	if _, _, err := load(path); err == nil || !strings.Contains(err.Error(), "percent-encoding") {
+		t.Errorf("bad percent-encoding: err = %v", err)
+	} else if strings.Contains(err.Error(), "%Q9") || strings.Contains(err.Error(), "secret") {
+		t.Errorf("bad percent-encoding leaked secret: %v", err)
 	}
 }
 
@@ -966,4 +1007,167 @@ func (w lineWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+type grpcOTLPCollector struct {
+	mu      sync.Mutex
+	spans   int
+	logs    int
+	metrics map[string]bool
+	orgIDs  []string
+}
+
+type grpcTraceAdapter struct {
+	ptraceotlp.UnimplementedGRPCServer
+	c *grpcOTLPCollector
+}
+
+func (a grpcTraceAdapter) Export(ctx context.Context, req ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	a.c.mu.Lock()
+	a.c.spans += req.Traces().SpanCount()
+	a.c.orgIDs = append(a.c.orgIDs, md.Get("x-scope-orgid")...)
+	a.c.mu.Unlock()
+	return ptraceotlp.NewExportResponse(), nil
+}
+
+type grpcLogAdapter struct {
+	plogotlp.UnimplementedGRPCServer
+	c *grpcOTLPCollector
+}
+
+func (a grpcLogAdapter) Export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	a.c.mu.Lock()
+	a.c.logs += req.Logs().LogRecordCount()
+	a.c.orgIDs = append(a.c.orgIDs, md.Get("x-scope-orgid")...)
+	a.c.mu.Unlock()
+	return plogotlp.NewExportResponse(), nil
+}
+
+type grpcMetricAdapter struct {
+	pmetricotlp.UnimplementedGRPCServer
+	c *grpcOTLPCollector
+}
+
+func (a grpcMetricAdapter) Export(_ context.Context, req pmetricotlp.ExportRequest) (pmetricotlp.ExportResponse, error) {
+	a.c.mu.Lock()
+	defer a.c.mu.Unlock()
+	rms := req.Metrics().ResourceMetrics()
+	for i := range rms.Len() {
+		sms := rms.At(i).ScopeMetrics()
+		for j := range sms.Len() {
+			ms := sms.At(j).Metrics()
+			for k := range ms.Len() {
+				a.c.metrics[ms.At(k).Name()] = true
+			}
+		}
+	}
+	return pmetricotlp.NewExportResponse(), nil
+}
+
+// TestServeGRPCSink checks end-to-end OTLP/gRPC export for both batches
+// (traces and logs) and the gateway's derived metrics when configured
+// through OTEL_EXPORTER_OTLP_* environment variables.
+func TestServeGRPCSink(t *testing.T) {
+	lis, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector := &grpcOTLPCollector{metrics: map[string]bool{}}
+	srv := grpc.NewServer()
+	ptraceotlp.RegisterGRPCServer(srv, &grpcTraceAdapter{c: collector})
+	plogotlp.RegisterGRPCServer(srv, &grpcLogAdapter{c: collector})
+	pmetricotlp.RegisterGRPCServer(srv, &grpcMetricAdapter{c: collector})
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = srv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		srv.Stop()
+		<-served
+	})
+
+	t.Setenv("OTEL_TRACES_EXPORTER", "none")
+	t.Setenv("OTEL_LOGS_EXPORTER", "none")
+	t.Setenv("OTEL_METRICS_EXPORTER", "otlp")
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://"+lis.Addr().String())
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "X-Scope-OrgID=shop")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "")
+	t.Setenv("OTEL_METRIC_EXPORT_INTERVAL", "200")
+	t.Setenv("OTEL_METRICS_PRODUCERS", "")
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "gateway.yaml")
+	writeTestFile(t, cfgPath, `listen: 127.0.0.1:0
+environment: test
+apps:
+  - service_name: shop-web
+    origins: ["https://shop.example"]
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, []string{"-config", cfgPath}, io.Discard, pw) }()
+	base := "http://" + waitForListening(t, pr)
+
+	post := func(path, body string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, base+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://shop.example")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d body %s", path, resp.StatusCode, raw)
+		}
+	}
+
+	const traceBody = `{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shop-web"}}]},` +
+		`"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708",` +
+		`"name":"GET /","startTimeUnixNano":"1000","endTimeUnixNano":"2000"}]}]}]}`
+	post("/_o11y/v1/traces", traceBody)
+	post("/_o11y/v1/logs", viewSummaryBody)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		collector.mu.Lock()
+		spans, logs, hasViews := collector.spans, collector.logs, collector.metrics["o11y.rum.views"]
+		orgIDs := slices.Clone(collector.orgIDs)
+		collector.mu.Unlock()
+		if spans == 1 && logs == 1 && hasViews {
+			if len(orgIDs) < 2 || orgIDs[0] != "shop" || orgIDs[1] != "shop" {
+				t.Errorf("x-scope-orgid metadata = %v, want [shop shop]", orgIDs)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("within 10s: spans=%d logs=%d o11y.rum.views=%v", spans, logs, hasViews)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the gateway did not shut down")
+	}
 }

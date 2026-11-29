@@ -115,15 +115,21 @@ test("spans are named by method and route, a method outside the set names the sp
   });
 });
 
-test("a route that starts with a method names the span verbatim, and http.route drops the method", async () => {
-  await withRecorder(async (rec) => {
-    const handler = instrumentServe(ok, { telemetry: rec.telemetry, route: () => "GET /users/:id" });
-    await (await handler(new Request("http://svc/users/1"))).text();
-    const span = onlySpan(rec);
-    assert.equal(span.name, "GET /users/:id");
-    assert.equal(span.attributes["http.route"], "/users/:id");
+for (const [method, template, name, route] of [
+  ["HEAD", "GET /users/:id", "HEAD /users/:id", "/users/:id"],
+  ["PURGE", "PURGE /items/:id", "HTTP /items/:id", "/items/:id"],
+  ["GET", "GET ", "GET", undefined],
+] as const) {
+  test(`${method} with route template ${JSON.stringify(template)} names its server span ${name}`, async () => {
+    await withRecorder(async (rec) => {
+      const handler = instrumentServe(ok, { telemetry: rec.telemetry, route: () => template });
+      await (await handler(new Request("http://svc/items/1", { method }))).text();
+      const span = onlySpan(rec);
+      assert.deepEqual([span.name, span.attributes["http.route"]], [name, route]);
+      assert.equal((await durationPoints(rec))[0]?.attributes["http.route"], route);
+    });
   });
-});
+}
 
 test("the span adopts the inbound trace context by default", async () => {
   await withRecorder(async (rec) => {
@@ -876,29 +882,29 @@ test("setRoute names the request from inside the handler, over the route option,
         await new Promise((r) => setTimeout(r, 1));
         const path = new URL(req.url).pathname;
         if (path.startsWith("/projects/")) setRoute("/projects/:id");
-        if (path === "/verbatim") setRoute("POST /verbatim");
+        if (path === "/prefixed") setRoute("GET /prefixed");
         return new Response("ok");
       },
       { telemetry: rec.telemetry, canonicalLine: true, route: () => "/fallback" },
     );
     await (await handler(new Request("http://svc/projects/7"))).text();
-    await (await handler(new Request("http://svc/verbatim", { method: "POST", body: "x" }))).text();
+    await (await handler(new Request("http://svc/prefixed", { method: "POST", body: "x" }))).text();
     await (await handler(new Request("http://svc/other"))).text();
-    const [routed, verbatim, other] = serverSpans(rec);
+    const [routed, prefixed, other] = serverSpans(rec);
     assert.equal(routed?.name, "GET /projects/:id");
     assert.equal(routed?.attributes["http.route"], "/projects/:id");
-    assert.equal(verbatim?.name, "POST /verbatim");
-    assert.equal(verbatim?.attributes["http.route"], "/verbatim");
+    assert.equal(prefixed?.name, "POST /prefixed");
+    assert.equal(prefixed?.attributes["http.route"], "/prefixed");
     assert.equal(other?.name, "GET /fallback");
     assert.equal(other?.attributes["http.route"], "/fallback");
     assert.deepEqual((await durationPoints(rec)).map((p) => p.attributes["http.route"]).sort(), [
       "/fallback",
+      "/prefixed",
       "/projects/:id",
-      "/verbatim",
     ]);
     assert.deepEqual(
       summaries(rec).map((s) => s.attributes["http.route"]),
-      ["/projects/:id", "/verbatim", "/fallback"],
+      ["/projects/:id", "/prefixed", "/fallback"],
     );
   });
 });

@@ -1,0 +1,87 @@
+# libo11y
+
+> Opinionated, zero-boilerplate observability and Real User Monitoring (RUM) built purely on OpenTelemetry. Hosted MCP server: https://mcp.o11y.ing. Full corpus: https://o11y.ing/llms-full.txt.
+
+## Specification and Guides
+
+- [libo11y](https://github.com/jamesainslie/libo11y/blob/main/README.md): Opinionated, elegant observability libraries built purely on OpenTelemetry.
+- [libo11y conventions](https://github.com/jamesainslie/libo11y/blob/main/docs/CONVENTIONS.md): Each language directory is self-contained: its own build, tests, lint
+- [libo11y design contract](https://github.com/jamesainslie/libo11y/blob/main/docs/DESIGN.md): This document defines the cross-language contract every libo11y implementation
+- [Cross-language feature parity](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md): This matrix tracks feature parity between libo11y implementations against
+- [libo11y RUM](https://github.com/jamesainslie/libo11y/blob/main/docs/RUM.md): This document describes the architecture, data model, wire contracts, and
+- [The libo11y telemetry specification](https://github.com/jamesainslie/libo11y/blob/main/docs/SPEC.md): Version 1.3.0. Normative keywords (MUST, SHOULD, MAY)
+- [libo11y resource taxonomy (spec 1.3.0)](https://github.com/jamesainslie/libo11y/blob/main/docs/taxonomy/resource.md): Generated from `spec/registry`; do not edit. Semconv pin: v1.41.0.
+
+## Consumer Skill
+
+- [libo11y](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/SKILL.md): Router for adopting, configuring, querying, and troubleshooting libo11y and libo11y RUM.
+- [libo11y Concepts and Data Model](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/concepts.md): libo11y provides one opinionated setup call per language built purely on OpenTelemetry. Application code emits traces, metrics (with trace exemplars), and co...
+- [Conventions, Sensitivity, and Application Attribute Registries](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/conventions.md): Use `spec_lookup` or `spec_search` before introducing or referencing any attribute, event, metric, or span name.
+- [Browser Core (`@libo11y/web`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/browser.md): Use `@libo11y/web` for OpenTelemetry traces, metrics, and logs in web pages without RUM. For full Real User Monitoring (sessions, views, actions, vitals, err...
+- [C (C11)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/c.md): ISO C11 interface (`o11y/o11y.h`, `o11y/spec.h`, `o11y/test.h`, also C++17-compatible) backed by libo11y's Zig telemetry engine. Depends only on libc and pth...
+- [.NET / C# (`Libo11y`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/dotnet.md): Targets `.NET 10` on OpenTelemetry `.NET 1.21.0`, `System.Diagnostics.Activity`, `System.Diagnostics.Metrics`, and `Microsoft.Extensions.Logging`. All `Libo1...
+- [Go (`github.com/jamesainslie/libo11y/go`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/go.md): Requires Go 1.26+. Core and submodules (`go`, `go/o11ygin`, `go/o11yconnect`, `go/o11ysql`) release in lockstep on `go/v*`. The RUM gateway (`go/o11yrum`) an...
+- [Java (`ing.o11y:libo11y`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/java.md): Requires Java 21+. Built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer Tracing 1.8.0, and Spring Boot 4.2.0. All artifacts release in locks...
+- [Python (`libo11y`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/python.md): Requires CPython 3.12, 3.13, or 3.14. Ships as one PyPI package (`libo11y`) with optional integration extras, built on `opentelemetry-sdk==1.45.*`.
+- [React Native and Expo (`@libo11y/react-native`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/react-native.md): Core OpenTelemetry platform for React Native 0.88+ on Hermes (preview, first ships in `ts/v0.4.0`). For mobile RUM (sessions, screens, `app_load`, summaries)...
+- [Ruby (`libo11y`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/ruby.md): Requires Ruby 3.3 or 3.4. Built on `opentelemetry-sdk`, `opentelemetry-metrics-sdk`, and `opentelemetry-logs-sdk`. Releases on `ruby/v*` to RubyGems.org.
+- [Rust (`libo11y`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/rust.md): Requires Rust 1.88+ (Edition 2024; `libo11y-sqlx` requires Rust 1.94). Built on OpenTelemetry `0.33.1` and `tracing`. All 11 workspace crates release in lock...
+- [TypeScript on Bun and Node (`@libo11y/server`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/typescript.md): Runs on Bun 1.3.13 and Node 24. All `@libo11y/*` TypeScript packages release in lockstep on `ts/v*`; keep every `@libo11y/*` dependency in `package.json` on ...
+- [Manifest V3 Browser Extension (`@libo11y/webext`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/webext.md): Use `@libo11y/webext` for OpenTelemetry core telemetry in Chrome/Chromium MV3 extensions. For extension RUM, see [../rum/extensions.md](../rum/extensions.md).
+- [Zig (`libo11y-zig`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/platforms/zig.md): Requires Zig `0.17.1`. Pure Zig OpenTelemetry pipeline exporting traces, metrics (with exemplars), and logs over OTLP/HTTP (`http/protobuf`, `http/json`) and...
+- [Querying libo11y Telemetry (PromQL, LogQL, TraceQL)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/querying.md): `libo11y-mcp` never queries Prometheus, Loki, or Tempo. Use the queries below with Grafana's MCP server or Grafana Explore. The `ops` pack (`ops/`) ships fiv...
+- [RUM Framework Adapters (React, TanStack Router, Connect)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/rum/adapters.md): All three adapters release in lockstep with `@libo11y/rum` on `ts/v*` and are published on npm at `0.4.0`.
+- [Browser RUM (`@libo11y/rum`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/rum/browser.md): Real User Monitoring for web apps built on `@libo11y/web`. First ships in `ts/v0.3.0` and published on npm at `0.4.0`.
+- [Manifest V3 Extension RUM (`@libo11y/rum/webext`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/rum/extensions.md): Records RUM in Chrome/Chromium Manifest V3 service workers, extension pages (popups, side panels, options pages), and content scripts on top of `@libo11y/web...
+- [RUM Gateway (`go/o11yrum` / `o11yrum-gateway`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/rum/gateway.md): The RUM gateway accepts browser, extension, and mobile OTLP/HTTP JSON payloads under `/_o11y/v1/*`, enforces origin/token/rate-limit edge checks, drops disal...
+- [React Native RUM (`@libo11y/rum-react-native`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/rum/react-native.md): Mobile RUM for React Native 0.88+ on Hermes over `@libo11y/react-native` (in development; targeted for the release after `ts/v0.4.0`). Returns the same `Rum`...
+- [Session Replay (`@libo11y/rum-replay`)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/rum/replay.md): Privacy-first DOM session replay for `@libo11y/rum`. First ships in `ts/v0.4.0` alongside gateway replay storage in `go/o11yrum/v0.2.0` and published on npm ...
+- [`Server-Timing` Trace Linking (Backend to Browser)](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/rum/server-timing.md): `Server-Timing` links a browser's `documentLoad` / `app_load` span and static `resource` spans directly to the backend HTTP server span that rendered the doc...
+- [Source Maps (`@libo11y/sourcemaps`) and Gateway Symbolication](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/rum/sourcemaps.md): Upload JavaScript source maps at build time so `o11yrum-gateway` symbolicates minified browser and React Native error stacks and assigns stable `o11y.rum.err...
+- [Troubleshooting: Application Metric Labels Are Dropped](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/troubleshooting/dropped-labels.md): Follow this exact tool sequence first.
+- [Troubleshooting: RUM Gateway Returns HTTP 403](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/troubleshooting/gateway-403.md): Follow this exact tool sequence first.
+- [Troubleshooting: No Data Arrives](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/troubleshooting/no-data.md): Follow this exact tool sequence before guessing.
+- [Troubleshooting: `libo11y registry check` Fails](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/troubleshooting/registry-check.md): Follow this exact tool sequence first.
+- [Troubleshooting: Stacks Do Not Symbolicate](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/troubleshooting/symbolication.md): Follow this exact tool sequence first.
+- [Troubleshooting: Browser Trace Does Not Join Backend Trace](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y/references/troubleshooting/trace-linking.md): Follow this exact tool sequence first.
+
+## Contributor Skill
+
+- [Contributing to libo11y](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y-contributing/SKILL.md): Router for agents working on the `jamesainslie/libo11y` repository itself. Covers public repository workflows only.
+- [CI Gates, Hygiene Scripts, and Local Verification](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y-contributing/references/ci.md): `.github/workflows/ci.yml` mirrors the targets in `Makefile`. Every deterministic gate blocks pull requests; never merge past failing checks.
+- [Documentation Register and Writing Rules](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y-contributing/references/docs.md): All prose in `jamesainslie/libo11y` (docs, READMEs, comments, skills, commit messages, PR descriptions) follows a single matter-of-fact technical register.
+- [Releases and Tag Routes](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y-contributing/references/releases.md): Each language and product versions independently using path-prefixed semver tags (`<dir>/vX.Y.Z[-prerelease]`). `.github/workflows/release.yml` routes every ...
+- [Repository Map](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y-contributing/references/repo-map.md): `jamesainslie/libo11y` is a multi-language monorepo where every implementation shares one telemetry specification (`spec/registry`) and one conformance suite...
+- [Changing the Telemetry Specification](https://github.com/jamesainslie/libo11y/blob/main/agents/skills/libo11y-contributing/references/spec-changes.md): `spec/registry` is the single source of truth for every attribute, event, metric, and span shape across all implementations.
+
+## Language and Package READMEs
+
+- [libo11y for C11](https://github.com/jamesainslie/libo11y/blob/main/c/README.md): libo11y for C11 sets up OpenTelemetry traces, metrics and logs for a C
+- [libo11y (.NET)](https://github.com/jamesainslie/libo11y/blob/main/dotnet/README.md): Every package releases at one version, from a `dotnet/vX.Y.Z` tag. A release
+- [libo11y for Go](https://github.com/jamesainslie/libo11y/blob/main/go/README.md): One-call OpenTelemetry setup for Go services: traces, metrics, and logs over
+- [libo11y-mcp](https://github.com/jamesainslie/libo11y/blob/main/go/o11ymcp/README.md): `libo11y-mcp` is the Model Context Protocol (MCP) server for libo11y and
+- [o11yrum](https://github.com/jamesainslie/libo11y/blob/main/go/o11yrum/README.md): o11yrum is the libo11y RUM gateway. It receives OTLP traces, logs and app
+- [o11ysql](https://github.com/jamesainslie/libo11y/blob/main/go/o11ysql/README.md): o11ysql instruments `database/sql` with the database semantic conventions.
+- [libo11y Java](https://github.com/jamesainslie/libo11y/blob/main/java/README.md): Java 21+ implementation of the libo11y telemetry contract ([docs/DESIGN.md](../docs/DESIGN.md)) built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Mi...
+- [libo11y RUM ops pack](https://github.com/jamesainslie/libo11y/blob/main/ops/README.md): The current release is `ops/v0.1.1`. Its GitHub Release, `libo11y-ops v0.1.1`, attaches the pack as `libo11y-ops-v0.1.1.tar.gz` with `SHA256SUMS`. The change...
+- [libo11y (Python)](https://github.com/jamesainslie/libo11y/blob/main/python/README.md): Observability for Python built on OpenTelemetry (`opentelemetry-sdk==1.45.*`). Supports CPython 3.12, 3.13, and 3.14 on Linux and macOS.
+- [libo11y (Ruby)](https://github.com/jamesainslie/libo11y/blob/main/ruby/README.md): Opinionated, elegant observability for Ruby built purely on OpenTelemetry (`opentelemetry-sdk`, `opentelemetry-metrics-sdk`, `opentelemetry-logs-sdk`). Requi...
+- [libo11y Rust](https://github.com/jamesainslie/libo11y/blob/main/rust/README.md): Opinionated, elegant observability for Rust services built on OpenTelemetry
+- [libo11y for TypeScript](https://github.com/jamesainslie/libo11y/blob/main/ts/README.md): The TypeScript implementation of libo11y, as a Bun workspace of fourteen
+- [@libo11y/core](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/core/README.md): The platform-neutral libo11y core for TypeScript. It resolves the
+- [`@libo11y/mcp`](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/mcp/README.md): npm binary wrapper for `libo11y-mcp`, the Model Context Protocol (MCP) server for libo11y and libo11y RUM. It installs the prebuilt native Go binary for your...
+- [@libo11y/react-native](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/react-native/README.md): The libo11y platform for React Native apps on Hermes. It sets up the
+- [@libo11y/rum-connect](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/rum-connect/README.md): Connect adapter for
+- [@libo11y/rum-react-native](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/rum-react-native/README.md): Real user monitoring for React Native apps on Hermes, over
+- [@libo11y/rum-react](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/rum-react/README.md): React adapter for
+- [@libo11y/rum-replay](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/rum-replay/README.md): Privacy-first session replay for
+- [@libo11y/rum-tanstack-router](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/rum-tanstack-router/README.md): TanStack Router adapter for
+- [@libo11y/rum](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/rum/README.md): Real user monitoring (RUM) for browsers, built on
+- [@libo11y/server](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/server/README.md): The libo11y server platform for TypeScript on Bun 1.3.13 and Node 24. It
+- [@libo11y/sourcemaps](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/sourcemaps/README.md): Uploads JavaScript source maps to the libo11y RUM gateway (`o11yrum`). The
+- [@libo11y/spec](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/spec/README.md): The libo11y telemetry specification for TypeScript. It holds the attribute
+- [@libo11y/test](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/test/README.md): The libo11y test harness for TypeScript, the counterpart of Go's
+- [@libo11y/web](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/web/README.md): The libo11y browser platform for TypeScript. It binds
+- [@libo11y/webext](https://github.com/jamesainslie/libo11y/blob/main/ts/packages/webext/README.md): The libo11y Manifest V3 extension platform for TypeScript. It builds on
+- [libo11y Zig](https://github.com/jamesainslie/libo11y/blob/main/zig/README.md): OpenTelemetry observability library for Zig 0.17.1 implementing the libo11y
+

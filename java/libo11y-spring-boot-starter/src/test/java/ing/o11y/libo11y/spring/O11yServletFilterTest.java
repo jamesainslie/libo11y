@@ -55,7 +55,9 @@ class O11yServletFilterTest {
     }
 
     private SpanData onlyServerSpan() {
-        List<SpanData> spans = recorder.spans().stream().filter(s -> s.getKind() == SpanKind.SERVER).toList();
+        List<SpanData> spans = recorder.spans().stream()
+                .filter(s -> s.getKind() == SpanKind.SERVER)
+                .toList();
         assertEquals(1, spans.size(), "server spans: " + spans);
         return spans.get(0);
     }
@@ -125,9 +127,12 @@ class O11yServletFilterTest {
         cfg.setServerTiming(true);
         assertNull(run(cfg, new MockHttpServletRequest("GET", "/api"), html("application/json"))
                 .getHeader("Server-Timing"));
-        assertNull(run(cfg, new MockHttpServletRequest("GET", "/api"), (rq, rs) -> rs.getWriter().write("<html>"))
+        assertNull(run(
+                        cfg,
+                        new MockHttpServletRequest("GET", "/api"),
+                        (rq, rs) -> rs.getWriter().write("<html>"))
                 .getHeader("Server-Timing"));
-        assertNull(run(cfg, new MockHttpServletRequest("GET", "/api"), (rq, rs) -> { })
+        assertNull(run(cfg, new MockHttpServletRequest("GET", "/api"), (rq, rs) -> {})
                 .getHeader("Server-Timing"));
     }
 
@@ -135,8 +140,8 @@ class O11yServletFilterTest {
     void serverTimingIsDecidedWhenTheHandlerReturnsWithoutWriting() throws Exception {
         O11yProperties.Http cfg = http();
         cfg.setServerTiming(true);
-        MockHttpServletResponse res = run(
-                cfg, new MockHttpServletRequest("HEAD", "/page"), (rq, rs) -> rs.setContentType("text/html"));
+        MockHttpServletResponse res =
+                run(cfg, new MockHttpServletRequest("HEAD", "/page"), (rq, rs) -> rs.setContentType("text/html"));
         assertEquals(1, res.getHeaders("Server-Timing").size());
     }
 
@@ -144,8 +149,10 @@ class O11yServletFilterTest {
     void unknownMethodIsOtherWithTheOriginalOnTheSpan() throws Exception {
         O11yProperties.Http cfg = http();
         cfg.setCanonicalLine(true);
-        run(cfg, new MockHttpServletRequest("PURGE", "/items/7"), (rq, rs) ->
-                rq.setAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, "/items/{id}"));
+        run(
+                cfg,
+                new MockHttpServletRequest("PURGE", "/items/7"),
+                (rq, rs) -> rq.setAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, "/items/{id}"));
         SpanData span = onlyServerSpan();
         assertEquals("HTTP /items/{id}", span.getName());
         assertEquals("_OTHER", span.getAttributes().get(METHOD));
@@ -163,7 +170,7 @@ class O11yServletFilterTest {
 
     @Test
     void knownMethodInAnotherCaseIsUpperCased() throws Exception {
-        run(http(), new MockHttpServletRequest("get", "/x"), (rq, rs) -> { });
+        run(http(), new MockHttpServletRequest("get", "/x"), (rq, rs) -> {});
         SpanData span = onlyServerSpan();
         assertEquals("GET", span.getName());
         assertEquals("GET", span.getAttributes().get(METHOD));
@@ -190,20 +197,27 @@ class O11yServletFilterTest {
 
     @Test
     void exceptionWinsWithItsClassName() {
-        assertThrows(IllegalStateException.class, () -> run(
-                http(), new MockHttpServletRequest("GET", "/x"), (rq, rs) -> {
+        assertThrows(
+                IllegalStateException.class,
+                () -> run(http(), new MockHttpServletRequest("GET", "/x"), (rq, rs) -> {
                     ((HttpServletResponse) rs).setStatus(503);
                     throw new IllegalStateException("boom");
                 }));
         SpanData span = onlyServerSpan();
         assertEquals(StatusCode.ERROR, span.getStatus().getStatusCode());
+        // Status descriptions are not classified, and an exception message can quote request data.
+        assertEquals("", span.getStatus().getDescription());
+        // No exception event either: it would carry the same message as exception.message.
+        assertEquals(List.of(), span.getEvents());
         assertEquals(IllegalStateException.class.getName(), span.getAttributes().get(ERROR_TYPE));
-        assertEquals(IllegalStateException.class.getName(), onlyDurationPoint().getAttributes().get(ERROR_TYPE));
+        assertEquals(
+                IllegalStateException.class.getName(),
+                onlyDurationPoint().getAttributes().get(ERROR_TYPE));
     }
 
     @Test
     void durationHistogramUsesSemanticConventionBuckets() throws Exception {
-        run(http(), new MockHttpServletRequest("GET", "/x"), (rq, rs) -> { });
+        run(http(), new MockHttpServletRequest("GET", "/x"), (rq, rs) -> {});
         assertEquals(
                 List.of(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0),
                 onlyDurationPoint().getBoundaries());
@@ -216,17 +230,17 @@ class O11yServletFilterTest {
 
         MockHttpServletRequest underContext = new MockHttpServletRequest("GET", "/app/healthz");
         underContext.setContextPath("/app");
-        run(cfg, underContext, (rq, rs) -> { });
+        run(cfg, underContext, (rq, rs) -> {});
 
         MockHttpServletRequest encoded = new MockHttpServletRequest("GET", "/caf%C3%A9/menu");
-        run(cfg, encoded, (rq, rs) -> { });
+        run(cfg, encoded, (rq, rs) -> {});
 
         MockHttpServletRequest pathParameter = new MockHttpServletRequest("GET", "/healthz;jsessionid=abc");
-        run(cfg, pathParameter, (rq, rs) -> { });
+        run(cfg, pathParameter, (rq, rs) -> {});
 
         assertTrue(recorder.spans().isEmpty(), "ignored requests must not be traced: " + recorder.spans());
 
-        run(cfg, new MockHttpServletRequest("GET", "/healthz/deep"), (rq, rs) -> { });
+        run(cfg, new MockHttpServletRequest("GET", "/healthz/deep"), (rq, rs) -> {});
         onlyServerSpan();
     }
 
@@ -234,8 +248,8 @@ class O11yServletFilterTest {
     void malformedIgnorePathFailsWhenTheFilterIsBuilt() {
         O11yProperties.Http cfg = http();
         cfg.setIgnorePaths(List.of("/healthz", "/debug/["));
-        IllegalArgumentException ex = assertThrows(
-                IllegalArgumentException.class, () -> new O11yServletFilter(recorder.telemetry(), cfg));
+        IllegalArgumentException ex =
+                assertThrows(IllegalArgumentException.class, () -> new O11yServletFilter(recorder.telemetry(), cfg));
         assertTrue(ex.getMessage().contains("/debug/["), ex.getMessage());
         assertTrue(ex.getMessage().contains("libo11y.http.ignore-paths"), ex.getMessage());
     }

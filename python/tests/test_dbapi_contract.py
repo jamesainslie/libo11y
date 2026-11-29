@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import gc
 import sqlite3
+import subprocess
+import sys
 import weakref
 from collections.abc import Iterator
 
@@ -12,7 +14,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import SpanKind
 
 from libo11y import dbapi
-from libo11y._internal.sqltext import Dialect, sanitize
+from libo11y._internal.sqltext import Dialect, sanitize, summarize
 from libo11y.testing import Recorder, start_recorder
 
 
@@ -269,159 +271,319 @@ _PG = Dialect.STANDARD
 _MY = Dialect.MYSQL
 _SQ = Dialect.SQLITE
 
-# (name, input, want, dialect), copied from TestSanitize and
+# (name, input, want, dialect, want_safe), copied from TestSanitize and
 # TestSanitizeEdgeCases in go/o11ysql/internal/sqltext/sqltext_test.go.
-_GO_SANITIZE_CASES: list[tuple[str, str, str, Dialect]] = [
+_GO_SANITIZE_CASES: list[tuple[str, str, str, Dialect, bool]] = [
     (
         "strings and numbers",
         "SELECT * FROM users WHERE email = 'a@example.com' AND age > 30",
         "SELECT * FROM users WHERE email = ? AND age > ?",
         _PG,
+        True,
     ),
     (
         "doubled quote and exponent",
         "INSERT INTO t (a, b) VALUES ('it''s', 3.5e-2)",
         "INSERT INTO t (a, b) VALUES (?, ?)",
         _PG,
+        True,
     ),
     (
         "quoted identifiers and placeholders kept",
         'SELECT "Name" FROM "Users" WHERE id = $1 AND x = ?',
         'SELECT "Name" FROM "Users" WHERE id = $1 AND x = ?',
         _PG,
+        True,
     ),
     (
         "mysql double quotes are strings",
+        "SELECT * FROM t WHERE a = \"secret\" AND b = 'it''s'",
+        "SELECT * FROM t WHERE a = ? AND b = ?",
+        _MY,
+        True,
+    ),
+    (
+        "mysql backslash quote fails closed",
         "SELECT * FROM t WHERE a = \"secret\" AND b = 'x\\'y'",
         "SELECT * FROM t WHERE a = ? AND b = ?",
         _MY,
+        False,
     ),
-    ("mysql backticks kept", "SELECT `order` FROM `t`", "SELECT `order` FROM `t`", _MY),
-    ("comments removed", "SELECT 1 -- token=abc\nFROM t /* pw */", "SELECT ?  \nFROM t  ", _PG),
-    ("mysql hash comment", "SELECT 1 # pw\nFROM t", "SELECT ?  \nFROM t", _MY),
-    ("dollar quoting", "SELECT $tag$ secret $tag$, $$x$$, $2", "SELECT ?, ?, $2", _PG),
-    ("hex and leading dot", "SELECT 0xFF, .5, t1.c2 FROM t1", "SELECT ?, ?, t1.c2 FROM t1", _PG),
-    ("unterminated string", "SELECT 'abc", "SELECT ?", _PG),
-    ("unterminated comment", "SELECT a /* secret", "SELECT a  ", _PG),
+    ("mysql backticks kept", "SELECT `order` FROM `t`", "SELECT `order` FROM `t`", _MY, True),
+    (
+        "comments removed",
+        "SELECT 1 -- token=abc\nFROM t /* pw */",
+        "SELECT ?  \nFROM t  ",
+        _PG,
+        True,
+    ),
+    ("mysql hash comment", "SELECT 1 # pw\nFROM t", "SELECT ?  \nFROM t", _MY, True),
+    ("dollar quoting", "SELECT $tag$ secret $tag$, $$x$$, $2", "SELECT ?, ?, $2", _PG, True),
+    (
+        "hex and leading dot",
+        "SELECT 0xFF, .5, t1.c2 FROM t1",
+        "SELECT ?, ?, t1.c2 FROM t1",
+        _PG,
+        True,
+    ),
+    ("unterminated string", "SELECT 'abc", "SELECT ?", _PG, True),
+    ("unterminated comment", "SELECT a /* secret", "SELECT a  ", _PG, True),
     (
         "named placeholders kept, colon digits are numbers",
         "SELECT * FROM t WHERE id = :1 AND name = :name AND p = @p1",
         "SELECT * FROM t WHERE id = :? AND name = :name AND p = @p1",
         _PG,
+        True,
     ),
     (
         "array slices and times",
         "SELECT data[1:5], data[:5] FROM t WHERE a = 12:34",
         "SELECT data[?:?], data[:?] FROM t WHERE a = ?:?",
         _PG,
+        True,
     ),
     (
         "mysql colon digits are numbers",
         "SELECT * FROM t WHERE a = 12:34 AND b = :5",
         "SELECT * FROM t WHERE a = ?:? AND b = :?",
         _MY,
+        True,
     ),
     (
         "sqlite colon digits are parameters",
         "SELECT * FROM t WHERE b = :5",
         "SELECT * FROM t WHERE b = :5",
         _SQ,
+        True,
     ),
-    ("standard backslash is literal", "SELECT 'C:\\' FROM t", "SELECT ? FROM t", _PG),
+    (
+        "standard backslash before quote fails closed",
+        "SELECT 'C:\\' FROM t",
+        "SELECT ?",
+        _PG,
+        False,
+    ),
+    (
+        "standard odd backslashes before quote fails closed",
+        "SELECT 'C:\\\\\\' FROM t",
+        "SELECT ?",
+        _PG,
+        False,
+    ),
+    (
+        "standard backslash before doubled quote fails closed",
+        "SELECT 'a\\''b' FROM t",
+        "SELECT ?",
+        _PG,
+        False,
+    ),
+    (
+        "standard backslash not before quote is safe",
+        "SELECT 'C:\\dir\\file' FROM t",
+        "SELECT ? FROM t",
+        _PG,
+        True,
+    ),
+    (
+        "standard even backslashes before quote is safe",
+        "SELECT 'C:\\\\' FROM t",
+        "SELECT ? FROM t",
+        _PG,
+        True,
+    ),
     (
         "unicode identifier",
         "SELECT * FROM café WHERE x = 'é'",
         "SELECT * FROM café WHERE x = ?",
         _PG,
+        True,
     ),
     (
         "escape string with backslash quote",
         "SELECT E'it\\'s secret', e'a\\\\' FROM t",
         "SELECT ?, ? FROM t",
         _PG,
+        True,
     ),
-    ("escape string with doubled quote", "SELECT E'it''s secret' FROM t", "SELECT ? FROM t", _PG),
-    ("unterminated escape string", "SELECT E'secret\\'", "SELECT ?", _PG),
-    ("e prefix only escapes in standard", "SELECT e'a\\'b'", "SELECT e?", _MY),
-    ("nested block comment", "SELECT a /* x /* y */ secret */ FROM t", "SELECT a   FROM t", _PG),
-    ("unterminated nested comment", "SELECT a /* x /* y */ secret", "SELECT a  ", _PG),
-    ("mysql comments do not nest", "SELECT a /* x /* y */ FROM t", "SELECT a   FROM t", _MY),
-    ("line comment at end", "SELECT a -- secret", "SELECT a  ", _PG),
+    (
+        "escape string with doubled quote",
+        "SELECT E'it''s secret' FROM t",
+        "SELECT ? FROM t",
+        _PG,
+        True,
+    ),
+    ("unterminated escape string", "SELECT E'secret\\'", "SELECT ?", _PG, True),
+    (
+        "e prefix in mysql with backslash quote fails closed",
+        "SELECT e'a\\'b'",
+        "SELECT e?",
+        _MY,
+        False,
+    ),
+    (
+        "nested block comment",
+        "SELECT a /* x /* y */ secret */ FROM t",
+        "SELECT a   FROM t",
+        _PG,
+        True,
+    ),
+    ("unterminated nested comment", "SELECT a /* x /* y */ secret", "SELECT a  ", _PG, True),
+    ("mysql comments do not nest", "SELECT a /* x /* y */ FROM t", "SELECT a   FROM t", _MY, True),
+    ("line comment at end", "SELECT a -- secret", "SELECT a  ", _PG, True),
     (
         "numeric forms",
         "SELECT 1_000_000, 0b1010, 0o17, 0x1F_FF, 1.5e+10, 12abc, 1., 1e5",
         "SELECT ?, ?, ?, ?, ?, ?, ?, ?",
         _PG,
+        True,
     ),
-    ("negative number", "SELECT * FROM t WHERE a = -5", "SELECT * FROM t WHERE a = -?", _PG),
-    ("casts kept", "SELECT '1'::int, $1::text", "SELECT ?::int, $1::text", _PG),
-    ("unterminated quoted identifier", "SELECT \"abc 'secret'", "SELECT ?", _PG),
-    ("unterminated backtick identifier", "SELECT `abc 'secret'", "SELECT ?", _MY),
-    ("mysql escaped double quote", 'SELECT "a\\"secret" FROM t', "SELECT ? FROM t", _MY),
-    ("mysql doubled quote", "SELECT 'it''s secret' FROM t", "SELECT ? FROM t", _MY),
-    ("mysql trailing backslash", "SELECT 'abc\\", "SELECT ?", _MY),
-    ("unterminated dollar quote", "SELECT $$secret", "SELECT ?", _PG),
-    ("dollar tags must match", "SELECT $a$ x $b$ secret $a$ FROM t", "SELECT ? FROM t", _PG),
+    ("negative number", "SELECT * FROM t WHERE a = -5", "SELECT * FROM t WHERE a = -?", _PG, True),
+    ("casts kept", "SELECT '1'::int, $1::text", "SELECT ?::int, $1::text", _PG, True),
+    ("unterminated quoted identifier", "SELECT \"abc 'secret'", "SELECT ?", _PG, True),
+    ("unterminated backtick identifier", "SELECT `abc 'secret'", "SELECT ?", _MY, True),
+    (
+        "mysql escaped double quote fails closed",
+        'SELECT "a\\"secret" FROM t',
+        "SELECT ?",
+        _MY,
+        False,
+    ),
+    ("mysql doubled quote", "SELECT 'it''s secret' FROM t", "SELECT ? FROM t", _MY, True),
+    ("mysql trailing backslash", "SELECT 'abc\\", "SELECT ?", _MY, True),
+    ("unterminated dollar quote", "SELECT $$secret", "SELECT ?", _PG, True),
+    ("dollar tags must match", "SELECT $a$ x $b$ secret $a$ FROM t", "SELECT ? FROM t", _PG, True),
     (
         "string prefixes",
         "SELECT X'FF', B'01', N'abc', _utf8mb4'abc'",
         "SELECT X?, B?, N?, _utf8mb4?",
         _MY,
+        True,
     ),
     (
         "comment markers inside strings",
         "SELECT '-- x', '/* y', $$ */ $$ FROM t",
         "SELECT ?, ?, ? FROM t",
         _PG,
+        True,
     ),
-    ("empty", "", "", _PG),
-    ("dollar inside identifier", "SELECT a$b$, 'q', $b$ SECRET $b$", "SELECT a$b$, ?, ?", _PG),
-    ("mysql has no dollar quoting", "SELECT a$t$b, 'x $t$ SECRET'", "SELECT a$t$b, ?", _MY),
-    ("mysql dollar starts identifier", "SELECT $$x$$ FROM t", "SELECT $$x$$ FROM t", _MY),
-    ("number before dollar quote", "SELECT 1$t$ SECRET $t$", "SELECT ??", _PG),
-    ("number before escape string", "SELECT 1E'\\'SECRET'", "SELECT ??", _PG),
-    ("hex digit e before string", "SELECT 0x1E'C:\\', 'SECRET'", "SELECT ??, ?", _PG),
-    ("backtick is an operator in standard", "SELECT a ` 'SECRET' ` b", "SELECT a ` ? ` b", _PG),
-    ("hash is an operator in standard", "SELECT a # 'SECRET'", "SELECT a # ?", _PG),
-    ("nested comment ends after inner close", "SELECT /* /* */ ' */ 'SECRET'", "SELECT   ?", _PG),
-    ("mysql double minus before string", "SELECT a--'x\nSECRET'", "SELECT a--?", _MY),
-    ("mysql double minus tab comment", "SELECT a --\tx\nFROM t", "SELECT a  \nFROM t", _MY),
-    ("mysql double minus at end", "SELECT a --", "SELECT a  ", _MY),
-    ("mysql versioned comment", "SELECT /*!50000 'a*/SECRET' */ 1", "SELECT   ?   ?", _MY),
-    ("mariadb versioned comment", "SELECT /*M!100100 'a*/SECRET' */ 1", "SELECT   ?   ?", _MY),
-    ("mysql hint is a comment", "SELECT /*+ BKA(t) */ a FROM t", "SELECT   a FROM t", _MY),
-    ("sqlite comments do not nest", "SELECT /* /* */ 'x */ SECRET'", "SELECT   ?", _SQ),
+    ("empty", "", "", _PG, True),
+    (
+        "dollar inside identifier",
+        "SELECT a$b$, 'q', $b$ SECRET $b$",
+        "SELECT a$b$, ?, ?",
+        _PG,
+        True,
+    ),
+    ("mysql has no dollar quoting", "SELECT a$t$b, 'x $t$ SECRET'", "SELECT a$t$b, ?", _MY, True),
+    ("mysql dollar starts identifier", "SELECT $$x$$ FROM t", "SELECT $$x$$ FROM t", _MY, True),
+    ("number before dollar quote", "SELECT 1$t$ SECRET $t$", "SELECT ??", _PG, True),
+    ("number before escape string", "SELECT 1E'\\'SECRET'", "SELECT ??", _PG, True),
+    (
+        "hex digit e before string with backslash fails closed",
+        "SELECT 0x1E'C:\\', 'SECRET'",
+        "SELECT ??",
+        _PG,
+        False,
+    ),
+    (
+        "backtick is an operator in standard",
+        "SELECT a ` 'SECRET' ` b",
+        "SELECT a ` ? ` b",
+        _PG,
+        True,
+    ),
+    ("hash is an operator in standard", "SELECT a # 'SECRET'", "SELECT a # ?", _PG, True),
+    (
+        "nested comment ends after inner close",
+        "SELECT /* /* */ ' */ 'SECRET'",
+        "SELECT   ?",
+        _PG,
+        True,
+    ),
+    ("mysql double minus before string", "SELECT a--'x\nSECRET'", "SELECT a--?", _MY, True),
+    ("mysql double minus tab comment", "SELECT a --\tx\nFROM t", "SELECT a  \nFROM t", _MY, True),
+    ("mysql double minus at end", "SELECT a --", "SELECT a  ", _MY, True),
+    (
+        "mysql versioned comment fails closed",
+        "SELECT /*!50000 'a*/SECRET' */ 1",
+        "SELECT  ",
+        _MY,
+        False,
+    ),
+    (
+        "mariadb versioned comment fails closed",
+        "SELECT /*M!100100 'a*/SECRET' */ 1",
+        "SELECT  ",
+        _MY,
+        False,
+    ),
+    ("mysql hint is a comment", "SELECT /*+ BKA(t) */ a FROM t", "SELECT   a FROM t", _MY, True),
+    ("sqlite comments do not nest", "SELECT /* /* */ 'x */ SECRET'", "SELECT   ?", _SQ, True),
     (
         "sqlite bracket identifier",
         "SELECT [O'Brien] FROM t WHERE a = 'SECRET'",
         "SELECT [O'Brien] FROM t WHERE a = ?",
         _SQ,
+        True,
     ),
-    ("sqlite unterminated bracket", "SELECT [abc 'SECRET'", "SELECT ?", _SQ),
-    ("sqlite has no escape strings", "SELECT e'C:\\', 'SECRET'", "SELECT e?, ?", _SQ),
+    ("sqlite unterminated bracket", "SELECT [abc 'SECRET'", "SELECT ?", _SQ, True),
+    ("sqlite has no escape strings", "SELECT e'C:\\', 'SECRET'", "SELECT e?, ?", _SQ, True),
     (
         "sqlite double quotes may be strings",
         'SELECT * FROM t WHERE name = "bob"',
         "SELECT * FROM t WHERE name = ?",
         _SQ,
+        True,
     ),
-    ("sqlite backticks kept", "SELECT `order` FROM t", "SELECT `order` FROM t", _SQ),
+    ("sqlite backticks kept", "SELECT `order` FROM t", "SELECT `order` FROM t", _SQ, True),
     (
         "sqlite parameters",
         "SELECT $p$, 'a $p$ SECRET', ?1, :a, @b, #c, $d::e, $f(SECRET)",
         "SELECT $p$, ?, ?1, :a, @b, #c, $d::e, ?",
         _SQ,
+        True,
     ),
-    ("sqlite numbers", "SELECT 1_000, 0x1F, .5e3", "SELECT ?, ?, ?", _SQ),
+    ("sqlite numbers", "SELECT 1_000, 0x1F, .5e3", "SELECT ?, ?, ?", _SQ, True),
 ]
 
 
 @pytest.mark.parametrize(
-    ("query", "want", "dialect"),
-    [pytest.param(q, w, d, id=name) for name, q, w, d in _GO_SANITIZE_CASES],
+    ("query", "want", "dialect", "want_safe"),
+    [pytest.param(q, w, d, s, id=name) for name, q, w, d, s in _GO_SANITIZE_CASES],
 )
-def test_sanitize_matches_go(query: str, want: str, dialect: Dialect) -> None:
-    assert sanitize(query, dialect) == want
+def test_sanitize_matches_go(query: str, want: str, dialect: Dialect, want_safe: bool) -> None:
+    assert sanitize(query, dialect) == (want, want_safe)
+
+
+_GO_SUMMARIZE_CASES: list[tuple[str, str, str, Dialect]] = [
+    ("SELECT id FROM users WHERE email = ?", "SELECT", "users", _PG),
+    ('select * from public."Users"', "SELECT", "public.Users", _PG),
+    ("INSERT INTO orders (a, b) VALUES (?, ?)", "INSERT", "orders", _PG),
+    ("UPDATE accounts SET n = ? WHERE id = ?", "UPDATE", "accounts", _PG),
+    ("DELETE FROM t WHERE id IN (SELECT id FROM u)", "DELETE", "", _PG),
+    ("SELECT * FROM a JOIN b ON a.id = b.id", "SELECT", "", _PG),
+    ("SELECT * FROM a x JOIN a y ON x.p = y.id", "SELECT", "a", _PG),
+    ("SELECT * FROM a, b", "SELECT", "", _PG),
+    ("SELECT a.id FROM users a, orders b", "SELECT", "", _PG),
+    ("SELECT a.id FROM users AS a, orders AS b", "SELECT", "", _PG),
+    ("SELECT * FROM users u(id, name), orders o", "SELECT", "", _PG),
+    ("UPDATE users u, orders o SET u.n = ?", "UPDATE", "", _PG),
+    ("SELECT * FROM users u WHERE u.id = ?", "SELECT", "users", _PG),
+    ("SELECT * FROM [users] WHERE id = ?", "SELECT", "users", _SQ),
+    ("SELECT * FROM [main].[user items] WHERE id = ?", "SELECT", "main.user items", _SQ),
+    ("SELECT * FROM [users] [u], [orders] [o]", "SELECT", "", _SQ),
+    ("SELECT arr[(SELECT id FROM u)] FROM t", "SELECT", "", _PG),
+    ("SELECT * FROM generate_series(?, ?)", "SELECT", "", _PG),
+    ("SELECT * FROM jobs FOR UPDATE NOWAIT", "SELECT", "jobs", _PG),
+    ("CREATE TABLE IF NOT EXISTS widgets (id INTEGER)", "CREATE", "widgets", _PG),
+    ("WITH x AS (SELECT ?) SELECT * FROM x", "", "", _PG),
+    ("COMMIT", "COMMIT", "", _PG),
+]
+
+
+@pytest.mark.parametrize(("query", "op", "coll", "dialect"), _GO_SUMMARIZE_CASES)
+def test_summarize_matches_go(query: str, op: str, coll: str, dialect: Dialect) -> None:
+    assert summarize(query, dialect) == (op, coll)
 
 
 # One statement per system whose sanitized text differs between dialects.
@@ -438,12 +600,12 @@ _SYSTEM_CASES: list[tuple[str, str, str]] = [
     ),
     (
         "mysql",
-        "SELECT `order` FROM t WHERE a = \"x\" AND b = 'it\\'s' # note\n AND c = %s",
+        "SELECT `order` FROM t WHERE a = \"x\" AND b = 'it''s' # note\n AND c = %s",
         "SELECT `order` FROM t WHERE a = ? AND b = ?  \n AND c = %s",
     ),
     (
         "mariadb",
-        "SELECT `order` FROM t WHERE a = \"x\" AND b = 'it\\'s' # note\n AND c = %s",
+        "SELECT `order` FROM t WHERE a = \"x\" AND b = 'it''s' # note\n AND c = %s",
         "SELECT `order` FROM t WHERE a = ? AND b = ?  \n AND c = %s",
     ),
 ]
@@ -470,6 +632,126 @@ def test_query_text_is_sanitized_under_the_system_dialect(
     attrs = span.attributes or {}
     assert attrs["db.system.name"] == system
     assert attrs["db.query.text"] == want
+
+
+@pytest.mark.parametrize(
+    ("system", "query", "want_op", "want_coll"),
+    [
+        (
+            "postgresql",
+            "SELECT * FROM users WHERE a = 'x\\' , 'SECRET_PG_VAL'",
+            "SELECT",
+            "users",
+        ),
+        (
+            "mysql",
+            "SELECT * FROM users WHERE a = 'x\\' , 'SECRET_MYSQL_VAL'",
+            "SELECT",
+            "users",
+        ),
+        (
+            "mysql",
+            'SELECT * FROM users WHERE a = "x\\" , "SECRET_MYSQL_DQ"',
+            "SELECT",
+            "users",
+        ),
+        (
+            "mysql",
+            "SELECT /*!99999 ' */ 'VERSIONED_SECRET' /* ' */ FROM users",
+            "SELECT",
+            "",
+        ),
+        (
+            "mariadb",
+            "SELECT /*M!100100 ' */ 'MARIADB_SECRET' /* ' */ FROM users",
+            "SELECT",
+            "",
+        ),
+    ],
+)
+def test_unsafe_ambiguous_sql_omits_query_text_and_summarizes_safe_prefix(
+    rec: Recorder,
+    system: str,
+    query: str,
+    want_op: str,
+    want_coll: str,
+) -> None:
+    conn = dbapi.wrap(_NullConnection(), system=system, telemetry=rec.telemetry)
+    with rec.telemetry.tracer_provider.get_tracer("app").start_as_current_span("parent"):
+        conn.cursor().execute(query)
+    (span,) = _client_spans(rec)
+    attrs = span.attributes or {}
+    assert "db.query.text" not in attrs
+    assert attrs.get("db.operation.name") == want_op
+    if want_coll:
+        assert attrs.get("db.collection.name") == want_coll
+    else:
+        assert "db.collection.name" not in attrs
+
+
+def test_sqlite_bracket_table_and_pg_aliased_comma_join_span_attributes(rec: Recorder) -> None:
+    sq_conn = dbapi.wrap(_NullConnection(), system="sqlite", telemetry=rec.telemetry)
+    pg_conn = dbapi.wrap(_NullConnection(), system="postgresql", telemetry=rec.telemetry)
+    with rec.telemetry.tracer_provider.get_tracer("app").start_as_current_span("parent"):
+        sq_conn.cursor().execute("SELECT * FROM [orders] WHERE id = 1")
+        pg_conn.cursor().execute("SELECT * FROM orders o, users u WHERE o.user_id = u.id")
+    sq_span, pg_span = _client_spans(rec)
+    assert sq_span.name == "SELECT orders"
+    assert (sq_span.attributes or {}).get("db.collection.name") == "orders"
+    assert pg_span.name == "SELECT"
+    assert "db.collection.name" not in (pg_span.attributes or {})
+
+
+def test_global_pool_metrics_registered_before_and_after_setup() -> None:
+    # Run in a fresh interpreter so OTel's global meter provider starts as _ProxyMeterProvider.
+    code = """
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+import libo11y
+from libo11y import dbapi
+
+class FakePool:
+    def __init__(self, name):
+        self.name = name
+        self.closed = False
+    def get_stats(self):
+        return {"pool_size": 4, "pool_available": 1, "pool_max": 10}
+
+r1 = dbapi.register_pool_metrics(FakePool("pool-before"))
+reader = InMemoryMetricReader()
+tel = libo11y.setup(
+    env=libo11y.HERMETIC,
+    service_name="pool-global",
+    environment="test",
+    console_enabled=False,
+    runtime_metrics=False,
+    metric_reader=reader,
+)
+try:
+    r2 = dbapi.register_pool_metrics(FakePool("pool-after"))
+    data = reader.get_metrics_data()
+    assert data is not None
+    names = {
+        dp.attributes["db.client.connection.pool.name"]
+        for rm in data.resource_metrics
+        for sm in rm.scope_metrics
+        for m in sm.metrics
+        if m.name == "db.client.connection.count"
+        for dp in m.data.data_points
+    }
+    assert sorted(names) == ["pool-after", "pool-before"], f"got {names!r}"
+    r2.unregister()
+finally:
+    r1.unregister()
+    tel.shutdown()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
 def test_client_span_is_recorded_only_under_a_parent_span(

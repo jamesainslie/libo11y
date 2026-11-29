@@ -72,9 +72,7 @@ class SpringBootStarterTest {
             private final StructuredLogger logger;
 
             OrdersController(
-                    MeterRegistry meterRegistry,
-                    ObservationRegistry observationRegistry,
-                    StructuredLogger logger) {
+                    MeterRegistry meterRegistry, ObservationRegistry observationRegistry, StructuredLogger logger) {
                 this.meterRegistry = meterRegistry;
                 this.observationRegistry = observationRegistry;
                 this.logger = logger;
@@ -84,7 +82,10 @@ class SpringBootStarterTest {
             String getOrder(@PathVariable String id) {
                 O11yRecord.current().set("order.id", id);
                 logger.info("fetching order", Map.of("order.id", id));
-                Counter.builder("orders.fetched").tag("tier", "gold").register(meterRegistry).increment();
+                Counter.builder("orders.fetched")
+                        .tag("tier", "gold")
+                        .register(meterRegistry)
+                        .increment();
                 return Observation.createNotStarted("orders.lookup", observationRegistry)
                         .lowCardinalityKeyValue("store", "primary")
                         .observe(() -> "order:" + id);
@@ -146,7 +147,8 @@ class SpringBootStarterTest {
     void springBootAutoConfigurationClosesThreeSignalTriangleEndToEnd() throws Exception {
         assertTrue(meterRegistry instanceof O11yMeterRegistry);
         assertEquals("orders-api", telemetry.resource().getAttribute(AttributeKey.stringKey("service.name")));
-        assertEquals("staging", telemetry.resource().getAttribute(AttributeKey.stringKey("deployment.environment.name")));
+        assertEquals(
+                "staging", telemetry.resource().getAttribute(AttributeKey.stringKey("deployment.environment.name")));
 
         String inboundTraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
         String inboundHeader = "00-" + inboundTraceId + "-00f067aa0ba902b7-01";
@@ -188,7 +190,8 @@ class SpringBootStarterTest {
         recorder.assertConforms();
         recorder.assertTriangle(inboundTraceId);
         assertTrue(recorder.exemplars().stream()
-                .anyMatch(e -> "http.server.request.duration".equals(e.metricName()) && inboundTraceId.equals(e.traceId())));
+                .anyMatch(e ->
+                        "http.server.request.duration".equals(e.metricName()) && inboundTraceId.equals(e.traceId())));
         assertTrue(recorder.exemplars().stream()
                 .anyMatch(e -> "orders.fetched".equals(e.metricName()) && inboundTraceId.equals(e.traceId())));
     }
@@ -220,9 +223,12 @@ class SpringBootStarterTest {
 
     @Test
     void restClientInterceptorInjectsTraceparentAndStripsCredentials() throws Exception {
-        java.util.concurrent.atomic.AtomicReference<String> seenHeader = new java.util.concurrent.atomic.AtomicReference<>();
-        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
-                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.atomic.AtomicReference<String> seenHeader =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        // An IPv4 literal needs no lookup, and the request URL names the same address.
+        @SuppressWarnings("AddressSelection")
+        com.sun.net.httpserver.HttpServer server =
+                com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/downstream", ex -> {
             seenHeader.set(ex.getRequestHeaders().getFirst("traceparent"));
             byte[] body = "pong".getBytes(java.nio.charset.StandardCharsets.UTF_8);

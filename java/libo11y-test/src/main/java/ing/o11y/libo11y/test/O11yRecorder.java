@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Hermetic in-memory test recorder for traces, metrics (including exemplars), logs, and console JSON.
@@ -36,6 +37,14 @@ import java.util.function.Consumer;
 public final class O11yRecorder implements AutoCloseable {
     private static final Duration FLUSH_TIMEOUT = Duration.ofSeconds(2);
 
+    /**
+     * One exemplar a metric data point carried.
+     *
+     * @param metricName the metric's name
+     * @param traceId the exemplar's trace ID in hex, or empty when it has no valid span context
+     * @param spanId the exemplar's span ID in hex, or empty when it has no valid span context
+     * @param value the measurement the exemplar sampled
+     */
     public record RecordedExemplar(String metricName, String traceId, String spanId, double value) {}
 
     private final InMemorySpanExporter spanExporter;
@@ -61,11 +70,26 @@ public final class O11yRecorder implements AutoCloseable {
         this.telemetry = telemetry;
     }
 
+    /**
+     * Starts a recorder with the default test options: service {@code test-service} in the
+     * {@code test} environment, hermetic, no runtime metrics, and in-memory exporters on every
+     * signal.
+     *
+     * @return the recorder; close it after the test
+     */
     public static O11yRecorder start() {
         return start(b -> {});
     }
 
-    public static O11yRecorder start(Consumer<O11yOptions.Builder> customizer) {
+    /**
+     * Starts a recorder with the default test options changed by {@code customizer}, which runs
+     * after the defaults are set and before the handle is built.
+     *
+     * @param customizer changes the options, or {@code null} for none
+     * @return the recorder; close it after the test
+     * @throws ing.o11y.libo11y.O11yException when the customized options are invalid
+     */
+    public static O11yRecorder start(@Nullable Consumer<O11yOptions.Builder> customizer) {
         InMemorySpanExporter spanExporter = InMemorySpanExporter.create();
         InMemoryMetricReader metricReader = InMemoryMetricReader.create();
         InMemoryLogRecordExporter logExporter = InMemoryLogRecordExporter.create();
@@ -90,7 +114,19 @@ public final class O11yRecorder implements AutoCloseable {
         return new O11yRecorder(spanExporter, metricReader, logExporter, consoleBuffer, entries, telemetry);
     }
 
-    /** Creates an O11yRecorder wrapping pre-created in-memory exporters (useful for Spring Boot test configs). */
+    /**
+     * Wraps in-memory exporters that already feed {@code telemetry}, as a Spring Boot test
+     * configuration wires them. The recorder reads what they collect and closes {@code telemetry}
+     * when it closes.
+     *
+     * @param spanExporter the exporter the handle's spans reach
+     * @param metricReader the reader the handle's meter provider registers
+     * @param logExporter the exporter the handle's log records reach
+     * @param consoleBuffer the stream the handle's console leg writes to
+     * @param entries the list an extra log sink of the handle appends to
+     * @param telemetry the handle
+     * @return the recorder
+     */
     public static O11yRecorder attach(
             InMemorySpanExporter spanExporter,
             InMemoryMetricReader metricReader,
@@ -101,18 +137,38 @@ public final class O11yRecorder implements AutoCloseable {
         return new O11yRecorder(spanExporter, metricReader, logExporter, consoleBuffer, entries, telemetry);
     }
 
+    /**
+     * Returns the handle under test.
+     *
+     * @return the handle
+     */
     public Telemetry telemetry() {
         return telemetry;
     }
 
+    /**
+     * Returns the in-memory exporter finished spans reach.
+     *
+     * @return the span exporter
+     */
     public InMemorySpanExporter spanExporter() {
         return spanExporter;
     }
 
+    /**
+     * Returns the in-memory metric reader.
+     *
+     * @return the metric reader
+     */
     public InMemoryMetricReader metricReader() {
         return metricReader;
     }
 
+    /**
+     * Returns the in-memory exporter emitted log records reach.
+     *
+     * @return the log record exporter
+     */
     public InMemoryLogRecordExporter logExporter() {
         return logExporter;
     }
@@ -121,19 +177,55 @@ public final class O11yRecorder implements AutoCloseable {
      * Flushes the trace and log pipelines, so spans and log records buffered by a batch processor
      * reach their exporters. Metrics are not flushed: the recorder reads them by collecting its
      * in-memory reader, and flushing that reader would run a collection that discards the
-     * exemplars recorded since the last one.
+     * exemplars recorded since the last one. It waits up to two seconds and does not report a
+     * failed or timed-out flush. {@link #assertConforms()} reports one.
      */
     public void forceFlush() {
-        CompletableResultCode.ofAll(List.of(
+        flushTracesAndLogs();
+    }
+
+    /**
+     * Flushes the trace and log pipelines and waits up to {@link #FLUSH_TIMEOUT}.
+     *
+     * @return the combined result, not done when the wait timed out
+     */
+    private CompletableResultCode flushTracesAndLogs() {
+        return CompletableResultCode.ofAll(List.of(
                         telemetry.sdkTracerProvider().forceFlush(),
                         telemetry.sdkLoggerProvider().forceFlush()))
                 .join(FLUSH_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * Flushes as {@link #forceFlush()} does and adds a problem when the flush failed or timed out,
+     * because the checks after it would then miss whatever stayed buffered.
+     */
+    private void flushForChecks(List<String> problems) {
+        CompletableResultCode flushed = flushTracesAndLogs();
+        if (!flushed.isDone()) {
+            problems.add("flushing the trace and log pipelines before the checks timed out after "
+                    + FLUSH_TIMEOUT.toMillis() + " ms, so buffered spans and log records may be missing");
+        } else if (!flushed.isSuccess()) {
+            problems.add("flushing the trace and log pipelines before the checks failed,"
+                    + " so buffered spans and log records may be missing");
+        }
+    }
+
+    /**
+     * Returns the spans finished so far, after the sensitivity policy.
+     *
+     * @return an unmodifiable copy
+     */
     public List<SpanData> spans() {
         return List.copyOf(spanExporter.getFinishedSpanItems());
     }
 
+    /**
+     * Collects the metrics now. Collection resets delta data, and the exemplars it returns are
+     * kept for {@link #exemplars()}.
+     *
+     * @return an unmodifiable list of the collected metrics
+     */
     public List<MetricData> metrics() {
         Collection<MetricData> collected = metricReader.collectAllMetrics();
         List<MetricData> list = List.copyOf(collected);
@@ -162,14 +254,29 @@ public final class O11yRecorder implements AutoCloseable {
         }
     }
 
+    /**
+     * Returns the OTLP log records emitted so far, after the sensitivity policy.
+     *
+     * @return an unmodifiable copy
+     */
     public List<LogRecordData> logs() {
         return List.copyOf(logExporter.getFinishedLogRecordItems());
     }
 
+    /**
+     * Returns the structured log entries the extra sink received so far.
+     *
+     * @return an unmodifiable copy
+     */
     public List<StructuredLogger.LogEntry> entries() {
         return List.copyOf(entries);
     }
 
+    /**
+     * Returns the console JSON lines written so far, without their newlines.
+     *
+     * @return the non-empty lines, unmodifiable
+     */
     public List<String> consoleLines() {
         String raw = consoleBuffer.toString(StandardCharsets.UTF_8);
         if (raw.isEmpty()) {
@@ -178,11 +285,21 @@ public final class O11yRecorder implements AutoCloseable {
         return Arrays.stream(raw.split("\n")).filter(s -> !s.isEmpty()).toList();
     }
 
+    /**
+     * Collects the metrics, as {@link #metrics()} does, and returns every exemplar collected since
+     * the last {@link #reset()}.
+     *
+     * @return an unmodifiable copy
+     */
     public List<RecordedExemplar> exemplars() {
         metrics();
         return List.copyOf(accumulatedExemplars);
     }
 
+    /**
+     * Forgets everything recorded so far: spans, log records, entries, exemplars and console
+     * lines, and drains the metric reader.
+     */
     public void reset() {
         spanExporter.reset();
         logExporter.reset();
@@ -198,7 +315,9 @@ public final class O11yRecorder implements AutoCloseable {
      * Go's {@code o11ytest.AssertConforms} in the same order:
      * <ol>
      *   <li>the resource carries the schema URL and every required tier-0 attribute;</li>
-     *   <li>after a flush, so buffered telemetry is counted, the {@code o11y.schema.violations}
+     *   <li>the trace and log flush that runs before the remaining checks, so buffered telemetry
+     *       is counted, completed within its timeout and succeeded;</li>
+     *   <li>after that flush, the {@code o11y.schema.violations}
      *       self-metric shows no secret-classified attribute the code under test tried to put on a
      *       span, log record or the resource (the pipeline removed it, but secrets must never be
      *       emitted), and no identity rule that {@code strictIdentity(false)} let startup skip;</li>
@@ -217,7 +336,7 @@ public final class O11yRecorder implements AutoCloseable {
     public void assertConforms() {
         List<String> problems = new ArrayList<>();
         ConformanceChecks.checkResource(telemetry.resource(), problems);
-        forceFlush();
+        flushForChecks(problems);
         List<MetricData> collected = metrics();
         ConformanceChecks.checkViolations(collected, problems);
         ConformanceChecks.checkLogs(telemetry.policy(), logs(), entries(), problems);
@@ -228,7 +347,13 @@ public final class O11yRecorder implements AutoCloseable {
         }
     }
 
-    /** Asserts that at least one span AND one log record share the given trace ID. */
+    /**
+     * Asserts that a span, an OTLP log record and a structured log entry all carry {@code
+     * traceId}.
+     *
+     * @param traceId the trace ID in hex
+     * @throws AssertionError when {@code traceId} is empty or one of the three is missing
+     */
     public void assertCorrelated(String traceId) {
         if (traceId == null || traceId.isEmpty()) {
             throw new AssertionError("traceId must not be empty");
@@ -237,7 +362,8 @@ public final class O11yRecorder implements AutoCloseable {
         if (!hasSpan) {
             throw new AssertionError("no span found with traceId=" + traceId);
         }
-        boolean hasLog = logs().stream().anyMatch(l -> traceId.equals(l.getSpanContext().getTraceId()));
+        boolean hasLog =
+                logs().stream().anyMatch(l -> traceId.equals(l.getSpanContext().getTraceId()));
         if (!hasLog) {
             throw new AssertionError("no OTLP log record found with traceId=" + traceId);
         }
@@ -247,16 +373,23 @@ public final class O11yRecorder implements AutoCloseable {
         }
     }
 
-    /** Asserts the full 3-signal reconciliation triangle (span + log + metric exemplar) for {@code traceId}. */
+    /**
+     * Asserts the three-signal triangle for {@code traceId}: what {@link #assertCorrelated} checks,
+     * and a metric exemplar with the same trace ID.
+     *
+     * @param traceId the trace ID in hex
+     * @throws AssertionError when any of the four is missing
+     */
     public void assertTriangle(String traceId) {
         assertCorrelated(traceId);
         boolean hasExemplar = exemplars().stream().anyMatch(ex -> traceId.equals(ex.traceId()));
         if (!hasExemplar) {
-            throw new AssertionError("no metric exemplar found with traceId=" + traceId
-                    + " (recorded exemplars: " + exemplars() + ")");
+            throw new AssertionError(
+                    "no metric exemplar found with traceId=" + traceId + " (recorded exemplars: " + exemplars() + ")");
         }
     }
 
+    /** Closes the handle under test, as {@link Telemetry#close()} does. */
     @Override
     public void close() {
         telemetry.close();

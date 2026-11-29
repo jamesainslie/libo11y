@@ -46,7 +46,8 @@ class TypedSpecApiTest {
                 Object k = f.get(null);
                 String name = k instanceof Spec.Key<?> key
                         ? key.getKey()
-                        : assertInstanceOf(Spec.TemplateKey.class, k, f.getName()).getKey();
+                        : assertInstanceOf(Spec.TemplateKey.class, k, f.getName())
+                                .getKey();
                 assertNull(keys.put(name, k), () -> "two constants for " + name);
             }
         }
@@ -65,7 +66,9 @@ class TypedSpecApiTest {
     @Test
     void everyEnumLookupRoundTripsItsWireValues() throws ReflectiveOperationException {
         List<Class<?>> enums = closedEnums();
-        long enumKeys = SpecTables.ATTRIBUTE_TYPES.values().stream().filter("enum"::equals).count();
+        long enumKeys = SpecTables.ATTRIBUTE_TYPES.values().stream()
+                .filter("enum"::equals)
+                .count();
         assertEquals(enumKeys, enums.size(), "one Java enum per closed registry value set");
         for (Class<?> type : enums) {
             Set<String> wire = new HashSet<>();
@@ -74,13 +77,17 @@ class TypedSpecApiTest {
                 assertTrue(wire.add(value), () -> type.getSimpleName() + " repeats " + value);
                 assertEquals(value, constant.toString(), "toString emits the wire value");
                 assertEquals(Optional.of(constant), invokeStatic(type, "fromValue", value));
-                assertEquals(Boolean.TRUE, invokeStatic(type, "isValid", value));
+                assertEquals(true, invokeStatic(type, "isValid", value));
             }
             assertEquals(wire, type.getField("WIRE_VALUES").get(null), type.getSimpleName());
             for (String unknown : new String[] {null, "", "not-a-registered-value", "SUCCESS"}) {
-                assertEquals(Optional.empty(), invokeStatic(type, "fromValue", unknown),
+                assertEquals(
+                        Optional.empty(),
+                        invokeStatic(type, "fromValue", unknown),
                         () -> type.getSimpleName() + ".fromValue(" + unknown + ")");
-                assertEquals(Boolean.FALSE, invokeStatic(type, "isValid", unknown),
+                assertEquals(
+                        false,
+                        invokeStatic(type, "isValid", unknown),
                         () -> type.getSimpleName() + ".isValid(" + unknown + ")");
             }
         }

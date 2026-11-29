@@ -140,6 +140,15 @@ func TestSummarize(t *testing.T) {
 		{`SELECT * FROM [users] WHERE id = ?`, "SELECT", "users", sqltext.DialectSQLite},
 		{`SELECT * FROM [main].[user items] WHERE id = ?`, "SELECT", "main.user items", sqltext.DialectSQLite},
 		{`SELECT * FROM [users] [u], [orders] [o]`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users AS u INDEXED BY users_id, orders AS o`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users u INDEXED BY [users_id], orders o`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users INDEXED BY users_id, orders`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users INDEXED BY ?, orders`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users AS u NOT INDEXED, orders AS o`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users NOT INDEXED, orders`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users AS u INDEXED BY users_id WHERE u.id = ?`, "SELECT", "users", sqltext.DialectSQLite},
+		{`SELECT * FROM users NOT INDEXED WHERE id = ?`, "SELECT", "users", sqltext.DialectSQLite},
+		{`SELECT * FROM users indexed WHERE indexed.id = ?`, "SELECT", "users", sqltext.DialectSQLite},
 		{`SELECT arr[(SELECT id FROM u)] FROM t`, "SELECT", "", sqltext.DialectStandard},
 		{`SELECT * FROM generate_series(?, ?)`, "SELECT", "", sqltext.DialectStandard},
 		{`SELECT * FROM jobs FOR UPDATE NOWAIT`, "SELECT", "jobs", sqltext.DialectStandard},
@@ -150,11 +159,36 @@ func TestSummarize(t *testing.T) {
 		{``, "", "", sqltext.DialectStandard},
 		{`hello world`, "", "", sqltext.DialectStandard},
 		{`SELECT * FROM ` + strings.Repeat("t", 200), "SELECT", "", sqltext.DialectStandard},
+		{`SELECT * FROM users AS ? INDEXED BY users_id, orders AS o`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users ? INDEXED BY users_id, orders ?`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users ?, orders ?`, "SELECT", "", sqltext.DialectSQLite},
+		{`SELECT * FROM users AS ? WHERE id = ?`, "SELECT", "users", sqltext.DialectSQLite},
 	}
 	for _, tc := range cases {
 		op, coll := sqltext.Summarize(tc.in, tc.dialect)
 		if op != tc.op || coll != tc.coll {
 			t.Errorf("Summarize(%q, %d) = (%q, %q), want (%q, %q)", tc.in, tc.dialect, op, coll, tc.op, tc.coll)
+		}
+	}
+}
+
+// Under DialectSQLite, Sanitize turns double-quoted aliases and index names
+// into ?. Summarize must still recognize the table-list comma after them and
+// omit db.collection.name.
+func TestSQLiteSanitizedQuotedAliasWithIndexHint(t *testing.T) {
+	queries := []string{
+		`SELECT * FROM users AS "u" INDEXED BY users_id, orders AS o`,
+		`SELECT * FROM users "u" INDEXED BY "users_id", orders "o"`,
+		`SELECT * FROM users "u", orders "o"`,
+	}
+	for _, q := range queries {
+		sanitized, ok := sqltext.Sanitize(q, sqltext.DialectSQLite)
+		if !ok {
+			t.Fatalf("Sanitize(%q) failed", q)
+		}
+		op, coll := sqltext.Summarize(sanitized, sqltext.DialectSQLite)
+		if op != "SELECT" || coll != "" {
+			t.Errorf("Summarize(Sanitize(%q)) = (%q, %q) (sanitized=%q), want (SELECT, \"\")", q, op, coll, sanitized)
 		}
 	}
 }

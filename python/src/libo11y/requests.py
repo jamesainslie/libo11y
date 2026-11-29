@@ -14,7 +14,6 @@ from urllib.parse import urlsplit
 
 import requests
 import requests.adapters
-from opentelemetry import trace
 
 from libo11y._internal.http_common import (
     ClientExchange,
@@ -23,6 +22,7 @@ from libo11y._internal.http_common import (
     origin_of,
     sanitize_url_full,
     should_propagate,
+    strip_headers,
 )
 
 if TYPE_CHECKING:
@@ -38,43 +38,42 @@ _MAX_PENDING_REDIRECTS: Final[int] = 1024
 # urllib3 reports the response's HTTP version as an int.
 _HTTP_VERSIONS: Final[Mapping[int, str]] = {9: "0.9", 10: "1.0", 11: "1.1", 20: "2", 30: "3"}
 
-type _Carried = tuple[tuple[str, str], ...]
-
 
 class _PendingRedirects:
-    """Remembers the trace context sent on hops answered with a redirect.
+    """Remembers the first hop's origin across redirect hops independently of headers.
 
-    requests follows a redirect by copying the previous hop's headers onto a
-    new PreparedRequest and sending it through the adapter again, with nothing
-    else to tie the two together. The propagated headers this adapter injected
-    identify the follow-up hop, so a redirect to another origin can be sent
-    without them.
+    ``requests.Session.resolve_redirects`` creates each follow-up hop with
+    ``req.copy()``, which preserves the exact ``req.hooks`` dict object across
+    every hop in the chain even after all trace headers are stripped. Keeping a
+    bounded strong reference to ``hooks`` prevents ``id(hooks)`` reuse while an
+    entry is live.
     """
 
     __slots__ = ("_lock", "_origins")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._origins: OrderedDict[_Carried, Origin] = OrderedDict()
+        self._origins: OrderedDict[int, tuple[object, Origin]] = OrderedDict()
 
-    def remember(self, carried: _Carried, first_origin: Origin) -> None:
-        if not carried:
+    def remember(self, hooks: object, first_origin: Origin) -> None:
+        if hooks is None:
             return
+        key = id(hooks)
         with self._lock:
-            self._origins[carried] = first_origin
+            self._origins[key] = (hooks, first_origin)
+            self._origins.move_to_end(key)
             while len(self._origins) > _MAX_PENDING_REDIRECTS:
                 self._origins.popitem(last=False)
 
-    def take(self, carried: _Carried) -> Origin | None:
-        if not carried:
+    def take(self, hooks: object) -> Origin | None:
+        if hooks is None:
             return None
+        key = id(hooks)
         with self._lock:
-            return self._origins.pop(carried, None)
-
-
-def _carried(fields: Sequence[str], request: requests.PreparedRequest) -> _Carried:
-    headers = request.headers
-    return tuple((name, value) for name in fields if (value := headers.get(name)) is not None)
+            entry = self._origins.pop(key, None)
+            if entry is not None and entry[0] is hooks:
+                return entry[1]
+            return None
 
 
 def _protocol_version(response: requests.Response) -> str | None:
@@ -122,15 +121,25 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
         proxies: Mapping[str, str] | None = None,
     ) -> requests.Response:
-        if self._filter is not None and not self._filter(request):
-            return super().send(
-                request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies
-            )
-
         instruments = self._instruments.resolve()
-        fields = sorted(instruments.propagator.fields)
         raw_url = request.url or ""
         parsed = urlsplit(raw_url)
+        origin = origin_of(parsed.scheme, parsed.hostname or "", parsed.port)
+        first_origin = self._pending_redirects.take(request.hooks)
+        redirected = first_origin is not None
+        chain_origin = first_origin if first_origin is not None else origin
+
+        if redirected and first_origin != origin:
+            strip_headers(instruments.propagator, request.headers)
+
+        if self._filter is not None and not self._filter(request):
+            response = super().send(
+                request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies
+            )
+            if response.is_redirect:
+                self._pending_redirects.remember(request.hooks, chain_origin)
+            return response
+
         exchange = ClientExchange(
             instruments,
             method_raw=request.method or "",
@@ -139,9 +148,6 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             port=parsed.port,
             peer_service=self._peer_service,
         )
-        origin = origin_of(parsed.scheme, parsed.hostname or "", parsed.port)
-        first_origin = self._pending_redirects.take(_carried(fields, request))
-        redirected = first_origin is not None
         if (not redirected or first_origin == origin) and should_propagate(
             self._propagate_fn, raw_url
         ):
@@ -149,23 +155,17 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         elif redirected:
             exchange.strip(request.headers)
 
-        with trace.use_span(exchange.span, record_exception=False, set_status_on_exception=False):
-            try:
-                response = super().send(
-                    request,
-                    stream=stream,
-                    timeout=timeout,
-                    verify=verify,
-                    cert=cert,
-                    proxies=proxies,
-                )
-            except Exception as exc:
-                exchange.finish(error=exc)
-                raise
+        with exchange.observe():
+            response = super().send(
+                request,
+                stream=stream,
+                timeout=timeout,
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+            )
             if response.is_redirect:
-                self._pending_redirects.remember(
-                    _carried(fields, request), first_origin if first_origin is not None else origin
-                )
+                self._pending_redirects.remember(request.hooks, chain_origin)
             exchange.finish(
                 status_code=response.status_code, protocol_version=_protocol_version(response)
             )

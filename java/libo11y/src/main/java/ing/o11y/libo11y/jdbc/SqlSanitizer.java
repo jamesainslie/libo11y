@@ -6,6 +6,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Prepares SQL text for telemetry. {@link #sanitize(String, String)} removes every literal and
@@ -18,11 +19,17 @@ import java.util.Set;
  * {@link #sanitize(String, String)} returns {@code null}: such a statement gets no {@code
  * db.query.text} at all.
  *
- * <p>Server settings the lexer cannot see can change what counts as a literal, and under them part
- * of a value can be kept: PostgreSQL with {@code standard_conforming_strings} off and MySQL with
- * {@code NO_BACKSLASH_ESCAPES} read a backslash in {@code '...'} the other way, MySQL with {@code
- * ANSI_QUOTES} reads {@code "..."} as an identifier, and a MySQL connection in a multibyte character
- * set such as GBK can read a backslash byte as half of a character.
+ * <p>Some constructs have literal or comment boundaries that depend on server settings or version
+ * the lexer cannot see. On them the sanitizer fails closed and {@link #sanitize(String, String)}
+ * returns {@code null}, so the statement gets no {@code db.query.text}: an odd run of backslashes
+ * before a closing quote in a plain PostgreSQL {@code '...'} string (read the other way with {@code
+ * standard_conforming_strings} off) or in a MySQL {@code '...'} or {@code "..."} string (read the
+ * other way under {@code NO_BACKSLASH_ESCAPES} and {@code ANSI_QUOTES}), and a MySQL {@code /*!
+ * ... *}{@code /} or MariaDB {@code /*M! ... *}{@code /} versioned comment, whose body a server may
+ * run as SQL or skip as a comment. Settings that do not move a boundary the lexer checks can still
+ * keep part of a value: MySQL with {@code ANSI_QUOTES} reads {@code "..."} as an identifier, and a
+ * MySQL connection in a multibyte character set such as GBK can read a backslash byte as half of a
+ * character.
  */
 public final class SqlSanitizer {
 
@@ -38,9 +45,10 @@ public final class SqlSanitizer {
          */
         STANDARD,
         /**
-         * MySQL and MariaDB: {@code "..."} quotes a string, a backslash escapes the next character
-         * in a string, {@code #} and {@code --} followed by whitespace start a comment, the body of
-         * a {@code /*! ... *}{@code /} comment is lexed as SQL, and block comments do not nest.
+         * MySQL and MariaDB: {@code "..."} quotes a string, {@code #} and {@code --} followed by
+         * whitespace start a comment, and block comments do not nest. A backslash-escaped quote and
+         * a {@code /*! ... *}{@code /} or {@code /*M! ... *}{@code /} versioned comment fail closed,
+         * because their meaning depends on server mode and version.
          */
         MYSQL,
         /**
@@ -57,6 +65,13 @@ public final class SqlSanitizer {
         static final Summary EMPTY = new Summary("", "");
     }
 
+    /**
+     * Sanitized statement text, and whether it is unambiguous. When {@code safe} is false the text
+     * ends at the construct whose boundaries depend on server settings or version, and must not be
+     * recorded as {@code db.query.text}; it can still be summarized.
+     */
+    record Sanitized(String text, boolean safe) {}
+
     /** Bounds a collection name in UTF-8 bytes, so a pathological statement cannot mint an oversized value. */
     private static final int MAX_COLLECTION_BYTES = 128;
 
@@ -65,9 +80,31 @@ public final class SqlSanitizer {
      * arbitrary text never becomes an attribute value.
      */
     private static final Set<String> OPERATIONS = Set.of(
-            "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "UPSERT", "CREATE", "ALTER", "DROP",
-            "TRUNCATE", "CALL", "EXEC", "EXECUTE", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE",
-            "PRAGMA", "VACUUM", "ANALYZE", "EXPLAIN", "SHOW", "SET");
+            "SELECT",
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "MERGE",
+            "REPLACE",
+            "UPSERT",
+            "CREATE",
+            "ALTER",
+            "DROP",
+            "TRUNCATE",
+            "CALL",
+            "EXEC",
+            "EXECUTE",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT",
+            "RELEASE",
+            "PRAGMA",
+            "VACUUM",
+            "ANALYZE",
+            "EXPLAIN",
+            "SHOW",
+            "SET");
 
     /**
      * The words that put UPDATE inside a clause rather than at the head of an UPDATE statement: FOR
@@ -79,6 +116,37 @@ public final class SqlSanitizer {
     /** The words that can stand between a keyword and the table it names, as in FROM ONLY t. */
     private static final Set<String> TABLE_MODIFIERS = Set.of("ONLY", "LOW_PRIORITY", "IGNORE");
 
+    /** SQL clause keywords that cannot serve as an implicit (un-AS'd) table alias after a table name. */
+    private static final Set<String> CLAUSE_KEYWORDS = Set.of(
+            "WHERE",
+            "JOIN",
+            "INNER",
+            "LEFT",
+            "RIGHT",
+            "FULL",
+            "CROSS",
+            "NATURAL",
+            "OUTER",
+            "ON",
+            "USING",
+            "GROUP",
+            "ORDER",
+            "HAVING",
+            "LIMIT",
+            "OFFSET",
+            "FETCH",
+            "FOR",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "SET",
+            "VALUES",
+            "SELECT",
+            "RETURNING",
+            "WINDOW",
+            "INTO",
+            "FROM");
+
     private SqlSanitizer() {}
 
     /**
@@ -89,7 +157,7 @@ public final class SqlSanitizer {
      * @param dbSystem the {@code db.system.name} value, case-insensitive; may be {@code null}
      * @return whether a lexer known to find every literal exists for the system
      */
-    public static boolean isSupported(String dbSystem) {
+    public static boolean isSupported(@Nullable String dbSystem) {
         return dialectFor(dbSystem) != null;
     }
 
@@ -101,11 +169,12 @@ public final class SqlSanitizer {
      * @param sql the raw statement text; may be {@code null}
      * @return the {@code db.operation.name} value, or the empty string
      */
-    public static String extractOperation(String sql) {
+    public static String extractOperation(@Nullable String sql) {
         if (sql == null) {
             return "";
         }
-        return summarize(sanitizeText(sql, Dialect.STANDARD)).operation();
+        return summarize(sanitizeText(sql, Dialect.STANDARD).text(), Dialect.STANDARD)
+                .operation();
     }
 
     /**
@@ -115,24 +184,29 @@ public final class SqlSanitizer {
      * {@code @p1}, and SQLite's {@code ?1}) are kept. An unterminated literal, comment, or quoted
      * identifier is removed up to the end of the text. The result is never longer than {@code sql}.
      *
-     * @param dbSystem the {@code db.system.name} value, case-insensitive
-     * @param sql the raw statement text
-     * @return the sanitized text, or {@code null} when {@code sql} is {@code null} or the system is not
-     *     {@linkplain #isSupported(String) supported}
+     * <p>It returns {@code null} when {@code sql} holds a construct whose literal or comment boundaries
+     * depend on server settings or version (see the class description), because no text can then be
+     * shown to hold no literal.
+     *
+     * @param dbSystem the {@code db.system.name} value, case-insensitive; may be {@code null}
+     * @param sql the raw statement text; may be {@code null}
+     * @return the sanitized text, or {@code null} when {@code sql} is {@code null}, the system is not
+     *     {@linkplain #isSupported(String) supported}, or the text is ambiguous
      */
-    public static String sanitize(String dbSystem, String sql) {
+    public static @Nullable String sanitize(@Nullable String dbSystem, @Nullable String sql) {
         Dialect dialect = dialectFor(dbSystem);
         if (dialect == null || sql == null) {
             return null;
         }
-        return sanitizeText(sql, dialect);
+        Sanitized sanitized = sanitizeText(sql, dialect);
+        return sanitized.safe() ? sanitized.text() : null;
     }
 
     /**
      * Returns the lexer for a {@code db.system.name} value, or {@code null} when no lexer is known to
      * find every literal the database reads.
      */
-    static Dialect dialectFor(String dbSystem) {
+    static @Nullable Dialect dialectFor(@Nullable String dbSystem) {
         if (dbSystem == null) {
             return null;
         }
@@ -144,25 +218,32 @@ public final class SqlSanitizer {
         };
     }
 
-    /** Sanitizes {@code query} under {@code dialect}; see {@link #sanitize(String, String)}. */
-    static String sanitizeText(String query, Dialect dialect) {
+    /**
+     * Sanitizes {@code query} under {@code dialect}; see {@link #sanitize(String, String)}. On a
+     * construct whose boundaries depend on server settings or version it stops, replaces the rest of
+     * the statement, and reports the result unsafe.
+     */
+    static Sanitized sanitizeText(String query, Dialect dialect) {
         int n = query.length();
         StringBuilder b = new StringBuilder(n);
         boolean mysql = dialect == Dialect.MYSQL;
         boolean sqlite = dialect == Dialect.SQLITE;
         boolean pg = !mysql && !sqlite;
-        boolean inVersioned = false; // inside a MySQL /*! ... */ comment, whose body is SQL
         int i = 0;
         while (i < n) {
             char c = query.charAt(i);
-            if (c == '\'') {
-                i = endOf(skipQuoted(query, i, '\'', mysql), n);
+            if ((c == '\'' && !sqlite) || (c == '"' && mysql)) {
+                int end = skipQuotedChecked(query, i, c);
+                b.append('?');
+                if (end < 0) {
+                    return new Sanitized(b.toString(), false);
+                }
+                i = end;
+            } else if (c == '\'' || (c == '"' && sqlite)) {
+                i = endOf(skipQuoted(query, i, c, false), n);
                 b.append('?');
             } else if (pg && (c == 'E' || c == 'e') && next(query, i) == '\'') {
-                i = endOf(skipQuoted(query, i + 1, '\'', true), n); // E'...' escape string
-                b.append('?');
-            } else if (c == '"' && !pg) {
-                i = endOf(skipQuoted(query, i, '"', mysql), n);
+                i = endOf(skipQuoted(query, i + 1, '\'', true), n); // E'...' always uses backslash escapes
                 b.append('?');
             } else if (c == '"' || (c == '`' && !pg) || (c == '[' && sqlite)) {
                 int end = skipQuotedName(query, i);
@@ -178,18 +259,11 @@ public final class SqlSanitizer {
                 i = skipLine(query, i);
                 b.append(' ');
             } else if (c == '/' && next(query, i) == '*') {
-                int end = mysql ? skipVersionedOpen(query, i) : -1;
-                if (end >= 0) {
-                    inVersioned = true;
-                    i = end;
-                } else {
-                    i = skipBlock(query, i, pg);
+                b.append(' ');
+                if (mysql && isVersionedComment(query, i)) {
+                    return new Sanitized(b.toString(), false);
                 }
-                b.append(' ');
-            } else if (inVersioned && c == '*' && next(query, i) == '/') {
-                inVersioned = false;
-                i += 2;
-                b.append(' ');
+                i = skipBlock(query, i, pg);
             } else if (pg && c == '$') {
                 int end = skipDollarQuoted(query, i);
                 if (end >= 0) {
@@ -227,18 +301,21 @@ public final class SqlSanitizer {
                 i++;
             }
         }
-        return b.toString();
+        return new Sanitized(b.toString(), true);
     }
 
     /**
      * Returns the operation and collection names of a sanitized statement. The operation is the first
      * keyword, upper cased, when it is a known SQL operation, and empty otherwise. The collection is
      * the one table the statement names after FROM, JOIN, INTO, UPDATE, or TABLE, without quotes and
-     * with its schema when qualified. It is empty when the statement names no table, more than one, a
-     * subquery, or a table function, and for SHOW, whose FROM names a database.
+     * with its schema when qualified (including SQLite {@code [bracket]} identifiers under {@link
+     * Dialect#SQLITE}). It is empty when the statement names no table, more than one (including
+     * comma-separated aliased tables), a subquery, or a table function, and for SHOW, whose FROM names
+     * a database.
      */
-    static Summary summarize(String sanitized) {
-        List<String> toks = tokenize(sanitized);
+    static Summary summarize(String sanitized, Dialect dialect) {
+        boolean sqlite = dialect == Dialect.SQLITE;
+        List<String> toks = tokenize(sanitized, sqlite);
         int len = toks.size();
         if (len == 0) {
             return Summary.EMPTY;
@@ -278,31 +355,80 @@ public final class SqlSanitizer {
             if (keyword.equals("TABLE")) {
                 j = skipIfExists(toks, j);
             }
-            if (keyword.equals("UPDATE") && toks.get(j).equalsIgnoreCase("OR")) {
+            if (keyword.equals("UPDATE") && j < len && toks.get(j).equalsIgnoreCase("OR")) {
                 j += 2; // SQLite's UPDATE OR IGNORE t, UPDATE OR REPLACE t
             }
             while (j < len && TABLE_MODIFIERS.contains(toks.get(j).toUpperCase(Locale.ROOT))) {
                 j++;
             }
-            if (j >= len || !isName(toks.get(j))) {
+            if (j >= len || !isName(toks.get(j), sqlite)) {
                 return noCollection; // a subquery or something unrecognized
             }
-            if (j + 1 < len) {
-                String after = toks.get(j + 1);
-                if (after.equals(",") || (after.equals("(") && (keyword.equals("FROM") || keyword.equals("JOIN")))) {
-                    return noCollection; // a list of tables, or a table function
-                }
+            int after = checkTableFollower(keyword, toks, j, sqlite);
+            if (after < 0) {
+                return noCollection; // a list of tables, or a table function
             }
-            String name = unquoteName(toks.get(j));
+            String name = unquoteName(toks.get(j), sqlite);
             if (!collection.isEmpty() && !collection.equals(name)) {
                 return noCollection;
             }
             collection = name;
+            if (after > k) {
+                k = after - 1;
+            }
         }
         if (collection.getBytes(StandardCharsets.UTF_8).length > MAX_COLLECTION_BYTES) {
             return noCollection;
         }
         return new Summary(operation, collection);
+    }
+
+    /**
+     * Inspects the tokens after the table name at {@code toks[j]} for a table-list comma (directly or
+     * after an optional alias and column alias list) or a table-function call. It returns the index
+     * past any skipped alias tokens, so {@link #summarize} stays linear, or -1 when the table belongs
+     * to a multi-table list or is a table function.
+     */
+    private static int checkTableFollower(String keyword, List<String> toks, int j, boolean sqlite) {
+        int len = toks.size();
+        boolean fromOrJoin = keyword.equals("FROM") || keyword.equals("JOIN");
+        int next = j + 1;
+        if (next >= len) {
+            return next;
+        }
+        String tok = toks.get(next);
+        if (tok.equals(",")) {
+            return -1; // a list of tables
+        }
+        if (tok.equals("(") && fromOrJoin) {
+            return -1; // a table function
+        }
+        if (!fromOrJoin && !keyword.equals("UPDATE")) {
+            return next;
+        }
+        if (tok.equalsIgnoreCase("AS")) {
+            if (next + 1 >= len || !isName(toks.get(next + 1), sqlite)) {
+                return next;
+            }
+            next += 2;
+        } else if (isName(tok, sqlite) && !CLAUSE_KEYWORDS.contains(tok.toUpperCase(Locale.ROOT))) {
+            next++;
+        } else {
+            return next;
+        }
+        if (next < len && toks.get(next).equals("(") && fromOrJoin) {
+            // Skip an optional flat column alias list: FROM users u(a, b), orders o
+            int close = next + 1;
+            while (close < len
+                    && !toks.get(close).equals(")")
+                    && !toks.get(close).equals("(")) {
+                close++;
+            }
+            if (close < len && toks.get(close).equals(")")) {
+                next = close + 1;
+            }
+        }
+        return next < len && toks.get(next).equals(",") ? -1 : next;
     }
 
     /** Reports whether {@code keyword}, the upper-cased {@code toks[k]}, is followed by a table name. */
@@ -336,9 +462,12 @@ public final class SqlSanitizer {
         return len;
     }
 
-    /** Removes the quotes around each part of a possibly qualified name and undoubles inner quotes. */
-    private static String unquoteName(String tok) {
-        if (tok.indexOf('"') < 0 && tok.indexOf('`') < 0) {
+    /**
+     * Removes the quotes around each part of a possibly qualified name and undoubles inner quotes.
+     * With {@code sqlite} set, SQLite {@code [bracket]} identifiers are unquoted too.
+     */
+    private static String unquoteName(String tok, boolean sqlite) {
+        if (tok.indexOf('"') < 0 && tok.indexOf('`') < 0 && tok.indexOf('[') < 0) {
             return tok;
         }
         StringBuilder b = new StringBuilder(tok.length());
@@ -346,6 +475,13 @@ public final class SqlSanitizer {
         int i = 0;
         while (i < n) {
             char q = tok.charAt(i);
+            if (q == '[' && sqlite) {
+                int r = skipQuotedName(tok, i);
+                int end = endOf(r, n);
+                b.append(tok, i + 1, r >= 0 ? end - 1 : end);
+                i = end;
+                continue;
+            }
             if (q != '"' && q != '`') {
                 b.append(q);
                 i++;
@@ -361,7 +497,7 @@ public final class SqlSanitizer {
     }
 
     /** Splits sanitized SQL into names (possibly qualified and quoted) and single punctuation characters. */
-    private static List<String> tokenize(String s) {
+    private static List<String> tokenize(String s, boolean sqlite) {
         List<String> toks = new ArrayList<>();
         int n = s.length();
         int i = 0;
@@ -369,8 +505,8 @@ public final class SqlSanitizer {
             char c = s.charAt(i);
             if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
                 i++;
-            } else if (isNameStart(c)) {
-                int end = skipName(s, i);
+            } else if (isNameStart(c, sqlite)) {
+                int end = skipName(s, i, sqlite);
                 toks.add(s.substring(i, end));
                 i = end;
             } else {
@@ -381,17 +517,20 @@ public final class SqlSanitizer {
         return toks;
     }
 
-    /** Returns the end of a possibly qualified, possibly quoted name that starts at {@code s[i]}. */
-    private static int skipName(String s, int i) {
+    /**
+     * Returns the end of a possibly qualified, possibly quoted name that starts at {@code s[i]}, such
+     * as {@code users}, {@code "Users"}, {@code public."Users"}, or SQLite's {@code [users]}.
+     */
+    private static int skipName(String s, int i, boolean sqlite) {
         int n = s.length();
         while (true) {
             char c = s.charAt(i);
-            if (c == '"' || c == '`') {
-                i = endOf(skipQuoted(s, i, c, false), n);
+            if (c == '"' || c == '`' || (sqlite && c == '[')) {
+                i = endOf(skipQuotedName(s, i), n);
             } else {
                 i = skipIdent(s, i);
             }
-            if (i + 1 < n && s.charAt(i) == '.' && isNameStart(s.charAt(i + 1))) {
+            if (i + 1 < n && s.charAt(i) == '.' && isNameStart(s.charAt(i + 1), sqlite)) {
                 i++;
                 continue;
             }
@@ -399,12 +538,12 @@ public final class SqlSanitizer {
         }
     }
 
-    private static boolean isName(String tok) {
-        return !tok.isEmpty() && isNameStart(tok.charAt(0));
+    private static boolean isName(String tok, boolean sqlite) {
+        return !tok.isEmpty() && isNameStart(tok.charAt(0), sqlite);
     }
 
-    private static boolean isNameStart(char c) {
-        return isIdentStart(c) || c == '"' || c == '`';
+    private static boolean isNameStart(char c, boolean sqlite) {
+        return isIdentStart(c) || c == '"' || c == '`' || (sqlite && c == '[');
     }
 
     private static boolean isIdentStart(char c) {
@@ -452,6 +591,37 @@ public final class SqlSanitizer {
             i++;
         }
         return i;
+    }
+
+    /**
+     * Returns the index just past the string quoted by {@code quote} that starts at {@code s[i]}, the
+     * end of {@code s} when it is unterminated, or -1 when it is ambiguous. Server configuration
+     * (PostgreSQL {@code standard_conforming_strings=off}, MySQL {@code NO_BACKSLASH_ESCAPES} or
+     * {@code ANSI_QUOTES}) decides whether a backslash escapes the closing quote, so when an odd run of
+     * backslashes immediately precedes a quote the two modes disagree on whether the string ended.
+     */
+    private static int skipQuotedChecked(String s, int i, char quote) {
+        int n = s.length();
+        int slashes = 0;
+        for (int j = i + 1; j < n; j++) {
+            char c = s.charAt(j);
+            if (c == '\\') {
+                slashes++;
+            } else if (c == quote) {
+                if (slashes % 2 == 1) {
+                    return -1;
+                }
+                if (j + 1 < n && s.charAt(j + 1) == quote) {
+                    j++;
+                    slashes = 0;
+                    continue;
+                }
+                return j + 1;
+            } else {
+                slashes = 0;
+            }
+        }
+        return n;
     }
 
     /**
@@ -533,20 +703,14 @@ public final class SqlSanitizer {
         return n;
     }
 
-    /**
-     * Returns the index past a MySQL {@code /*!NNNNN} or MariaDB {@code /*M!NNNNNN} versioned
-     * comment opener and its version digits, or -1 when {@code s[i]} opens no such comment.
-     */
-    private static int skipVersionedOpen(String s, int i) {
+    /** Reports whether {@code s[i]} opens a MySQL {@code /*!} or a MariaDB {@code /*M!} versioned comment. */
+    private static boolean isVersionedComment(String s, int i) {
         int n = s.length();
         int j = i + 2;
         if (j < n && s.charAt(j) == 'M') {
             j++;
         }
-        if (j >= n || s.charAt(j) != '!') {
-            return -1;
-        }
-        return skipDigits(s, j + 1);
+        return j < n && s.charAt(j) == '!';
     }
 
     /**
@@ -617,12 +781,10 @@ public final class SqlSanitizer {
             char c = s.charAt(i);
             if (!hex && (c == 'e' || c == 'E') && next(s, i) == '\'') {
                 return i;
-            } else if (isIdentPart(c) || c == '.') {
-                continue;
-            } else if ((c == '+' || c == '-') && (s.charAt(i - 1) == 'e' || s.charAt(i - 1) == 'E')
-                    && isDigit(next(s, i))) {
-                continue;
-            } else {
+            }
+            boolean exponentSign =
+                    (c == '+' || c == '-') && (s.charAt(i - 1) == 'e' || s.charAt(i - 1) == 'E') && isDigit(next(s, i));
+            if (!isIdentPart(c) && c != '.' && !exponentSign) {
                 return i;
             }
         }

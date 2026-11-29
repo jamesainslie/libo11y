@@ -232,6 +232,21 @@ def _add_exception_attributes(
     attrs.setdefault(_EXCEPTION_STACKTRACE, "".join(traceback.format_exception(exc_type, exc, tb)))
 
 
+def _clone_attr_value(value: Any) -> Any:
+    """Deep-clone mutable containers so one log sink cannot mutate another sink's record."""
+    if isinstance(value, dict):
+        return {k: _clone_attr_value(v) for k, v in cast(dict[Any, Any], value).items()}
+    if isinstance(value, list):
+        return [_clone_attr_value(item) for item in cast(list[Any], value)]
+    if isinstance(value, tuple):
+        return tuple(_clone_attr_value(item) for item in cast(tuple[Any, ...], value))
+    if isinstance(value, set):
+        return {_clone_attr_value(item) for item in cast(set[Any], value)}
+    if isinstance(value, bytearray):
+        return bytearray(value)
+    return value
+
+
 def _sink_record(
     record: logging.LogRecord,
     attrs: Mapping[str, Any],
@@ -242,8 +257,9 @@ def _sink_record(
 
     It keeps the standard fields of the application's record and carries only
     the classified attributes, prefixed with the correlation ids inside a
-    valid span as Go's fanout.Correlate does. The application's record is
-    never mutated.
+    valid span as Go's fanout.Correlate does. Nested mutable containers are
+    cloned per sink so mutations in one handler never leak to another. The
+    application's record is never mutated.
     """
     fields: dict[str, Any] = {k: v for k, v in record.__dict__.items() if k in _STANDARD_LOG_ATTRS}
     if trace_id is not None and span_id is not None:
@@ -251,7 +267,7 @@ def _sink_record(
         fields[SPAN_ID_KEY] = span_id
     for k, v in attrs.items():
         if k not in _STANDARD_LOG_ATTRS:
-            fields.setdefault(k, v)
+            fields.setdefault(k, _clone_attr_value(v))
     return logging.makeLogRecord(fields)
 
 

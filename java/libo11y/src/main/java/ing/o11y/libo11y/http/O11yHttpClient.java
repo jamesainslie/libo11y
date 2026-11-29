@@ -25,6 +25,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Predicate;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Instrumented wrapper over {@link java.net.http.HttpClient} injecting W3C trace/baggage headers,
@@ -33,7 +34,9 @@ import java.util.function.Predicate;
  * <p>Each request gets a {@code CLIENT} span named after its method ({@code HTTP} for a method
  * outside the semantic-convention set, which is recorded as {@code _OTHER} with the raw value in
  * {@code http.request.method_original} on the span). A 4xx or 5xx response marks the span ERROR
- * and sets {@code error.type} to the status code; a failure sets it to the exception class.
+ * and sets {@code error.type} to the status code; a failure sets it to the exception class and
+ * marks the span ERROR with no description. The exception's message is never recorded, because it
+ * can quote the URL or other request values.
  */
 public final class O11yHttpClient {
     private static final AttributeKey<String> HTTP_METHOD = AttributeKey.stringKey("http.request.method");
@@ -51,29 +54,37 @@ public final class O11yHttpClient {
     private final Tracer tracer;
     private final DoubleHistogram duration;
     private final Predicate<URI> propagatePredicate;
-    private final String peerService;
+    private final @Nullable String peerService;
 
-    /** Instruments {@code delegate} (a new default client when {@code null}), propagating to every destination. */
-    public O11yHttpClient(HttpClient delegate, Telemetry telemetry) {
+    /**
+     * Instruments {@code delegate}, propagating trace context and baggage to every destination.
+     *
+     * @param delegate the client that sends the requests, or {@code null} for a new default client
+     * @param telemetry the handle whose tracer, meter and propagators to use
+     */
+    public O11yHttpClient(@Nullable HttpClient delegate, Telemetry telemetry) {
         this(delegate, telemetry, uri -> true, null);
     }
 
     /**
-     * Instruments {@code delegate} (a new default client when {@code null}).
+     * Instruments {@code delegate}.
      *
+     * @param delegate the client that sends the requests, or {@code null} for a new default client
+     * @param telemetry the handle whose tracer, meter and propagators to use
      * @param propagatePredicate decides per destination whether trace and baggage headers are
      *     injected; {@code null} propagates everywhere
      * @param peerService the {@code peer.service} span attribute, or {@code null} for none
      */
     public O11yHttpClient(
-            HttpClient delegate,
+            @Nullable HttpClient delegate,
             Telemetry telemetry,
-            Predicate<URI> propagatePredicate,
-            String peerService) {
+            @Nullable Predicate<URI> propagatePredicate,
+            @Nullable String peerService) {
         this.delegate = delegate == null ? HttpClient.newHttpClient() : delegate;
         this.telemetry = telemetry;
         this.tracer = telemetry.tracer("libo11y.http.client");
-        this.duration = telemetry.meter("libo11y.http.client")
+        this.duration = telemetry
+                .meter("libo11y.http.client")
                 .histogramBuilder("http.client.request.duration")
                 .setDescription("Duration of HTTP client requests.")
                 .setUnit("s")
@@ -83,7 +94,17 @@ public final class O11yHttpClient {
         this.peerService = peerService;
     }
 
-    /** Sends {@code request} like {@link HttpClient#send}, inside a {@code CLIENT} span. */
+    /**
+     * Sends {@code request} like {@link HttpClient#send}, inside a {@code CLIENT} span, and
+     * records its duration.
+     *
+     * @param <T> the response body type
+     * @param request the request; credentials in its URL are stripped from the span
+     * @param handler the response body handler
+     * @return the response
+     * @throws IOException when sending or receiving fails
+     * @throws InterruptedException when the calling thread is interrupted while waiting
+     */
     public <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> handler)
             throws IOException, InterruptedException {
         Call call = start(request);
@@ -100,10 +121,16 @@ public final class O11yHttpClient {
     /**
      * Sends {@code request} like {@link HttpClient#sendAsync(HttpRequest, HttpResponse.BodyHandler)}.
      * The span ends, and the duration is recorded, before the returned future completes. The span
-     * is never current on the calling thread after this method returns.
+     * is never current on the calling thread after this method returns. Cancelling the returned
+     * future cancels the underlying request, and the span then ends with {@code error.type} {@code
+     * java.util.concurrent.CancellationException}.
+     *
+     * @param <T> the response body type
+     * @param request the request
+     * @param handler the response body handler
+     * @return the future response
      */
-    public <T> CompletableFuture<HttpResponse<T>> sendAsync(
-            HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+    public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
         return sendAsync(request, handler, null);
     }
 
@@ -111,13 +138,21 @@ public final class O11yHttpClient {
      * Sends {@code request} like
      * {@link HttpClient#sendAsync(HttpRequest, HttpResponse.BodyHandler, HttpResponse.PushPromiseHandler)}.
      * Only the initiating request is instrumented; pushed responses are not. A {@code null}
-     * {@code pushPromiseHandler} accepts no pushes. Cancelling the returned future cancels the
-     * underlying request.
+     * {@code pushPromiseHandler} accepts no pushes. The span ends, and the duration is recorded,
+     * before the returned future completes. Cancelling the returned future cancels the underlying
+     * request, and the span then ends with {@code error.type} {@code
+     * java.util.concurrent.CancellationException}.
+     *
+     * @param <T> the response body type
+     * @param request the request
+     * @param handler the response body handler
+     * @param pushPromiseHandler the handler for server pushes, or {@code null} to accept none
+     * @return the future response
      */
     public <T> CompletableFuture<HttpResponse<T>> sendAsync(
             HttpRequest request,
             HttpResponse.BodyHandler<T> handler,
-            HttpResponse.PushPromiseHandler<T> pushPromiseHandler) {
+            HttpResponse.@Nullable PushPromiseHandler<T> pushPromiseHandler) {
         Call call = start(request);
         CompletableFuture<HttpResponse<T>> sent;
         try (Scope ignored = call.span.makeCurrent()) {
@@ -129,14 +164,20 @@ public final class O11yHttpClient {
             call.end(0, ex);
             throw ex;
         }
-        CompletableFuture<HttpResponse<T>> result = sent.whenComplete((response, failure) -> {
+        // The outcome is recorded by an action on a future the caller never sees, so the caller
+        // cannot cancel it away, and it runs exactly once, when the send completes.
+        CompletableFuture<HttpResponse<T>> recorded = sent.whenComplete((response, failure) -> {
             if (failure != null) {
                 call.end(0, unwrap(failure));
             } else {
                 call.end(response.statusCode(), null);
             }
         });
-        result.whenComplete((response, failure) -> {
+        // The caller gets a copy, which completes after the outcome is recorded. Cancelling it
+        // cancels the send, whose completion then records the cancellation.
+        CompletableFuture<HttpResponse<T>> result = recorded.copy();
+        // Only the side effect matters.
+        CompletableFuture<HttpResponse<T>> unused = result.whenComplete((response, failure) -> {
             if (result.isCancelled()) {
                 sent.cancel(true);
             }
@@ -192,14 +233,17 @@ public final class O11yHttpClient {
                     : request;
         }
 
-        /** Ends the span and records the duration, from a status code or a failure. */
-        void end(int status, Throwable failure) {
+        /**
+         * Ends the span and records the duration, from a status code or a failure. A failure records
+         * its class name only, as {@code error.type}: its message can quote the URL, headers or other
+         * values, and the sensitivity policy does not classify span status descriptions.
+         */
+        void end(int status, @Nullable Throwable failure) {
             if (failure != null) {
                 String errorType = failure.getClass().getName();
                 span.setAttribute(ERROR_TYPE, errorType);
                 metricAttrs.put(ERROR_TYPE, errorType);
-                span.recordException(failure);
-                span.setStatus(StatusCode.ERROR, failure.getMessage() == null ? "" : failure.getMessage());
+                span.setStatus(StatusCode.ERROR);
             } else {
                 span.setAttribute(HTTP_STATUS, (long) status);
                 metricAttrs.put(HTTP_STATUS, (long) status);

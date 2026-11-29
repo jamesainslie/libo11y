@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import ing.o11y.libo11y.O11y;
@@ -20,11 +21,16 @@ import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
+import org.aopalliance.intercept.MethodInterceptor;
+import org.aopalliance.intercept.MethodInvocation;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -72,13 +78,13 @@ class O11yDataSourceBeanPostProcessorTest {
         }
 
         @Override
-        public Connection getConnection() {
+        public Connection getConnection() throws SQLException {
             connections.incrementAndGet();
             return fakeConnection(url);
         }
 
         @Override
-        public Connection getConnection(String username, String password) {
+        public Connection getConnection(String username, String password) throws SQLException {
             return getConnection();
         }
     }
@@ -114,13 +120,17 @@ class O11yDataSourceBeanPostProcessorTest {
 
     private static Connection fakeConnection(String url) {
         DatabaseMetaData md = (DatabaseMetaData) Proxy.newProxyInstance(
-                DatabaseMetaData.class.getClassLoader(), new Class<?>[] {DatabaseMetaData.class},
+                DatabaseMetaData.class.getClassLoader(),
+                new Class<?>[] {DatabaseMetaData.class},
                 (p, m, a) -> m.getName().equals("getURL") ? url : null);
         Statement st = (Statement) Proxy.newProxyInstance(
-                Statement.class.getClassLoader(), new Class<?>[] {Statement.class},
+                Statement.class.getClassLoader(),
+                new Class<?>[] {Statement.class},
                 (p, m, a) -> m.getName().equals("execute") ? Boolean.FALSE : null);
         return (Connection) Proxy.newProxyInstance(
-                Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (p, m, a) -> switch (m.getName()) {
+                Connection.class.getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (p, m, a) -> switch (m.getName()) {
                     case "getMetaData" -> md;
                     case "createStatement" -> st;
                     default -> null;
@@ -154,7 +164,8 @@ class O11yDataSourceBeanPostProcessorTest {
 
             assertEquals(1, pool.connectionsOpened());
             assertEquals("postgresql", span.getAttributes().get(SYSTEM));
-            assertEquals("SELECT * FROM orders WHERE id = ?", span.getAttributes().get(QUERY_TEXT));
+            assertEquals(
+                    "SELECT * FROM orders WHERE id = ?", span.getAttributes().get(QUERY_TEXT));
         });
     }
 
@@ -177,7 +188,8 @@ class O11yDataSourceBeanPostProcessorTest {
                     CountingDataSource pool = ctx.getBean(CountingDataSource.class);
                     SpanData span = execute(ctx.getBean(Telemetry.class), pool, "SELECT * FROM t WHERE a = \"secret\"");
                     assertEquals("mysql", span.getAttributes().get(SYSTEM));
-                    assertEquals("SELECT * FROM t WHERE a = ?", span.getAttributes().get(QUERY_TEXT));
+                    assertEquals(
+                            "SELECT * FROM t WHERE a = ?", span.getAttributes().get(QUERY_TEXT));
                 });
     }
 
@@ -192,12 +204,92 @@ class O11yDataSourceBeanPostProcessorTest {
         });
     }
 
+    /** Application advice already on the pool, such as routing or authorization. */
+    static final class ExistingAdvice implements MethodInterceptor {
+        final List<String> calls = new CopyOnWriteArrayList<>();
+        volatile boolean reject;
+
+        @Override
+        public @Nullable Object invoke(MethodInvocation invocation) throws Throwable {
+            if (invocation.getMethod().getName().equals("getConnection")) {
+                calls.add("getConnection/" + invocation.getArguments().length);
+                if (reject) {
+                    throw new SQLException("rejected by the application's advice");
+                }
+            }
+            return invocation.proceed();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class AdvisedPoolConfig {
+        @Bean
+        ExistingAdvice existingAdvice() {
+            return new ExistingAdvice();
+        }
+
+        @Bean
+        CountingDataSource pool(ExistingAdvice advice) {
+            ProxyFactory factory = new ProxyFactory(new CountingDataSource("jdbc:postgresql://db/app"));
+            factory.setProxyTargetClass(true);
+            factory.addAdvice(advice);
+            return (CountingDataSource) factory.getProxy(CountingDataSource.class.getClassLoader());
+        }
+    }
+
+    @Test
+    void existingAdviceRunsForBothOverloadsAndItsConnectionIsInstrumented() {
+        runner.withUserConfiguration(AdvisedPoolConfig.class).run(ctx -> {
+            CountingDataSource pool = ctx.getBean(CountingDataSource.class);
+            ExistingAdvice advice = ctx.getBean(ExistingAdvice.class);
+            Telemetry telemetry = ctx.getBean(Telemetry.class);
+
+            Span parent = telemetry.tracer("test").spanBuilder("parent").startSpan();
+            try (Scope ignored = parent.makeCurrent()) {
+                try (Connection c = pool.getConnection();
+                        Statement st = c.createStatement()) {
+                    st.execute("SELECT * FROM orders WHERE id = 7");
+                }
+                try (Connection c = pool.getConnection("app", "pw");
+                        Statement st = c.createStatement()) {
+                    st.execute("SELECT * FROM orders WHERE id = 8");
+                }
+            } finally {
+                parent.end();
+            }
+
+            assertEquals(List.of("getConnection/0", "getConnection/2"), advice.calls);
+            List<SpanData> db = spans.getFinishedSpanItems().stream()
+                    .filter(s -> !s.getName().equals("parent"))
+                    .toList();
+            assertEquals(2, db.size(), "db spans: " + db);
+            for (SpanData span : db) {
+                assertEquals("postgresql", span.getAttributes().get(SYSTEM));
+                assertEquals(
+                        "SELECT * FROM orders WHERE id = ?",
+                        span.getAttributes().get(QUERY_TEXT));
+            }
+        });
+    }
+
+    @Test
+    void existingAdviceCanStillRejectAConnection() {
+        runner.withUserConfiguration(AdvisedPoolConfig.class).run(ctx -> {
+            CountingDataSource pool = ctx.getBean(CountingDataSource.class);
+            ctx.getBean(ExistingAdvice.class).reject = true;
+            assertThrows(SQLException.class, pool::getConnection);
+            assertThrows(SQLException.class, () -> pool.getConnection("app", "pw"));
+            assertEquals(0, pool.connectionsOpened(), "the rejected calls must not reach the pool");
+        });
+    }
+
     @Test
     void postProcessorCreatesNoBeanEarly(CapturedOutput output) {
         runner.withUserConfiguration(PoolConfig.class).run(ctx -> {
             assertTrue(ctx.getStartupFailure() == null, "context failed: " + ctx.getStartupFailure());
         });
-        assertFalse(output.getAll().contains("not eligible for getting processed by all BeanPostProcessors"),
+        assertFalse(
+                output.getAll().contains("not eligible for getting processed by all BeanPostProcessors"),
                 output.getAll());
     }
 }

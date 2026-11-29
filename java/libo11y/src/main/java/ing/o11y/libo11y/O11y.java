@@ -4,6 +4,7 @@ import ing.o11y.libo11y.internal.BaggageEgressPropagator;
 import ing.o11y.libo11y.internal.EndpointSanitizer;
 import ing.o11y.libo11y.internal.ExportFailures;
 import ing.o11y.libo11y.internal.O11yEnvParser;
+import ing.o11y.libo11y.internal.OrderedFlush;
 import ing.o11y.libo11y.internal.PolicyBridges;
 import ing.o11y.libo11y.internal.ResourceComposer;
 import ing.o11y.libo11y.internal.SensitivityPolicy;
@@ -53,7 +54,6 @@ import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.metrics.SdkMeterProviderBuilder;
 import io.opentelemetry.sdk.metrics.View;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
-import io.opentelemetry.sdk.metrics.export.MetricReader;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReaderBuilder;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
@@ -72,12 +72,18 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import org.jspecify.annotations.Nullable;
 
-/** Entry points for initializing libo11y ({@link #setup(O11yOptions)} and {@link #init(O11yOptions)}). */
+/**
+ * The entry points that build a {@link Telemetry} handle: {@link #setup(O11yOptions)}, which also
+ * installs it as the process global, and {@link #init(O11yOptions)}, which does not. Every method
+ * is thread-safe.
+ */
 public final class O11y {
     /** Guards {@link #globalClaimed}, {@link #installedGlobal} and writes of {@link #globalTelemetry}. */
     private static final Object GLOBAL_LOCK = new Object();
@@ -86,14 +92,18 @@ public final class O11y {
     private static boolean globalClaimed;
 
     /** The instance libo11y registered with {@link GlobalOpenTelemetry}, once one setup has succeeded. */
-    private static GlobalDelegate installedGlobal;
+    private static @Nullable GlobalDelegate installedGlobal;
 
-    private static volatile Telemetry globalTelemetry;
+    private static volatile @Nullable Telemetry globalTelemetry;
 
     private O11y() {}
 
-    /** Returns the currently installed global {@link Telemetry} handle, or {@code null} if {@link #setup} was not called. */
-    public static Telemetry global() {
+    /**
+     * Returns the handle the last successful {@link #setup} installed, until it shuts down.
+     *
+     * @return the global handle, or {@code null} when no setup handle is active
+     */
+    public static @Nullable Telemetry global() {
         return globalTelemetry;
     }
 
@@ -121,7 +131,7 @@ public final class O11y {
      * @return the installed handle
      * @throws O11yException on any configuration error, with nothing left running or installed
      */
-    public static Telemetry setup(O11yOptions options) {
+    public static Telemetry setup(@Nullable O11yOptions options) {
         O11yOptions opts = options == null ? O11yOptions.builder().build() : options;
         String conflict;
         synchronized (GLOBAL_LOCK) {
@@ -155,10 +165,10 @@ public final class O11y {
     /** Runs the startup canary before any global is installed, so a rejecting sink fails setup cleanly. */
     private static void runCanary(Telemetry telemetry) {
         try {
-            telemetry.logger().emitStartupCanary(
-                    Context.current(),
-                    Spec.Events.TELEMETRY_CONFIGURED,
-                    telemetry.effectiveConfig());
+            telemetry
+                    .logger()
+                    .emitStartupCanary(
+                            Context.current(), Spec.Events.TELEMETRY_CONFIGURED, telemetry.effectiveConfig());
         } catch (O11yException ex) {
             if (ex.code() == O11yException.ErrorCode.CANARY_REJECTED) {
                 throw ex;
@@ -172,7 +182,7 @@ public final class O11y {
     }
 
     /** Describes a {@link GlobalOpenTelemetry} instance libo11y did not install, or returns {@code null}. Holds the lock. */
-    private static String foreignGlobal() {
+    private static @Nullable String foreignGlobal() {
         if (installedGlobal == null && GlobalOpenTelemetry.isSet()) {
             return "GlobalOpenTelemetry already holds an instance libo11y did not install"
                     + " (the OpenTelemetry Java agent, another library, or a GlobalOpenTelemetry.get() call before setup);"
@@ -224,13 +234,31 @@ public final class O11y {
      * @throws O11yException on any configuration error, with nothing left running; the parts
      *     {@code options} injected are shut down too, since the caller handed them over
      */
-    public static Telemetry init(O11yOptions options) {
+    public static Telemetry init(@Nullable O11yOptions options) {
         return build(options == null ? O11yOptions.builder().build() : options, null);
     }
 
     /**
-     * Resets global state in tests: shuts the global handle down and clears
-     * {@link GlobalOpenTelemetry} with its test-only reset, the one place libo11y uses it.
+     * Resets the process-global state {@link #setup(O11yOptions)} creates, so the next test can
+     * call {@code setup} again. <strong>For tests only: do not call it in production code.</strong>
+     * Like {@link GlobalOpenTelemetry#resetForTest()}, which it calls, it breaks the guarantee that
+     * the global is set once, and tracers and meters already obtained from the global keep pointing
+     * at the old handle.
+     *
+     * <p>It resets exactly this:
+     *
+     * <ul>
+     *   <li>the handle {@link #global()} returns, if any, is shut down with its default timeout, and
+     *       {@link #global()} returns {@code null};
+     *   <li>the guard that makes a second {@code setup} fail with
+     *       {@link O11yException.ErrorCode#ALREADY_SETUP} is released;
+     *   <li>libo11y forgets the instance it registered with {@link GlobalOpenTelemetry}, and
+     *       {@link GlobalOpenTelemetry#resetForTest()} clears the OpenTelemetry global, including
+     *       an instance libo11y did not install.
+     * </ul>
+     *
+     * <p>Handles from {@link #init(O11yOptions)} are not global and are not touched. It is public
+     * because the libo11y test module and tests in other packages need it.
      */
     public static void resetForTesting() {
         Telemetry current;
@@ -314,6 +342,8 @@ public final class O11y {
             return part;
         }
 
+        // Identity on purpose: the part handed over is that very object.
+        @SuppressWarnings("ReferenceEquality")
         void handOver(Object part) {
             parts.removeIf(p -> p.part() == part);
         }
@@ -326,7 +356,8 @@ public final class O11y {
         void abandon(Throwable primary) {
             for (Part p : parts) {
                 try {
-                    p.stop().get();
+                    // Abandon stops without waiting, so the result is not read.
+                    CompletableResultCode unused = p.stop().get();
                 } catch (RuntimeException ex) {
                     primary.addSuppressed(ex);
                 }
@@ -352,7 +383,12 @@ public final class O11y {
      * @param exporters the environment exporters to build, {@code otlp} and {@code console}
      * @param otlp the OTLP settings when {@code exporters} lists {@code otlp}
      */
-    private record Plan(String reported, List<String> exporters, O11yEnvParser.SignalConfig otlp) {
+    private record Plan(String reported, List<String> exporters, O11yEnvParser.@Nullable SignalConfig otlp) {
+        /** The OTLP settings, which resolve always sets when the plan lists the otlp exporter. */
+        O11yEnvParser.SignalConfig requireOtlp() {
+            return Objects.requireNonNull(otlp, "a plan listing the otlp exporter has its settings");
+        }
+
         static final Plan NONE = new Plan(O11yEnvParser.NONE, List.of(), null);
         static final Plan INJECTED = new Plan("injected", List.of(), null);
 
@@ -373,7 +409,7 @@ public final class O11y {
         }
     }
 
-    private static Telemetry build(O11yOptions options, Consumer<Telemetry> onShutdownComplete) {
+    private static Telemetry build(O11yOptions options, @Nullable Consumer<Telemetry> onShutdownComplete) {
         Owned owned = Owned.injected(options);
         try {
             return assemble(options, owned, onShutdownComplete);
@@ -383,7 +419,8 @@ public final class O11y {
         }
     }
 
-    private static Telemetry assemble(O11yOptions options, Owned owned, Consumer<Telemetry> onShutdownComplete) {
+    private static Telemetry assemble(
+            O11yOptions options, Owned owned, @Nullable Consumer<Telemetry> onShutdownComplete) {
         O11yEnvParser.ParsedEnv env = O11yEnvParser.parse(options.env());
         boolean disabled = env.sdkDisabled();
 
@@ -394,11 +431,10 @@ public final class O11y {
                 if (src instanceof O11yOptions.AppRegistryFile f) {
                     compiledRegs.add(AppRegistryValidator.loadFile(f.path()));
                 } else if (src instanceof O11yOptions.AppRegistryYaml y) {
-                    compiledRegs.add(AppRegistryValidator.compile(
-                            AppRegistryValidator.parse(y.yaml()), y.source()));
+                    compiledRegs.add(AppRegistryValidator.compile(AppRegistryValidator.parse(y.yaml()), y.source()));
                 } else if (src instanceof O11yOptions.AppRegistryBytes b) {
-                    compiledRegs.add(AppRegistryValidator.compile(
-                            AppRegistryValidator.parseBytes(b.yaml()), b.source()));
+                    compiledRegs.add(
+                            AppRegistryValidator.compile(AppRegistryValidator.parseBytes(b.yaml()), b.source()));
                 }
             } catch (AppRegistryValidator.AppRegistryParseException
                     | AppRegistryValidator.AppRegistryValidationException
@@ -417,21 +453,26 @@ public final class O11y {
         ResourceComposer.ComposedResource composed = ResourceComposer.compose(options, env, policy);
 
         // 4. Propagators wrapped with BaggageEgressPropagator; the propagators option beats OTEL_PROPAGATORS
-        List<TextMapPropagator> baseProps = options.propagators() != null
-                ? options.propagators()
-                : envPropagators(env.propagators());
+        List<TextMapPropagator> baseProps =
+                options.propagators() != null ? options.propagators() : envPropagators(env.propagators());
         TextMapPropagator composite = TextMapPropagator.composite(baseProps);
         TextMapPropagator wrappedPropagator = new BaggageEgressPropagator(composite, options.baggageEgressAllow());
         ContextPropagators propagators = ContextPropagators.create(wrappedPropagator);
 
         // 5. Resolve and validate every remaining setting before anything starts. A code option
         // means the variable it overrides is never parsed.
-        Plan traces = Plan.resolve(disabled,
-                options.spanExporter() != null || !options.spanProcessors().isEmpty(), env, O11yEnvParser.TRACES);
+        Plan traces = Plan.resolve(
+                disabled,
+                options.spanExporter() != null || !options.spanProcessors().isEmpty(),
+                env,
+                O11yEnvParser.TRACES);
         Plan metrics = Plan.resolve(disabled, options.metricReader() != null, env, O11yEnvParser.METRICS);
-        Plan logs = Plan.resolve(disabled,
-                options.logRecordExporter() != null || !options.logRecordProcessors().isEmpty(),
-                env, O11yEnvParser.LOGS);
+        Plan logs = Plan.resolve(
+                disabled,
+                options.logRecordExporter() != null
+                        || !options.logRecordProcessors().isEmpty(),
+                env,
+                O11yEnvParser.LOGS);
         Sampler sampler;
         if (disabled) {
             sampler = Sampler.alwaysOff();
@@ -449,29 +490,34 @@ public final class O11y {
 
         // 7. Traces pipeline
         ExportFailures spanFailures = new ExportFailures(Spec.Signal.TRACES);
-        SdkTracerProviderBuilder tracerBuilder = SdkTracerProvider.builder()
-                .setResource(composed.resource())
-                .setSampler(sampler);
+        SdkTracerProviderBuilder tracerBuilder =
+                SdkTracerProvider.builder().setResource(composed.resource()).setSampler(sampler);
         List<Object> tracePartsHanded = new ArrayList<>();
         if (!disabled) {
             tracerBuilder.setSpanLimits(env.spanLimits());
             SpanExporter spanExporter = options.spanExporter() != null ? options.spanExporter() : envSpanExporter;
             if (spanExporter != null) {
                 BatchSpanProcessor batch = spanBatch(
-                        BatchSpanProcessor.builder(spanFailures.observe(
-                                new PolicyBridges.PolicySpanExporter(spanExporter, policy))),
-                        env.spanBatch()).build();
+                                BatchSpanProcessor.builder(spanFailures.observe(
+                                        new PolicyBridges.PolicySpanExporter(spanExporter, policy))),
+                                env.spanBatch())
+                        .build();
                 owned.own(Spec.Signal.TRACES, batch, batch::shutdown);
                 owned.handOver(spanExporter);
-                tracerBuilder.addSpanProcessor(batch);
+                // The wrapper makes a flush cover every span ended before it (see OrderedFlush).
+                tracerBuilder.addSpanProcessor(new OrderedFlush.Spans(batch));
                 tracePartsHanded.add(batch);
             }
             // When an exporter path already counts a span's violations, the injected processors'
             // redaction of the same span records none, so one attribute is one violation.
+            // One policy processor in front of every injected processor, so an ended span is
+            // classified, and each violation counted, once however many processors receive it. The
+            // composite keeps each processor's own start and end requirements.
             SensitivityPolicy processorPolicy = spanExporter != null ? policy.silent() : policy;
-            for (SpanProcessor sp : options.spanProcessors()) {
-                tracerBuilder.addSpanProcessor(new PolicyBridges.PolicySpanProcessor(sp, processorPolicy));
-                tracePartsHanded.add(sp);
+            if (!options.spanProcessors().isEmpty()) {
+                tracerBuilder.addSpanProcessor(new PolicyBridges.PolicySpanProcessor(
+                        SpanProcessor.composite(options.spanProcessors()), processorPolicy));
+                tracePartsHanded.addAll(options.spanProcessors());
             }
         }
         SdkTracerProvider tracerProvider = tracerBuilder.build();
@@ -485,17 +531,14 @@ public final class O11y {
             case ALWAYS_ON -> ExemplarFilter.alwaysOn();
             case ALWAYS_OFF -> ExemplarFilter.alwaysOff();
         };
-        SdkMeterProviderBuilder meterBuilder = SdkMeterProvider.builder()
-                .setResource(composed.resource())
-                .setExemplarFilter(otelExemplarFilter);
-        for (Map.Entry<String, List<Double>> bucketEntry : options.histogramBuckets().entrySet()) {
-            @SuppressWarnings("deprecation")
-            Aggregation bucketAgg = Aggregation.explicitBucketHistogram(bucketEntry.getValue());
+        SdkMeterProviderBuilder meterBuilder =
+                SdkMeterProvider.builder().setResource(composed.resource()).setExemplarFilter(otelExemplarFilter);
+        for (Map.Entry<String, List<Double>> bucketEntry :
+                options.histogramBuckets().entrySet()) {
+            Aggregation bucketAgg = bucketAggregation(bucketEntry.getKey(), bucketEntry.getValue());
             meterBuilder.registerView(
                     InstrumentSelector.builder().setName(bucketEntry.getKey()).build(),
-                    View.builder()
-                            .setAggregation(bucketAgg)
-                            .build());
+                    View.builder().setAggregation(bucketAgg).build());
         }
         // Views see measurements the policy meter already classified, so every stream a view
         // produces, its exemplars included, carries no attribute the policy removes.
@@ -530,14 +573,15 @@ public final class O11y {
         // Attach the o11y.schema.violations counter, then count what composing the resource
         // found before the counter existed: classified resource attributes and, under lenient
         // identity, each unmet identity rule.
-        LongCounter violationCounter = sdkMeterProvider.get("libo11y")
+        LongCounter violationCounter = sdkMeterProvider
+                .get("libo11y")
                 .counterBuilder(Spec.Metrics.SCHEMA_VIOLATIONS)
                 .setDescription("Telemetry records that violated the libo11y specification.")
                 .setUnit("{violation}")
                 .build();
         policy.attachViolationCounter(violationCounter);
-        composed.classificationViolations().forEach((rule, n) ->
-                policy.recordViolations(Spec.Signal.RESOURCE, rule, n));
+        composed.classificationViolations()
+                .forEach((rule, n) -> policy.recordViolations(Spec.Signal.RESOURCE, rule, n));
         for (String rule : composed.identityViolations()) {
             policy.recordViolations(Spec.Signal.RESOURCE, rule, 1L);
         }
@@ -555,8 +599,7 @@ public final class O11y {
 
         // 9. Logs pipeline
         ExportFailures logFailures = new ExportFailures(Spec.Signal.LOGS);
-        SdkLoggerProviderBuilder loggerBuilder = SdkLoggerProvider.builder()
-                .setResource(composed.resource());
+        SdkLoggerProviderBuilder loggerBuilder = SdkLoggerProvider.builder().setResource(composed.resource());
         List<Object> logPartsHanded = new ArrayList<>();
         UnaryOperator<Context> classifiedMark = UnaryOperator.identity();
         if (!disabled) {
@@ -564,20 +607,22 @@ public final class O11y {
             loggerBuilder.setLogLimits(() -> limits);
             // One policy processor in front of every log processor, so a record is classified once.
             List<LogRecordProcessor> logProcessors = new ArrayList<>();
-            LogRecordExporter logExporter = options.logRecordExporter() != null
-                    ? options.logRecordExporter()
-                    : envLogExporter;
+            LogRecordExporter logExporter =
+                    options.logRecordExporter() != null ? options.logRecordExporter() : envLogExporter;
             if (logExporter != null) {
                 BatchLogRecordProcessor batch = logBatch(
-                        BatchLogRecordProcessor.builder(logFailures.observe(logExporter)), env.logBatch()).build();
+                                BatchLogRecordProcessor.builder(logFailures.observe(logExporter)), env.logBatch())
+                        .build();
                 owned.own(Spec.Signal.LOGS, batch, batch::shutdown);
                 owned.handOver(logExporter);
-                logProcessors.add(batch);
+                // The wrapper makes a flush cover every record emitted before it (see OrderedFlush).
+                logProcessors.add(new OrderedFlush.Logs(batch));
+                logPartsHanded.add(batch);
             }
             logProcessors.addAll(options.logRecordProcessors());
             if (!logProcessors.isEmpty()) {
-                PolicyBridges.PolicyLogRecordProcessor policyProcessor = new PolicyBridges.PolicyLogRecordProcessor(
-                        policy, LogRecordProcessor.composite(logProcessors));
+                PolicyBridges.PolicyLogRecordProcessor policyProcessor =
+                        new PolicyBridges.PolicyLogRecordProcessor(policy, LogRecordProcessor.composite(logProcessors));
                 classifiedMark = policyProcessor.classifiedMark();
                 loggerBuilder.addLogRecordProcessor(policyProcessor);
             }
@@ -600,8 +645,8 @@ public final class O11y {
                 classifiedMark);
 
         String samplerName = options.sampler() != null ? options.sampler().getDescription() : env.samplerName();
-        Map<String, Object> effectiveConfig = effectiveConfig(
-                options, env, composed, baseProps, traces, metrics, logs, samplerName, disabled);
+        Map<String, Object> effectiveConfig =
+                effectiveConfig(options, env, composed, baseProps, traces, metrics, logs, samplerName, disabled);
 
         // The handle owns the providers and the runtime metrics from here on.
         owned.handOverAll(Arrays.asList(tracerProvider, sdkMeterProvider, sdkLoggerProvider, jvmMetrics));
@@ -625,6 +670,37 @@ public final class O11y {
                 onShutdownComplete));
     }
 
+    /**
+     * Builds the explicit bucket aggregation of {@code instrument}, after checking what the SDK
+     * would reject with an untyped exception: every boundary a finite number, in strictly
+     * ascending order.
+     *
+     * @throws O11yException {@code INVALID_OPTION} for an invalid boundary list
+     */
+    private static Aggregation bucketAggregation(String instrument, List<Double> boundaries) {
+        String problem = null;
+        for (int i = 0; i < boundaries.size() && problem == null; i++) {
+            double b = boundaries.get(i);
+            if (!Double.isFinite(b)) {
+                problem = "boundary " + b + " is not a finite number";
+            } else if (i > 0 && boundaries.get(i - 1) >= b) {
+                problem = "boundaries must be in strictly ascending order";
+            }
+        }
+        if (problem == null) {
+            try {
+                @SuppressWarnings("deprecation")
+                Aggregation aggregation = Aggregation.explicitBucketHistogram(boundaries);
+                return aggregation;
+            } catch (IllegalArgumentException ex) {
+                problem = ex.getMessage();
+            }
+        }
+        throw new O11yException(
+                O11yException.ErrorCode.INVALID_OPTION,
+                "invalid histogram buckets for " + instrument + " " + boundaries + ": " + problem);
+    }
+
     /** Builds the propagators {@code OTEL_PROPAGATORS} names; none listed means the W3C default, {@code none} means nothing. */
     private static List<TextMapPropagator> envPropagators(List<String> names) {
         if (names.isEmpty()) {
@@ -635,13 +711,14 @@ public final class O11y {
         }
         List<TextMapPropagator> out = new ArrayList<>(names.size());
         for (String name : names) {
-            out.add(switch (name) {
-                case "tracecontext" -> W3CTraceContextPropagator.getInstance();
-                case "baggage" -> W3CBaggagePropagator.getInstance();
-                case "b3" -> B3Propagator.injectingSingleHeader();
-                case "b3multi" -> B3Propagator.injectingMultiHeaders();
-                default -> throw new IllegalStateException("unvalidated propagator " + name);
-            });
+            out.add(
+                    switch (name) {
+                        case "tracecontext" -> W3CTraceContextPropagator.getInstance();
+                        case "baggage" -> W3CBaggagePropagator.getInstance();
+                        case "b3" -> B3Propagator.injectingSingleHeader();
+                        case "b3multi" -> B3Propagator.injectingMultiHeaders();
+                        default -> throw new IllegalStateException("unvalidated propagator " + name);
+                    });
         }
         return List.copyOf(out);
     }
@@ -662,7 +739,8 @@ public final class O11y {
         return b;
     }
 
-    private static BatchLogRecordProcessorBuilder logBatch(BatchLogRecordProcessorBuilder b, O11yEnvParser.BatchConfig c) {
+    private static BatchLogRecordProcessorBuilder logBatch(
+            BatchLogRecordProcessorBuilder b, O11yEnvParser.BatchConfig c) {
         if (c.scheduleDelay() != null) {
             b.setScheduleDelay(c.scheduleDelay());
         }
@@ -774,18 +852,18 @@ public final class O11y {
             throw ex;
         } catch (RuntimeException ex) {
             throw new O11yException(
-                    O11yException.ErrorCode.EXPORTER,
-                    "building the " + signal + " exporter: " + ex.getMessage(),
-                    ex);
+                    O11yException.ErrorCode.EXPORTER, "building the " + signal + " exporter: " + ex.getMessage(), ex);
         }
     }
 
-    private static SpanExporter buildSpanExporter(Plan plan, Owned owned) {
+    private static @Nullable SpanExporter buildSpanExporter(Plan plan, Owned owned) {
         List<SpanExporter> built = new ArrayList<>();
         for (String name : plan.exporters()) {
-            SpanExporter e = exporter(Spec.Signal.TRACES, () -> O11yEnvParser.OTLP.equals(name)
-                    ? otlpSpanExporter(plan.otlp())
-                    : LoggingSpanExporter.create());
+            SpanExporter e = exporter(
+                    Spec.Signal.TRACES,
+                    () -> O11yEnvParser.OTLP.equals(name)
+                            ? otlpSpanExporter(plan.requireOtlp())
+                            : LoggingSpanExporter.create());
             built.add(owned.own(Spec.Signal.TRACES, e, e::shutdown));
         }
         if (built.size() <= 1) {
@@ -800,20 +878,24 @@ public final class O11y {
     private static List<MetricExporter> buildMetricExporters(Plan plan, Owned owned) {
         List<MetricExporter> built = new ArrayList<>();
         for (String name : plan.exporters()) {
-            MetricExporter e = exporter(Spec.Signal.METRICS, () -> O11yEnvParser.OTLP.equals(name)
-                    ? otlpMetricExporter(plan.otlp())
-                    : LoggingMetricExporter.create());
+            MetricExporter e = exporter(
+                    Spec.Signal.METRICS,
+                    () -> O11yEnvParser.OTLP.equals(name)
+                            ? otlpMetricExporter(plan.requireOtlp())
+                            : LoggingMetricExporter.create());
             built.add(owned.own(Spec.Signal.METRICS, e, e::shutdown));
         }
         return built;
     }
 
-    private static LogRecordExporter buildLogExporter(Plan plan, Owned owned) {
+    private static @Nullable LogRecordExporter buildLogExporter(Plan plan, Owned owned) {
         List<LogRecordExporter> built = new ArrayList<>();
         for (String name : plan.exporters()) {
-            LogRecordExporter e = exporter(Spec.Signal.LOGS, () -> O11yEnvParser.OTLP.equals(name)
-                    ? otlpLogExporter(plan.otlp())
-                    : SystemOutLogRecordExporter.create());
+            LogRecordExporter e = exporter(
+                    Spec.Signal.LOGS,
+                    () -> O11yEnvParser.OTLP.equals(name)
+                            ? otlpLogExporter(plan.requireOtlp())
+                            : SystemOutLogRecordExporter.create());
             built.add(owned.own(Spec.Signal.LOGS, e, e::shutdown));
         }
         if (built.size() <= 1) {
@@ -854,41 +936,77 @@ public final class O11y {
     private static SpanExporter otlpSpanExporter(O11yEnvParser.SignalConfig cfg) {
         if ("grpc".equals(cfg.protocol())) {
             OtlpGrpcSpanExporterBuilder b = OtlpGrpcSpanExporter.builder();
-            applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                    b::setTrustedCertificates, b::setClientTls);
+            applyOtlp(
+                    cfg,
+                    b::setEndpoint,
+                    b::setTimeout,
+                    b::addHeader,
+                    b::setCompression,
+                    b::setTrustedCertificates,
+                    b::setClientTls);
             return b.build();
         }
         OtlpHttpSpanExporterBuilder b = OtlpHttpSpanExporter.builder();
-        applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                b::setTrustedCertificates, b::setClientTls);
+        applyOtlp(
+                cfg,
+                b::setEndpoint,
+                b::setTimeout,
+                b::addHeader,
+                b::setCompression,
+                b::setTrustedCertificates,
+                b::setClientTls);
         return b.build();
     }
 
     private static MetricExporter otlpMetricExporter(O11yEnvParser.SignalConfig cfg) {
         if ("grpc".equals(cfg.protocol())) {
-            OtlpGrpcMetricExporterBuilder b = OtlpGrpcMetricExporter.builder()
-                    .setAggregationTemporalitySelector(cfg.temporality());
-            applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                    b::setTrustedCertificates, b::setClientTls);
+            OtlpGrpcMetricExporterBuilder b =
+                    OtlpGrpcMetricExporter.builder().setAggregationTemporalitySelector(cfg.temporality());
+            applyOtlp(
+                    cfg,
+                    b::setEndpoint,
+                    b::setTimeout,
+                    b::addHeader,
+                    b::setCompression,
+                    b::setTrustedCertificates,
+                    b::setClientTls);
             return b.build();
         }
-        OtlpHttpMetricExporterBuilder b = OtlpHttpMetricExporter.builder()
-                .setAggregationTemporalitySelector(cfg.temporality());
-        applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                b::setTrustedCertificates, b::setClientTls);
+        OtlpHttpMetricExporterBuilder b =
+                OtlpHttpMetricExporter.builder().setAggregationTemporalitySelector(cfg.temporality());
+        applyOtlp(
+                cfg,
+                b::setEndpoint,
+                b::setTimeout,
+                b::addHeader,
+                b::setCompression,
+                b::setTrustedCertificates,
+                b::setClientTls);
         return b.build();
     }
 
     private static LogRecordExporter otlpLogExporter(O11yEnvParser.SignalConfig cfg) {
         if ("grpc".equals(cfg.protocol())) {
             OtlpGrpcLogRecordExporterBuilder b = OtlpGrpcLogRecordExporter.builder();
-            applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                    b::setTrustedCertificates, b::setClientTls);
+            applyOtlp(
+                    cfg,
+                    b::setEndpoint,
+                    b::setTimeout,
+                    b::addHeader,
+                    b::setCompression,
+                    b::setTrustedCertificates,
+                    b::setClientTls);
             return b.build();
         }
         OtlpHttpLogRecordExporterBuilder b = OtlpHttpLogRecordExporter.builder();
-        applyOtlp(cfg, b::setEndpoint, b::setTimeout, b::addHeader, b::setCompression,
-                b::setTrustedCertificates, b::setClientTls);
+        applyOtlp(
+                cfg,
+                b::setEndpoint,
+                b::setTimeout,
+                b::addHeader,
+                b::setCompression,
+                b::setTrustedCertificates,
+                b::setClientTls);
         return b.build();
     }
 }

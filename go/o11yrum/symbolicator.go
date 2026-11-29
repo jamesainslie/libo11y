@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/sourcemap"
 	"github.com/jamesainslie/libo11y/go/o11yrum/internal/stacktrace"
 )
 
@@ -155,79 +154,23 @@ func (s *Symbolicator) Symbolicate(ctx context.Context, req SymbolicateRequest) 
 		maxFrames = s.maxFrames
 	}
 	tr := stacktrace.Parse(req.Stack, maxFrames)
-	frames := make([]SymbolicatedFrame, len(tr.Frames))
-	for i, f := range tr.Frames {
-		frames[i] = SymbolicatedFrame{
-			Function:         f.Function,
-			OriginalFunction: f.Function,
-			OriginalURL:      f.URL,
-			OriginalLine:     f.Line,
-			OriginalColumn:   f.Column,
-			Raw:              f.Raw,
-			Status:           FrameSkipped,
-		}
-	}
 
-	if !s.dirMode && (!validSegment(req.Version) || (req.UpdateID != "" && !validSegment(req.UpdateID)) || req.Namespace == "") {
+	if !s.dirMode && (!validSegment(req.Version) || (req.UpdateID != "" && !validSegment(req.UpdateID)) || !validSegment(req.Namespace)) {
 		return SymbolicateResult{
 			Stack:       req.Stack,
 			Resolved:    false,
 			Fingerprint: fingerprint(req.ExceptionType, req.ExceptionMessage, tr.Frames),
-			Frames:      frames,
+			Frames:      initialSymbolicatedFrames(tr.Frames),
 		}
 	}
 
-	resolved := make([]bool, len(tr.Frames))
-	names := make([]string, len(tr.Frames))
-	anyResolved := false
-
-	for i, f := range tr.Frames {
-		if f.URL == "" || f.Line == 0 || f.Column == 0 {
-			frames[i].Status = FrameSkipped
-			continue
-		}
-		scriptPath := normalizeScriptPath(f.URL)
-		var key string
+	keyFor := func(scriptPath string) string {
 		if s.dirMode {
-			key = scriptPath
-		} else {
-			key = sourcemapKey(req.Namespace, req.Version, req.UpdateID, scriptPath)
+			return scriptPath
 		}
-
-		m, err := s.cache.get(ctx, key)
-		switch {
-		case err != nil:
-			frames[i].Status = FrameError
-			frames[i].Error = err.Error()
-			continue
-		case m == nil:
-			frames[i].Status = FrameMiss
-			continue
-		}
-
-		pos, ok := m.Lookup(f.Line, f.Column)
-		if !ok {
-			frames[i].Status = FrameUnmapped
-			continue
-		}
-
-		tr.Frames[i].URL, tr.Frames[i].Line, tr.Frames[i].Column = pos.Source, pos.Line, pos.Column
-		frames[i].Source = pos.Source
-		frames[i].Line = pos.Line
-		frames[i].Column = pos.Column
-		frames[i].Status = FrameHit
-		names[i], resolved[i], anyResolved = pos.Name, true, true
+		return sourcemapKey(req.Namespace, req.Version, req.UpdateID, scriptPath)
 	}
-
-	// Match the gateway: the name mapped at a call site is the original name
-	// of the function called there, so frame i takes the name found at its
-	// caller, frame i+1.
-	for i := 0; i+1 < len(tr.Frames); i++ {
-		if resolved[i] && resolved[i+1] && names[i+1] != "" {
-			tr.Frames[i].Function = names[i+1]
-			frames[i].Function = names[i+1]
-		}
-	}
+	frames, anyResolved := resolveTrace(ctx, s.cache, &tr, keyFor, nil, nil)
 
 	outStack := req.Stack
 	if anyResolved {
@@ -245,37 +188,41 @@ func (s *Symbolicator) Symbolicate(ctx context.Context, req SymbolicateRequest) 
 // dirMapStore is a read-only ObjectStore over a local directory of .map files.
 // Keys passed to Get are normalized script paths such as "/assets/app.js".
 type dirMapStore struct {
-	root       string
 	byRelPath  map[string]string   // slash-separated relative path -> full file path
 	byBasename map[string][]string // file basename -> matching full file paths
 }
 
-// newDirMapStore indexes every .map file under root without following symlinks
-// outside the tree.
+// newDirMapStore indexes every regular .map file under root. If root itself
+// is a symlink to a directory it is resolved first; symlinks and other
+// non-regular entries inside the tree are skipped so indexing never escapes
+// root.
 func newDirMapStore(root string) (*dirMapStore, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
 	}
+	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil, err
+	}
 	s := &dirMapStore{
-		root:       absRoot,
 		byRelPath:  map[string]string{},
 		byBasename: map[string][]string{},
 	}
-	err = filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(resolvedRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if d.IsDir() {
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		if !strings.HasSuffix(d.Name(), ".map") {
 			return nil
 		}
-		rel, err := filepath.Rel(absRoot, p)
+		rel, err := filepath.Rel(resolvedRoot, p)
 		if err != nil {
 			return err
 		}
@@ -333,7 +280,3 @@ func readMapFile(p string) ([]byte, error) {
 	}
 	return raw, nil
 }
-
-// Compile-time check that sourcemap.Parse stays linked and accessible via
-// mapCache without any drift in behavior.
-var _ = sourcemap.Parse

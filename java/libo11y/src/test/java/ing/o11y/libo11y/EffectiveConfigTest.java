@@ -53,13 +53,12 @@ class EffectiveConfigTest {
         want.put("o11y.config.sampler", "parentbased_always_on");
         want.put("o11y.config.propagators", "traceparent,tracestate,baggage");
         want.put("o11y.config.runtime_metrics", "false");
-        assertEquals(want, config(b -> { }));
+        assertEquals(want, config(b -> {}));
     }
 
     @Test
     void injectedPipelinesCodeSamplerLevelConsoleAndRuntimeMetrics() {
-        Map<String, Object> cfg = config(b -> b
-                .spanExporter(new CollectingSpanExporter())
+        Map<String, Object> cfg = config(b -> b.spanExporter(new CollectingSpanExporter())
                 .logRecordExporter(io.opentelemetry.sdk.logs.export.LogRecordExporter.composite())
                 .sampler(Sampler.alwaysOff())
                 .logLevel(Severity.WARN)
@@ -77,7 +76,8 @@ class EffectiveConfigTest {
 
     @Test
     void anInjectedProcessorAloneReportsInjectedTraces() {
-        Map<String, Object> cfg = config(b -> b.addSpanProcessor(SimpleSpanProcessor.create(new CollectingSpanExporter())));
+        Map<String, Object> cfg =
+                config(b -> b.addSpanProcessor(SimpleSpanProcessor.create(new CollectingSpanExporter())));
         assertEquals("injected", cfg.get("o11y.config.traces"));
     }
 
@@ -86,7 +86,7 @@ class EffectiveConfigTest {
         Map<String, Object> cfg = config(b -> b.serviceVersion(null).buildInfoEnabled(false));
         assertEquals("0.0.0-unknown", cfg.get("service.version"));
         assertEquals("true", cfg.get("o11y.config.service_version_fallback"));
-        assertFalse(config(b -> { }).containsKey("o11y.config.service_version_fallback"));
+        assertFalse(config(b -> {}).containsKey("o11y.config.service_version_fallback"));
     }
 
     @Test
@@ -119,7 +119,7 @@ class EffectiveConfigTest {
     @Test
     void everyEmittedKeyIsRegistered() {
         assertTrue(SpecTables.SENSITIVITY_OF.containsKey(Spec.Attributes.CONFIG.getKey()));
-        assertEquals(Set.of(), unregistered(config(b -> { })));
+        assertEquals(Set.of(), unregistered(config(b -> {})));
         assertEquals(Set.of(), unregistered(config(b -> b.serviceVersion(null).buildInfoEnabled(false))));
     }
 

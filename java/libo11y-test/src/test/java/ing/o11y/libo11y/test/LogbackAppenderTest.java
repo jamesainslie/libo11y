@@ -101,8 +101,10 @@ class LogbackAppenderTest {
                 O11yLogbackAppender ignored = O11yLogbackAppender.install(rec.telemetry())) {
             LoggerFactory.getLogger("demo").error("payment failed", new IllegalStateException("card declined"));
             StructuredLogger.LogEntry entry = withMessage(rec, "payment failed").get(0);
-            assertEquals(IllegalStateException.class.getName(), entry.attributes().get("error.type"));
-            assertEquals(IllegalStateException.class.getName(), entry.attributes().get("exception.type"));
+            assertEquals(
+                    IllegalStateException.class.getName(), entry.attributes().get("error.type"));
+            assertEquals(
+                    IllegalStateException.class.getName(), entry.attributes().get("exception.type"));
             assertEquals("card declined", entry.attributes().get("exception.message"));
             String stack = (String) entry.attributes().get("exception.stacktrace");
             assertNotNull(stack);
@@ -158,7 +160,8 @@ class LogbackAppenderTest {
         assertSame(console, root.getAppender(TEST_CONSOLE));
     }
 
-    record Customer(String id, @Redact.O11yRedact(Redact.Mode.MASK) String cardNumber) {}
+    record Customer(
+            String id, @Redact.O11yRedact(Redact.Mode.MASK) String cardNumber) {}
 
     @Test
     void messageArgumentsAreScrubbedBeforeFormatting() {

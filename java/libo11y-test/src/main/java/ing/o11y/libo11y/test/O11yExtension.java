@@ -1,5 +1,6 @@
 package ing.o11y.libo11y.test;
 
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.BeforeEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
@@ -12,6 +13,9 @@ import org.junit.jupiter.api.extension.ParameterResolver;
 public final class O11yExtension implements BeforeEachCallback, AfterEachCallback, ParameterResolver {
     private static final ExtensionContext.Namespace NS = ExtensionContext.Namespace.create(O11yExtension.class);
     private static final String KEY = "recorder";
+
+    /** Creates the extension; JUnit does this for {@code @ExtendWith(O11yExtension.class)}. */
+    public O11yExtension() {}
 
     @Override
     public void beforeEach(ExtensionContext context) {
@@ -32,7 +36,7 @@ public final class O11yExtension implements BeforeEachCallback, AfterEachCallbac
     }
 
     @Override
-    public Object resolveParameter(ParameterContext parameterContext, ExtensionContext extensionContext) {
+    public @Nullable Object resolveParameter(ParameterContext parameterContext, ExtensionContext extensionContext) {
         return extensionContext.getStore(NS).get(KEY, O11yRecorder.class);
     }
 }

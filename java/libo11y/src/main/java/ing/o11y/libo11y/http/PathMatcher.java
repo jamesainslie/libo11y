@@ -1,6 +1,7 @@
 package ing.o11y.libo11y.http;
 
 import java.util.Collection;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Glob matcher for HTTP ignore paths with the syntax and results of Go's {@code path.Match}.
@@ -36,8 +37,12 @@ public final class PathMatcher {
      * {@code o11yhttp.WithIgnorePaths}, a malformed pattern never matches, so a request is never
      * rejected at request time because of configuration. A {@code null} collection or path
      * matches nothing.
+     *
+     * @param patterns the patterns, or {@code null}; a {@code null} element is skipped
+     * @param path the request path, or {@code null}
+     * @return {@code true} when a well-formed pattern matches the whole path
      */
-    public static boolean matchesAny(Collection<String> patterns, String path) {
+    public static boolean matchesAny(@Nullable Collection<? extends @Nullable String> patterns, @Nullable String path) {
         if (patterns == null || patterns.isEmpty() || path == null) {
             return false;
         }
@@ -61,9 +66,12 @@ public final class PathMatcher {
      * Reports whether {@code name} matches the whole of {@code pattern}. A {@code null} pattern
      * or name matches nothing.
      *
+     * @param pattern the pattern, or {@code null}
+     * @param name the name to match, or {@code null}
+     * @return {@code true} when the pattern matches all of {@code name}
      * @throws IllegalArgumentException if {@code pattern} is malformed
      */
-    public static boolean match(String pattern, String name) {
+    public static boolean match(@Nullable String pattern, @Nullable String name) {
         if (pattern == null || name == null) {
             return false;
         }
@@ -77,9 +85,10 @@ public final class PathMatcher {
     /**
      * Checks that {@code pattern} is well formed.
      *
+     * @param pattern the pattern
      * @throws IllegalArgumentException if {@code pattern} is {@code null} or malformed
      */
-    public static void validate(String pattern) {
+    public static void validate(@Nullable String pattern) {
         if (pattern == null) {
             throw new IllegalArgumentException("ignore path pattern must not be null");
         }
@@ -90,9 +99,10 @@ public final class PathMatcher {
      * Checks every pattern in {@code patterns} with {@link #validate(String)}. A {@code null}
      * collection is valid.
      *
+     * @param patterns the patterns, or {@code null}
      * @throws IllegalArgumentException naming the first malformed pattern
      */
-    public static void validateAll(Collection<String> patterns) {
+    public static void validateAll(@Nullable Collection<? extends @Nullable String> patterns) {
         if (patterns != null) {
             patterns.forEach(PathMatcher::validate);
         }
@@ -187,7 +197,7 @@ public final class PathMatcher {
                         return i;
                     }
                 }
-                default -> { }
+                default -> {}
             }
         }
         return pattern.length;
@@ -198,8 +208,7 @@ public final class PathMatcher {
      * {@code name} after the match, or -1 if it does not match. The whole chunk is parsed even
      * after a mismatch, so a malformed chunk is always reported.
      */
-    private static int matchChunk(int[] pattern, int c, int end, int[] name, int s)
-            throws BadPatternException {
+    private static int matchChunk(int[] pattern, int c, int end, int[] name, int s) throws BadPatternException {
         boolean failed = false;
         while (c < end) {
             failed = failed || s >= name.length;

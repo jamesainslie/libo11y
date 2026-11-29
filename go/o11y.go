@@ -600,9 +600,9 @@ func (s *SDK) Logger() *slog.Logger {
 // is still reporting, and that signal is then reported as unfinished.
 //
 // The first caller writes an o11y.telemetry.dropped event for each failed
-// signal before it returns, synchronously, as any log call on the console
-// and extra sinks is. A concurrent caller gets the result as soon as it is
-// known and can return before those events are written.
+// signal on the console and extra sinks, waiting for those writes at most
+// until its own ctx ends. A concurrent caller gets the result as soon as it
+// is known and can return before those events are written.
 //
 // The error covers every span and log export that fails while the call
 // runs, including a batch the processors export on their own goroutines
@@ -714,18 +714,36 @@ wait:
 		releaseSetupGuard()
 	}
 	close(s.shutdownDone)
+	if s.shutdownErr == nil {
+		return
+	}
 	// The OTLP log leg is down here, or still stopping, so dropped events
 	// reach the console and extra sinks only; delivery is best effort by
-	// design. It is synchronous, like every log call on those sinks, so the
-	// event is written before a host that exits after Shutdown is gone. The
-	// context may have ended by now, and a sink that checks it must still
-	// take the event, so the event goes out on one that cannot end.
-	emitCtx := context.WithoutCancel(ctx)
-	for i, st := range steps {
-		if causes[i] != nil {
-			s.emitDropped(emitCtx, st.signal, causes[i])
+	// design. The context may have ended by now, and a sink that checks it
+	// must still take the event, so the event goes out on one that cannot
+	// end, while the initiating caller waits at most until its own ctx ends.
+	emitted := make(chan struct{})
+	go func() {
+		defer close(emitted)
+		emitCtx := context.WithoutCancel(ctx)
+		for i, st := range steps {
+			if causes[i] != nil {
+				s.emitDroppedSafe(emitCtx, st.signal, causes[i])
+			}
 		}
+	}()
+	select {
+	case <-emitted:
+	case <-ctx.Done():
 	}
+}
+
+// emitDroppedSafe emits one o11y.telemetry.dropped event and recovers any
+// panic from an extra log sink so best-effort shutdown drop reporting never
+// crashes the process or blocks reporting for remaining signals.
+func (s *SDK) emitDroppedSafe(ctx context.Context, signal string, cause error) {
+	defer func() { _ = recover() }()
+	s.emitDropped(ctx, signal, cause)
 }
 
 // shutdownReserve is the most [SDK.Shutdown] keeps back from the signals'

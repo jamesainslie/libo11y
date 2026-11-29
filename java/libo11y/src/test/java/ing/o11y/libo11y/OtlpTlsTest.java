@@ -60,12 +60,39 @@ class OtlpTlsTest {
     /** Generates a self-signed key pair in {@code name}.p12 and writes its certificate to {@code name}.pem. */
     private Path keyPair(String name) throws IOException, InterruptedException {
         Path store = dir.resolve(name + ".p12");
-        keytool("-genkeypair", "-alias", name, "-keyalg", "EC", "-groupname", "secp256r1",
-                "-dname", "CN=" + name, "-ext", "SAN=ip:127.0.0.1,dns:localhost", "-validity", "2",
-                "-storetype", "PKCS12", "-keystore", store.toString(),
-                "-storepass", new String(PASS), "-keypass", new String(PASS));
-        keytool("-exportcert", "-rfc", "-alias", name, "-keystore", store.toString(),
-                "-storepass", new String(PASS), "-file", dir.resolve(name + ".pem").toString());
+        keytool(
+                "-genkeypair",
+                "-alias",
+                name,
+                "-keyalg",
+                "EC",
+                "-groupname",
+                "secp256r1",
+                "-dname",
+                "CN=" + name,
+                "-ext",
+                "SAN=ip:127.0.0.1,dns:localhost",
+                "-validity",
+                "2",
+                "-storetype",
+                "PKCS12",
+                "-keystore",
+                store.toString(),
+                "-storepass",
+                new String(PASS),
+                "-keypass",
+                new String(PASS));
+        keytool(
+                "-exportcert",
+                "-rfc",
+                "-alias",
+                name,
+                "-keystore",
+                store.toString(),
+                "-storepass",
+                new String(PASS),
+                "-file",
+                dir.resolve(name + ".pem").toString());
         return store;
     }
 
@@ -81,7 +108,8 @@ class OtlpTlsTest {
     private Path writeKeyPem(Path store, String alias) throws IOException, GeneralSecurityException {
         PrivateKey key = (PrivateKey) load(store).getKey(alias, PASS);
         String pem = "-----BEGIN PRIVATE KEY-----\n"
-                + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII)).encodeToString(key.getEncoded())
+                + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
+                        .encodeToString(key.getEncoded())
                 + "\n-----END PRIVATE KEY-----\n";
         Path out = dir.resolve(alias + ".key");
         Files.writeString(out, pem, StandardCharsets.US_ASCII);
@@ -149,9 +177,12 @@ class OtlpTlsTest {
                         "OTEL_METRICS_EXPORTER", "none",
                         "OTEL_LOGS_EXPORTER", "none",
                         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", url("/v1/traces"),
-                        "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE", dir.resolve("server.pem").toString(),
-                        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY", dir.resolve("client.key").toString(),
-                        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE", dir.resolve("client.pem").toString()))
+                        "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+                                dir.resolve("server.pem").toString(),
+                        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",
+                                dir.resolve("client.key").toString(),
+                        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+                                dir.resolve("client.pem").toString()))
                 .build());
         t.tracer("tls").spanBuilder("secure").startSpan().end();
         ShutdownReport report = t.shutdown(Duration.ofSeconds(10));
@@ -166,9 +197,12 @@ class OtlpTlsTest {
                         "OTEL_METRICS_EXPORTER", "none",
                         "OTEL_LOGS_EXPORTER", "otlp",
                         "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", url("/v1/logs"),
-                        "OTEL_EXPORTER_OTLP_CERTIFICATE", dir.resolve("server.pem").toString(),
-                        "OTEL_EXPORTER_OTLP_CLIENT_KEY", dir.resolve("client.key").toString(),
-                        "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", dir.resolve("client.pem").toString()))
+                        "OTEL_EXPORTER_OTLP_CERTIFICATE",
+                                dir.resolve("server.pem").toString(),
+                        "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+                                dir.resolve("client.key").toString(),
+                        "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+                                dir.resolve("client.pem").toString()))
                 .build());
         t.logger().info("secure record");
         ShutdownReport report = t.shutdown(Duration.ofSeconds(10));

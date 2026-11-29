@@ -44,6 +44,8 @@ final class YamlV3Parser {
     private YamlV3Parser() {}
 
     static final class SyntaxException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
         SyntaxException(String message) {
             super(message);
         }
@@ -89,8 +91,8 @@ final class YamlV3Parser {
     private static final double ALIAS_RATIO_LOW = 400_000.0;
     private static final double ALIAS_RATIO_HIGH = 4_000_000.0;
 
-    private static final Set<String> RESOLVABLE_TAGS = Set.of(
-            "", TAG_STR, TAG_BOOL, TAG_INT, TAG_FLOAT, TAG_NULL, TAG_TIMESTAMP);
+    private static final Set<String> RESOLVABLE_TAGS =
+            Set.of("", TAG_STR, TAG_BOOL, TAG_INT, TAG_FLOAT, TAG_NULL, TAG_TIMESTAMP);
 
     private static final Set<String> MERGE_TAGS = Set.of("", "!", TAG_MERGE);
 
@@ -120,18 +122,19 @@ final class YamlV3Parser {
             Map.entry("-.INF", TAG_FLOAT),
             Map.entry("<<", TAG_MERGE));
 
-    private static final Pattern YAML_STYLE_FLOAT_RE = Pattern.compile(
-            "^[-+]?(\\.[0-9]+|[0-9]+(\\.[0-9]*)?)([eE][-+]?[0-9]+)?$");
+    private static final Pattern YAML_STYLE_FLOAT_RE =
+            Pattern.compile("^[-+]?(\\.[0-9]+|[0-9]+(\\.[0-9]*)?)([eE][-+]?[0-9]+)?$");
 
-    private static final Pattern DOT_FLOAT_RE = Pattern.compile(
-            "^\\.[0-9]+([eE][-+]?[0-9]+)?$");
+    private static final Pattern DOT_FLOAT_RE = Pattern.compile("^\\.[0-9]+([eE][-+]?[0-9]+)?$");
 
-    private static final Pattern BASE64_RE = Pattern.compile(
-            "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$");
+    private static final Pattern BASE64_RE =
+            Pattern.compile("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$");
 
     private static final Pattern[] TIMESTAMP_RES = new Pattern[] {
-        Pattern.compile("^(\\d{4})-(\\d\\d?)-(\\d\\d?)T(\\d\\d?):(\\d\\d?):(\\d\\d?)(?:[.,]\\d+)?(Z|[+-](\\d\\d):(\\d\\d))$"),
-        Pattern.compile("^(\\d{4})-(\\d\\d?)-(\\d\\d?)t(\\d\\d?):(\\d\\d?):(\\d\\d?)(?:[.,]\\d+)?(Z|[+-](\\d\\d):(\\d\\d))$"),
+        Pattern.compile(
+                "^(\\d{4})-(\\d\\d?)-(\\d\\d?)T(\\d\\d?):(\\d\\d?):(\\d\\d?)(?:[.,]\\d+)?(Z|[+-](\\d\\d):(\\d\\d))$"),
+        Pattern.compile(
+                "^(\\d{4})-(\\d\\d?)-(\\d\\d?)t(\\d\\d?):(\\d\\d?):(\\d\\d?)(?:[.,]\\d+)?(Z|[+-](\\d\\d):(\\d\\d))$"),
         Pattern.compile("^(\\d{4})-(\\d\\d?)-(\\d\\d?) (\\d\\d?):(\\d\\d?):(\\d\\d?)(?:[.,]\\d+)?$"),
         Pattern.compile("^(\\d{4})-(\\d\\d?)-(\\d\\d?)$"),
     };
@@ -145,10 +148,7 @@ final class YamlV3Parser {
         } else if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
             charset = StandardCharsets.UTF_16BE;
             offset = 2;
-        } else if (raw.length >= 3
-                && (raw[0] & 0xFF) == 0xEF
-                && (raw[1] & 0xFF) == 0xBB
-                && (raw[2] & 0xFF) == 0xBF) {
+        } else if (raw.length >= 3 && (raw[0] & 0xFF) == 0xEF && (raw[1] & 0xFF) == 0xBB && (raw[2] & 0xFF) == 0xBF) {
             charset = StandardCharsets.UTF_8;
             offset = 3;
         } else {
@@ -161,7 +161,8 @@ final class YamlV3Parser {
             CharsetDecoder decoder = charset.newDecoder()
                     .onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT);
-            text = decoder.decode(ByteBuffer.wrap(raw, offset, raw.length - offset)).toString();
+            text = decoder.decode(ByteBuffer.wrap(raw, offset, raw.length - offset))
+                    .toString();
         } catch (CharacterCodingException ex) {
             throw new SyntaxException("invalid UTF input", ex);
         }
@@ -175,13 +176,15 @@ final class YamlV3Parser {
             char c = text.charAt(i);
             if (Character.isHighSurrogate(c)) {
                 if (i + 1 >= text.length() || !Character.isLowSurrogate(text.charAt(i + 1))) {
-                    throw new SyntaxException(String.format(Locale.ROOT, "control characters are not allowed: U+%04X", (int) c));
+                    throw new SyntaxException(
+                            String.format(Locale.ROOT, "control characters are not allowed: U+%04X", (int) c));
                 }
                 i++;
                 continue;
             }
             if (Character.isLowSurrogate(c)) {
-                throw new SyntaxException(String.format(Locale.ROOT, "control characters are not allowed: U+%04X", (int) c));
+                throw new SyntaxException(
+                        String.format(Locale.ROOT, "control characters are not allowed: U+%04X", (int) c));
             }
             int cp = c;
             boolean ok = cp == '\t'
@@ -246,8 +249,11 @@ final class YamlV3Parser {
             ScannerImpl scanner = new ScannerImpl(new StreamReader(probe.toString()), opts);
             while (!scanner.checkToken(Token.ID.StreamEnd)) {
                 Token token = scanner.getToken();
-                if (token instanceof ScalarToken scalar && scalar.getStyle() == DumperOptions.ScalarStyle.DOUBLE_QUOTED) {
-                    doubleQuoted.add(new int[] {scalar.getStartMark().getIndex(), scalar.getEndMark().getIndex()});
+                if (token instanceof ScalarToken scalar
+                        && scalar.getStyle() == DumperOptions.ScalarStyle.DOUBLE_QUOTED) {
+                    doubleQuoted.add(new int[] {
+                        scalar.getStartMark().getIndex(), scalar.getEndMark().getIndex()
+                    });
                 }
             }
         } catch (YAMLException ex) {
@@ -302,7 +308,9 @@ final class YamlV3Parser {
         public Token getToken() {
             Token token = delegate.getToken();
             if (token instanceof ScalarToken scalar && scalar.getStyle() == DumperOptions.ScalarStyle.DOUBLE_QUOTED) {
-                checkEscapes(scalar.getStartMark().getIndex() + 1, scalar.getEndMark().getIndex() - 1);
+                checkEscapes(
+                        scalar.getStartMark().getIndex() + 1,
+                        scalar.getEndMark().getIndex() - 1);
             }
             return token;
         }
@@ -337,7 +345,8 @@ final class YamlV3Parser {
         }
     }
 
-    private static final Pattern YAML_DIRECTIVE_RE = Pattern.compile("^%YAML[ \\t]+(\\d+)\\.(\\d+)(?:[ \\t]*(?:#.*)?)?$");
+    private static final Pattern YAML_DIRECTIVE_RE =
+            Pattern.compile("^%YAML[ \\t]+(\\d+)\\.(\\d+)(?:[ \\t]*(?:#.*)?)?$");
 
     private static void checkYamlDirectives(String text) {
         // Check %YAML directives at column 0 before document start or after '...'.
@@ -359,11 +368,12 @@ final class YamlV3Parser {
                     if (major != 1 || minor != 1) {
                         throw new SyntaxException("found incompatible YAML document");
                     }
-                } else if (line.startsWith("%TAG") || line.trim().isEmpty() || line.trim().startsWith("#")) {
+                } else if (line.startsWith("%TAG")
+                        || line.trim().isEmpty()
+                        || line.trim().startsWith("#")) {
                     // still in directive header
-                } else if (line.equals("---") || line.startsWith("--- ") || line.startsWith("---\t")) {
-                    inDirectiveZone = false;
                 } else {
+                    // A document start marker, or any other line, ends the directive header.
                     inDirectiveZone = false;
                 }
             } else if (line.equals("...") || line.startsWith("... ") || line.startsWith("...\t")) {
@@ -385,7 +395,8 @@ final class YamlV3Parser {
 
             String normalized = rewriteApostropheEscapes(text, opts);
             Scanner scanner = new EscapeCheckingScanner(
-                    new ScannerImpl(new StreamReader(normalized), opts), normalized.codePoints().toArray());
+                    new ScannerImpl(new StreamReader(normalized), opts),
+                    normalized.codePoints().toArray());
             Parser parser = new ParserImpl(scanner);
             Event first = parser.getEvent();
             if (!(first instanceof StreamStartEvent)) {
@@ -440,10 +451,7 @@ final class YamlV3Parser {
     }
 
     private static Node composeNode(
-            Parser parser,
-            Map<String, Node> anchors,
-            IdentityHashMap<AliasNode, Node> aliases,
-            int depth) {
+            Parser parser, Map<String, Node> anchors, IdentityHashMap<AliasNode, Node> aliases, int depth) {
         if (depth > MAX_DEPTH) {
             throw new SyntaxException("the document nests too deeply");
         }
@@ -631,10 +639,14 @@ final class YamlV3Parser {
 
     private static boolean isTimestamp(String s) {
         if (s.length() < 5
-                || s.charAt(0) < '0' || s.charAt(0) > '9'
-                || s.charAt(1) < '0' || s.charAt(1) > '9'
-                || s.charAt(2) < '0' || s.charAt(2) > '9'
-                || s.charAt(3) < '0' || s.charAt(3) > '9'
+                || s.charAt(0) < '0'
+                || s.charAt(0) > '9'
+                || s.charAt(1) < '0'
+                || s.charAt(1) > '9'
+                || s.charAt(2) < '0'
+                || s.charAt(2) > '9'
+                || s.charAt(3) < '0'
+                || s.charAt(3) > '9'
                 || s.charAt(4) != '-') {
             return false;
         }

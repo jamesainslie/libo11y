@@ -22,13 +22,20 @@ import org.springframework.context.annotation.Bean;
         afterName = "org.springframework.boot.micrometer.observation.autoconfigure.ObservationAutoConfiguration")
 @ConditionalOnProperty(prefix = "libo11y", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class O11yObservationAutoConfiguration {
+    /** Creates the auto-configuration; Spring Boot does this when it applies it. */
+    public O11yObservationAutoConfiguration() {}
 
-    /** A registry carrying every observation handler and predicate bean. */
+    /**
+     * A registry carrying every observation handler and predicate bean.
+     *
+     * @param predicates the predicate beans, registered in their order
+     * @param handlers the handler beans, registered in their order
+     * @return the registry
+     */
     @Bean
     @ConditionalOnMissingBean
     public ObservationRegistry libo11yObservationRegistry(
-            ObjectProvider<ObservationPredicate> predicates,
-            ObjectProvider<ObservationHandler<?>> handlers) {
+            ObjectProvider<ObservationPredicate> predicates, ObjectProvider<ObservationHandler<?>> handlers) {
         ObservationRegistry registry = ObservationRegistry.create();
         predicates.orderedStream().forEach(registry.observationConfig()::observationPredicate);
         handlers.orderedStream().forEach(registry.observationConfig()::observationHandler);

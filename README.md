@@ -126,9 +126,10 @@ telemetry.consent.grant();
 ```
 
 `endpoint` points at the gateway, and `clientToken` is the app's public
-token for it. The RUM packages are not on npm yet. Until their first npm
-publish, they install from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0).
+token for it. `@libo11y/rum`, its adapters, `@libo11y/rum-replay`, and
+`@libo11y/sourcemaps` install directly from npm (and are also attached as
+tarballs to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 The gateway installs with `go install` or as the
 `ghcr.io/jamesainslie/o11yrum-gateway` image, as
 [Installation (Go)](#installation-go) shows. Every RUM group in the
@@ -192,8 +193,8 @@ forwards it to your collector. It also stores session replay from
 on request. Install the command or pull the image:
 
 ```sh
-go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.2.0
-docker pull ghcr.io/jamesainslie/o11yrum-gateway:0.2.0
+go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.4.0
+docker pull ghcr.io/jamesainslie/o11yrum-gateway:0.4.0
 ```
 
 [`go/o11yrum/README.md`](go/o11yrum/README.md) covers configuration and
@@ -300,14 +301,11 @@ OpenTelemetry JS 3.x. `@libo11y/server` and `@libo11y/test` run on Bun
 by default they record nothing until the application grants consent.
 `@libo11y/rum`, its adapters `@libo11y/rum-react`,
 `@libo11y/rum-tanstack-router` and `@libo11y/rum-connect`, and
-`@libo11y/sourcemaps` first ship in `ts/v0.3.0`. `@libo11y/rum-replay`
-and `@libo11y/react-native`, the platform for React Native apps on
-Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native` is a
-preview whose API can change in a minor release. These seven packages
-are not on npm yet. Until their first npm publish, they install from the
-tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs.
+`@libo11y/sourcemaps` first ship in `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native`, the platform for React
+Native apps on Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native`
+is a preview whose API can change in a minor release. All thirteen shipped
+packages are published on npm at `0.4.0` (and attached as tarballs to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native`, RUM for React Native apps over
 `@libo11y/react-native`, is in development and has not shipped yet. It
 first ships in the next TypeScript release.
@@ -751,9 +749,8 @@ The TypeScript packages release in lockstep. One `ts/vX.Y.Z` tag publishes
 npm trusted publishing. The first version on npm is 0.1.1, and
 `@libo11y/web` and `@libo11y/webext` join at 0.2.1. The RUM packages and
 `@libo11y/sourcemaps` first ship in `ts/v0.3.0`, and
-`@libo11y/rum-replay` and `@libo11y/react-native` in `ts/v0.4.0`. None of
-them is on npm yet, so they install from the latest release's tarballs
-until their first publish.
+`@libo11y/rum-replay` and `@libo11y/react-native` in `ts/v0.4.0`; all
+seven join npm at `0.4.0`.
 The TypeScript packages implement spec 1.3.0. Each
 TypeScript release is listed in [`ts/CHANGELOG.md`](ts/CHANGELOG.md).
 Trusted publishing cannot create a package on npm, so a release leaves a

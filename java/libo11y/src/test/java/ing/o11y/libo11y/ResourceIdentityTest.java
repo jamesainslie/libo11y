@@ -30,7 +30,7 @@ class ResourceIdentityTest {
                 .build());
         try {
             Resource res = t.resource();
-            assertEquals(Boolean.TRUE, res.getAttribute(AttributeKey.booleanKey(Spec.Attributes.BUILD_MODIFIED.getKey())));
+            assertEquals(true, res.getAttribute(AttributeKey.booleanKey(Spec.Attributes.BUILD_MODIFIED.getKey())));
             assertEquals("2026-01-02T03:04:05Z", attr(res, Spec.Attributes.BUILD_TIME.getKey()));
         } finally {
             t.shutdown();
@@ -60,10 +60,19 @@ class ResourceIdentityTest {
             assertNotNull(attr(res, "process.runtime.name"));
             assertNotNull(attr(res, "process.runtime.version"));
             for (String absent : List.of(
-                    "process.runtime.description", "process.pid", "host.arch", "os.type",
-                    "process.command_line", "process.command_args", "host.id")) {
-                assertNull(res.getAttributes().asMap().keySet().stream()
-                        .filter(k -> k.getKey().equals(absent)).findFirst().orElse(null), absent);
+                    "process.runtime.description",
+                    "process.pid",
+                    "host.arch",
+                    "os.type",
+                    "process.command_line",
+                    "process.command_args",
+                    "host.id")) {
+                assertNull(
+                        res.getAttributes().asMap().keySet().stream()
+                                .filter(k -> k.getKey().equals(absent))
+                                .findFirst()
+                                .orElse(null),
+                        absent);
             }
         } finally {
             t.shutdown();
@@ -71,31 +80,44 @@ class ResourceIdentityTest {
     }
 
     @Test
-    void containerIdMatchesTheGoCgroupDetector() {
+    void containerIdFollowsTheOpenTelemetryJavaCgroupV1Rule() {
+        String a = "ac679f8a8319c8cf7d38e1adf263bc08d231f2ff81abda3915f6e8ba4d64156a";
+        String b = "dc579f8a8319c8cf7d38e1adf263bc08d230600179b07acfd7eaf9646778dc31";
         Map<String, String> cases = new java.util.LinkedHashMap<>();
-        cases.put("13:name=systemd:/podruntime/docker/kubepods/docker-dc579f8a8319c8cf7d38e1adf263bc08d23",
-                "dc579f8a8319c8cf7d38e1adf263bc08d23");
-        cases.put("11:devices:/kubepods.slice/crio-dc679f8a8319c8cf7d38e1adf263bc08d23.scope",
-                "dc679f8a8319c8cf7d38e1adf263bc08d23");
-        cases.put("1:name=systemd:/pod/d86d75589bf6cc254f3e2cc29debdf85dde404998aa128997a819ff991827356",
-                "d86d75589bf6cc254f3e2cc29debdf85dde404998aa128997a819ff991827356");
-        cases.put("0::/kubepods/burstable/podABC/cri-containerd:"
-                        + "e857a4bf04e0a6b0d3b1b9f3d6e2c1a0f9e8d7c6b5a4938271605f4e3d2c1b0a",
-                "e857a4bf04e0a6b0d3b1b9f3d6e2c1a0f9e8d7c6b5a4938271605f4e3d2c1b0a");
-        cases.put("0::/docker/abc123", "abc123");
-        cases.put("0::/user.slice/abc123 ", "abc123");
-        cases.put("0::/aa-bb-cc", "cc");
+        cases.put("13:name=systemd:/podruntime/docker/kubepods/docker-" + b, b);
+        cases.put("13:name=systemd:/podruntime/docker/kubepods/" + a + ".aaaa", a);
+        cases.put("11:devices:/kubepods.slice/crio-" + a + ".scope", a);
+        cases.put("1:name=systemd:/pod/" + b, b);
+        cases.put("0::/kubepods/burstable/podABC/cri-containerd:" + a, a);
+        cases.put("11:perf_event:/kubepods.slice/kubepods-burstable.slice/cri-containerd-" + b + ".scope", b);
         cases.forEach((line, want) -> assertEquals(want, ResourceComposer.containerIdFromCgroup(line), line));
-        for (String none : List.of("0::/", "0::/init.scope", "no slash here", "0::/a-xyz", "0::/x/aa-zz", "")) {
+        for (String none : List.of(
+                "0::/",
+                "0::/init.scope",
+                "no slash here",
+                "",
+                // Hex runs that are not a 64-digit container ID: the Go pattern accepts these.
+                "0::/docker/abc123",
+                "0::/aa-bb-cc",
+                "0::/user.slice/user-1000.slice",
+                "0::/user.slice/user-1000.slice/session-3.scope",
+                "13:name=systemd:/podruntime/docker/kubepods/docker-dc579f8a8319c8cf7d38e1adf263bc08d23",
+                "0::/docker/" + a.toUpperCase(java.util.Locale.ROOT),
+                "0::/docker/" + a + "0")) {
             assertNull(ResourceComposer.containerIdFromCgroup(none), none);
         }
-        assertEquals("beef", ResourceComposer.containerIdFromCgroup("12:cpu:/\n0::/docker/beef\n0::/docker/cafe\n"));
+        assertEquals(
+                b,
+                ResourceComposer.containerIdFromCgroup("12:cpu:/user.slice/user-1000.slice/session-3.scope\n0::/docker/"
+                        + b + "\n0::/docker/" + a + "\n"),
+                "the first line that holds an ID wins");
     }
 
     @Test
     void gcDurationIsAHistogramOfCollectionsWithNameAndAction() throws InterruptedException {
         CollectingReader reader = new CollectingReader();
-        Telemetry t = O11y.init(TestReaders.baseOptions(reader).runtimeMetrics(true).build());
+        Telemetry t =
+                O11y.init(TestReaders.baseOptions(reader).runtimeMetrics(true).build());
         try {
             List<MetricData> gc = List.of();
             long deadline = System.nanoTime() + 10_000_000_000L;
@@ -117,8 +139,9 @@ class ResourceIdentityTest {
                 assertNotNull(p.getAttributes().get(AttributeKey.stringKey("jvm.gc.action")));
                 assertTrue(p.getCount() > 0);
             }
-            assertEquals(List.of(0.01, 0.1, 1.0, 10.0), md.getHistogramData().getPoints().iterator().next()
-                    .getBoundaries());
+            assertEquals(
+                    List.of(0.01, 0.1, 1.0, 10.0),
+                    md.getHistogramData().getPoints().iterator().next().getBoundaries());
 
             MetricData used = reader.named("jvm.memory.used").get(0);
             assertEquals(MetricDataType.LONG_SUM, used.getType());

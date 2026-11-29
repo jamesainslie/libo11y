@@ -172,7 +172,9 @@ class AsyncRequestTelemetryTest {
     }
 
     private List<SpanData> serverSpans() {
-        return recorder.spans().stream().filter(s -> s.getKind() == SpanKind.SERVER).toList();
+        return recorder.spans().stream()
+                .filter(s -> s.getKind() == SpanKind.SERVER)
+                .toList();
     }
 
     private SpanData onlyServerSpan() {

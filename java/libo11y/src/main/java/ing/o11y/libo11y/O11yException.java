@@ -1,7 +1,14 @@
 package ing.o11y.libo11y;
 
-/** Typed error raised by libo11y initialization and runtime contract checks. */
+import org.jspecify.annotations.Nullable;
+
+/**
+ * The typed error libo11y raises from setup and from its contract checks. {@link #code()} says
+ * which contract failed, so a caller can branch on it.
+ */
 public final class O11yException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
     /** What went wrong, for callers that branch on the failure. */
     public enum ErrorCode {
         /**
@@ -39,18 +46,37 @@ public final class O11yException extends RuntimeException {
         INVALID_CARRIER
     }
 
+    /** What went wrong. */
     private final ErrorCode code;
 
+    /**
+     * Creates the exception.
+     *
+     * @param code what went wrong
+     * @param message the detail, for a person to read
+     */
     public O11yException(ErrorCode code, String message) {
         super(message);
         this.code = code;
     }
 
-    public O11yException(ErrorCode code, String message, Throwable cause) {
+    /**
+     * Creates the exception with the failure that caused it.
+     *
+     * @param code what went wrong
+     * @param message the detail, for a person to read
+     * @param cause the underlying failure, or {@code null}
+     */
+    public O11yException(ErrorCode code, String message, @Nullable Throwable cause) {
         super(message, cause);
         this.code = code;
     }
 
+    /**
+     * Returns what went wrong.
+     *
+     * @return the error code
+     */
     public ErrorCode code() {
         return code;
     }

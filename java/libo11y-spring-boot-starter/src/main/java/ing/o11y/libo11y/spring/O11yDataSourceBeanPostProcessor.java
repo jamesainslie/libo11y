@@ -3,9 +3,11 @@ package ing.o11y.libo11y.spring;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.jdbc.O11yDataSource;
 import java.lang.reflect.Modifier;
+import java.sql.Connection;
 import javax.sql.DataSource;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.aopalliance.intercept.MethodInvocation;
+import org.jspecify.annotations.Nullable;
 import org.springframework.aop.ProxyMethodInvocation;
 import org.springframework.aop.framework.Advised;
 import org.springframework.aop.framework.ProxyFactory;
@@ -20,7 +22,9 @@ import org.springframework.util.ClassUtils;
  * concrete type (for example {@code HikariDataSource}). Only a final pool class falls back to a
  * proxy of its interfaces. The proxy intercepts {@code getConnection}, and {@code unwrap} and {@code
  * isWrapperFor} report the proxy itself for any type it implements and otherwise delegate to the
- * pool.
+ * pool. A pool bean that is already an unfrozen Spring AOP proxy gets the interceptor as its first
+ * advice instead; {@code getConnection} still runs every existing advisor before the pool and only
+ * instruments the connection they return.
  *
  * <p>Nothing happens at startup: the telemetry and the properties are looked up lazily, no
  * connection is opened, and {@code db.system.name}, unless {@code libo11y.jdbc.db-system} sets it,
@@ -39,8 +43,7 @@ public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor 
      *     {@code libo11y.jdbc.db-namespace}
      */
     public O11yDataSourceBeanPostProcessor(
-            ObjectProvider<Telemetry> telemetryProvider,
-            ObjectProvider<O11yProperties> propertiesProvider) {
+            ObjectProvider<Telemetry> telemetryProvider, ObjectProvider<O11yProperties> propertiesProvider) {
         this.telemetryProvider = telemetryProvider;
         this.propertiesProvider = propertiesProvider;
     }
@@ -78,22 +81,23 @@ public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor 
     }
 
     /**
-     * Routes connections through an {@link O11yDataSource} that is built on first use around the
-     * proxy's target, never the proxy itself, so the wrapper cannot call back into this interceptor.
+     * Instruments each connection the rest of the proxy chain returns with an {@link O11yDataSource}
+     * built on first use around the proxy's target, never the proxy itself, so the wrapper cannot
+     * call back into this interceptor.
      */
     private final class Interceptor implements MethodInterceptor {
-        private volatile DataSource instrumented;
+        private volatile @Nullable O11yDataSource instrumented;
 
         @Override
-        public Object invoke(MethodInvocation invocation) throws Throwable {
-            Object[] args = invocation.getArguments();
+        public @Nullable Object invoke(MethodInvocation invocation) throws Throwable {
+            @Nullable Object[] args = invocation.getArguments();
             switch (invocation.getMethod().getName()) {
                 case "getConnection" -> {
-                    DataSource ds = instrumented((DataSource) invocation.getThis());
-                    if (ds == null) {
-                        return invocation.proceed();
-                    }
-                    return args.length == 2 ? ds.getConnection((String) args[0], (String) args[1]) : ds.getConnection();
+                    // proceed() runs every other advisor on the proxy before the pool, so routing or
+                    // authorization advice still applies; only the connection it returns is wrapped.
+                    Object result = invocation.proceed();
+                    O11yDataSource ds = invocation.getThis() instanceof DataSource target ? instrumented(target) : null;
+                    return ds != null && result instanceof Connection conn ? ds.wrapConnection(conn) : result;
                 }
                 case "unwrap" -> {
                     if (args.length == 1 && args[0] instanceof Class<?> iface && iface.isInstance(proxy(invocation))) {
@@ -112,13 +116,13 @@ public final class O11yDataSourceBeanPostProcessor implements BeanPostProcessor 
             return invocation.proceed();
         }
 
-        private Object proxy(MethodInvocation invocation) {
+        private @Nullable Object proxy(MethodInvocation invocation) {
             return invocation instanceof ProxyMethodInvocation pmi ? pmi.getProxy() : invocation.getThis();
         }
 
         /** Returns the instrumented view of the pool, or {@code null} while no telemetry exists. */
-        private DataSource instrumented(DataSource target) {
-            DataSource ds = instrumented;
+        private @Nullable O11yDataSource instrumented(DataSource target) {
+            O11yDataSource ds = instrumented;
             if (ds != null) {
                 return ds;
             }

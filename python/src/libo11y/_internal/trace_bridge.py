@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import cast
 
 from opentelemetry import trace as trace_api
+from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.context import Context
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import (
@@ -27,10 +29,11 @@ from opentelemetry.sdk.trace.sampling import (
     Sampler,
     TraceIdRatioBased,
 )
+from opentelemetry.sdk.util import BoundedList
 from opentelemetry.trace import Link, SpanKind
-from opentelemetry.util.types import Attributes
+from opentelemetry.util.types import Attributes, AttributeValue
 
-from libo11y._internal.env import EnvView
+from libo11y._internal.env import SDK_DISABLED, EnvView
 from libo11y._internal.exporters import (
     ExportFailures,
     ObservedSpanExporter,
@@ -41,8 +44,39 @@ from libo11y._internal.exporters import (
 )
 from libo11y._internal.logs_bridge import span_contextmanager
 from libo11y._internal.policy import SensitivityPolicy
+from libo11y.errors import O11yError
 from libo11y.options import Options
 from libo11y.spec import Signal
+
+
+def _preserve_bounded_attrs(
+    original: object,
+    updated: Mapping[str, AttributeValue],
+) -> Attributes:
+    """Wrap updated attributes while preserving SDK BoundedAttributes limits and drop counts."""
+    if isinstance(original, BoundedAttributes):
+        bounded = BoundedAttributes(
+            maxlen=original.maxlen,
+            attributes=updated,
+            immutable=True,
+            max_value_len=original.max_value_len,
+        )
+        bounded.dropped += original.dropped
+        return bounded
+    return MappingProxyType(updated)
+
+
+def _preserve_bounded_list[T](original: object, items: Sequence[T]) -> Sequence[T]:
+    """Wrap items while preserving SDK BoundedList limits and drop counts."""
+    if isinstance(original, BoundedList):
+        orig_list = cast(BoundedList[object], original)
+        orig_dq: object = getattr(orig_list, "_dq", None)
+        maxlen: object = getattr(orig_dq, "maxlen", None)
+        bl = cast(BoundedList[T], BoundedList(maxlen if isinstance(maxlen, int) else None))
+        bl.extend(items)
+        bl.dropped = orig_list.dropped
+        return bl
+    return tuple(items)
 
 
 def _redact_span(span: ReadableSpan, policy: SensitivityPolicy) -> tuple[ReadableSpan, bool]:
@@ -55,10 +89,11 @@ def _redact_span(span: ReadableSpan, policy: SensitivityPolicy) -> tuple[Readabl
         ev_attrs, ev_ch = policy.classify_flat(Signal.TRACES, ev.attributes)
         if ev_ch:
             events_changed = True
+            raw_ev_attrs: object = getattr(ev, "_attributes", ev.attributes)
             new_events.append(
                 Event(
                     name=ev.name,
-                    attributes=ev_attrs,
+                    attributes=_preserve_bounded_attrs(raw_ev_attrs, ev_attrs),
                     timestamp=ev.timestamp,
                 )
             )
@@ -71,21 +106,43 @@ def _redact_span(span: ReadableSpan, policy: SensitivityPolicy) -> tuple[Readabl
         lk_attrs, lk_ch = policy.classify_flat(Signal.TRACES, lk.attributes)
         if lk_ch:
             links_changed = True
-            new_links.append(Link(context=lk.context, attributes=lk_attrs))
+            raw_lk_attrs: object = getattr(lk, "_attributes", lk.attributes)
+            new_links.append(
+                Link(
+                    context=lk.context,
+                    attributes=_preserve_bounded_attrs(raw_lk_attrs, lk_attrs),
+                )
+            )
         else:
             new_links.append(lk)
 
     if not (attrs_changed or events_changed or links_changed):
         return span, False
 
+    raw_span_attrs: object = getattr(span, "_attributes", span.attributes)
+    raw_span_events: object = getattr(span, "_events", span.events)
+    raw_span_links: object = getattr(span, "_links", span.links)
+
     redacted = ReadableSpan(
         name=span.name,
         context=span.context,
         parent=span.parent,
         resource=span.resource,
-        attributes=MappingProxyType(attrs),
-        events=tuple(new_events),
-        links=tuple(new_links),
+        attributes=(
+            _preserve_bounded_attrs(raw_span_attrs, attrs)
+            if attrs_changed
+            else cast(Attributes, raw_span_attrs)
+        ),
+        events=(
+            _preserve_bounded_list(raw_span_events, new_events)
+            if events_changed
+            else cast(Sequence[Event], raw_span_events)
+        ),
+        links=(
+            _preserve_bounded_list(raw_span_links, new_links)
+            if links_changed
+            else cast(Sequence[Link], raw_span_links)
+        ),
         kind=span.kind,
         instrumentation_scope=span.instrumentation_scope,
         status=span.status,
@@ -328,6 +385,12 @@ def build_tracer_provider(
         span_limits=_build_span_limits(env),
         active_span_processor=_ShutdownSafeSpanProcessors(),
     )
+    # TracerProvider reads os.environ["OTEL_SDK_DISABLED"] directly; align it
+    # with our resolved EnvView so explicit env= and HERMETIC stay authoritative.
+    if getattr(provider, "_disabled", False):
+        provider._disabled = False  # pyright: ignore[reportPrivateUsage]
+    if getattr(provider, "_disabled", False):
+        raise O11yError(f"o11y: TracerProvider was disabled by ambient {SDK_DISABLED}")
     processors, kind = _span_processors(opts, env, policy, failures)
     for processor in processors:
         provider.add_span_processor(processor)

@@ -8,6 +8,7 @@ import io.opentelemetry.context.propagation.TextMapPropagator;
 import io.opentelemetry.context.propagation.TextMapSetter;
 import java.util.Collection;
 import java.util.function.Predicate;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Wraps a {@link TextMapPropagator} so outgoing {@code inject} filters baggage keys
@@ -15,9 +16,9 @@ import java.util.function.Predicate;
  */
 public final class BaggageEgressPropagator implements TextMapPropagator {
     private final TextMapPropagator delegate;
-    private final Predicate<String> allowKey;
+    private final @Nullable Predicate<String> allowKey;
 
-    public BaggageEgressPropagator(TextMapPropagator delegate, Predicate<String> allowKey) {
+    public BaggageEgressPropagator(TextMapPropagator delegate, @Nullable Predicate<String> allowKey) {
         this.delegate = delegate;
         this.allowKey = allowKey;
     }
@@ -28,18 +29,19 @@ public final class BaggageEgressPropagator implements TextMapPropagator {
     }
 
     @Override
-    public <C> void inject(Context context, C carrier, TextMapSetter<C> setter) {
+    public <C> void inject(Context context, @Nullable C carrier, TextMapSetter<C> setter) {
         Context filtered = filterBaggage(context);
         delegate.inject(filtered, carrier, setter);
     }
 
     @Override
-    public <C> Context extract(Context context, C carrier, TextMapGetter<C> getter) {
+    public <C> Context extract(Context context, @Nullable C carrier, TextMapGetter<C> getter) {
         return delegate.extract(context, carrier, getter);
     }
 
     public Context filterBaggage(Context context) {
-        if (allowKey == null) {
+        Predicate<String> allow = allowKey;
+        if (allow == null) {
             return context;
         }
         Baggage current = Baggage.fromContext(context);
@@ -48,7 +50,7 @@ public final class BaggageEgressPropagator implements TextMapPropagator {
         }
         BaggageBuilder builder = Baggage.builder();
         current.forEach((key, entry) -> {
-            if (allowKey.test(key)) {
+            if (allow.test(key)) {
                 builder.put(key, entry.getValue(), entry.getMetadata());
             }
         });

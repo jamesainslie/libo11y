@@ -538,6 +538,7 @@ func render(m *model) (map[string]string, error) {
 	outputs[javaSpecPath] = javaSpec
 	outputs[javaTablesPath] = javaTables
 	outputs[javaGoPrintPath] = genJavaGoPrint()
+	outputs[javaPackageInfoPath] = genJavaPackageInfo(m)
 	mcpRegistry, err := genMCPRegistry(m)
 	if err != nil {
 		return nil, err

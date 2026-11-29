@@ -16,13 +16,13 @@ are in [`CHANGELOG.md`](CHANGELOG.md).
 Install the command:
 
 ```sh
-go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.2.0
+go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.4.0
 ```
 
 Or run the container image, built for `linux/amd64` and `linux/arm64`:
 
 ```sh
-docker pull ghcr.io/jamesainslie/o11yrum-gateway:0.2.0
+docker pull ghcr.io/jamesainslie/o11yrum-gateway:0.4.0
 ```
 
 Each release tags the image `X.Y.Z`. A release without a `-prerelease`
@@ -32,11 +32,11 @@ digest. Every
 image carries build provenance, which you can check before you mirror it:
 
 ```sh
-gh attestation verify oci://ghcr.io/jamesainslie/o11yrum-gateway:0.2.0 --repo jamesainslie/libo11y
+gh attestation verify oci://ghcr.io/jamesainslie/o11yrum-gateway:0.4.0 --repo jamesainslie/libo11y
 ```
 
 Use the module as a library with `go get
-github.com/jamesainslie/libo11y/go/o11yrum@v0.2.0`. It requires
+github.com/jamesainslie/libo11y/go/o11yrum@v0.4.0`. It requires
 `github.com/jamesainslie/libo11y/go` v0.4.0 or later.
 
 ## Running the gateway
@@ -67,21 +67,68 @@ process; during the drain it is ignored.
 ### The batch sink and the OTEL_EXPORTER_OTLP_* fallback
 
 Batches go to the collector `sinks.otlp.endpoint` names, as OTLP/HTTP
-protobuf. When the configuration leaves it unset, the gateway reads the
-same variables its own telemetry uses:
+protobuf (`protocol: http/protobuf`, the default) or OTLP/gRPC
+(`protocol: grpc`). For gRPC, `http://` dials plaintext and requires an
+explicit port (such as `http://collector:4317`), `https://` dials TLS
+with the system root CAs (defaulting to port 443), the endpoint must not
+carry a path, and `headers` are sent as outgoing metadata with lowercased
+keys (reserved HTTP/2 and gRPC headers such as `connection`,
+`content-type`, `user-agent`, `te` and `grpc-*` are refused; keys ending
+in `-bin` are base64-encoded on the wire by grpc-go). Neither protocol
+allows userinfo, query strings or fragments in `endpoint`, and HTTP
+redirects are not followed. When the configuration leaves
+`sinks.otlp.endpoint` unset, the gateway reads three of the standard
+`OTEL_EXPORTER_OTLP_*` variables:
 
-- `OTEL_EXPORTER_OTLP_ENDPOINT` becomes the sink's endpoint. The signal
-  specific variables, such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, are
-  not read for the sink.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` becomes the sink's endpoint.
+- `OTEL_EXPORTER_OTLP_PROTOCOL` sets the sink's protocol when the
+  configuration leaves `sinks.otlp.protocol` unset. It accepts
+  `http/protobuf` (or unset) and `grpc`; any other value stops the
+  gateway at startup unless `sinks.otlp.protocol` or
+  `sinks.otlp.endpoint` is set.
 - `OTEL_EXPORTER_OTLP_HEADERS` adds its headers. A header the
-  configuration sets wins.
-- `OTEL_EXPORTER_OTLP_PROTOCOL` must be unset or `http/protobuf`, because
-  that is what the sink speaks. When the endpoint comes from the
-  environment, any other value stops the gateway at startup. Set `sinks.otlp.endpoint` to send the gateway's own telemetry
-  over gRPC and the batches over HTTP.
+  configuration sets wins (matched case-insensitively).
 
-With neither set, the gateway accepts and validates batches but forwards
-them nowhere. It still derives metrics from them.
+Other `OTEL_EXPORTER_OTLP_*` variables (including signal-specific ones
+such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, and `_CERTIFICATE`,
+`_CLIENT_CERTIFICATE`, `_CLIENT_KEY`, `_COMPRESSION`, `_TIMEOUT` and
+`_INSECURE`) apply only to the gateway's own telemetry, not to the batch
+sink.
+
+With neither `sinks.otlp.endpoint` nor `OTEL_EXPORTER_OTLP_ENDPOINT` set,
+the gateway accepts and validates batches but forwards them nowhere. It
+still derives metrics from them.
+
+Two operational notes for `protocol: grpc`:
+
+- **Message size limit.** The OpenTelemetry Collector's gRPC receiver
+  caps incoming messages at 4 MiB by default (its HTTP receiver allows
+  20 MiB), while the gateway accepts decompressed browser batches up to
+  `edge.max_decompressed_bytes` (default 5 MiB) and then enriches them.
+  Raise `max_recv_msg_size_mib` on the collector's gRPC receiver (for
+  example to `8`) or lower `edge.max_decompressed_bytes` so accepted
+  batches are not rejected with `ResourceExhausted` (which the gateway
+  answers with `413` so browsers do not retry them forever).
+- **Kubernetes load balancing.** gRPC keeps one HTTP/2 connection per
+  gateway replica under grpc-go's default `pick_first` policy, which pins
+  all batches from a replica to a single collector pod behind a
+  `ClusterIP` Service (and even behind a headless Service without
+  client-side round-robin). Use a service mesh or L7 proxy for per-RPC
+  balancing across collector replicas, or stick with `http/protobuf`.
+
+Both `http/protobuf` and `grpc` classify collector outcomes per the OTLP
+specification (plus HTTP `408` as gateway timeout policy): retryable
+failures (HTTP `408`/`429`/`502`/`503`/`504`, gRPC
+`Unavailable`/`DeadlineExceeded`/`Canceled`/`Aborted`/`OutOfRange`/
+`DataLoss`, and `ResourceExhausted` with `RetryInfo`) answer `503` with
+`Retry-After` (honoring the collector's `Retry-After` or `RetryInfo`
+delay, capped at 5 minutes); permanent rejections answer `400`, `413` or
+`500` without `Retry-After` so clients drop unrecoverable batches.
+Collector `PartialSuccess` rejections are acknowledged `200` (not
+replayed on single-sink deployments; with multiple sinks, a transient
+error on another sink still answers `503` and retries all sinks) and
+surfaced in the gateway's partial-success response and in
+`o11yrum.records.dropped` under `o11yrum.reason=sink_partial`.
 
 ### The shared rate limit
 
@@ -172,7 +219,7 @@ The script path is the URL's path, so one upload serves every origin and
 unknown app and an app without uploads all answer 401, and each failed
 attempt spends the client's rate limit. Authenticated uploads are not
 rate limited. `@libo11y/sourcemaps` and its `libo11y-sourcemaps` command
-upload a build's maps. That package is not on npm yet.
+upload a build's maps.
 
 Each frame is looked up by the resource's `service.version` and
 `o11y.rum.app.update_id` (a record's own update ID wins). A resolved frame
@@ -200,6 +247,12 @@ request. Frames past that budget count as `skipped`. `o11yrum.symbolication.fram
 counts frames by `o11yrum.result`: `hit`, `unmapped`, `miss`, `error` and
 `skipped`. `o11yrum.sourcemaps.uploads` counts uploads by outcome. A
 failing store is logged at most once a minute.
+
+External Go tools can call the same symbolicator and fingerprint logic
+directly through `Symbolicator`: `NewSymbolicator(store, cfg)` resolves
+maps from an `ObjectStore` using the gateway key layout, and
+`NewDirSymbolicator(dir, cfg)` resolves `.map` files from a local build
+output directory.
 
 ## Session replay
 

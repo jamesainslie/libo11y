@@ -162,8 +162,11 @@ test("assertCorrelated reports a record without its span's trace ID, or with ano
   const log = { body: "x", level: "info", severityNumber: 9, attributes: {} } as const;
   assert.deepEqual(
     correlationProblems([
-      { log, active },
-      { log: { ...log, body: "y", traceId: "11111111111111111111111111111111" }, active },
+      { log: { ...log, spanId: active.spanId }, active },
+      {
+        log: { ...log, body: "y", traceId: "11111111111111111111111111111111", spanId: active.spanId },
+        active,
+      },
       { log: { ...log, body: "z" }, active: undefined },
       { log: { ...log, body: "ok", traceId: active.traceId, spanId: active.spanId }, active },
     ]),
@@ -177,6 +180,27 @@ test("assertCorrelated reports a record without its span's trace ID, or with ano
 
 test("fail throws one AssertionError carrying every problem", () => {
   assert.throws(() => fail(["one", "two"]), failsWith("one\ntwo"));
+});
+
+test("assertCorrelated reports a missing or different span ID even when the trace ID matches", () => {
+  const active = { traceId: "0af7651916cd43dd8448eb211c80319c", spanId: "b7ad6b7169203331", traceFlags: 1 };
+  const log = {
+    body: "missing",
+    level: "info",
+    severityNumber: 9,
+    attributes: {},
+    traceId: active.traceId,
+  } as const;
+  assert.deepEqual(
+    correlationProblems([
+      { log, active },
+      { log: { ...log, body: "wrong", spanId: "1111111111111111" }, active },
+    ]),
+    [
+      'o11ytest: correlated record "missing" has no span_id attribute',
+      'o11ytest: record "wrong" span_id "1111111111111111" does not match its span "b7ad6b7169203331"',
+    ],
+  );
 });
 
 test("assertTriangle reports a missing span", async () => {
@@ -238,7 +262,10 @@ test("assertCorrelated fails for a record emitted with another context while a s
     });
     assert.throws(
       () => rec.assertCorrelated(),
-      failsWith('o11ytest: correlated record "lost" has no trace_id attribute'),
+      failsWith(
+        'o11ytest: correlated record "lost" has no trace_id attribute\n' +
+          'o11ytest: correlated record "lost" has no span_id attribute',
+      ),
     );
   });
 });
@@ -257,7 +284,9 @@ test("assertCorrelated fails for a record that carries a span other than the act
         () => rec.assertCorrelated(),
         failsWith(
           `o11ytest: record "stale" trace_id "${stale.spanContext().traceId}" does not match its span ` +
-            `"${span.spanContext().traceId}"`,
+            `"${span.spanContext().traceId}"\n` +
+            `o11ytest: record "stale" span_id "${stale.spanContext().spanId}" does not match its span ` +
+            `"${span.spanContext().spanId}"`,
         ),
       );
     });

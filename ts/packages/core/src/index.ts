@@ -20,6 +20,7 @@ export {
 } from "./exemplars.ts";
 export type { LogAttributes, LogLevel, LogValue } from "./log-values.ts";
 export { forceEmit, type Logger } from "./logger.ts";
+export { baselineOf, type MetricBaseline, sinceBaseline } from "./metric-baseline.ts";
 export type { AttrReplacer, TelemetryOptions } from "./options.ts";
 export {
   type OtlpAnyValueJson,

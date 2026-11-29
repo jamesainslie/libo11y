@@ -103,6 +103,7 @@ pub const SimpleSpanProcessor = struct {
     on_error: ErrorHandler,
     mutex: Io.Mutex = .init,
     is_shutdown: bool = false,
+    shutdown_result: ?ExportError = null,
 
     pub const Options = struct {
         /// Bounds each export.
@@ -138,8 +139,15 @@ pub const SimpleSpanProcessor = struct {
         const s: *SimpleSpanProcessor = @ptrCast(@alignCast(ptr));
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
-        if (s.is_shutdown) return;
+        // A later call returns what the first one found.
+        if (s.is_shutdown) {
+            if (s.shutdown_result) |err| return err;
+            return;
+        }
         s.is_shutdown = true;
-        return s.exporter.shutdown(deadline);
+        s.exporter.shutdown(deadline) catch |err| {
+            s.shutdown_result = err;
+            return err;
+        };
     }
 };

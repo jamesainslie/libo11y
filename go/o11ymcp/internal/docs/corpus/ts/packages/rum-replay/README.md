@@ -8,19 +8,16 @@ pinned exactly) and passes every event through libo11y's own scrubber
 before anything is buffered. Text is masked by default, and input values
 are never recorded.
 
+```sh
+npm install @libo11y/rum @libo11y/rum-replay
+```
+
 ## Status
 
-The package first ships in `ts/v0.4.0`, and it releases with
-`@libo11y/rum` at the same version. Neither is on npm yet. Until their
-first npm publish, install both from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-replay-0.4.0.tgz
-```
+The package first ships in `ts/v0.4.0`, releases with `@libo11y/rum` at
+the same version, and is published on npm at `0.4.0` (also attached as a
+tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 The RUM gateway stores what it uploads from `go/o11yrum/v0.2.0` on, once
 an app enables replay; see
@@ -84,7 +81,8 @@ option.
   credentials and uninstrumented, one at a time and in order. Segment
   numbers count per session across tabs, under a Web Lock. `429` and `503`
   retry after `Retry-After` and a network error retries after 5 seconds,
-  for at most three attempts. Any other non-2xx status drops the segment.
+  for at most three attempts. Each attempt is aborted after 10 seconds and
+  counts as a network error. Any other non-2xx status drops the segment.
   At most 4 segments and 4 MiB wait to upload; the oldest goes first past
   either bound.
 - **Errors point at the replay.** While a session uploads, its

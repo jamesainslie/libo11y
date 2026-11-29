@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.jspecify.annotations.Nullable;
 import org.springframework.web.context.request.NativeWebRequest;
 import org.springframework.web.context.request.RequestAttributes;
 import org.springframework.web.context.request.async.CallableProcessingInterceptor;
@@ -82,12 +83,12 @@ public final class O11yServletFilter extends OncePerRequestFilter {
     private static final TextMapGetter<HttpServletRequest> SERVLET_GETTER = new TextMapGetter<>() {
         @Override
         @SuppressWarnings("deprecation")
-        public Iterable<String> keys(HttpServletRequest carrier) {
+        public Iterable<String> keys(@Nullable HttpServletRequest carrier) {
             return carrier == null ? List.of() : Collections.list(carrier.getHeaderNames());
         }
 
         @Override
-        public String get(HttpServletRequest carrier, String key) {
+        public @Nullable String get(@Nullable HttpServletRequest carrier, String key) {
             return carrier == null || key == null ? null : carrier.getHeader(key);
         }
     };
@@ -101,6 +102,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
     /**
      * Builds the filter from {@code config}.
      *
+     * @param telemetry the handle whose tracer, meter, propagators and logger to use
+     * @param config the {@code libo11y.http.*} properties
      * @throws IllegalArgumentException if an {@code ignorePaths} pattern is malformed
      */
     public O11yServletFilter(Telemetry telemetry, O11yProperties.Http config) {
@@ -112,7 +115,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
         this.ignorePaths = List.copyOf(config.getIgnorePaths());
         this.telemetry = telemetry;
         this.tracer = telemetry.tracer("libo11y.spring.http.server");
-        this.duration = telemetry.meter("libo11y.spring.http.server")
+        this.duration = telemetry
+                .meter("libo11y.spring.http.server")
                 .histogramBuilder("http.server.request.duration")
                 .setDescription("Duration of HTTP server requests.")
                 .setUnit("s")
@@ -134,10 +138,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
     }
 
     @Override
-    protected void doFilterInternal(
-            HttpServletRequest request,
-            HttpServletResponse response,
-            FilterChain filterChain) throws ServletException, IOException {
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+            throws ServletException, IOException {
         if (request.getDispatcherType() != DispatcherType.REQUEST) {
             Exchange exchange = request.getAttribute(EXCHANGE_ATTRIBUTE) instanceof Exchange e ? e : null;
             if (exchange == null || exchange.finished.get()) {
@@ -157,8 +159,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
     }
 
     private Exchange start(HttpServletRequest request, HttpServletResponse response) {
-        Context extracted = telemetry.propagators().getTextMapPropagator()
-                .extract(Context.root(), request, SERVLET_GETTER);
+        Context extracted =
+                telemetry.propagators().getTextMapPropagator().extract(Context.root(), request, SERVLET_GETTER);
         SpanContext inboundSpan = Span.fromContext(extracted).getSpanContext();
         Baggage inboundBaggage = Baggage.fromContext(extracted);
 
@@ -217,12 +219,12 @@ public final class O11yServletFilter extends OncePerRequestFilter {
         private final HttpSemconv.Method method;
         private final Span span;
         private final Context context;
-        private final O11yRecord record;
-        private final ServerTiming timing;
+        private final @Nullable O11yRecord record;
+        private final @Nullable ServerTiming timing;
         private final long startNanos;
         private final AtomicBoolean finished = new AtomicBoolean(false);
-        private volatile Throwable asyncFailure;
-        private volatile AsyncContext listening;
+        private volatile @Nullable Throwable asyncFailure;
+        private volatile @Nullable AsyncContext listening;
 
         Exchange(
                 HttpServletRequest request,
@@ -230,8 +232,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
                 HttpSemconv.Method method,
                 Span span,
                 Context context,
-                O11yRecord record,
-                ServerTiming timing,
+                @Nullable O11yRecord record,
+                @Nullable ServerTiming timing,
                 long startNanos) {
             this.request = request;
             this.response = response;
@@ -279,6 +281,8 @@ public final class O11yServletFilter extends OncePerRequestFilter {
             }
         }
 
+        // Identity on purpose: the listener is added once per AsyncContext object.
+        @SuppressWarnings("ReferenceEquality")
         private void listen(AsyncContext asyncContext) {
             if (listening != asyncContext) {
                 listening = asyncContext;
@@ -312,7 +316,7 @@ public final class O11yServletFilter extends OncePerRequestFilter {
             }
         }
 
-        private void finish(Throwable failure) {
+        private void finish(@Nullable Throwable failure) {
             if (!finished.compareAndSet(false, true)) {
                 return;
             }
@@ -328,8 +332,9 @@ public final class O11yServletFilter extends OncePerRequestFilter {
                 String errorType;
                 if (failure != null) {
                     errorType = failure.getClass().getName();
-                    span.recordException(failure);
-                    span.setStatus(StatusCode.ERROR, failure.getMessage() == null ? "" : failure.getMessage());
+                    // No status message and no exception event: both would carry the exception's
+                    // message, which can quote request data and is not classified.
+                    span.setStatus(StatusCode.ERROR);
                 } else {
                     errorType = HttpSemconv.serverErrorType(status);
                     if (errorType != null) {
@@ -381,13 +386,17 @@ public final class O11yServletFilter extends OncePerRequestFilter {
 
         @Override
         public <T> void preProcess(NativeWebRequest request, Callable<T> task) {
-            if (request.getAttribute(EXCHANGE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST) instanceof Exchange exchange) {
-                request.setAttribute(SCOPE_ATTRIBUTE, exchange.context().makeCurrent(), RequestAttributes.SCOPE_REQUEST);
+            if (request.getAttribute(EXCHANGE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST)
+                    instanceof Exchange exchange) {
+                // postProcess closes the scope on the same executor thread.
+                @SuppressWarnings("MustBeClosedChecker")
+                Scope scope = exchange.context().makeCurrent();
+                request.setAttribute(SCOPE_ATTRIBUTE, scope, RequestAttributes.SCOPE_REQUEST);
             }
         }
 
         @Override
-        public <T> void postProcess(NativeWebRequest request, Callable<T> task, Object concurrentResult) {
+        public <T> void postProcess(NativeWebRequest request, Callable<T> task, @Nullable Object concurrentResult) {
             if (request.getAttribute(SCOPE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST) instanceof Scope scope) {
                 request.removeAttribute(SCOPE_ATTRIBUTE, RequestAttributes.SCOPE_REQUEST);
                 scope.close();
@@ -408,12 +417,12 @@ public final class O11yServletFilter extends OncePerRequestFilter {
             this.entry = entry;
         }
 
-        static ServerTiming forSpan(SpanContext sc) {
+        static @Nullable ServerTiming forSpan(SpanContext sc) {
             if (!sc.isValid()) {
                 return null;
             }
-            return new ServerTiming("traceparent;desc=\"00-" + sc.getTraceId() + "-" + sc.getSpanId()
-                    + "-" + sc.getTraceFlags().asHex() + "\"");
+            return new ServerTiming("traceparent;desc=\"00-" + sc.getTraceId() + "-" + sc.getSpanId() + "-"
+                    + sc.getTraceFlags().asHex() + "\"");
         }
 
         void decide(HttpServletResponse target) {

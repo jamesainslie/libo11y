@@ -19,6 +19,8 @@ class JvmRuntimeMetricsCloseTest {
      * A meter whose observable instruments count their closes, the first one also failing, and
      * which otherwise behaves like the no-op meter.
      */
+    // Identity on purpose: a builder method that returns the builder itself returns the proxy.
+    @SuppressWarnings("ReferenceEquality")
     private static Meter failingMeter(AtomicInteger closes) {
         Meter noop = MeterProvider.noop().get("test");
         AtomicInteger built = new AtomicInteger();

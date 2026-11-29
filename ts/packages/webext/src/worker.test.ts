@@ -715,24 +715,53 @@ test("an accepted batch is drained even when the reply cannot be sent", async ()
   });
 });
 
-test("a revoke while a batch is being stored leaves nothing in the queue", async () => {
+test("revoke waits for an in-flight batch and refuses it after an immediate regrant", async () => {
   const queue = createFakeQueue();
-  let revoke: () => Promise<void> = async () => {};
+  let started = (): void => {};
+  let release = (): void => {};
+  const writing = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const stalled = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   const revoking: PersistentQueue = {
     ...queue,
-    // The revoke and its queue clear run while the put is in flight; the put lands after the clear.
     put: async (b) => {
-      await revoke();
+      started();
+      await stalled;
       return queue.put(b);
     },
   };
   const r = rig({ stored: "granted", queue: revoking });
   await withWorker(r, BASE, async (h) => {
     await r.ext.settle();
-    revoke = () => h.consent.revoke();
-    const reply = (await r.content.chrome.runtime.sendMessage(exportMessage())) as { ok: boolean };
-    assert.equal(reply.ok, false);
+    r.log.length = 0;
+    const reply = r.content.chrome.runtime.sendMessage(exportMessage());
+    await writing;
+
+    let settled = false;
+    const revoked = h.consent.revoke().then(() => {
+      settled = true;
+    });
+    try {
+      assert.equal(h.consent.grant(), "granted");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(settled, false);
+    } finally {
+      release();
+      await revoked;
+      await reply;
+    }
+    assert.deepEqual(await reply, {
+      libo11y: 1,
+      type: "export-reply",
+      ok: false,
+      reason: "consent is not granted",
+    });
+    await r.ext.settle();
     assert.equal(queue.entries.size, 0);
+    assert.ok(!r.log.includes("drain"));
   });
 });
 
@@ -798,6 +827,44 @@ test("a worker that starts denied by its initial option clears the earlier queue
     assert.equal(pending.entries.size, 1);
   });
 });
+
+for (const hermetic of [false, true]) {
+  test(`worker retry delivery and forwarding with OTEL_SDK_DISABLED and hermetic=${hermetic}`, async () => {
+    const queue = seededQueue();
+    const r = rig({ queue });
+    const transport = createFakeTransport();
+    const h = await setupWorkerWith(
+      {
+        ...BASE,
+        hermetic,
+        env: { OTEL_SDK_DISABLED: "true" },
+        consent: { initial: "granted" },
+      },
+      {
+        ...r.deps,
+        createDelivery,
+        createHttpTransport: () => transport,
+      },
+    );
+    try {
+      await r.ext.settle();
+      assert.equal(transport.requests.length, hermetic ? 1 : 0, "startup");
+      const reply = await r.content.chrome.runtime.sendMessage(exportMessage());
+      assert.deepEqual(reply, { libo11y: 1, type: "export-reply", ok: true });
+      await r.ext.settle();
+      assert.equal(transport.requests.length, hermetic ? 2 : 0, "forwarded export");
+      if (!hermetic) assert.equal(queue.entries.size, 1, "only the seeded batch remains");
+      await h.consent.revoke();
+      assert.equal(queue.entries.size, 0, "revocation still erases the queue");
+      await queue.put({ signal: "traces", body: "grant" });
+      h.consent.grant();
+      await r.ext.settle();
+      assert.equal(transport.requests.length, hermetic ? 3 : 0, "grant");
+    } finally {
+      await h.shutdown();
+    }
+  });
+}
 
 test("worker shutdown keeps its deadline with a drain send held open, and reports the timeout", async () => {
   let release: () => void = () => {};

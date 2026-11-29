@@ -37,7 +37,8 @@ class MetricPolicyTest {
     private static final AttributeKey<String> PII = AttributeKey.stringKey("host.ip");
     private static final AttributeKey<String> ROUTE = AttributeKey.stringKey("http.route");
     private static final AttributeKey<String> OTHER = AttributeKey.stringKey("app.other");
-    private static final Attributes RAW = Attributes.of(SECRET, "Bearer s3cr3t", PII, "10.0.0.1", ROUTE, "/a", OTHER, "x");
+    private static final Attributes RAW =
+            Attributes.of(SECRET, "Bearer s3cr3t", PII, "10.0.0.1", ROUTE, "/a", OTHER, "x");
     private static final byte[] KEY = "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8);
 
     @AfterEach
@@ -79,7 +80,10 @@ class MetricPolicyTest {
                 "global", name -> GlobalOpenTelemetry.getMeterProvider().get(name));
         paths.forEach((path, meter) -> {
             meter.apply("scope." + path).counterBuilder("path." + path).build().add(1, RAW);
-            meter.apply("scope." + path).histogramBuilder("hist." + path).build().record(2.5, RAW);
+            meter.apply("scope." + path)
+                    .histogramBuilder("hist." + path)
+                    .build()
+                    .record(2.5, RAW);
         });
         for (String path : paths.keySet()) {
             List<PointData> counter = TestReaders.points(reader, "path." + path);
@@ -99,7 +103,10 @@ class MetricPolicyTest {
                 .exemplarFilter(ExemplarFilterMode.ALWAYS_ON)
                 .addView(
                         InstrumentSelector.builder().setName("viewed").build(),
-                        View.builder().setName("viewed.renamed").setAttributeFilter(Set.of("http.route")).build())
+                        View.builder()
+                                .setName("viewed.renamed")
+                                .setAttributeFilter(Set.of("http.route"))
+                                .build())
                 .build());
         try {
             t.meter("views").histogramBuilder("viewed").build().record(1.0, RAW);
@@ -151,10 +158,13 @@ class MetricPolicyTest {
             Meter meter = t.meter("batch");
             ObservableLongMeasurement a = meter.counterBuilder("batch.a").buildObserver();
             ObservableDoubleMeasurement g = meter.gaugeBuilder("batch.g").buildObserver();
-            try (BatchCallback cb = meter.batchCallback(() -> {
-                a.record(3, RAW);
-                g.record(1.5, RAW);
-            }, a, g)) {
+            try (BatchCallback cb = meter.batchCallback(
+                    () -> {
+                        a.record(3, RAW);
+                        g.record(1.5, RAW);
+                    },
+                    a,
+                    g)) {
                 List<PointData> ap = TestReaders.points(reader, "batch.a");
                 List<PointData> gp = TestReaders.points(reader, "batch.g");
                 assertEquals(1, ap.size());

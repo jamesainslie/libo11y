@@ -41,13 +41,11 @@ const serviceVersionFallback = "0.0.0-unknown"
 // contract. Under [WithoutOTELEnv] the environment layer is skipped.
 func buildResource(ctx context.Context, s *settings, policy *sensitivityPolicy) (*resource.Resource, map[string]int, error) {
 	explicit := make([]attribute.KeyValue, 0, len(s.resourceAttrs)+4)
-	versionResolved := false
 	if name := strings.TrimSpace(s.serviceName); name != "" {
 		explicit = append(explicit, semconv.ServiceName(name))
 	}
 	if v := strings.TrimSpace(s.serviceVersion); v != "" {
 		explicit = append(explicit, semconv.ServiceVersion(v))
-		versionResolved = true
 	}
 	if ns := strings.TrimSpace(s.serviceNamespace); ns != "" {
 		explicit = append(explicit, semconv.ServiceNamespace(ns))
@@ -89,7 +87,7 @@ func buildResource(ctx context.Context, s *settings, policy *sensitivityPolicy) 
 	if err != nil {
 		return nil, nil, err
 	}
-	res, s.versionFallback = ensureServiceVersion(res, versionResolved)
+	res, s.versionFallback = ensureServiceVersion(res)
 	res = ensureInstanceID(res)
 
 	// Apply the sensitivity policy, then stamp exactly one schema URL,
@@ -176,10 +174,10 @@ func enforceIdentity(res *resource.Resource, s *settings) ([]string, error) {
 	return problems, nil
 }
 
-// ensureServiceVersion records the fallback version when none resolved,
-// reporting whether the fallback was used.
-func ensureServiceVersion(res *resource.Resource, resolved bool) (*resource.Resource, bool) {
-	if resolved || resourceString(res, semconv.ServiceVersionKey) != "" {
+// ensureServiceVersion records the fallback version when the merged resource
+// has no non-blank service.version, reporting whether the fallback was used.
+func ensureServiceVersion(res *resource.Resource) (*resource.Resource, bool) {
+	if strings.TrimSpace(resourceString(res, semconv.ServiceVersionKey)) != "" {
 		return res, false
 	}
 	// Merging a schemaless resource into res carries no schema-URL
@@ -196,7 +194,7 @@ func ensureServiceVersion(res *resource.Resource, resolved bool) (*resource.Reso
 // Kubernetes pod identity (from the Downward API resource attributes) when
 // present, else a random UUIDv4 per process.
 func ensureInstanceID(res *resource.Resource) *resource.Resource {
-	if resourceString(res, semconv.ServiceInstanceIDKey) != "" {
+	if strings.TrimSpace(resourceString(res, semconv.ServiceInstanceIDKey)) != "" {
 		return res
 	}
 	id := instanceIDFor(resourceString(res, "k8s.pod.uid"), resourceString(res, "k8s.pod.name"), resourceString(res, "k8s.namespace.name"))

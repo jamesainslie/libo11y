@@ -14,7 +14,16 @@
     <name>libo11y Core</name>
     <description>Core Java 21+ OpenTelemetry observability SDK for libo11y.</description>
 
+    <properties>
+        <!-- The jar's Automatic-Module-Name: its root package. -->
+        <libo11y.module.name>ing.o11y.libo11y</libo11y.module.name>
+    </properties>
+
     <dependencies>
+        <dependency>
+            <groupId>org.jspecify</groupId>
+            <artifactId>jspecify</artifactId>
+        </dependency>
         <dependency>
             <groupId>ing.o11y</groupId>
             <artifactId>libo11y-spec</artifactId>
@@ -55,6 +64,16 @@
             <groupId>io.opentelemetry</groupId>
             <artifactId>opentelemetry-extension-trace-propagators</artifactId>
         </dependency>
+        <!-- Optional, as in the OpenTelemetry SDK itself: when an application has the incubator on
+             its classpath (OpenTelemetry instrumentation brings it), the SDK hands out the Extended
+             instrument builders, and the policy meter keeps their attribute advice. Without it, the
+             policy meter never loads an incubator type. -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-api-incubator</artifactId>
+            <version>${opentelemetry.version}-alpha</version>
+            <optional>true</optional>
+        </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
@@ -75,4 +94,34 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <!-- Every libo11y module this one uses comes from this reactor, never from a
+                     repository: a build with -pl and no -am, or with -rf, would otherwise test
+                     against a published jar. -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>reactor-siblings</id>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireProperty>
+                                    <property>ing.o11y:libo11y-spec:jar</property>
+                                    <regex>.*[/\\]libo11y-spec[/\\]target[/\\].*</regex>
+                                    <regexMessage>ing.o11y:libo11y-spec was not built in this reactor. Build with -am (mvn -pl libo11y -am test) so the tests run against the working tree, not a published jar.</regexMessage>
+                                </requireProperty>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

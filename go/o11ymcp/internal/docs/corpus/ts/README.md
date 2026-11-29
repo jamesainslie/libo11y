@@ -34,10 +34,9 @@ each release.
 `@libo11y/rum-connect` and `@libo11y/sourcemaps` first ship in
 `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native` first ship
 in `ts/v0.4.0`. `@libo11y/react-native` is a preview: its API can change
-in a minor release. These seven packages are not on npm yet. Until their
-first npm publish, they install from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs.
+in a minor release. All thirteen shipped packages are published on npm at
+`0.4.0` (and attached as tarballs to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native` is in development and has not shipped yet.
 It first ships in the next TypeScript release.
 Every package implements spec 1.3.0.
@@ -67,9 +66,9 @@ platform instead:
 ```sh
 npm install @libo11y/web      # pages
 npm install @libo11y/webext   # Manifest V3 service workers, content scripts and extension pages
-npm install @libo11y/rum      # RUM over @libo11y/web (release tarball until it reaches npm)
-npm install @libo11y/rum-react @libo11y/rum-tanstack-router @libo11y/rum-connect   # RUM adapters (release tarballs until they reach npm)
-npm install @libo11y/rum-replay   # session replay for RUM (release tarball until it reaches npm)
+npm install @libo11y/rum      # RUM over @libo11y/web
+npm install @libo11y/rum-react @libo11y/rum-tanstack-router @libo11y/rum-connect   # RUM adapters
+npm install @libo11y/rum-replay   # session replay for RUM
 ```
 
 The [web README](packages/web/README.md) and the
@@ -108,6 +107,7 @@ ts/
   packages/web/        @libo11y/web, with its Playwright specs and fixture server in browser/
   packages/webext/     @libo11y/webext, with its Playwright specs and test extension in browser/
   packages/rum/        @libo11y/rum, with its Playwright specs and fixtures in browser/
+  packages/rum-replay/ @libo11y/rum-replay, session replay collector and scrubber, with browser/ specs
   packages/rum-*/      the RUM adapters for React, TanStack Router and Connect, each with browser/ specs
   packages/sourcemaps/ @libo11y/sourcemaps, with the gateway end-to-end journey in src/e2e/
   packages/react-native/ @libo11y/react-native, tested under Node and Bun with fakes for React Native

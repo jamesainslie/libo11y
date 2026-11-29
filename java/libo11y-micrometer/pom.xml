@@ -14,7 +14,16 @@
     <name>libo11y Micrometer</name>
     <description>Single-pipeline Micrometer metrics, Micrometer Tracing, and Observation API bridge for libo11y.</description>
 
+    <properties>
+        <!-- The jar's Automatic-Module-Name: its root package. -->
+        <libo11y.module.name>ing.o11y.libo11y.micrometer</libo11y.module.name>
+    </properties>
+
     <dependencies>
+        <dependency>
+            <groupId>org.jspecify</groupId>
+            <artifactId>jspecify</artifactId>
+        </dependency>
         <dependency>
             <groupId>ing.o11y</groupId>
             <artifactId>libo11y</artifactId>
@@ -46,4 +55,39 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <!-- Every libo11y module this one uses comes from this reactor, never from a
+                     repository: a build with -pl and no -am, or with -rf, would otherwise test
+                     against a published jar. -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>reactor-siblings</id>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireProperty>
+                                    <property>ing.o11y:libo11y:jar</property>
+                                    <regex>.*[/\\]libo11y[/\\]target[/\\].*</regex>
+                                    <regexMessage>ing.o11y:libo11y was not built in this reactor. Build with -am (mvn -pl libo11y-micrometer -am test) so the tests run against the working tree, not a published jar.</regexMessage>
+                                </requireProperty>
+                                <requireProperty>
+                                    <property>ing.o11y:libo11y-test:jar</property>
+                                    <regex>.*[/\\]libo11y-test[/\\]target[/\\].*</regex>
+                                    <regexMessage>ing.o11y:libo11y-test was not built in this reactor. Build with -am (mvn -pl libo11y-micrometer -am test) so the tests run against the working tree, not a published jar.</regexMessage>
+                                </requireProperty>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

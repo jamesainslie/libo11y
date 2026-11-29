@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -219,11 +221,12 @@ func (p *sensitivityPolicy) kv(signal spec.Signal, kv attribute.KeyValue) (attri
 // for example {"a":"x","b":"2"}; nested composites nest, as in
 // [{"ip":"1"}]. Go pointers render as what they point to, and Go map keys
 // that are not strings render with %+v, as otelslog renders them. Byte
-// slices render as standard base64 on both paths, and slog values with a
-// text form (net.IP, net.HardwareAddr, and other encoding.TextMarshaler or
-// fmt.Stringer types) render as that text. Values with no counterpart on the
-// other path (slog times, durations, and arbitrary types) fall back to their
-// own String rendering.
+// slices render as standard base64 on both paths, time.Duration and
+// time.Time render as nanoseconds and Unix nanoseconds (matching otelslog),
+// and other slog values with a text form (encoding.TextMarshaler, error, or
+// fmt.Stringer, such as net.IP, net.HardwareAddr, and errors) render as that
+// text. Arbitrary types with no counterpart on the other path fall back to
+// their own String or %+v rendering.
 //
 // The form deliberately does not encode the type, so values that render to
 // the same text share a token: the string "1", the integer 1, and the float
@@ -375,11 +378,21 @@ func slogNode(v slog.Value) any {
 	case slog.KindInt64:
 		return strconv.FormatInt(v.Int64(), 10)
 	case slog.KindUint64:
-		return strconv.FormatUint(v.Uint64(), 10)
+		// otelslog converts slog.KindUint64 values above math.MaxInt64 to
+		// float64, so match that conversion here for cross-path token parity.
+		u := v.Uint64()
+		if u > math.MaxInt64 {
+			return canonicalFloat(float64(u))
+		}
+		return strconv.FormatUint(u, 10)
 	case slog.KindFloat64:
 		return canonicalFloat(v.Float64())
 	case slog.KindString:
 		return v.String()
+	case slog.KindDuration:
+		return strconv.FormatInt(v.Duration().Nanoseconds(), 10)
+	case slog.KindTime:
+		return strconv.FormatInt(v.Time().UnixNano(), 10)
 	case slog.KindAny:
 		return anyNode(v.Any(), 0, newCompositeWalk())
 	default:
@@ -394,14 +407,19 @@ func slogNode(v slog.Value) any {
 // therefore renders in bounded time and size.
 const canonicalTruncated = "truncated"
 
-// anyNode builds the canonical node of an arbitrary slog payload: plain byte
-// slices as base64; types with a text form (encoding.TextMarshaler, then
-// fmt.Stringer) as that text, so a net.IP or net.HardwareAddr matches the
-// string a span would carry for it; non-nil pointers as what they point to;
-// other slices and arrays as an array of their elements; maps as an object,
-// keys rendered as a log bridge renders them and visited in sorted order so
-// truncation is deterministic; scalars through their slog value; and
-// anything else (structs, for example) with %+v, as otelslog renders it.
+// anyNode builds the canonical node of an arbitrary slog payload:
+// attribute.Value (and non-nil pointers to it) through attrNode; plain byte
+// slices as base64; time.Duration and time.Time (and non-nil pointers to
+// them) as nanoseconds and Unix nanoseconds, matching otelslog; unsigned
+// integers (uint, uint64, uintptr) as decimal text, matching otelslog's
+// composite converter; other types with a text form (encoding.TextMarshaler,
+// error, or fmt.Stringer) as that text, so net.IP, net.HardwareAddr, and
+// error values match the string a span or bridge carries for them; non-nil
+// pointers as what they point to; other slices and arrays as an array of
+// their elements; maps as an object, keys rendered as a log bridge renders
+// them and visited in sorted order so truncation is deterministic; scalars
+// through their slog value; and anything else (structs, for example) with
+// %+v, as otelslog renders it.
 //
 // The walk w bounds the rendering like the classifier's composite walk: a
 // value whose rendering exceeds it is truncated, so its token is stable.
@@ -411,11 +429,38 @@ const canonicalTruncated = "truncated"
 // pointer, spends extra nodes here and can truncate, and tokenize,
 // differently.
 func anyNode(x any, depth int, w *compositeWalk) any {
+	switch val := x.(type) {
+	case attribute.Value:
+		return attrNode(val, depth, w)
+	case *attribute.Value:
+		if val != nil {
+			return attrNode(*val, depth, w)
+		}
+	}
 	if depth > maxCompositeDepth || !w.spend() {
 		return canonicalTruncated
 	}
-	if b, ok := x.([]byte); ok {
-		return base64.StdEncoding.EncodeToString(b)
+	switch val := x.(type) {
+	case []byte:
+		return base64.StdEncoding.EncodeToString(val)
+	case time.Duration:
+		return strconv.FormatInt(val.Nanoseconds(), 10)
+	case *time.Duration:
+		if val != nil {
+			return strconv.FormatInt(val.Nanoseconds(), 10)
+		}
+	case time.Time:
+		return strconv.FormatInt(val.UnixNano(), 10)
+	case *time.Time:
+		if val != nil {
+			return strconv.FormatInt(val.UnixNano(), 10)
+		}
+	case uint:
+		return strconv.FormatUint(uint64(val), 10)
+	case uint64:
+		return strconv.FormatUint(val, 10)
+	case uintptr:
+		return strconv.FormatUint(uint64(val), 10)
 	}
 	if text, ok := textForm(x); ok {
 		return text
@@ -463,10 +508,11 @@ func anyNode(x any, depth int, w *compositeWalk) any {
 }
 
 // textForm returns the text of a value implementing encoding.TextMarshaler
-// (when MarshalText succeeds) or else fmt.Stringer, and whether it has one.
-// These are caller-defined methods running inside the host's log call, so a
-// panic in either (a nil receiver or a nil field, for example) is recovered
-// and the value falls back to fmt.Sprint, which recovers panics itself.
+// (when MarshalText succeeds), error, or fmt.Stringer, and whether it has
+// one. These are caller-defined methods running inside the host's log call,
+// so a panic in any of them (a nil receiver or a nil field, for example) is
+// recovered and the value falls back to fmt.Sprint, which recovers panics
+// itself.
 func textForm(x any) (text string, ok bool) {
 	defer func() {
 		if recover() != nil {
@@ -477,6 +523,9 @@ func textForm(x any) (text string, ok bool) {
 		if b, err := m.MarshalText(); err == nil {
 			return string(b), true
 		}
+	}
+	if e, isErr := x.(error); isErr {
+		return e.Error(), true
 	}
 	if s, isStringer := x.(fmt.Stringer); isStringer {
 		return s.String(), true

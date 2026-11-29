@@ -12,15 +12,9 @@ npm install @libo11y/rum
 
 ## Status
 
-The package first ships in `ts/v0.3.0`. It is not on npm yet. Until its
-first npm publish, install it from the tarball attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URL:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
+(also attached as a tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 The package has the core (sessions, consent, sampling, the retention
 buffer and view summaries), the `views()`, `actions()`, `errors()`,
@@ -72,7 +66,9 @@ given, pass `consent: { initial: "granted" }`.
 
 With `OTEL_SDK_DISABLED=true` in `env` (outside hermetic mode) RUM starts
 no session, collector, remote configuration or bootstrap replay, even
-after a grant.
+after a grant. A denied start and `telemetry.consent.revoke()` still
+remove previously stored RUM data, while a pending start touches none of
+it.
 
 ## Sessions
 

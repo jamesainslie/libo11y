@@ -60,13 +60,15 @@ class RegistryLoadingTest {
 
     /** The error the core gives for the registry file, the path the CLI's parser takes. */
     private static O11yException coreError(Path registry) {
-        return assertThrows(O11yException.class, () -> O11y.init(O11yOptions.builder()
-                .serviceName("registry-api")
-                .environment("test")
-                .env(O11yEnv.HERMETIC)
-                .runtimeMetrics(false)
-                .addAppRegistryFile(registry)
-                .build()));
+        return assertThrows(
+                O11yException.class,
+                () -> O11y.init(O11yOptions.builder()
+                        .serviceName("registry-api")
+                        .environment("test")
+                        .env(O11yEnv.HERMETIC)
+                        .runtimeMetrics(false)
+                        .addAppRegistryFile(registry)
+                        .build()));
     }
 
     @Test
@@ -119,8 +121,8 @@ class RegistryLoadingTest {
                 };
             }
         };
-        runner.withInitializer(ctx -> ((GenericApplicationContext) ctx).addProtocolResolver(
-                        (location, loader) -> location.startsWith("tracked:") ? tracked : null))
+        runner.withInitializer(ctx -> ((GenericApplicationContext) ctx)
+                        .addProtocolResolver((location, loader) -> location.startsWith("tracked:") ? tracked : null))
                 .withPropertyValues("libo11y.app-registries=tracked:registry.yaml")
                 .run(context -> {
                     assertNull(context.getStartupFailure());
@@ -131,8 +133,8 @@ class RegistryLoadingTest {
 
     @Test
     void exporterAdviceCoversEndpointsAndTlsFiles() {
-        FailureAnalysis analysis = new O11yFailureAnalyzer().analyze(new O11yException(
-                O11yException.ErrorCode.EXPORTER, "invalid OTEL_EXPORTER_OTLP_ENDPOINT"));
+        FailureAnalysis analysis = new O11yFailureAnalyzer()
+                .analyze(new O11yException(O11yException.ErrorCode.EXPORTER, "invalid OTEL_EXPORTER_OTLP_ENDPOINT"));
         String action = analysis.getAction();
         assertTrue(action.contains("OTEL_EXPORTER_OTLP_ENDPOINT"), action);
         assertTrue(action.contains("TLS"), action);

@@ -99,13 +99,21 @@ class RedactTest {
         assertFalse(out.containsKey("omitted"));
         assertEquals("REDACTED", out.get("byDefault"));
         assertEquals("acme", out.get("plain"));
-        assertEquals(List.of("masked", "confidential", "redacted", "secret", "byDefault", "plain"),
+        assertEquals(
+                List.of("masked", "confidential", "redacted", "secret", "byDefault", "plain"),
                 new ArrayList<>(out.keySet()));
     }
 
-    record Card(String number, @O11yRedact(Mode.REDACT) String cvv, @O11yRedact(Mode.OMIT) String pin, int expiry) {}
+    record Card(
+            String number,
+            @O11yRedact(Mode.REDACT) String cvv,
+            @O11yRedact(Mode.OMIT) String pin,
+            int expiry) {}
 
-    record Payment(@O11yRedact(Mode.MASK) Card card, @O11yRedact(Mode.MASK) Object items, String merchant) {}
+    record Payment(
+            @O11yRedact(Mode.MASK) Card card,
+            @O11yRedact(Mode.MASK) Object items,
+            String merchant) {}
 
     @Test
     void strictestProtectionWinsThroughNesting() {
@@ -126,7 +134,9 @@ class RedactTest {
         assertEquals("XXX", entry.get("key"));
         assertEquals("XXX", entry.get("value"));
         assertEquals("acme", out.get("merchant"));
-        assertFalse(out.toString().contains("4111") || out.toString().contains("123") || out.toString().contains("A-1"));
+        assertFalse(out.toString().contains("4111")
+                || out.toString().contains("123")
+                || out.toString().contains("A-1"));
     }
 
     @Test
@@ -255,15 +265,17 @@ class RedactTest {
     @Test
     void scrubbingKeepsEverySharedPiiTokenVector() throws IOException {
         ObjectMapper mapper = new ObjectMapper();
-        JsonNode root = mapper.readTree(Files.readString(
-                conformanceDir().resolve("vectors").resolve("pii-hash.json"), StandardCharsets.UTF_8));
+        JsonNode root = mapper.readTree(
+                Files.readString(conformanceDir().resolve("vectors").resolve("pii-hash.json"), StandardCharsets.UTF_8));
         byte[] key = HexFormat.of().parseHex(root.get("key_hex").asString());
         int n = 0;
         for (JsonNode c : root.get("cases")) {
             Object val = "bytes".equals(c.get("kind").asString())
                     ? Base64.getDecoder().decode(c.get("value").asString(""))
                     : convert(c.get("value"));
-            assertEquals(c.get("token").asString(), PiiTokenizer.token(key, Redact.scrub(val)),
+            assertEquals(
+                    c.get("token").asString(),
+                    PiiTokenizer.token(key, Redact.scrub(val)),
                     "token mismatch after scrub on " + c.get("name").asString());
             n++;
         }
@@ -312,7 +324,6 @@ class RedactTest {
         throw new IllegalStateException("conformance/ directory not found");
     }
 
-
     /** An exception whose message folds in a field the caller tagged secret, like Go's taggedErr. */
     static final class TaggedException extends RuntimeException {
         private static final long serialVersionUID = 1L;
@@ -346,13 +357,15 @@ class RedactTest {
         }
     }
 
-    record ErrorHolder(Throwable plain, @O11yRedact(Mode.MASK) Throwable masked) {}
+    record ErrorHolder(
+            Throwable plain, @O11yRedact(Mode.MASK) Throwable masked) {}
 
     @Test
     void cleanErrorsRenderTheirTextAndMaskedErrorsTheirMaskedText() {
         IllegalStateException wrapped = new IllegalStateException("db", new IOException("conn refused"));
         assertEquals("java.lang.IllegalStateException: db", Redact.scrub(wrapped));
-        assertEquals("ing.o11y.libo11y.RedactTest$OpaqueDetailException: op: timeout",
+        assertEquals(
+                "ing.o11y.libo11y.RedactTest$OpaqueDetailException: op: timeout",
                 Redact.scrub(new OpaqueDetailException("timeout")));
 
         Map<String, Object> out = asMap(Redact.scrub(new ErrorHolder(wrapped, wrapped)));
@@ -385,6 +398,130 @@ class RedactTest {
             deep = new IllegalStateException("level", deep);
         }
         assertEquals(Redact.REDACTED, Redact.scrub(deep));
+    }
+
+    @Test
+    void aPlainMapKeepsEveryKeyWhenOneKeyIsProtected() {
+        // A positional rendering would move "authorization" under "0", out of reach of the key-based
+        // sensitivity policy, so a plain map keeps its keys and a protected key renders REDACTED.
+        Map<Object, Object> headers = new LinkedHashMap<>();
+        headers.put("authorization", "Bearer raw-map-tok-1");
+        headers.put(Secret.of("x-api-key"), "v");
+        headers.put("accept", "json");
+        Map<String, Object> out = asMap(Redact.scrub(headers));
+        assertEquals(List.of("authorization", "REDACTED", "accept"), new ArrayList<>(out.keySet()));
+        assertEquals("Bearer raw-map-tok-1", out.get("authorization"));
+        assertEquals("v", out.get("REDACTED"));
+        assertEquals("json", out.get("accept"));
+    }
+
+    @Test
+    void keysWithTheSameTextShareTheirKeyAsAList() {
+        Map<Object, Object> in = new LinkedHashMap<>();
+        in.put(1, "int");
+        in.put("1", "string");
+        in.put(Secret.of("a"), "first");
+        in.put(Secret.of("b"), "second");
+        Map<String, Object> out = asMap(Redact.scrub(in));
+        assertEquals(List.of("1", "REDACTED"), new ArrayList<>(out.keySet()));
+        assertEquals(List.of("int", "string"), out.get("1"));
+        assertEquals(List.of("first", "second"), out.get("REDACTED"));
+    }
+
+    /** Loosely typed fields, whose content is unknown until run time. */
+    static class Loose {
+        Object anything = Secret.of("raw-loose-tok-1");
+        Map<String, Object> attrs = new LinkedHashMap<>(Map.of("token", Secret.of("raw-loose-tok-2")));
+        List<Object> items = List.of(new Card("4111", "raw-loose-tok-3", "9", 1));
+        CharSequence text = java.nio.CharBuffer.wrap("plain");
+
+        @Override
+        public String toString() {
+            return "Loose " + ((Secret<?>) anything).expose() + attrs + items;
+        }
+    }
+
+    static class LooseValue {
+        Object value;
+
+        LooseValue(Object value) {
+            this.value = value;
+        }
+
+        @Override
+        public String toString() {
+            return "LooseValue " + (value instanceof Secret<?> s ? s.expose() : value);
+        }
+    }
+
+    static class Box<T> {
+        T value;
+
+        Box(T value) {
+            this.value = value;
+        }
+
+        @Override
+        public String toString() {
+            return "Box " + (value instanceof Secret<?> s ? s.expose() : value);
+        }
+    }
+
+    static final class HoldingException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        private final transient LooseValue holder;
+
+        HoldingException(LooseValue holder) {
+            this.holder = holder;
+        }
+
+        @Override
+        public String getMessage() {
+            return "failed: " + holder;
+        }
+    }
+
+    @Test
+    void looselyTypedFieldsAreWalkedNotPrinted() {
+        Map<String, Object> out = asMap(Redact.scrub(new Loose()));
+        assertEquals("REDACTED", out.get("anything"));
+        assertEquals(Map.of("token", "REDACTED"), out.get("attrs"));
+        assertEquals("REDACTED", asMap(((List<?>) out.get("items")).get(0)).get("cvv"));
+        assertEquals("plain", out.get("text"));
+        assertEquals(Map.of("value", "REDACTED"), Redact.scrub(new LooseValue(Secret.of("raw-loose-tok-4"))));
+        assertEquals(Map.of("value", "REDACTED"), Redact.scrub(new Box<>(Secret.of("raw-loose-tok-5"))));
+        assertFalse(String.valueOf(Redact.scrub(new Loose())).contains("raw-loose-tok"));
+    }
+
+    @Test
+    void anErrorHoldingALooselyTypedValueRendersRedacted() {
+        HoldingException err = new HoldingException(new LooseValue(Secret.of("raw-loose-tok-6")));
+        assertEquals(Redact.REDACTED, Redact.scrub(err));
+        HoldingException clean = new HoldingException(new LooseValue("ok"));
+        assertEquals(Redact.REDACTED, Redact.scrub(clean), "a field of unknown content fails closed");
+    }
+
+    @Test
+    void maskedNeverWeakensWhatItWraps() {
+        Masked<Secret<String>> secret = Masked.of(Secret.of("pw"));
+        assertEquals(Redact.REDACTED, Redact.scrub(secret));
+        assertEquals(Redact.REDACTED, secret.toString());
+
+        Masked<Card> card = Masked.of(new Card("4111", "123", "9", 1228));
+        Map<String, Object> out = asMap(Redact.scrub(card));
+        assertEquals("XXXX", out.get("number"));
+        assertEquals(Redact.REDACTED, out.get("cvv"));
+        assertFalse(out.containsKey("pin"));
+        assertEquals("XXXX", out.get("expiry"));
+        assertEquals("{number=XXXX, cvv=REDACTED, expiry=XXXX}", card.toString());
+
+        Map<String, Object> holder = asMap(Redact.scrub(Map.of("m", Masked.of(List.of("ab", Secret.of("x"))))));
+        assertEquals(List.of("XX", Redact.REDACTED), holder.get("m"));
+        assertEquals("XXX", Redact.scrub(Masked.of("abc")));
+        assertEquals("XXX", Masked.of("abc").toString());
+        assertEquals("", Redact.scrub(Masked.of(null)));
+        assertEquals("", Masked.of(null).toString());
     }
 
     @SuppressWarnings("unchecked")

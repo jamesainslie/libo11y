@@ -170,25 +170,41 @@ def _field_owner(cls: type, name: str) -> type:
     return cls
 
 
+_MAX_ANNOTATION_UNWRAP: Final[int] = 8
+
+
 def _field_annotation(cls: type, field: dataclasses.Field[object]) -> object:
-    """Return a field's annotation, evaluating a postponed one leniently."""
+    """Return a field's annotation, evaluating postponed and quoted annotations leniently."""
     ann: object = field.type
-    if isinstance(ann, ForwardRef):
-        ann = ann.__forward_arg__
-    if not isinstance(ann, str):
-        return ann
     owner = _field_owner(cls, field.name)
     module = sys.modules.get(owner.__module__)
     module_globals: Mapping[str, object] = vars(module) if module is not None else {}
-    try:
-        return cast(
-            object, eval(ann, dict(module_globals), _AnnotationNamespace(module_globals, owner))
-        )
-    except Exception as exc:
-        raise TypeError(
-            f"cannot evaluate the annotation {ann!r} of field {field.name!r} "
-            "to read its redaction tags"
-        ) from exc
+
+    for _ in range(_MAX_ANNOTATION_UNWRAP):
+        if isinstance(ann, ForwardRef):
+            ann = ann.__forward_arg__
+        if not isinstance(ann, str):
+            return ann
+        if not ann.strip():
+            raise TypeError(
+                f"cannot evaluate empty annotation {ann!r} of field {field.name!r} "
+                "to read its redaction tags"
+            )
+        try:
+            ann = cast(
+                object,
+                eval(ann, dict(module_globals), _AnnotationNamespace(module_globals, owner)),
+            )
+        except Exception as exc:
+            raise TypeError(
+                f"cannot evaluate the annotation {ann!r} of field {field.name!r} "
+                "to read its redaction tags"
+            ) from exc
+
+    raise TypeError(
+        f"annotation of field {field.name!r} remained a string after "
+        f"{_MAX_ANNOTATION_UNWRAP} evaluations"
+    )
 
 
 def _is_unresolved(value: object) -> bool:

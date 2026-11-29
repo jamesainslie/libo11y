@@ -15,10 +15,16 @@ import {
   type TextMapPropagator,
   trace,
 } from "@opentelemetry/api";
-import type { ReadableSpan } from "@opentelemetry/sdk-trace";
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  PeriodicExportingMetricReader,
+} from "@opentelemetry/sdk-metrics";
+import { InMemorySpanExporter, type ReadableSpan } from "@opentelemetry/sdk-trace";
 import { createConsentController } from "../consent/controller.ts";
 import type { Consent, ConsentState } from "../contracts/consent.ts";
 import type { HttpInstrumentationOptions, HttpRequestInfo } from "../options.ts";
+import { createTelemetry } from "../setup.ts";
 import { capturingErrors } from "../test-support/errors.ts";
 import { DURATION_METRIC } from "./http-common.ts";
 import { installXhrInstrumentation, installXhrInstrumentationWith } from "./xhr.ts";
@@ -198,6 +204,46 @@ test("an async same-origin request gets a CLIENT span ended on loadend, with con
   });
 });
 
+test("XHR records duration and exemplars only under its starting grant", async () => {
+  await withXhr(async ({ rec, install }) => {
+    const { consent } = createConsentController({ initial: "granted" });
+    install({ telemetry: withConsent(rec.telemetry, consent) });
+    const send = (url: string): FakeXhr => {
+      const xhr = new FakeXhr();
+      xhr.open("GET", url);
+      xhr.send();
+      return xhr;
+    };
+    const durationHosts = async () =>
+      (await rec.metrics()).scopeMetrics.flatMap((scope) =>
+        scope.metrics
+          .filter((metric) => metric.descriptor.name === DURATION_METRIC)
+          .flatMap((metric) => metric.dataPoints.map((point) => point.attributes["server.address"])),
+      );
+
+    const pending = send("https://before.example/items");
+    await consent.revoke();
+    consent.grant();
+    pending.respond(200);
+    assert.deepEqual(
+      {
+        hosts: await durationHosts(),
+        exemplars: await rec.exemplars(DURATION_METRIC),
+      },
+      { hosts: [], exemplars: [] },
+    );
+
+    send("https://after.example/items").respond(200);
+    assert.deepEqual(await durationHosts(), ["after.example"]);
+    const [, after] = clientSpans(rec);
+    assert.ok(after);
+    assert.deepEqual(
+      (await rec.exemplars(DURATION_METRIC)).map((e) => e.spanId),
+      [after.spanContext().spanId],
+    );
+  });
+});
+
 test("a traceparent the caller set is kept, not doubled, and the request still gets its span", async () => {
   await withXhr(async ({ rec, install }) => {
     install();
@@ -364,6 +410,43 @@ test("a synchronous request is instrumented the same way, and a throwing one end
     assert.equal(bad?.attributes["error.type"], "NetworkError");
     assert.equal(bad?.status.code, SpanStatusCode.ERROR);
     assert.ok(bad?.events.some((e) => e.name === "exception"));
+  });
+});
+
+test("XHR sends no trace context if onStart revokes consent", async () => {
+  await withXhr(async ({ install }) => {
+    const spans = new InMemorySpanExporter();
+    const metrics = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+    const telemetry = await createTelemetry({
+      serviceName: "hook-test",
+      environment: "test",
+      hermetic: true,
+      consent: { initial: "granted" },
+      transport: { offlineQueue: false },
+      metricReader: new PeriodicExportingMetricReader({ exporter: metrics }),
+      spanExporter: spans,
+    });
+    let revoked: Promise<void> | undefined;
+    const onStart = () => {
+      revoked = telemetry.consent.revoke();
+    };
+    try {
+      install({ telemetry, onStart });
+      const xhr = new FakeXhr();
+      xhr.open("GET", "/items");
+      xhr.send();
+      assert.equal(xhr.sends, 1);
+      assert.equal(xhr.header("traceparent"), undefined);
+      assert.ok(revoked);
+      await revoked;
+      telemetry.consent.grant();
+      xhr.respond(200);
+      await telemetry.forceFlush();
+      assert.deepEqual(spans.getFinishedSpans(), []);
+      assert.deepEqual(metrics.getMetrics(), []);
+    } finally {
+      await telemetry.shutdown();
+    }
   });
 });
 

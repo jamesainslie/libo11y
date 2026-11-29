@@ -23,12 +23,14 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 
 /** Composes the single schema-stamped OpenTelemetry Resource with tier-0 validation and sensitivity filtering. */
 public final class ResourceComposer {
     private static final String UNKNOWN_VERSION = "0.0.0-unknown";
-    /** The OpenTelemetry Go container detector's pattern, applied to each /proc/self/cgroup line. */
-    private static final Pattern CONTAINER_ID_RE = Pattern.compile("^.*/(?:.*[-:])?([0-9a-f]+)(?:\\.|[\\t\\n\\f\\r ]*$)");
+    /** A container ID as the OpenTelemetry Java cgroup v1 detector accepts it: 64 lowercase hex digits. */
+    private static final Pattern CONTAINER_ID_RE = Pattern.compile("[0-9a-f]{64}");
+
     private static final Path CGROUP_PATH = Path.of("/proc/self/cgroup");
     private static final Path MOUNTINFO_PATH = Path.of("/proc/self/mountinfo");
     /*
@@ -64,10 +66,7 @@ public final class ResourceComposer {
             Map<String, Long> classificationViolations,
             boolean serviceVersionFallback) {}
 
-    public static ComposedResource compose(
-            O11yOptions options,
-            O11yEnvParser.ParsedEnv env,
-            SensitivityPolicy policy) {
+    public static ComposedResource compose(O11yOptions options, O11yEnvParser.ParsedEnv env, SensitivityPolicy policy) {
         Map<String, String> attrs = new LinkedHashMap<>();
 
         // 1. Telemetry SDK identity (the OpenTelemetry SDK's own, as in Go) and runtime defaults
@@ -115,27 +114,22 @@ public final class ResourceComposer {
             }
         }
 
-        // 4. Explicit resourceAttributes and code-level options (highest precedence)
+        // 4. Explicit resourceAttributes and code-level options (highest precedence). The identity
+        // options are trimmed, as Go trims them, so the value validated is the value exported.
         if (options.resourceAttributes() != null) {
             attrs.putAll(options.resourceAttributes());
         }
-        if (options.serviceName() != null && !options.serviceName().isEmpty()) {
-            attrs.put("service.name", options.serviceName());
-        }
-        if (options.serviceVersion() != null && !options.serviceVersion().isEmpty()) {
-            attrs.put("service.version", options.serviceVersion());
-        }
-        if (options.serviceNamespace() != null && !options.serviceNamespace().isEmpty()) {
-            attrs.put("service.namespace", options.serviceNamespace());
-        }
-        if (options.environment() != null && !options.environment().isEmpty()) {
-            attrs.put("deployment.environment.name", options.environment());
-        }
+        putIdentity(attrs, "service.name", options.serviceName());
+        putIdentity(attrs, "service.version", options.serviceVersion());
+        putIdentity(attrs, "service.namespace", options.serviceNamespace());
+        putIdentity(attrs, "deployment.environment.name", options.environment());
 
         // 5. Tier-0 required identity validation
         List<String> missing = new java.util.ArrayList<>();
         String serviceName = attrs.getOrDefault("service.name", "").trim();
-        if (serviceName.isEmpty() || "unknown_service".equals(serviceName) || serviceName.startsWith("unknown_service:")) {
+        if (serviceName.isEmpty()
+                || "unknown_service".equals(serviceName)
+                || serviceName.startsWith("unknown_service:")) {
             if (options.strictIdentity()) {
                 throw new O11yException(
                         O11yException.ErrorCode.NO_SERVICE_NAME,
@@ -144,16 +138,21 @@ public final class ResourceComposer {
             missing.add(RULE_IDENTITY_SERVICE_NAME);
         }
 
-        String deployEnv = attrs.getOrDefault("deployment.environment.name", "").trim();
+        // Validated as it will be exported: an explicit environment is trimmed above, and a value
+        // from the resource attributes is checked as given, as Go checks it.
+        String deployEnv = attrs.getOrDefault("deployment.environment.name", "");
         Set<String> allowedEnvs = new HashSet<>(SpecTables.ENVIRONMENT_VALUES);
         if (options.extraEnvironments() != null) {
-            allowedEnvs.addAll(options.extraEnvironments());
+            for (String extra : options.extraEnvironments()) {
+                if (extra != null && !extra.isBlank()) {
+                    allowedEnvs.add(extra.trim());
+                }
+            }
         }
-        if (deployEnv.isEmpty()) {
+        if (deployEnv.isBlank()) {
             if (options.strictIdentity()) {
                 throw new O11yException(
-                        O11yException.ErrorCode.NO_ENVIRONMENT,
-                        "deployment.environment.name is required");
+                        O11yException.ErrorCode.NO_ENVIRONMENT, "deployment.environment.name is required");
             }
             missing.add(RULE_IDENTITY_ENVIRONMENT);
         } else if (!allowedEnvs.contains(deployEnv)) {
@@ -166,7 +165,8 @@ public final class ResourceComposer {
         }
 
         // service.version fallback, flagged in the effective configuration
-        boolean versionFallback = attrs.getOrDefault("service.version", "").trim().isEmpty();
+        boolean versionFallback =
+                attrs.getOrDefault("service.version", "").trim().isEmpty();
         if (versionFallback) {
             attrs.put("service.version", UNKNOWN_VERSION);
         }
@@ -213,6 +213,13 @@ public final class ResourceComposer {
         return new ComposedResource(resource, List.copyOf(missing), Map.copyOf(counts), versionFallback);
     }
 
+    /** Puts an explicit identity option, trimmed, unless it is null or blank. */
+    private static void putIdentity(Map<String, String> attrs, String key, @Nullable String value) {
+        if (value != null && !value.isBlank()) {
+            attrs.put(key, value.trim());
+        }
+    }
+
     private static String detectHostName() {
         try {
             String name = InetAddress.getLocalHost().getHostName();
@@ -223,22 +230,47 @@ public final class ResourceComposer {
     }
 
     /**
-     * Extracts the container ID from /proc/self/cgroup content the way the OpenTelemetry Go
-     * container detector does: the first line whose last path segment ends in a hex run (after an
-     * optional prefix ending in '-' or ':') followed by '.' or the end of the line. Returns null when
-     * no line matches.
+     * Extracts the container ID from /proc/self/cgroup content the way the OpenTelemetry Java
+     * cgroup v1 detector (CgroupV1ContainerIdExtractor) does. For each line in turn it takes the
+     * last path segment, then the part after its last ':' (containerd under the systemd cgroup
+     * driver), or else the part between its last '-' and its last '.' (as in
+     * {@code crio-<id>.scope}). The first such part that is exactly 64 lowercase hex digits is the
+     * ID, so a host path such as {@code /user.slice/user-1000.slice/session-3.scope} names no
+     * container. Returns null when no line holds one.
      */
-    public static String containerIdFromCgroup(String cgroup) {
-        for (String line : cgroup.split("\\r?\\n")) {
-            Matcher m = CONTAINER_ID_RE.matcher(line);
-            if (m.find()) {
-                return m.group(1);
+    public static @Nullable String containerIdFromCgroup(String cgroup) {
+        for (String line : cgroup.split("\\r?\\n", -1)) {
+            String id = containerIdFromCgroupLine(line);
+            if (id != null) {
+                return id;
             }
         }
         return null;
     }
 
-    private static String detectContainerId() {
+    private static @Nullable String containerIdFromCgroupLine(String line) {
+        int slash = line.lastIndexOf('/');
+        if (slash < 0) {
+            return null;
+        }
+        String last = line.substring(slash + 1);
+        String candidate;
+        int colon = last.lastIndexOf(':');
+        if (colon >= 0) {
+            candidate = last.substring(colon + 1);
+        } else {
+            int start = last.lastIndexOf('-') + 1;
+            int dot = last.lastIndexOf('.');
+            int end = dot < 0 ? last.length() : dot;
+            if (start > end) {
+                return null;
+            }
+            candidate = last.substring(start, end);
+        }
+        return CONTAINER_ID_RE.matcher(candidate).matches() ? candidate : null;
+    }
+
+    private static @Nullable String detectContainerId() {
         return detectContainerId(CGROUP_PATH, MOUNTINFO_PATH);
     }
 
@@ -247,7 +279,7 @@ public final class ResourceComposer {
      * cgroup v1 file first, and, when it names none (a cgroup v2 host, where it reads
      * {@code 0::/}), from the mount table. The two file locations are parameters for tests.
      */
-    static String detectContainerId(Path cgroup, Path mountinfo) {
+    static @Nullable String detectContainerId(Path cgroup, Path mountinfo) {
         String fromCgroup = readIfPresent(cgroup);
         String id = fromCgroup == null ? null : containerIdFromCgroup(fromCgroup);
         if (id != null) {
@@ -265,8 +297,8 @@ public final class ResourceComposer {
      * mount root field is read for the last form, so an overlay layer directory in the mount
      * options is never taken for the container. Returns null when no line matches.
      */
-    static String containerIdFromMountinfo(String mountinfo) {
-        String[] lines = mountinfo.split("\\r?\\n");
+    static @Nullable String containerIdFromMountinfo(String mountinfo) {
+        String[] lines = mountinfo.split("\\r?\\n", -1);
         for (Pattern p : List.of(MOUNTINFO_CRIO_RE, MOUNTINFO_CONTAINERD_RE)) {
             for (String line : lines) {
                 Matcher m = p.matcher(line);
@@ -286,7 +318,7 @@ public final class ResourceComposer {
     }
 
     /** Returns the file's content, or null when it is absent or unreadable. */
-    private static String readIfPresent(Path file) {
+    private static @Nullable String readIfPresent(Path file) {
         if (!Files.isReadable(file)) {
             return null;
         }

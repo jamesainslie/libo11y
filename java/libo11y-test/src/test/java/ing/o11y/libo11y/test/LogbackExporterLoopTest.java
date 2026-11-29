@@ -29,7 +29,9 @@ class LogbackExporterLoopTest {
     }
 
     private static List<String> bodies(Collection<LogRecordData> logs) {
-        return logs.stream().map(l -> l.getBodyValue() == null ? "" : l.getBodyValue().asString()).toList();
+        return logs.stream()
+                .map(l -> l.getBodyValue() == null ? "" : l.getBodyValue().asString())
+                .toList();
     }
 
     /** Fails every export and logs the failure the way the SDK's OTLP exporter does. */
@@ -66,7 +68,8 @@ class LogbackExporterLoopTest {
             List<String> exported = bodies(rec.logs());
             assertEquals(List.of("lookalike namespace", "application line"), exported);
             for (String message : List.of("sdk diagnostic", "sdk root diagnostic")) {
-                assertTrue(rec.consoleLines().stream().anyMatch(l -> l.contains("\"msg\":\"" + message + "\"")),
+                assertTrue(
+                        rec.consoleLines().stream().anyMatch(l -> l.contains("\"msg\":\"" + message + "\"")),
                         message + " in " + rec.consoleLines());
                 assertTrue(rec.entries().stream().anyMatch(e -> e.message().equals(message)), message);
             }
@@ -76,10 +79,10 @@ class LogbackExporterLoopTest {
     @Test
     void anExporterFailureLoggedOnTheWorkerThreadDoesNotRequeueItself() {
         FailingExporter exporter = new FailingExporter();
-        try (O11yRecorder rec = O11yRecorder.start(b -> b.addLogRecordProcessor(BatchLogRecordProcessor
-                        .builder(exporter)
-                        .setScheduleDelay(Duration.ofMillis(5))
-                        .build()));
+        try (O11yRecorder rec =
+                        O11yRecorder.start(b -> b.addLogRecordProcessor(BatchLogRecordProcessor.builder(exporter)
+                                .setScheduleDelay(Duration.ofMillis(5))
+                                .build()));
                 O11yLogbackAppender ignored = O11yLogbackAppender.install(rec.telemetry())) {
             LoggerFactory.getLogger("demo").info("application line");
             for (int i = 0; i < 5; i++) {

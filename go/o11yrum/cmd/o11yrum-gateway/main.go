@@ -132,6 +132,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
+	if sink != nil {
+		defer func() { _ = sink.Close() }()
+	}
 	store, err := objectStore(ctx, cfg)
 	if err != nil {
 		return fail(err)
@@ -207,15 +210,20 @@ func objectStore(ctx context.Context, cfg *o11yrum.Config) (o11yrum.ObjectStore,
 
 // sinkFromEnvironment fills the OTLP sink from the standard exporter
 // variables the gateway's own telemetry also reads: the endpoint, the
-// headers (a header the configuration sets wins), and the protocol, which
-// must be http/protobuf because that is what the sink speaks.
+// protocol (a protocol the configuration sets wins), and the headers
+// (a header the configuration sets wins).
 func sinkFromEnvironment(c *o11yrum.OTLPSinkConfig) error {
 	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 	if endpoint == "" {
 		return nil
 	}
-	if p := os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"); p != "" && p != "http/protobuf" {
-		return fmt.Errorf("OTEL_EXPORTER_OTLP_PROTOCOL=%s: the sink speaks OTLP/HTTP protobuf; set sinks.otlp.endpoint", p)
+	if c.Protocol == "" {
+		switch p := os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"); p {
+		case "", "http/protobuf", "grpc":
+			c.Protocol = p
+		default:
+			return fmt.Errorf("OTEL_EXPORTER_OTLP_PROTOCOL=%s: the sink speaks http/protobuf or grpc; set sinks.otlp.protocol or sinks.otlp.endpoint", p)
+		}
 	}
 	headers, err := parseOTLPHeaders(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"))
 	if err != nil {
@@ -225,7 +233,7 @@ func sinkFromEnvironment(c *o11yrum.OTLPSinkConfig) error {
 		c.Headers = map[string]string{}
 	}
 	for k, v := range headers {
-		if _, set := c.Headers[k]; !set {
+		if !hasHeaderFold(c.Headers, k) {
 			c.Headers[k] = v
 		}
 	}
@@ -233,10 +241,23 @@ func sinkFromEnvironment(c *o11yrum.OTLPSinkConfig) error {
 	return nil
 }
 
+// hasHeaderFold reports whether m already holds k under ASCII case folding,
+// matching HTTP header and gRPC metadata key semantics.
+func hasHeaderFold(m map[string]string, k string) bool {
+	for existing := range m {
+		if strings.EqualFold(existing, k) {
+			return true
+		}
+	}
+	return false
+}
+
 // parseOTLPHeaders reads OTEL_EXPORTER_OTLP_HEADERS: comma-separated
-// key=value pairs with URL-encoded values.
+// key=value pairs with URL-encoded values. Case-insensitive duplicate keys
+// are refused so credentials cannot collide silently.
 func parseOTLPHeaders(raw string) (map[string]string, error) {
 	out := map[string]string{}
+	seen := map[string]string{}
 	for pair := range strings.SplitSeq(raw, ",") {
 		if strings.TrimSpace(pair) == "" {
 			continue
@@ -244,12 +265,17 @@ func parseOTLPHeaders(raw string) (map[string]string, error) {
 		k, v, ok := strings.Cut(pair, "=")
 		k = strings.TrimSpace(k)
 		if !ok || k == "" {
-			return nil, fmt.Errorf("OTEL_EXPORTER_OTLP_HEADERS: %q is not key=value", strings.TrimSpace(pair))
+			return nil, errors.New("OTEL_EXPORTER_OTLP_HEADERS: each entry must be key=value")
+		}
+		lk := strings.ToLower(k)
+		if prev, dup := seen[lk]; dup {
+			return nil, fmt.Errorf("OTEL_EXPORTER_OTLP_HEADERS: duplicate header %q (conflicts with %q)", k, prev)
 		}
 		value, err := url.PathUnescape(strings.TrimSpace(v))
 		if err != nil {
-			return nil, fmt.Errorf("OTEL_EXPORTER_OTLP_HEADERS: the value of %s: %w", k, err)
+			return nil, fmt.Errorf("OTEL_EXPORTER_OTLP_HEADERS: the value of %s is not valid percent-encoding", k)
 		}
+		seen[lk] = k
 		out[k] = value
 	}
 	return out, nil

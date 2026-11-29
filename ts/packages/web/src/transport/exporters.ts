@@ -2,11 +2,14 @@
  * The SDK exporters over a Delivery, and the ExporterSet a platform builds.
  */
 import {
+  baselineOf,
   type ExporterRequest,
   type ExporterSet,
   exemplarMetricExporter,
+  type MetricBaseline,
   O11yError,
   type RecordingGate,
+  sinceBaseline,
 } from "@libo11y/core";
 import { type ExportResult, ExportResultCode } from "@opentelemetry/core";
 import {
@@ -27,7 +30,6 @@ import { OTLP_SIGNALS, type OtlpSignal } from "../contracts/otlp.ts";
 import type { Delivery, DeliveryResult, SendMode } from "../contracts/transport.ts";
 import type { SignalEndpoints } from "./endpoints.ts";
 import { UNLOAD_BODY_LIMIT } from "./http.ts";
-import { baselineOf, type MetricBaseline, sinceBaseline } from "./metric-baseline.ts";
 import { serializeLogs, serializeMetrics, serializeSpans } from "./serialize.ts";
 
 /** Options the exporters share. */
@@ -159,10 +161,20 @@ export function createMetricExporter(
     (items) => serializeMetrics(items[0] as ResourceMetrics),
     NORMAL,
   );
+  const exporter: PushMetricExporter = {
+    export: (metrics, resultCallback) => inner.export([metrics], resultCallback),
+    forceFlush: () => inner.forceFlush(),
+    shutdown: () => inner.shutdown(),
+    selectAggregationTemporality: () => selected,
+  };
+  return gate === undefined ? exporter : consentMetricExporter(exporter, gate);
+}
+
+function consentMetricExporter(inner: PushMetricExporter, gate: RecordingGate): PushMetricExporter {
   let baseline: MetricBaseline | undefined;
   return {
     export(metrics, resultCallback) {
-      if (gate !== undefined && !gate.recording()) {
+      if (!gate.recording()) {
         // The revocation flush lands here, with the totals recorded before the revoke.
         baseline = baselineOf(metrics);
         resultCallback({ code: ExportResultCode.SUCCESS });
@@ -173,11 +185,16 @@ export function createMetricExporter(
         resultCallback({ code: ExportResultCode.SUCCESS });
         return;
       }
-      inner.export([since], resultCallback);
+      inner.export(since, resultCallback);
     },
     forceFlush: () => inner.forceFlush(),
     shutdown: () => inner.shutdown(),
-    selectAggregationTemporality: () => selected,
+    ...(inner.selectAggregationTemporality === undefined
+      ? {}
+      : { selectAggregationTemporality: inner.selectAggregationTemporality.bind(inner) }),
+    ...(inner.selectAggregation === undefined
+      ? {}
+      : { selectAggregation: inner.selectAggregation.bind(inner) }),
   };
 }
 
@@ -243,7 +260,12 @@ export function createExporterSet(
   let metricReader: IMetricReader | undefined;
   const metricInner =
     metrics === "console"
-      ? (): PushMetricExporter => new ConsoleMetricExporter()
+      ? (): PushMetricExporter => {
+          const exporter = new ConsoleMetricExporter();
+          return exporterOpts.gate === undefined
+            ? exporter
+            : consentMetricExporter(exporter, exporterOpts.gate);
+        }
       : metrics === "otlp" && endpoints.metrics !== undefined
         ? (): PushMetricExporter =>
             createMetricExporter(delivery, exporterOpts.metricTemporality, exporterOpts.gate)

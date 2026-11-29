@@ -14,7 +14,10 @@ class O11yRecorderTest {
     private static String recordInsideSpan(O11yRecorder rec) {
         Span span = rec.telemetry().tracer("app").spanBuilder("op").startSpan();
         try (Scope ignored = span.makeCurrent()) {
-            rec.telemetry().meter("app").histogramBuilder("app.latency").build()
+            rec.telemetry()
+                    .meter("app")
+                    .histogramBuilder("app.latency")
+                    .build()
                     .record(0.25, Attributes.empty(), Context.current());
         } finally {
             span.end();
@@ -27,7 +30,11 @@ class O11yRecorderTest {
         String traceId = recordInsideSpan(rec);
         // The in-memory reader collects on flush, and a collection resets the exemplar reservoirs.
         rec.forceFlush();
-        assertEquals(1, rec.exemplars().stream().filter(e -> traceId.equals(e.traceId())).count());
+        assertEquals(
+                1,
+                rec.exemplars().stream()
+                        .filter(e -> traceId.equals(e.traceId()))
+                        .count());
     }
 
     @Test
@@ -35,7 +42,11 @@ class O11yRecorderTest {
         String traceId = recordInsideSpan(rec);
         rec.telemetry().logger().info("inside-free");
         rec.assertConforms();
-        assertEquals(1, rec.exemplars().stream().filter(e -> traceId.equals(e.traceId())).count());
+        assertEquals(
+                1,
+                rec.exemplars().stream()
+                        .filter(e -> traceId.equals(e.traceId()))
+                        .count());
     }
 
     @Test

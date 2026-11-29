@@ -55,7 +55,14 @@ import { alreadySetupError, canaryRejectedError, piiHashKeyError } from "./error
 import { emitEvent, eventAttributes } from "./events.ts";
 import { ExemplarStore } from "./exemplars.ts";
 import { ExportWatch } from "./export-watch.ts";
-import { gatedLogRecordProcessor, gatedSampler, gatedSpanProcessor } from "./gate.ts";
+import {
+  gatedLogExporter,
+  gatedLogRecordProcessor,
+  gatedMetricReader,
+  gatedSampler,
+  gatedSpanExporter,
+  gatedSpanProcessor,
+} from "./gate.ts";
 import { buildResource } from "./identity.ts";
 import { registerExemplarViews } from "./internal/exemplar-views.ts";
 import { errorClass, REPORT_KEY } from "./internal/report.ts";
@@ -835,7 +842,16 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
       needsPlatform ? platform.buildExporters({ config, exemplars }) : {},
     );
 
-    const readers: IMetricReader[] = exporters.metricReader === undefined ? [] : [exporters.metricReader];
+    const gate = platform.gate;
+    const metricReader = exporters.metricReader;
+    const readers: IMetricReader[] = [];
+    if (metricReader !== undefined) {
+      readers.push(
+        gate !== undefined && metricReader === options.metricReader
+          ? gatedMetricReader(metricReader, gate)
+          : metricReader,
+      );
+    }
     const views = [...(options.views ?? []), ...bucketViews(options.histogramBuckets)];
     // sdk-metrics refuses a view with a name whose instrumentName is missing or a wildcard, so every
     // renaming view the store learns maps its stream back to one instrument.
@@ -873,9 +889,10 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
         spanProcessors.push(redactingSpanProcessor(exporters.spanProcessor, counting));
       }
       if (exporters.spanExporter !== undefined) {
+        const redacted = redactingSpanExporter(exporters.spanExporter, policy);
         spanProcessors.push(
           new BatchSpanProcessor({
-            exporter: watches.traces.watch(redactingSpanExporter(exporters.spanExporter, policy)),
+            exporter: watches.traces.watch(gate === undefined ? redacted : gatedSpanExporter(redacted, gate)),
             ...config.batch.spans,
           }),
         );
@@ -883,16 +900,13 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
       // A gate wraps the configured sampler, so nothing is sampled while it is closed (the summary
       // still names the configured sampler), and every span processor, so a span that ends after the
       // gate closed is dropped rather than buffered.
-      const traceGate = platform.gate;
       const sampler =
-        traceGate === undefined ? config.sampler.instance : gatedSampler(config.sampler.instance, traceGate);
+        gate === undefined ? config.sampler.instance : gatedSampler(config.sampler.instance, gate);
       tracerProvider = new TracerProvider({
         resource,
         sampler,
         spanProcessors:
-          traceGate === undefined
-            ? spanProcessors
-            : spanProcessors.map((p) => gatedSpanProcessor(p, traceGate)),
+          gate === undefined ? spanProcessors : spanProcessors.map((p) => gatedSpanProcessor(p, gate)),
       });
       handOver(injected, exporters.spanProcessor);
       handOver(injected, exporters.spanExporter);
@@ -906,16 +920,17 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
         processors.push(new CoalescingLogRecordProcessor(exporters.logProcessor));
       }
       if (exporters.logExporter !== undefined) {
+        const exporter =
+          gate === undefined ? exporters.logExporter : gatedLogExporter(exporters.logExporter, gate);
         processors.push(
           new CoalescingLogRecordProcessor(
             new BatchLogRecordProcessor({
-              exporter: watches.logs.watch(exporters.logExporter),
+              exporter: watches.logs.watch(exporter),
               ...config.batch.logs,
             }),
           ),
         );
       }
-      const gate = platform.gate;
       loggerProvider = new LoggerProvider({
         resource,
         processors: gate === undefined ? processors : processors.map((p) => gatedLogRecordProcessor(p, gate)),
@@ -1037,15 +1052,11 @@ function deferCanary(handle: TelemetryHandle): void {
     handle.stopDeferredCanary?.();
     handle.stopDeferredCanary = undefined;
     try {
-      parts.pipeline.emit(
-        "info",
-        EVENT_TELEMETRY_CONFIGURED,
-        eventAttributes(EVENT_TELEMETRY_CONFIGURED, parts.summaryAttributes),
-        {
-          ctx: forceEmit(ROOT_CONTEXT),
-          otlpOnly: true,
-        },
-      );
+      parts.pipeline.emit("info", EVENT_TELEMETRY_CONFIGURED, parts.summaryAttributes, {
+        ctx: forceEmit(ROOT_CONTEXT),
+        otlpOnly: true,
+        eventName: EVENT_TELEMETRY_CONFIGURED,
+      });
     } catch {
       // Not strict: the deferred leg is best effort.
     }

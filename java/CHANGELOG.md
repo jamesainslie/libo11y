@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `libo11y-spec`: `Spec.Key<T>` and `Spec.TemplateKey<T>`, typed by each key's registry type. `TemplateKey.of(suffix)` builds the typed key for `<prefix>.<suffix>` and rejects a null or empty suffix. `Spec.ValueType` gives a key's wire type, and `Spec.WireValue` is the interface every closed enum implements.
+- `libo11y-spec`: `SpecTables.ATTRIBUTE_TYPES`, which maps each registered key to its registry type, and `GoPrintRanges.isPrint(int)`.
+- `O11yRecord.set(Spec.Key<T>, T)`, which checks the value's type at compile time and stores an enum as its wire string. `O11yRecord.add(Spec.Key<Long>, long)` and `O11yRecord.max(Spec.Key<Double>, double)` accept only a key of that type.
+- `SensitivityClassifier`, a public interface with `sensitivityOf(String)` and `isMetricDisallowed(String)`.
+- `O11yOptions.Builder.addAppRegistryBytes(byte[], String)`, which decodes the bytes as a registry file is decoded. The bytes are read as UTF-16 when they start with a UTF-16 byte order mark, and as UTF-8 otherwise, with or without a UTF-8 byte order mark. Invalid UTF-8 or UTF-16, or any other encoding, fails setup with `INVALID_APP_REGISTRY`. The `O11yOptions.AppRegistryBytes` source it adds compares its bytes by content.
+- `StructuredLogger.emitLocal`, which classifies a record as usual and writes it to the console and the extra sinks but not to the OTLP log leg.
+- JSpecify nullness annotations. Each jar depends on `org.jspecify:jspecify` 1.0.1, every package is `@NullMarked`, and each parameter, return value and field that can be null is `@Nullable`.
+- Javadoc on every public and protected type and member outside the `internal` package, with every package described.
+- An `Automatic-Module-Name` in every jar's manifest: `ing.o11y.libo11y.spec`, `ing.o11y.libo11y`, `ing.o11y.libo11y.test`, `ing.o11y.libo11y.micrometer`, `ing.o11y.libo11y.spring` and `ing.o11y.libo11y.cli`. No package is split across jars.
+
+### Changed
+
+- Breaking: each closed value set in `Spec` is now a Java `enum`, such as `Spec.Outcome`, `Spec.Signal`, `Spec.RecordClass`, `Spec.DataClassification`, `Spec.LogSource` and every `Rum*` set. The `String` constants and `ALL` are gone. `value()` and `toString()` return the wire string, `fromValue(String)` returns an `Optional`, and `WIRE_VALUES` and `isValid(String)` check untrusted input.
+- Breaking: `Spec.DeploymentEnvironment` stays a class of `String` constants, because an application can register more environments. Its `ALL` is now `REGISTERED`, and `isValid` is now `isRegistered`.
+- Breaking: every constant in `Spec.Attributes` is a `Spec.Key<T>` or a `Spec.TemplateKey<T>` instead of a `String`. Use `getKey()` where a `String` key is needed.
+- Breaking: `O11yRecord.setOutcome` takes a `Spec.Outcome` instead of a `String`.
+- Breaking: `Telemetry.policy()` returns `SensitivityClassifier` instead of the internal `SensitivityPolicy`, and the `SensitivityMeterFilter` constructor takes a `SensitivityClassifier` and rejects null.
+- Breaking: `GoPrintRanges.RANGES` is private. Use `GoPrintRanges.isPrint(int)`.
+- Breaking: `O11yAutoConfiguration.libo11yMeterObservationHandler` is package-private. The bean and its `@ConditionalOnMissingBean` are unchanged.
+- Breaking: spans from `Detached.startLinked` use the `libo11y` instrumentation scope instead of `libo11y.detached`, unless the caller passes a `Tracer`. That is the scope of the structured logger and the violation counter.
+- The parent POM imports the OpenTelemetry 1.68.0, Micrometer 1.18.0 and Micrometer Tracing 1.8.0 BOMs ahead of Spring Boot's. The resolved versions are unchanged.
+- The starter reads `libo11y.app-registries` resources as bytes through `addAppRegistryBytes` and closes each stream. A registry that is not valid UTF-8 now fails startup with `INVALID_APP_REGISTRY`.
+- `O11yFailureAnalyzer` gives `EXPORTER` its own advice, which covers exporter names, endpoints and TLS files.
+- The `libo11y.console-enabled` description in the configuration metadata says that the lines go to standard error.
+- The build runs Error Prone, NullAway on main code, the full `javac` lint set, the Maven Enforcer rules and a Spotless format check, and `java/mvnw` runs Maven 3.10.2. Build one module with `mvn -pl <module> -am`.
+
+### Fixed
+
+- The container ID follows the OpenTelemetry Java cgroup rules. Only a 64-digit lowercase hex ID is accepted, so a host that is not a container no longer gets a `container.id` such as `3` from a systemd session scope. On cgroup v2, where `/proc/self/cgroup` names no container, the ID is read from `/proc/self/mountinfo`.
+- Events from the `io.opentelemetry` logger namespace that reach `O11yLogbackAppender` stay off the OTLP log leg. They still reach the console and the extra sinks. Before, an exporter failure that the SDK logged on its batch thread was queued for export again on each failed export.
+- `Redact.scrub` renders a `Throwable` as its `toString()`, masked under a mask, only when nothing reachable from it, its fields, cause chain and suppressed errors included, could carry protection. Otherwise it renders `REDACTED`. Before, a wrapping exception printed its cause, whose message could fold in a protected field.
+- A log record from another bridge can no longer reuse libo11y's classified mark to skip the sensitivity policy. The mark belongs to each policy processor, and the processor clears it before a delegate sees the context.
+- A failure to unregister the JVM runtime metrics now appears in the metrics entry of the shutdown report instead of being ignored.
+- An `AppRegistryValidator.AppRegistryValidationException` can be serialized, because `AppRegistryViolation` is now `Serializable`.
+
 ## [0.1.0] - 2026-11-28
 
 The first release. It implements spec 1.3.0.

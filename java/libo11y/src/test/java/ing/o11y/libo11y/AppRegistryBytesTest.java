@@ -2,6 +2,8 @@ package ing.o11y.libo11y;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import ing.o11y.libo11y.TestReaders.CollectingReader;
@@ -43,5 +45,17 @@ class AppRegistryBytesTest {
                 .addAppRegistryBytes(REG.getBytes(StandardCharsets.UTF_8), "reg.yaml")
                 .build());
         t.shutdown();
+    }
+
+    @Test
+    void sourcesWithTheSameBytesAreEqual() {
+        byte[] raw = REG.getBytes(StandardCharsets.UTF_8);
+        O11yOptions.AppRegistryBytes a = new O11yOptions.AppRegistryBytes(raw, "reg.yaml");
+        O11yOptions.AppRegistryBytes b = new O11yOptions.AppRegistryBytes(raw.clone(), "reg.yaml");
+        assertEquals(a, b);
+        assertEquals(a.hashCode(), b.hashCode());
+        assertNotEquals(a, new O11yOptions.AppRegistryBytes(raw, "other.yaml"));
+        assertNotEquals(a, new O11yOptions.AppRegistryBytes(new byte[] {'x'}, "reg.yaml"));
+        assertFalse(a.toString().contains("[B@"), a.toString());
     }
 }
