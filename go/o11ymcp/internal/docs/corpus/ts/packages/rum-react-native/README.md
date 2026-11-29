@@ -108,6 +108,8 @@ not that tap's child.
 
 ## Status
 
-In development. The package has no installable release yet and first
-ships in the next TypeScript release, after `ts/v0.4.0`. Errors, taps
-and the Expo Router adapter come in later steps.
+A preview. The package first ships in `ts/v0.5.0` (attached as a tarball
+to the
+[`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)
+until its first manual npm publish), and its API can change in a minor
+release. Errors, taps and the Expo Router adapter come in later steps.

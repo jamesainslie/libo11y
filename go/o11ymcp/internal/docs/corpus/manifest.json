@@ -4,8 +4,8 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "5cf3f072cc7113685ff9cba1158814895a3b22c08fc319084207c916c038a0c2",
-      "bytes": 37684
+      "sha256": "811f39d4cc1bc3253315291a5397338b3533acd82ec4bf1ce00d96a1802d5ea8",
+      "bytes": 37709
     },
     {
       "path": "agents/skills/libo11y-contributing/SKILL.md",
@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "cc2aa3331d1d5d1bfb2b72325ef007e05f7221d4b3ba2ee43ac52c9612f7012b",
-      "bytes": 126840
+      "sha256": "768d3c12ba319e4eb7c0b699d35529dc62337d20f6bfb6439192c7a5910d59e4",
+      "bytes": 123182
     },
     {
       "path": "docs/RUM.md",
@@ -417,8 +417,8 @@
       "path": "ts/README.md",
       "title": "libo11y for TypeScript",
       "category": "readme",
-      "sha256": "fe423615de3d5ba843d15a2b3ca99298c22bde207ae39bfc8149f6210f94b2bc",
-      "bytes": 15021
+      "sha256": "b7ecc5293a55168faed85f5ea33c6dce862f8118531625dd1668193653d7114e",
+      "bytes": 14997
     },
     {
       "path": "ts/packages/core/README.md",
@@ -438,49 +438,49 @@
       "path": "ts/packages/react-native/README.md",
       "title": "@libo11y/react-native",
       "category": "readme",
-      "sha256": "3890167f63cb8357fa43ee8b533c230b9d49ae87f359278e150bd72a20e5f0c8",
-      "bytes": 2558
+      "sha256": "0ad8ac7bf649263645f5c3c25d68a4508820e6795523526e57530616efa1d95f",
+      "bytes": 2470
     },
     {
       "path": "ts/packages/rum-connect/README.md",
       "title": "@libo11y/rum-connect",
       "category": "readme",
-      "sha256": "3707529451ebb538517ca341efee1678af2c68c11c2f3562404126da41ed4a61",
+      "sha256": "6a7b53e937fc45eac7f362151cd7fdd71847f1abf687395e540d1434bf58cb8c",
       "bytes": 2595
     },
     {
       "path": "ts/packages/rum-react-native/README.md",
       "title": "@libo11y/rum-react-native",
       "category": "readme",
-      "sha256": "7af34102dac4b3f5166880374d1e2bc25b686b206fdbaff51a70e747c6e62288",
-      "bytes": 5154
+      "sha256": "79350ed6e0ca3074f9ab7d4aeb9f77d9858c84f1fd643e1f71f65e2458f60e81",
+      "bytes": 5276
     },
     {
       "path": "ts/packages/rum-react/README.md",
       "title": "@libo11y/rum-react",
       "category": "readme",
-      "sha256": "3d9aab6714e2decfbdd49cc31b55d37fd5b325b08151f817d7ac2c86242604e8",
+      "sha256": "60b8e0ead17f91853a91a22946530b516984973c96480e4b0903fbd54f71fd46",
       "bytes": 3030
     },
     {
       "path": "ts/packages/rum-replay/README.md",
       "title": "@libo11y/rum-replay",
       "category": "readme",
-      "sha256": "a86f49e45a5c460b84808b170e3e08896410b0bf89904c83a841d93267e486a2",
+      "sha256": "ac89d9543b3d7a50524dd779f51c9e6184ccf56d39eb0c6abbc000cf1c6f127a",
       "bytes": 15410
     },
     {
       "path": "ts/packages/rum-tanstack-router/README.md",
       "title": "@libo11y/rum-tanstack-router",
       "category": "readme",
-      "sha256": "59583e80c3a966591c224e1ee2600ad5d01e2564916b4ae8647ca162f6133e23",
+      "sha256": "74c4ab65a0857ed4fb0e5ef39e9a5f4c9a23abaca10742a0f24cb550c99110ba",
       "bytes": 3735
     },
     {
       "path": "ts/packages/rum/README.md",
       "title": "@libo11y/rum",
       "category": "readme",
-      "sha256": "534a7c7d062df745c20da88423a7f6566a8e4655fdc9e109c1efd607b1897b8c",
+      "sha256": "b18ce091d1652f1a63448935caae04d37a2dec0df8bd554b88ac1facb31e7891",
       "bytes": 22385
     },
     {
@@ -494,7 +494,7 @@
       "path": "ts/packages/sourcemaps/README.md",
       "title": "@libo11y/sourcemaps",
       "category": "readme",
-      "sha256": "701fe3ef6ab5509651a4e124f90a4a70ba968e6cba180c474aebbcf07bdf4e34",
+      "sha256": "acb1d1ace57777f750339639000d8fc10a5d5fb48bbdd313503b1a59f130bc28",
       "bytes": 4713
     },
     {
