@@ -212,3 +212,52 @@ test "db telemetry: sqlite bracket table names the collection and aliased table 
     try testing.expectEqual(@as(?o11y.AttributeValue, null), findAttr(sp2.attributes.items, "db.collection.name"));
     try testing.expectEqualStrings("SELECT a.id FROM users a, orders b", findAttr(sp2.attributes.items, "db.query.text").?.string);
 }
+
+test "db telemetry: PostgreSQL USING and TABLESAMPLE multi-table queries omit db.collection.name on spans and metrics" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const pg = db.telemetry.Instrumenter.init(.{
+        .telemetry = rec.telemetry(),
+        .scope_name = "test/db",
+        .system = "postgresql",
+        .dialect = .standard,
+    });
+
+    var parent = rec.tracer("handler").start(.background, "handler", .{});
+    const pctx = o11y.Context.background.withSpan(&parent);
+    pg.beginQuery("DELETE FROM orders USING customers WHERE orders.cid = customers.id").finish(pctx, null, null);
+    pg.beginQuery("SELECT * FROM t TABLESAMPLE SYSTEM (10), u").finish(pctx, null, null);
+    parent.end();
+
+    const sp_del = try rec.expectSpan("DELETE");
+    try testing.expectEqualStrings("DELETE", findAttr(sp_del.attributes.items, "db.operation.name").?.string);
+    try testing.expectEqual(@as(?o11y.AttributeValue, null), findAttr(sp_del.attributes.items, "db.collection.name"));
+
+    const sp_sel = try rec.expectSpan("SELECT");
+    try testing.expectEqualStrings("SELECT", findAttr(sp_sel.attributes.items, "db.operation.name").?.string);
+    try testing.expectEqual(@as(?o11y.AttributeValue, null), findAttr(sp_sel.attributes.items, "db.collection.name"));
+
+    var rm = try rec.collectMetrics(testing.allocator);
+    defer rm.deinit();
+    var saw_del = false;
+    var saw_sel = false;
+    for (rm.scope_metrics) |sm| {
+        for (sm.metrics) |m| {
+            if (!std.mem.eql(u8, m.name, "db.client.operation.duration")) continue;
+            switch (m.data) {
+                .histogram => |hd| {
+                    for (hd.data_points) |dp| {
+                        const op = findAttr(dp.attributes, "db.operation.name") orelse continue;
+                        try testing.expectEqual(@as(?o11y.AttributeValue, null), findAttr(dp.attributes, "db.collection.name"));
+                        if (std.mem.eql(u8, op.string, "DELETE")) saw_del = true;
+                        if (std.mem.eql(u8, op.string, "SELECT")) saw_sel = true;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    try testing.expect(saw_del);
+    try testing.expect(saw_sel);
+}

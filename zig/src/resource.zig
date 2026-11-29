@@ -305,7 +305,7 @@ fn enforceIdentity(
         try violations.inc(gpa, rule_identity_service_name);
     }
 
-    const env_val = trimUnicodeSpace(findString(attrs, spec.Environment.key));
+    const env_val = findString(attrs, spec.Environment.key);
     if (env_val.len == 0) {
         if (options.strict_identity) {
             if (options.diagnostic) |d| d.set("o11y: deployment environment required: set environment or deployment.environment.name");
@@ -337,7 +337,7 @@ fn formatInvalidEnvDiag(gpa: Allocator, d: *Diagnostic, env_val: []const u8, ext
     defer list.deinit(gpa);
     for (spec.environment_values) |v| list.append(gpa, v) catch {};
     for (extra) |v| {
-        const t = std.mem.trim(u8, v, " \t\r\n");
+        const t = trimUnicodeSpace(v);
         if (t.len == 0) continue;
         const dup = for (list.items) |e| {
             if (std.mem.eql(u8, e, t)) break true;
@@ -664,4 +664,38 @@ test "extractContainerId parses cgroup and mountinfo lines" {
     try testing.expectEqualStrings(cid, extractContainerId("0::/system.slice/docker-" ++ cid ++ ".scope\n").?);
     try testing.expectEqualStrings(cid, extractContainerId("123 45 0:1 /docker/containers/" ++ cid ++ "/hostname /etc/hostname rw\n").?);
     try testing.expectEqual(null, extractContainerId("0::/user.slice/user-1000.slice\n"));
+}
+
+test "enforceIdentity validates exported deployment.environment.name without trimming and trims Unicode space in diagnostics" {
+    var policy = try policy_runtime.Policy.init(testing.allocator, .drop, "", .empty, null);
+    defer policy.deinit();
+    var counts: policy_runtime.ViolationCounts = .{};
+    defer counts.deinit(testing.allocator);
+
+    // Dedicated options.environment trims Unicode whitespace and exports the trimmed value.
+    var res_opt = try build(testing.allocator, testing.io, .{
+        .env = .hermetic,
+        .sdk_version = "0.1.0",
+        .service_name = "env-svc",
+        .environment = "\u{00A0}production\u{00A0}",
+    }, &policy, &counts);
+    defer res_opt.deinit();
+    try testing.expectEqualStrings("production", attribute.find(res_opt.resource.attributes, spec.Environment.key).?.string);
+
+    // Padded deployment.environment.name in resource_attributes is rejected so
+    // an out-of-set padded value cannot pass validation and leak onto the wire.
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.InvalidEnvironment, build(testing.allocator, testing.io, .{
+        .env = .hermetic,
+        .sdk_version = "0.1.0",
+        .service_name = "env-svc",
+        .resource_attributes = &.{attribute.kv(spec.Environment.key, "production\u{00A0}")},
+        .extra_environments = &.{ "\u{00A0}", "\u{00A0}canary\u{00A0}" },
+        .diagnostic = &diag,
+    }, &policy, &counts));
+    // Diagnostic trims extra_environments with trimUnicodeSpace, dropping blank NBSP
+    // entries and rendering "canary" without NBSP padding.
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "canary") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "\u{00A0}canary") == null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "(allowed: \u{00A0}") == null);
 }

@@ -258,11 +258,11 @@ fn isTableModifier(tok: []const u8) bool {
 /// implicit table alias (one without `AS`) after a table name.
 fn isClauseKeyword(tok: []const u8) bool {
     const words = [_][]const u8{
-        "WHERE",     "JOIN",      "INNER",  "LEFT",   "RIGHT",  "FULL",
-        "CROSS",     "NATURAL",   "OUTER",  "ON",     "USING",  "GROUP",
-        "ORDER",     "HAVING",    "LIMIT",  "OFFSET", "FETCH",  "FOR",
-        "UNION",     "INTERSECT", "EXCEPT", "SET",    "VALUES", "SELECT",
-        "RETURNING", "WINDOW",    "INTO",   "FROM",
+        "WHERE",     "JOIN",      "INNER",  "LEFT",   "RIGHT",       "FULL",
+        "CROSS",     "NATURAL",   "OUTER",  "ON",     "USING",       "GROUP",
+        "ORDER",     "HAVING",    "LIMIT",  "OFFSET", "FETCH",       "FOR",
+        "UNION",     "INTERSECT", "EXCEPT", "SET",    "VALUES",      "SELECT",
+        "RETURNING", "WINDOW",    "INTO",   "FROM",   "TABLESAMPLE",
     };
     for (words) |w| {
         if (std.ascii.eqlIgnoreCase(tok, w)) return true;
@@ -310,7 +310,7 @@ pub fn summarize(arena: Allocator, sanitized: []const u8, dialect: Dialect) Allo
         if (subquery.items.len > 0 and !subquery.items[subquery.items.len - 1]) {
             continue;
         }
-        const kw_kind = namesTable(toks, k) orelse continue;
+        const kw_kind = namesTable(operation, toks, k, subquery.items.len > 0) orelse continue;
         var j = k + 1;
         if (kw_kind == .table) {
             j = skipIfExists(toks, j);
@@ -346,7 +346,7 @@ pub fn summarize(arena: Allocator, sanitized: []const u8, dialect: Dialect) Allo
     return .{ .operation = operation, .collection = collection };
 }
 
-const TableKeyword = enum { from, join, into, update, table };
+const TableKeyword = enum { from, join, into, update, table, using };
 
 const Follower = struct {
     /// The index past any skipped alias tokens, so `summarize` stays linear.
@@ -356,10 +356,11 @@ const Follower = struct {
 };
 
 /// Inspects the tokens after the table name at `toks[j]` for a table-list
-/// comma (directly or after an optional alias, column alias list, and, under
-/// SQLite, an `INDEXED BY` or `NOT INDEXED` hint) or for a table-function call.
+/// comma (directly or after an optional alias, column alias list, SQLite
+/// `INDEXED BY` / `NOT INDEXED` hint, MySQL index hint, or `TABLESAMPLE`
+/// clause) or for a table-function call.
 fn checkTableFollower(keyword: TableKeyword, toks: []const []const u8, j: usize, sqlite: bool) Follower {
-    const from_or_join = keyword == .from or keyword == .join;
+    const from_join_using = keyword == .from or keyword == .join or keyword == .using;
     var next_idx = j + 1;
     if (next_idx >= toks.len) {
         return .{ .after = next_idx, .multi = false };
@@ -368,21 +369,22 @@ fn checkTableFollower(keyword: TableKeyword, toks: []const []const u8, j: usize,
         // A list of tables.
         return .{ .after = next_idx, .multi = true };
     }
-    if (std.mem.eql(u8, toks[next_idx], "(") and from_or_join) {
+    if (std.mem.eql(u8, toks[next_idx], "(") and from_join_using) {
         // A table function.
         return .{ .after = next_idx, .multi = true };
     }
-    if (!from_or_join and keyword != .update) {
+    if (!from_join_using and keyword != .update) {
         return .{ .after = next_idx, .multi = false };
     }
-    if (sqlite) {
-        const after = skipSQLiteIndexHint(toks, next_idx);
-        if (after != next_idx) {
-            return .{
-                .after = after,
-                .multi = after < toks.len and std.mem.eql(u8, toks[after], ","),
-            };
-        }
+    const pre_hints = skipTableHints(toks, next_idx, sqlite);
+    if (pre_hints.unclosed) {
+        return .{ .after = toks.len, .multi = true };
+    }
+    if (pre_hints.after != next_idx) {
+        return .{
+            .after = pre_hints.after,
+            .multi = pre_hints.after < toks.len and std.mem.eql(u8, toks[pre_hints.after], ","),
+        };
     }
     if (std.ascii.eqlIgnoreCase(toks[next_idx], "AS")) {
         if (next_idx + 1 >= toks.len or !isTableAlias(toks[next_idx + 1], sqlite)) {
@@ -394,7 +396,7 @@ fn checkTableFollower(keyword: TableKeyword, toks: []const []const u8, j: usize,
     } else {
         return .{ .after = next_idx, .multi = false };
     }
-    if (next_idx < toks.len and std.mem.eql(u8, toks[next_idx], "(") and from_or_join) {
+    if (next_idx < toks.len and std.mem.eql(u8, toks[next_idx], "(") and from_join_using) {
         // Skip an optional flat column alias list, as in
         // FROM users u(a, b), orders o.
         var close_idx = next_idx + 1;
@@ -406,9 +408,11 @@ fn checkTableFollower(keyword: TableKeyword, toks: []const []const u8, j: usize,
             next_idx = close_idx + 1;
         }
     }
-    if (sqlite) {
-        next_idx = skipSQLiteIndexHint(toks, next_idx);
+    const post_hints = skipTableHints(toks, next_idx, sqlite);
+    if (post_hints.unclosed) {
+        return .{ .after = toks.len, .multi = true };
     }
+    next_idx = post_hints.after;
     return .{
         .after = next_idx,
         .multi = next_idx < toks.len and std.mem.eql(u8, toks[next_idx], ","),
@@ -417,9 +421,115 @@ fn checkTableFollower(keyword: TableKeyword, toks: []const []const u8, j: usize,
 
 /// Under SQLite, `sanitize` replaces double-quoted tokens (including
 /// double-quoted table aliases) with `?`, and a bind parameter cannot follow a
-/// table name in FROM/JOIN/UPDATE.
+/// table name in FROM/JOIN/UPDATE/USING.
 fn isTableAlias(tok: []const u8, sqlite: bool) bool {
     return isName(tok, sqlite) or (sqlite and std.mem.eql(u8, tok, "?"));
+}
+
+const HintSkip = struct {
+    after: usize,
+    unclosed: bool = false,
+};
+
+/// Advances past SQLite index hints (`INDEXED BY` / `NOT INDEXED`), MySQL
+/// index hints (`{USE|FORCE|IGNORE} {INDEX|KEY} [FOR ...] (...)`), and
+/// `TABLESAMPLE` clauses that may stand between a table name (or its alias)
+/// and a table-list comma.
+fn skipTableHints(toks: []const []const u8, start: usize, sqlite: bool) HintSkip {
+    var i = start;
+    while (true) {
+        const prev = i;
+        if (sqlite) {
+            i = skipSQLiteIndexHint(toks, i);
+        }
+        const mysql = skipMySQLIndexHints(toks, i);
+        if (mysql.unclosed) return .{ .after = toks.len, .unclosed = true };
+        i = mysql.after;
+        const sample = skipTableSample(toks, i);
+        if (sample.unclosed) return .{ .after = toks.len, .unclosed = true };
+        i = sample.after;
+        if (i == prev) return .{ .after = i };
+    }
+}
+
+/// Advances past zero or more MySQL index hints:
+/// `{USE|FORCE|IGNORE} {INDEX|KEY} [FOR {JOIN|ORDER BY|GROUP BY}] (...)`.
+fn skipMySQLIndexHints(toks: []const []const u8, start: usize) HintSkip {
+    var i = start;
+    while (i + 2 < toks.len) {
+        const first = toks[i];
+        if (!std.ascii.eqlIgnoreCase(first, "USE") and
+            !std.ascii.eqlIgnoreCase(first, "FORCE") and
+            !std.ascii.eqlIgnoreCase(first, "IGNORE"))
+        {
+            break;
+        }
+        const second = toks[i + 1];
+        if (!std.ascii.eqlIgnoreCase(second, "INDEX") and !std.ascii.eqlIgnoreCase(second, "KEY")) {
+            break;
+        }
+        var p = i + 2;
+        if (p < toks.len and std.ascii.eqlIgnoreCase(toks[p], "FOR")) {
+            p += 1;
+            if (p < toks.len and std.ascii.eqlIgnoreCase(toks[p], "JOIN")) {
+                p += 1;
+            } else if (p + 1 < toks.len and
+                (std.ascii.eqlIgnoreCase(toks[p], "ORDER") or std.ascii.eqlIgnoreCase(toks[p], "GROUP")) and
+                std.ascii.eqlIgnoreCase(toks[p + 1], "BY"))
+            {
+                p += 2;
+            } else {
+                return .{ .after = i };
+            }
+        }
+        const parens = skipBalancedParens(toks, p);
+        if (parens.unclosed) return .{ .after = toks.len, .unclosed = true };
+        if (parens.after == p) return .{ .after = i };
+        i = parens.after;
+    }
+    return .{ .after = i };
+}
+
+/// Advances past a `TABLESAMPLE <method> (...) [REPEATABLE (...)]` clause at
+/// `toks[i]`, returning `i` unchanged when none is present.
+fn skipTableSample(toks: []const []const u8, i: usize) HintSkip {
+    if (i + 2 >= toks.len or !std.ascii.eqlIgnoreCase(toks[i], "TABLESAMPLE")) {
+        return .{ .after = i };
+    }
+    var p = i + 1;
+    if (isName(toks[p], false)) {
+        p += 1;
+    }
+    const parens = skipBalancedParens(toks, p);
+    if (parens.unclosed) return .{ .after = toks.len, .unclosed = true };
+    if (parens.after == p) return .{ .after = i };
+    p = parens.after;
+    if (p < toks.len and std.ascii.eqlIgnoreCase(toks[p], "REPEATABLE")) {
+        const rep = skipBalancedParens(toks, p + 1);
+        if (rep.unclosed) return .{ .after = toks.len, .unclosed = true };
+        if (rep.after > p + 1) {
+            p = rep.after;
+        }
+    }
+    return .{ .after = p };
+}
+
+/// Advances past a balanced `(...)` group starting at `toks[p]`.
+fn skipBalancedParens(toks: []const []const u8, p: usize) HintSkip {
+    if (p >= toks.len or !std.mem.eql(u8, toks[p], "(")) {
+        return .{ .after = p };
+    }
+    var depth: usize = 1;
+    var i = p + 1;
+    while (i < toks.len) : (i += 1) {
+        if (std.mem.eql(u8, toks[i], "(")) {
+            depth += 1;
+        } else if (std.mem.eql(u8, toks[i], ")")) {
+            depth -= 1;
+            if (depth == 0) return .{ .after = i + 1 };
+        }
+    }
+    return .{ .after = toks.len, .unclosed = true };
 }
 
 /// Advances past a SQLite `INDEXED BY <name>` or `NOT INDEXED` clause at
@@ -442,7 +552,7 @@ fn skipSQLiteIndexHint(toks: []const []const u8, i: usize) usize {
     return i;
 }
 
-fn namesTable(toks: []const []const u8, k: usize) ?TableKeyword {
+fn namesTable(operation: []const u8, toks: []const []const u8, k: usize, in_subquery: bool) ?TableKeyword {
     const tok = toks[k];
     if (std.ascii.eqlIgnoreCase(tok, "JOIN")) return .join;
     if (std.ascii.eqlIgnoreCase(tok, "INTO")) return .into;
@@ -454,6 +564,11 @@ fn namesTable(toks: []const []const u8, k: usize) ?TableKeyword {
     if (std.ascii.eqlIgnoreCase(tok, "UPDATE")) {
         if (k > 0 and isUpdateClauseWord(toks[k - 1])) return null;
         return .update;
+    }
+    if (std.ascii.eqlIgnoreCase(tok, "USING")) {
+        if ((std.mem.eql(u8, operation, "DELETE") or std.mem.eql(u8, operation, "MERGE")) and !in_subquery) {
+            return .using;
+        }
     }
     return null;
 }
@@ -1053,4 +1168,44 @@ test "sqltext fuzz: bounded length, bounded collection, and idempotence" {
             "SELECT 1E'\\'x', 1$t$ y $t$, a$t$",
         },
     });
+}
+
+test "sqltext summarize: PostgreSQL USING, TABLESAMPLE, and MySQL index hints match Go" {
+    const Case = struct {
+        in: []const u8,
+        op: []const u8,
+        coll: []const u8,
+        dialect: Dialect,
+    };
+    const cases = [_]Case{
+        .{ .in = "DELETE FROM orders USING customers WHERE orders.cid = customers.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = ?", .op = "MERGE", .coll = "", .dialect = .standard },
+        .{ .in = "SELECT * FROM t1 FORCE INDEX (i), t2", .op = "SELECT", .coll = "", .dialect = .mysql },
+        .{ .in = "SELECT * FROM t1 AS a USE INDEX FOR JOIN (i1) IGNORE KEY FOR ORDER BY (i2), t2", .op = "SELECT", .coll = "", .dialect = .mysql },
+        .{ .in = "SELECT * FROM t1 FORCE INDEX (i) WHERE id = ?", .op = "SELECT", .coll = "t1", .dialect = .mysql },
+        .{ .in = "SELECT * FROM t TABLESAMPLE SYSTEM (?), u", .op = "SELECT", .coll = "", .dialect = .standard },
+        .{ .in = "SELECT * FROM t AS x TABLESAMPLE BERNOULLI (?) REPEATABLE (?), u", .op = "SELECT", .coll = "", .dialect = .standard },
+        .{ .in = "SELECT * FROM t TABLESAMPLE SYSTEM (?) WHERE id = ?", .op = "SELECT", .coll = "t", .dialect = .standard },
+        .{ .in = "SELECT * FROM a JOIN b USING (id)", .op = "SELECT", .coll = "", .dialect = .standard },
+        .{ .in = "SELECT * FROM t JOIN t USING (id)", .op = "SELECT", .coll = "t", .dialect = .standard },
+        .{ .in = "DELETE FROM t USING t, u WHERE t.id = u.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM t USING t WHERE t.id = ?", .op = "DELETE", .coll = "t", .dialect = .standard },
+        .{ .in = "DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b USING (id))", .op = "DELETE", .coll = "t", .dialect = .standard },
+        .{ .in = "MERGE INTO t USING (SELECT * FROM s) src ON t.id = src.id WHEN MATCHED THEN DELETE", .op = "MERGE", .coll = "", .dialect = .standard },
+        .{ .in = "MERGE INTO dst USING (VALUES (?)) AS s(id) ON dst.id = s.id WHEN MATCHED THEN DELETE", .op = "MERGE", .coll = "", .dialect = .standard },
+        .{ .in = "MERGE INTO dst USING (SELECT ?) AS s(id) ON dst.id = s.id WHEN MATCHED THEN UPDATE SET a = ?", .op = "MERGE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM dst USING (VALUES (?)) AS s(id) WHERE dst.id = s.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "DELETE FROM dst USING (SELECT ?) AS s(id) WHERE dst.id = s.id", .op = "DELETE", .coll = "", .dialect = .standard },
+        .{ .in = "MERGE INTO t USING t ON t.id = t.id WHEN MATCHED AND EXISTS (SELECT ? FROM t a JOIN t b USING (id)) THEN DELETE", .op = "MERGE", .coll = "t", .dialect = .standard },
+        .{ .in = "SELECT * FROM t1 USE INDEX (), t2", .op = "SELECT", .coll = "", .dialect = .mysql },
+        .{ .in = "DELETE FROM unnest USING unnest(?)", .op = "DELETE", .coll = "", .dialect = .standard },
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (cases) |tc| {
+        const sum = try summarize(arena.allocator(), tc.in, tc.dialect);
+        try testing.expectEqualStrings(tc.op, sum.operation);
+        try testing.expectEqualStrings(tc.coll, sum.collection);
+    }
 }

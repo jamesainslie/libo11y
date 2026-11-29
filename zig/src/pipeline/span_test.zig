@@ -475,3 +475,61 @@ test "concurrent provider shutdown callers wait for the first and share its resu
     try testing.expectError(error.ExportFailed, f1.await(testing.io));
     try testing.expectError(error.ExportFailed, f2.await(testing.io));
 }
+
+test "span attribute_value_length truncates span, event, link, and string_array values by code points" {
+    var h: Harness = undefined;
+    try h.init(.{ .limits = .{ .attribute_value_length = 2 } });
+    defer h.deinit();
+
+    const arr: []const []const u8 = &.{ "héllo", "a\xffé\xfez" };
+    var s = h.tracer().start(.background, "codepoints", .{
+        .attributes = &.{ kv("str", "héllo"), kv("bad", "a\xffé\xfez"), kv("arr", arr) },
+    });
+    s.addEvent("ev", .{ .attributes = &.{kv("ev.str", "héllo")} });
+    s.addLink(.{ .span_context = remote_parent, .attributes = &.{kv("ln.str", "héllo")} });
+    s.end();
+
+    const d = try h.only();
+    try testing.expectEqualStrings("hé", attribute.find(d.attributes.items, "str").?.string);
+    try testing.expectEqualStrings("aé", attribute.find(d.attributes.items, "bad").?.string);
+    try testing.expectEqualStrings("hé", attribute.find(d.attributes.items, "arr").?.string_array[0]);
+    try testing.expectEqualStrings("aé", attribute.find(d.attributes.items, "arr").?.string_array[1]);
+    try testing.expectEqualStrings("hé", attribute.find(d.events.items[0].attributes, "ev.str").?.string);
+    try testing.expectEqualStrings("hé", attribute.find(d.links.items[0].attributes, "ln.str").?.string);
+}
+
+test "span.limitsFromEnv matches Go firstInt and strconv.Atoi semantics" {
+    const PairsEnv = struct {
+        pairs: []const [2][]const u8,
+        pub fn get(self: @This(), key: []const u8) ?[]const u8 {
+            for (self.pairs) |p| if (std.mem.eql(u8, p[0], key)) return p[1];
+            return null;
+        }
+    };
+
+    // Invalid primary does NOT fall through to valid fallback; returns default.
+    const invalid_primary = span_mod.limitsFromEnv(PairsEnv{ .pairs = &.{
+        .{ "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "not-a-number" },
+        .{ "OTEL_ATTRIBUTE_COUNT_LIMIT", "16" },
+        .{ "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "6_4" },
+        .{ "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "32" },
+        .{ "OTEL_SPAN_EVENT_COUNT_LIMIT", " 10 " },
+    } });
+    try testing.expectEqual(@as(?u32, 128), invalid_primary.attribute_count);
+    try testing.expectEqual(@as(?usize, null), invalid_primary.attribute_value_length);
+    try testing.expectEqual(@as(?u32, 128), invalid_primary.event_count);
+
+    // Empty primary DOES fall through to fallback; negative means unlimited.
+    const empty_primary = span_mod.limitsFromEnv(PairsEnv{ .pairs = &.{
+        .{ "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "" },
+        .{ "OTEL_ATTRIBUTE_COUNT_LIMIT", "24" },
+        .{ "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "" },
+        .{ "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "12" },
+        .{ "OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "-1" },
+        .{ "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT", "8" },
+    } });
+    try testing.expectEqual(@as(?u32, 24), empty_primary.attribute_count);
+    try testing.expectEqual(@as(?usize, 12), empty_primary.attribute_value_length);
+    try testing.expectEqual(@as(?u32, null), empty_primary.attributes_per_event);
+    try testing.expectEqual(@as(?u32, 8), empty_primary.attributes_per_link);
+}
