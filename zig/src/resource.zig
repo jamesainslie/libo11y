@@ -149,6 +149,7 @@ pub const OwnedResource = struct {
     arena: std.heap.ArenaAllocator,
     resource: pipeline_resource.Resource,
     version_fallback: bool,
+    warnings: []const []const u8 = &.{},
 
     pub fn deinit(r: *OwnedResource) void {
         r.arena.deinit();
@@ -207,12 +208,13 @@ pub fn build(
     }
 
     // 6. Environment layer (skipped under .hermetic).
+    var warnings: std.ArrayList([]const u8) = .empty;
     if (!options.env.isHermetic()) {
         if (options.env.get("OTEL_RESOURCE_ATTRIBUTES")) |env_attrs| {
-            try parseResourceAttributes(arena, env_attrs, &raw);
+            try parseResourceAttributesWithWarnings(arena, env_attrs, &raw, &warnings);
         }
         if (options.env.get("OTEL_SERVICE_NAME")) |svc| {
-            const trimmed = std.mem.trim(u8, svc, " \t\r\n");
+            const trimmed = trimUnicodeSpace(svc);
             if (trimmed.len > 0) {
                 try raw.append(arena, attribute.kv("service.name", try arena.dupe(u8, trimmed)));
             }
@@ -221,21 +223,21 @@ pub fn build(
 
     // 7. Explicit options (highest precedence).
     if (options.service_name) |s| {
-        const t = std.mem.trim(u8, s, " \t\r\n");
+        const t = trimUnicodeSpace(s);
         if (t.len > 0) try raw.append(arena, attribute.kv("service.name", try arena.dupe(u8, t)));
     }
     if (options.service_version) |s| {
-        const t = std.mem.trim(u8, s, " \t\r\n");
+        const t = trimUnicodeSpace(s);
         if (t.len > 0) {
             try raw.append(arena, attribute.kv("service.version", try arena.dupe(u8, t)));
         }
     }
     if (options.service_namespace) |s| {
-        const t = std.mem.trim(u8, s, " \t\r\n");
+        const t = trimUnicodeSpace(s);
         if (t.len > 0) try raw.append(arena, attribute.kv("service.namespace", try arena.dupe(u8, t)));
     }
     if (options.environment) |s| {
-        const t = std.mem.trim(u8, s, " \t\r\n");
+        const t = trimUnicodeSpace(s);
         if (t.len > 0) try raw.append(arena, attribute.kv(spec.Environment.key, try arena.dupe(u8, t)));
     }
     for (options.resource_attributes) |kv| {
@@ -258,13 +260,13 @@ pub fn build(
 
     // Ensure service.version.
     var version_fallback = false;
-    if (std.mem.trim(u8, findString(merged.items, "service.version"), " \t\r\n").len == 0) {
+    if (trimUnicodeSpace(findString(merged.items, "service.version")).len == 0) {
         try setOrAppend(arena, &merged, attribute.kv("service.version", service_version_fallback));
         version_fallback = true;
     }
 
     // Ensure service.instance.id.
-    if (findString(merged.items, "service.instance.id").len == 0) {
+    if (trimUnicodeSpace(findString(merged.items, "service.instance.id")).len == 0) {
         const pod_uid = findString(merged.items, spec.attr.k8s_pod_uid);
         const pod_name = findString(merged.items, spec.attr.k8s_pod_name);
         const k8s_ns = findString(merged.items, spec.attr.k8s_namespace_name);
@@ -283,6 +285,7 @@ pub fn build(
             .schema_url = spec.schema_url,
         },
         .version_fallback = version_fallback,
+        .warnings = warnings.items,
     };
 }
 
@@ -292,7 +295,7 @@ fn enforceIdentity(
     options: ResourceOptions,
     violations: *policy_runtime.ViolationCounts,
 ) IdentityError!void {
-    const svc = std.mem.trim(u8, findString(attrs, "service.name"), " \t\r\n");
+    const svc = trimUnicodeSpace(findString(attrs, "service.name"));
     const has_svc = svc.len > 0 and !std.mem.eql(u8, svc, "unknown_service") and !std.mem.startsWith(u8, svc, "unknown_service:");
     if (!has_svc) {
         if (options.strict_identity) {
@@ -302,7 +305,7 @@ fn enforceIdentity(
         try violations.inc(gpa, rule_identity_service_name);
     }
 
-    const env_val = findString(attrs, spec.Environment.key);
+    const env_val = trimUnicodeSpace(findString(attrs, spec.Environment.key));
     if (env_val.len == 0) {
         if (options.strict_identity) {
             if (options.diagnostic) |d| d.set("o11y: deployment environment required: set environment or deployment.environment.name");
@@ -323,7 +326,7 @@ fn environmentAllowed(value: []const u8, extra: []const []const u8) bool {
         if (std.mem.eql(u8, v, value)) return true;
     }
     for (extra) |v| {
-        const trimmed = std.mem.trim(u8, v, " \t\r\n");
+        const trimmed = trimUnicodeSpace(v);
         if (trimmed.len > 0 and std.mem.eql(u8, trimmed, value)) return true;
     }
     return false;
@@ -359,34 +362,101 @@ fn formatInvalidEnvDiag(gpa: Allocator, d: *Diagnostic, env_val: []const u8, ext
     d.len = w.buffered().len;
 }
 
-/// Parses `OTEL_RESOURCE_ATTRIBUTES` (`k1=v1,k2=v2`, percent-decoding values).
+/// Trims leading and trailing Unicode whitespace matching Go's `strings.TrimSpace`
+/// (`unicode.IsSpace`: ASCII `\t\n\x0b\x0c\r `, U+0085, U+00A0, U+1680,
+/// U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000).
+pub fn trimUnicodeSpace(s: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[start]) catch break;
+        if (start + n > s.len) break;
+        const cp = std.unicode.utf8Decode(s[start .. start + n]) catch break;
+        if (!isUnicodeSpace(cp)) break;
+        start += n;
+    }
+    var end: usize = s.len;
+    while (end > start) {
+        // Walk back to the start of the last UTF-8 code point (at most 4 bytes).
+        var cp_start = end - 1;
+        while (cp_start > start and (s[cp_start] & 0xC0) == 0x80) : (cp_start -= 1) {}
+        const n = std.unicode.utf8ByteSequenceLength(s[cp_start]) catch break;
+        if (cp_start + n != end) break;
+        const cp = std.unicode.utf8Decode(s[cp_start..end]) catch break;
+        if (!isUnicodeSpace(cp)) break;
+        end = cp_start;
+    }
+    return s[start..end];
+}
+
+fn isUnicodeSpace(cp: u21) bool {
+    return switch (cp) {
+        '\t', '\n', 0x0B, 0x0C, '\r', ' ', 0x0085, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
+        else => false,
+    };
+}
+
+/// Parses `OTEL_RESOURCE_ATTRIBUTES` (`k1=v1,k2=v2`, percent-decoding values),
+/// matching Go's `sdk/resource/env.go`.
 pub fn parseResourceAttributes(arena: Allocator, raw: []const u8, out: *std.ArrayList(attribute.KeyValue)) Allocator.Error!void {
-    var it = std.mem.splitScalar(u8, raw, ',');
+    return parseResourceAttributesWithWarnings(arena, raw, out, null);
+}
+
+/// Like `parseResourceAttributes`, also recording diagnostics for missing `=`
+/// entries and malformed `%` escapes so `Telemetry` can report them to its
+/// error handler, matching Go's `sdk/resource/env.go`.
+pub fn parseResourceAttributesWithWarnings(
+    arena: Allocator,
+    raw: []const u8,
+    out: *std.ArrayList(attribute.KeyValue),
+    warnings: ?*std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const trimmed_all = trimUnicodeSpace(raw);
+    if (trimmed_all.len == 0) return;
+
+    var it = std.mem.splitScalar(u8, trimmed_all, ',');
     while (it.next()) |pair| {
-        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-        const key = std.mem.trim(u8, pair[0..eq], " \t\r\n");
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse {
+            if (warnings) |w| {
+                const msg = try std.fmt.allocPrint(arena, "o11y: OTEL_RESOURCE_ATTRIBUTES missing '=' in entry \"{s}\"", .{pair});
+                try w.append(arena, msg);
+            }
+            continue;
+        };
+        const key = trimUnicodeSpace(pair[0..eq]);
         if (key.len == 0) continue;
-        const val_raw = std.mem.trim(u8, pair[eq + 1 ..], " \t\r\n");
-        const val = try percentDecode(arena, val_raw);
+        const val_untrimmed = pair[eq + 1 ..];
+        const val_trimmed = trimUnicodeSpace(val_untrimmed);
+        const val = if (try percentDecodeStrict(arena, val_trimmed)) |decoded|
+            decoded
+        else blk: {
+            // Match Go's sdk/resource/env.go: on invalid percent escape, retain
+            // the original untrimmed value and report the parse error.
+            if (warnings) |w| {
+                const msg = try std.fmt.allocPrint(arena, "o11y: OTEL_RESOURCE_ATTRIBUTES invalid percent-escape in value for \"{s}\"", .{key});
+                try w.append(arena, msg);
+            }
+            break :blk try arena.dupe(u8, val_untrimmed);
+        };
         try out.append(arena, attribute.kv(try arena.dupe(u8, key), val));
     }
 }
 
-fn percentDecode(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    if (std.mem.indexOfScalar(u8, text, '%') == null) return arena.dupe(u8, text);
+/// Percent-decodes `text` strictly (matching Go's `url.PathUnescape`).
+/// Returns `null` if any `%` is not followed by two ASCII hex digits.
+fn percentDecodeStrict(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    if (std.mem.indexOfScalar(u8, text, '%') == null) return try arena.dupe(u8, text);
     var out = try arena.alloc(u8, text.len);
     var n: usize = 0;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
-        if (text[i] == '%' and i + 2 < text.len) {
-            const hi = std.fmt.charToDigit(text[i + 1], 16) catch null;
-            const lo = std.fmt.charToDigit(text[i + 2], 16) catch null;
-            if (hi != null and lo != null) {
-                out[n] = hi.? * 16 + lo.?;
-                n += 1;
-                i += 2;
-                continue;
-            }
+        if (text[i] == '%') {
+            if (i + 2 >= text.len) return null;
+            const hi = std.fmt.charToDigit(text[i + 1], 16) catch return null;
+            const lo = std.fmt.charToDigit(text[i + 2], 16) catch return null;
+            out[n] = hi * 16 + lo;
+            n += 1;
+            i += 2;
+            continue;
         }
         out[n] = text[i];
         n += 1;
@@ -571,6 +641,22 @@ test "resource precedence: explicit > env > detectors, and hermetic ignores env"
     defer res_blank.deinit();
     try testing.expect(res_blank.version_fallback);
     try testing.expectEqualStrings(service_version_fallback, attribute.find(res_blank.resource.attributes, "service.version").?.string);
+
+    // Unicode whitespace (U+00A0, vertical tab) in service.version and
+    // service.instance.id triggers fallbacks, matching Go's strings.TrimSpace.
+    var res_unicode_ws = try build(testing.allocator, testing.io, .{
+        .env = .hermetic,
+        .sdk_version = "0.1.0",
+        .service_name = "code-svc",
+        .service_version = "\u{00A0}\x0b",
+        .environment = "test",
+        .resource_attributes = &.{attribute.kv("service.instance.id", " \u{00A0} ")},
+    }, &policy, &counts);
+    defer res_unicode_ws.deinit();
+    try testing.expect(res_unicode_ws.version_fallback);
+    try testing.expectEqualStrings(service_version_fallback, attribute.find(res_unicode_ws.resource.attributes, "service.version").?.string);
+    const derived_id = attribute.find(res_unicode_ws.resource.attributes, "service.instance.id").?.string;
+    try testing.expectEqual(@as(usize, identity.uuid_text_len), derived_id.len);
 }
 
 test "extractContainerId parses cgroup and mountinfo lines" {
