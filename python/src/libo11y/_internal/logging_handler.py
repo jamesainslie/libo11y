@@ -20,7 +20,7 @@ from opentelemetry import trace
 
 from libo11y._internal.logs_bridge import LoggerProvider, emit_otel_log
 from libo11y._internal.policy import SensitivityPolicy
-from libo11y.options import AttrReplacer, ConsoleFormat, ErrorHandler
+from libo11y.options import AttrReplacer, ConsoleFormat, ErrorHandler, level_name
 
 _FORCE_EMIT: ContextVar[bool] = ContextVar("libo11y_force_emit", default=False)
 _IN_HANDLER: ContextVar[bool] = ContextVar("libo11y_in_log_handler", default=False)
@@ -111,18 +111,6 @@ def default_error_handler(exc: Exception) -> None:
     """Write internal telemetry errors directly to sys.stderr, never via logging."""
     with suppress(OSError):
         sys.stderr.write(f"libo11y: internal error: {exc}\n")
-
-
-def _level_name(levelno: int) -> str:
-    if levelno >= logging.CRITICAL:
-        return "FATAL"
-    if levelno >= logging.ERROR:
-        return "ERROR"
-    if levelno >= logging.WARNING:
-        return "WARN"
-    if levelno >= logging.INFO:
-        return "INFO"
-    return "DEBUG"
 
 
 def _json_default(obj: Any) -> Any:
@@ -266,7 +254,7 @@ def _sink_record(
         fields[TRACE_ID_KEY] = trace_id
         fields[SPAN_ID_KEY] = span_id
     for k, v in attrs.items():
-        if k not in _STANDARD_LOG_ATTRS:
+        if k not in _STANDARD_LOG_ATTRS and not hasattr(logging.LogRecord, k):
             fields.setdefault(k, _clone_attr_value(v))
     return logging.makeLogRecord(fields)
 
@@ -365,9 +353,6 @@ class O11yLoggingHandler(logging.Handler):
             args=(),
             exc_info=None,
         )
-        for k, v in attributes.items():
-            if k not in _STANDARD_LOG_ATTRS:
-                setattr(rec, k, v)
         with force_emit():
             self._emit_internal(rec, raise_on_error=raise_on_error, explicit_attrs=attributes)
 
@@ -402,7 +387,7 @@ class O11yLoggingHandler(logging.Handler):
             span_id = f"{valid_sc.span_id:016x}" if valid_sc is not None else None
 
             message = record.getMessage()
-            level_str = _level_name(record.levelno)
+            level_str = level_name(record.levelno)
             ts_ns = int(record.created * 1_000_000_000)
 
             if self._console_enabled:
