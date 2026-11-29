@@ -172,7 +172,92 @@ public sealed class CoreTests : IDisposable
         using var replacement = O11y.Setup(HermeticOptions("recovered-global"));
     }
 
-    private sealed class DisposalTrackingExporter<T> : BaseExporter<T> where T : class
+    [Fact]
+    public async Task ShutdownAsync_ReportsASignalThatIsStillDisposingAtTheDeadline()
+    {
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var options = HermeticOptions("shutdown-deadline");
+        options.SpanExporter = new DisposalTrackingExporter<Activity>(() =>
+        {
+            disposing.TrySetResult();
+            try
+            {
+                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("disposal was not released");
+            }
+            finally
+            {
+                disposed.TrySetResult();
+            }
+        });
+        using var telemetry = O11y.Init(options);
+        var shutdown = Task.Run(() => telemetry.ShutdownAsync(TimeSpan.FromMilliseconds(250)));
+        try
+        {
+            await disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var report = await shutdown.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.IsType<ExporterException>(report.TracesError);
+            Assert.Null(report.MetricsError);
+            Assert.Null(report.LogsError);
+            Assert.False(disposed.Task.IsCompleted);
+        }
+        finally
+        {
+            release.Set();
+            await shutdown.WaitAsync(TimeSpan.FromSeconds(5));
+            await disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task CreateMeter_RejectsNewMetersOnceShutdownStarts()
+    {
+        await using var telemetry = O11y.Init(HermeticOptions("closed-meter-provider"));
+
+        await telemetry.ShutdownAsync();
+
+        Assert.Throws<ObjectDisposedException>(() =>
+        {
+            using var unexpected = telemetry.CreateMeter("late-meter");
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownOnSignalsAsync_StartsProviderShutdownEvenWhenTheCallbackBlocks(bool blockSynchronously)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exporterDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var options = HermeticOptions("signal-shutdown-deadline");
+        options.SpanExporter = new DisposalTrackingExporter<Activity>(() => exporterDisposed.TrySetResult());
+        using var telemetry = O11y.Init(options);
+
+        Task BeforeShutdown()
+        {
+            entered.TrySetResult();
+            if (blockSynchronously) release.Task.GetAwaiter().GetResult();
+            return release.Task;
+        }
+
+        var shutdown = Task.Run(() => O11y.ShutdownOnSignalsAsync(
+            telemetry, BeforeShutdown, TimeSpan.FromMilliseconds(250), new CancellationToken(canceled: true)));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await shutdown.WaitAsync(TimeSpan.FromSeconds(3));
+            await exporterDisposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            release.TrySetResult();
+            await shutdown.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    private sealed class DisposalTrackingExporter<T>(Action? onDispose = null) : BaseExporter<T> where T : class
     {
         public int Disposals { get; private set; }
 
@@ -180,7 +265,11 @@ public sealed class CoreTests : IDisposable
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) Disposals++;
+            if (disposing)
+            {
+                Disposals++;
+                onDispose?.Invoke();
+            }
             base.Dispose(disposing);
         }
     }

@@ -380,8 +380,9 @@ static void test_out_params_zeroed_nested_bounds_and_violations_signal(void) {
     ASSERT_TRUE(strstr(deep_console, "deep_nonpii") == NULL);
     ASSERT_TRUE(strstr(deep_console, "cyclic_nonpii") == NULL);
     ASSERT_TRUE(strstr(deep_console, "cyclic_map_nonpii") == NULL);
-    /* Non-PII scalar arrays are not truncated by the composite walk budget. */
-    ASSERT_STR_CONTAINS(deep_console, ",2999]");
+    /* Non-PII scalar arrays are capped by the 2048-node composite budget without starving sibling attributes. */
+    ASSERT_STR_CONTAINS(deep_console, ",2046]");
+    ASSERT_TRUE(strstr(deep_console, ",2999]") == NULL);
 
     /* Over-depth PII map is tokenized whole matching Go vector and o11y_pii_hash_value. */
     o11y_log_attr_t over_depth_pii[] = {
@@ -547,7 +548,8 @@ static void test_out_params_zeroed_nested_bounds_and_violations_signal(void) {
 
     const char *rec_console = o11y_test_console_output(rec, NULL);
     ASSERT_NOT_NULL(rec_console);
-    ASSERT_STR_CONTAINS(rec_console, ",2999]");
+    ASSERT_STR_CONTAINS(rec_console, ",2046]");
+    ASSERT_TRUE(strstr(rec_console, ",2999]") == NULL);
     ASSERT_TRUE(strstr(rec_console, ",null]") == NULL);
     ASSERT_TRUE(strstr(rec_console, "nonpii_cyc") == NULL);
 

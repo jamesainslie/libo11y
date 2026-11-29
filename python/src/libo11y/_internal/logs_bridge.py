@@ -56,7 +56,7 @@ from libo11y._internal.exporters import (
 )
 from libo11y._internal.policy import SensitivityPolicy
 from libo11y.errors import ForeignProvider, O11yError
-from libo11y.options import Options, level_name
+from libo11y.options import ErrorHandler, Options, level_name
 
 __all__ = [
     "GlobalLoggerProvider",
@@ -113,10 +113,24 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
     while violations are counted once per emitted record.
     """
 
-    def __init__(self, policy: SensitivityPolicy) -> None:
+    def __init__(
+        self,
+        policy: SensitivityPolicy,
+        error_handler: ErrorHandler | None = None,
+    ) -> None:
         super().__init__()
         self._policy = policy
+        self._error_handler: ErrorHandler | None = error_handler
         self._closed = False
+
+    def _report(self, exc: Exception) -> None:
+        from libo11y._internal.logging_handler import default_error_handler
+
+        handler = self._error_handler if self._error_handler is not None else default_error_handler
+        try:
+            handler(exc)
+        except Exception:
+            default_error_handler(exc)
 
     def add_log_record_processor(self, log_record_processor: LogRecordProcessor) -> None:
         with self._lock:
@@ -134,12 +148,20 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
     ) -> bool:
         if self._closed:
             return False
-        return super().enabled(
-            context=context,
-            instrumentation_scope=instrumentation_scope,
-            severity_number=severity_number,
-            event_name=event_name,
-        )
+        for processor in self._log_record_processors:
+            if self._closed:
+                return False
+            try:
+                if processor.enabled(
+                    context=context,
+                    instrumentation_scope=instrumentation_scope,
+                    severity_number=severity_number,
+                    event_name=event_name,
+                ):
+                    return True
+            except Exception as exc:
+                self._report(exc)
+        return False
 
     def on_emit(self, log_record: ReadWriteLogRecord) -> None:
         if self._closed:
@@ -196,7 +218,10 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
             for processor in processors:
                 if self._closed:
                     return
-                processor.on_emit(log_record)
+                try:
+                    processor.on_emit(log_record)
+                except Exception as exc:
+                    self._report(exc)
         finally:
             if reset_tok is not None:
                 _CLASSIFIED_RECORD.reset(reset_tok)
@@ -204,7 +229,17 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         if self._closed:
             return True
-        return super().force_flush(timeout_millis)
+        ok = True
+        for processor in self._log_record_processors:
+            if self._closed:
+                return ok
+            try:
+                if not processor.force_flush(timeout_millis):
+                    ok = False
+            except Exception as exc:
+                ok = False
+                self._report(exc)
+        return ok
 
     def shutdown(self) -> None:
         with self._lock:
@@ -381,7 +416,9 @@ def build_logger_provider(
     provider = _LibO11yLoggerProvider(
         resource=resource,
         shutdown_on_exit=False,
-        multi_log_record_processor=_PolicyLogRecordProcessors(policy),
+        multi_log_record_processor=_PolicyLogRecordProcessors(
+            policy, error_handler=opts.error_handler
+        ),
         log_record_limits=_build_log_limits(env),
     )
 

@@ -39,6 +39,8 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.datasource.AbstractDataSource;
+import org.springframework.jdbc.datasource.LazyConnectionDataSourceProxy;
+import org.springframework.jdbc.datasource.lookup.AbstractRoutingDataSource;
 
 @ExtendWith(OutputCaptureExtension.class)
 class O11yDataSourceBeanPostProcessorTest {
@@ -54,9 +56,7 @@ class O11yDataSourceBeanPostProcessorTest {
                     "spring.application.name=jdbc-test",
                     "libo11y.environment=staging",
                     "libo11y.hermetic=true",
-                    "libo11y.install-global=false",
                     "libo11y.install-logback-appender=false",
-                    "libo11y.runtime-metrics=false",
                     "libo11y.console-enabled=false");
 
     @AfterEach
@@ -138,6 +138,9 @@ class O11yDataSourceBeanPostProcessorTest {
                 (p, m, a) -> switch (m.getName()) {
                     case "getMetaData" -> md;
                     case "createStatement" -> st;
+                    case "getAutoCommit" -> true;
+                    case "getTransactionIsolation" -> 0;
+                    case "isReadOnly" -> false;
                     default -> null;
                 });
     }
@@ -320,5 +323,66 @@ class O11yDataSourceBeanPostProcessorTest {
             assertEquals("h2database", h2.getAttributes().get(SYSTEM));
             assertNull(h2.getAttributes().get(QUERY_TEXT));
         });
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class DelegatingPoolConfig {
+        @Bean
+        CountingDataSource targetPool() {
+            return new CountingDataSource("jdbc:postgresql://db/app");
+        }
+
+        @Bean
+        LazyConnectionDataSourceProxy lazyDataSource(CountingDataSource targetPool) {
+            return new LazyConnectionDataSourceProxy(targetPool);
+        }
+
+        @Bean
+        AbstractRoutingDataSource routingDataSource(CountingDataSource targetPool) {
+            AbstractRoutingDataSource routing = new AbstractRoutingDataSource() {
+                @Override
+                protected Object determineCurrentLookupKey() {
+                    return "primary";
+                }
+            };
+            routing.setTargetDataSources(java.util.Map.of("primary", targetPool));
+            routing.afterPropertiesSet();
+            return routing;
+        }
+    }
+
+    @Test
+    void delegatingAndRoutingDataSourcesAreNotDoubleInstrumented() {
+        io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader metrics =
+                io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader.create();
+        runner.withBean("metricsCustomizer", O11yOptionsCustomizer.class, () -> b -> b.metricReader(metrics))
+                .withUserConfiguration(DelegatingPoolConfig.class)
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    Telemetry telemetry = ctx.getBean(Telemetry.class);
+                    LazyConnectionDataSourceProxy lazy = ctx.getBean(LazyConnectionDataSourceProxy.class);
+                    AbstractRoutingDataSource routing = ctx.getBean(AbstractRoutingDataSource.class);
+
+                    spans.reset();
+                    execute(telemetry, lazy, "SELECT 1");
+                    List<SpanData> lazyDbSpans = spans.getFinishedSpanItems().stream()
+                            .filter(s -> !s.getName().equals("parent"))
+                            .toList();
+                    assertEquals(1, lazyDbSpans.size(), "LazyConnectionDataSourceProxy must not double-instrument");
+
+                    spans.reset();
+                    execute(telemetry, routing, "SELECT 2");
+                    List<SpanData> routingDbSpans = spans.getFinishedSpanItems().stream()
+                            .filter(s -> !s.getName().equals("parent"))
+                            .toList();
+                    assertEquals(1, routingDbSpans.size(), "AbstractRoutingDataSource must not double-instrument");
+
+                    long durationCount = metrics.collectAllMetrics().stream()
+                            .filter(m -> "db.client.operation.duration".equals(m.getName()))
+                            .flatMap(m -> m.getHistogramData().getPoints().stream())
+                            .mapToLong(p -> p.getCount())
+                            .sum();
+                    assertEquals(2L, durationCount, "two queries must produce exactly two duration recordings");
+                });
     }
 }

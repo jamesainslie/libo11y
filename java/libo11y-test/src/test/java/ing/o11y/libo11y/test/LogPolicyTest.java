@@ -1089,13 +1089,14 @@ class LogPolicyTest {
                     .emit();
 
             assertEquals(2, seen.size());
-            // Note: downstreamSetter overwrote acme.customer_email on record 0 too; verify a clean record
-            // without overwriting via a second check, AND verify downstreamSetter's own hashed PII is complete.
+            // Note: downstreamSetter overwrote acme.customer_email on record 0 too; verify exact token
+            // equality against PiiTokenizer.token on the full untruncated input.
             Attributes bridgeAttrs = seen.get(1).getAttributes();
             String downToken = bridgeAttrs.get(EMAIL_KEY);
-            assertNotNull(downToken);
-            assertEquals(44, downToken.length(), "downstream PII token must not be truncated: " + downToken);
-            assertTrue(downToken.startsWith("hmac-sha256:"), downToken);
+            assertEquals(
+                    ing.o11y.libo11y.internal.PiiTokenizer.token(VECTOR_KEY, "bob@example.com"),
+                    downToken,
+                    "downstream PII token must hash the full untruncated input");
             assertEquals("0123456789ab", bridgeAttrs.get(AttributeKey.stringKey("app.down_long")));
 
             Attributes slogAttrs = seen.get(0).getAttributes();
@@ -1132,6 +1133,66 @@ class LogPolicyTest {
             assertEquals("0123456789ab", directSeen.get(0).getAttributes().get(AttributeKey.stringKey("app.long")));
         } finally {
             t2.shutdown();
+        }
+    }
+
+    @Test
+    void downstreamProcessorHashesFullSamePrefixPiiLimitsBytesAndBoundsDeepValues() {
+        List<LogRecordData> seen = new CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
+        Value<?> deep = Value.of("0123456789abcdef");
+        for (int i = 0; i < 4_000; i++) {
+            deep = Value.of(List.of(deep));
+        }
+        Value<?> deepVal = deep;
+        byte[] rawBytes = new byte[24];
+        for (int i = 0; i < rawBytes.length; i++) {
+            rawBytes[i] = (byte) (i + 1);
+        }
+        LogRecordProcessor setter = (ctx, record) -> {
+            int n = seq.getAndIncrement();
+            String email = n == 0 ? "bob@example.com" : "bob@example.org";
+            record.setAttribute(EMAIL_KEY, email);
+            record.setAttribute(AttributeKey.valueKey("app.bytes"), Value.of(rawBytes));
+            record.setAttribute(AttributeKey.valueKey("app.deep"), deepVal);
+        };
+        Telemetry t = ing.o11y.libo11y.O11y.init(ing.o11y.libo11y.O11yOptions.builder()
+                .serviceName("pii-downstream-bounds")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleEnabled(false)
+                .runtimeMetrics(false)
+                .piiMode(PiiMode.HASH)
+                .piiHashKey(VECTOR_KEY)
+                .addAppRegistryYaml(REGISTRY, "inline.yaml")
+                .env(Map.of(
+                        "OTEL_TRACES_EXPORTER", "none",
+                        "OTEL_METRICS_EXPORTER", "none",
+                        "OTEL_LOGS_EXPORTER", "none",
+                        "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "12"))
+                .addLogRecordProcessor(setter)
+                .addLogRecordProcessor((ctx, r) -> seen.add(r.toLogRecordData()))
+                .build());
+        try {
+            t.loggerProvider().get("bridge").logRecordBuilder().setBody("r1").emit();
+            t.loggerProvider().get("bridge").logRecordBuilder().setBody("r2").emit();
+            assertEquals(2, seen.size());
+
+            String tokCom = seen.get(0).getAttributes().get(EMAIL_KEY);
+            String tokOrg = seen.get(1).getAttributes().get(EMAIL_KEY);
+            assertEquals(ing.o11y.libo11y.internal.PiiTokenizer.token(VECTOR_KEY, "bob@example.com"), tokCom);
+            assertEquals(ing.o11y.libo11y.internal.PiiTokenizer.token(VECTOR_KEY, "bob@example.org"), tokOrg);
+            assertFalse(tokCom.equals(tokOrg), "distinct PII sharing 12-char prefix must not collide");
+
+            Value<?> limitedBytes = seen.get(0).getAttributes().get(AttributeKey.valueKey("app.bytes"));
+            assertNotNull(limitedBytes);
+            assertEquals(io.opentelemetry.api.common.ValueType.BYTES, limitedBytes.getType());
+            assertEquals(12, ((java.nio.ByteBuffer) limitedBytes.getValue()).remaining());
+
+            // 4,000-deep Value array must not overflow the stack and must be bounded/dropped at MAX_DEPTH.
+            assertNull(seen.get(0).getAttributes().get(AttributeKey.valueKey("app.deep")));
+        } finally {
+            t.shutdown();
         }
     }
 

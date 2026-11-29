@@ -37,10 +37,16 @@ make_fixture "$tmp/mvn310" "same-bytes" "same-bytes" "libo11y-0.1.0.jar>libo11y-
 	fail_test "Maven 3.10 URL-hash matching staged jar should pass"
 pass=$((pass + 1))
 
-# 3. Unequal artifact bytes fail.
+# 3. Unequal artifact bytes fail with exit 1 and mismatch message.
 make_fixture "$tmp/mismatch" "consumer-bytes" "stage-bytes" "libo11y-0.1.0.jar>libo11y-stage="
-if "$script" --verify-staged-only "$tmp/mismatch/consumer" "$tmp/mismatch/stage" >/dev/null 2>&1; then
-	fail_test "unequal artifact bytes must fail"
+err_file="$tmp/mismatch.err"
+status=0
+"$script" --verify-staged-only "$tmp/mismatch/consumer" "$tmp/mismatch/stage" >/dev/null 2>"$err_file" || status=$?
+if [[ "$status" -ne 1 ]]; then
+	fail_test "unequal artifact bytes exited $status, want 1 (stderr: $(cat "$err_file"))"
+fi
+if ! grep -q "is not the staged file" "$err_file"; then
+	fail_test "unequal artifact bytes did not report mismatch (stderr: $(cat "$err_file"))"
 fi
 pass=$((pass + 1))
 
@@ -65,10 +71,16 @@ for label in mismatch mvn39; do
 done
 pass=$((pass + 1))
 
-# 5. Wrong repository origin fails.
+# 5. Wrong repository origin fails with exit 1 and origin message.
 make_fixture "$tmp/wrong-origin" "same-bytes" "same-bytes" "libo11y-0.1.0.jar>central="
-if "$script" --verify-staged-only "$tmp/wrong-origin/consumer" "$tmp/wrong-origin/stage" >/dev/null 2>&1; then
-	fail_test "artifact from central instead of libo11y-stage must fail"
+err_file="$tmp/wrong-origin.err"
+status=0
+"$script" --verify-staged-only "$tmp/wrong-origin/consumer" "$tmp/wrong-origin/stage" >/dev/null 2>"$err_file" || status=$?
+if [[ "$status" -ne 1 ]]; then
+	fail_test "wrong repository origin exited $status, want 1 (stderr: $(cat "$err_file"))"
+fi
+if ! grep -q "did not take .* from the libo11y-stage repository" "$err_file"; then
+	fail_test "wrong repository origin did not report origin failure (stderr: $(cat "$err_file"))"
 fi
 pass=$((pass + 1))
 
@@ -90,6 +102,33 @@ if [[ "$status" -ne 1 ]]; then
 fi
 if ! grep -q "failed to scan consumer repository" "$err_file"; then
 	fail_test "partial find traversal did not report scan failure (stderr: $(cat "$err_file"))"
+fi
+pass=$((pass + 1))
+
+# 7. Empty consumer ing/o11y directory (verified == 0) fails with exit 1.
+mkdir -p "$tmp/empty/consumer/ing/o11y" "$tmp/empty/stage/ing/o11y"
+err_file="$tmp/empty.err"
+status=0
+"$script" --verify-staged-only "$tmp/empty/consumer" "$tmp/empty/stage" >/dev/null 2>"$err_file" || status=$?
+if [[ "$status" -ne 1 ]]; then
+	fail_test "empty consumer directory exited $status, want 1 (stderr: $(cat "$err_file"))"
+fi
+if ! grep -q "resolved no libo11y jars or POMs" "$err_file"; then
+	fail_test "empty consumer directory did not report zero resolved artifacts (stderr: $(cat "$err_file"))"
+fi
+pass=$((pass + 1))
+
+# 8. Consumer artifact absent from staging layout fails with exit 1.
+make_fixture "$tmp/missing-stage" "same-bytes" "same-bytes" "libo11y-0.1.0.jar>libo11y-stage="
+rm -f "$tmp/missing-stage/stage/ing/o11y/libo11y/0.1.0/libo11y-0.1.0.jar"
+err_file="$tmp/missing-stage.err"
+status=0
+"$script" --verify-staged-only "$tmp/missing-stage/consumer" "$tmp/missing-stage/stage" >/dev/null 2>"$err_file" || status=$?
+if [[ "$status" -ne 1 ]]; then
+	fail_test "missing staged file exited $status, want 1 (stderr: $(cat "$err_file"))"
+fi
+if ! grep -q "which the layout does not hold" "$err_file"; then
+	fail_test "missing staged file did not report missing layout file (stderr: $(cat "$err_file"))"
 fi
 pass=$((pass + 1))
 

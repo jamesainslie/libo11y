@@ -390,6 +390,27 @@ public final class StructuredLogger {
     }
 
     /**
+     * Emits a local-only record with an explicit event timestamp and optional level-gate bypass
+     * (used by log bridges such as Logback that enforce their own logger levels).
+     *
+     * @param context the context whose span the record is correlated with, or null for the current one
+     * @param timestamp when the event happened, or {@code null} for now
+     * @param severity the record's severity
+     * @param message the record's message
+     * @param attrs the record's attributes, or null
+     * @param bypassLevelGate {@code true} to write the record whatever the minimum level
+     */
+    public void emitLocal(
+            @Nullable Context context,
+            @Nullable Instant timestamp,
+            Severity severity,
+            String message,
+            @Nullable Map<String, Object> attrs,
+            boolean bypassLevelGate) {
+        emitRecord(context, timestamp, severity, message, null, attrs, bypassLevelGate, false, false);
+    }
+
+    /**
      * Force-emits a record, classified as every record is, on the console leg and the extra sinks
      * only, never on the OTLP log leg: libo11y's own shutdown diagnostics, which must not feed a
      * log pipeline that is stopping or that failed.

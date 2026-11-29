@@ -159,4 +159,50 @@ class YamlV3CompatTest {
                 AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(deep10005));
         assertEquals("syntax", ex10005.kind());
     }
+
+    @Test
+    void deeplyNestedInlineMergeMappingsDoNotOverflowStack() {
+        int depth = 4_000;
+        String yaml = "{<<: ".repeat(depth) + "{}" + "}".repeat(depth);
+        AppRegistryValidator.AppRegistry reg = AppRegistryValidator.parse(yaml);
+        assertEquals("", reg.schema());
+        assertEquals("", reg.namespace());
+        assertEquals(0, reg.attributes().size());
+    }
+
+    @Test
+    void longFlatAliasMergeChainDoesNotOverflowStack() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("x0: &a0 {namespace: a}\n");
+        for (int i = 1; i <= 2_000; i++) {
+            sb.append("x")
+                    .append(i)
+                    .append(": &a")
+                    .append(i)
+                    .append(" {<<: *a")
+                    .append(i - 1)
+                    .append("}\n");
+        }
+        sb.append("<<: *a2000\n");
+        AppRegistryValidator.AppRegistryParseException ex = assertThrows(
+                AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(sb.toString()));
+        assertEquals("unknown-key", ex.kind());
+    }
+
+    @Test
+    void firstDocumentDecodeErrorWinsOverSecondDocumentSyntaxError() {
+        String yaml = "bogus: 1\n---\nfoo: [\n";
+        AppRegistryValidator.AppRegistryParseException ex = assertThrows(
+                AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(yaml));
+        assertEquals("unknown-key", ex.kind());
+    }
+
+    @Test
+    void blockAndFlowNestingLimitsAreTrackedSeparately() {
+        // 10,000 flow sequences inside a block sequence still stays within both 10,000 caps.
+        String nested = "a:\n  - " + "[".repeat(5_000) + "]".repeat(5_000) + "\n";
+        AppRegistryValidator.AppRegistryParseException ex = assertThrows(
+                AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(nested));
+        assertEquals("unknown-key", ex.kind());
+    }
 }

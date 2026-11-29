@@ -67,6 +67,23 @@ public final class ResourceComposer {
             boolean serviceVersionFallback) {}
 
     public static ComposedResource compose(O11yOptions options, O11yEnvParser.ParsedEnv env, SensitivityPolicy policy) {
+        return compose(options, env, policy, null, null, null);
+    }
+
+    /**
+     * Composes the single schema-stamped {@link Resource}, accepting optional host-supplied
+     * resource attributes (such as Spring Boot's {@code management.opentelemetry.resource-attributes.*})
+     * and service-name/namespace fallbacks (such as {@code spring.application.name} and
+     * {@code spring.application.group}) that apply only when neither the environment, host
+     * attributes, nor explicit options set them.
+     */
+    public static ComposedResource compose(
+            O11yOptions options,
+            O11yEnvParser.ParsedEnv env,
+            SensitivityPolicy policy,
+            @Nullable Map<String, String> hostAttributes,
+            @Nullable String serviceNameFallback,
+            @Nullable String serviceNamespaceFallback) {
         Map<String, String> attrs = new LinkedHashMap<>();
 
         // 1. Telemetry SDK identity (the OpenTelemetry SDK's own, as in Go) and runtime defaults
@@ -114,6 +131,11 @@ public final class ResourceComposer {
             }
         }
 
+        // 3b. Host-supplied attributes (e.g. management.opentelemetry.resource-attributes.*)
+        if (hostAttributes != null && !hostAttributes.isEmpty()) {
+            attrs.putAll(hostAttributes);
+        }
+
         // 4. Explicit resourceAttributes and code-level options (highest precedence). The identity
         // options are trimmed, as Go trims them, so the value validated is the value exported.
         if (options.resourceAttributes() != null) {
@@ -123,6 +145,14 @@ public final class ResourceComposer {
         putIdentity(attrs, "service.version", options.serviceVersion());
         putIdentity(attrs, "service.namespace", options.serviceNamespace());
         putIdentity(attrs, "deployment.environment.name", options.environment());
+
+        // 4b. Host fallbacks used only when nothing explicit set them.
+        if (trimUnicodeSpace(attrs.getOrDefault("service.name", "")).isEmpty()) {
+            putIdentity(attrs, "service.name", serviceNameFallback);
+        }
+        if (trimUnicodeSpace(attrs.getOrDefault("service.namespace", "")).isEmpty()) {
+            putIdentity(attrs, "service.namespace", serviceNamespaceFallback);
+        }
 
         // 5. Tier-0 required identity validation
         List<String> missing = new java.util.ArrayList<>();

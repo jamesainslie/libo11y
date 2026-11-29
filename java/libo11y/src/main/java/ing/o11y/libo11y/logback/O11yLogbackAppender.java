@@ -204,13 +204,17 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
                 attrs.put("exception.message", Redact.REDACTED);
             }
         }
+        // Logback has already applied its own logging.level.* gate before invoking this appender,
+        // so forward records without re-gating on StructuredLogger's minimum level.
         if (isOpenTelemetryDiagnostic(event.getLoggerName())) {
-            telemetry.logger().emitLocal(Context.current(), event.getInstant(), severity, formatMessage(event), attrs);
+            telemetry
+                    .logger()
+                    .emitLocal(Context.current(), event.getInstant(), severity, formatMessage(event), attrs, true);
             return;
         }
         telemetry
                 .logger()
-                .emit(Context.current(), event.getInstant(), severity, formatMessage(event), null, attrs, false);
+                .emit(Context.current(), event.getInstant(), severity, formatMessage(event), null, attrs, true);
     }
 
     /**

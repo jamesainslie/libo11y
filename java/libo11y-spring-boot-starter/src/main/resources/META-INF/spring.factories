@@ -1,1 +1,3 @@
 org.springframework.boot.diagnostics.FailureAnalyzer=ing.o11y.libo11y.spring.O11yFailureAnalyzer
+org.springframework.boot.EnvironmentPostProcessor=ing.o11y.libo11y.spring.O11yEnvironmentPostProcessor
+org.springframework.context.ApplicationContextInitializer=ing.o11y.libo11y.spring.O11yMetricsRouteInitializer

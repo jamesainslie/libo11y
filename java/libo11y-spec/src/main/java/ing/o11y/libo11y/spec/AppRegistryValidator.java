@@ -278,21 +278,33 @@ public final class AppRegistryValidator {
         }
 
         private <T extends @Nullable Object> T decodeNode(YamlV3Parser.Node raw, Function<YamlV3Parser.Node, T> fn) {
-            count();
-            if (!(raw instanceof YamlV3Parser.AliasNode alias)) {
-                return fn.apply(raw);
-            }
-            if (!expanding.add(alias)) {
-                throw new YamlV3Parser.SyntaxException("anchor '" + alias.targetAnchor + "' value contains itself");
-            }
-            // The parser rejects an alias to an unknown anchor, so every alias has its target.
-            YamlV3Parser.Node target = Objects.requireNonNull(aliases.get(alias), "alias target");
-            aliasDepth++;
+            List<YamlV3Parser.AliasNode> pushed = null;
+            YamlV3Parser.Node cur = raw;
             try {
-                return decodeNode(target, fn);
+                while (true) {
+                    count();
+                    if (!(cur instanceof YamlV3Parser.AliasNode alias)) {
+                        return fn.apply(cur);
+                    }
+                    if (!expanding.add(alias)) {
+                        throw new YamlV3Parser.SyntaxException(
+                                "anchor '" + alias.targetAnchor + "' value contains itself");
+                    }
+                    if (pushed == null) {
+                        pushed = new ArrayList<>(4);
+                    }
+                    pushed.add(alias);
+                    aliasDepth++;
+                    // The parser rejects an alias to an unknown anchor, so every alias has its target.
+                    cur = Objects.requireNonNull(aliases.get(alias), "alias target");
+                }
             } finally {
-                aliasDepth--;
-                expanding.remove(alias);
+                if (pushed != null) {
+                    for (int i = pushed.size() - 1; i >= 0; i--) {
+                        aliasDepth--;
+                        expanding.remove(pushed.get(i));
+                    }
+                }
             }
         }
 
@@ -369,41 +381,88 @@ public final class AppRegistryValidator {
             });
         }
 
+        private sealed interface MergeStep permits VisitMapping, PopAlias {}
+
+        private record VisitMapping(
+                YamlV3Parser.Node raw, @Nullable Set<String> merged) implements MergeStep {}
+
+        private record PopAlias(YamlV3Parser.AliasNode alias) implements MergeStep {}
+
+        /**
+         * Decodes a mapping and any nested or chained {@code <<} merges iteratively using an
+         * explicit worklist stack, so arbitrarily deep inline merges or flat alias-merge chains
+         * never overflow the JVM call stack while preserving alias cycle detection, alias ratio
+         * accounting, and first-key-wins merge order.
+         */
         private void decodeMapping(
-                YamlV3Parser.Node raw, BiConsumer<String, YamlV3Parser.Node> onKey, @Nullable Set<String> merged) {
-            decodeNode(raw, node -> {
-                if (nullOrWrongScalar(node)) {
-                    return null;
-                }
-                if (!(node instanceof YamlV3Parser.MappingNode mp)) {
-                    wrongType = true;
-                    return null;
-                }
-                if (hasDuplicates(mp)) {
-                    return null;
-                }
-                YamlV3Parser.Node mergeNode = null;
-                boolean hasMerge = false;
-                for (YamlV3Parser.Pair p : mp.pairs()) {
-                    if (YamlV3Parser.isMergeKey(p.key())) {
-                        mergeNode = p.value();
-                        hasMerge = true;
+                YamlV3Parser.Node root,
+                BiConsumer<String, YamlV3Parser.Node> onKey,
+                @Nullable Set<String> initialMerged) {
+            java.util.ArrayDeque<MergeStep> stack = new java.util.ArrayDeque<>();
+            stack.push(new VisitMapping(root, initialMerged));
+            try {
+                while (!stack.isEmpty()) {
+                    MergeStep step = stack.pop();
+                    if (step instanceof PopAlias pop) {
+                        aliasDepth--;
+                        expanding.remove(pop.alias());
                         continue;
                     }
-                    String name = decodeString(p.key());
-                    if (name == null) {
+                    VisitMapping visit = (VisitMapping) step;
+                    count();
+                    YamlV3Parser.Node node = visit.raw();
+                    Set<String> merged = visit.merged();
+                    if (node instanceof YamlV3Parser.AliasNode alias) {
+                        if (!expanding.add(alias)) {
+                            throw new YamlV3Parser.SyntaxException(
+                                    "anchor '" + alias.targetAnchor + "' value contains itself");
+                        }
+                        aliasDepth++;
+                        YamlV3Parser.Node target = Objects.requireNonNull(aliases.get(alias), "alias target");
+                        stack.push(new PopAlias(alias));
+                        stack.push(new VisitMapping(target, merged));
                         continue;
                     }
-                    if (merged != null && !merged.add(name)) {
+                    if (nullOrWrongScalar(node)) {
                         continue;
                     }
-                    onKey.accept(name, p.value());
+                    if (!(node instanceof YamlV3Parser.MappingNode mp)) {
+                        wrongType = true;
+                        continue;
+                    }
+                    if (hasDuplicates(mp)) {
+                        continue;
+                    }
+                    YamlV3Parser.Node mergeNode = null;
+                    boolean hasMerge = false;
+                    for (YamlV3Parser.Pair p : mp.pairs()) {
+                        if (YamlV3Parser.isMergeKey(p.key())) {
+                            mergeNode = p.value();
+                            hasMerge = true;
+                            continue;
+                        }
+                        String name = decodeString(p.key());
+                        if (name == null) {
+                            continue;
+                        }
+                        if (merged != null && !merged.add(name)) {
+                            continue;
+                        }
+                        onKey.accept(name, p.value());
+                    }
+                    if (hasMerge && mergeNode != null) {
+                        enqueueMerge(mp, mergeNode, merged, stack);
+                    }
                 }
-                if (hasMerge && mergeNode != null) {
-                    merge(mp, mergeNode, onKey, merged);
+            } finally {
+                while (!stack.isEmpty()) {
+                    MergeStep remaining = stack.pop();
+                    if (remaining instanceof PopAlias pop) {
+                        aliasDepth--;
+                        expanding.remove(pop.alias());
+                    }
                 }
-                return null;
-            });
+            }
         }
 
         private boolean isMap(YamlV3Parser.Node n) {
@@ -411,11 +470,11 @@ public final class AppRegistryValidator {
             return target instanceof YamlV3Parser.MappingNode;
         }
 
-        private void merge(
+        private void enqueueMerge(
                 YamlV3Parser.MappingNode parent,
                 YamlV3Parser.Node source,
-                BiConsumer<String, YamlV3Parser.Node> onKey,
-                @Nullable Set<String> merged) {
+                @Nullable Set<String> merged,
+                java.util.ArrayDeque<MergeStep> stack) {
             Set<String> keys = merged != null ? merged : new HashSet<>();
             if (merged == null) {
                 for (YamlV3Parser.Pair p : parent.pairs()) {
@@ -432,19 +491,22 @@ public final class AppRegistryValidator {
                 }
             }
             if (source instanceof YamlV3Parser.SequenceNode seq) {
-                for (YamlV3Parser.Node item : seq.items()) {
+                List<YamlV3Parser.Node> items = seq.items();
+                for (YamlV3Parser.Node item : items) {
                     if (!isMap(item)) {
                         throw new YamlV3Parser.SyntaxException(
                                 "map merge requires map or sequence of maps as the value");
                     }
-                    decodeMapping(item, onKey, keys);
+                }
+                for (int i = items.size() - 1; i >= 0; i--) {
+                    stack.push(new VisitMapping(items.get(i), keys));
                 }
                 return;
             }
             if (!isMap(source)) {
                 throw new YamlV3Parser.SyntaxException("map merge requires map or sequence of maps as the value");
             }
-            decodeMapping(source, onKey, keys);
+            stack.push(new VisitMapping(source, keys));
         }
 
         private void decodeStruct(
@@ -532,7 +594,8 @@ public final class AppRegistryValidator {
      */
     public static AppRegistry parse(String text) {
         try {
-            List<YamlV3Parser.Document> docs = YamlV3Parser.parseDocuments(text);
+            YamlV3Parser.ParseResult parsed = YamlV3Parser.parseStream(text);
+            List<YamlV3Parser.Document> docs = parsed.documents();
             if (docs.isEmpty()) {
                 throw new AppRegistryParseException("empty");
             }
@@ -543,6 +606,9 @@ public final class AppRegistryValidator {
             String problem = decoder.problem();
             if (problem != null) {
                 throw new AppRegistryParseException(problem);
+            }
+            if (parsed.trailingSyntaxError() != null) {
+                throw parsed.trailingSyntaxError();
             }
             if (docs.size() > 1) {
                 throw new AppRegistryParseException("second-document");

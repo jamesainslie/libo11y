@@ -120,6 +120,21 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
     }
 
     /**
+     * Sets an attribute only if no value is currently stored under {@code key}, so child scopes
+     * cannot overwrite attributes set by the record's owner.
+     *
+     * @param key the attribute key
+     * @param value the value: a string, number, boolean, list or nested map
+     * @return this record
+     */
+    public O11yRecord setIfAbsent(@Nullable String key, @Nullable Object value) {
+        if (this != NOOP && key != null && !key.isEmpty() && value != null) {
+            attrs.putIfAbsent(key, value);
+        }
+        return this;
+    }
+
+    /**
      * Sets the attribute at a generated typed key. The compiler checks {@code value} against the
      * key's registry type, and a closed enum constant is stored as its wire string. A null key or
      * value is ignored, as in {@link #set(String, Object)}.

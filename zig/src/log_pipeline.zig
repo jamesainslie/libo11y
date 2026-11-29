@@ -267,15 +267,14 @@ pub const LogPipeline = struct {
                 (if (default_logger.provider) |p| p.logger(.{ .name = name }) else default_logger)
             else
                 default_logger;
-            const req_key: ?[]const u8 = if (extras.reserved) |res| res.key else null;
-            otlp.emitWithRequiredKey(ctx, .{
+            otlp.emitWithRequiredAttr(ctx, .{
                 .timestamp = now,
                 .observed_timestamp = now,
                 .severity = level.toSeverity(),
                 .severity_text = level.asStr(),
                 .body = .{ .string = msg },
                 .attributes = processed,
-            }, req_key);
+            }, extras.reserved);
         }
 
         // 3. Extra log sinks: classify independently per sink and correlate.
@@ -308,6 +307,7 @@ pub const LogPipeline = struct {
     const ProcessAncestor = struct {
         is_map: bool,
         addr: usize,
+        len: usize,
     };
 
     const ProcessWalk = struct {
@@ -323,12 +323,17 @@ pub const LogPipeline = struct {
             return true;
         }
 
-        fn enter(w: *ProcessWalk, is_map: bool, addr: usize) bool {
+        fn contains(w: *const ProcessWalk, is_map: bool, addr: usize, len: usize) bool {
             for (w.ancestors[0..w.ancestor_len]) |a| {
-                if (a.is_map == is_map and a.addr == addr) return false;
+                if (a.is_map == is_map and a.addr == addr and a.len == len) return true;
             }
+            return false;
+        }
+
+        fn enter(w: *ProcessWalk, is_map: bool, addr: usize, len: usize) bool {
+            if (w.contains(is_map, addr, len)) return false;
             if (w.ancestor_len >= w.ancestors.len) return false;
-            w.ancestors[w.ancestor_len] = .{ .is_map = is_map, .addr = addr };
+            w.ancestors[w.ancestor_len] = .{ .is_map = is_map, .addr = addr, .len = len };
             w.ancestor_len += 1;
             return true;
         }
@@ -344,11 +349,11 @@ pub const LogPipeline = struct {
     /// per leaf attribute. A leaf the replacer renames to a reserved
     /// top-level key is dropped too.
     ///
-    /// A group or list under a key the policy hashes is kept whole: where
-    /// the walk would prune inside it, the value passes as it is. The token
-    /// is computed over the whole value, and the policy's own walk marks
-    /// what lies past its bound as truncated, so pruning here would change
-    /// the token. The replacer still runs on the leaves the walk reaches.
+    /// A group or list under a key the policy hashes is kept whole: when no
+    /// replacer is configured, the original value passes untouched so pointer
+    /// identity and cycles match direct policy classification. When a
+    /// replacer runs, cycles collapse to the canonical `"truncated"` marker
+    /// so rebuilding the outer container does not shift back-edge depth.
     fn processAttrs(
         self: *const LogPipeline,
         arena: Allocator,
@@ -357,8 +362,14 @@ pub const LogPipeline = struct {
         depth: usize,
         walk: *ProcessWalk,
     ) []log_record.KeyValue {
-        var out = std.ArrayList(log_record.KeyValue).initCapacity(arena, attrs.len) catch return &.{};
+        const cap = if (path.len > 0 and !walk.whole) @min(attrs.len, walk.budget) else attrs.len;
+        var out = std.ArrayList(log_record.KeyValue).initCapacity(arena, cap) catch return &.{};
         for (attrs) |a| {
+            if (path.len == 0) {
+                walk.budget = policy_runtime.composite_walk_budget;
+            } else if (!walk.whole and walk.budget == 0) {
+                break;
+            }
             if (path.len == 0 and isReservedKey(a.key)) continue;
             if (a.value == .map) {
                 const hashed = !walk.whole and a.key.len > 0 and self.hashedWhole(arena, path, a.key);
@@ -368,8 +379,22 @@ pub const LogPipeline = struct {
                 };
 
                 const members = a.value.map;
-                if (members.len == 0) continue;
-                if (depth >= policy_runtime.max_composite_depth or !walk.spend() or !walk.enter(true, @intFromPtr(members.ptr))) {
+                if (members.len == 0) {
+                    if (walk.whole) out.append(arena, a) catch {};
+                    continue;
+                }
+                if (walk.whole and self.attr_replacer == null) {
+                    out.append(arena, a) catch {};
+                    continue;
+                }
+                const addr = @intFromPtr(members.ptr);
+                if (walk.contains(true, addr, members.len)) {
+                    if (walk.whole) {
+                        out.append(arena, .{ .key = a.key, .value = .{ .string = policy_runtime.pii_truncated } }) catch {};
+                    }
+                    continue;
+                }
+                if (depth >= policy_runtime.max_composite_depth or (!walk.whole and !walk.spend()) or !walk.enter(true, addr, members.len)) {
                     if (walk.whole) out.append(arena, a) catch {};
                     continue;
                 }
@@ -399,6 +424,8 @@ pub const LogPipeline = struct {
                 };
                 const processed_arr = self.processArray(arena, path, cur.key, cur.value.array, depth, walk) orelse continue;
                 cur.value = .{ .array = processed_arr };
+            } else if (path.len > 0 and !walk.whole) {
+                if (!walk.spend()) break;
             }
             if (self.attr_replacer) |rep| {
                 const replaced = rep.replace(rep.ptr, path, cur, arena) orelse continue;
@@ -436,18 +463,31 @@ pub const LogPipeline = struct {
         depth: usize,
         walk: *ProcessWalk,
     ) ?[]const log_record.Value {
+        if (walk.whole and self.attr_replacer == null) return items;
+        if (!walk.whole and !walk.spend()) return null;
         if (items.len == 0) return &.{};
-        if (depth >= policy_runtime.max_composite_depth or !walk.spend() or !walk.enter(false, @intFromPtr(items.ptr))) {
+        const addr = @intFromPtr(items.ptr);
+        if (depth >= policy_runtime.max_composite_depth or !walk.enter(false, addr, items.len)) {
             return if (walk.whole) items else null;
         }
         defer walk.leave();
 
-        var kept = std.ArrayList(log_record.Value).initCapacity(arena, items.len) catch return if (walk.whole) items else null;
+        const cap = if (walk.whole) items.len else @min(items.len, walk.budget);
+        var kept = std.ArrayList(log_record.Value).initCapacity(arena, cap) catch return if (walk.whole) items else null;
         for (items) |elem| {
+            if (!walk.whole and walk.budget == 0) break;
             switch (elem) {
                 .map => |members| {
-                    if (members.len == 0) continue;
-                    if (depth + 1 >= policy_runtime.max_composite_depth or !walk.spend() or !walk.enter(true, @intFromPtr(members.ptr))) {
+                    if (members.len == 0) {
+                        if (walk.whole) kept.appendAssumeCapacity(elem);
+                        continue;
+                    }
+                    const m_addr = @intFromPtr(members.ptr);
+                    if (walk.contains(true, m_addr, members.len)) {
+                        if (walk.whole) kept.appendAssumeCapacity(.{ .string = policy_runtime.pii_truncated });
+                        continue;
+                    }
+                    if (depth + 1 >= policy_runtime.max_composite_depth or (!walk.whole and !walk.spend()) or !walk.enter(true, m_addr, members.len)) {
                         if (walk.whole) kept.appendAssumeCapacity(elem);
                         continue;
                     }
@@ -459,11 +499,18 @@ pub const LogPipeline = struct {
                     if (pm.len > 0) kept.appendAssumeCapacity(.{ .map = pm });
                 },
                 .array => |sub| {
+                    if (sub.len > 0 and walk.contains(false, @intFromPtr(sub.ptr), sub.len)) {
+                        if (walk.whole) kept.appendAssumeCapacity(.{ .string = policy_runtime.pii_truncated });
+                        continue;
+                    }
                     if (self.processArray(arena, path, key, sub, depth + 1, walk)) |ps| {
                         kept.appendAssumeCapacity(.{ .array = ps });
                     }
                 },
-                else => kept.appendAssumeCapacity(elem),
+                else => {
+                    if (!walk.whole and !walk.spend()) break;
+                    kept.appendAssumeCapacity(elem);
+                },
             }
         }
         if (kept.items.len == 0) return null;

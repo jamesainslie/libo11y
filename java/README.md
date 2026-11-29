@@ -13,10 +13,10 @@ The README for the latest release is at the
 |---|---|
 | `libo11y-bom` | Bill of Materials aligning all `libo11y-*` modules |
 | `libo11y-spec` | Generated spec constants, closed Java enums, typed attribute keys, validation tables, and strict `yaml.v3`-compatible application registry validator |
-| `libo11y` | Core Java 21+ SDK (`O11y.setup` / `O11y.init`, `Telemetry`, `ShutdownReport`, `O11yException`, `SensitivityClassifier`, `Redact`, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `Signals`, SLF4J/Logback bridge, `O11yDataSource`, `O11yHttpClient`) |
-| `libo11y-micrometer` | Single-pipeline Micrometer `O11yMeterRegistry` (with `SensitivityMeterFilter` and trace-based exemplars), `O11yMicrometerTracing`, and `O11yObservationHandler` |
-| `libo11y-spring-boot-starter` | Spring Boot 4 auto-configuration (`@ConfigurationProperties("libo11y")` with configuration metadata, `SmartLifecycle` graceful shutdown, `O11yFailureAnalyzer`, MVC `O11yServletFilter`, `O11yRestClientInterceptor` for `RestClient` and `RestTemplate`, `DataSource` instrumentation that keeps the bean type and never connects at startup) |
-| `libo11y-test` | Hermetic `O11yRecorder`, JUnit 5 `O11yExtension`, `assertConforms` / `assertCorrelated` / `assertTriangle`, and the in-process `OtlpHttpReceiver`, which decodes OTLP/HTTP protobuf into the `opentelemetry-proto` types |
+| `libo11y` | Core Java 21+ SDK (`O11y.setup` / `O11y.init` / `O11y.attach`, `O11yPolicy`, `ExportObserver`, `Telemetry`, `ShutdownReport`, `O11yException`, `SensitivityClassifier`, `Redact`, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `Signals`, SLF4J/Logback bridge, `O11yDataSource`, `O11yHttpClient`) |
+| `libo11y-micrometer` | Single-pipeline Micrometer `O11yMeterRegistry` (with `SensitivityMeterFilter`, typed semconv attributes, and trace-based exemplars), `O11yTracingObservationHandlers`, `ExemplarPreservingMeterObservationHandler`, `OtelContextThreadLocalAccessor`, `O11yMicrometerTracing`, and `O11yObservationHandler` |
+| `libo11y-spring-boot-starter` | Spring Boot 4.2+ auto-configuration extending `spring-boot-starter-opentelemetry` and Boot's Observation pipeline (`@ConfigurationProperties("libo11y")` with configuration metadata, bounded shutdown, `O11yFailureAnalyzer`, HTTP server/client `ObservationConvention`s for MVC, `RestClient`, `RestTemplate`, `WebClient`, and `@ImportHttpServices`, `O11yIgnorePathsPredicate`, `O11yRequestSummaryHandler`, `O11yErrorDispatchFilter`, `O11yServerTimingFilter`, and `DataSource` instrumentation that skips delegating proxies, keeps the concrete pool type, and never connects at startup) |
+| `libo11y-test` | Hermetic `O11yRecorder`, JUnit 5 `O11yExtension`, Spring Test `O11yTestLoggingContextCustomizerFactory`, `assertConforms` / `assertCorrelated` / `assertTriangle`, and the in-process `OtlpHttpReceiver`, which decodes OTLP/HTTP protobuf into the `opentelemetry-proto` types |
 | `libo11y-cli` | `libo11y registry check` command-line validator, with the same output and exit statuses as the Go binary |
 
 ## Installing
@@ -165,26 +165,48 @@ event per request. `libo11y.http.server-timing=true` adds a
 
 ### What the starter configures
 
-- While libo11y instruments HTTP servers, Spring's own server request
-  observations are off, so each request has one `SERVER` span. While it
-  instruments `RestClient` and `RestTemplate` calls, Spring's client request
-  observations are off. `libo11y.http.enabled=false` hands the server side
-  back to Spring, and `libo11y.http.client-enabled=false` the client side.
-- The starter builds its handle with `O11y.init` and installs no process
-  globals, so several application contexts can run in one JVM, as a cached
-  Spring test suite does. `libo11y.install-global=true` uses `O11y.setup`
-  instead, which installs `GlobalOpenTelemetry` and `O11y.global()` and emits
-  the `o11y.telemetry.configured` startup event. Only one context per JVM can
-  do that.
+- **Minimum Spring Boot version**: 4.2.0 (`O11yEnvironmentPostProcessor` verifies
+  Boot 4.2+ and OpenTelemetry SDK 1.68+ at startup and fails fast via
+  `O11yFailureAnalyzer` if an older Boot version is on the classpath).
+- **Boot-owned SDK**: the starter depends on `spring-boot-starter-opentelemetry`
+  and attaches via `O11y.attach(...)` to Spring Boot's OpenTelemetry providers
+  (`SdkTracerProvider`, `SdkLoggerProvider`, `SdkMeterProvider`,
+  `ContextPropagators`, `OtelTracer`, `OtelPropagator`, `ObservationRegistry`).
+  Standard Spring Boot properties (`management.tracing.sampling.probability`,
+  `management.tracing.propagation.type`, `management.tracing.exemplars.include`,
+  `management.opentelemetry.resource-attributes.*`, `management.otlp.*`, and
+  Boot's `OTEL_*` environment variable mapping) work natively, while libo11y
+  defaults `management.tracing.sampling.probability` to `1.0` at lowest
+  precedence and enforces its single policy-enforcing processor front on spans,
+  logs, metrics, and propagators. The starter never installs process globals, so
+  multiple application contexts (such as cached `@SpringBootTest` contexts) can
+  run safely in one JVM.
+- **Spring HTTP observations extended, not replaced**: libo11y contributes
+  global `ObservationConvention`s (`O11yServerRequestObservationConvention`,
+  `O11yClientRequestObservationConvention`,
+  `O11yWebClientRequestObservationConvention`), `O11yTracingObservationHandlers`,
+  `O11yIgnorePathsPredicate`, `O11yRequestSummaryHandler`,
+  `O11yErrorDispatchFilter`, and `O11yServerTimingFilter` onto Boot's own
+  `ObservationRegistry` and `ServerHttpObservationFilter`. `RestClient`,
+  `RestTemplate`, `WebClient`, `@ImportHttpServices`, Spring Security, Actuator
+  `/actuator/metrics`, and `PrometheusMeterRegistry` all share one pipeline.
+  `libo11y.http.enabled=false` or `libo11y.http.client-enabled=false` disables
+  libo11y's conventions/filters for that side.
+- **Single metrics export & Prometheus coexistence**: under the default
+  `libo11y.metrics-route=libo11y`, Boot's `OtlpMeterRegistry` is forced off
+  (even when `OTEL_METRICS_EXPORTER=otlp` is set) so OTLP metrics export once
+  through `O11yMeterRegistry` and libo11y's `SdkMeterProvider` with sensitivity
+  policy and exemplars. `O11yMeterRegistry` coexists with
+  `PrometheusMeterRegistry` inside Boot's `CompositeMeterRegistry`, and Boot's
+  Micrometer JVM binders supply JVM metrics without duplicates. Set
+  `libo11y.metrics-route=boot-otlp` to leave OTLP metrics export to Boot's
+  `OtlpMeterRegistry`.
 - libo11y's own JSON console output is off by default when the Logback
   appender is installed, because Boot's console appender already prints each
   line the appender forwards. It is on when the appender is not installed.
   With `libo11y.console-enabled=true` and the appender installed, the starter
   detaches the root logger's console appenders, so each line prints once, and
   restores them when the context closes.
-- The starter contributes its observation handlers and predicates to Boot's
-  `ObservationRegistry`. It defines its own registry only when no other bean
-  provides one.
 - `libo11y.http.ignore-paths` patterns use Go `path.Match` syntax. They match
   the percent-decoded path inside the application, without the context path,
   so `/healthz` ignores `/app/healthz` in an application deployed at `/app`.
@@ -200,18 +222,16 @@ event per request. `libo11y.http.server-timing=true` adds a
 | Property | Default | Meaning |
 |---|---|---|
 | `libo11y.enabled` | `true` | turns the auto-configuration on or off |
-| `libo11y.service-name` | `spring.application.name` | `service.name` |
+| `libo11y.service-name` | `spring.application.name` fallback | `service.name` |
 | `libo11y.service-version` | unset | `service.version` |
-| `libo11y.service-namespace` | unset | `service.namespace` |
+| `libo11y.service-namespace` | `spring.application.group` fallback | `service.namespace` |
 | `libo11y.environment` | unset | `deployment.environment.name`, one of the spec's environment names |
 | `libo11y.extra-environments` | empty | environment names accepted besides the spec's own |
 | `libo11y.strict-identity` | `true` | fails startup when the service name or environment is missing or invalid |
 | `libo11y.pii-mode` | `DROP` | `DROP` or `HASH` for PII-classified attributes. `KEEP` fails startup with `INVALID_OPTION`. Choose it in code with an `O11yOptionsCustomizer` |
 | `libo11y.pii-hash-key` | unset | the `HASH` key as raw UTF-8 text, or `base64:` or `hex:` followed by the encoded key |
-| `libo11y.exemplar-filter` | unset | the exemplar filter. Unset uses `OTEL_METRICS_EXEMPLAR_FILTER` or trace-based |
-| `libo11y.runtime-metrics` | `true` | records the JVM runtime metrics |
-| `libo11y.hermetic` | `false` | reads no `OTEL_*` variable and exports nothing that is not configured in code |
-| `libo11y.install-global` | `false` | installs the process globals and runs the startup canary |
+| `libo11y.metrics-route` | `libo11y` | OTLP metrics pipeline: `libo11y` (policy-enforced `SdkMeterProvider`, Boot's `OtlpMeterRegistry` off) or `boot-otlp` |
+| `libo11y.hermetic` | `false` | disables Boot's `OTEL_*` environment variable mapping and defaults OTLP exporters off |
 | `libo11y.install-logback-appender` | `true` | routes SLF4J/Logback through libo11y with an appender on the root logger |
 | `libo11y.console-enabled` | off with the Logback appender, on without it | writes libo11y's own JSON log lines |
 | `libo11y.log-level` | `INFO` | minimum severity of libo11y's structured logger |
@@ -220,13 +240,13 @@ event per request. `libo11y.http.server-timing=true` adds a
 | `libo11y.resource-attributes` | empty | extra resource attributes |
 | `libo11y.baggage-egress-allow` | empty | baggage keys allowed to leave the process. Empty sends all baggage |
 | `libo11y.emit-observation-events` | `false` | emits an observation outside any wide record as a standalone event |
-| `libo11y.http.enabled` | `true` | instruments HTTP server requests |
-| `libo11y.http.client-enabled` | `true` | instruments `RestClient` and `RestTemplate` calls |
+| `libo11y.http.enabled` | `true` | applies libo11y's HTTP server observation convention, ignore-paths predicate, error-dispatch filter, `Server-Timing` filter, and request summary handler |
+| `libo11y.http.client-enabled` | `true` | applies libo11y's HTTP client observation conventions to `RestClient`, `RestTemplate`, `WebClient`, and `@ImportHttpServices` |
 | `libo11y.http.public-endpoint` | `false` | links inbound trace context instead of adopting it as the parent |
 | `libo11y.http.server-timing` | `false` | adds a `Server-Timing` entry to HTML responses |
 | `libo11y.http.canonical-line` | `false` | emits one `o11y.request.summary` per request |
 | `libo11y.http.ignore-paths` | `/actuator/health`, `/actuator/health/*`, `/healthz`, `/readyz` | paths that are not traced, measured or summarised |
-| `libo11y.jdbc.enabled` | `true` | wraps `DataSource` beans with `O11yDataSource` |
+| `libo11y.jdbc.enabled` | `true` | wraps concrete `DataSource` pool beans with `O11yDataSource` (skipping Spring delegating/routing proxies) |
 | `libo11y.jdbc.db-system` | detected | `db.system.name`. Unset reads it from each borrowed connection's JDBC URL |
 | `libo11y.jdbc.db-namespace` | unset | `db.namespace` |
 
