@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { type FakeGateway, startFakeGateway } from "./test-support/gateway.ts";
@@ -509,7 +511,11 @@ test("deleteAfterUpload fails and keeps local files on a 201 without a non-empty
     const dir = buildDir(1);
     const script = join(dir, "assets/app-0.js");
     const map = join(dir, "assets/app-0.js.map");
-    const fake = async (): Promise<Response> => new Response(body, { status: 201 });
+    let attempts = 0;
+    const fake = async (): Promise<Response> => {
+      attempts++;
+      return new Response(body, { status: 201 });
+    };
     await assert.rejects(
       uploadSourceMapsWith(
         {
@@ -526,8 +532,97 @@ test("deleteAfterUpload fails and keeps local files on a 201 without a non-empty
       ),
       (err: unknown) => err instanceof UploadError && err.status === 201 && err.uploaded.length === 0,
     );
+    assert.equal(attempts, 1);
     assert.equal(existsSync(map), true);
     assert.match(readFileSync(script, "utf8"), /sourceMappingURL=app-0\.js\.map/);
+  }
+});
+
+test("retries when reading a 201 confirmation body times out and succeeds on retry", async () => {
+  let attempts = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      attempts++;
+      res.writeHead(201, { "content-type": "application/json" });
+      if (attempts === 1) {
+        res.write('{"key":"part');
+        return;
+      }
+      res.end(JSON.stringify({ key: "k-retry" }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const slept: number[] = [];
+    const uploaded = await uploadSourceMapsWith(
+      {
+        endpoint: `http://127.0.0.1:${port}`,
+        token: "t",
+        service: "s",
+        version: "1",
+        urlPrefix: "/",
+        directory: buildDir(1),
+      },
+      {
+        sleep: async (ms) => {
+          slept.push(ms);
+        },
+        timeoutMillis: 150,
+      },
+    );
+    assert.equal(attempts, 2);
+    assert.deepEqual(slept, [200]);
+    assert.equal(uploaded.length, 1);
+    assert.equal(uploaded[0]?.key, "k-retry");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("gives up with status 0 and keeps local files when a 201 confirmation body keeps timing out", async () => {
+  let attempts = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      attempts++;
+      res.writeHead(201, { "content-type": "application/json" });
+      res.write('{"key":"part');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const dir = buildDir(1);
+  const script = join(dir, "assets/app-0.js");
+  const map = join(dir, "assets/app-0.js.map");
+  try {
+    await assert.rejects(
+      uploadSourceMapsWith(
+        {
+          endpoint: `http://127.0.0.1:${port}`,
+          token: "t",
+          service: "s",
+          version: "1",
+          urlPrefix: "/",
+          directory: dir,
+          deleteAfterUpload: true,
+        },
+        { ...noSleep, timeoutMillis: 100 },
+      ),
+      (err: unknown) =>
+        err instanceof UploadError &&
+        err.status === 0 &&
+        err.uploaded.length === 0 &&
+        /timed out|abort/i.test(err.message),
+    );
+    assert.equal(attempts, 3);
+    assert.equal(existsSync(map), true);
+    assert.match(readFileSync(script, "utf8"), /sourceMappingURL=app-0\.js\.map/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
 
