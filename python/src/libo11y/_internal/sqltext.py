@@ -416,7 +416,34 @@ def _tokenize(s: str, sqlite: bool) -> list[str]:
     return toks
 
 
-def _names_table(operation: str, keyword: str, toks: list[str], k: int, in_subquery: bool) -> bool:
+def _is_flat_column_list(toks: list[str], open_idx: int, sqlite: bool) -> bool:
+    """Report whether toks[open_idx:] starts with a closed flat identifier list."""
+    n = len(toks)
+    if open_idx >= n or toks[open_idx] != "(":
+        return False
+    i = open_idx + 1
+    while True:
+        if i >= n or not _is_name(toks[i], sqlite):
+            return False
+        i += 1
+        if i >= n:
+            return False
+        if toks[i] == ")":
+            return True
+        if toks[i] != ",":
+            return False
+        i += 1
+
+
+def _names_table(
+    operation: str,
+    keyword: str,
+    toks: list[str],
+    k: int,
+    in_subquery: bool,
+    seen_join: bool,
+    sqlite: bool,
+) -> bool:
     prev = toks[k - 1].upper() if k > 0 else ""
     if keyword in ("JOIN", "INTO", "TABLE"):
         return True
@@ -428,14 +455,11 @@ def _names_table(operation: str, keyword: str, toks: list[str], k: int, in_subqu
         if operation not in ("DELETE", "MERGE") or in_subquery:
             return False
         if k + 1 < len(toks) and toks[k + 1] == "(":
-            # Distinguish JOIN ... USING (col, ...) from derived sources
-            # such as MERGE/DELETE ... USING (VALUES|SELECT|WITH|TABLE ...).
-            p = k + 1
-            while p < len(toks) and toks[p] == "(":
-                p += 1
-            if p >= len(toks):
-                return True  # fail closed on a truncated USING (
-            return toks[p].upper() in ("SELECT", "WITH", "VALUES", "TABLE")
+            # A top-level USING (...) in DELETE or MERGE can only be a
+            # JOIN ... USING (col, ...) column list after a top-level JOIN
+            # and when the group is a closed flat identifier list. Any other
+            # parenthesized USING source fails closed by naming a table source.
+            return not seen_join or not _is_flat_column_list(toks, k + 1, sqlite)
         return True
     return False
 
@@ -643,6 +667,7 @@ def summarize(sanitized: str, dialect: Dialect = Dialect.STANDARD) -> tuple[str,
         return operation, ""
 
     subquery: list[bool] = []
+    seen_join = False
     collection = ""
     n = len(toks)
     k = 0
@@ -663,9 +688,11 @@ def summarize(sanitized: str, dialect: Dialect = Dialect.STANDARD) -> tuple[str,
             continue
 
         keyword = tok.upper()
-        if not _names_table(operation, keyword, toks, k, bool(subquery)):
+        if not _names_table(operation, keyword, toks, k, bool(subquery), seen_join, sqlite):
             k += 1
             continue
+        if keyword == "JOIN" and not subquery:
+            seen_join = True
         j = k + 1
         if keyword == "TABLE":
             j = _skip_if_exists(toks, j)

@@ -397,7 +397,11 @@ def sanitize_endpoint(raw: str) -> str:
     Any ambiguous or malformed value returns "unparseable" so credentials are
     never echoed.
     """
-    return sanitize_endpoint_bytes(raw.encode("utf-8"))
+    try:
+        encoded = raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return WITHHELD
+    return sanitize_endpoint_bytes(encoded)
 
 
 def sanitize_endpoint_bytes(raw: bytes) -> str:

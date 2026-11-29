@@ -1226,3 +1226,171 @@ def test_pii_tokens_correlate_across_signals_under_attribute_value_length_limits
 
             console_rec = json.loads(console.getvalue().splitlines()[-1])
             assert console_rec["device.id"] == expected_token
+
+
+def test_direct_otel_log_composite_pii_correlation_and_violation_accounting() -> None:
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from libo11y.spec import METRIC_SCHEMA_VIOLATIONS
+
+    key = b"z" * 32
+    large_list = list(range(2049))
+    cyc: dict[str, Any] = {}
+    cyc["self"] = cyc
+    partial_cyc: dict[str, Any] = {"ok": "v", "self": cyc}
+
+    span_exp = InMemorySpanExporter()
+    log_exp = InMemoryLogRecordExporter()
+    reader = InMemoryMetricReader()
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="composite-pii",
+        environment="test",
+        pii_mode=libo11y.PIIMode.HASH,
+        pii_hash_key=key,
+        console_enabled=False,
+        runtime_metrics=False,
+        span_processor=SimpleSpanProcessor(span_exp),
+        log_exporter=log_exp,
+        metric_reader=reader,
+    ) as tel:
+        tracer = tel.tracer_provider.get_tracer("test")
+        with tracer.start_as_current_span("op", attributes={"device.id": large_list}):
+            pass
+
+        std_logger = logging.getLogger("test.composite.pii.r9")
+        std_logger.setLevel(logging.INFO)
+        std_logger.propagate = False
+        std_logger.handlers = [tel.logging_handler()]
+        std_logger.info("std-large", extra={"device.id": large_list})
+        std_logger.info("std-cyc", extra={"device.id": cyc})
+        std_logger.info("std-part", extra={"device.id": partial_cyc})
+
+        otel_lg = tel.logger_provider.get_logger("direct")
+        otel_lg.emit(body="otel-large", attributes={"device.id": large_list})
+        otel_lg.emit(body="otel-cyc", attributes={"device.id": cyc})
+        otel_lg.emit(body="otel-part", attributes={"device.id": partial_cyc})
+        otel_lg.emit(
+            body="otel-secret-cyc",
+            attributes={"http.request.header.authorization": cyc},
+        )
+        assert tel.force_flush()
+
+        span_tok = (span_exp.get_finished_spans()[0].attributes or {})["device.id"]
+        by_body = {
+            str(r.log_record.body): dict(r.log_record.attributes or {})
+            for r in log_exp.get_finished_logs()
+        }
+        assert by_body["std-large"]["device.id"] == span_tok
+        assert by_body["otel-large"]["device.id"] == span_tok
+        assert by_body["otel-cyc"]["device.id"] == by_body["std-cyc"]["device.id"]
+        assert by_body["otel-part"]["device.id"] == by_body["std-part"]["device.id"]
+        assert "http.request.header.authorization" not in by_body["otel-secret-cyc"]
+
+        data = reader.get_metrics_data()
+        assert data is not None
+        counts: dict[tuple[str, str], int] = {}
+        for rm in data.resource_metrics:
+            for sm in rm.scope_metrics:
+                for m in sm.metrics:
+                    if m.name == METRIC_SCHEMA_VIOLATIONS:
+                        for dp in m.data.data_points:
+                            if isinstance(dp, NumberDataPoint):
+                                a = dict(dp.attributes or {})
+                                k_pair = (str(a.get("o11y.signal")), str(a.get("o11y.rule")))
+                                counts[k_pair] = counts.get(k_pair, 0) + int(dp.value)
+        assert counts[("logs", "secret_attribute")] == 1
+        assert counts[("logs", "pii_attribute")] == 6
+
+
+def test_log_processors_support_ordered_enrichment_while_blocking_secrets() -> None:
+    from opentelemetry.sdk._logs import LogRecordProcessor, ReadWriteLogRecord
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+
+    observed_by_p2: list[dict[str, Any]] = []
+
+    class _EnrichingAndPoisoningProcessor(LogRecordProcessor):
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            attrs: Any = log_record.log_record.attributes
+            if isinstance(attrs, dict) or hasattr(attrs, "__setitem__"):
+                attrs["app.enriched"] = True
+                attrs["http.request.header.authorization"] = "Bearer smuggled"
+
+        def shutdown(self) -> None:
+            pass
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            return True
+
+    class _ReadingProcessor(LogRecordProcessor):
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            observed_by_p2.append(dict(log_record.log_record.attributes or {}))
+
+        def shutdown(self) -> None:
+            pass
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            return True
+
+    exporter = InMemoryLogRecordExporter()
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="log-enrich",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+    ) as tel:
+        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+        tel.logger_provider.add_log_record_processor(_EnrichingAndPoisoningProcessor())
+        tel.logger_provider.add_log_record_processor(BatchLogRecordProcessor(exporter))
+        tel.logger_provider.add_log_record_processor(_ReadingProcessor())
+        tel.logger_provider.get_logger("direct").emit(
+            body="enrich-test",
+            attributes={"ok": "yes"},
+        )
+        assert tel.force_flush()
+
+        # Enricher ran before BatchLogRecordProcessor and before _ReadingProcessor.
+        exported_attrs = dict(exporter.get_finished_logs()[0].log_record.attributes or {})
+        assert exported_attrs["ok"] == "yes"
+        assert exported_attrs["app.enriched"] is True
+        assert "http.request.header.authorization" not in exported_attrs
+
+        assert len(observed_by_p2) == 1
+        assert observed_by_p2[0]["app.enriched"] is True
+        assert "http.request.header.authorization" not in observed_by_p2[0]
+
+
+def test_preconstructed_read_write_log_record_preserves_dropped_attributes() -> None:
+    from opentelemetry._logs import LogRecord as OTelLogRecord
+    from opentelemetry.sdk._logs import LogRecordLimits, ReadWriteLogRecord
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+
+    exporter = InMemoryLogRecordExporter()
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="rw-dropped",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        log_exporter=exporter,
+    ) as tel:
+        rw = ReadWriteLogRecord(
+            log_record=OTelLogRecord(body="pre-rw", attributes={"a": 1, "b": 2}),
+            resource=Resource.create({}),
+            instrumentation_scope=InstrumentationScope("test"),
+            limits=LogRecordLimits(max_attributes=1),
+        )
+        assert rw.dropped_attributes == 1
+        tel.logger_provider.get_logger("direct").emit(rw)  # type: ignore[arg-type]
+        assert tel.force_flush()
+        [out] = exporter.get_finished_logs()
+        assert out.dropped_attributes == 1

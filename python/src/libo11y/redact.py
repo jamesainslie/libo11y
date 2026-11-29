@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import copy
 import dataclasses
 import inspect
 import json
@@ -12,6 +13,7 @@ import sys
 import types
 import typing
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from enum import IntEnum
 from typing import (
     Annotated,
@@ -408,7 +410,8 @@ def _eval_metadata_forward_ref(field_name: str, ref: ForwardRef, eval_ctx: _Eval
     fwd_mod: object = getattr(ref, "__forward_module__", None)
     if isinstance(fwd_mod, str) and fwd_mod in sys.modules:
         cur_globals = vars(sys.modules[fwd_mod])
-        cur_locals = {}
+        if fwd_mod != eval_ctx.owner.__module__:
+            cur_locals = {}
     expr = ref.__forward_arg__
     if not expr.strip():
         raise TypeError(
@@ -442,7 +445,8 @@ def _eval_annotation_expr(field_name: str, expr: object, eval_ctx: _EvalContext)
             fwd_mod: object = getattr(ann, "__forward_module__", None)
             if isinstance(fwd_mod, str) and fwd_mod in sys.modules:
                 cur_globals = vars(sys.modules[fwd_mod])
-                cur_locals = {}
+                if fwd_mod != eval_ctx.owner.__module__:
+                    cur_locals = {}
             ann = ann.__forward_arg__
         if not isinstance(ann, str):
             return ann
@@ -1170,6 +1174,11 @@ def _contains_redactable_deep(
                 if _contains_redactable_deep(el, depth + 1, budget, active, pos_meta):
                     return True
             return False
+        if isinstance(value, AbstractSet):
+            for el in cast(AbstractSet[object], value):
+                if _contains_redactable_deep(el, depth + 1, budget, active, pos_meta):
+                    return True
+            return False
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
             for f in dataclasses.fields(value):
                 if _contains_redactable_deep(
@@ -1230,6 +1239,19 @@ def _scrub_redactables_for_replacer(  # pyright: ignore[reportUnusedFunction]
             return tuple(_scrub(el, depth + 1) for el in cast(tuple[object, ...], obj))
         if isinstance(obj, Sequence):
             return [_scrub(el, depth + 1) for el in cast(Sequence[object], obj)]
+        if isinstance(obj, AbstractSet):
+            scrubbed_items = [_scrub(el, depth + 1) for el in cast(AbstractSet[object], obj)]
+            if isinstance(obj, frozenset):
+                try:
+                    return frozenset(scrubbed_items)
+                except TypeError:
+                    return scrubbed_items
+            if isinstance(obj, set):
+                try:
+                    return set(scrubbed_items)
+                except TypeError:
+                    return scrubbed_items
+            return scrubbed_items
         if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
             return _render_redacted_for_policy(obj, pos_meta)
         return obj
@@ -1366,6 +1388,22 @@ def redacted[C: type](cls: C) -> C:
             sub_target.__format__ = _to_format
 
     target: Any = cls
+    # Mark protected dataclass fields repr=False on cls's own __dataclass_fields__
+    # copy so even an undecorated @dataclass subclass behind a mixin whose
+    # __init_subclass__ omits super() cannot generate a repr printing them.
+    dc_fields: object = cls.__dict__.get("__dataclass_fields__")
+    if isinstance(dc_fields, dict):
+        dc_map = cast(dict[str, dataclasses.Field[Any]], dc_fields)
+        updated_fields: dict[str, dataclasses.Field[Any]] | None = None
+        for fname, fprot in plans_tuple:
+            if fprot != _Protection.PASSTHROUGH and fname in dc_map and dc_map[fname].repr:
+                if updated_fields is None:
+                    updated_fields = dict(dc_map)
+                field_copy = copy.copy(dc_map[fname])
+                field_copy.repr = False
+                updated_fields[fname] = field_copy
+        if updated_fields is not None:
+            target.__dataclass_fields__ = updated_fields
     target._o11y_redact_plans = plans_tuple
     target._o11y_redact_value = _redact_value
     target.__str__ = _to_str
