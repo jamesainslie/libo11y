@@ -5,7 +5,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/jamesainslie/libo11y/go/internal/spectables"
+	"github.com/libo11y/libo11y/go/internal/spectables"
 )
 
 // WithSensitivityForTest overlays classification entries for one SDK so

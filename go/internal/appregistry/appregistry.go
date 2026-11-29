@@ -17,7 +17,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/jamesainslie/libo11y/go/internal/specrules"
+	"github.com/libo11y/libo11y/go/internal/specrules"
 )
 
 // SchemaV1 is the only registry schema this package reads.

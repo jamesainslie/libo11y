@@ -12,7 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/o11ygin"
+	"github.com/libo11y/libo11y/go/o11ygin"
 )
 
 func wantEntry(sc trace.SpanContext) string {

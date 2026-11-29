@@ -1,7 +1,7 @@
 # @libo11y/rum-replay
 
 Privacy-first session replay for
-[`@libo11y/rum`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/rum).
+[`@libo11y/rum`](https://github.com/libo11y/libo11y/tree/main/ts/packages/rum).
 It records the page with rrweb's recorder
 ([`@rrweb/record`](https://www.npmjs.com/package/@rrweb/record) 2.2.2,
 pinned exactly) and passes every event through libo11y's own scrubber
@@ -17,7 +17,7 @@ npm install @libo11y/rum @libo11y/rum-replay
 The package first ships in `ts/v0.4.0`, releases with `@libo11y/rum` at
 the same version, and is published on npm at `0.4.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 The RUM gateway stores what it uploads from `go/o11yrum/v0.2.0` on, once
 an app enables replay; see

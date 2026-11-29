@@ -1,7 +1,7 @@
 # @libo11y/web
 
 The libo11y browser platform for TypeScript. It binds
-[`@libo11y/core`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core) to the browser.
+[`@libo11y/core`](https://github.com/libo11y/libo11y/tree/main/ts/packages/core) to the browser.
 `setup()` runs the OpenTelemetry JS 3.x providers with a pluggable context
 manager and a browser resource. Telemetry leaves the page over OTLP/HTTP
 JSON, gzip-compressed where the browser has `CompressionStream`. Batches
@@ -43,7 +43,7 @@ telemetry.logger.info("storefront started");
 ```
 
 `setup` takes core's
-[`TelemetryOptions`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core#options)
+[`TelemetryOptions`](https://github.com/libo11y/libo11y/tree/main/ts/packages/core#options)
 and the browser options below. It installs the providers, the propagator
 and the context manager globally, as the server's `setup` does, and it
 emits the `o11y.telemetry.configured` canary. A second call fails with

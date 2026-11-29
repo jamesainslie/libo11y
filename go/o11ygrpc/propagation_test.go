@@ -19,8 +19,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
-	"github.com/jamesainslie/libo11y/go/o11ygrpc"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11ygrpc"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 const healthCheckMethod = "grpc.health.v1.Health/Check"

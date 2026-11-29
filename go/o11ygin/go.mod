@@ -1,10 +1,10 @@
-module github.com/jamesainslie/libo11y/go/o11ygin
+module github.com/libo11y/libo11y/go/o11ygin
 
 go 1.26.0
 
 require (
 	github.com/gin-gonic/gin v1.12.0
-	github.com/jamesainslie/libo11y/go v0.4.0
+	github.com/libo11y/libo11y/go v0.5.0
 	go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin v0.72.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
@@ -90,4 +90,4 @@ require (
 // Builds this checkout against the parent in the same checkout when the
 // go.work workspace is off. Downstream consumers ignore replace directives
 // and resolve the parent from its go/vX.Y.Z tag.
-replace github.com/jamesainslie/libo11y/go => ../
+replace github.com/libo11y/libo11y/go => ../

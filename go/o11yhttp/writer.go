@@ -8,7 +8,7 @@ import (
 
 	"github.com/felixge/httpsnoop"
 
-	"github.com/jamesainslie/libo11y/go/internal/servertiming"
+	"github.com/libo11y/libo11y/go/internal/servertiming"
 )
 
 // statusTracker records the final response status the handler committed.

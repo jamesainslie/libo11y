@@ -49,7 +49,7 @@ cat >"$tmp/waivers.json" <<'JSON'
   {
     "scenario": "react-rum-gateway",
     "reason": "Known transient prompt flakiness tracked for follow-up",
-    "issue": "https://github.com/jamesainslie/libo11y/issues/999",
+    "issue": "https://github.com/libo11y/libo11y/issues/999",
     "release": "0.2.0"
   }
 ]

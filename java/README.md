@@ -5,7 +5,7 @@ Java 21+ implementation of the libo11y telemetry contract ([docs/DESIGN.md](../d
 This README describes the code on `main`, which has changes that are not
 released yet. [CHANGELOG.md](CHANGELOG.md) lists them under `Unreleased`.
 The README for the latest release is at the
-[`java/v0.1.0` tag](https://github.com/jamesainslie/libo11y/blob/java/v0.1.0/java/README.md).
+[`java/v0.1.0` tag](https://github.com/libo11y/libo11y/blob/java/v0.1.0/java/README.md).
 
 ## Modules (`groupId: ing.o11y`)
 
@@ -78,7 +78,7 @@ with its POM, sources and javadoc in Maven repository layout. Download and
 unpack it next to your build:
 
 ```sh
-curl -fsSLO https://github.com/jamesainslie/libo11y/releases/download/java/v0.1.0/libo11y-java-v0.1.0-maven-repository.tar.gz
+curl -fsSLO https://github.com/libo11y/libo11y/releases/download/java/v0.1.0/libo11y-java-v0.1.0-maven-repository.tar.gz
 tar -xzf libo11y-java-v0.1.0-maven-repository.tar.gz
 ```
 

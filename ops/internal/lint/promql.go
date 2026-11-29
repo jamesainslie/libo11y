@@ -9,7 +9,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 
-	"github.com/jamesainslie/libo11y/ops/internal/catalog"
+	"github.com/libo11y/libo11y/ops/internal/catalog"
 )
 
 // scrapeLabels are added to every series by the scrape.

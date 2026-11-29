@@ -5,7 +5,7 @@ description: Contribute to the libo11y repository following its repository layou
 
 # Contributing to libo11y
 
-Router for agents working on the `jamesainslie/libo11y` repository itself. Covers public repository workflows only.
+Router for agents working on the `libo11y/libo11y` repository itself. Covers public repository workflows only.
 
 ## Route by task
 

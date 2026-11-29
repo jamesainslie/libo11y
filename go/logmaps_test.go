@@ -15,8 +15,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/internal/spectables"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/internal/spectables"
 )
 
 // flatJSON flattens a decoded JSON value to dotted keys. Array elements share

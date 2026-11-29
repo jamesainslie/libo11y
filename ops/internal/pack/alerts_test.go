@@ -13,8 +13,8 @@ import (
 	"github.com/prometheus/prometheus/model/rulefmt"
 	"github.com/prometheus/prometheus/promql/parser"
 
-	"github.com/jamesainslie/libo11y/ops/internal/rules"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/rules"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
 )
 
 // alertsOf returns every alerting rule of the files, in file and group
@@ -77,7 +77,7 @@ func TestRules(t *testing.T) {
 				t.Errorf("%s: annotation %s uses $value, so promtool cannot compare it exactly", r.Alert, k)
 			}
 		}
-		if want := "https://github.com/jamesainslie/libo11y/blob/ops/v0.1.0/ops/README.md#" + strings.ToLower(r.Alert); r.Annotations["runbook_url"] != want {
+		if want := "https://github.com/libo11y/libo11y/blob/ops/v0.1.0/ops/README.md#" + strings.ToLower(r.Alert); r.Annotations["runbook_url"] != want {
 			t.Errorf("%s: runbook_url %q, want %q", r.Alert, r.Annotations["runbook_url"], want)
 		}
 		uid, ok := strings.CutPrefix(r.Annotations["dashboard"], "/d/")

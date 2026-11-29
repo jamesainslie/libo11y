@@ -14,8 +14,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // disabledProbe is an SDK with every signal injected in code, plus what it

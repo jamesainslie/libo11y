@@ -467,10 +467,10 @@ func referenceForFamily(family string) string {
 }
 
 var (
-	goModReqRe   = regexp.MustCompile(`^\s*(?:require\s+)?(github\.com/jamesainslie/libo11y/go(?:/[a-z0-9]+)?)\s+(v[^\s]+)`)
+	goModReqRe   = regexp.MustCompile(`^\s*(?:require\s+)?(github\.com/libo11y/libo11y/go(?:/[a-z0-9]+)?)\s+(v[^\s]+)`)
 	cargoDepRe   = regexp.MustCompile(`^\s*(libo11y(?:-[a-z0-9]+)?)\s*=\s*(?:"([^"]+)"|\{[^}]*version\s*=\s*"([^"]+)")`)
 	pyDepRe      = regexp.MustCompile(`(?i)\blibo11y(?:\[[^\]]+\])?\s*(?:==|>=|~=|\^)?\s*([0-9]+\.[0-9]+\.[0-9]+)?`)
-	zigDepRe     = regexp.MustCompile(`github\.com/jamesainslie/libo11y#zig/(v[0-9]+\.[0-9]+\.[0-9]+)`)
+	zigDepRe     = regexp.MustCompile(`github\.com/libo11y/libo11y#zig/(v[0-9]+\.[0-9]+\.[0-9]+)`)
 	rubyDepRe    = regexp.MustCompile(`(?:gem|add_(?:runtime_)?dependency)\s+["']libo11y["'](?:\s*,\s*["']([^"']+)["'])?`)
 	gradleDepRe  = regexp.MustCompile(`["']ing\.o11y:(libo11y(?:-[a-z0-9-]+)?):([^"']+)["']`)
 	cmakeFindRe  = regexp.MustCompile(`(?i)find_package\(\s*libo11y(?:\s+([0-9]+\.[0-9]+\.[0-9]+))?`)
@@ -491,9 +491,9 @@ func scanGoMod(fullPath, rel string) []PackageUsage {
 			mod, ver := m[1], m[2]
 			fam := "go"
 			switch mod {
-			case "github.com/jamesainslie/libo11y/go/o11yrum":
+			case "github.com/libo11y/libo11y/go/o11yrum":
 				fam = "go/o11yrum"
-			case "github.com/jamesainslie/libo11y/go/o11ymcp":
+			case "github.com/libo11y/libo11y/go/o11ymcp":
 				fam = "go/o11ymcp"
 			}
 			out = append(out, PackageUsage{Family: fam, Package: mod, Version: ver, File: rel, Line: i + 1})
@@ -722,7 +722,7 @@ func scanSourceForSetup(fullPath, rel string) []SetupCall {
 	var re *regexp.Regexp
 	switch ext {
 	case ".go":
-		lang, marker, re = "go", "github.com/jamesainslie/libo11y/go", goSetupRe
+		lang, marker, re = "go", "github.com/libo11y/libo11y/go", goSetupRe
 	case ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs":
 		lang, marker, re = "typescript", "@libo11y/", tsSetupRe
 	case ".rs":

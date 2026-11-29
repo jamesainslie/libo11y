@@ -10,7 +10,7 @@ from __future__ import annotations
 import http.server
 import socket
 import threading
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -610,3 +610,252 @@ def test_httpx_sync_and_requests_base_exception_finalize_span_and_duration(
     assert span2.status.status_code == StatusCode.ERROR
     assert _attrs(span2)["error.type"] == "GeneratorExit"
     assert pt2["attributes"]["error.type"] == "GeneratorExit"
+
+
+def test_requests_cross_adapter_redirect_strips_trace_and_baggage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    import requests.adapters
+    from opentelemetry import baggage, context
+
+    seen_headers: list[tuple[str, dict[str, str]]] = []
+
+    def fake_send(
+        self: Any,
+        request: requests.PreparedRequest,
+        *args: Any,
+        **kwargs: Any,
+    ) -> requests.Response:
+        del self, args, kwargs
+        url = request.url or ""
+        seen_headers.append((url, {k.lower(): str(v) for k, v in request.headers.items()}))
+        resp = requests.Response()
+        resp.request = request
+        resp.url = url
+        if url.startswith("http://"):
+            resp.status_code = 302
+            resp.headers["Location"] = "https://other.example/final"
+            resp.raw = io.BytesIO(b"")
+        else:
+            resp.status_code = 200
+            resp.raw = io.BytesIO(b"done")
+        return resp
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    bag_ctx = baggage.set_baggage("tenant", "acme")
+    tok = context.attach(bag_ctx)
+    try:
+        with start_recorder() as rec:
+            sess = requests.Session()
+            # Two distinct instrumented adapters: http:// and https://
+            sess.mount("http://", o11y_requests.HTTPAdapter(telemetry=rec.telemetry))
+            sess.mount("https://", o11y_requests.HTTPAdapter(telemetry=rec.telemetry))
+            try:
+                resp = sess.get("http://origin.example/start")
+                assert resp.status_code == 200
+                assert resp.content == b"done"
+            finally:
+                sess.close()
+            assert len(_client_spans(rec)) == 2
+        assert len(seen_headers) == 2
+        assert "traceparent" in seen_headers[0][1]
+        assert "baggage" in seen_headers[0][1]
+        assert "traceparent" not in seen_headers[1][1]
+        assert "baggage" not in seen_headers[1][1]
+    finally:
+        context.detach(tok)
+
+
+async def test_httpx_and_requests_throwing_baggage_predicate_do_not_break_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    import requests.adapters
+    from opentelemetry import baggage, context
+
+    def boom_allow(_key: str) -> bool:
+        raise RuntimeError("predicate exploded")
+
+    bag_ctx = baggage.set_baggage("tenant", "acme")
+    tok = context.attach(bag_ctx)
+    try:
+        seen = _Seen()
+        with start_recorder(baggage_egress_allow=boom_allow) as rec:
+            with _sync_client(rec, seen) as client:
+                r = client.get("http://api.local/sync")
+                assert r.status_code == 200
+            async with _async_client(rec, seen) as aclient:
+                ar = await aclient.get("http://api.local/async")
+                assert ar.status_code == 200
+
+            def fake_send(
+                self: Any,
+                request: requests.PreparedRequest,
+                *args: Any,
+                **kwargs: Any,
+            ) -> requests.Response:
+                del self, args, kwargs
+                resp = requests.Response()
+                resp.request = request
+                resp.url = request.url or ""
+                resp.status_code = 200
+                resp.raw = io.BytesIO(b"ok")
+                return resp
+
+            monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+            sess = requests.Session()
+            sess.mount("http://", o11y_requests.HTTPAdapter(telemetry=rec.telemetry))
+            try:
+                rr = sess.get("http://api.local/req")
+                assert rr.status_code == 200
+            finally:
+                sess.close()
+
+            assert len(_client_spans(rec)) == 3
+    finally:
+        context.detach(tok)
+
+
+def test_httpx_sync_span_stays_open_through_body_and_records_read_error() -> None:
+    class _OkSyncStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"hel"
+            yield b"lo"
+
+    class _FailingSyncStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"chunk1"
+            raise httpx.ReadError("connection reset mid-body")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fail":
+            return httpx.Response(200, stream=_FailingSyncStream())
+        return httpx.Response(200, stream=_OkSyncStream())
+
+    with start_recorder() as rec:
+        transport = o11y_httpx.SyncTransport(httpx.MockTransport(handler), telemetry=rec.telemetry)
+        with httpx.Client(transport=transport) as client:
+            with client.stream("GET", "http://api.local/ok") as resp:
+                # Span stays open while response body has not been consumed or closed.
+                assert _client_spans(rec) == []
+                assert resp.read() == b"hello"
+            assert len(_client_spans(rec)) == 1
+
+            with pytest.raises(httpx.ReadError):
+                client.get("http://api.local/fail")
+
+        spans = _client_spans(rec)
+        assert len(spans) == 2
+        failed_span = spans[1]
+        assert _attrs(failed_span)["http.response.status_code"] == 200
+        assert failed_span.status.status_code == StatusCode.ERROR
+        assert failed_span.status.description is None
+        assert _attrs(failed_span)["error.type"] == "httpx.ReadError"
+        assert _exception_events(failed_span) == ["exception"]
+        pts = rec.metric_points("http.client.request.duration")
+        assert sum(pt["count"] for pt in pts) == 2
+
+
+async def test_httpx_async_span_stays_open_through_body_and_records_read_error() -> None:
+    class _OkAsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"hel"
+            yield b"lo"
+
+    class _FailingAsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"chunk1"
+            raise httpx.ReadError("async connection reset")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fail":
+            return httpx.Response(200, stream=_FailingAsyncStream())
+        return httpx.Response(200, stream=_OkAsyncStream())
+
+    with start_recorder() as rec:
+        transport = o11y_httpx.AsyncTransport(httpx.MockTransport(handler), telemetry=rec.telemetry)
+        async with httpx.AsyncClient(transport=transport) as client:
+            async with client.stream("GET", "http://api.local/ok") as resp:
+                assert _client_spans(rec) == []
+                assert await resp.aread() == b"hello"
+            assert len(_client_spans(rec)) == 1
+
+            with pytest.raises(httpx.ReadError):
+                await client.get("http://api.local/fail")
+
+        spans = _client_spans(rec)
+        assert len(spans) == 2
+        failed_span = spans[1]
+        assert _attrs(failed_span)["http.response.status_code"] == 200
+        assert failed_span.status.status_code == StatusCode.ERROR
+        assert _attrs(failed_span)["error.type"] == "httpx.ReadError"
+        assert _exception_events(failed_span) == ["exception"]
+
+
+def test_requests_span_stays_open_through_body_and_records_read_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests.adapters
+
+    class _FailingRaw:
+        version = 11
+
+        def __init__(self, fail: bool) -> None:
+            self._fail = fail
+            self.closed = False
+
+        def stream(
+            self, amt: int | None = 65536, decode_content: bool | None = None
+        ) -> Iterator[bytes]:
+            del amt, decode_content
+            yield b"part1"
+            if self._fail:
+                raise OSError("mid-stream socket drop")
+
+        def close(self) -> None:
+            self.closed = True
+
+        def release_conn(self) -> None:
+            self.closed = True
+
+    def fake_send(
+        self: Any,
+        request: requests.PreparedRequest,
+        *args: Any,
+        **kwargs: Any,
+    ) -> requests.Response:
+        del self, args, kwargs
+        resp = requests.Response()
+        resp.request = request
+        resp.url = request.url or ""
+        resp.status_code = 200
+        resp.raw = _FailingRaw(fail=(request.url or "").endswith("/fail"))
+        return resp
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    with start_recorder() as rec:
+        sess = requests.Session()
+        sess.mount("http://", o11y_requests.HTTPAdapter(telemetry=rec.telemetry))
+        try:
+            with sess.get("http://api.local/ok", stream=True) as resp:
+                assert _client_spans(rec) == []
+                assert b"".join(resp.iter_content(chunk_size=16)) == b"part1"
+            assert len(_client_spans(rec)) == 1
+
+            with pytest.raises(OSError, match="mid-stream socket drop"):
+                sess.get("http://api.local/fail")
+        finally:
+            sess.close()
+
+        spans = _client_spans(rec)
+        assert len(spans) == 2
+        failed_span = spans[1]
+        assert _attrs(failed_span)["http.response.status_code"] == 200
+        assert failed_span.status.status_code == StatusCode.ERROR
+        assert _attrs(failed_span)["error.type"] == "OSError"
+        assert _exception_events(failed_span) == ["exception"]
+        pts = rec.metric_points("http.client.request.duration")
+        assert sum(pt["count"] for pt in pts) == 2

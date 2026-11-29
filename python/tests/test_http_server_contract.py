@@ -1082,3 +1082,167 @@ def test_wsgi_base_exception_ends_span_without_leaking_record_context() -> None:
     assert span.status.status_code == StatusCode.ERROR
     assert _attrs(span)["error.type"] == "GeneratorExit"
     _assert_no_current_span()
+
+
+async def test_asgi_and_wsgi_do_not_record_url_query() -> None:
+    secret_query = "token=s3cr3t&email=alice@example.com"
+    with start_recorder() as rec:
+        asgi_mw = o11y_asgi.ASGIMiddleware(
+            _asgi_app(), telemetry=rec.telemetry, canonical_line=True
+        )
+        await _asgi_get(asgi_mw, f"/items?{secret_query}")
+        [asgi_span] = _server_spans(rec)
+        [asgi_summary] = _summaries(rec)
+        for pt in rec.metric_points("http.server.request.duration"):
+            assert "url.query" not in pt["attributes"]
+            assert "s3cr3t" not in str(pt["attributes"])
+        assert "url.query" not in _attrs(asgi_span)
+        assert "s3cr3t" not in str(_attrs(asgi_span))
+        assert "url.query" not in asgi_summary
+        assert "s3cr3t" not in str(asgi_summary)
+
+    with start_recorder() as rec:
+        wsgi_mw = o11y_wsgi.WSGIMiddleware(
+            _wsgi_app([b"ok"]), telemetry=rec.telemetry, canonical_line=True
+        )
+        list(wsgi_mw(_environ("/items", QUERY_STRING=secret_query), _StartResponse()))
+        [wsgi_span] = rec.spans()
+        [wsgi_summary] = _summaries(rec)
+        for pt in rec.metric_points("http.server.request.duration"):
+            assert "url.query" not in pt["attributes"]
+            assert "s3cr3t" not in str(pt["attributes"])
+        assert "url.query" not in _attrs(wsgi_span)
+        assert "s3cr3t" not in str(_attrs(wsgi_span))
+        assert "url.query" not in wsgi_summary
+        assert "s3cr3t" not in str(wsgi_summary)
+
+
+async def test_asgi_and_wsgi_server_address_prefers_host_header() -> None:
+    async def noop_receive() -> o11y_asgi.ASGIMessage:
+        return {"type": "http.request", "body": b""}
+
+    async def noop_send(_msg: o11y_asgi.ASGIMessage) -> None:
+        return None
+
+    with start_recorder() as rec:
+        mw = o11y_asgi.ASGIMiddleware(_asgi_app(), telemetry=rec.telemetry)
+        # Host header with explicit port beats listening socket ("127.0.0.1", 8000).
+        await mw(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/a",
+                "scheme": "https",
+                "server": ("127.0.0.1", 8000),
+                "headers": [(b"host", b"api.example.com:8443")],
+            },
+            noop_receive,
+            noop_send,
+        )
+        # Host header without port must not leak the backend socket port.
+        await mw(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/b",
+                "scheme": "https",
+                "server": ("127.0.0.1", 8000),
+                "headers": [(b"host", b"api.example.com")],
+            },
+            noop_receive,
+            noop_send,
+        )
+        # HTTP/2 :authority with IPv6 literal and port.
+        await mw(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/c",
+                "scheme": "http",
+                "server": ("127.0.0.1", 8000),
+                "headers": [(b":authority", b"[::1]:9090")],
+            },
+            noop_receive,
+            noop_send,
+        )
+        # Missing Host falls back to scope["server"].
+        await mw(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/d",
+                "scheme": "http",
+                "server": ("10.0.0.2", 8081),
+                "headers": [],
+            },
+            noop_receive,
+            noop_send,
+        )
+        spans = [_attrs(s) for s in _server_spans(rec)]
+    assert (spans[0]["server.address"], spans[0]["server.port"]) == ("api.example.com", 8443)
+    assert spans[1]["server.address"] == "api.example.com"
+    assert "server.port" not in spans[1]
+    assert (spans[2]["server.address"], spans[2]["server.port"]) == ("::1", 9090)
+    assert (spans[3]["server.address"], spans[3]["server.port"]) == ("10.0.0.2", 8081)
+
+    with start_recorder() as rec:
+        wsgi_mw = o11y_wsgi.WSGIMiddleware(_wsgi_app([b"ok"]), telemetry=rec.telemetry)
+        list(
+            wsgi_mw(
+                _environ(
+                    "/a",
+                    HTTP_HOST="public.example.com:8443",
+                    SERVER_NAME="127.0.0.1",
+                    SERVER_PORT="8000",
+                ),
+                _StartResponse(),
+            )
+        )
+        list(
+            wsgi_mw(
+                _environ(
+                    "/b",
+                    HTTP_HOST="public.example.com",
+                    SERVER_NAME="127.0.0.1",
+                    SERVER_PORT="8000",
+                ),
+                _StartResponse(),
+            )
+        )
+        list(
+            wsgi_mw(
+                _environ("/c", SERVER_NAME="10.0.0.3", SERVER_PORT="8082"),
+                _StartResponse(),
+            )
+        )
+        wspans = [_attrs(s) for s in rec.spans()]
+    assert (wspans[0]["server.address"], wspans[0]["server.port"]) == ("public.example.com", 8443)
+    assert wspans[1]["server.address"] == "public.example.com"
+    assert "server.port" not in wspans[1]
+    assert (wspans[2]["server.address"], wspans[2]["server.port"]) == ("10.0.0.3", 8082)
+
+
+def test_wsgi_decodes_latin1_path_info_for_ignore_paths_and_url_path() -> None:
+    latin1_cafe = "/café".encode().decode("latin-1")
+    seen_path_info: list[str] = []
+
+    def app(environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
+        seen_path_info.append(str(environ["PATH_INFO"]))
+        start_response("200 OK", [])
+        return [b"ok"]
+
+    with start_recorder() as rec:
+        ignored_mw = o11y_wsgi.WSGIMiddleware(app, telemetry=rec.telemetry, ignore_paths=["/café"])
+        env1 = _environ(latin1_cafe)
+        list(ignored_mw(env1, _StartResponse()))
+        assert rec.spans() == []
+        assert env1["PATH_INFO"] == latin1_cafe
+        assert seen_path_info[-1] == latin1_cafe
+
+        recorded_mw = o11y_wsgi.WSGIMiddleware(app, telemetry=rec.telemetry)
+        env2 = _environ(latin1_cafe)
+        list(recorded_mw(env2, _StartResponse()))
+        [span] = rec.spans()
+        assert _attrs(span)["url.path"] == "/café"
+        assert env2["PATH_INFO"] == latin1_cafe
+        assert seen_path_info[-1] == latin1_cafe

@@ -8,7 +8,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/jamesainslie/libo11y/go/internal/specrules"
+	"github.com/libo11y/libo11y/go/internal/specrules"
 )
 
 // The policy suite below is the normative validation for the libo11y

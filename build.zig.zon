@@ -2,7 +2,7 @@
 // repositories, so this manifest makes the repository itself a package
 // that consumers fetch with
 //
-//   zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/vX.Y.Z
+//   zig fetch --save git+https://github.com/libo11y/libo11y#zig/vX.Y.Z
 //
 // It shares the name `libo11y` with zig/build.zig.zon, so the key in a
 // consumer's dependencies is `libo11y`. Its version moves with that

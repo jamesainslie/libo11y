@@ -22,7 +22,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
-repository = "https://github.com/jamesainslie/libo11y"
+repository = "https://github.com/libo11y/libo11y"
 homepage = "https://o11y.ing"
 
 # Every dependency is a version published on or before the date the port's

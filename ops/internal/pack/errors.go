@@ -1,6 +1,6 @@
 package pack
 
-import "github.com/jamesainslie/libo11y/ops/internal/dash"
+import "github.com/libo11y/libo11y/ops/internal/dash"
 
 // keptOnly is the caveat every Loki panel of the errors dashboard carries.
 const keptOnly = " Error and frustration events reach Loki only for kept sessions, while the Prometheus panels count every consented session."

@@ -4,7 +4,7 @@ resource_logs {
     attributes { key: "service.name" value { string_value: "checkout" } }
   }
   scope_logs {
-    scope { name: "github.com/jamesainslie/libo11y/zig" }
+    scope { name: "github.com/libo11y/libo11y/zig" }
     log_records {
       time_unix_nano: 1764000000000000000
       observed_time_unix_nano: 1764000000000000010

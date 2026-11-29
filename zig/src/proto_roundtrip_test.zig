@@ -47,7 +47,7 @@ fn resource(arena: Allocator) !resource_v1.Resource {
 
 fn scope(arena: Allocator) !common.InstrumentationScope {
     return .{
-        .name = "github.com/jamesainslie/libo11y/zig",
+        .name = "github.com/libo11y/libo11y/zig",
         .version = "0.0.0",
         .attributes = try list(common.KeyValue, arena, &.{
             kv("o11y.scope.kind", .{ .string_value = "core" }),

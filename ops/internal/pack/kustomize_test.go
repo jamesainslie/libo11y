@@ -8,8 +8,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/jamesainslie/libo11y/ops/internal/rules"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/rules"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
 )
 
 func artifacts(t *testing.T) map[string][]byte {

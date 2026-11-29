@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/ops/internal/pack"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
-	"github.com/jamesainslie/libo11y/ops/internal/version"
+	"github.com/libo11y/libo11y/ops/internal/pack"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/version"
 )
 
 // TestGeneratedUpToDate fails when the committed dashboards, rules or

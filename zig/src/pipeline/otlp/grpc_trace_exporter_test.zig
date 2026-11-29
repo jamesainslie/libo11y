@@ -54,7 +54,7 @@ const Pipeline = struct {
     }
 
     fn emit(p: *Pipeline) void {
-        const t = p.provider.tracer(.{ .name = "github.com/jamesainslie/libo11y/zig", .version = "0.0.0" });
+        const t = p.provider.tracer(.{ .name = "github.com/libo11y/libo11y/zig", .version = "0.0.0" });
         var server = t.start(.background, "GET /orders/{id}", .{ .kind = .server, .attributes = &.{kv("http.response.status_code", 200)} });
         var child = t.start(Context.background.withSpan(&server), "SELECT orders", .{ .kind = .client });
         child.addEvent("db.query", .{ .attributes = &.{kv("rows", 3)} });
@@ -72,7 +72,7 @@ fn expectEmitted(request: collector_trace.ExportTraceServiceRequest) !void {
     try testing.expectEqualStrings("service.name", res[0].key);
     try testing.expectEqualStrings("checkout", res[0].value.?.value.?.string_value);
     const ss = rs.scope_spans.items[0];
-    try testing.expectEqualStrings("github.com/jamesainslie/libo11y/zig", ss.scope.?.name);
+    try testing.expectEqualStrings("github.com/libo11y/libo11y/zig", ss.scope.?.name);
     try testing.expectEqual(@as(usize, 2), ss.spans.items.len);
     const child = ss.spans.items[0];
     const server = ss.spans.items[1];

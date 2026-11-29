@@ -22,6 +22,7 @@ from libo11y._internal.http_common import (
     is_path_ignored,
     safe_format_span_name,
     set_current_route,
+    split_host_port,
 )
 from libo11y.record import Record, start_record
 
@@ -105,19 +106,39 @@ def _parse_status_code(status: str) -> int | None:
         return None
 
 
+def _decode_wsgi_path(raw_path: str) -> str:
+    """Decode a PEP 3333 Latin-1 PATH_INFO string to Unicode without mutating environ."""
+    try:
+        raw_bytes = raw_path.encode("latin-1")
+    except UnicodeEncodeError:
+        return raw_path
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_path
+
+
 def _request_attributes(
     environ: WSGIEnvironment, path: str, headers: dict[str, str]
 ) -> dict[str, AttributeValue]:
     attrs: dict[str, AttributeValue] = {"url.path": path}
-    query: object = environ.get("QUERY_STRING")
-    if isinstance(query, str) and query:
-        attrs["url.query"] = query
-    server_name: object = environ.get("SERVER_NAME")
-    if isinstance(server_name, str) and server_name:
-        attrs["server.address"] = server_name
-    server_port: object = environ.get("SERVER_PORT")
-    if isinstance(server_port, str) and server_port.isdigit():
-        attrs["server.port"] = int(server_port)
+    http_host: object = environ.get("HTTP_HOST")
+    addr, port = (
+        split_host_port(http_host) if isinstance(http_host, str) and http_host else (None, None)
+    )
+    if addr is not None:
+        attrs["server.address"] = addr
+        if port is not None:
+            attrs["server.port"] = port
+    else:
+        server_name: object = environ.get("SERVER_NAME")
+        if isinstance(server_name, str) and server_name:
+            attrs["server.address"] = server_name
+        server_port: object = environ.get("SERVER_PORT")
+        if isinstance(server_port, str) and server_port.isascii() and server_port.isdigit():
+            parsed_port = int(server_port)
+            if parsed_port > 0:
+                attrs["server.port"] = parsed_port
     remote_addr: object = environ.get("REMOTE_ADDR")
     if isinstance(remote_addr, str) and remote_addr:
         attrs["client.address"] = remote_addr
@@ -295,7 +316,7 @@ class WSGIMiddleware:
 
     def __call__(self, environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
         raw_path: object = environ.get("PATH_INFO")
-        path = raw_path if isinstance(raw_path, str) else ""
+        path = _decode_wsgi_path(raw_path) if isinstance(raw_path, str) else ""
         if is_path_ignored(path, self._ignore_patterns) or (
             self._filter is not None and not self._filter(environ)
         ):

@@ -8,11 +8,11 @@ SDK 3.x. It has no runtime dependencies beyond OpenTelemetry and
 
 Core does not detect resources, build exporters or carry async context by
 itself. A runtime package supplies those as a `Platform`. On Bun and Node
-that package is [`@libo11y/server`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/server), which exports `setup` and
+that package is [`@libo11y/server`](https://github.com/libo11y/libo11y/tree/main/ts/packages/server), which exports `setup` and
 `createTelemetry` with its platform already bound. In a browser it is
-[`@libo11y/web`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/web),
+[`@libo11y/web`](https://github.com/libo11y/libo11y/tree/main/ts/packages/web),
 and in a Manifest V3 extension
-[`@libo11y/webext`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/webext).
+[`@libo11y/webext`](https://github.com/libo11y/libo11y/tree/main/ts/packages/webext).
 
 ```sh
 npm install @libo11y/server @libo11y/core '@opentelemetry/api@>=1.10.0 <1.11.0'
@@ -442,6 +442,6 @@ reports its own failures through it, so they are written for a
 
 ## Parity
 
-[docs/PARITY.md](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md)
+[docs/PARITY.md](https://github.com/libo11y/libo11y/blob/main/docs/PARITY.md)
 lists where the TypeScript packages match Go and where they differ, with
 the reasons.

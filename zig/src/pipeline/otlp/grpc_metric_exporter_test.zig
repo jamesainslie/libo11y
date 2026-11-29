@@ -81,7 +81,7 @@ const Pipeline = struct {
     }
 
     fn emit(p: *Pipeline) void {
-        const m = p.provider.meter(.{ .name = "github.com/jamesainslie/libo11y/zig", .version = "0.0.0" });
+        const m = p.provider.meter(.{ .name = "github.com/libo11y/libo11y/zig", .version = "0.0.0" });
         const ctx = Context.background.withSpanContext(sampled_sc);
         m.counter(i64, "http.server.requests", .{ .unit = "{request}", .description = "Requests." })
             .add(ctx, 3, &.{kv("http.route", "/orders")});
@@ -115,7 +115,7 @@ fn expectEmitted(request: collector_metrics.ExportMetricsServiceRequest, want_de
     try testing.expectEqualStrings("checkout", res[0].value.?.value.?.string_value);
 
     const sm = rm.scope_metrics.items[0];
-    try testing.expectEqualStrings("github.com/jamesainslie/libo11y/zig", sm.scope.?.name);
+    try testing.expectEqualStrings("github.com/libo11y/libo11y/zig", sm.scope.?.name);
     try testing.expectEqual(@as(usize, 5), sm.metrics.items.len);
 
     const expected_temp: metrics_v1.AggregationTemporality = if (want_delta)

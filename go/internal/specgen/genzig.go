@@ -10,7 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/jamesainslie/libo11y/go/internal/appregistry"
+	"github.com/libo11y/libo11y/go/internal/appregistry"
 )
 
 // Where the Zig artifacts land, inside the o11y module. The hand-written

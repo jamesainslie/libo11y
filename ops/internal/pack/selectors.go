@@ -1,8 +1,8 @@
 package pack
 
 import (
-	"github.com/jamesainslie/libo11y/ops/internal/dash"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/dash"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
 )
 
 // Prometheus label matchers built from dashboard variables. Required

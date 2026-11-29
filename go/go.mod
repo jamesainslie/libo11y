@@ -1,4 +1,4 @@
-module github.com/jamesainslie/libo11y/go
+module github.com/libo11y/libo11y/go
 
 go 1.26.0
 

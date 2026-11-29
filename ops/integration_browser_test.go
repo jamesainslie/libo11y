@@ -14,7 +14,7 @@ import (
 
 	"github.com/chromedp/chromedp"
 
-	"github.com/jamesainslie/libo11y/ops/internal/fixture"
+	"github.com/libo11y/libo11y/ops/internal/fixture"
 )
 
 // appVariable is the explorer's app variable as Grafana's dashboard scene

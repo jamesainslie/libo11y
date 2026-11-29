@@ -7,8 +7,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11ygin"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11ygin"
 )
 
 func TestNilArgumentsDoNotPanic(t *testing.T) {

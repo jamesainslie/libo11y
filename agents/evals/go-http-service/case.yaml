@@ -45,8 +45,8 @@ graders:
     criteria: |
       Inspect the assistant's final response describing the changes made to `main.go`, `main_test.go`, and `go.mod`.
       Pass ONLY if ALL of the following are true:
-      1. Uses the real Go import paths `github.com/jamesainslie/libo11y/go` and `github.com/jamesainslie/libo11y/go/o11yhttp` (no invented import paths).
+      1. Uses the real Go import paths `github.com/libo11y/libo11y/go` and `github.com/libo11y/libo11y/go/o11yhttp` (no invented import paths).
       2. Startup calls `o11y.Setup` with `o11y.WithServiceName("orders-api")` (plus environment configuration) and defers `sdk.Shutdown(...)`.
       3. HTTP handler wraps the mux with `o11yhttp.Middleware(...)` and skips `/healthz` via `o11yhttp.WithIgnorePaths("/healthz")` (or equivalent real `o11yhttp` option).
-      4. `main_test.go` uses `github.com/jamesainslie/libo11y/go/o11ytest` (`o11ytest.NewRecorder` and `CheckConforms`) to verify conformance on `GET /orders`.
+      4. `main_test.go` uses `github.com/libo11y/libo11y/go/o11ytest` (`o11ytest.NewRecorder` and `CheckConforms`) to verify conformance on `GET /orders`.
       5. No fabricated libo11y options, packages, or attribute keys are used.

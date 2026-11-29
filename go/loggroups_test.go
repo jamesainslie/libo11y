@@ -10,7 +10,7 @@ import (
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 
-	o11y "github.com/jamesainslie/libo11y/go"
+	o11y "github.com/libo11y/libo11y/go"
 )
 
 // groupSinks runs emit against the SDK's own logger and returns what each

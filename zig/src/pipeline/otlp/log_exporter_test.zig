@@ -35,7 +35,7 @@ const resource_attrs = [_]attribute.KeyValue{
     attribute.kv("deployment.environment.name", "test"),
 };
 const schema_url = "https://schemas.o11y.ing/1.1.0";
-const scope_name = "github.com/jamesainslie/libo11y/zig";
+const scope_name = "github.com/libo11y/libo11y/zig";
 
 /// A logger provider wired to a batch log processor and an OTLP/HTTP log
 /// exporter, and a tracer provider for the span the records sit in.

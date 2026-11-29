@@ -14,7 +14,7 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/internal/fanout"
+	"github.com/libo11y/libo11y/go/internal/fanout"
 )
 
 func parseJSONLines(t *testing.T, buf *bytes.Buffer) []map[string]any {

@@ -5,7 +5,7 @@ Requires Zig `0.17.1`. Pure Zig OpenTelemetry pipeline exporting traces, metrics
 ## Install
 
 ```sh
-zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/v0.1.0
+zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0
 ```
 
 Wire modules in `build.zig`: core `o11y`, `o11ytest`, `o11yhttp`, and lazy optional integrations `o11yhttpz` (`.httpz = true`), `o11ypg` (`.pg = true`), and `o11ysqlite` (`.sqlite = true`). Call `libo11y_build.addBuildInfo(b, exe, .{ .service_version = "1.0.0" })` to embed git build metadata.

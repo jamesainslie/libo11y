@@ -14,7 +14,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/o11yhttp"
+	"github.com/libo11y/libo11y/go/o11yhttp"
 )
 
 // modes are the middleware configurations whose request handling must agree.

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 func attrKeys(attrs []slog.Attr) []string {

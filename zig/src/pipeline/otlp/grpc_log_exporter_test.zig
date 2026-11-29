@@ -33,7 +33,7 @@ const resource_attrs = [_]attribute.KeyValue{
     attribute.kv("deployment.environment.name", "test"),
 };
 const schema_url = "https://schemas.o11y.ing/1.1.0";
-const scope_name = "github.com/jamesainslie/libo11y/zig";
+const scope_name = "github.com/libo11y/libo11y/zig";
 
 const Pipeline = struct {
     exporter: *GrpcLogExporter,

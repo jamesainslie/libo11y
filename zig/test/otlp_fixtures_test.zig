@@ -42,7 +42,7 @@ test "a protoc-encoded ExportTraceServiceRequest decodes" {
 
     const ss = rs.scope_spans.items[0];
     try testing.expectEqualStrings(schema_url, ss.schema_url);
-    try testing.expectEqualStrings("github.com/jamesainslie/libo11y/zig", ss.scope.?.name);
+    try testing.expectEqualStrings("github.com/libo11y/libo11y/zig", ss.scope.?.name);
     try testing.expectEqualStrings("0.0.0", ss.scope.?.version);
 
     try testing.expectEqual(1, ss.spans.items.len);

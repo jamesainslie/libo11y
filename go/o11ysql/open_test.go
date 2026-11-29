@@ -8,8 +8,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
-	"github.com/jamesainslie/libo11y/go/o11ysql"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11ysql"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 func TestOpenWrapsARegisteredDriver(t *testing.T) {

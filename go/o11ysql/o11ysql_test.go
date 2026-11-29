@@ -18,8 +18,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/o11ysql"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11ysql"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 // openFake opens a database over connector, instrumented against rec as

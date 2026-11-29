@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/ops/internal/pack"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/pack"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
 )
 
 // fakeBuild stands in for the pack while it has no artifacts of its own.

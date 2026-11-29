@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/jamesainslie/libo11y/ops/internal/dash"
+	"github.com/libo11y/libo11y/ops/internal/dash"
 )
 
 var (

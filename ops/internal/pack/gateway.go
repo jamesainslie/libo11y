@@ -1,8 +1,8 @@
 package pack
 
 import (
-	"github.com/jamesainslie/libo11y/ops/internal/dash"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/dash"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
 )
 
 // gatewayUID is the gateway dashboard's UID. The overview links to it,

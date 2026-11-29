@@ -18,11 +18,11 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/o11ysql/internal/sqltext"
+	"github.com/libo11y/libo11y/go/o11ysql/internal/sqltext"
 )
 
 // scopeName identifies the telemetry this package emits.
-const scopeName = "github.com/jamesainslie/libo11y/go/o11ysql"
+const scopeName = "github.com/libo11y/libo11y/go/o11ysql"
 
 // durationBuckets are the boundaries the semantic conventions advise for
 // db.client.operation.duration, in seconds.

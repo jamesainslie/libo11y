@@ -20,10 +20,10 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11yconnect"
-	"github.com/jamesainslie/libo11y/go/o11yhttp"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11yconnect"
+	"github.com/libo11y/libo11y/go/o11yhttp"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 const (

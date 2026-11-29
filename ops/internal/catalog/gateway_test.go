@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jamesainslie/libo11y/ops/internal/fixture"
-	"github.com/jamesainslie/libo11y/ops/internal/gatewaybin"
+	"github.com/libo11y/libo11y/ops/internal/fixture"
+	"github.com/libo11y/libo11y/ops/internal/gatewaybin"
 )
 
 var update = flag.Bool("update", false, "rewrite testdata/exported.txt from the running gateway")

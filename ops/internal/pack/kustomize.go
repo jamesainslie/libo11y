@@ -3,7 +3,7 @@ package pack
 import (
 	"bytes"
 
-	"github.com/jamesainslie/libo11y/ops/internal/dash"
+	"github.com/libo11y/libo11y/ops/internal/dash"
 )
 
 // prometheusRulePath is the PrometheusRule the kustomization deploys.

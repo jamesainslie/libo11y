@@ -120,6 +120,6 @@ exported for tests that decode bodies themselves.
 
 ## Parity
 
-[docs/PARITY.md](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md)
+[docs/PARITY.md](https://github.com/libo11y/libo11y/blob/main/docs/PARITY.md)
 lists where the TypeScript packages match Go and where they differ, with
 the reasons.

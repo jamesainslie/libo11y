@@ -8,9 +8,9 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/o11yconnect"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/o11yconnect"
+	"github.com/libo11y/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // summaries returns the o11y.request.summary records captured so far.

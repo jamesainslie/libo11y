@@ -8,7 +8,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 
-	"github.com/jamesainslie/libo11y/go/internal/spectables"
+	"github.com/libo11y/libo11y/go/internal/spectables"
 )
 
 // The SDK skips its lock around reservoirs that carry its concurrency

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/o11ysql/internal/sqltext"
+	"github.com/libo11y/libo11y/go/o11ysql/internal/sqltext"
 )
 
 func TestSanitize(t *testing.T) {

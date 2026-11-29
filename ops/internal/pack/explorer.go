@@ -1,6 +1,6 @@
 package pack
 
-import "github.com/jamesainslie/libo11y/ops/internal/dash"
+import "github.com/libo11y/libo11y/ops/internal/dash"
 
 const explorerHelp = `**How to use.** Paste a ` + "`session.id`" + ` into the session.id box, or open a session from the errors and frustration dashboard. Then pick a view from "Views in this session" to fill o11y.rum.view.id. Every RUM span and event carries ` + "`session.id`" + `, and views and their events carry ` + "`o11y.rum.view.id`" + ` (RUM.md). Loki keeps both as structured metadata, never as stream labels, and Tempo keeps them as span attributes.`
 

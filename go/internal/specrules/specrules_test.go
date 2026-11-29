@@ -3,7 +3,7 @@ package specrules_test
 import (
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/internal/specrules"
+	"github.com/libo11y/libo11y/go/internal/specrules"
 )
 
 func TestValidName(t *testing.T) {

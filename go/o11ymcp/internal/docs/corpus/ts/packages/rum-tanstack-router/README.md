@@ -1,7 +1,7 @@
 # @libo11y/rum-tanstack-router
 
 TanStack Router adapter for
-[`@libo11y/rum`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/rum).
+[`@libo11y/rum`](https://github.com/libo11y/libo11y/tree/main/ts/packages/rum).
 It names RUM views by route template, such as `/documents/$docId`, never by
 the URL, and times each soft navigation from its start until the first
 paint after the new route rendered.
@@ -21,7 +21,7 @@ Its tests run against `@tanstack/router-core` 1.171 and
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
 the same version, and is published on npm at `0.4.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 

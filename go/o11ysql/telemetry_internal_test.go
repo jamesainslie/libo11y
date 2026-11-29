@@ -4,7 +4,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/jamesainslie/libo11y/go/o11ysql/internal/sqltext"
+	"github.com/libo11y/libo11y/go/o11ysql/internal/sqltext"
 )
 
 func TestDialectForSystem(t *testing.T) {

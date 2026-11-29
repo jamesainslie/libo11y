@@ -177,7 +177,7 @@ vuln:
 # The version release-check validates. It matches the version the
 # submodules require, and a release commit moves both (see
 # scripts/release-check.sh). CI uses this default.
-RELEASE_VERSION ?= v0.4.0
+RELEASE_VERSION ?= v0.5.0
 
 # The version every @libo11y/* package carries, which ts-release-check.sh
 # validates. Like RELEASE_VERSION, it moves only in a release commit,

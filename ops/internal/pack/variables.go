@@ -1,6 +1,6 @@
 package pack
 
-import "github.com/jamesainslie/libo11y/ops/internal/dash"
+import "github.com/libo11y/libo11y/ops/internal/dash"
 
 // The datasource variables. Panels select datasources only through these,
 // so no operator's datasource UID is written into a dashboard.

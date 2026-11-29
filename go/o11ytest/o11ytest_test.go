@@ -5,8 +5,8 @@ import (
 	"slices"
 	"testing"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 func TestRecorderCapturesAllThreeSignals(t *testing.T) {

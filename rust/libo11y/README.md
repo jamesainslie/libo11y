@@ -1,7 +1,7 @@
 # libo11y
 
 Opinionated OpenTelemetry setup for Rust services, following the
-[libo11y specification](https://github.com/jamesainslie/libo11y/blob/main/docs/SPEC.md):
+[libo11y specification](https://github.com/libo11y/libo11y/blob/main/docs/SPEC.md):
 one builder resolves the service identity and the telemetry resource,
 classifies attributes with the specification's sensitivity policy, builds
 the W3C propagator, selects each signal's exporter from the standard

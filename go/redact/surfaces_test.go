@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/redact"
+	"github.com/libo11y/libo11y/go/redact"
 )
 
 // surfaceAccount carries every protection, with raw values distinctive enough

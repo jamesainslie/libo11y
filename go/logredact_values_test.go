@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	o11y "github.com/jamesainslie/libo11y/go"
+	o11y "github.com/libo11y/libo11y/go"
 )
 
 type sliceHolder struct{ Values []string }

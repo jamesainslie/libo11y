@@ -1,7 +1,7 @@
 # @libo11y/webext
 
 The libo11y Manifest V3 extension platform for TypeScript. It builds on
-[`@libo11y/web`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/web).
+[`@libo11y/web`](https://github.com/libo11y/libo11y/tree/main/ts/packages/web).
 `setupWorker()` runs in the extension's service worker. The browser can
 stop the worker at any time, so the worker stores every batch in IndexedDB
 before it sends it, and it drains the queue on every wake.
@@ -88,7 +88,7 @@ the message that woke the worker reaches it. Batches that arrive before the
 telemetry is ready are answered once it is.
 
 `setupWorker` takes core's `TelemetryOptions` and the
-[`@libo11y/web` export options](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/web#endpoints-and-cors):
+[`@libo11y/web` export options](https://github.com/libo11y/libo11y/tree/main/ts/packages/web#endpoints-and-cors):
 `endpoint`, the per-signal endpoints, `headers`, `env`, `transport` and
 `userAgent`. The worker uses the same endpoint order as the page.
 Per-signal options come first, followed by `endpoint`, per-signal

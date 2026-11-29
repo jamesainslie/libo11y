@@ -34,13 +34,13 @@ func TestDoctorHealthyGoProject(t *testing.T) {
 
 go 1.26.0
 
-require github.com/jamesainslie/libo11y/go v0.4.0
+require github.com/libo11y/libo11y/go v0.5.0
 `)
 	writeFixture(t, dir, "main.go", `package main
 
 import (
 	"context"
-	o11y "github.com/jamesainslie/libo11y/go"
+	o11y "github.com/libo11y/libo11y/go"
 )
 
 func main() {
@@ -63,14 +63,14 @@ func TestDoctorDetectsOutdatedLockstepRUMAndSetupIssues(t *testing.T) {
 
 go 1.26.0
 
-require github.com/jamesainslie/libo11y/go v0.3.0
+require github.com/libo11y/libo11y/go v0.3.0
 `)
 	writeFixture(t, dir, "a.go", `package main
-import o11y "github.com/jamesainslie/libo11y/go"
+import o11y "github.com/libo11y/libo11y/go"
 func f() { _, _ = o11y.Setup(nil) }
 `)
 	writeFixture(t, dir, "b.go", `package main
-import o11y "github.com/jamesainslie/libo11y/go"
+import o11y "github.com/libo11y/libo11y/go"
 func g() { _, _ = o11y.Setup(nil) }
 `)
 	// TS lockstep mismatch + @libo11y/rum without @libo11y/web + missing setup.

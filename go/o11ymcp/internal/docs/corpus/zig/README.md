@@ -20,7 +20,7 @@ harness.
 Fetch the package into your `build.zig.zon`:
 
 ```sh
-zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/v0.1.0
+zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0
 ```
 
 Wire the modules you need in `build.zig`:

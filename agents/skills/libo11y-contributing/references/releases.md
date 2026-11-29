@@ -8,7 +8,7 @@ Each language and product versions independently using path-prefixed semver tags
 | Family | Latest tag | Spec version | Status |
 |---|---|---|---|
 | `spec` | `spec/v1.3.0` | `1.3.0` | released |
-| `go` | `go/v0.4.0` | `1.3.0` | released |
+| `go` | `go/v0.5.0` | `1.3.0` | released |
 | `go/o11yrum` | `go/o11yrum/v0.3.0` | `1.3.0` | released |
 | `ts` | `ts/v0.4.0` | `1.3.0` | released |
 | `rust` | `rust/v0.1.0` | `1.2.0` | released |
@@ -26,8 +26,8 @@ Each language and product versions independently using path-prefixed semver tags
 | Tag pattern | Directory | Publishes |
 |---|---|---|
 | `go/vX.Y.Z` + `go/o11y{gin,connect,sql}/vX.Y.Z` | `go` (lockstep) | Go module proxy + GitHub Release (`go/v*` keeps repo Latest) |
-| `go/o11yrum/vX.Y.Z` | `go/o11yrum` | Go module + `ghcr.io/jamesainslie/o11yrum-gateway` (multi-arch, provenance attested) + GitHub Release |
-| `go/o11ymcp/vX.Y.Z` | `go/o11ymcp` | Go module + cross-platform binaries with `SHA256SUMS` + `ghcr.io/jamesainslie/libo11y-mcp` (attested) + `@libo11y/mcp` npm packages + GitHub Release |
+| `go/o11yrum/vX.Y.Z` | `go/o11yrum` | Go module + `ghcr.io/libo11y/o11yrum-gateway` (multi-arch, provenance attested) + GitHub Release |
+| `go/o11ymcp/vX.Y.Z` | `go/o11ymcp` | Go module + cross-platform binaries with `SHA256SUMS` + `ghcr.io/libo11y/libo11y-mcp` (attested) + `@libo11y/mcp` npm packages + GitHub Release |
 | `ts/vX.Y.Z` | `ts` (lockstep) | `@libo11y/*` packages on npm via OIDC trusted publishing + tarballs on GitHub Release |
 | `rust/vX.Y.Z` | `rust` (lockstep) | 11 crates on crates.io via OIDC trusted publishing + GitHub Release |
 | `python/vX.Y.Z` | `python` | `libo11y` wheel/sdist on PyPI via OIDC trusted publishing + PEP 740 attestations + GitHub Release |

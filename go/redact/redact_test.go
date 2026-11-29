@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/redact"
+	"github.com/libo11y/libo11y/go/redact"
 )
 
 // noTime drops the record timestamp, whose digits could otherwise

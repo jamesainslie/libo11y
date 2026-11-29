@@ -412,7 +412,7 @@ fn pkgConfig(b: *std.Build, pc: PkgConfig) []const u8 {
         \\Name: {s}
         \\Description: {s}
         \\Version: {s}
-        \\URL: https://github.com/jamesainslie/libo11y
+        \\URL: https://github.com/libo11y/libo11y
         \\{s}Libs: -L${{libdir}} -l{s}{s}
         \\Cflags: -I${{includedir}}
         \\

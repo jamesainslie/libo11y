@@ -24,7 +24,7 @@ const o11y = @import("o11y");
 const db = @import("o11y_db");
 
 /// Instrumentation scope name for `o11ypg` spans and metrics.
-pub const scope_name = "github.com/jamesainslie/libo11y/zig/o11ypg";
+pub const scope_name = "github.com/libo11y/libo11y/zig/o11ypg";
 
 /// Semantic convention `db.system.name` for PostgreSQL.
 pub const system_name = "postgresql";

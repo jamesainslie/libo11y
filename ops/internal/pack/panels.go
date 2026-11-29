@@ -4,7 +4,7 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/jamesainslie/libo11y/ops/internal/dash"
+	"github.com/libo11y/libo11y/ops/internal/dash"
 )
 
 // promValue is an instant Prometheus query returned as series, for stat

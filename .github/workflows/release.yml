@@ -1,5 +1,5 @@
 # Publishes a Go module release when its tag is pushed: go/vX.Y.Z for
-# github.com/jamesainslie/libo11y/go, and go/<sub>/vX.Y.Z for each
+# github.com/libo11y/libo11y/go, and go/<sub>/vX.Y.Z for each
 # submodule (o11ygin, o11yconnect, o11ysql). Push the go/ tag first; every
 # tag of one release goes on the same commit. Rerunning a release is safe:
 # an existing GitHub Release has its notes replaced.
@@ -9,11 +9,11 @@
 # require any released parent version, so verify checks that the required
 # go/ tag exists instead of requiring it on the same commit. The release
 # notes come from go/o11yrum/CHANGELOG.md, the GitHub Release is never
-# marked Latest, and the image job builds ghcr.io/jamesainslie/o11yrum-gateway
+# marked Latest, and the image job builds ghcr.io/libo11y/o11yrum-gateway
 # for linux/amd64 and linux/arm64, pushes it tagged X.Y.Z (and X.Y and
 # latest for a non-prerelease), and attests its build provenance, so
-# `gh attestation verify oci://ghcr.io/jamesainslie/o11yrum-gateway:X.Y.Z
-# --repo jamesainslie/libo11y` checks it.
+# `gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:X.Y.Z
+# --repo libo11y/libo11y` checks it.
 #
 # A ts/vX.Y.Z tag publishes every @libo11y/* package to npm at X.Y.Z with
 # provenance. It authenticates through npm trusted publishing: each package
@@ -190,7 +190,7 @@ jobs:
             echo "::error::$TAG is on $tag_commit but $parent is on $parent_commit; tag one commit"
             exit 1
           fi
-          required="$(cd "$DIR" && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/jamesainslie/libo11y/go") | .Version')"
+          required="$(cd "$DIR" && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/libo11y/libo11y/go") | .Version')"
           if [[ "$required" != "v$VERSION" ]]; then
             echo "::error::$DIR/go.mod requires the parent at ${required:-nothing}, not v$VERSION"
             exit 1
@@ -704,7 +704,7 @@ jobs:
           go get "$MODULE@v$VERSION"
           go build ./...
 
-  # Publishes ghcr.io/jamesainslie/o11yrum-gateway for a go/o11yrum tag,
+  # Publishes ghcr.io/libo11y/o11yrum-gateway for a go/o11yrum tag,
   # for linux/amd64 and linux/arm64, with build provenance attested to
   # GitHub and pushed to the registry. Operators mirror it to their own
   # registry and pin it by the digest the job summary prints.
@@ -720,7 +720,7 @@ jobs:
       attestations: write
       artifact-metadata: write
     env:
-      IMAGE: ghcr.io/jamesainslie/o11yrum-gateway
+      IMAGE: ghcr.io/libo11y/o11yrum-gateway
       VERSION: ${{ needs.verify.outputs.version }}
       PRERELEASE: ${{ needs.verify.outputs.prerelease }}
     steps:
@@ -941,7 +941,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: gh release upload "$TAG" --clobber "$RUNNER_TEMP"/mcp-packs/*.tgz
 
-  # Publishes ghcr.io/jamesainslie/libo11y-mcp for a go/o11ymcp tag, for
+  # Publishes ghcr.io/libo11y/libo11y-mcp for a go/o11ymcp tag, for
   # linux/amd64 and linux/arm64, with build provenance attested.
   mcp-image:
     needs: [verify, release]
@@ -955,7 +955,7 @@ jobs:
       attestations: write
       artifact-metadata: write
     env:
-      IMAGE: ghcr.io/jamesainslie/libo11y-mcp
+      IMAGE: ghcr.io/libo11y/libo11y-mcp
       VERSION: ${{ needs.verify.outputs.version }}
       PRERELEASE: ${{ needs.verify.outputs.prerelease }}
     steps:

@@ -43,7 +43,7 @@ type Entry struct {
 func Releases() []Release {
 	return []Release{
 		{Family: "spec", Tag: "spec/v1.3.0", Version: "1.3.0", SpecVersion: "1.3.0", Status: "released"},
-		{Family: "go", Tag: "go/v0.4.0", Version: "0.4.0", SpecVersion: "1.3.0", Status: "released"},
+		{Family: "go", Tag: "go/v0.5.0", Version: "0.5.0", SpecVersion: "1.3.0", Status: "released"},
 		{Family: "go/o11yrum", Tag: "go/o11yrum/v0.3.0", Version: "0.3.0", SpecVersion: "1.3.0", Status: "released"},
 		{Family: "ts", Tag: "ts/v0.4.0", Version: "0.4.0", SpecVersion: "1.3.0", Status: "released"},
 		{Family: "rust", Tag: "rust/v0.1.0", Version: "0.1.0", SpecVersion: "1.2.0", Status: "released"},
@@ -78,10 +78,10 @@ func Catalog() []Entry {
 			Runtime:  "Go 1.26.0+",
 			DocPath:  "go/README.md",
 			Packages: []Package{
-				{Name: "github.com/jamesainslie/libo11y/go", Product: "core", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "go", Install: "go get github.com/jamesainslie/libo11y/go@v0.4.0"},
-				{Name: "github.com/jamesainslie/libo11y/go/o11ygin", Product: "core", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "go", Install: "go get github.com/jamesainslie/libo11y/go/o11ygin@v0.4.0", Notes: "Gin middleware"},
-				{Name: "github.com/jamesainslie/libo11y/go/o11yconnect", Product: "core", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "go", Install: "go get github.com/jamesainslie/libo11y/go/o11yconnect@v0.4.0", Notes: "Connect RPC interceptors"},
-				{Name: "github.com/jamesainslie/libo11y/go/o11ysql", Product: "core", Version: "0.4.0", SpecVersion: "1.3.0", Registry: "go", Install: "go get github.com/jamesainslie/libo11y/go/o11ysql@v0.4.0", Notes: "database/sql connector wrapper"},
+				{Name: "github.com/libo11y/libo11y/go", Product: "core", Version: "0.5.0", SpecVersion: "1.3.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go@v0.5.0"},
+				{Name: "github.com/libo11y/libo11y/go/o11ygin", Product: "core", Version: "0.5.0", SpecVersion: "1.3.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go/o11ygin@v0.5.0", Notes: "Gin middleware"},
+				{Name: "github.com/libo11y/libo11y/go/o11yconnect", Product: "core", Version: "0.5.0", SpecVersion: "1.3.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.0", Notes: "Connect RPC interceptors"},
+				{Name: "github.com/libo11y/libo11y/go/o11ysql", Product: "core", Version: "0.5.0", SpecVersion: "1.3.0", Registry: "go", Install: "go get github.com/libo11y/libo11y/go/o11ysql@v0.5.0", Notes: "database/sql connector wrapper"},
 				{Name: "github.com/jamesainslie/libo11y/go/o11yrum", Product: "gateway", Version: "0.3.0", SpecVersion: "1.3.0", Registry: "go", Install: "go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.3.0", Notes: "RUM gateway library, CLI and container ghcr.io/jamesainslie/o11yrum-gateway:0.3.0"},
 			},
 		},
@@ -228,7 +228,7 @@ func Catalog() []Entry {
 			Runtime:  "Zig 0.17.1",
 			DocPath:  "zig/README.md",
 			Packages: []Package{
-				{Name: "libo11y-zig", Product: "core", Version: "0.1.0", SpecVersion: "1.2.0", Registry: "git", Install: "zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/v0.1.0"},
+				{Name: "libo11y-zig", Product: "core", Version: "0.1.0", SpecVersion: "1.2.0", Registry: "git", Install: "zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0"},
 			},
 		},
 		{

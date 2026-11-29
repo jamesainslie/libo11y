@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/jamesainslie/libo11y/ops/internal/rules"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/rules"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
 )
 
 // The recorded series the RUM alerts read. Dashboards query the raw series,
@@ -175,7 +175,7 @@ func annotations(version, alert, uid, summary, description string) map[string]st
 	return map[string]string{
 		"summary":     summary,
 		"description": description,
-		"runbook_url": "https://github.com/jamesainslie/libo11y/blob/ops/v" + version + "/ops/README.md#" + strings.ToLower(alert),
+		"runbook_url": "https://github.com/libo11y/libo11y/blob/ops/v" + version + "/ops/README.md#" + strings.ToLower(alert),
 		"dashboard":   "/d/" + uid,
 	}
 }

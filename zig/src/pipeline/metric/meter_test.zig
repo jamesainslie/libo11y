@@ -41,7 +41,7 @@ const Harness = struct {
     }
 
     fn meter(h: *Harness) *const meter_mod.Meter {
-        return h.provider.meter(.{ .name = "github.com/jamesainslie/libo11y/zig/test", .version = "0.0.0" });
+        return h.provider.meter(.{ .name = "github.com/libo11y/libo11y/zig/test", .version = "0.0.0" });
     }
 
     fn collect(h: *Harness) !data.ResourceMetrics {
@@ -82,7 +82,7 @@ test "a counter sums per canonical attribute set, cumulatively by default" {
     var rm = try h.collect();
     defer rm.deinit();
     try testing.expectEqual(@as(usize, 1), rm.scope_metrics.len);
-    try testing.expectEqualStrings("github.com/jamesainslie/libo11y/zig/test", rm.scope_metrics[0].scope.name);
+    try testing.expectEqualStrings("github.com/libo11y/libo11y/zig/test", rm.scope_metrics[0].scope.name);
     const m = rm.find("requests").?;
     try testing.expectEqualStrings("{request}", m.unit);
     try testing.expectEqualStrings("Requests served.", m.description);
@@ -548,7 +548,7 @@ test "instruments with the same identity are one instrument" {
     const f = m.counter(f64, "requests", .{});
     try testing.expect(@as(*const anyopaque, f.inst.?) != @as(*const anyopaque, a.inst.?));
     try testing.expect(m.upDownCounter(i64, "requests", .{}).inst != null);
-    try testing.expectEqual(m, h.provider.meter(.{ .name = "github.com/jamesainslie/libo11y/zig/test", .version = "0.0.0" }));
+    try testing.expectEqual(m, h.provider.meter(.{ .name = "github.com/libo11y/libo11y/zig/test", .version = "0.0.0" }));
     a.add(.background, 1, &.{});
     b.add(.background, 1, &.{});
     var rm = try h.collect();

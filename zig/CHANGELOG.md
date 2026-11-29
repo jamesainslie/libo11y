@@ -311,5 +311,5 @@ Requires Zig 0.17.1.
   client spans, `db.client.operation.duration` with exemplars, SQLite SQL
   sanitizer, and extended SQLite error codes.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/zig/v0.1.0...HEAD
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/zig/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/zig/v0.1.0...HEAD
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/zig/v0.1.0

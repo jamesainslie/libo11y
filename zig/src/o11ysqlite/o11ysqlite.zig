@@ -22,7 +22,7 @@ const o11y = @import("o11y");
 const db = @import("o11y_db");
 
 /// Instrumentation scope name for `o11ysqlite` spans and metrics.
-pub const scope_name = "github.com/jamesainslie/libo11y/zig/o11ysqlite";
+pub const scope_name = "github.com/libo11y/libo11y/zig/o11ysqlite";
 
 /// Semantic convention `db.system.name` for SQLite.
 pub const system_name = "sqlite";

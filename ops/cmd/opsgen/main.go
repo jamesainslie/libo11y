@@ -2,7 +2,7 @@
 // the Prometheus rule files and the kustomization. Operators can run it with
 // their own thresholds:
 //
-//	go run github.com/jamesainslie/libo11y/ops/cmd/opsgen@<version> -thresholds my.yaml -out out/
+//	go run github.com/libo11y/libo11y/ops/cmd/opsgen@<version> -thresholds my.yaml -out out/
 //
 // It also removes generated files the pack no longer produces. With -check
 // it writes nothing and exits 1 when the files under -out differ from what
@@ -16,9 +16,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/jamesainslie/libo11y/ops/internal/pack"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
-	"github.com/jamesainslie/libo11y/ops/internal/version"
+	"github.com/libo11y/libo11y/ops/internal/pack"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/version"
 )
 
 func main() {

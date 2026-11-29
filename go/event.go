@@ -8,8 +8,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/internal/fanout"
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/internal/fanout"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // Event emits a contract-bearing event: a log record identified by name,

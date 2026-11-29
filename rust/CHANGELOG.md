@@ -226,5 +226,5 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   `o11y-registry.yaml`, `#[derive(Redact)]`, `build_info!()`, `ServerLayer`,
   `record_from_context`, and `libo11y-test`.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/rust/v0.1.0...HEAD
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/rust/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/rust/v0.1.0...HEAD
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/rust/v0.1.0

@@ -5,8 +5,8 @@ import (
 
 	"google.golang.org/grpc/stats"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11ygrpc"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11ygrpc"
 )
 
 func TestNilArgumentsDoNotPanic(t *testing.T) {
