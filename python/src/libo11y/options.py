@@ -124,7 +124,7 @@ class Options:
     startup_summary: bool = True
 
     pii_mode: PIIMode = PIIMode.DROP
-    pii_hash_key: bytes | None = None
+    pii_hash_key: bytes | bytearray | None = None
     app_registry: str | Path | tuple[str | Path, ...] | None = None
 
     span_exporter: SpanExporter | None = None
@@ -246,8 +246,40 @@ def _validate_buckets(buckets: object) -> None:
         _validate_boundaries(instrument, boundaries)
 
 
+def normalize_pii_mode(value: object) -> PIIMode:
+    """Resolve pii_mode from a PIIMode member or its exact string value."""
+    if isinstance(value, PIIMode):
+        return value
+    if isinstance(value, str):
+        try:
+            return PIIMode(value)
+        except ValueError as exc:
+            raise InvalidOption(
+                "pii_mode",
+                f"unknown PII mode {value!r} (use 'drop', 'hash', or 'allow')",
+            ) from exc
+    raise InvalidOption("pii_mode", f"expected PIIMode or str, got {value!r}")
+
+
+def normalize_console_format(value: object) -> ConsoleFormat:
+    """Resolve console_format from a ConsoleFormat member or its exact string value."""
+    if isinstance(value, ConsoleFormat):
+        return value
+    if isinstance(value, str):
+        try:
+            return ConsoleFormat(value)
+        except ValueError as exc:
+            raise InvalidOption(
+                "console_format",
+                f"unknown console format {value!r} (use 'json' or 'text')",
+            ) from exc
+    raise InvalidOption("console_format", f"expected ConsoleFormat or str, got {value!r}")
+
+
 def validate_options(opts: Options) -> None:
     """Raise InvalidOption before building workers for an invalid option."""
     _validate_timeout(opts.shutdown_timeout)
     parse_log_level(opts.log_level)
+    normalize_pii_mode(opts.pii_mode)
+    normalize_console_format(opts.console_format)
     _validate_buckets(opts.histogram_buckets)

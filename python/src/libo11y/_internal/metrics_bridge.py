@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from typing import cast
 
 from opentelemetry.context import Context
 from opentelemetry.metrics import (
@@ -51,7 +53,11 @@ from opentelemetry.sdk.metrics import (
 from opentelemetry.sdk.metrics import (
     _Gauge as SDKGauge,  # pyright: ignore[reportPrivateUsage]
 )
-from opentelemetry.sdk.metrics.export import MetricReader, PeriodicExportingMetricReader
+from opentelemetry.sdk.metrics.export import (
+    MetricExporter,
+    MetricReader,
+    PeriodicExportingMetricReader,
+)
 from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.util.types import Attributes
@@ -308,10 +314,6 @@ class PolicyMeterProvider(MeterProvider):
         self._inner = inner
         self._policy = policy
 
-    @property
-    def sdk_provider(self) -> SDKMeterProvider:
-        return self._inner
-
     def get_meter(
         self,
         name: str,
@@ -400,6 +402,22 @@ def _periodic_reader(env: EnvView, failures: ExportFailures) -> tuple[MetricRead
     return reader, kind
 
 
+def _observe_metric_reader(reader: MetricReader, failures: ExportFailures) -> None:
+    """Wrap an injected PeriodicExportingMetricReader's exporter to report export failures."""
+    if not isinstance(reader, PeriodicExportingMetricReader):
+        return
+    lock: object = getattr(reader, "_export_lock", None)
+    guard: AbstractContextManager[object] = (
+        cast(AbstractContextManager[object], lock)
+        if hasattr(lock, "__enter__") and hasattr(lock, "__exit__")
+        else nullcontext()
+    )
+    with guard:
+        inner: object = getattr(reader, "_exporter", None)
+        if isinstance(inner, MetricExporter) and not isinstance(inner, ObservedMetricExporter):
+            reader._exporter = ObservedMetricExporter(inner, failures)  # pyright: ignore[reportPrivateUsage]
+
+
 def build_meter_provider(
     opts: Options,
     env: EnvView,
@@ -418,6 +436,7 @@ def build_meter_provider(
     if disabled:
         pass
     elif opts.metric_reader is not None:
+        _observe_metric_reader(opts.metric_reader, failures)
         readers.append(opts.metric_reader)
         kind = "injected"
     else:

@@ -96,7 +96,7 @@ class SensitivityPolicy:
         self,
         *,
         pii_mode: PIIMode = PIIMode.DROP,
-        pii_hash_key: bytes | None = None,
+        pii_hash_key: bytes | bytearray | None = None,
         app_classes: Mapping[str, Sensitivity] | None = None,
         recorder: ViolationRecorder | None = None,
     ) -> None:

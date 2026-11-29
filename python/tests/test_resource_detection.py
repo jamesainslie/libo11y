@@ -165,3 +165,57 @@ _OVERLAY_ROOT = (
 )
 def test_container_id_from_mountinfo(mountinfo: str, want: str | None) -> None:
     assert container_id_from_mountinfo(mountinfo) == want
+
+
+def test_fallback_instance_id_is_shared_per_process_and_rotates_on_pid_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    with _init() as first, _init() as second:
+        id1 = first.resource.attributes["service.instance.id"]
+        id2 = second.resource.attributes["service.instance.id"]
+        assert isinstance(id1, str)
+        assert id1 == id2
+
+    # Repeated global setup()/shutdown() cycles in the same process reuse the fallback ID.
+    tel_a = libo11y.setup(
+        env=libo11y.HERMETIC,
+        service_name="checkout",
+        environment="production",
+        console_enabled=False,
+        runtime_metrics=False,
+        startup_summary=False,
+    )
+    try:
+        id_a = tel_a.resource.attributes["service.instance.id"]
+    finally:
+        tel_a.shutdown()
+
+    tel_b = libo11y.setup(
+        env=libo11y.HERMETIC,
+        service_name="checkout",
+        environment="production",
+        console_enabled=False,
+        runtime_metrics=False,
+        startup_summary=False,
+    )
+    try:
+        id_b = tel_b.resource.attributes["service.instance.id"]
+    finally:
+        tel_b.shutdown()
+
+    assert id_a == id1
+    assert id_b == id1
+
+    # Explicit service.instance.id still wins over the process fallback.
+    with _init(resource_attributes={"service.instance.id": "explicit-id"}) as explicit:
+        assert explicit.resource.attributes["service.instance.id"] == "explicit-id"
+
+    # Simulated fork (different PID) gets a fresh fallback UUIDv4.
+    real_pid = os.getpid()
+    monkeypatch.setattr(os, "getpid", lambda: real_pid + 100000)
+    with _init() as forked:
+        forked_id = forked.resource.attributes["service.instance.id"]
+        assert isinstance(forked_id, str)
+        assert forked_id != id1

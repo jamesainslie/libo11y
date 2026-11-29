@@ -236,7 +236,10 @@ def test_invalid_exporter_is_rejected_before_any_worker_starts(
         start(thread)
 
     monkeypatch.setattr(threading.Thread, "start", note_start)
-    with pytest.raises(libo11y.UnsupportedProtocol, match="prometheus"):
+    with pytest.raises(
+        libo11y.ExporterError,
+        match=r'o11y: building metric exporter: unsupported exporter "prometheus"',
+    ):
         libo11y.init(_options(env={"OTEL_METRICS_EXPORTER": "prometheus"}))
     assert started == []
 
@@ -336,3 +339,107 @@ def test_rejected_canary_never_exports_its_queued_otlp_record() -> None:
     with pytest.raises(libo11y.CanaryRejected):
         libo11y.setup(_options(log_exporter=Logs(), extra_log_handlers=(RejectingHandler(),)))
     assert exported == []
+
+
+def test_rejected_setup_preserves_active_exporter_and_discards_new_exporter() -> None:
+    shutdowns: list[str] = []
+
+    class TrackingSpanExporter(InMemorySpanExporter):
+        def __init__(self, label: str) -> None:
+            super().__init__()
+            self._label = label
+            self.closed = False
+
+        def shutdown(self) -> None:
+            self.closed = True
+            shutdowns.append(self._label)
+            super().shutdown()
+
+    active_exp = TrackingSpanExporter("active")
+    other_exp = TrackingSpanExporter("other")
+
+    tel = libo11y.setup(_options(span_exporter=active_exp, startup_summary=False))
+    try:
+        # Second setup reusing the active exporter must fail without shutting it down.
+        with pytest.raises(libo11y.AlreadySetup):
+            libo11y.setup(_options(span_exporter=active_exp, startup_summary=False))
+        assert not active_exp.closed
+        assert shutdowns == []
+
+        # Active handle keeps exporting and flushing cleanly.
+        with tel.tracer_provider.get_tracer("test").start_as_current_span("still-works"):
+            pass
+        flush_report = tel.force_flush()
+        assert flush_report.ok
+        assert [s.name for s in active_exp.get_finished_spans()] == ["still-works"]
+
+        # Second setup with a newly supplied exporter must still shut down the new exporter.
+        with pytest.raises(libo11y.AlreadySetup):
+            libo11y.setup(_options(span_exporter=other_exp, startup_summary=False))
+        assert other_exp.closed
+        assert shutdowns == ["other"]
+        assert not active_exp.closed
+    finally:
+        assert tel.shutdown().ok
+    assert shutdowns == ["other", "active"]
+
+
+def test_injected_periodic_metric_reader_surfaces_export_failure_on_flush_and_shutdown() -> None:
+    from opentelemetry.sdk.metrics.export import (
+        MetricExporter,
+        MetricExportResult,
+        MetricsData,
+        PeriodicExportingMetricReader,
+    )
+
+    class RejectingMetricExporter(MetricExporter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def export(
+            self,
+            metrics_data: MetricsData,
+            timeout_millis: float = 10_000,
+            **kwargs: object,
+        ) -> MetricExportResult:
+            del metrics_data, timeout_millis, kwargs
+            self.calls += 1
+            return MetricExportResult.FAILURE
+
+        def force_flush(self, timeout_millis: float = 10_000) -> bool:
+            del timeout_millis
+            return True
+
+        def shutdown(self, timeout_millis: float = 30_000, **kwargs: object) -> None:
+            del timeout_millis, kwargs
+
+    exporter = RejectingMetricExporter()
+    reader = PeriodicExportingMetricReader(exporter=exporter, export_interval_millis=60_000)
+    tel = libo11y.init(_options(metric_reader=reader))
+    counter = tel.meter_provider.get_meter("test").create_counter("demo.count")
+    counter.add(1)
+
+    flush_report = tel.force_flush()
+    assert not flush_report.ok
+    assert isinstance(flush_report.errors.get("metrics"), libo11y.ExportFailed)
+
+    counter.add(1)
+    shutdown_report = tel.shutdown()
+    assert not shutdown_report.ok
+    assert isinstance(shutdown_report.errors.get("metrics"), libo11y.ExportFailed)
+    assert exporter.calls >= 2
+
+
+def test_setup_loads_propagator_before_installing_or_binding_globals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_loader() -> None:
+        raise RuntimeError("propagator bootstrap failed")
+
+    monkeypatch.setattr(telemetry_module, "ensure_global_propagator_loaded", fail_loader)
+    with pytest.raises(libo11y.O11yError, match="propagator bootstrap failed"):
+        libo11y.setup(_options(startup_summary=False))
+    assert telemetry_module._GLOBAL_TRACES.target is None  # pyright: ignore[reportPrivateUsage]
+    assert telemetry_module._GLOBAL_METERS.target is None  # pyright: ignore[reportPrivateUsage]
+    assert telemetry_module._GLOBAL_LOGS.target is None  # pyright: ignore[reportPrivateUsage]
