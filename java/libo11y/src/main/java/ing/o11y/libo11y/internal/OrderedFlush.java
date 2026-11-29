@@ -44,20 +44,22 @@ public final class OrderedFlush {
         return pending(flush, RETRY_LIMIT_NANOS);
     }
 
-    // Identity on purpose: detecting the exact same stale CompletableResultCode instance.
+    // Identity on purpose: detecting the exact same stale CompletableResultCode instance or
+    // BatchSpanProcessor's static ofSuccess() singleton returned during a concurrent flush clear.
     @SuppressWarnings("ReferenceEquality")
     static CompletableResultCode pending(Supplier<CompletableResultCode> flush, long retryLimitNanos) {
         CompletableResultCode first = flush.get();
         if (!first.isDone()) {
             return first;
         }
+        CompletableResultCode success = CompletableResultCode.ofSuccess();
         long limit = System.nanoTime() + retryLimitNanos;
         CompletableResultCode result = first;
-        while (result == first && result.isDone() && System.nanoTime() - limit < 0L) {
+        while (result.isDone() && (result == first || result == success) && System.nanoTime() - limit < 0L) {
             LockSupport.parkNanos(RETRY_PAUSE_NANOS);
             result = flush.get();
         }
-        if (result == first && result.isDone()) {
+        if (result == first && result.isDone() && first != success) {
             return CompletableResultCode.ofExceptionalFailure(
                     new TimeoutException("timed out waiting for previous flush request to clear"));
         }

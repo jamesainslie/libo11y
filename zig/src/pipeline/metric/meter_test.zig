@@ -891,6 +891,57 @@ test "PeriodicReader shutdown and forceFlush respect deadlines behind a hanging 
     try testing.expectEqual(@as(usize, 1), exp.export_calls.load(.monotonic));
 }
 
+test "PeriodicReader keeps running after an exporter returns error.Canceled on its own" {
+    const ExportError = @import("../processor.zig").ExportError;
+    const FlakyExporter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        second_seen: Io.Event = .unset,
+
+        fn exporter(self: *@This()) reader_mod.MetricExporter {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .exportMetrics = exportMetrics, .forceFlush = forceFlush, .shutdown = shutdown },
+                .temporality = .delta,
+            };
+        }
+        fn exportMetrics(ptr: *anyopaque, _: *const data.ResourceMetrics, _: deadline.Deadline) ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const n = self.calls.fetchAdd(1, .acq_rel) + 1;
+            if (n == 1) return error.Canceled;
+            self.second_seen.set(io);
+        }
+        fn forceFlush(_: *anyopaque, _: deadline.Deadline) ExportError!void {}
+        fn shutdown(_: *anyopaque, _: deadline.Deadline) ExportError!void {}
+    };
+    const ErrCount = struct {
+        count: std.atomic.Value(usize) = .init(0),
+        fn handle(ptr: ?*anyopaque, _: []const u8, _: ExportError, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            _ = self.count.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var exp: FlakyExporter = .{};
+    var errs: ErrCount = .{};
+    const r = try reader_mod.PeriodicReader.create(gpa, io, exp.exporter(), .{
+        .interval = .fromMilliseconds(20),
+        .timeout = .fromSeconds(2),
+        .on_error = .{ .ptr = &errs, .report = ErrCount.handle },
+    });
+    defer r.destroy();
+    const p = try MeterProvider.create(gpa, io, .{ .readers = &.{r.reader()} });
+    defer p.destroy();
+    defer p.shutdown(deadline.after(io, .fromSeconds(5))) catch {};
+
+    p.meter(.{ .name = "m" }).counter(i64, "c", .{}).add(.background, 1, &.{});
+
+    // The first tick returns error.Canceled; the reader must report it and
+    // continue ticking so the second export succeeds.
+    try exp.second_seen.waitTimeout(io, deadline.timeout(deadline.after(io, .fromSeconds(2))));
+    try testing.expect(exp.calls.load(.acquire) >= 2);
+    try testing.expect(errs.count.load(.acquire) >= 1);
+}
+
 test "observable gauge with a cumulative histogram view accumulates across collections" {
     var h: Harness = undefined;
     try h.init(.{ .views = &.{.{

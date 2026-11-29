@@ -20,6 +20,60 @@ use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 /// How long shutdown and flush wait when the caller gives no timeout.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long [`discard_all`] waits for background teardown hooks before
+/// returning. Fast hooks wake the wait immediately on completion, while a
+/// hanging hook cannot stall failed initialization or block sibling teardown.
+const DISCARD_WAIT: Duration = Duration::from_millis(500);
+
+/// Runs each teardown hook on its own thread with panic recovery, waiting at
+/// most [`DISCARD_WAIT`] for all of them to finish.
+///
+/// Matches Go's `stopAllBounded` / `stopQuietly`: a panicking hook never
+/// replaces the caller's error or aborts an active unwind, and a hanging hook
+/// neither stalls failed initialization nor prevents sibling components from
+/// being told to stop.
+pub(crate) fn discard_all(stops: Vec<Box<dyn FnOnce() + Send>>) {
+    if stops.is_empty() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<()>();
+    let mut spawned = false;
+    for stop in stops {
+        let done = tx.clone();
+        let slot = Arc::new(Mutex::new(Some(stop)));
+        let worker_slot = Arc::clone(&slot);
+        let started = std::thread::Builder::new()
+            .name("libo11y-discard".to_owned())
+            .spawn(move || {
+                let _done = done;
+                if let Some(stop) = worker_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = catch_unwind(AssertUnwindSafe(stop));
+                }
+            });
+        match started {
+            Ok(_) => spawned = true,
+            Err(_) => {
+                if let Some(stop) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    let _ = catch_unwind(AssertUnwindSafe(stop));
+                }
+            }
+        }
+    }
+    drop(tx);
+    if spawned {
+        let _ = rx.recv_timeout(DISCARD_WAIT);
+    }
+}
+
+/// Runs a single teardown hook through [`discard_all`].
+pub(crate) fn discard_one(stop: Box<dyn FnOnce() + Send>) {
+    discard_all(vec![stop]);
+}
+
 /// Which call a failure belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {

@@ -9,6 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ids = @import("ids.zig");
+const policy_mod = @import("policy.zig");
 const resource_mod = @import("resource.zig");
 
 /// A log value: the OTLP `AnyValue`. Unlike a span attribute value it
@@ -236,6 +237,21 @@ pub const LogData = struct {
         scope: *const resource_mod.InstrumentationScope,
         limits: Limits,
     ) ?*LogData {
+        return createWithPolicy(gpa, record, resource, scope, limits, .noop);
+    }
+
+    /// Copies `record` into an owned `LogData`, running `policy.applyLog` on
+    /// the original attribute values BEFORE `copyAttributes` applies wire
+    /// limits (node budget, cycle `.empty` replacement, and string truncation)
+    /// so hashed composite PII tokens match the console leg and Go.
+    pub fn createWithPolicy(
+        gpa: Allocator,
+        record: Record,
+        resource: *const resource_mod.Resource,
+        scope: *const resource_mod.InstrumentationScope,
+        limits: Limits,
+        policy: policy_mod.AttributePolicy,
+    ) ?*LogData {
         const data = gpa.create(LogData) catch return null;
         data.* = .{
             .gpa = gpa,
@@ -254,7 +270,7 @@ pub const LogData = struct {
             .trace_flags = .{},
             .event_name = "",
         };
-        data.fill(record, limits) catch {
+        data.fill(record, limits, policy) catch {
             data.arena.deinit();
             gpa.destroy(data);
             return null;
@@ -262,13 +278,18 @@ pub const LogData = struct {
         return data;
     }
 
-    fn fill(data: *LogData, record: Record, limits: Limits) Allocator.Error!void {
+    fn fill(data: *LogData, record: Record, limits: Limits, policy: policy_mod.AttributePolicy) Allocator.Error!void {
         const arena = data.arena.allocator();
         data.severity_text = try arena.dupe(u8, record.severity_text);
         data.event_name = try arena.dupe(u8, record.event_name);
         var body_state: CopyState = .{};
         data.body = try copyValue(arena, record.body, .{ .remaining_depth = max_value_depth }, &body_state);
-        const copied = try copyAttributes(arena, record.attributes, limits);
+        // Copy only the top-level attribute slice header so policy.applyLog
+        // sees the unmodified values (never truncated or cycle-rewritten by
+        // copyValue), then deep-copy and enforce limits on the classified set.
+        const raw_top = try arena.dupe(KeyValue, record.attributes);
+        const classified = policy.applyLog(raw_top, arena);
+        const copied = try copyAttributes(arena, classified, limits);
         data.attributes = copied.attributes;
         data.dropped_attributes_count = copied.dropped;
     }

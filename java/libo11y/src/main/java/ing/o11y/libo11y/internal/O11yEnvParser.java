@@ -306,18 +306,9 @@ public final class O11yEnvParser {
             } else {
                 joinedPath = rawPath + "/" + suffix;
             }
-            StringBuilder sb = new StringBuilder();
-            sb.append(uri.getScheme())
-                    .append("://")
-                    .append(uri.getRawAuthority())
-                    .append(joinedPath);
-            if (uri.getRawQuery() != null) {
-                sb.append('?').append(uri.getRawQuery());
-            }
-            if (uri.getRawFragment() != null) {
-                sb.append('#').append(uri.getRawFragment());
-            }
-            return sb.toString();
+            // Drop query and fragment from the base OTLP/HTTP endpoint, matching Go otlptracehttp
+            // and OpenTelemetry Java autoconfigure.
+            return uri.getScheme() + "://" + uri.getRawAuthority() + joinedPath;
         }
 
         private static String validEndpoint(String key, String value) {

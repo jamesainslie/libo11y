@@ -470,16 +470,22 @@ type mapCache struct {
 	// nanoseconds, so a failing store logs once a minute.
 	lastLogged atomic.Int64
 
-	mu      sync.Mutex
-	lru     *list.List // of *cacheEntry, most recent first
-	entries map[string]*list.Element
-	bytes   int64
-	missing map[string]negativeEntry
-	negLRU  *list.List // of string keys, oldest last
-	loads   singleflight.Group
-	// gen counts invalidations, so a load that started before one does
-	// not cache what it read.
-	gen uint64
+	mu       sync.Mutex
+	lru      *list.List // of *cacheEntry, most recent first
+	entries  map[string]*list.Element
+	bytes    int64
+	missing  map[string]negativeEntry
+	negLRU   *list.List // of string keys, oldest last
+	loads    singleflight.Group
+	inFlight map[string]*flightState
+}
+
+// flightState tracks per-key invalidation generations only while at least
+// one load for that key is active, so invalidating an unrelated key never
+// discards another key's in-flight load and idle keys consume no memory.
+type flightState struct {
+	gen  uint64
+	refs int
 }
 
 type cacheEntry struct {
@@ -517,103 +523,137 @@ func newMapCache(store ObjectStore, cfg SymbolicationConfig, maxBytes int64, now
 		entries:  map[string]*list.Element{},
 		missing:  map[string]negativeEntry{},
 		negLRU:   list.New(),
+		inFlight: map[string]*flightState{},
 	}
 }
 
 // get returns the parsed map under key, nil with no error when there is
 // none, or an error when it cannot be read or parsed. It starts no store
 // read if ctx has already ended, stops waiting on a shared load if ctx ends
-// while the load is in flight, and fences singleflight keys by invalidation
-// generation so lookups started after an upload never join a pre-upload read.
+// while the load is in flight, and fences singleflight keys by per-key
+// invalidation generation so lookups started after an upload never join a
+// pre-upload read while unrelated keys stay unaffected.
 func (c *mapCache) get(ctx context.Context, key string) (*sourcemap.Map, error) {
-	m, ok, gen, err := c.lookupGen(key)
-	if ok {
+	m, done, fs, gen, err := c.lookupOrBegin(ctx, key)
+	if done {
 		return m, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
 	}
 	flightKey := strconv.FormatUint(gen, 10) + "\x00" + key
 	ch := c.loads.DoChan(flightKey, func() (any, error) {
-		if m, ok, _, err := c.lookupGen(key); ok {
+		if m, err, ok := c.lookup(key); ok {
 			return m, err
 		}
-		return c.load(ctx, key, gen)
+		return c.load(ctx, key, fs, gen)
 	})
 	select {
 	case res := <-ch:
+		c.releaseFlight(key, fs)
 		m, _ := res.Val.(*sourcemap.Map)
 		return m, res.Err
 	case <-ctx.Done():
+		// Keep fs alive until the bounded background load completes so a
+		// concurrent invalidate(key) still fences its remember call.
+		go func() {
+			<-ch
+			c.releaseFlight(key, fs)
+		}()
 		return nil, ctx.Err()
 	}
 }
 
 // lookup answers from memory when it can.
 func (c *mapCache) lookup(key string) (*sourcemap.Map, error, bool) {
-	m, ok, _, err := c.lookupGen(key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m, ok, err := c.lookupLocked(key)
 	return m, err, ok
 }
 
-// lookupGen answers from memory when it can and returns the cache's current
-// invalidation generation.
-func (c *mapCache) lookupGen(key string) (*sourcemap.Map, bool, uint64, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *mapCache) lookupLocked(key string) (*sourcemap.Map, bool, error) {
 	if el, ok := c.entries[key]; ok {
 		e := el.Value.(*cacheEntry)
 		if c.posTTL <= 0 || c.now().Before(e.until) {
 			c.lru.MoveToFront(el)
-			return e.m, true, c.gen, nil
+			return e.m, true, nil
 		}
 		c.evict(el)
 	}
 	if neg, ok := c.missing[key]; ok {
 		if c.now().Before(neg.until) {
 			if neg.broken {
-				return nil, true, c.gen, errBrokenMap
+				return nil, true, errBrokenMap
 			}
-			return nil, true, c.gen, nil
+			return nil, true, nil
 		}
 		c.forgetNegative(key)
 	}
-	return nil, false, c.gen, nil
+	return nil, false, nil
+}
+
+// lookupOrBegin returns a cached result (or ctx.Err() on miss) with done=true,
+// or registers an active flight reference for key and returns its current
+// per-key invalidation generation.
+func (c *mapCache) lookupOrBegin(ctx context.Context, key string) (*sourcemap.Map, bool, *flightState, uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m, ok, err := c.lookupLocked(key); ok {
+		return m, true, nil, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, nil, 0, err
+	}
+	fs := c.inFlight[key]
+	if fs == nil {
+		fs = &flightState{}
+		c.inFlight[key] = fs
+	}
+	fs.refs++
+	return nil, false, fs, fs.gen, nil
+}
+
+func (c *mapCache) releaseFlight(key string, fs *flightState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fs.refs--
+	if fs.refs == 0 && c.inFlight[key] == fs {
+		delete(c.inFlight, key)
+	}
 }
 
 // load reads and parses one map for generation gen. The read is detached
 // from the request, because other requests may be waiting on the same load,
 // and bounded.
-func (c *mapCache) load(ctx context.Context, key string, gen uint64) (*sourcemap.Map, error) {
+func (c *mapCache) load(ctx context.Context, key string, fs *flightState, gen uint64) (*sourcemap.Map, error) {
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeReadTimeout)
 	defer cancel()
 	raw, err := c.store.Get(readCtx, key)
 	switch {
 	case errors.Is(err, ErrNotFound):
-		c.remember(key, gen, nil, false)
+		c.remember(key, fs, gen, nil, false)
 		return nil, nil
 	case err != nil:
-		c.remember(key, gen, nil, true)
+		c.remember(key, fs, gen, nil, true)
 		c.logStoreError(err)
 		return nil, fmt.Errorf("o11yrum: reading source map: %w", err)
 	case c.maxBytes > 0 && int64(len(raw)) > c.maxBytes:
-		c.remember(key, gen, nil, true)
+		c.remember(key, fs, gen, nil, true)
 		return nil, fmt.Errorf("o11yrum: source map %s is larger than %d bytes", key, c.maxBytes)
 	}
 	m, err := sourcemap.Parse(raw, sourcemap.Limits{})
 	if err != nil {
-		c.remember(key, gen, nil, true)
+		c.remember(key, fs, gen, nil, true)
 		return nil, err
 	}
-	c.remember(key, gen, m, false)
+	c.remember(key, fs, gen, m, false)
 	return m, nil
 }
 
-// remember caches a load's result unless an invalidation happened while
-// it loaded, which may have been for this key.
-func (c *mapCache) remember(key string, gen uint64, m *sourcemap.Map, broken bool) {
+// remember caches a load's result unless key itself was invalidated while it
+// loaded.
+func (c *mapCache) remember(key string, fs *flightState, gen uint64, m *sourcemap.Map, broken bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.gen != gen {
+	if c.inFlight[key] != fs || fs.gen != gen {
 		return
 	}
 	if el, ok := c.entries[key]; ok {
@@ -666,7 +706,9 @@ func (c *mapCache) forgetNegative(key string) {
 	}
 }
 
-// invalidate drops both a cached map and a remembered absence of key.
+// invalidate drops both a cached map and a remembered absence of key, and
+// advances key's in-flight generation so any load already running for key
+// cannot repopulate the cache after it finishes.
 func (c *mapCache) invalidate(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -674,5 +716,7 @@ func (c *mapCache) invalidate(key string) {
 		c.evict(el)
 	}
 	c.forgetNegative(key)
-	c.gen++
+	if fs, ok := c.inFlight[key]; ok {
+		fs.gen++
+	}
 }

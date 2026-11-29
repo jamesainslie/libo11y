@@ -30,7 +30,6 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import org.jspecify.annotations.Nullable;
 
@@ -84,7 +83,7 @@ public final class StructuredLogger {
     private final Map<String, Object> boundAttrs;
     private final AtomicBoolean sinkFailureReported;
     /** Marks an OTLP record's context as classified here, so the policy processor does not classify it again. */
-    private final UnaryOperator<Context> classifiedMark;
+    private final BiFunction<Context, Attributes, Context> classifiedMark;
 
     StructuredLogger(
             @Nullable Logger otelLogger,
@@ -95,7 +94,7 @@ public final class StructuredLogger {
             @Nullable BiFunction<String, @Nullable Object, @Nullable Object> attrReplacer,
             @Nullable List<Consumer<LogEntry>> extraSinks,
             @Nullable Map<String, Object> boundAttrs,
-            UnaryOperator<Context> classifiedMark) {
+            BiFunction<Context, Attributes, Context> classifiedMark) {
         this(
                 otelLogger,
                 policy,
@@ -119,7 +118,7 @@ public final class StructuredLogger {
             @Nullable List<Consumer<LogEntry>> extraSinks,
             @Nullable Map<String, Object> boundAttrs,
             AtomicBoolean sinkFailureReported,
-            UnaryOperator<Context> classifiedMark) {
+            BiFunction<Context, Attributes, Context> classifiedMark) {
         this.sinkFailureReported = sinkFailureReported;
         this.classifiedMark = classifiedMark;
         this.otelLogger = otelLogger;
@@ -533,8 +532,9 @@ public final class StructuredLogger {
                     .setSeverity(severity)
                     .setSeverityText(SeverityNames.slogName(severity))
                     .setBody(body)
-                    // Marked as classified so the policy processor does not tokenize a token again.
-                    .setContext(classifiedMark.apply(ctx));
+                    // Marked as classified so the policy processor does not tokenize a token again
+                    // and can preserve complete PII tokens under narrow value length limits.
+                    .setContext(classifiedMark.apply(ctx, otelAttrs));
             if (eventName != null && !eventName.isEmpty()) {
                 builder.setEventName(eventName);
             }
@@ -705,9 +705,9 @@ public final class StructuredLogger {
                 continue;
             }
             sb.append(',');
-            appendJsonString(sb, e.getKey());
+            appendJsonString(sb, e.getKey(), false);
             sb.append(':');
-            appendJsonValue(sb, e.getValue());
+            appendJsonValue(sb, e.getValue(), false);
         }
         sb.append('}');
         return sb.toString();
@@ -737,12 +737,12 @@ public final class StructuredLogger {
         if (comma) {
             sb.append(',');
         }
-        appendJsonString(sb, key);
+        appendJsonString(sb, key, false);
         sb.append(':');
-        appendJsonString(sb, val);
+        appendJsonString(sb, val, false);
     }
 
-    private static void appendJsonValue(StringBuilder sb, @Nullable Object val) {
+    private static void appendJsonValue(StringBuilder sb, @Nullable Object val, boolean nested) {
         if (val == null) {
             sb.append("null");
         } else if (val instanceof Boolean b) {
@@ -750,12 +750,12 @@ public final class StructuredLogger {
         } else if (val instanceof Integer || val instanceof Long || val instanceof Short || val instanceof Byte) {
             sb.append(val);
         } else if (val instanceof Double d) {
-            appendJsonFloat(sb, d);
+            appendJsonFloat(sb, d, nested);
         } else if (val instanceof Float f) {
-            appendJsonFloat(sb, f.doubleValue());
+            appendJsonFloat(sb, f.doubleValue(), nested);
         } else if (val instanceof byte[] bytes) {
             // Base64, as Go's encoding/json writes a []byte.
-            appendJsonString(sb, Base64.getEncoder().encodeToString(bytes));
+            appendJsonString(sb, Base64.getEncoder().encodeToString(bytes), nested);
         } else if (val instanceof Map<?, ?> m) {
             sb.append('{');
             boolean first = true;
@@ -764,9 +764,9 @@ public final class StructuredLogger {
                     sb.append(',');
                 }
                 first = false;
-                appendJsonString(sb, String.valueOf(e.getKey()));
+                appendJsonString(sb, String.valueOf(e.getKey()), true);
                 sb.append(':');
-                appendJsonValue(sb, e.getValue());
+                appendJsonValue(sb, e.getValue(), true);
             }
             sb.append('}');
         } else if (val instanceof Iterable<?> it) {
@@ -777,34 +777,42 @@ public final class StructuredLogger {
                     sb.append(',');
                 }
                 first = false;
-                appendJsonValue(sb, el);
+                appendJsonValue(sb, el, true);
             }
             sb.append(']');
         } else {
-            appendJsonString(sb, String.valueOf(val));
+            appendJsonString(sb, String.valueOf(val), nested);
         }
     }
 
-    private static void appendJsonFloat(StringBuilder sb, double d) {
+    private static void appendJsonFloat(StringBuilder sb, double d, boolean nested) {
         if (Double.isFinite(d)) {
             sb.append(PiiTokenizer.canonicalJsonFloat(d));
         } else {
-            appendJsonString(sb, "!ERROR:json: unsupported value: " + PiiTokenizer.canonicalFloat(d));
+            appendJsonString(sb, "!ERROR:json: unsupported value: " + PiiTokenizer.canonicalFloat(d), nested);
         }
     }
 
-    private static void appendJsonString(StringBuilder sb, String s) {
+    /**
+     * Escapes a JSON string to match Go 1.26 {@code slog.NewJSONHandler}: top-level strings write
+     * {@code \b} and {@code \f} as {@code \u0008} and {@code \u000c}, nested composite strings
+     * follow {@code encoding/json} with {@code \b} and {@code \f}, and U+2028 / U+2029 are escaped
+     * everywhere.
+     */
+    private static void appendJsonString(StringBuilder sb, String s, boolean nested) {
         sb.append('"');
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             switch (c) {
                 case '"' -> sb.append("\\\"");
                 case '\\' -> sb.append("\\\\");
-                case '\b' -> sb.append("\\b");
-                case '\f' -> sb.append("\\f");
+                case '\b' -> sb.append(nested ? "\\b" : "\\u0008");
+                case '\f' -> sb.append(nested ? "\\f" : "\\u000c");
                 case '\n' -> sb.append("\\n");
                 case '\r' -> sb.append("\\r");
                 case '\t' -> sb.append("\\t");
+                case '\u2028' -> sb.append("\\u2028");
+                case '\u2029' -> sb.append("\\u2029");
                 default -> {
                     if (c < 0x20) {
                         sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));

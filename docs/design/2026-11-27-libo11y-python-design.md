@@ -146,7 +146,7 @@ With `env=HERMETIC` (or an explicit `env=` mapping), libo11y passes every settin
 - **`httpx`.** Sync and async transports that wrap an inner transport. They inject context and record client spans and `http.client.request.duration`.
 - **`requests`.** An `HTTPAdapter` with the same behaviour, mounted on a `Session`. libo11y does not patch `requests` globally, so the OTLP exporter's own requests are never instrumented.
 - **`grpc`.** Server and client interceptors for grpcio, sync and `grpc.aio`, with the RPC semantic conventions and `rpc.server.call.duration` and `rpc.client.call.duration`.
-- **`connect`.** Server and client interceptors for `connectrpc`, with the canonical line from `o11yconnect` and per-step context isolation for sync server and client streaming RPCs.
+- **`connect`.** Server and client interceptors for `connectrpc`, with the canonical line from `o11yconnect` and per-step context isolation for both async and sync server and client streaming RPCs.
 - **`dbapi`.** A wrapper for DB-API 2 connections and cursors. It emits client spans only under a parent span, sanitized `db.query.text` for PostgreSQL, SQLite, MySQL, and MariaDB, `db.client.operation.duration` with exemplars, and pool metrics for psycopg_pool.
 
 ## Testing

@@ -889,36 +889,58 @@ fn walkLogAttrs(
         else
             try std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, kv.key });
 
-        switch (kv.value) {
-            .map => |members| {
-                try walkLogAttrs(arena, eff, members, keys, problems, msg, depth + 1);
-            },
-            .array => |items| {
-                try keys.append(arena, eff);
-                if (spec.sensitivityOf(eff) == .secret) {
-                    try problems.append(arena, try std.fmt.allocPrint(
-                        arena,
-                        "o11ytest: log record \"{s}\" carries secret-classified attribute \"{s}\" in the clear",
-                        .{ msg, eff },
-                    ));
+        try walkLogValue(arena, eff, kv.value, keys, problems, msg, depth);
+    }
+}
+
+fn walkLogValue(
+    arena: Allocator,
+    eff: []const u8,
+    value: o11y.LogValue,
+    keys: *std.ArrayList([]const u8),
+    problems: *std.ArrayList([]const u8),
+    msg: []const u8,
+    depth: usize,
+) Allocator.Error!void {
+    if (depth > 32) return;
+    switch (value) {
+        .map => |members| {
+            if (spec.sensitivityOf(eff) == .secret) {
+                try problems.append(arena, try std.fmt.allocPrint(
+                    arena,
+                    "o11ytest: log record \"{s}\" carries secret-classified attribute \"{s}\" in the clear",
+                    .{ msg, eff },
+                ));
+            }
+            try walkLogAttrs(arena, eff, members, keys, problems, msg, depth + 1);
+        },
+        .array => |items| {
+            try keys.append(arena, eff);
+            if (spec.sensitivityOf(eff) == .secret) {
+                try problems.append(arena, try std.fmt.allocPrint(
+                    arena,
+                    "o11ytest: log record \"{s}\" carries secret-classified attribute \"{s}\" in the clear",
+                    .{ msg, eff },
+                ));
+            }
+            for (items) |item| {
+                switch (item) {
+                    .map => |members| try walkLogAttrs(arena, eff, members, keys, problems, msg, depth + 1),
+                    .array => try walkLogValue(arena, eff, item, keys, problems, msg, depth + 1),
+                    else => {},
                 }
-                for (items) |item| {
-                    if (item == .map) {
-                        try walkLogAttrs(arena, eff, item.map, keys, problems, msg, depth + 1);
-                    }
-                }
-            },
-            else => {
-                try keys.append(arena, eff);
-                if (spec.sensitivityOf(eff) == .secret) {
-                    try problems.append(arena, try std.fmt.allocPrint(
-                        arena,
-                        "o11ytest: log record \"{s}\" carries secret-classified attribute \"{s}\" in the clear",
-                        .{ msg, eff },
-                    ));
-                }
-            },
-        }
+            }
+        },
+        else => {
+            try keys.append(arena, eff);
+            if (spec.sensitivityOf(eff) == .secret) {
+                try problems.append(arena, try std.fmt.allocPrint(
+                    arena,
+                    "o11ytest: log record \"{s}\" carries secret-classified attribute \"{s}\" in the clear",
+                    .{ msg, eff },
+                ));
+            }
+        },
     }
 }
 

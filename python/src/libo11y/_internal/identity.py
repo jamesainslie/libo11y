@@ -9,9 +9,21 @@ from typing import Final
 
 INSTANCE_ID_NAMESPACE: Final[uuid.UUID] = uuid.UUID("4d63009a-8d0f-11ee-aad7-4c796ed8e320")
 
-_FALLBACK_LOCK = threading.Lock()
+_fallback_lock = threading.Lock()
 _fallback_pid: int | None = None
 _fallback_id: str | None = None
+
+
+def _reset_fallback_after_fork() -> None:
+    """Reinitialize fallback lock and cache in a forked child to prevent deadlocks."""
+    global _fallback_lock, _fallback_pid, _fallback_id
+    _fallback_lock = threading.Lock()
+    _fallback_pid = None
+    _fallback_id = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_fallback_after_fork)
 
 
 def derive_instance_id(
@@ -45,7 +57,7 @@ def process_instance_id() -> str:
     """
     global _fallback_pid, _fallback_id
     pid = os.getpid()
-    with _FALLBACK_LOCK:
+    with _fallback_lock:
         if pid != _fallback_pid or _fallback_id is None:
             _fallback_pid = pid
             _fallback_id = random_instance_id()

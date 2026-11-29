@@ -211,6 +211,15 @@ class MainTest {
         }
     }
 
+    @Test
+    void deeplyNestedYamlExitsTwoWithoutStackOverflow() throws IOException {
+        String path = write("deep.yaml", "[".repeat(6_000) + "]".repeat(6_000));
+        Result r = run("registry", "check", path);
+        assertEquals(2, r.code());
+        assertEquals("", r.out());
+        assertTrue(r.err().startsWith(path + ": parsing application registry: "), r.err());
+    }
+
     /**
      * Each shared case's .want line maps to the Go binary's output: {@code ok N NS} is the ok line and exit
      * 0, a violation list is one stdout line per violation and exit 1, and {@code parse: KIND} is one

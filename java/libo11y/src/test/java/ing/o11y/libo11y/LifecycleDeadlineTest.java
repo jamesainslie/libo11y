@@ -533,4 +533,270 @@ class LifecycleDeadlineTest {
             jul.removeHandler(blocking);
         }
     }
+
+    @Test
+    void failedSetupBoundsBlockedRollbackStopsSiblingsAndAllowsImmediateRetry() throws Exception {
+        O11y.resetForTesting();
+        CountDownLatch firstBlocked = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch secondStopped = new CountDownLatch(1);
+        io.opentelemetry.sdk.trace.SpanProcessor blocking = new io.opentelemetry.sdk.trace.SpanProcessor() {
+            @Override
+            public void onStart(
+                    io.opentelemetry.context.Context parentContext, io.opentelemetry.sdk.trace.ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                firstBlocked.countDown();
+                try {
+                    releaseFirst.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        io.opentelemetry.sdk.trace.SpanProcessor sibling = new io.opentelemetry.sdk.trace.SpanProcessor() {
+            @Override
+            public void onStart(
+                    io.opentelemetry.context.Context parentContext, io.opentelemetry.sdk.trace.ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                secondStopped.countDown();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        try {
+            long startNanos = System.nanoTime();
+            O11yException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                    O11yException.class,
+                    () -> O11y.setup(O11yOptions.builder()
+                            .hermetic()
+                            .environment("test")
+                            .serviceVersion("1.0.0")
+                            .consoleOutput(new ByteArrayOutputStream())
+                            .runtimeMetrics(false)
+                            .shutdownTimeout(Duration.ofMillis(40))
+                            .addSpanProcessor(blocking)
+                            .addSpanProcessor(sibling)
+                            .build()));
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertEquals(O11yException.ErrorCode.NO_SERVICE_NAME, ex.code());
+            assertTrue(elapsedMs < 1_000, "failed setup rollback blocked too long: " + elapsedMs + " ms");
+            assertTrue(firstBlocked.await(1, TimeUnit.SECONDS), "first processor should receive shutdown");
+            assertTrue(
+                    secondStopped.await(1, TimeUnit.SECONDS), "second processor should receive shutdown in parallel");
+
+            // Immediate retry must succeed rather than failing with ALREADY_SETUP.
+            Telemetry ok = O11y.setup(O11yOptions.builder()
+                    .hermetic()
+                    .serviceName("retry-ok")
+                    .environment("test")
+                    .serviceVersion("1.0.0")
+                    .consoleOutput(new ByteArrayOutputStream())
+                    .runtimeMetrics(false)
+                    .build());
+            try {
+                assertNotNull(ok);
+            } finally {
+                ok.shutdown(Duration.ofSeconds(2));
+            }
+        } finally {
+            releaseFirst.countDown();
+            O11y.resetForTesting();
+        }
+    }
+
+    @Test
+    void timedOutShutdownStillClosesExportTimeoutScheduler() throws Exception {
+        CompletableResultCode pendingExport = new CompletableResultCode();
+        CompletableResultCode hungProcessorShutdown = new CompletableResultCode();
+        SpanExporter slowExporter = new SpanExporter() {
+            @Override
+            public CompletableResultCode export(Collection<SpanData> spans) {
+                return pendingExport;
+            }
+
+            @Override
+            public CompletableResultCode flush() {
+                return CompletableResultCode.ofSuccess();
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        io.opentelemetry.sdk.trace.SpanProcessor hungProcessor = new io.opentelemetry.sdk.trace.SpanProcessor() {
+            @Override
+            public void onStart(
+                    io.opentelemetry.context.Context parentContext, io.opentelemetry.sdk.trace.ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return hungProcessorShutdown;
+            }
+        };
+        Telemetry t = O11y.init(O11yOptions.builder()
+                .serviceName("scheduler-teardown")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleOutput(new ByteArrayOutputStream())
+                .runtimeMetrics(false)
+                .env(Map.of(
+                        "OTEL_METRICS_EXPORTER", "none",
+                        "OTEL_LOGS_EXPORTER", "none",
+                        "OTEL_BSP_SCHEDULE_DELAY", "5",
+                        "OTEL_BSP_EXPORT_TIMEOUT", "5000"))
+                .spanExporter(slowExporter)
+                .addSpanProcessor(hungProcessor)
+                .build());
+        try {
+            t.tracer("t").spanBuilder("sp").startSpan().end();
+            // Wait briefly for the batch worker to start the pending export and create the timeout scheduler.
+            long waitEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            boolean schedulerSeen = false;
+            while (System.nanoTime() - waitEnd < 0L) {
+                if (hasAliveThreadNamed("libo11y-export-timeout-traces")) {
+                    schedulerSeen = true;
+                    break;
+                }
+                Thread.sleep(10);
+            }
+            assertTrue(schedulerSeen, "expected libo11y-export-timeout-traces scheduler thread to start");
+
+            ShutdownReport report = t.shutdown(Duration.ofMillis(80));
+            assertFalse(report.isOk(), "hung processor must time out shutdown");
+            assertInstanceOf(TimeoutException.class, report.traceError());
+
+            // The scheduler thread must exit once shutdown hits its deadline, even while hungProcessor stays pending.
+            long exitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            boolean exited = false;
+            while (System.nanoTime() - exitDeadline < 0L) {
+                if (!hasAliveThreadNamed("libo11y-export-timeout-traces")) {
+                    exited = true;
+                    break;
+                }
+                Thread.sleep(10);
+            }
+            assertTrue(exited, "libo11y-export-timeout-traces scheduler remained alive after timed-out shutdown");
+        } finally {
+            pendingExport.succeed();
+            hungProcessorShutdown.succeed();
+        }
+    }
+
+    private static boolean hasAliveThreadNamed(String name) {
+        return Thread.getAllStackTraces().keySet().stream().anyMatch(th -> th.isAlive() && name.equals(th.getName()));
+    }
+
+    @Test
+    void metricExportTimeoutDefaultsToThirtySecondsIndependentlyOfInterval() throws Exception {
+        // With OTEL_METRIC_EXPORT_INTERVAL=40ms and OTEL_METRIC_EXPORT_TIMEOUT unset,
+        // a 100ms export must NOT be expired at 40ms because default timeout is 30s.
+        java.util.concurrent.ScheduledExecutorService pool =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r ->
+                        Thread.ofPlatform().daemon().name("test-metric-slow").unstarted(r));
+        io.opentelemetry.sdk.metrics.export.MetricExporter exporter =
+                new io.opentelemetry.sdk.metrics.export.MetricExporter() {
+                    @Override
+                    public CompletableResultCode export(
+                            Collection<io.opentelemetry.sdk.metrics.data.MetricData> metrics) {
+                        CompletableResultCode res = new CompletableResultCode();
+                        var unused = pool.schedule(res::succeed, 100, TimeUnit.MILLISECONDS);
+                        return res;
+                    }
+
+                    @Override
+                    public CompletableResultCode flush() {
+                        return CompletableResultCode.ofSuccess();
+                    }
+
+                    @Override
+                    public CompletableResultCode shutdown() {
+                        return CompletableResultCode.ofSuccess();
+                    }
+
+                    @Override
+                    public io.opentelemetry.sdk.metrics.data.AggregationTemporality getAggregationTemporality(
+                            io.opentelemetry.sdk.metrics.InstrumentType instrumentType) {
+                        return io.opentelemetry.sdk.metrics.data.AggregationTemporality.CUMULATIVE;
+                    }
+                };
+        // Verify O11y resolves a 30-second metric export timeout independently of OTEL_METRIC_EXPORT_INTERVAL.
+        ing.o11y.libo11y.internal.O11yEnvParser.ParsedEnv parsed =
+                ing.o11y.libo11y.internal.O11yEnvParser.parse(Map.of("OTEL_METRIC_EXPORT_INTERVAL", "40"));
+        assertEquals(Duration.ofMillis(40), parsed.metricExportInterval());
+        Duration resolvedTimeout = O11y.resolveMetricExportTimeout(parsed);
+        assertEquals(Duration.ofSeconds(30), resolvedTimeout);
+
+        ing.o11y.libo11y.internal.ExportFailures failures = new ing.o11y.libo11y.internal.ExportFailures(
+                ing.o11y.libo11y.spec.generated.Spec.Signal.METRICS, resolvedTimeout);
+        io.opentelemetry.sdk.metrics.export.PeriodicMetricReader reader =
+                io.opentelemetry.sdk.metrics.export.PeriodicMetricReader.builder(failures.observe(exporter))
+                        .setInterval(parsed.metricExportInterval())
+                        .setExporterTimeout(resolvedTimeout)
+                        .build();
+        Telemetry t = O11y.init(O11yOptions.builder()
+                .hermetic()
+                .serviceName("metric-timeout-default")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleOutput(new ByteArrayOutputStream())
+                .runtimeMetrics(false)
+                .metricReader(reader)
+                .build());
+        try {
+            t.meter("m").counterBuilder("c").build().add(1L);
+            ing.o11y.libo11y.internal.ExportFailures.Window w = failures.open();
+            ShutdownReport report = t.forceFlush(Duration.ofSeconds(2));
+            Throwable exportErr = w.close();
+            assertTrue(report.isOk(), "" + report);
+            assertEquals(null, exportErr, "100ms export must succeed under independent 30s default timeout");
+        } finally {
+            t.shutdown(Duration.ofSeconds(2));
+            failures.close();
+            pool.shutdownNow();
+        }
+    }
 }

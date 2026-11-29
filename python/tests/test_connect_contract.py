@@ -654,6 +654,15 @@ def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_
             del resp1
             assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
             assert current_record() is caller_rec
+            # Orphaned unstarted WSGI stream finalizes on the background worker (not in __del__).
+            import time
+
+            deadline = time.monotonic() + 2.0
+            while (
+                len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) < 2
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
             assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 2
 
             # 2. Early close after consuming one chunk: finalizes once, caller context stays clean.
@@ -667,6 +676,12 @@ def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_
             getattr(resp2, "close")()  # noqa: B009
             del it2, resp2
             assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            deadline = time.monotonic() + 2.0
+            while (
+                len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) < 3
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
             assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 3
 
             # 3. Full exhaustion: finalizes once.
@@ -693,3 +708,49 @@ def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_
         assert (server_spans[4].attributes or {})["rpc.response.status_code"] == "INTERNAL"
         pts = rec.metric_points("rpc.server.call.duration")
         assert sum(p["count"] for p in pts) == 5
+
+
+async def test_connect_async_server_stream_isolates_context_and_cross_task_aclose() -> None:
+    from connectrpc.request import Headers as ConnectHeaders
+
+    from libo11y.record import current_record, start_record
+
+    async def _server_stream(_req: StringValue, _ctx: RPCContext) -> AsyncIterator[StringValue]:
+        cur_span = trace.get_current_span()
+        assert cur_span.get_span_context().is_valid
+        current_record().set("stream.step", 1)
+        yield StringValue(value="one")
+        yield StringValue(value="two")
+
+    with start_recorder(service_name="connect-async-stream") as rec:
+        interceptor = instrument.server_interceptor(telemetry=rec.telemetry, canonical_line=True)
+        caller_tracer = rec.telemetry.tracer_provider.get_tracer("caller")
+        with (
+            caller_tracer.start_as_current_span("caller-root") as caller_span,
+            start_record() as caller_rec,
+        ):
+            caller_sc = caller_span.get_span_context()
+            ctx: RPCContext = RequestContext(
+                method=STREAM,
+                http_method="POST",
+                request_headers=ConnectHeaders(),
+            )
+            stream = interceptor.intercept_server_stream(
+                _server_stream, StringValue(value="go"), ctx
+            )
+            first = await anext(stream)
+            assert first.value == "one"
+            # While yielded, caller context is untouched (no server span or record leaked).
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert current_record() is caller_rec
+
+            # Closing from a separate task must not raise ValueError and must finish the span.
+            aclose = getattr(stream, "aclose")  # noqa: B009
+            await asyncio.create_task(aclose())
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert current_record() is caller_rec
+
+        server_spans = [s for s in rec.spans() if s.kind is SpanKind.SERVER]
+        assert len(server_spans) == 1
+        assert (server_spans[0].attributes or {})["rpc.response.status_code"] == "OK"
+        rec.assert_conforms()

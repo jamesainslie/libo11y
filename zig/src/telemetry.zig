@@ -258,7 +258,6 @@ pub const Telemetry = struct {
     owned_otlp_grpc_log_exporter: ?*otlp_grpc_log.GrpcLogExporter = null,
     owned_batch_log_processor: ?*log_processor.BatchLogProcessor = null,
 
-    owned_views: []metric_view.View = &.{},
     meter_provider: ?*metric_meter.MeterProvider = null,
     process_metrics: ?*process_metrics_mod.ProcessMetrics = null,
     tracer_provider: ?*tracer_mod.TracerProvider = null,
@@ -281,17 +280,21 @@ pub const Telemetry = struct {
     dropped_task: DroppedTask = undefined,
     dropped_task_started: bool = false,
 
-    /// Shuts down the pipeline if not already shut down, then frees all owned
-    /// memory.
+    /// Shuts down the pipeline if not already shut down, waits for the elected
+    /// shutdown call, background shutdown tasks, and any in-flight global
+    /// `std.log` readers, then frees all owned memory.
     pub fn deinit(self: *Telemetry) void {
         if (!self.shutdown_started.load(.acquire)) {
             _ = self.shutdown(null);
-        } else {
-            // Not `shutdown_done`: the call that shut down is still writing
-            // its dropped events after it has published the result.
-            self.shutdown_returned.waitUncancelable(self.io);
         }
+        // Always wait for the elected shutdown caller to return, even if
+        // another caller won the election between the load above and
+        // `shutdown`, before reading task state or freeing owned memory.
+        self.shutdown_returned.waitUncancelable(self.io);
         self.joinShutdownTasks();
+        if (self.global) {
+            log_pipeline_mod.drainStdLogTarget(&self.log_pipeline);
+        }
         self.destroyOwned();
     }
 
@@ -350,6 +353,11 @@ pub const Telemetry = struct {
 
         fn run(task: *DroppedTask) void {
             const t = task.telemetry;
+            // Match Go's context.WithoutCancel: dropped-event writes are not
+            // canceled by shutdown teardown or deinit so surviving sinks do
+            // not lose or tear the o11y.telemetry.dropped line.
+            const prev = t.io.swapCancelProtection(.blocked);
+            defer _ = t.io.swapCancelProtection(prev);
             if (task.report.logs) |err| t.emitDropped(.logs, err);
             if (task.report.metrics) |err| t.emitDropped(.metrics, err);
             if (task.report.traces) |err| t.emitDropped(.traces, err);
@@ -416,7 +424,9 @@ pub const Telemetry = struct {
 
         self.shutdown_report = report;
         if (self.global) {
-            log_pipeline_mod.clearStdLogTarget(&self.log_pipeline);
+            // Detach without waiting for existing std.log readers so a blocked
+            // sink cannot hold shutdown past its deadline. deinit drains them.
+            log_pipeline_mod.detachStdLogTarget(&self.log_pipeline);
             setup_active.store(false, .release);
         }
         // The result is published before the dropped events are written,
@@ -425,11 +435,12 @@ pub const Telemetry = struct {
 
         // Emit o11y.telemetry.dropped to surviving sinks (console + extra) for
         // any signal that failed to shut down cleanly, waiting at most until
-        // the caller's deadline.
+        // the caller's deadline. If no task can be started, skip the
+        // best-effort write rather than blocking inline past the deadline.
         if (!report.ok()) {
             self.dropped_task = .{ .telemetry = self, .report = report };
-            self.dropped_task_started = true;
             if (self.io.concurrent(DroppedTask.run, .{&self.dropped_task})) |future| {
+                self.dropped_task_started = true;
                 self.dropped_task.future = future;
                 if (self.dropped_task.done.waitTimeout(self.io, deadline_mod.timeout(deadline))) |_| {
                     if (self.dropped_task.future) |*f| {
@@ -437,20 +448,20 @@ pub const Telemetry = struct {
                         self.dropped_task.future = null;
                     }
                 } else |_| {
-                    // Best effort: deinit joins the task before freeing the SDK.
+                    // Best effort: deinit awaits the task before freeing the SDK.
                 }
-            } else |_| {
-                DroppedTask.run(&self.dropped_task);
-            }
+            } else |_| {}
         }
 
         return report;
     }
 
     /// Waits for a signal shutdown or dropped-event write that outlived its
-    /// caller's deadline. It asks the task to stop first. A part that ignores
-    /// both its deadline and cancellation holds `deinit` until it returns,
-    /// because the SDK cannot be freed under a task that still uses it.
+    /// caller's deadline. Signal shutdown tasks are asked to cancel first; the
+    /// dropped-event task is awaited without canceling so surviving sinks
+    /// finish writing `o11y.telemetry.dropped`. A part that blocks holds
+    /// `deinit` until it returns, because the SDK cannot be freed under a task
+    /// that still uses it.
     fn joinShutdownTasks(self: *Telemetry) void {
         if (self.shutdown_tasks_started) {
             for (&self.shutdown_tasks) |*task| {
@@ -462,7 +473,7 @@ pub const Telemetry = struct {
         }
         if (self.dropped_task_started) {
             if (self.dropped_task.future) |*future| {
-                future.cancel(self.io);
+                future.await(self.io);
                 self.dropped_task.future = null;
             }
         }
@@ -688,7 +699,6 @@ pub const Telemetry = struct {
         if (self.owned_periodic_reader) |pr| pr.destroy();
         if (self.owned_otlp_metric_exporter) |ex| ex.destroy();
         if (self.owned_otlp_grpc_metric_exporter) |ex| ex.destroy();
-        if (self.owned_views.len > 0) gpa.free(self.owned_views);
 
         self.log_pipeline.deinit();
         self.summary.deinit();
@@ -789,9 +799,12 @@ fn finishBuild(
     const gpa = self.gpa;
     const io = self.io;
 
-    // Install error handler.
+    // Install error handler and report any deferred resource parsing warnings.
     self.error_handler = options.error_handler orelse self.default_error_handler.handler();
     self.scope_name = options.scope_name;
+    for (self.owned_resource.warnings) |w| {
+        self.warnConfig(options, "{s}", .{w});
+    }
 
     // Check OTEL_SDK_DISABLED.
     const disabled_info = parseSdkDisabled(options.env);
@@ -815,17 +828,21 @@ fn finishBuild(
     };
 
     // Views (explicit views + histogram_buckets convenience entries).
+    // MeterProvider.create deep-copies all inner strings and slices into its
+    // own arena, so this temporary slice is freed once create returns.
     const total_views = options.views.len + options.histogram_buckets.len;
-    if (total_views > 0) {
-        self.owned_views = try gpa.alloc(metric_view.View, total_views);
-        @memcpy(self.owned_views[0..options.views.len], options.views);
+    const temp_views: []metric_view.View = if (total_views > 0) blk: {
+        const v = try gpa.alloc(metric_view.View, total_views);
+        @memcpy(v[0..options.views.len], options.views);
         for (options.histogram_buckets, 0..) |hb, i| {
-            self.owned_views[options.views.len + i] = .{
+            v[options.views.len + i] = .{
                 .instrument_name = hb.instrument_name,
                 .aggregation = .{ .explicit_bucket_histogram = .{ .boundaries = hb.boundaries } },
             };
         }
-    }
+        break :blk v;
+    } else &.{};
+    defer if (temp_views.len > 0) gpa.free(temp_views);
 
     // MeterProvider.
     var readers_buf: [1]metric_reader.Reader = undefined;
@@ -900,7 +917,7 @@ fn finishBuild(
     self.meter_provider = try metric_meter.MeterProvider.create(gpa, io, .{
         .resource = self.owned_resource.resource,
         .readers = readers_buf[0..reader_count],
-        .views = self.owned_views,
+        .views = temp_views,
         .exemplar_filter = exemplar_filter,
         .policy = self.policy.attributePolicy(),
     });
@@ -1001,9 +1018,11 @@ fn finishBuild(
         }
     }
 
+    const span_limits: span_mod.Limits = if (options.env.isHermetic()) .{} else span_mod.limitsFromEnv(options.env);
     self.tracer_provider = try tracer_mod.TracerProvider.create(gpa, io, .{
         .resource = self.owned_resource.resource,
         .sampler = resolved_sampler,
+        .limits = span_limits,
         .processors = span_procs_buf[0..span_proc_count],
         .policy = self.policy.attributePolicy(),
     });
@@ -1125,7 +1144,6 @@ fn cleanupPartial(self: *Telemetry) void {
     if (self.owned_periodic_reader) |pr| pr.destroy();
     if (self.owned_otlp_metric_exporter) |ex| ex.destroy();
     if (self.owned_otlp_grpc_metric_exporter) |ex| ex.destroy();
-    if (self.owned_views.len > 0) gpa.free(self.owned_views);
     self.log_pipeline.deinit();
     self.summary.deinit();
     if (self.composite_propagator) |c| c.deinit(gpa);
@@ -2788,4 +2806,367 @@ test "shutdown returns by its deadline even when a dropped-event sink blocks" {
     bs.entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
         return error.TestUnexpectedResult;
     };
+}
+
+test "global shutdown returns by its deadline while stdLogFn is blocked, and deinit drains it" {
+    const BlockingWriter = struct {
+        io: Io,
+        in_write: Io.Event = .unset,
+        release_write: Io.Event = .unset,
+
+        fn write(ptr: *anyopaque, bytes: []const u8) log_pipeline_mod.ConsoleWriter.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.indexOf(u8, bytes, "blocked-std-log") != null) {
+                self.in_write.set(self.io);
+                self.release_write.waitUncancelable(self.io);
+            }
+        }
+        fn writer(self: *@This()) log_pipeline_mod.ConsoleWriter {
+            return .{ .custom = .{ .ptr = self, .writeFn = write } };
+        }
+    };
+
+    var bw: BlockingWriter = .{ .io = testing.io };
+    const t = try setup(testing.allocator, testing.io, .{
+        .service_name = "stdlog-shutdown-bound",
+        .environment = "test",
+        .console_writer = bw.writer(),
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+
+    var logger_task = try testing.io.concurrent(struct {
+        fn run() void {
+            log_pipeline_mod.stdLogFn(.info, .default, "blocked-std-log", .{});
+        }
+    }.run, .{});
+
+    bw.in_write.waitUncancelable(testing.io);
+
+    // Shutdown must detach the global std.log target and return promptly
+    // without blocking on the in-flight stdLogFn reader.
+    const started = Io.Clock.awake.now(testing.io);
+    const report = t.shutdown(.fromMilliseconds(40));
+    const elapsed_ms = @divTrunc(Io.Clock.awake.now(testing.io).nanoseconds - started.nanoseconds, std.time.ns_per_ms);
+    try testing.expect(report.ok());
+    try testing.expect(elapsed_ms < 500);
+
+    // deinit must still wait for the in-flight stdLogFn reader before freeing.
+    var deinit_done: std.atomic.Value(bool) = .init(false);
+    var deinit_task = try testing.io.concurrent(struct {
+        fn run(sdk: *Telemetry, done: *std.atomic.Value(bool)) void {
+            sdk.deinit();
+            done.store(true, .release);
+        }
+    }.run, .{ t, &deinit_done });
+
+    testing.io.sleep(.fromMilliseconds(15), .awake) catch {};
+    try testing.expect(!deinit_done.load(.acquire));
+
+    bw.release_write.set(testing.io);
+    logger_task.await(testing.io);
+    deinit_task.await(testing.io);
+    try testing.expect(deinit_done.load(.acquire));
+}
+
+test "deinit does not cancel a cancel-honoring dropped-event sink" {
+    const StuckSpan = struct {
+        release: Io.Event = .unset,
+
+        fn spanProcessor(self: *@This()) processor.SpanProcessor {
+            return .{ .ptr = self, .vtable = &.{ .onStart = onStart, .onEnd = onEnd, .forceFlush = flush, .shutdown = shutdownFn } };
+        }
+        fn onStart(_: *anyopaque, _: Context, _: *span_mod.SpanData) void {}
+        fn onEnd(_: *anyopaque, _: *const span_mod.SpanData) void {}
+        fn flush(_: *anyopaque, _: Deadline) processor.ExportError!void {}
+        fn shutdownFn(ptr: *anyopaque, _: Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.release.waitUncancelable(testing.io);
+        }
+    };
+    const CancelSensitiveSink = struct {
+        io: Io,
+        completed: std.atomic.Value(bool) = .init(false),
+        canceled: std.atomic.Value(bool) = .init(false),
+
+        fn enabled(_: *anyopaque, _: Context, _: log_pipeline_mod.Level) bool {
+            return true;
+        }
+        fn emit(ptr: *anyopaque, _: Context, rec: log_pipeline_mod.SinkRecord) log_pipeline_mod.LogSink.SinkError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            for (rec.attributes) |kv| {
+                if (std.mem.eql(u8, kv.key, spec.event_name_key) and
+                    kv.value == .string and
+                    std.mem.eql(u8, kv.value.string, spec.event.telemetry_dropped))
+                {
+                    // Cancelable sleep simulates a cancelable stdout/network write.
+                    self.io.sleep(.fromMilliseconds(30), .awake) catch {
+                        self.canceled.store(true, .release);
+                        return;
+                    };
+                    self.completed.store(true, .release);
+                    return;
+                }
+            }
+        }
+        fn sink(self: *@This()) log_pipeline_mod.LogSink {
+            return .{ .ptr = self, .vtable = &.{ .enabled = enabled, .emit = emit } };
+        }
+    };
+
+    var stuck: StuckSpan = .{};
+    var sink_state: CancelSensitiveSink = .{ .io = testing.io };
+    const extra_sinks = [_]log_pipeline_mod.LogSink{sink_state.sink()};
+
+    {
+        const t = try init(testing.allocator, testing.io, .{
+            .service_name = "drop-nocancel-svc",
+            .environment = "test",
+            .console_enabled = false,
+            .runtime_metrics = false,
+            .span_processor = stuck.spanProcessor(),
+            .extra_log_sinks = &extra_sinks,
+        });
+        defer t.deinit();
+        defer stuck.release.set(testing.io);
+
+        // The stuck processor consumes the whole deadline, so shutdown returns
+        // immediately after starting DroppedTask; deinit runs right after.
+        const report = t.shutdown(.fromMilliseconds(30));
+        try testing.expectEqual(@as(?processor.ExportError, error.Timeout), report.traces);
+    }
+
+    try testing.expect(!sink_state.canceled.load(.acquire));
+    try testing.expect(sink_state.completed.load(.acquire));
+}
+
+test "hashed wide array and cyclic map produce identical PII tokens on console, extra sinks, and OTLP" {
+    const pii_key = "0123456789abcdef0123456789abcdef";
+    var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
+    defer log_exp.deinit();
+    var console: TestConsole = .{ .gpa = testing.allocator };
+    defer console.deinit();
+
+    const CaptureSink = struct {
+        gpa: Allocator,
+        last_tok: ?[]u8 = null,
+
+        fn enabled(_: *anyopaque, _: Context, _: log_pipeline_mod.Level) bool {
+            return true;
+        }
+        fn emit(ptr: *anyopaque, _: Context, rec: log_pipeline_mod.SinkRecord) log_pipeline_mod.LogSink.SinkError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            for (rec.attributes) |kv| {
+                if (std.mem.eql(u8, kv.key, "host.ip") and kv.value == .string) {
+                    if (self.last_tok) |old| self.gpa.free(old);
+                    self.last_tok = self.gpa.dupe(u8, kv.value.string) catch null;
+                }
+            }
+        }
+        fn sink(self: *@This()) log_pipeline_mod.LogSink {
+            return .{ .ptr = self, .vtable = &.{ .enabled = enabled, .emit = emit } };
+        }
+        fn deinit(self: *@This()) void {
+            if (self.last_tok) |old| self.gpa.free(old);
+        }
+    };
+    var cap: CaptureSink = .{ .gpa = testing.allocator };
+    defer cap.deinit();
+    const extra_sinks = [_]log_pipeline_mod.LogSink{cap.sink()};
+
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "pii-legs-svc",
+        .environment = "test",
+        .pii_mode = .hash,
+        .pii_hash_key = pii_key,
+        .console_writer = console.writer(),
+        .log_exporter = log_exp.exporter(),
+        .extra_log_sinks = &extra_sinks,
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t.deinit();
+
+    // 1. Cyclic map under host.ip.
+    var cyclic: [1]log_record.KeyValue = undefined;
+    cyclic[0] = .{ .key = "self", .value = .{ .map = &cyclic } };
+    const cyclic_attrs = [_]log_record.KeyValue{.{ .key = "host.ip", .value = .{ .map = &cyclic } }};
+    t.logger().info(.background, "cyclic", @as([]const log_record.KeyValue, &cyclic_attrs));
+    _ = t.forceFlush(.fromSeconds(5));
+    const otlp_cyclic = log_record.find(log_exp.records.items[0].attributes, "host.ip").?.string;
+    try testing.expectEqualStrings(cap.last_tok.?, otlp_cyclic);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, otlp_cyclic) != null);
+
+    // 2. Wide array (>2048 elements) under host.ip.
+    const wide = try testing.allocator.alloc(log_record.Value, 2100);
+    defer testing.allocator.free(wide);
+    for (wide, 0..) |*v, i| v.* = .{ .int = @intCast(i) };
+    const wide_attrs = [_]log_record.KeyValue{.{ .key = "host.ip", .value = .{ .array = wide } }};
+    t.logger().info(.background, "wide", @as([]const log_record.KeyValue, &wide_attrs));
+    _ = t.forceFlush(.fromSeconds(5));
+    const otlp_wide = log_record.find(log_exp.records.items[1].attributes, "host.ip").?.string;
+    try testing.expectEqualStrings(cap.last_tok.?, otlp_wide);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, otlp_wide) != null);
+}
+
+test "Telemetry.event drops event on OTLP leg when OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT=0" {
+    var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
+    defer log_exp.deinit();
+
+    const env_pairs = [_][2][]const u8{
+        .{ "OTEL_TRACES_EXPORTER", "none" },
+        .{ "OTEL_METRICS_EXPORTER", "none" },
+        .{ "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "0" },
+    };
+    const t = try init(testing.allocator, testing.io, .{
+        .env = .{ .pairs = &env_pairs },
+        .service_name = "event-zero-limit",
+        .environment = "test",
+        .console_enabled = false,
+        .log_exporter = log_exp.exporter(),
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t.deinit();
+
+    t.event(.background, "order.placed", .{ .order_id = "o1" });
+    _ = t.forceFlush(.fromSeconds(5));
+    // OTLP leg cannot carry event.name with count limit 0, so the event must be dropped.
+    try testing.expectEqual(@as(usize, 0), log_exp.records.items.len);
+}
+
+test "TracerProvider honors OTEL_SPAN_* and OTEL_ATTRIBUTE_* limits outside hermetic mode" {
+    var span_exp = memory_exporter.InMemoryExporter.init(testing.allocator, testing.io);
+    defer span_exp.deinit();
+    var sp_proc = processor.SimpleSpanProcessor.init(testing.io, span_exp.exporter(), .{});
+
+    const env_pairs = [_][2][]const u8{
+        .{ "OTEL_TRACES_EXPORTER", "none" },
+        .{ "OTEL_METRICS_EXPORTER", "none" },
+        .{ "OTEL_LOGS_EXPORTER", "none" },
+        .{ "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "4" },
+        .{ "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "2" },
+    };
+    const t = try init(testing.allocator, testing.io, .{
+        .env = .{ .pairs = &env_pairs },
+        .service_name = "span-limits-svc",
+        .environment = "test",
+        .console_enabled = false,
+        .span_processor = sp_proc.processor(),
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t.deinit();
+
+    var sp = t.tracer("app").start(.background, "op", .{
+        .attributes = &.{
+            attribute.kv("k1", "abcdefgh"),
+            attribute.kv("k2", "v2"),
+            attribute.kv("k3", "dropped"),
+        },
+    });
+    sp.end();
+
+    try testing.expectEqual(@as(usize, 1), span_exp.spans.items.len);
+    const s = span_exp.spans.items[0];
+    try testing.expectEqual(@as(usize, 2), s.attributes.items.len);
+    try testing.expectEqualStrings("abcd", attribute.find(s.attributes.items, "k1").?.string);
+    try testing.expectEqual(@as(?attribute.Value, null), attribute.find(s.attributes.items, "k3"));
+}
+
+test "Options.views and histogram_buckets survive caller freeing config buffers after init" {
+    var reader = metric_reader.ManualReader.init(testing.io, .{});
+
+    const inst_name = try testing.allocator.dupe(u8, "req.latency");
+    const bounds = try testing.allocator.dupe(f64, &.{ 1.0, 5.0 });
+    const attr_key = try testing.allocator.dupe(u8, "route");
+    const attr_keys = try testing.allocator.dupe([]const u8, &.{attr_key});
+    const views_slice = try testing.allocator.dupe(metric_view.View, &.{.{
+        .instrument_name = inst_name,
+        .attribute_keys = attr_keys,
+    }});
+    const buckets_slice = try testing.allocator.dupe(HistogramBuckets, &.{.{
+        .instrument_name = inst_name,
+        .boundaries = bounds,
+    }});
+
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "views-owned-svc",
+        .environment = "test",
+        .console_enabled = false,
+        .metric_reader = reader.reader(),
+        .views = views_slice,
+        .histogram_buckets = buckets_slice,
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t.deinit();
+
+    // Poison and free every caller buffer before creating or recording on the histogram.
+    @memset(inst_name, 'X');
+    @memset(attr_key, 'Y');
+    bounds[0] = 999.0;
+    testing.allocator.free(inst_name);
+    testing.allocator.free(bounds);
+    testing.allocator.free(attr_key);
+    testing.allocator.free(attr_keys);
+    testing.allocator.free(views_slice);
+    testing.allocator.free(buckets_slice);
+
+    const h = t.meter("app").histogram(f64, "req.latency", .{});
+    h.record(.background, 2.5, &.{ attribute.kv("route", "/ok"), attribute.kv("extra", "drop") });
+
+    var rm = try reader.collect(testing.allocator);
+    defer rm.deinit();
+    var saw_custom_bounds = false;
+    for (rm.scope_metrics) |sm| {
+        for (sm.metrics) |m| {
+            if (std.mem.eql(u8, m.name, "req.latency")) {
+                switch (m.data) {
+                    .histogram => |hd| {
+                        for (hd.data_points) |dp| {
+                            if (dp.bounds.len == 2 and dp.bounds[0] == 1.0 and dp.bounds[1] == 5.0) {
+                                saw_custom_bounds = true;
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+    try testing.expect(saw_custom_bounds);
+}
+
+test "OTEL_RESOURCE_ATTRIBUTES keeps raw value on bad escape and reports malformed entries" {
+    const WarnCap = struct {
+        count: usize = 0,
+        fn report(ptr: ?*anyopaque, component: []const u8, _: processor.ExportError, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (std.mem.eql(u8, component, "configuration")) self.count += 1;
+        }
+    };
+    var cap: WarnCap = .{};
+
+    const env_pairs = [_][2][]const u8{
+        .{ "OTEL_TRACES_EXPORTER", "none" },
+        .{ "OTEL_METRICS_EXPORTER", "none" },
+        .{ "OTEL_LOGS_EXPORTER", "none" },
+        .{ "OTEL_RESOURCE_ATTRIBUTES", "service.namespace=a%2Cb%zz,missing_equals" },
+    };
+    const t = try init(testing.allocator, testing.io, .{
+        .env = .{ .pairs = &env_pairs },
+        .service_name = "res-warn-svc",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .startup_summary = false,
+        .error_handler = .{ .ptr = &cap, .report = WarnCap.report },
+    });
+    defer t.deinit();
+
+    // Bad % escape retains original raw value (matching Go), and both bad escape
+    // and missing '=' are reported as configuration warnings.
+    try testing.expectEqualStrings("a%2Cb%zz", attribute.find(t.resource().attributes, "service.namespace").?.string);
+    try testing.expectEqual(@as(usize, 2), cap.count);
 }

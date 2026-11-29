@@ -13,7 +13,16 @@ from typing import Annotated, cast
 
 import pytest
 
-from libo11y.redact import Masked, Secret, json_default, redacted, render_redacted
+from libo11y.redact import (
+    MASK,
+    REDACTED,
+    SECRET,
+    Masked,
+    Secret,
+    json_default,
+    redacted,
+    render_redacted,
+)
 
 # Finding 5: annotations resolve under `from __future__ import annotations`.
 
@@ -334,3 +343,96 @@ def test_pep695_type_aliases_redact_and_validate_tags() -> None:
         @dataclasses.dataclass
         class _WithCyclicAlias:
             token: _ModuleCyclic
+
+
+type _IdentityAlias[T] = T
+type _MaskedBoxAlias[T] = Annotated[T, MASK]
+type _SecretStrAlias = Annotated[str, SECRET]
+type _ChainedWrapAlias[U] = _IdentityAlias[_MaskedBoxAlias[U]]
+
+
+def test_redacted_substitutes_generic_alias_args_and_handles_unions_and_containers() -> None:
+    from typing import Optional
+
+    @redacted
+    @dataclasses.dataclass
+    class _RichAnnotations:
+        opt_pipe: Annotated[str, SECRET] | None
+        opt_typing: Optional[Annotated[str, SECRET]]  # noqa: UP045
+        none_first: None | Annotated[str, SECRET]  # noqa: RUF036
+        alias_union: _SecretStrAlias | None
+        sibling_union: _SecretStrAlias | _SecretStrAlias | None
+        identity_secret: _IdentityAlias[Annotated[str, SECRET]]
+        identity_alias: _IdentityAlias[_SecretStrAlias]
+        masked_secret: _MaskedBoxAlias[_SecretStrAlias]
+        chained_secret: _ChainedWrapAlias[_SecretStrAlias]
+        secret_list: list[Annotated[str, SECRET]]
+        masked_list: list[Annotated[str, MASK]]
+        secret_dict: dict[str, _SecretStrAlias]
+        non_string_meta: list[Annotated[str, object()]]
+
+    inst = _RichAnnotations(
+        opt_pipe="s1",
+        opt_typing="s2",
+        none_first="s3",
+        alias_union="s4",
+        sibling_union="s5",
+        identity_secret="s6",
+        identity_alias="s7",
+        masked_secret="s8",
+        chained_secret="s9",
+        secret_list=["s10"],
+        masked_list=["abcd"],
+        secret_dict={"k": "s11"},
+        non_string_meta=["visible"],
+    )
+    rendered = cast(dict[str, object], render_redacted(inst))
+    for key in (
+        "opt_pipe",
+        "opt_typing",
+        "none_first",
+        "alias_union",
+        "sibling_union",
+        "identity_secret",
+        "identity_alias",
+        "masked_secret",
+        "chained_secret",
+        "secret_list",
+        "secret_dict",
+    ):
+        assert rendered[key] == REDACTED, f"{key} leaked: {rendered[key]!r}"
+    assert rendered["masked_list"] == ["XXXX"]
+    assert rendered["non_string_meta"] == ["visible"]
+    text = repr(inst)
+    for leak in ("s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "abcd"):
+        assert leak not in text
+    assert "visible" in text
+
+    # Unknown tags inside unions, generic alias arguments, or container args fail at definition.
+    with pytest.raises(TypeError, match="unknown redaction tag"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _BadUnion:
+            a: Annotated[str, "secrte"] | None = None
+
+    with pytest.raises(TypeError, match="unknown redaction tag"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _BadUnionSecond:
+            a: Annotated[str, SECRET] | Annotated[str, "secrte"] = ""
+
+    with pytest.raises(TypeError, match="unknown redaction tag"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _BadGenericArg:
+            a: _MaskedBoxAlias[Annotated[str, "not_a_real_tag"]] = ""
+
+    with pytest.raises(TypeError, match="unknown redaction tag"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _BadContainerArg:
+            a: list[Annotated[str, "secrte"]]

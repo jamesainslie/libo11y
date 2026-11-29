@@ -172,24 +172,24 @@ class OtlpSignalEnvTest {
     }
 
     @Test
-    void baseHttpEndpointWithPathAndQueryAppendsSignalSuffixToPath() {
+    void baseHttpEndpointWithPathAndQueryAppendsSignalSuffixAndDropsQueryAndFragment() {
         Map<String, String> env = new HashMap<>();
         env.put("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318/ingest?flag=1&tenant=a%20b#frag");
         O11yEnvParser.ParsedEnv parsed = O11yEnvParser.parse(env);
         assertEquals(
-                "http://localhost:4318/ingest/v1/traces?flag=1&tenant=a%20b#frag",
+                "http://localhost:4318/ingest/v1/traces",
                 parsed.otlp(O11yEnvParser.TRACES).endpoint());
         assertEquals(
-                "http://localhost:4318/ingest/v1/metrics?flag=1&tenant=a%20b#frag",
+                "http://localhost:4318/ingest/v1/metrics",
                 parsed.otlp(O11yEnvParser.METRICS).endpoint());
         assertEquals(
-                "http://localhost:4318/ingest/v1/logs?flag=1&tenant=a%20b#frag",
+                "http://localhost:4318/ingest/v1/logs",
                 parsed.otlp(O11yEnvParser.LOGS).endpoint());
 
         O11yEnvParser.ParsedEnv rootQuery =
-                O11yEnvParser.parse(Map.of("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318?flag=1"));
+                O11yEnvParser.parse(Map.of("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318?flag=1#frag"));
         assertEquals(
-                "http://localhost:4318/v1/traces?flag=1",
+                "http://localhost:4318/v1/traces",
                 rootQuery.otlp(O11yEnvParser.TRACES).endpoint());
     }
 

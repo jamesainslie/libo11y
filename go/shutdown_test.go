@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -380,3 +381,171 @@ type errSpanExporter struct{ err error }
 
 func (errSpanExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error { return nil }
 func (e errSpanExporter) Shutdown(context.Context) error                           { return e.err }
+
+type blockingSpanProcessor struct {
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (*blockingSpanProcessor) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (*blockingSpanProcessor) OnEnd(sdktrace.ReadOnlySpan)                     {}
+func (*blockingSpanProcessor) ForceFlush(context.Context) error                { return nil }
+func (p *blockingSpanProcessor) Shutdown(ctx context.Context) error {
+	p.once.Do(func() { close(p.entered) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+type trackingSpanExporter struct {
+	shutdownCalls atomic.Int32
+	stopped       chan struct{}
+	once          sync.Once
+}
+
+func (*trackingSpanExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error { return nil }
+func (e *trackingSpanExporter) Shutdown(context.Context) error {
+	e.shutdownCalls.Add(1)
+	e.once.Do(func() { close(e.stopped) })
+	return nil
+}
+
+type trackingLogExporter struct {
+	shutdownCalls atomic.Int32
+	stopped       chan struct{}
+	once          sync.Once
+}
+
+func (*trackingLogExporter) Export(context.Context, []sdklog.Record) error { return nil }
+func (*trackingLogExporter) ForceFlush(context.Context) error              { return nil }
+func (e *trackingLogExporter) Shutdown(context.Context) error {
+	e.shutdownCalls.Add(1)
+	e.once.Do(func() { close(e.stopped) })
+	return nil
+}
+
+// When shutdown context cancellation cuts TracerProvider.Shutdown or
+// LoggerProvider.Shutdown short, any remaining owned processors (such as the
+// batch span or log processor) must still be stopped once.
+func TestShutdownStopsRemainingProcessorsAfterCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("trace batch processor after blocking injected processor", func(t *testing.T) {
+		t.Parallel()
+		proc := &blockingSpanProcessor{entered: make(chan struct{})}
+		spanExp := &trackingSpanExporter{stopped: make(chan struct{})}
+		sdk, err := o11y.New(context.Background(),
+			o11y.WithServiceName("shutdown-cancel-trace"), o11y.WithEnvironment("test"),
+			o11y.WithoutOTELEnv(), o11y.WithoutRuntimeMetrics(), o11y.WithoutConsoleLog(),
+			o11y.WithSpanProcessor(proc),
+			o11y.WithTraceExporter(spanExp))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- sdk.Shutdown(ctx) }()
+
+		<-proc.entered
+		cancel()
+
+		select {
+		case err = <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("Shutdown error = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Shutdown did not return promptly after cancel")
+		}
+
+		select {
+		case <-spanExp.stopped:
+		case <-time.After(2 * time.Second):
+			t.Fatal("batch span exporter Shutdown was never called after cancel")
+		}
+		if got := spanExp.shutdownCalls.Load(); got != 1 {
+			t.Errorf("span exporter Shutdown called %d times, want 1", got)
+		}
+	})
+
+	t.Run("already canceled context still stops trace and log batch processors", func(t *testing.T) {
+		t.Parallel()
+		spanExp := &trackingSpanExporter{stopped: make(chan struct{})}
+		logExp := &trackingLogExporter{stopped: make(chan struct{})}
+		sdk, err := o11y.New(context.Background(),
+			o11y.WithServiceName("shutdown-precanceled"), o11y.WithEnvironment("test"),
+			o11y.WithoutOTELEnv(), o11y.WithoutRuntimeMetrics(), o11y.WithoutConsoleLog(),
+			o11y.WithTraceExporter(spanExp),
+			o11y.WithLogExporter(logExp))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = sdk.Shutdown(ctx)
+
+		for name, ch := range map[string]chan struct{}{
+			"span exporter": spanExp.stopped,
+			"log exporter":  logExp.stopped,
+		} {
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s Shutdown was never called on pre-canceled context", name)
+			}
+		}
+		if got := spanExp.shutdownCalls.Load(); got != 1 {
+			t.Errorf("span exporter Shutdown called %d times, want 1", got)
+		}
+		if got := logExp.shutdownCalls.Load(); got != 1 {
+			t.Errorf("log exporter Shutdown called %d times, want 1", got)
+		}
+	})
+
+	t.Run("stuck processor ignoring context still stops batch span processor", func(t *testing.T) {
+		t.Parallel()
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		stuck := &unresponsiveSpanProcessor{entered: make(chan struct{}), release: release}
+		spanExp := &trackingSpanExporter{stopped: make(chan struct{})}
+		sdk, err := o11y.New(context.Background(),
+			o11y.WithServiceName("shutdown-stuck-trace"), o11y.WithEnvironment("test"),
+			o11y.WithoutOTELEnv(), o11y.WithoutRuntimeMetrics(), o11y.WithoutConsoleLog(),
+			o11y.WithSpanProcessor(stuck),
+			o11y.WithTraceExporter(spanExp))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		err = sdk.Shutdown(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Shutdown error = %v, want context.DeadlineExceeded", err)
+		}
+		select {
+		case <-spanExp.stopped:
+		case <-time.After(2 * time.Second):
+			t.Fatal("batch span exporter Shutdown was never called when first processor ignored ctx")
+		}
+		if got := spanExp.shutdownCalls.Load(); got != 1 {
+			t.Errorf("span exporter Shutdown called %d times, want 1", got)
+		}
+	})
+}
+
+type unresponsiveSpanProcessor struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (*unresponsiveSpanProcessor) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (*unresponsiveSpanProcessor) OnEnd(sdktrace.ReadOnlySpan)                     {}
+func (*unresponsiveSpanProcessor) ForceFlush(context.Context) error                { return nil }
+func (p *unresponsiveSpanProcessor) Shutdown(context.Context) error {
+	p.once.Do(func() { close(p.entered) })
+	<-p.release
+	return nil
+}

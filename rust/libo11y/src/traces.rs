@@ -337,12 +337,16 @@ pub(crate) fn build_tracer_provider(parts: TraceParts) -> SdkTracerProvider {
         .with_resource(parts.resource)
         .with_span_limits(parts.limits);
     if parts.disabled {
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         if let Some(processor) = parts.processor {
-            let _ = processor.shutdown_with_timeout(Duration::ZERO);
+            stops.push(Box::new(move || {
+                let _ = processor.shutdown_with_timeout(Duration::ZERO);
+            }));
         }
         if let Some(exporter) = parts.exporter {
-            exporter.discard();
+            stops.push(Box::new(move || exporter.discard()));
         }
+        crate::lifecycle::discard_all(stops);
         return builder.with_sampler(Sampler::AlwaysOff).build();
     }
     let mut builder = builder.with_sampler(parts.sampler);

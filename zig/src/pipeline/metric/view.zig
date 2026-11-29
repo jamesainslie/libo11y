@@ -89,8 +89,9 @@ pub const Instrument = struct {
     meter_schema_url: []const u8 = "",
 };
 
-/// A view. Its strings and slices are borrowed and must outlive the
-/// meter provider.
+/// A view. `MeterProvider.create` deep-copies every string and slice inside
+/// each view into its own arena, so callers may free view configuration
+/// buffers immediately after creating a provider or SDK.
 pub const View = struct {
     // Criteria.
     /// The instrument name, with `*` and `?` wildcards.
@@ -134,6 +135,42 @@ pub const View = struct {
     fn isEmpty(v: View) bool {
         return v.instrument_name.len == 0 and v.instrument_description.len == 0 and v.instrument_kind == null and
             v.instrument_unit.len == 0 and v.meter_name.len == 0 and v.meter_version.len == 0 and v.meter_schema_url.len == 0;
+    }
+
+    /// Deep-copies all strings, histogram boundaries, and attribute keys into
+    /// `arena` so the returned `View` owns its memory independently of the
+    /// caller's configuration buffers.
+    pub fn dupe(v: View, arena: std.mem.Allocator) std.mem.Allocator.Error!View {
+        var out = v;
+        if (v.instrument_name.len > 0) out.instrument_name = try arena.dupe(u8, v.instrument_name);
+        if (v.instrument_description.len > 0) out.instrument_description = try arena.dupe(u8, v.instrument_description);
+        if (v.instrument_unit.len > 0) out.instrument_unit = try arena.dupe(u8, v.instrument_unit);
+        if (v.meter_name.len > 0) out.meter_name = try arena.dupe(u8, v.meter_name);
+        if (v.meter_version.len > 0) out.meter_version = try arena.dupe(u8, v.meter_version);
+        if (v.meter_schema_url.len > 0) out.meter_schema_url = try arena.dupe(u8, v.meter_schema_url);
+        if (v.name.len > 0) out.name = try arena.dupe(u8, v.name);
+        if (v.description.len > 0) out.description = try arena.dupe(u8, v.description);
+        if (v.unit.len > 0) out.unit = try arena.dupe(u8, v.unit);
+        if (v.aggregation) |agg| {
+            switch (agg) {
+                .explicit_bucket_histogram => |ebh| {
+                    var copy_ebh = ebh;
+                    if (ebh.boundaries.len > 0) {
+                        copy_ebh.boundaries = try arena.dupe(f64, ebh.boundaries);
+                    }
+                    out.aggregation = .{ .explicit_bucket_histogram = copy_ebh };
+                },
+                else => {},
+            }
+        }
+        if (v.attribute_keys) |keys| {
+            const copy_keys = try arena.alloc([]const u8, keys.len);
+            for (copy_keys, keys) |*dst, src| {
+                dst.* = try arena.dupe(u8, src);
+            }
+            out.attribute_keys = copy_keys;
+        }
+        return out;
     }
 };
 

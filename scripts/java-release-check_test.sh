@@ -49,18 +49,47 @@ fake_bin="$tmp/fake-bin"
 mkdir -p "$fake_bin"
 ln -s "$(command -v find)" "$fake_bin/find"
 ln -s "$(command -v awk)" "$fake_bin/awk"
-if PATH="$fake_bin" bash "$script" --verify-staged-only "$tmp/mismatch/consumer" "$tmp/mismatch/stage" >/dev/null 2>&1; then
-	fail_test "missing cmp must fail closed on unequal files"
-fi
-if PATH="$fake_bin" bash "$script" --verify-staged-only "$tmp/mvn39/consumer" "$tmp/mvn39/stage" >/dev/null 2>&1; then
-	fail_test "missing cmp must fail closed on matching files too"
-fi
+ln -s "$(command -v mktemp)" "$fake_bin/mktemp"
+ln -s "$(command -v rm)" "$fake_bin/rm"
+bash_bin="$(command -v bash)"
+for label in mismatch mvn39; do
+	err_file="$tmp/missing-cmp-$label.err"
+	status=0
+	PATH="$fake_bin" "$bash_bin" "$script" --verify-staged-only "$tmp/$label/consumer" "$tmp/$label/stage" >/dev/null 2>"$err_file" || status=$?
+	if [[ "$status" -ne 1 ]]; then
+		fail_test "missing cmp on $label exited $status, want 1 (stderr: $(cat "$err_file"))"
+	fi
+	if ! grep -q "is not the staged file" "$err_file"; then
+		fail_test "missing cmp on $label did not reach cmp failure (stderr: $(cat "$err_file"))"
+	fi
+done
 pass=$((pass + 1))
 
 # 5. Wrong repository origin fails.
 make_fixture "$tmp/wrong-origin" "same-bytes" "same-bytes" "libo11y-0.1.0.jar>central="
 if "$script" --verify-staged-only "$tmp/wrong-origin/consumer" "$tmp/wrong-origin/stage" >/dev/null 2>&1; then
 	fail_test "artifact from central instead of libo11y-stage must fail"
+fi
+pass=$((pass + 1))
+
+# 6. Partial traversal from a failing find must fail closed.
+partial_bin="$tmp/partial-find-bin"
+mkdir -p "$partial_bin"
+cat >"$partial_bin/find" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\0' "$FAKE_FIND_FILE"
+exit 1
+EOF
+chmod +x "$partial_bin/find"
+err_file="$tmp/partial-find.err"
+status=0
+FAKE_FIND_FILE="$tmp/mvn39/consumer/ing/o11y/libo11y/0.1.0/libo11y-0.1.0.jar" \
+	PATH="$partial_bin:$PATH" "$script" --verify-staged-only "$tmp/mvn39/consumer" "$tmp/mvn39/stage" >/dev/null 2>"$err_file" || status=$?
+if [[ "$status" -ne 1 ]]; then
+	fail_test "partial find traversal exited $status, want 1 (stderr: $(cat "$err_file"))"
+fi
+if ! grep -q "failed to scan consumer repository" "$err_file"; then
+	fail_test "partial find traversal did not report scan failure (stderr: $(cat "$err_file"))"
 fi
 pass=$((pass + 1))
 

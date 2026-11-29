@@ -238,7 +238,9 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
 
     /**
      * Records a failure: {@code error.type} as the error's class name, {@code exception.message}
-     * when it has a message, {@code o11y.outcome} as {@code failure}, and severity {@code ERROR}.
+     * when it has a message (redacted to {@link Redact#REDACTED} when the error carries capture-time
+     * protection or its {@code getMessage()} throws), {@code o11y.outcome} as {@code failure}, and
+     * severity {@code ERROR}.
      *
      * @param error the failure; {@code null} is ignored
      * @return this record
@@ -246,13 +248,27 @@ public final class O11yRecord implements AutoCloseable, ImplicitContextKeyed {
     public O11yRecord recordError(@Nullable Throwable error) {
         if (this != NOOP && error != null) {
             set("error.type", error.getClass().getName());
-            if (error.getMessage() != null) {
-                set("exception.message", error.getMessage());
+            String message = safeErrorMessage(error);
+            if (message != null) {
+                set("exception.message", message);
             }
             setOutcome(Spec.Outcome.FAILURE);
             this.severity = Severity.ERROR;
         }
         return this;
+    }
+
+    private static @Nullable String safeErrorMessage(Throwable error) {
+        boolean protectedError = Redact.REDACTED.equals(Redact.scrub(error));
+        try {
+            String raw = error.getMessage();
+            if (raw == null) {
+                return null;
+            }
+            return protectedError ? Redact.REDACTED : raw;
+        } catch (RuntimeException ex) {
+            return Redact.REDACTED;
+        }
     }
 
     /**

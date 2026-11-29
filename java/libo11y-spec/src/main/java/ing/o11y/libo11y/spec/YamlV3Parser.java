@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.error.Mark;
@@ -419,7 +420,7 @@ final class YamlV3Parser {
                 if (parser.peekEvent() == null) {
                     throw new SyntaxException("unexpected end of YAML stream");
                 }
-                Node root = composeNode(parser, anchors, aliases, 0);
+                Node root = composeNode(parser, anchors, aliases);
                 Event end = parser.getEvent();
                 if (!(end instanceof DocumentEndEvent)) {
                     throw new SyntaxException("expected document end, got " + end);
@@ -450,70 +451,106 @@ final class YamlV3Parser {
         return text == null ? "the file is not valid YAML" : text.strip().replaceAll("\\s*\\R\\s*", " ");
     }
 
+    private static final class ComposeFrame {
+        final Node container;
+        final boolean isMapping;
+
+        @Nullable
+        Node pendingKey;
+
+        ComposeFrame(Node container, boolean isMapping) {
+            this.container = container;
+            this.isMapping = isMapping;
+        }
+    }
+
+    /**
+     * Composes one YAML document iteratively using an explicit frame stack so deep nesting reaches
+     * {@link #MAX_DEPTH} cleanly with a typed {@link SyntaxException} instead of overflowing the
+     * JVM call stack.
+     */
     private static Node composeNode(
-            Parser parser, Map<String, Node> anchors, IdentityHashMap<AliasNode, Node> aliases, int depth) {
-        if (depth > MAX_DEPTH) {
-            throw new SyntaxException("the document nests too deeply");
-        }
-        Event ev = parser.getEvent();
-        if (ev instanceof AliasEvent aliasEv) {
-            String name = aliasEv.getAnchor();
-            Node target = anchors.get(name);
-            if (target == null) {
-                throw new SyntaxException("unknown anchor '" + name + "' referenced");
+            Parser parser, Map<String, Node> anchors, IdentityHashMap<AliasNode, Node> aliases) {
+        java.util.ArrayDeque<ComposeFrame> stack = new java.util.ArrayDeque<>();
+        while (true) {
+            Event ev = parser.getEvent();
+            if (ev == null) {
+                throw new SyntaxException("unexpected end of YAML stream");
             }
-            AliasNode node = new AliasNode(name);
-            aliases.put(node, target);
-            return node;
-        }
-        if (ev instanceof ScalarEvent scalarEv) {
-            boolean quotedOrBlock = scalarEv.getScalarStyle() != DumperOptions.ScalarStyle.PLAIN;
-            String tag = scalarEv.getTag();
-            String anchor = scalarEv.getAnchor();
-            ScalarNode node = new ScalarNode(tag, anchor, scalarEv.getValue(), quotedOrBlock);
-            if (anchor != null) {
-                anchors.put(anchor, node);
-            }
-            return node;
-        }
-        if (ev instanceof SequenceStartEvent seqStart) {
-            String tag = seqStart.getTag();
-            String anchor = seqStart.getAnchor();
-            List<Node> items = new ArrayList<>();
-            SequenceNode seq = new SequenceNode(tag, anchor, items);
-            if (anchor != null) {
-                anchors.put(anchor, seq);
-            }
-            while (parser.peekEvent() != null && !(parser.peekEvent() instanceof SequenceEndEvent)) {
-                items.add(composeNode(parser, anchors, aliases, depth + 1));
-            }
-            if (!(parser.getEvent() instanceof SequenceEndEvent)) {
-                throw new SyntaxException("unexpected end of sequence");
-            }
-            return seq;
-        }
-        if (ev instanceof MappingStartEvent mapStart) {
-            String tag = mapStart.getTag();
-            String anchor = mapStart.getAnchor();
-            List<Pair> pairs = new ArrayList<>();
-            MappingNode mp = new MappingNode(tag, anchor, pairs);
-            if (anchor != null) {
-                anchors.put(anchor, mp);
-            }
-            while (parser.peekEvent() != null && !(parser.peekEvent() instanceof MappingEndEvent)) {
-                Node key = composeNode(parser, anchors, aliases, depth + 1);
-                if (parser.peekEvent() == null) {
+            Node completed;
+            if (ev instanceof SequenceEndEvent) {
+                ComposeFrame top = stack.peek();
+                if (top == null || top.isMapping) {
+                    throw new SyntaxException("unexpected end of sequence");
+                }
+                stack.pop();
+                completed = top.container;
+            } else if (ev instanceof MappingEndEvent) {
+                ComposeFrame top = stack.peek();
+                if (top == null || !top.isMapping || top.pendingKey != null) {
                     throw new SyntaxException("unexpected end of mapping");
                 }
-                Node val = composeNode(parser, anchors, aliases, depth + 1);
-                pairs.add(new Pair(key, val));
+                stack.pop();
+                completed = top.container;
+            } else {
+                if (stack.size() > MAX_DEPTH) {
+                    throw new SyntaxException("the document nests too deeply");
+                }
+                if (ev instanceof AliasEvent aliasEv) {
+                    String name = aliasEv.getAnchor();
+                    Node target = anchors.get(name);
+                    if (target == null) {
+                        throw new SyntaxException("unknown anchor '" + name + "' referenced");
+                    }
+                    AliasNode node = new AliasNode(name);
+                    aliases.put(node, target);
+                    completed = node;
+                } else if (ev instanceof ScalarEvent scalarEv) {
+                    boolean quotedOrBlock = scalarEv.getScalarStyle() != DumperOptions.ScalarStyle.PLAIN;
+                    String tag = scalarEv.getTag();
+                    String anchor = scalarEv.getAnchor();
+                    ScalarNode node = new ScalarNode(tag, anchor, scalarEv.getValue(), quotedOrBlock);
+                    if (anchor != null) {
+                        anchors.put(anchor, node);
+                    }
+                    completed = node;
+                } else if (ev instanceof SequenceStartEvent seqStart) {
+                    String tag = seqStart.getTag();
+                    String anchor = seqStart.getAnchor();
+                    SequenceNode seq = new SequenceNode(tag, anchor, new ArrayList<>());
+                    if (anchor != null) {
+                        anchors.put(anchor, seq);
+                    }
+                    stack.push(new ComposeFrame(seq, false));
+                    continue;
+                } else if (ev instanceof MappingStartEvent mapStart) {
+                    String tag = mapStart.getTag();
+                    String anchor = mapStart.getAnchor();
+                    MappingNode mp = new MappingNode(tag, anchor, new ArrayList<>());
+                    if (anchor != null) {
+                        anchors.put(anchor, mp);
+                    }
+                    stack.push(new ComposeFrame(mp, true));
+                    continue;
+                } else {
+                    throw new SyntaxException("unexpected YAML event " + ev);
+                }
             }
-            if (!(parser.getEvent() instanceof MappingEndEvent)) {
-                throw new SyntaxException("unexpected end of mapping");
+            ComposeFrame parent = stack.peek();
+            if (parent == null) {
+                return completed;
             }
-            return mp;
+            if (parent.isMapping) {
+                if (parent.pendingKey == null) {
+                    parent.pendingKey = completed;
+                } else {
+                    ((MappingNode) parent.container).pairs().add(new Pair(parent.pendingKey, completed));
+                    parent.pendingKey = null;
+                }
+            } else {
+                ((SequenceNode) parent.container).items().add(completed);
+            }
         }
-        throw new SyntaxException("unexpected YAML event " + ev);
     }
 
     static String shortTag(String tag) {

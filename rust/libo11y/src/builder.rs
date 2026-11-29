@@ -7,6 +7,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use opentelemetry::logs::{AnyValue, LoggerProvider as _};
 use opentelemetry::{Key, KeyValue};
@@ -23,7 +24,7 @@ use crate::diagnostics::{ErrorHandler, TelemetryError, default_handler};
 use crate::export::failures::ExportFailures;
 use crate::export::{Route, Selection, SelectionInputs, SignalExport};
 use crate::layer::Parts;
-use crate::lifecycle::ShutdownCell;
+use crate::lifecycle::{ShutdownCell, discard_all, discard_one};
 use crate::log_layer::{AttrReplacer, LevelHandle, LogPipeline, LogSink};
 use crate::logs::{PendingLog, PendingLogExporter, build_logger_provider};
 use crate::metrics::provider::HistogramBucketRule;
@@ -140,6 +141,44 @@ impl Default for Settings {
             error_handler: None,
             tracing_default: true,
         }
+    }
+}
+
+impl Settings {
+    /// Shuts down every injected exporter, sink, and processor still owned by
+    /// these settings.
+    ///
+    /// Called on drop when [`Builder::build`] or [`Builder::setup`] returns
+    /// early (for example on invalid configuration, [`Error::AlreadySetup`],
+    /// or [`Error::ForeignTracingSubscriber`]) or when a [`Builder`] is dropped
+    /// unused, matching Go's ownership contract so background workers are never
+    /// abandoned without running their shutdown hooks.
+    fn discard_injected(&mut self) {
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        if let Some(exporter) = self.span_exporter.take() {
+            stops.push(Box::new(move || exporter.discard()));
+        }
+        if let Some(processor) = self.span_processor.take() {
+            stops.push(Box::new(move || {
+                let _ = processor.shutdown_with_timeout(Duration::ZERO);
+            }));
+        }
+        if let Some(exporter) = self.metric_exporter.take() {
+            stops.push(Box::new(move || exporter.discard()));
+        }
+        for extra in std::mem::take(&mut self.extra_metric_sinks) {
+            stops.push(Box::new(move || extra.discard()));
+        }
+        if let Some(exporter) = self.log_exporter.take() {
+            stops.push(Box::new(move || exporter.discard()));
+        }
+        discard_all(stops);
+    }
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        self.discard_injected();
     }
 }
 
@@ -314,7 +353,13 @@ impl Builder {
     /// `OTEL_SDK_DISABLED=true` overrides this: the exporter receives
     /// nothing and is shut down when the SDK is built.
     pub fn with_span_exporter<E: SpanExporter + 'static>(mut self, exporter: E) -> Self {
-        self.settings.span_exporter = Some(Box::new(Pending(exporter)));
+        if let Some(old) = self
+            .settings
+            .span_exporter
+            .replace(Box::new(Pending(exporter)))
+        {
+            discard_one(Box::new(move || old.discard()));
+        }
         self
     }
 
@@ -328,7 +373,11 @@ impl Builder {
     /// `OTEL_SDK_DISABLED=true` overrides this: the processor receives
     /// nothing and is shut down when the SDK is built.
     pub fn with_span_processor<P: SpanProcessor + 'static>(mut self, processor: P) -> Self {
-        self.settings.span_processor = Some(Box::new(processor));
+        if let Some(old) = self.settings.span_processor.replace(Box::new(processor)) {
+            discard_one(Box::new(move || {
+                let _ = old.shutdown_with_timeout(Duration::ZERO);
+            }));
+        }
         self
     }
 
@@ -340,7 +389,13 @@ impl Builder {
     /// `OTEL_SDK_DISABLED=true` overrides this: no reader is registered and
     /// the exporter is shut down when the SDK is built.
     pub fn with_metric_exporter<E: PushMetricExporter>(mut self, exporter: E) -> Self {
-        self.settings.metric_exporter = Some(Box::new(PendingMetric(exporter)));
+        if let Some(old) = self
+            .settings
+            .metric_exporter
+            .replace(Box::new(PendingMetric(exporter)))
+        {
+            discard_one(Box::new(move || old.discard()));
+        }
         self
     }
 
@@ -352,7 +407,13 @@ impl Builder {
     /// `OTEL_SDK_DISABLED=true` overrides this: no reader is registered and
     /// the sink is shut down when the SDK is built.
     pub fn with_metric_sink<S: MetricSink + 'static>(mut self, sink: S) -> Self {
-        self.settings.metric_exporter = Some(Box::new(PendingSink(sink)));
+        if let Some(old) = self
+            .settings
+            .metric_exporter
+            .replace(Box::new(PendingSink(sink)))
+        {
+            discard_one(Box::new(move || old.discard()));
+        }
         self
     }
 
@@ -462,7 +523,13 @@ impl Builder {
     /// `OTEL_SDK_DISABLED=true` overrides this: no logger provider is built
     /// and the exporter is shut down when the SDK is built.
     pub fn with_log_exporter<E: LogExporter + 'static>(mut self, exporter: E) -> Self {
-        self.settings.log_exporter = Some(Box::new(PendingLog(exporter)));
+        if let Some(old) = self
+            .settings
+            .log_exporter
+            .replace(Box::new(PendingLog(exporter)))
+        {
+            discard_one(Box::new(move || old.discard()));
+        }
         self.settings.log_export = true;
         self
     }
@@ -688,7 +755,7 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
     // The exporters can fail; the providers cannot, and run threads once
     // built.
     let metric_retry_drain = MetricRetryDrain::default();
-    let exporters = exporters(
+    let mut exporters = exporters(
         &mut settings,
         &selection,
         &env,
@@ -704,7 +771,7 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
         exemplar_filter: settings.exemplar_filter,
         histogram_rules: std::mem::take(&mut settings.histogram_rules),
         views: std::mem::take(&mut settings.metric_views),
-        exporter: exporters.metrics,
+        exporter: exporters.metrics.take(),
         extra_sinks: std::mem::take(&mut settings.extra_metric_sinks),
         failures: metric_failures.clone(),
         disabled,
@@ -722,7 +789,7 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
         limits: span_limits(&env),
         batch: batch_config(&env),
         processor: settings.span_processor.take(),
-        exporter: exporters.spans,
+        exporter: exporters.spans.take(),
         policy: policy.clone(),
         recorder: violations.clone(),
         failures: span_failures.clone(),
@@ -733,7 +800,7 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
     let logger_provider = build_logger_provider(
         resolved.resource.clone(),
         &env,
-        exporters.logs,
+        exporters.logs.take(),
         policy.clone(),
         violations.clone(),
         log_failures.clone(),
@@ -819,10 +886,41 @@ fn build_log_pipeline(
 }
 
 /// The metric, span and log exporters the selection names.
+///
+/// Any exporter still held when this struct drops (for example if constructing
+/// a later signal's exporter fails) is shut down cleanly.
+#[derive(Default)]
 struct Exporters {
     metrics: Option<Box<dyn PendingMetricExporter>>,
     spans: Option<Box<dyn PendingSpanExporter>>,
     logs: Option<Box<dyn PendingLogExporter>>,
+}
+
+impl Drop for Exporters {
+    fn drop(&mut self) {
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        if let Some(exporter) = self.metrics.take() {
+            stops.push(Box::new(move || exporter.discard()));
+        }
+        if let Some(exporter) = self.spans.take() {
+            stops.push(Box::new(move || exporter.discard()));
+        }
+        if let Some(exporter) = self.logs.take() {
+            stops.push(Box::new(move || exporter.discard()));
+        }
+        discard_all(stops);
+    }
+}
+
+/// Runs queued discard hooks when dropped, covering normal return, error
+/// return, and unwinding.
+#[derive(Default)]
+struct PendingDiscards(Vec<Box<dyn FnOnce() + Send>>);
+
+impl Drop for PendingDiscards {
+    fn drop(&mut self) {
+        discard_all(std::mem::take(&mut self.0));
+    }
 }
 
 /// The metric, span and log exporters the selection names: the injected ones,
@@ -837,38 +935,36 @@ fn exporters(
     handler: &ErrorHandler,
     metric_retry_drain: &MetricRetryDrain,
 ) -> Result<Exporters, Error> {
-    let metrics = match selection.metrics.route {
+    let mut unused = PendingDiscards::default();
+    let mut out = Exporters::default();
+    out.metrics = match selection.metrics.route {
         Route::Injected => settings.metric_exporter.take(),
         route => {
-            if let Some(unused) = settings.metric_exporter.take() {
-                unused.discard();
+            if let Some(exporter) = settings.metric_exporter.take() {
+                unused.0.push(Box::new(move || exporter.discard()));
             }
             metric_exporter_for(route, &selection.metrics, env, handler, metric_retry_drain)?
         }
     };
-    let spans = match selection.traces.route {
+    out.spans = match selection.traces.route {
         Route::Injected => settings.span_exporter.take(),
         route => {
-            if let Some(unused) = settings.span_exporter.take() {
-                unused.discard();
+            if let Some(exporter) = settings.span_exporter.take() {
+                unused.0.push(Box::new(move || exporter.discard()));
             }
             span_exporter_for(route, &selection.traces, env)?
         }
     };
-    let logs = match selection.logs.route {
+    out.logs = match selection.logs.route {
         Route::Injected => settings.log_exporter.take(),
         route => {
-            if let Some(unused) = settings.log_exporter.take() {
-                unused.discard();
+            if let Some(exporter) = settings.log_exporter.take() {
+                unused.0.push(Box::new(move || exporter.discard()));
             }
             log_exporter_for(route, &selection.logs, env)?
         }
     };
-    Ok(Exporters {
-        metrics,
-        spans,
-        logs,
-    })
+    Ok(out)
 }
 
 /// Warns, as the specification asks for a boolean variable, when

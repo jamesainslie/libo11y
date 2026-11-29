@@ -208,6 +208,17 @@ def build_propagator(
 
 
 _PROPAGATE_IMPORT_LOCK = threading.Lock()
+_BAD_GLOBAL_PROPAGATOR_LOCK = threading.Lock()
+_bad_global_propagator_reported = False
+
+
+def _report_bad_global_propagator_once(exc: Exception) -> None:
+    global _bad_global_propagator_reported
+    with _BAD_GLOBAL_PROPAGATOR_LOCK:
+        if _bad_global_propagator_reported:
+            return
+        _bad_global_propagator_reported = True
+    default_error_handler(exc)
 
 
 def _load_propagate_module(*, allow_env_bypass: bool = False) -> ModuleType:
@@ -249,9 +260,23 @@ def ensure_global_propagator_loaded() -> None:
 
 
 def get_global_propagator() -> TextMapPropagator:
-    """Return OpenTelemetry's global TextMapPropagator, raising UnknownPropagator on bad env."""
-    mod = _load_propagate_module(allow_env_bypass=False)
-    return cast(TextMapPropagator, mod.get_global_textmap())
+    """Return OpenTelemetry's global TextMapPropagator without raising on the request path.
+
+    If ``opentelemetry.propagate`` has not been loaded yet and ambient
+    ``OTEL_PROPAGATORS`` contains an unknown entry, this reports the error once
+    through ``default_error_handler`` and falls back to OpenTelemetry's default
+    global propagator (or a no-op composite if loading still fails).
+    """
+    try:
+        mod = _load_propagate_module(allow_env_bypass=False)
+        return cast(TextMapPropagator, mod.get_global_textmap())
+    except UnknownPropagator as exc:
+        _report_bad_global_propagator_once(exc)
+        try:
+            mod = _load_propagate_module(allow_env_bypass=True)
+            return cast(TextMapPropagator, mod.get_global_textmap())
+        except Exception:
+            return CompositePropagator(())
 
 
 def set_global_propagator(propagator: TextMapPropagator) -> None:

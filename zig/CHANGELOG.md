@@ -108,11 +108,50 @@ Requires Zig 0.17.1.
 - A blank or whitespace-only `service.version` passed through
   `Options.resource_attributes` after `Options.service_version` falls back
   to `0.0.0-unknown` and sets `o11y.config.service_version_fallback=true`,
+  matching Go. Unicode whitespace trimming (`strings.TrimSpace`) now
+  applies to `service.version`, `service.instance.id`, `service.name`, and
+  `deployment.environment.name`.
+- `OTEL_RESOURCE_ATTRIBUTES` keeps the raw value on invalid `%` escapes
+  and reports both invalid escapes and entries missing `=` to the error
+  handler, matching Go's `sdk/resource`.
+- Outside hermetic mode, `TracerProvider` honors standard `OTEL_SPAN_*`
+  and `OTEL_ATTRIBUTE_*` span limit environment variables
+  (`OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`,
+  `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_SPAN_EVENT_COUNT_LIMIT`,
+  `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT`, `OTEL_SPAN_LINK_COUNT_LIMIT`,
+  `OTEL_LINK_ATTRIBUTE_COUNT_LIMIT`, and fallbacks
+  `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`, `OTEL_ATTRIBUTE_COUNT_LIMIT`),
   matching Go.
+- `MeterProvider` deep-copies all strings and slices inside `Options.views`
+  and `Options.histogram_buckets` into its own arena, so callers can free
+  configuration buffers immediately after `init` or `setup`.
+- Hashed composite PII conversion (`PiiConversion`) matches `pii.canonical`
+  and Go on depth-17 nodes, cycle back-edges, and duplicate map keys, and
+  the OTLP log leg runs sensitivity classification before wire node/cycle
+  truncation so console, extra sinks, OTLP, and Go produce identical HMAC
+  tokens.
+- `Telemetry.event` drops an event on any leg where classification OOM or
+  `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT=0` prevents preserving `event.name`.
+- `Record` caps container allocations and iterations by remaining node
+  budget and breaks cycles at the first repeated ancestor.
+- `o11ytest.Recorder.checkConforms` checks secret sensitivity on `.map`
+  keys before recursing and recurses into nested `.array` elements.
 - `Telemetry.shutdown` bounds its best-effort `o11y.telemetry.dropped`
-  writes by the caller's deadline, so a blocking log sink does not hold the
-  initiating caller past its timeout, matching Go. `deinit` joins any
-  in-flight dropped-event task before freeing the SDK.
+  writes by the caller's deadline in a non-cancelable task (skipping the
+  best-effort write when no task can start), detaches global `std.log`
+  routing without blocking on in-flight readers, and `Telemetry.deinit`
+  always waits for the elected shutdown caller, awaits the dropped-event
+  task without canceling it, and drains in-flight `std.log` readers before
+  freeing the SDK.
+- `PeriodicReader` keeps running when an injected metric exporter returns
+  `error.Canceled` on its own, reporting the failure to the error handler
+  instead of stopping periodic collection permanently.
+- `o11y.shutdownOnSignals` tracks active POSIX signal handler writes with
+  an atomic reference count and drains them in `disarm` before closing the
+  self-pipe descriptor.
+- On Darwin and BSD targets, the OTLP transports connect with a
+  non-blocking POSIX socket and `poll`/`SO_ERROR` check so an `EINTR`
+  during `connect` never triggers Zig 0.17.1's Debug `EISCONN` panic.
 
 ### Fixed
 
@@ -209,8 +248,18 @@ Requires Zig 0.17.1.
   original headers, which on a cross-origin redirect still held the trace
   context and privileged headers it was meant to strip.
 - `o11yhttp.Client` does not send a typed `Authorization` or `Host` header
-  (`headers.authorization`, `headers.host`) to another origin after a
-  redirect. Only the header lists were stripped.
+  (`headers.authorization`, `headers.host`) or sensitive `extra_headers`
+  (`Authorization`, `Proxy-Authorization`, `Cookie`, `Host`) to another
+  origin after a redirect, and always rebuilds configured propagation
+  headers from the current context so caller-supplied `baggage` is not
+  forwarded when `baggage_egress_allow` filters all members.
+- `o11yhttp.Client` advances past interim 1xx responses (such as
+  `103 Early Hints`) until the final response head, preserves manual
+  `handle_continue = false` handling for `100 Continue` without ending the
+  span early, and marks upgraded `101 Switching Protocols` connections
+  closing so they are never returned to the HTTP connection pool.
+- `o11yhttp.Server` and `o11yhttpz.Middleware` record the percent-decoded
+  request path on `url.path`, matching Go's `otelhttp`.
 - `o11yhttp.Client.fetch` returns an error for a response body that does
   not decompress. It dereferenced a null error and crashed.
 - `o11yhttp.Client` treats a 1xx, 204 or 304 response as having no body,

@@ -145,7 +145,8 @@ public final class SqlSanitizer {
             "RETURNING",
             "WINDOW",
             "INTO",
-            "FROM");
+            "FROM",
+            "TABLESAMPLE");
 
     private SqlSanitizer() {}
 
@@ -307,11 +308,11 @@ public final class SqlSanitizer {
     /**
      * Returns the operation and collection names of a sanitized statement. The operation is the first
      * keyword, upper cased, when it is a known SQL operation, and empty otherwise. The collection is
-     * the one table the statement names after FROM, JOIN, INTO, UPDATE, or TABLE, without quotes and
-     * with its schema when qualified (including SQLite {@code [bracket]} identifiers under {@link
-     * Dialect#SQLITE}). It is empty when the statement names no table, more than one (including
-     * comma-separated aliased tables), a subquery, or a table function, and for SHOW, whose FROM names
-     * a database.
+     * the one table the statement names after FROM, JOIN, INTO, UPDATE, TABLE, or DELETE/MERGE USING,
+     * without quotes and with its schema when qualified (including SQLite {@code [bracket]}
+     * identifiers under {@link Dialect#SQLITE}). It is empty when the statement names no table, more
+     * than one (including comma-separated aliased tables), a subquery, or a table function, and for
+     * SHOW, whose FROM names a database.
      */
     static Summary summarize(String sanitized, Dialect dialect) {
         boolean sqlite = dialect == Dialect.SQLITE;
@@ -348,7 +349,7 @@ public final class SqlSanitizer {
                 continue; // inside a call or a column list
             }
             String keyword = tok.toUpperCase(Locale.ROOT);
-            if (!namesTable(keyword, toks, k)) {
+            if (!namesTable(operation, keyword, toks, k, depth > 0)) {
                 continue;
             }
             int j = k + 1;
@@ -385,14 +386,14 @@ public final class SqlSanitizer {
 
     /**
      * Inspects the tokens after the table name at {@code toks[j]} for a table-list comma (directly or
-     * after an optional alias, column alias list, and, under SQLite, {@code INDEXED BY} or {@code NOT
-     * INDEXED} hint) or a table-function call. It returns the index past any skipped tokens, so
-     * {@link #summarize} stays linear, or -1 when the table belongs to a multi-table list or is a
-     * table function.
+     * after an optional alias, column alias list, SQLite {@code INDEXED BY} / {@code NOT INDEXED}
+     * hint, MySQL index hint, or {@code TABLESAMPLE} clause) or a table-function call. It returns the
+     * index past any skipped tokens, so {@link #summarize} stays linear, or -1 when the table belongs
+     * to a multi-table list, a table function, or an unclosed hint parenthesis list.
      */
     private static int checkTableFollower(String keyword, List<String> toks, int j, boolean sqlite) {
         int len = toks.size();
-        boolean fromOrJoin = keyword.equals("FROM") || keyword.equals("JOIN");
+        boolean fromJoinOrUsing = keyword.equals("FROM") || keyword.equals("JOIN") || keyword.equals("USING");
         int next = j + 1;
         if (next >= len) {
             return next;
@@ -401,17 +402,18 @@ public final class SqlSanitizer {
         if (tok.equals(",")) {
             return -1; // a list of tables
         }
-        if (tok.equals("(") && fromOrJoin) {
+        if (tok.equals("(") && fromJoinOrUsing) {
             return -1; // a table function
         }
-        if (!fromOrJoin && !keyword.equals("UPDATE")) {
+        if (!fromJoinOrUsing && !keyword.equals("UPDATE")) {
             return next;
         }
-        if (sqlite) {
-            int after = skipSqliteIndexHint(toks, next);
-            if (after != next) {
-                return after < len && toks.get(after).equals(",") ? -1 : after;
-            }
+        int afterHints = skipTableHints(toks, next, sqlite);
+        if (afterHints < 0) {
+            return -1;
+        }
+        if (afterHints != next) {
+            return afterHints < len && toks.get(afterHints).equals(",") ? -1 : afterHints;
         }
         if (tok.equalsIgnoreCase("AS")) {
             if (next + 1 >= len || !isAlias(toks.get(next + 1), sqlite)) {
@@ -423,7 +425,7 @@ public final class SqlSanitizer {
         } else {
             return next;
         }
-        if (next < len && toks.get(next).equals("(") && fromOrJoin) {
+        if (next < len && toks.get(next).equals("(") && fromJoinOrUsing) {
             // Skip an optional flat column alias list: FROM users u(a, b), orders o
             int close = next + 1;
             while (close < len
@@ -435,17 +437,143 @@ public final class SqlSanitizer {
                 next = close + 1;
             }
         }
-        if (sqlite) {
-            next = skipSqliteIndexHint(toks, next);
+        next = skipTableHints(toks, next, sqlite);
+        if (next < 0) {
+            return -1;
         }
         return next < len && toks.get(next).equals(",") ? -1 : next;
     }
 
     /**
+     * Advances past SQLite index hints ({@code INDEXED BY} / {@code NOT INDEXED}), MySQL index hints
+     * ({@code {USE|FORCE|IGNORE} {INDEX|KEY} [FOR ...] (...)}), and {@code TABLESAMPLE} clauses that
+     * may stand between a table name (or its alias) and a table-list comma. Returns -1 when a hint's
+     * parenthesized list runs to the end of {@code toks} without a matching {@code )}, so {@link
+     * #summarize} fails closed in linear time.
+     */
+    private static int skipTableHints(List<String> toks, int i, boolean sqlite) {
+        while (true) {
+            int prev = i;
+            if (sqlite) {
+                i = skipSqliteIndexHint(toks, i);
+            }
+            i = skipMySqlIndexHints(toks, i);
+            if (i < 0) {
+                return -1;
+            }
+            i = skipTableSample(toks, i);
+            if (i < 0) {
+                return -1;
+            }
+            if (i == prev) {
+                return i;
+            }
+        }
+    }
+
+    /**
+     * Advances past zero or more MySQL index hints: {@code {USE|FORCE|IGNORE} {INDEX|KEY} [FOR
+     * {JOIN|ORDER BY|GROUP BY}] (...)}. Returns -1 when an opening parenthesis is unclosed.
+     */
+    private static int skipMySqlIndexHints(List<String> toks, int i) {
+        int len = toks.size();
+        while (i + 2 < len) {
+            String first = toks.get(i).toUpperCase(Locale.ROOT);
+            if (!first.equals("USE") && !first.equals("FORCE") && !first.equals("IGNORE")) {
+                break;
+            }
+            String second = toks.get(i + 1).toUpperCase(Locale.ROOT);
+            if (!second.equals("INDEX") && !second.equals("KEY")) {
+                break;
+            }
+            int p = i + 2;
+            if (p < len && toks.get(p).equalsIgnoreCase("FOR")) {
+                p++;
+                if (p < len && toks.get(p).equalsIgnoreCase("JOIN")) {
+                    p++;
+                } else if (p + 1 < len
+                        && (toks.get(p).equalsIgnoreCase("ORDER") || toks.get(p).equalsIgnoreCase("GROUP"))
+                        && toks.get(p + 1).equalsIgnoreCase("BY")) {
+                    p += 2;
+                } else {
+                    return i;
+                }
+            }
+            int after = skipBalancedParens(toks, p);
+            if (after < 0) {
+                return -1;
+            }
+            if (after == p) {
+                return i;
+            }
+            i = after;
+        }
+        return i;
+    }
+
+    /**
+     * Advances past a {@code TABLESAMPLE <method> (...) [REPEATABLE (...)]} clause at {@code
+     * toks[i]}, returning {@code i} if none is present or -1 when a parenthesis is unclosed.
+     */
+    private static int skipTableSample(List<String> toks, int i) {
+        int len = toks.size();
+        if (i + 2 >= len || !toks.get(i).equalsIgnoreCase("TABLESAMPLE")) {
+            return i;
+        }
+        int p = i + 1;
+        if (isName(toks.get(p), false)) {
+            p++;
+        }
+        int after = skipBalancedParens(toks, p);
+        if (after < 0) {
+            return -1;
+        }
+        if (after == p) {
+            return i;
+        }
+        p = after;
+        if (p < len && toks.get(p).equalsIgnoreCase("REPEATABLE")) {
+            int rep = skipBalancedParens(toks, p + 1);
+            if (rep < 0) {
+                return -1;
+            }
+            if (rep > p + 1) {
+                p = rep;
+            }
+        }
+        return p;
+    }
+
+    /**
+     * Advances past a balanced {@code (...)} group starting at {@code toks[p]}. Returns {@code p}
+     * when {@code toks[p]} is not {@code (}, the index past the matching {@code )} when closed, and
+     * -1 when {@code (} is unclosed.
+     */
+    private static int skipBalancedParens(List<String> toks, int p) {
+        int len = toks.size();
+        if (p >= len || !toks.get(p).equals("(")) {
+            return p;
+        }
+        int depth = 1;
+        for (int i = p + 1; i < len; i++) {
+            String t = toks.get(i);
+            if (t.equals("(")) {
+                depth++;
+            } else if (t.equals(")")) {
+                depth--;
+                if (depth == 0) {
+                    return i + 1;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /**
      * Reports whether {@code tok} can serve as a table alias after a table name in {@code FROM},
-     * {@code JOIN}, or {@code UPDATE}. Under {@link Dialect#SQLITE}, {@link #sanitizeText} replaces
-     * double-quoted tokens (including double-quoted aliases) with {@code ?}, and a bind parameter
-     * cannot follow a table name there.
+     * {@code JOIN}, {@code UPDATE}, or {@code USING}. Under {@link Dialect#SQLITE}, {@link
+     * #sanitizeText} replaces double-quoted tokens (including double-quoted aliases) with {@code ?},
+     * and a bind parameter cannot follow a table name there.
      */
     private static boolean isAlias(String tok, boolean sqlite) {
         return isName(tok, sqlite) || (sqlite && tok.equals("?"));
@@ -473,13 +601,17 @@ public final class SqlSanitizer {
         return i;
     }
 
-    /** Reports whether {@code keyword}, the upper-cased {@code toks[k]}, is followed by a table name. */
-    private static boolean namesTable(String keyword, List<String> toks, int k) {
+    /**
+     * Reports whether {@code keyword}, the upper-cased {@code toks[k]}, is followed by a table name
+     * (or derived source such as {@code MERGE/DELETE ... USING (...)}).
+     */
+    private static boolean namesTable(String operation, String keyword, List<String> toks, int k, boolean inSubquery) {
         String prev = k > 0 ? toks.get(k - 1).toUpperCase(Locale.ROOT) : "";
         return switch (keyword) {
             case "JOIN", "INTO", "TABLE" -> true;
             case "FROM" -> !prev.equals("DISTINCT"); // a IS DISTINCT FROM b compares values
             case "UPDATE" -> !UPDATE_CLAUSE.contains(prev);
+            case "USING" -> (operation.equals("DELETE") || operation.equals("MERGE")) && !inSubquery;
             default -> false;
         };
     }

@@ -109,8 +109,8 @@
       "path": "agents/skills/libo11y/references/platforms/python.md",
       "title": "Python (`libo11y`)",
       "category": "skill",
-      "sha256": "f2ce91d4e2c58e0ca1f536f82f8983bf8a0542d89f5352353b01273213c214fb",
-      "bytes": 3103
+      "sha256": "ab8eacd3da572dbbd40afbb09be318feef01f4fda965075f476f7c3e4f7acf44",
+      "bytes": 3379
     },
     {
       "path": "agents/skills/libo11y/references/platforms/react-native.md",
@@ -263,14 +263,14 @@
       "path": "c/README.md",
       "title": "libo11y for C11",
       "category": "readme",
-      "sha256": "fd50c8c2f792698138cf9db9c3ccf6a464692704d88048c8965112f134f79666",
-      "bytes": 18861
+      "sha256": "7083cc80020e09e73259b49b616b8bbccb8cb67e50efbf0310535e4c1e31bb07",
+      "bytes": 18933
     },
     {
       "path": "docs/CONVENTIONS.md",
       "title": "libo11y conventions",
       "category": "docs",
-      "sha256": "7d8b1b4a1f31696bed99f1be127c30c148cf518a1344461d959f6f188b331597",
+      "sha256": "dcbef785f263ca3a7bbaac0740d0004885d1189d6e92f30f5fc51f5dbf194466",
       "bytes": 59067
     },
     {
@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "84a44b683c645711df9c4bb95248d6a150d44a9dd394669cb26061c7b2ce0f86",
-      "bytes": 119871
+      "sha256": "855d1e1ef3378afa15d165ae7a499194def088181f5bd87d79de9a45aad6896b",
+      "bytes": 120000
     },
     {
       "path": "docs/RUM.md",
@@ -347,8 +347,8 @@
       "path": "java/README.md",
       "title": "libo11y Java",
       "category": "readme",
-      "sha256": "f7eb2ffd0b5b5219e45fc3d81ce5f0e62b22f03765d92128510e8ab1abcf7578",
-      "bytes": 38378
+      "sha256": "a7bc39a47e6c67f756a69b06edf4a1ff8f4093a4595b010879b9749b14443337",
+      "bytes": 38382
     },
     {
       "path": "ops/README.md",
@@ -361,8 +361,8 @@
       "path": "python/README.md",
       "title": "libo11y (Python)",
       "category": "readme",
-      "sha256": "ec99c411136e325e1da1538c9d16e53ab4dd92d85cf0a28513f85fb648d5e289",
-      "bytes": 12308
+      "sha256": "73969a88678947f1e9d83615de2cab6ba17f448f7ff1a8f6ddc1149c6ebf42b2",
+      "bytes": 12809
     },
     {
       "path": "ruby/README.md",
@@ -529,8 +529,8 @@
       "path": "zig/README.md",
       "title": "libo11y Zig",
       "category": "readme",
-      "sha256": "5cd4671b826ac4ccd54c950427711e5206e2b95dfcc5dae4ceec2fc45cd2bed8",
-      "bytes": 15746
+      "sha256": "611481a393d534e2938ea1b10da8afdad75778ee83fa155e74ff75116c72fd3b",
+      "bytes": 16188
     }
   ]
 }

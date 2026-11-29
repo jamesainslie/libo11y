@@ -72,10 +72,10 @@ MAX_WINDOW_ERRORS: Final[int] = 5
 
 
 def select_exporter_kind(env: EnvView, signal_upper: str) -> str:
-    """Resolve OTEL_<SIGNAL>_EXPORTER: accepts only 'otlp', 'console', or 'none'."""
+    """Resolve OTEL_<SIGNAL>_EXPORTER: accepts only exact 'otlp', 'console', or 'none'."""
     if env.hermetic:
         return "none"
-    raw = env.get(f"OTEL_{signal_upper}_EXPORTER", "otlp").lower()
+    raw = env.get(f"OTEL_{signal_upper}_EXPORTER", "otlp")
     if raw not in _ALLOWED_EXPORTERS:
         sig = _EXPORTER_SIGNAL_NAMES.get(signal_upper, signal_upper.lower())
         raise ExporterError(f"o11y: building {sig} exporter: unsupported exporter {go_quote(raw)}")
@@ -83,9 +83,9 @@ def select_exporter_kind(env: EnvView, signal_upper: str) -> str:
 
 
 def select_otlp_protocol(env: EnvView, signal_upper: str) -> str:
-    """Resolve OTLP protocol for a signal: 'http/protobuf' or 'grpc'."""
+    """Resolve OTLP protocol for a signal: exact 'http/protobuf' or 'grpc'."""
     raw = env.first(f"OTEL_EXPORTER_OTLP_{signal_upper}_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL")
-    proto = "http/protobuf" if raw is None else raw.lower()
+    proto = "http/protobuf" if raw is None else raw
     if proto not in ("http/protobuf", "grpc"):
         raise UnsupportedProtocol(
             f"o11y: unsupported OTLP protocol {proto!r} (supported: http/protobuf, grpc)"

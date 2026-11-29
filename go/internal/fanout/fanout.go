@@ -324,7 +324,7 @@ func (h *Handler) processAttrs(attrs []slog.Attr) []slog.Attr {
 	out := make([]slog.Attr, 0, len(attrs))
 	for _, a := range attrs {
 		w := attrWalk{budget: MaxGroupNodes}
-		out = h.appendProcessedAttr(out, path, a, len(h.frames), &w)
+		out = h.appendProcessedAttr(out, path, a, len(h.frames), &w, true)
 	}
 	return out
 }
@@ -349,7 +349,7 @@ func (h *Handler) groupPath() []string {
 	return path
 }
 
-func (h *Handler) processAttrsAt(path []string, attrs []slog.Attr, depth int, w *attrWalk) []slog.Attr {
+func (h *Handler) processAttrsAt(path []string, attrs []slog.Attr, depth int, w *attrWalk, runReplace bool) []slog.Attr {
 	if depth > MaxGroupDepth || len(path) > MaxGroupDepth {
 		return nil
 	}
@@ -358,12 +358,12 @@ func (h *Handler) processAttrsAt(path []string, attrs []slog.Attr, depth int, w 
 		if !w.spend() {
 			break
 		}
-		out = h.appendProcessedAttr(out, path, a, depth, w)
+		out = h.appendProcessedAttr(out, path, a, depth, w, runReplace)
 	}
 	return out
 }
 
-func (h *Handler) appendProcessedAttr(out []slog.Attr, path []string, a slog.Attr, depth int, w *attrWalk) []slog.Attr {
+func (h *Handler) appendProcessedAttr(out []slog.Attr, path []string, a slog.Attr, depth int, w *attrWalk, runReplace bool) []slog.Attr {
 	a.Value = a.Value.Resolve()
 	if a.Equal(slog.Attr{}) {
 		return out
@@ -376,41 +376,15 @@ func (h *Handler) appendProcessedAttr(out []slog.Attr, path []string, a slog.Att
 		return out
 	}
 	if a.Value.Kind() == slog.KindGroup {
-		if depth >= MaxGroupDepth {
-			return out
-		}
-		// Inlined (empty-keyed) groups do not contribute to the group
-		// path, matching ReplaceAttr semantics in the standard library.
-		// The copy also prevents sibling groups from aliasing one
-		// backing array.
-		memberPath := path
-		if a.Key != "" {
-			if len(path) >= MaxGroupDepth {
-				return out
-			}
-			memberPath = make([]string, len(path)+1)
-			copy(memberPath, path)
-			memberPath[len(path)] = a.Key
-		}
-		members := h.processAttrsAt(memberPath, a.Value.Group(), depth+1, w)
-		switch {
-		case len(members) == 0:
-			// Elide empty groups.
-		case a.Key == "":
-			// Inline members of empty-keyed groups.
-			out = append(out, members...)
-		default:
-			out = append(out, slog.Attr{Key: a.Key, Value: slog.GroupValue(members...)})
-		}
-		return out
+		return h.appendGroup(out, path, a, depth, w, runReplace)
 	}
 	if a.Key == "" {
 		return out
 	}
-	if h.replace != nil {
+	if runReplace && h.replace != nil {
 		a = h.replace(append([]string(nil), path...), a)
 		a.Value = a.Value.Resolve()
-		if a.Equal(slog.Attr{}) || a.Key == "" {
+		if a.Equal(slog.Attr{}) {
 			return out
 		}
 		// The replacer can rename an attribute to a reserved key, so
@@ -418,6 +392,45 @@ func (h *Handler) appendProcessedAttr(out []slog.Attr, path []string, a slog.Att
 		if len(path) == 0 && (a.Key == TraceIDKey || a.Key == SpanIDKey) {
 			return out
 		}
+		// A replacer can also return a group (named or inline); walk it under
+		// the same depth, node, and reserved-key bounds without re-running
+		// h.replace on its members.
+		if a.Value.Kind() == slog.KindGroup {
+			return h.appendGroup(out, path, a, depth, w, false)
+		}
+		if a.Key == "" {
+			return out
+		}
 	}
 	return append(out, a)
+}
+
+func (h *Handler) appendGroup(out []slog.Attr, path []string, a slog.Attr, depth int, w *attrWalk, runReplace bool) []slog.Attr {
+	if depth >= MaxGroupDepth {
+		return out
+	}
+	// Inlined (empty-keyed) groups do not contribute to the group
+	// path, matching ReplaceAttr semantics in the standard library.
+	// The copy also prevents sibling groups from aliasing one
+	// backing array.
+	memberPath := path
+	if a.Key != "" {
+		if len(path) >= MaxGroupDepth {
+			return out
+		}
+		memberPath = make([]string, len(path)+1)
+		copy(memberPath, path)
+		memberPath[len(path)] = a.Key
+	}
+	members := h.processAttrsAt(memberPath, a.Value.Group(), depth+1, w, runReplace)
+	switch {
+	case len(members) == 0:
+		// Elide empty groups.
+	case a.Key == "":
+		// Inline members of empty-keyed groups.
+		out = append(out, members...)
+	default:
+		out = append(out, slog.Attr{Key: a.Key, Value: slog.GroupValue(members...)})
+	}
+	return out
 }

@@ -276,6 +276,7 @@ test "o11yhttpz loopback: public_endpoint links inbound trace and ignore_paths/f
     router.get("/debug/vars", Handlers.ok, .{});
     router.get("/skip/me", Handlers.ok, .{});
     router.get("/public", Handlers.ok, .{});
+    router.get("/files/:name", Handlers.ok, .{});
 
     const thread = try server.listenInNewThread();
     defer {
@@ -312,4 +313,13 @@ test "o11yhttpz loopback: public_endpoint links inbound trace and ignore_paths/f
     try testing.expectEqualSlices(u8, &cli_span.span_context.trace_id.bytes, &srv_span.links.items[0].span_context.trace_id.bytes);
     try testing.expectEqualSlices(u8, &cli_span.span_context.span_id.bytes, &srv_span.links.items[0].span_context.span_id.bytes);
     try testing.expect(srv_span.links.items[0].span_context.remote);
+
+    // Percent-encoded path records decoded url.path matching Go otelhttp.
+    rec.reset();
+    const enc_url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/files/a%20b", .{port});
+    defer testing.allocator.free(enc_url);
+    const enc_res = try std_client.fetch(.{ .location = .{ .url = enc_url } });
+    try testing.expectEqual(std.http.Status.ok, enc_res.status);
+    const enc_span = try rec.expectSpan("GET");
+    try testing.expectEqualStrings("/files/a b", findAttr(enc_span.attributes.items, "url.path").?.string);
 }

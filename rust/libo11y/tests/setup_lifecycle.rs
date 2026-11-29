@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use opentelemetry::trace::{Span as _, TraceContextExt as _, Tracer as _, TracerProvider as _};
 use opentelemetry::{Context, KeyValue};
 
-use common::{Spans, hermetic};
+use common::{ShutdownCounter, Spans, hermetic};
 use libo11y::{Environment, Error, MemoryMetricSink, Sdk};
 
 /// Whether the global tracer records spans.
@@ -51,6 +51,41 @@ fn assert_global_metric(metrics: &MemoryMetricSink) {
     assert_eq!(dp.attributes[0].key, "route");
     assert_eq!(dp.exemplars.len(), 1, "exemplar attached via global meter");
     assert!(!dp.exemplars[0].trace_id.is_empty());
+}
+
+fn assert_local_shutdown_keeps_guard_and_rejected_setup_cleans_up() {
+    // Shutting down a local `Builder::build` SDK while a global SDK is active
+    // must not release the global setup guard.
+    let local = hermetic("local").build().expect("local SDK");
+    local.shutdown().expect("local shutdown");
+
+    // One global SDK at a time, and a rejected setup still shuts down every
+    // injected exporter, sink, and processor exactly once.
+    let (span_exp, span_proc, metric_exp, extra_sink, log_exp) = (
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+    );
+    let err = hermetic("second")
+        .with_span_exporter(span_exp.clone())
+        .with_span_processor(span_proc.clone())
+        .with_metric_exporter(metric_exp.clone())
+        .with_extra_metric_sink(extra_sink.clone())
+        .with_log_exporter(log_exp.clone())
+        .setup()
+        .expect_err("already set up");
+    assert!(matches!(err, Error::AlreadySetup));
+    for (name, counter) in [
+        ("span exporter", &span_exp),
+        ("span processor", &span_proc),
+        ("metric exporter", &metric_exp),
+        ("extra metric sink", &extra_sink),
+        ("log exporter", &log_exp),
+    ] {
+        assert_eq!(counter.count(), 1, "rejected setup {name}");
+    }
 }
 
 #[test]
@@ -103,9 +138,7 @@ fn the_global_lifecycle() {
     assert!(names.contains(&"first-global".to_owned()), "{names:?}");
     assert_global_metric(&metrics);
 
-    // One global SDK at a time.
-    let err = hermetic("second").setup().expect_err("already set up");
-    assert!(matches!(err, Error::AlreadySetup));
+    assert_local_shutdown_keeps_guard_and_rejected_setup_cleans_up();
 
     // A span opened under the first SDK ends under the next one.
     let straddling = tracing::info_span!("straddling");

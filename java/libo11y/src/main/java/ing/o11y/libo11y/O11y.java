@@ -76,7 +76,6 @@ import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.function.UnaryOperator;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -142,21 +141,28 @@ public final class O11y {
         }
         if (conflict != null) {
             O11yException ex = new O11yException(O11yException.ErrorCode.ALREADY_SETUP, conflict);
-            Owned.injected(opts).abandon(ex);
+            Owned.injected(opts).abandon(ex, opts.shutdownTimeout());
             throw ex;
         }
         Telemetry telemetry = null;
+        boolean installed = false;
         try {
             telemetry = build(opts, O11y::releaseIfGlobal);
             runCanary(telemetry);
             install(telemetry);
+            installed = true;
             return telemetry;
         } catch (RuntimeException | Error ex) {
-            if (telemetry != null) {
-                telemetry.abandon(ex);
-            }
-            synchronized (GLOBAL_LOCK) {
-                globalClaimed = false;
+            try {
+                if (telemetry != null) {
+                    telemetry.abandon(ex);
+                }
+            } finally {
+                if (!installed) {
+                    synchronized (GLOBAL_LOCK) {
+                        globalClaimed = false;
+                    }
+                }
             }
             throw ex;
         }
@@ -352,17 +358,49 @@ public final class O11y {
             handed.forEach(this::handOver);
         }
 
-        /** Stops every owned part; a part's failure is suppressed onto {@code primary}. */
-        void abandon(Throwable primary) {
-            for (Part p : parts) {
+        /**
+         * Stops every owned part concurrently on daemon threads under {@code timeout}; a part's
+         * failure is suppressed onto {@code primary}. A blocked shutdown cannot hold rollback past
+         * the timeout or block other parts from receiving shutdown.
+         */
+        void abandon(Throwable primary, @Nullable Duration timeout) {
+            if (parts.isEmpty()) {
+                return;
+            }
+            List<Part> toStop = List.copyOf(parts);
+            parts.clear();
+            Duration budget =
+                    (timeout == null || timeout.isNegative() || timeout.isZero()) ? Duration.ofSeconds(5) : timeout;
+            long deadlineNanos = System.nanoTime() + budget.toNanos();
+            List<Thread> workers = new ArrayList<>(toStop.size());
+            int idx = 0;
+            for (Part p : toStop) {
+                int n = ++idx;
+                workers.add(Thread.ofPlatform()
+                        .daemon()
+                        .name("libo11y-abandon-" + p.signal() + "-" + n)
+                        .start(() -> {
+                            try {
+                                CompletableResultCode unused = p.stop().get();
+                            } catch (RuntimeException ex) {
+                                synchronized (primary) {
+                                    primary.addSuppressed(ex);
+                                }
+                            }
+                        }));
+            }
+            for (Thread worker : workers) {
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0L) {
+                    break;
+                }
                 try {
-                    // Abandon stops without waiting, so the result is not read.
-                    CompletableResultCode unused = p.stop().get();
-                } catch (RuntimeException ex) {
-                    primary.addSuppressed(ex);
+                    worker.join(Duration.ofNanos(remaining));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    break;
                 }
             }
-            parts.clear();
         }
 
         /** Returns the parts still owned, by signal, for the handle to stop at shutdown. */
@@ -409,12 +447,22 @@ public final class O11y {
         }
     }
 
+    /**
+     * Resolves {@code OTEL_METRIC_EXPORT_TIMEOUT} with an independent 30-second default, matching
+     * the OpenTelemetry environment variable specification and Go SDK regardless of
+     * {@code OTEL_METRIC_EXPORT_INTERVAL}.
+     */
+    static Duration resolveMetricExportTimeout(O11yEnvParser.ParsedEnv env) {
+        Duration configured = env.metricExportTimeout();
+        return configured != null ? configured : ExportFailures.DEFAULT_EXPORT_TIMEOUT;
+    }
+
     private static Telemetry build(O11yOptions options, @Nullable Consumer<Telemetry> onShutdownComplete) {
         Owned owned = Owned.injected(options);
         try {
             return assemble(options, owned, onShutdownComplete);
         } catch (RuntimeException | Error ex) {
-            owned.abandon(ex);
+            owned.abandon(ex, options.shutdownTimeout());
             throw ex;
         }
     }
@@ -527,8 +575,7 @@ public final class O11y {
 
         // 8. Metrics pipeline (exemplar filter + custom histogram buckets)
         Duration metricExportInterval = env.metricExportInterval();
-        Duration metricExportTimeout =
-                env.metricExportTimeout() != null ? env.metricExportTimeout() : metricExportInterval;
+        Duration metricExportTimeout = resolveMetricExportTimeout(env);
         ExportFailures metricFailures = new ExportFailures(Spec.Signal.METRICS, metricExportTimeout);
         ExemplarFilter otelExemplarFilter = switch (exemplarMode) {
             case TRACE_BASED -> ExemplarFilter.traceBased();
@@ -603,7 +650,8 @@ public final class O11y {
                 new ExportFailures(Spec.Signal.LOGS, env.logBatch().exportTimeout());
         SdkLoggerProviderBuilder loggerBuilder = SdkLoggerProvider.builder().setResource(composed.resource());
         List<Object> logPartsHanded = new ArrayList<>();
-        UnaryOperator<Context> classifiedMark = UnaryOperator.identity();
+        java.util.function.BiFunction<Context, io.opentelemetry.api.common.Attributes, Context> classifiedMark =
+                (ctx, attrs) -> ctx;
         if (!disabled) {
             LogLimits limits = env.logLimits();
             loggerBuilder.setLogLimits(() -> limits);
@@ -625,7 +673,7 @@ public final class O11y {
             if (!logProcessors.isEmpty()) {
                 PolicyBridges.PolicyLogRecordProcessor policyProcessor = new PolicyBridges.PolicyLogRecordProcessor(
                         policy, LogRecordProcessor.composite(logProcessors), limits);
-                classifiedMark = policyProcessor.classifiedMark();
+                classifiedMark = policyProcessor.classifiedMarkWithAttrs();
                 loggerBuilder.addLogRecordProcessor(policyProcessor);
             }
             logPartsHanded.addAll(logProcessors);

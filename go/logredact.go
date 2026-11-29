@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -305,7 +306,14 @@ func (c *classifier) classifyComposite(path []string, x any, depth int, w *compo
 		}
 		members := make([]member, 0, rv.Len())
 		for it := rv.MapRange(); it.Next(); {
-			members = append(members, member{mapKey(it.Key()), it.Value().Interface()})
+			k := it.Key()
+			if hasNaN(k) {
+				// otelslog converts Go maps with MapKeys + MapIndex, which
+				// panics on NaN keys (NaN != NaN). Rebuilding as map[string]any
+				// keeps the entry and prevents the bridge panic.
+				changed = true
+			}
+			members = append(members, member{mapKey(k), it.Value().Interface()})
 		}
 		slices.SortFunc(members, func(a, b member) int { return strings.Compare(a.key, b.key) })
 		kept := make(map[string]any, len(members))
@@ -439,6 +447,37 @@ func mapKey(k reflect.Value) string {
 		return k.String()
 	}
 	return fmt.Sprintf("%+v", k.Interface())
+}
+
+// hasNaN reports whether v is or contains a floating-point NaN. A Go map key
+// holding NaN compares unequal to itself, so reflect.Value.MapIndex returns
+// the zero reflect.Value and otelslog panics when calling Interface on it.
+func hasNaN(v reflect.Value) bool {
+	if !v.IsValid() {
+		return false
+	}
+	switch v.Kind() {
+	case reflect.Float32, reflect.Float64:
+		return math.IsNaN(v.Float())
+	case reflect.Complex64, reflect.Complex128:
+		z := v.Complex()
+		return math.IsNaN(real(z)) || math.IsNaN(imag(z))
+	case reflect.Interface:
+		return !v.IsNil() && hasNaN(v.Elem())
+	case reflect.Array:
+		for i := range v.Len() {
+			if hasNaN(v.Index(i)) {
+				return true
+			}
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if hasNaN(v.Field(i)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // WithAttrs classifies the attributes at the handler's current group path

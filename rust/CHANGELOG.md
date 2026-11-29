@@ -182,6 +182,14 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   operation and collection are empty (matching Go), handle `Dialect::Other` in
   `collapse_in_lists`, and document SQL sanitizer limits, SQLx statement
   logging, and transaction drop behavior.
+- `libo11y`: construct the global setup release guard lazily so shutting down a
+  local `Builder::build()` SDK never clears an active global SDK's guard; shut
+  down injected exporters, metric sinks, and span processors exactly once when
+  `Builder::build()` or `Builder::setup()` fails early, replaces a component,
+  or drops an unused builder, running each teardown hook independently with
+  panic recovery and a bounded wait; and shut down each signal independently in
+  `Sdk::abandon` when setup fails after construction (such as a rejected
+  startup canary).
 - `libo11y-cli` and `libo11y`: handle non-UTF-8 OS arguments without panicking
   and preserve raw OS path bytes on Unix, normalize uncommon OS read errors,
   verify all 46 `conformance/appregistry` `.want` outputs (including exact

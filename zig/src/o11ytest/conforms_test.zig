@@ -277,3 +277,53 @@ test "checkEvent unit behavior matches Go conformance.CheckEvent" {
     const bad_tmpl = try o11ytest.checkEvent(a, spec.event.telemetry_configured, &.{"o11y.config."});
     try testing.expectEqual(@as(usize, 1), bad_tmpl.len);
 }
+
+test "checkConforms clear-text scan catches map-valued secret key and nested array-of-array secrets" {
+    // 1. Secret key whose value is a map (e.g. http.request.header.authorization = { raw = "Bearer x" }).
+    {
+        const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+        defer rec.deinit();
+
+        const inner = [_]o11y.LogAttribute{o11y.logKv("raw", "Bearer secret")};
+        const planted = [_]o11y.LogAttribute{
+            .{ .key = "http.request.header.authorization", .value = .{ .map = &inner } },
+        };
+        try rec.plantLogForTest(.{
+            .time_unix_nano = 1,
+            .level = .info,
+            .message = "map-secret",
+            .span_context = .invalid,
+            .attributes = &planted,
+        });
+
+        var report = try rec.checkConforms(testing.allocator);
+        defer report.deinit();
+        try testing.expect(!report.ok());
+        try testing.expect(report.contains("secret-classified attribute \"http.request.header.authorization\""));
+    }
+
+    // 2. Secret nested inside array-of-array: http.request.header = [[ { authorization = "Bearer secret" } ]].
+    {
+        const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+        defer rec.deinit();
+
+        const auth_map = [_]o11y.LogAttribute{o11y.logKv("authorization", "Bearer secret")};
+        const inner_arr = [_]o11y.LogValue{.{ .map = &auth_map }};
+        const outer_arr = [_]o11y.LogValue{.{ .array = &inner_arr }};
+        const planted = [_]o11y.LogAttribute{
+            .{ .key = "http.request.header", .value = .{ .array = &outer_arr } },
+        };
+        try rec.plantLogForTest(.{
+            .time_unix_nano = 2,
+            .level = .info,
+            .message = "nested-arr-secret",
+            .span_context = .invalid,
+            .attributes = &planted,
+        });
+
+        var report = try rec.checkConforms(testing.allocator);
+        defer report.deinit();
+        try testing.expect(!report.ok());
+        try testing.expect(report.contains("secret-classified attribute \"http.request.header.authorization\""));
+    }
+}

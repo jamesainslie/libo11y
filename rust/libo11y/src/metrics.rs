@@ -294,12 +294,14 @@ pub(crate) fn build_meter_provider(
     });
 
     if parts.disabled {
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         if let Some(exporter) = parts.exporter {
-            exporter.discard();
+            stops.push(Box::new(move || exporter.discard()));
         }
         for extra in parts.extra_sinks {
-            extra.discard();
+            stops.push(Box::new(move || extra.discard()));
         }
+        crate::lifecycle::discard_all(stops);
     } else {
         let interval = export_interval(parts.env);
         if let Some(exporter) = parts.exporter {

@@ -7,9 +7,11 @@
 //! parsers. The retry and deadline logic lives in transport.zig.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const tls = @import("tls");
 const Io = std.Io;
 const net = Io.net;
+const posix = std.posix;
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 
@@ -544,12 +546,167 @@ fn interruptedConnect(err: net.HostName.ConnectError) bool {
     };
 }
 
+const is_bsd_posix = builtin.os.tag.isDarwin() or
+    builtin.os.tag == .freebsd or
+    builtin.os.tag == .openbsd or
+    builtin.os.tag == .netbsd;
+
 fn connectOnce(io: Io, endpoint: *const Endpoint) net.HostName.ConnectError!net.Stream {
+    if (is_bsd_posix) {
+        return connectPosix(io, endpoint);
+    }
     if (net.IpAddress.parse(endpoint.host, endpoint.port)) |address| {
         return address.connect(io, .{ .mode = .stream });
     } else |_| {}
     const host = net.HostName.init(endpoint.host) catch return error.UnknownHostName;
     return host.connect(io, endpoint.port, .{ .mode = .stream });
+}
+
+/// Connects on Darwin/BSD via a non-blocking POSIX socket + `poll` + `SO_ERROR`
+/// so an `EINTR` during `connect` never retries `connect` on the same socket
+/// (which returns `EISCONN` and triggers `Threaded.errnoBug` panic in Debug
+/// builds of Zig 0.17.1).
+fn connectPosix(io: Io, endpoint: *const Endpoint) net.HostName.ConnectError!net.Stream {
+    if (net.IpAddress.parse(endpoint.host, endpoint.port)) |address| {
+        return connectIpPosix(io, address);
+    } else |_| {}
+    const host = net.HostName.init(endpoint.host) catch return error.UnknownHostName;
+    var resolved_buf: [32]net.HostName.LookupResult = undefined;
+    var resolved: Io.Queue(net.HostName.LookupResult) = .init(&resolved_buf);
+    var canon_buf: [net.HostName.max_len]u8 = undefined;
+    try host.lookup(io, &resolved, .{
+        .port = endpoint.port,
+        .canonical_name_buffer = &canon_buf,
+    });
+    var last_err: ?net.IpAddress.ConnectError = null;
+    while (resolved.getOneUncancelable(io)) |item| {
+        switch (item) {
+            .address => |addr| {
+                return connectIpPosix(io, addr) catch |err| {
+                    if (err == error.Canceled) return err;
+                    last_err = err;
+                    continue;
+                };
+            },
+            .canonical_name => {},
+        }
+    } else |_| {}
+    return last_err orelse error.UnknownHostName;
+}
+
+fn connectIpPosix(io: Io, address: net.IpAddress) net.IpAddress.ConnectError!net.Stream {
+    if (builtin.os.tag == .windows) return address.connect(io, .{ .mode = .stream });
+
+    const PosixAddr = extern union {
+        any: posix.sockaddr,
+        in: posix.sockaddr.in,
+        in6: posix.sockaddr.in6,
+    };
+    var storage: PosixAddr = undefined;
+    const family: u32 = switch (address) {
+        .ip4 => posix.AF.INET,
+        .ip6 => posix.AF.INET6,
+    };
+    const addr_len: posix.socklen_t = switch (address) {
+        .ip4 => |ip4| blk: {
+            storage.in = .{
+                .port = std.mem.nativeToBig(u16, ip4.port),
+                .addr = @bitCast(ip4.bytes),
+            };
+            break :blk @sizeOf(posix.sockaddr.in);
+        },
+        .ip6 => |ip6| blk: {
+            storage.in6 = .{
+                .port = std.mem.nativeToBig(u16, ip6.port),
+                .flowinfo = ip6.flow,
+                .addr = ip6.bytes,
+                .scope_id = ip6.interface.index,
+            };
+            break :blk @sizeOf(posix.sockaddr.in6);
+        },
+    };
+
+    try io.checkCancel();
+
+    const sock_rc = posix.system.socket(family, posix.SOCK.STREAM, posix.IPPROTO.TCP);
+    switch (posix.errno(sock_rc)) {
+        .SUCCESS => {},
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .NOBUFS, .NOMEM => return error.SystemResources,
+        .ACCES => return error.AccessDenied,
+        else => return error.Unexpected,
+    }
+    const fd: posix.socket_t = @intCast(sock_rc);
+    errdefer _ = posix.system.close(fd);
+
+    _ = posix.system.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
+    if (@hasDecl(posix.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        _ = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one), @sizeOf(c_int));
+    }
+
+    const orig_flags = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+    const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    if (posix.errno(orig_flags) == .SUCCESS) {
+        _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(orig_flags)) | nonblock);
+    }
+
+    const connect_rc = posix.system.connect(fd, &storage.any, addr_len);
+    switch (posix.errno(connect_rc)) {
+        .SUCCESS, .ISCONN => {},
+        .INPROGRESS, .INTR, .ALREADY, .AGAIN => {
+            while (true) {
+                try io.checkCancel();
+                var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+                const poll_rc = posix.system.poll(&pfd, 1, 50);
+                switch (posix.errno(poll_rc)) {
+                    .SUCCESS => {
+                        if (poll_rc == 0) continue;
+                        var so_err: c_int = 0;
+                        var opt_len: posix.socklen_t = @sizeOf(c_int);
+                        const opt_rc = posix.system.getsockopt(
+                            fd,
+                            posix.SOL.SOCKET,
+                            posix.SO.ERROR,
+                            std.mem.asBytes(&so_err),
+                            &opt_len,
+                        );
+                        if (posix.errno(opt_rc) != .SUCCESS) return error.Unexpected;
+                        if (so_err != 0) return mapPosixConnectErrno(@fromBackingInt(@intCast(so_err)));
+                        break;
+                    },
+                    .INTR => continue,
+                    else => return error.Unexpected,
+                }
+            }
+        },
+        else => |e| return mapPosixConnectErrno(e),
+    }
+
+    // Restore blocking mode so std.Io.net.Stream operates identically to
+    // IpAddress.connect.
+    if (posix.errno(orig_flags) == .SUCCESS) {
+        _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(orig_flags)));
+    }
+    return .{ .socket = .{ .handle = fd, .address = address } };
+}
+
+fn mapPosixConnectErrno(err: posix.E) net.IpAddress.ConnectError {
+    return switch (err) {
+        .ADDRNOTAVAIL => error.AddressUnavailable,
+        .AFNOSUPPORT => error.AddressFamilyUnsupported,
+        .ALREADY => error.ConnectionPending,
+        .CONNREFUSED => error.ConnectionRefused,
+        .CONNRESET => error.ConnectionResetByPeer,
+        .HOSTUNREACH => error.HostUnreachable,
+        .NETUNREACH => error.NetworkUnreachable,
+        .TIMEDOUT => error.Timeout,
+        .ACCES => error.AccessDenied,
+        .NETDOWN => error.NetworkDown,
+        else => error.Unexpected,
+    };
 }
 
 fn classifyConnect(err: net.HostName.ConnectError) Failure {
@@ -779,4 +936,27 @@ test "an interrupted connect is tried once more, and a refused one is not" {
     try testing.expect(!interruptedConnect(error.ConnectionRefused));
     try testing.expect(!interruptedConnect(error.Timeout));
     try testing.expect(!interruptedConnect(error.Canceled));
+}
+
+test "connectIpPosix connects to a loopback listener and reports ConnectionRefused" {
+    if (builtin.os.tag == .windows) return;
+
+    const listen_addr = net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    var server = try listen_addr.listen(testing.io, .{});
+    const bound = server.socket.address;
+
+    var accept_task = try testing.io.concurrent(struct {
+        fn run(srv: *net.Server, io: Io) void {
+            const conn = srv.accept(io) catch return;
+            conn.close(io);
+        }
+    }.run, .{ &server, testing.io });
+
+    const stream = try connectIpPosix(testing.io, bound);
+    stream.close(testing.io);
+    accept_task.await(testing.io);
+    server.deinit(testing.io);
+
+    // After closing the listener, connecting to the closed port fails with ConnectionRefused.
+    try testing.expectError(error.ConnectionRefused, connectIpPosix(testing.io, bound));
 }

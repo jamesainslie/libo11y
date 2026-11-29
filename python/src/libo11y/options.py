@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, TextIO, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TextIO, cast
 
 from opentelemetry.propagators.textmap import TextMapPropagator
 from opentelemetry.sdk.metrics import ExemplarFilter
@@ -106,7 +106,7 @@ class Options:
     log_level: int | str | None = None
     console_enabled: bool = True
     console_writer: TextIO | None = None
-    console_format: ConsoleFormat = ConsoleFormat.JSON
+    console_format: ConsoleFormat | Literal["json", "text"] = ConsoleFormat.JSON
     log_export: bool = True
     log_exporter: LogRecordExporter | None = None
     extra_log_handlers: tuple[logging.Handler, ...] = ()
@@ -123,7 +123,7 @@ class Options:
     error_handler: ErrorHandler | None = None
     startup_summary: bool = True
 
-    pii_mode: PIIMode = PIIMode.DROP
+    pii_mode: PIIMode | Literal["drop", "hash", "allow"] = PIIMode.DROP
     pii_hash_key: bytes | bytearray | None = None
     app_registry: str | Path | tuple[str | Path, ...] | None = None
 

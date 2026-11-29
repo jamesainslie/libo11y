@@ -23,7 +23,6 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -139,7 +138,7 @@ public final class ExportFailures {
          * own deadlines remain untouched.
          */
         public @Nullable Throwable close() {
-            List<Attempt> expired = List.of();
+            List<Attempt> settled = List.of();
             Throwable result;
             synchronized (lock) {
                 if (windowClosed) {
@@ -148,13 +147,19 @@ public final class ExportFailures {
                 windowClosed = true;
                 long now = System.nanoTime();
                 for (Attempt attempt : new ArrayList<>(inFlight)) {
-                    if (!attempt.raw.isDone() && now - attempt.deadlineNanos >= 0L) {
-                        if (attempt.expireLocked()) {
-                            if (expired.isEmpty()) {
-                                expired = new ArrayList<>();
-                            }
-                            expired.add(attempt);
+                    boolean won;
+                    if (attempt.raw.isDone()) {
+                        won = attempt.settleCompletedLocked();
+                    } else if (now - attempt.deadlineNanos >= 0L) {
+                        won = attempt.expireLocked();
+                    } else {
+                        won = false;
+                    }
+                    if (won) {
+                        if (settled.isEmpty()) {
+                            settled = new ArrayList<>();
                         }
+                        settled.add(attempt);
                     }
                 }
                 open.remove(this);
@@ -169,18 +174,25 @@ public final class ExportFailures {
                     result = all;
                 }
             }
-            for (Attempt attempt : expired) {
-                attempt.finishExpired();
+            for (Attempt attempt : settled) {
+                attempt.finishSettled();
             }
             return result;
         }
     }
 
+    private enum Outcome {
+        PENDING,
+        SUCCEEDED,
+        FAILED_RAW,
+        EXPIRED
+    }
+
     private final class Attempt {
         final CompletableResultCode raw;
         final CompletableResultCode observed = new CompletableResultCode();
-        final AtomicBoolean settled = new AtomicBoolean();
         final long deadlineNanos;
+        Outcome outcome = Outcome.PENDING; // guarded by lock
         volatile @Nullable ScheduledFuture<?> timer;
         volatile @Nullable TimeoutException expiredError;
 
@@ -190,25 +202,12 @@ public final class ExportFailures {
         }
 
         void complete() {
+            boolean won;
             synchronized (lock) {
-                if (!settled.compareAndSet(false, true)) {
-                    return;
-                }
-                inFlight.remove(this);
-                if (!raw.isSuccess()) {
-                    recordLocked(raw);
-                }
+                won = settleCompletedLocked();
             }
-            cancelTimer();
-            if (raw.isSuccess()) {
-                observed.succeed();
-            } else {
-                Throwable cause = raw.getFailureThrowable();
-                if (cause != null) {
-                    observed.failExceptionally(cause);
-                } else {
-                    observed.fail();
-                }
+            if (won) {
+                finishSettled();
             }
         }
 
@@ -218,15 +217,33 @@ public final class ExportFailures {
                 won = expireLocked();
             }
             if (won) {
-                finishExpired();
+                finishSettled();
             }
         }
 
-        boolean expireLocked() {
-            if (!settled.compareAndSet(false, true)) {
+        boolean settleCompletedLocked() {
+            if (outcome != Outcome.PENDING) {
                 return false;
             }
             inFlight.remove(this);
+            if (raw.isSuccess()) {
+                outcome = Outcome.SUCCEEDED;
+            } else {
+                outcome = Outcome.FAILED_RAW;
+                recordLocked(raw);
+            }
+            return true;
+        }
+
+        boolean expireLocked() {
+            if (outcome != Outcome.PENDING) {
+                return false;
+            }
+            if (raw.isDone()) {
+                return settleCompletedLocked();
+            }
+            inFlight.remove(this);
+            outcome = Outcome.EXPIRED;
             TimeoutException err =
                     new TimeoutException(signal + " export timed out after " + exporterTimeout.toMillis() + " ms");
             expiredError = err;
@@ -234,13 +251,31 @@ public final class ExportFailures {
             return true;
         }
 
-        void finishExpired() {
+        void finishSettled() {
             cancelTimer();
-            TimeoutException err = expiredError;
-            if (err != null) {
-                observed.failExceptionally(err);
-            } else {
-                observed.fail();
+            Outcome resolved;
+            synchronized (lock) {
+                resolved = outcome;
+            }
+            switch (resolved) {
+                case SUCCEEDED -> observed.succeed();
+                case FAILED_RAW -> {
+                    Throwable cause = raw.getFailureThrowable();
+                    if (cause != null) {
+                        observed.failExceptionally(cause);
+                    } else {
+                        observed.fail();
+                    }
+                }
+                case EXPIRED -> {
+                    TimeoutException err = expiredError;
+                    if (err != null) {
+                        observed.failExceptionally(err);
+                    } else {
+                        observed.fail();
+                    }
+                }
+                case PENDING -> {}
             }
         }
 
@@ -286,12 +321,23 @@ public final class ExportFailures {
             record(result);
             return result;
         }
-        Attempt attempt = new Attempt(result, startNanos + exporterTimeoutNanos);
+        long deadlineNanos = startNanos + exporterTimeoutNanos;
+        Attempt attempt = new Attempt(result, deadlineNanos);
+        boolean settledEarly = false;
         synchronized (lock) {
-            inFlight.add(attempt);
-            if (!closed) {
-                attempt.timer = schedulerLocked().schedule(attempt::expire, exporterTimeoutNanos, TimeUnit.NANOSECONDS);
+            if (result.isDone()) {
+                settledEarly = attempt.settleCompletedLocked();
+            } else {
+                inFlight.add(attempt);
+                if (!closed) {
+                    long delayNanos = Math.max(0L, deadlineNanos - System.nanoTime());
+                    attempt.timer = schedulerLocked().schedule(attempt::expire, delayNanos, TimeUnit.NANOSECONDS);
+                }
             }
+        }
+        if (settledEarly) {
+            attempt.finishSettled();
+            return attempt.observed;
         }
         result.whenComplete(attempt::complete);
         return attempt.observed;

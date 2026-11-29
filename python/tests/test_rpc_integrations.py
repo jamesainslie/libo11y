@@ -253,12 +253,16 @@ async def test_connect_async_and_sync_interceptors_with_canonical_line() -> None
                 http_method="POST",
                 request_headers=Headers(dict(ctx.request_headers.items())),
             )
-            srv_tok = await srv_ic.on_start(srv_ctx)
-            cur = libo11y.current_record()
-            assert cur is not None
-            cur.set("greet.target", "world")
-            await srv_ic.on_end(srv_tok, srv_ctx, None)
-            return req
+
+            async def _handler(
+                r: StringValue, _c: RequestContext[StringValue, StringValue]
+            ) -> StringValue:
+                cur = libo11y.current_record()
+                assert cur is not None
+                cur.set("greet.target", "world")
+                return r
+
+            return await srv_ic.intercept_unary(_handler, req, srv_ctx)
 
         await cli_ic.intercept_unary(_async_call, StringValue(value="hi"), cli_ctx)
 
@@ -268,8 +272,14 @@ async def test_connect_async_and_sync_interceptors_with_canonical_line() -> None
             http_method="POST",
             request_headers=Headers({"content-type": "application/json"}),
         )
-        nf_tok = await srv_ic.on_start(nf_ctx)
-        await srv_ic.on_end(nf_tok, nf_ctx, ConnectError(Code.NOT_FOUND, "missing"))
+
+        async def _raise_not_found(
+            _r: StringValue, _c: RequestContext[StringValue, StringValue]
+        ) -> StringValue:
+            raise ConnectError(Code.NOT_FOUND, "missing")
+
+        with pytest.raises(ConnectError):
+            await srv_ic.intercept_unary(_raise_not_found, StringValue(value="hi"), nf_ctx)
 
         # 3. ConnectError(INTERNAL) -> 500, outcome=failure, server span ERROR
         int_ctx = RequestContext(
@@ -277,8 +287,14 @@ async def test_connect_async_and_sync_interceptors_with_canonical_line() -> None
             http_method="POST",
             request_headers=Headers({"content-type": "application/json"}),
         )
-        int_tok = await srv_ic.on_start(int_ctx)
-        await srv_ic.on_end(int_tok, int_ctx, ConnectError(Code.INTERNAL, "boom"))
+
+        async def _raise_internal(
+            _r: StringValue, _c: RequestContext[StringValue, StringValue]
+        ) -> StringValue:
+            raise ConnectError(Code.INTERNAL, "boom")
+
+        with pytest.raises(ConnectError):
+            await srv_ic.intercept_unary(_raise_internal, StringValue(value="hi"), int_ctx)
 
         # 4. Health check ignored (no spans, no canonical line)
         h_ctx = RequestContext(
@@ -286,8 +302,13 @@ async def test_connect_async_and_sync_interceptors_with_canonical_line() -> None
             http_method="POST",
             request_headers=Headers({"content-type": "application/json"}),
         )
-        h_tok = await srv_ic.on_start(h_ctx)
-        await srv_ic.on_end(h_tok, h_ctx, None)
+
+        async def _health_ok(
+            r: StringValue, _c: RequestContext[StringValue, StringValue]
+        ) -> StringValue:
+            return r
+
+        await srv_ic.intercept_unary(_health_ok, StringValue(value="ok"), h_ctx)
 
         # 5. Sync interceptors work identically
         s_cli = o11y_connect.sync_client_interceptor(telemetry=rec.telemetry)

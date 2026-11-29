@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -144,5 +145,18 @@ class YamlV3CompatTest {
         AppRegistryValidator.AppRegistryParseException ex = assertThrows(
                 AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(text));
         assertEquals("syntax", ex.kind());
+    }
+
+    @Test
+    void deeplyNestedFlowSequencesFailWithTypedErrorInsteadOfStackOverflow() {
+        String deep6000 = "[".repeat(6_000) + "]".repeat(6_000);
+        AppRegistryValidator.AppRegistryParseException ex6000 = assertThrows(
+                AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(deep6000));
+        assertEquals("type", ex6000.kind());
+
+        String deep10005 = "[".repeat(10_005) + "]".repeat(10_005);
+        AppRegistryValidator.AppRegistryParseException ex10005 = assertThrows(
+                AppRegistryValidator.AppRegistryParseException.class, () -> AppRegistryValidator.parse(deep10005));
+        assertEquals("syntax", ex10005.kind());
     }
 }

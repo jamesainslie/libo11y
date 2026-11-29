@@ -1,9 +1,15 @@
 package ing.o11y.libo11y.internal;
 
 import com.sun.management.GarbageCollectionNotificationInfo;
+import ing.o11y.libo11y.PiiMode;
 import ing.o11y.libo11y.spec.generated.Spec;
+import ing.o11y.libo11y.spec.generated.SpecTables;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.common.AttributesBuilder;
+import io.opentelemetry.api.common.KeyValue;
+import io.opentelemetry.api.common.Value;
+import io.opentelemetry.api.common.ValueType;
 import io.opentelemetry.api.incubator.metrics.ExtendedDoubleCounterBuilder;
 import io.opentelemetry.api.incubator.metrics.ExtendedDoubleGaugeBuilder;
 import io.opentelemetry.api.incubator.metrics.ExtendedDoubleHistogramBuilder;
@@ -67,6 +73,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import javax.management.ListenerNotFoundException;
@@ -276,6 +283,12 @@ public final class PolicyBridges {
         /** This instance's mark. Context keys compare by identity, so no other code can recreate it. */
         private final ContextKey<Boolean> classifiedKey = ContextKey.named("libo11y.log.classified");
 
+        /**
+         * Carries StructuredLogger's pre-classified attributes so PII HMAC tokens can be preserved
+         * intact when {@code maxAttributeValueLength < PiiTokenizer.TOKEN_LENGTH}.
+         */
+        private final ContextKey<Attributes> classifiedAttrsKey = ContextKey.named("libo11y.log.classified.attrs");
+
         private final SensitivityPolicy policy;
         private final LogRecordProcessor delegate;
         private final LogLimits logLimits;
@@ -307,20 +320,122 @@ public final class PolicyBridges {
             return context -> context.with(classifiedKey, Boolean.TRUE);
         }
 
+        /**
+         * Returns the operation that marks a context as already classified and attaches the
+         * pre-classified OTLP attributes so complete PII HMAC tokens survive narrow log attribute
+         * value length limits. Both keys are cleared before any delegate sees the context.
+         */
+        public BiFunction<Context, Attributes, Context> classifiedMarkWithAttrs() {
+            return (context, attrs) -> {
+                Context marked = context.with(classifiedKey, Boolean.TRUE);
+                if (policy.piiMode() == PiiMode.HASH
+                        && logLimits.getMaxAttributeValueLength() < PiiTokenizer.TOKEN_LENGTH
+                        && attrs != null
+                        && !attrs.isEmpty()) {
+                    return marked.with(classifiedAttrsKey, attrs);
+                }
+                return marked;
+            };
+        }
+
         @Override
         public void onEmit(Context context, ReadWriteLogRecord logRecord) {
             if (delegate == null) {
                 return;
             }
             boolean classified = context != null && Boolean.TRUE.equals(context.get(classifiedKey));
-            Context downstream = classified ? context.with(classifiedKey, Boolean.FALSE) : context;
-            Attributes clean = classified ? null : LogAttributeClassifier.classify(logRecord.getAttributes(), policy);
+            Attributes preClassified = classified ? context.get(classifiedAttrsKey) : null;
+            Context downstream = classified
+                    ? context.with(classifiedKey, Boolean.FALSE).with(classifiedAttrsKey, Attributes.empty())
+                    : context;
+            Attributes clean = classified
+                    ? restoreTruncatedPiiTokens(logRecord.getAttributes(), preClassified)
+                    : LogAttributeClassifier.classify(logRecord.getAttributes(), policy);
             if (clean == null && !delegateMaySetAttributes) {
                 delegate.onEmit(downstream, logRecord);
                 return;
             }
             Attributes attrs = clean == null ? logRecord.getAttributes() : clean;
             delegate.onEmit(downstream, new ClassifiedLogRecord(logRecord, policy, attrs, logLimits));
+        }
+
+        @SuppressWarnings("unchecked")
+        private @Nullable Attributes restoreTruncatedPiiTokens(
+                Attributes sdkAttrs, @Nullable Attributes preClassified) {
+            if (preClassified == null
+                    || preClassified.isEmpty()
+                    || policy.piiMode() != PiiMode.HASH
+                    || logLimits.getMaxAttributeValueLength() >= PiiTokenizer.TOKEN_LENGTH) {
+                return null;
+            }
+            boolean[] changed = {false};
+            AttributesBuilder out = Attributes.builder();
+            sdkAttrs.forEach((key, sdkVal) -> {
+                Object origVal = preClassified.get(key);
+                if (origVal == null) {
+                    out.put((AttributeKey<Object>) key, sdkVal);
+                    return;
+                }
+                if (policy.sensitivityOf(key.getKey()) == SpecTables.Sensitivity.PII
+                        && origVal instanceof String token
+                        && !token.equals(sdkVal)) {
+                    changed[0] = true;
+                    out.put(AttributeKey.stringKey(key.getKey()), token);
+                    return;
+                }
+                if (sdkVal instanceof Value<?> sdkOtel && origVal instanceof Value<?> origOtel) {
+                    Value<?> merged = restoreValueTokens(key.getKey(), sdkOtel, origOtel, changed);
+                    out.put((AttributeKey<Value<?>>) key, merged);
+                    return;
+                }
+                out.put((AttributeKey<Object>) key, sdkVal);
+            });
+            return changed[0] ? out.build() : null;
+        }
+
+        @SuppressWarnings("unchecked")
+        private Value<?> restoreValueTokens(String dottedKey, Value<?> sdkVal, Value<?> origVal, boolean[] changed) {
+            if (policy.sensitivityOf(dottedKey) == SpecTables.Sensitivity.PII
+                    && origVal.getType() == ValueType.STRING) {
+                String token = origVal.asString();
+                if (sdkVal.getType() != ValueType.STRING || !token.equals(sdkVal.asString())) {
+                    changed[0] = true;
+                    return origVal;
+                }
+                return sdkVal;
+            }
+            if (sdkVal.getType() == ValueType.KEY_VALUE_LIST && origVal.getType() == ValueType.KEY_VALUE_LIST) {
+                List<KeyValue> sdkKvs = (List<KeyValue>) sdkVal.getValue();
+                List<KeyValue> origKvs = (List<KeyValue>) origVal.getValue();
+                if (sdkKvs.size() == origKvs.size()) {
+                    KeyValue[] out = new KeyValue[sdkKvs.size()];
+                    for (int i = 0; i < sdkKvs.size(); i++) {
+                        KeyValue skv = sdkKvs.get(i);
+                        KeyValue okv = origKvs.get(i);
+                        if (skv.getKey().equals(okv.getKey())) {
+                            out[i] = KeyValue.of(
+                                    skv.getKey(),
+                                    restoreValueTokens(
+                                            dottedKey + "." + skv.getKey(), skv.getValue(), okv.getValue(), changed));
+                        } else {
+                            out[i] = skv;
+                        }
+                    }
+                    return Value.of(out);
+                }
+            }
+            if (sdkVal.getType() == ValueType.ARRAY && origVal.getType() == ValueType.ARRAY) {
+                List<Value<?>> sdkEls = (List<Value<?>>) sdkVal.getValue();
+                List<Value<?>> origEls = (List<Value<?>>) origVal.getValue();
+                if (sdkEls.size() == origEls.size()) {
+                    List<Value<?>> out = new ArrayList<>(sdkEls.size());
+                    for (int i = 0; i < sdkEls.size(); i++) {
+                        out.add(restoreValueTokens(dottedKey, sdkEls.get(i), origEls.get(i), changed));
+                    }
+                    return Value.of(out);
+                }
+            }
+            return sdkVal;
         }
 
         @Override
