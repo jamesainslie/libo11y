@@ -89,13 +89,14 @@ pub(crate) fn batch_config(env: &EnvLookup) -> BatchConfig {
 /// records from non-libo11y bridges are redacted before batching and export.
 pub(crate) fn build_logger_provider(
     resource: Resource,
-    batch: BatchConfig,
+    batch: Option<BatchConfig>,
     exporter: Option<Box<dyn PendingLogExporter>>,
     policy: Policy,
     recorder: ViolationRecorder,
     failures: ExportFailures,
 ) -> Option<SdkLoggerProvider> {
     let exporter = exporter?;
+    let batch = batch?;
     Some(
         SdkLoggerProvider::builder()
             .with_resource(resource)

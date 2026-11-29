@@ -770,7 +770,27 @@ fn names_table(operation: &str, keyword: &str, toks: &[&str], k: usize, in_subqu
         "JOIN" | "INTO" | "TABLE" => true,
         "FROM" => prev != "DISTINCT",
         "UPDATE" => !is_update_clause_prev(&prev),
-        "USING" => (operation == "DELETE" || operation == "MERGE") && !in_subquery,
+        "USING" => {
+            if (operation != "DELETE" && operation != "MERGE") || in_subquery {
+                return false;
+            }
+            if toks.get(k + 1) == Some(&"(") {
+                // Distinguish JOIN ... USING (col, ...) from derived sources
+                // such as MERGE/DELETE ... USING (VALUES|SELECT|WITH|TABLE ...).
+                let mut p = k + 1;
+                while p < toks.len() && toks[p] == "(" {
+                    p += 1;
+                }
+                let Some(next) = toks.get(p) else {
+                    return true; // fail closed on a truncated USING (
+                };
+                return next.eq_ignore_ascii_case("SELECT")
+                    || next.eq_ignore_ascii_case("WITH")
+                    || next.eq_ignore_ascii_case("VALUES")
+                    || next.eq_ignore_ascii_case("TABLE");
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -2164,7 +2184,7 @@ mod tests {
     }
 
     #[test]
-    fn summarize_table_hints_tablesample_and_sqlite_aliases() {
+    fn summarize_sqlite_hints_and_aliases() {
         assert_summarize_cases(&[
             (
                 "SELECT * FROM users NOT INDEXED WHERE id = ?",
@@ -2180,6 +2200,18 @@ mod tests {
             ),
             (
                 "SELECT * FROM users INDEXED BY idx_users, orders",
+                "SELECT",
+                "",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM users u INDEXED BY [users_id], orders o",
+                "SELECT",
+                "",
+                Dialect::Sqlite,
+            ),
+            (
+                "SELECT * FROM users INDEXED BY ?, orders",
                 "SELECT",
                 "",
                 Dialect::Sqlite,
@@ -2214,6 +2246,12 @@ mod tests {
                 "users",
                 Dialect::Sqlite,
             ),
+        ]);
+    }
+
+    #[test]
+    fn summarize_mysql_hints_and_tablesample() {
+        assert_summarize_cases(&[
             (
                 "SELECT * FROM t1 FORCE INDEX (i), t2",
                 "SELECT",
@@ -2334,12 +2372,56 @@ mod tests {
                 "",
                 Dialect::Postgres,
             ),
+        ]);
+    }
+
+    #[test]
+    fn summarize_delete_and_merge_using_disambiguation() {
+        assert_summarize_cases(&[
             (
                 "MERGE INTO t USING t ON t.id = t.id WHEN MATCHED AND EXISTS (SELECT ? FROM t a JOIN t b USING (id)) THEN DELETE",
                 "MERGE",
                 "t",
                 Dialect::Postgres,
             ),
+            (
+                "DELETE t FROM t JOIN t AS t2 USING (id)",
+                "DELETE",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM t USING t a JOIN t b USING (id) WHERE a.x = ?",
+                "DELETE",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO t USING t a JOIN t b USING (id) ON t.id = a.id WHEN MATCHED THEN DELETE",
+                "MERGE",
+                "t",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO dst USING ((VALUES (?))) AS s(id) ON dst.id = s.id WHEN MATCHED THEN DELETE",
+                "MERGE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "MERGE INTO dst USING (TABLE src) ON dst.id = s.id WHEN MATCHED THEN DELETE",
+                "MERGE",
+                "",
+                Dialect::Postgres,
+            ),
+            (
+                "DELETE FROM dst USING (TABLE src) WHERE dst.id = s.id",
+                "DELETE",
+                "",
+                Dialect::Postgres,
+            ),
+            ("DELETE FROM t USING (", "DELETE", "", Dialect::Postgres),
+            ("MERGE INTO t USING (", "MERGE", "", Dialect::Postgres),
             (
                 "DELETE FROM unnest USING unnest(?)",
                 "DELETE",
