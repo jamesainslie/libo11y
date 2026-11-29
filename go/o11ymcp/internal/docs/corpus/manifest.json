@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "16aad3bd560409eedb13ecf0204e8573fccaa70566870b8fb5ba42b5aa4bb684",
-      "bytes": 113450
+      "sha256": "333bc02cad784cdde2a2ee06037022b6fb0de0c335cac2c96d837bc16beb2a39",
+      "bytes": 115359
     },
     {
       "path": "docs/RUM.md",
@@ -417,8 +417,8 @@
       "path": "ts/README.md",
       "title": "libo11y for TypeScript",
       "category": "readme",
-      "sha256": "749385f5cbb99d10f5537379b4070bdd69a0401702bccbb5b8e562a15f42c170",
-      "bytes": 15097
+      "sha256": "79c8aefe96ea6d267302c1cce7835e234405f0c86c304c1df80d2834cc63e3f3",
+      "bytes": 15200
     },
     {
       "path": "ts/packages/core/README.md",
@@ -466,22 +466,22 @@
       "path": "ts/packages/rum-replay/README.md",
       "title": "@libo11y/rum-replay",
       "category": "readme",
-      "sha256": "42e0110fd5ddb6479e9fe738eaf13908d978fcc8c63709c089a9af34ffc00755",
-      "bytes": 15578
+      "sha256": "c7c04d845a9aa066343848febabaaea82311c735f165027e7e84c37c2c3c3bd6",
+      "bytes": 15652
     },
     {
       "path": "ts/packages/rum-tanstack-router/README.md",
       "title": "@libo11y/rum-tanstack-router",
       "category": "readme",
-      "sha256": "5d81421b8d60ccfb68f97b58eff78127a3cf2852374b6909db935ec4f5e45d17",
-      "bytes": 3893
+      "sha256": "0a3df37588a0e918187c810052e5cd146edb5853104905eceedeef73550d82d7",
+      "bytes": 4042
     },
     {
       "path": "ts/packages/rum/README.md",
       "title": "@libo11y/rum",
       "category": "readme",
-      "sha256": "8c7401dbc857d99ecfcd672b979d1284ffed74d9538ce4ffeb803331cf150631",
-      "bytes": 22048
+      "sha256": "34f9a50d854d35e32f47b92551dd726a0160f17d557dcbe6c95da6a6f60d0e3d",
+      "bytes": 22179
     },
     {
       "path": "ts/packages/server/README.md",
@@ -508,8 +508,8 @@
       "path": "ts/packages/test/README.md",
       "title": "@libo11y/test",
       "category": "readme",
-      "sha256": "76ac94272cceeeb350d64692354b0cf4c2ad3ef090a2ce2256f7096d071e549e",
-      "bytes": 7734
+      "sha256": "e04da1e5f5a30b2507b235bfd3e7fa64285928ddca9f891af32c4496c572cc55",
+      "bytes": 7744
     },
     {
       "path": "ts/packages/web/README.md",

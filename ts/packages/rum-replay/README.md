@@ -84,7 +84,8 @@ option.
   credentials and uninstrumented, one at a time and in order. Segment
   numbers count per session across tabs, under a Web Lock. `429` and `503`
   retry after `Retry-After` and a network error retries after 5 seconds,
-  for at most three attempts. Any other non-2xx status drops the segment.
+  for at most three attempts. Each attempt is aborted after 10 seconds and
+  counts as a network error. Any other non-2xx status drops the segment.
   At most 4 segments and 4 MiB wait to upload; the oldest goes first past
   either bound.
 - **Errors point at the replay.** While a session uploads, its
