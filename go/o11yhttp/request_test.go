@@ -259,3 +259,65 @@ func TestSpanNameFormatterReceivesOperation(t *testing.T) {
 		t.Fatalf("spans = %v, want one named %q", spans, "api GET")
 	}
 }
+
+// A matched server span is named "{method} {route}" where {method} is the
+// normalized request method (or "HTTP" for unknown methods) and {route} is
+// http.route, without the pattern's registered method or host.
+func TestMatchedServerSpanUsesRequestMethodAndRoute(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		pattern   string
+		method    string
+		target    string
+		host      string
+		wantName  string
+		wantRoute string
+	}{
+		"HEAD on GET route": {
+			pattern: "GET /users/{id}", method: http.MethodHead, target: "/users/42",
+			wantName: "HEAD /users/{id}", wantRoute: "/users/{id}",
+		},
+		"host pattern": {
+			pattern: "api.example.com/items/{id}", method: http.MethodGet, target: "/items/7", host: "api.example.com",
+			wantName: "GET /items/{id}", wantRoute: "/items/{id}",
+		},
+		"HEAD on GET host pattern": {
+			pattern: "GET api.example.com/users/{id}", method: http.MethodHead, target: "/users/42", host: "api.example.com",
+			wantName: "HEAD /users/{id}", wantRoute: "/users/{id}",
+		},
+		"lowercase known method on route": {
+			pattern: "/items/{id}", method: "post", target: "/items/7",
+			wantName: "POST /items/{id}", wantRoute: "/items/{id}",
+		},
+		"unknown method on route": {
+			pattern: "PURGE /cache/{id}", method: "PURGE", target: "/cache/9",
+			wantName: "HTTP /cache/{id}", wantRoute: "/cache/{id}",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			env := newCanonicalEnv(t)
+			mux := http.NewServeMux()
+			mux.HandleFunc(tc.pattern, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+			h := o11yhttp.NewHandler(mux, "api", o11yhttp.WithSDK(env.sdk))
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			if tc.host != "" {
+				req.Host = tc.host
+			}
+			h.ServeHTTP(httptest.NewRecorder(), req)
+			spans := env.spans.Ended()
+			if len(spans) != 1 {
+				t.Fatalf("got %d spans, want 1", len(spans))
+			}
+			if got := spans[0].Name(); got != tc.wantName {
+				t.Errorf("span name = %q, want %q", got, tc.wantName)
+			}
+			if got, _ := attrValue(spans[0].Attributes(), "http.route"); got != tc.wantRoute {
+				t.Errorf("http.route = %q, want %q", got, tc.wantRoute)
+			}
+		})
+	}
+}

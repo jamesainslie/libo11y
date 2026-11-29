@@ -214,9 +214,11 @@ func (h *Handler) Handle(ctx context.Context, record slog.Record) error {
 	recordAttrs = h.processAttrs(recordAttrs)
 
 	// The folded attributes are top-level whether or not a group is open,
-	// so one pass over them covers a group opened under the reserved key.
+	// so one pass over them covers a group opened under a reserved key
+	// (trace_id, span_id, or the context's reserved event.name).
 	m := markOf(ctx)
 	prefix, body := h.prefix, h.foldFrames(recordAttrs)
+	body = withoutKey(withoutKey(body, TraceIDKey), SpanIDKey)
 	out := make([]slog.Attr, 0, 1+len(prefix)+len(body))
 	if m.hasReserved {
 		prefix, body = withoutKey(prefix, m.reserved.Key), withoutKey(body, m.reserved.Key)

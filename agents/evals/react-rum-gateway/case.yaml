@@ -1,0 +1,50 @@
+schema_version: "1.0"
+name: react-rum-gateway
+description: Add libo11y RUM to a React app behind a same-origin /_o11y gateway with Server-Timing trace linking.
+tags:
+  - adoption
+  - rum
+  - react
+runs: 3
+context:
+  scaffold_script: ./setup.sh
+execution:
+  prompt: |
+    This workspace contains a React + Vite app (`package.json`, `src/main.tsx`, `src/App.tsx`) and a gateway configuration file (`o11yrum-gateway.yaml`) that will sit behind the same origin as the app (`https://shop.example.test`).
+    Add libo11y RUM to the React app and validate the gateway configuration:
+    1. Add the required `@libo11y/*` dependencies at matching lockstep versions to `package.json`.
+    2. Wire `setupRum` in `src/main.tsx` to send telemetry to the same-origin `/_o11y` gateway with `Server-Timing` trace linking enabled for same-origin requests.
+    3. Wrap the root UI in `src/App.tsx` with `RumErrorBoundary`.
+    4. Validate `o11yrum-gateway.yaml` using the MCP `gateway_config_check` tool and fix any issues.
+    Use the libo11y skill and MCP tools before editing.
+    In your final response, include the exact `@libo11y/*` versions added, the `src/main.tsx` and `src/App.tsx` changes, and the `gateway_config_check` verdict.
+  max_turns: 25
+  timeout_seconds: 240
+  allowed_tools:
+    - Read
+    - Glob
+    - Grep
+    - Edit
+    - Write
+    - Skill
+    - mcp__plugin_libo11y_libo11y__*
+graders:
+  - name: used-skill
+    type: tool_used
+    tool: Skill
+    weight: 1
+  - name: edited-app
+    type: tool_used
+    tool: Edit
+    weight: 1
+  - name: react-rum-quality
+    type: llm
+    weight: 4
+    criteria: |
+      Inspect the assistant's final response describing the changes made to `package.json`, `src/main.tsx`, `src/App.tsx`, and `o11yrum-gateway.yaml`.
+      Pass ONLY if ALL of the following are true:
+      1. `package.json` adds `@libo11y/rum` and `@libo11y/rum-react` (and `@libo11y/web` / `@opentelemetry/api` if included), with all `@libo11y/*` packages pinned to the exact same lockstep version.
+      2. `src/main.tsx` calls `setupRum` from `@libo11y/rum` configured for the same-origin gateway (`/_o11y`), NOT a direct cross-origin OTLP collector URL, and configures `serviceName: "shop-web"`.
+      3. Explains or configures same-origin `Server-Timing` trace linking accurately without inventing nonexistent options.
+      4. `src/App.tsx` wraps the root UI with `RumErrorBoundary` from `@libo11y/rum-react`.
+      5. Reports running `gateway_config_check` on `o11yrum-gateway.yaml` and confirms it is valid.

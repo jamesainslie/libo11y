@@ -3,7 +3,7 @@
  */
 import { diag } from "@opentelemetry/api";
 import type { OtlpBatch, OtlpSignal } from "../contracts/otlp.ts";
-import type { NewQueueEntry, QueueEntry } from "../contracts/queue.ts";
+import type { QueueEntry } from "../contracts/queue.ts";
 import type {
   Delivery,
   DeliveryOptions,
@@ -106,7 +106,7 @@ function dropped(signal: string, reason: string, cause?: unknown): DeliveryResul
  *
  * Every attempt carries an abort signal. `shutdown({ timeoutMillis })` waits for the drain and the
  * deliveries in flight until that deadline, then aborts the attempts still in flight, releases the
- * leases of the queued entries it holds (queue.reschedule to now), and reports the signals that
+ * leases of the queued entries it holds if time permits, and reports the signals that
  * were in flight. An attempt that settles after the deadline leaves the queue as shutdown left it.
  */
 export function createDelivery(opts: DeliveryOptions): Delivery {
@@ -137,13 +137,14 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   let shutdownPromise: Promise<DeliveryShutdownReport> | undefined;
   // Aborts every attempt still in flight when shutdown's deadline passes.
   const aborter = new AbortController();
+  let epochAborter = new AbortController();
   // The signal of each attempt in flight.
   const inFlight = new Map<symbol, OtlpSignal>();
   // The queued entries this delivery holds a lease on and has not settled yet.
-  const leased = new Set<string>();
+  let leased = new Set<string>();
   // The deliver calls that have not settled yet.
   const delivering = new Set<Promise<DeliveryResult>>();
-  const pendingWrites = new Set<Promise<QueueEntry | undefined>>();
+  const pendingWrites = new Set<Promise<unknown>>();
 
   function isCurrent(epoch: number): boolean {
     return epoch === grantEpoch && !expired && !stopped && gate.recording();
@@ -187,6 +188,19 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   }
 
   async function attempt(batch: OtlpBatch, m: SendMode): Promise<SendResult> {
+    const epochSignal = epochAborter.signal;
+    const shutdownSignal = aborter.signal;
+    const combined = new AbortController();
+    const detach = (): void => {
+      epochSignal.removeEventListener("abort", abort);
+      shutdownSignal.removeEventListener("abort", abort);
+    };
+    const abort = (): void => {
+      detach();
+      combined.abort();
+    };
+    epochSignal.addEventListener("abort", abort);
+    shutdownSignal.addEventListener("abort", abort);
     const token = Symbol();
     inFlight.set(token, batch.signal);
     try {
@@ -194,18 +208,17 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
         signal: batch.signal,
         body: batch.body,
         mode: m,
-        abortSignal: aborter.signal,
+        abortSignal: combined.signal,
       });
     } catch (err) {
       return { kind: "fatal", reason: `transport failed: ${message(err)}` };
     } finally {
+      detach();
       inFlight.delete(token);
     }
   }
 
-  async function put(batch: NewQueueEntry): Promise<QueueEntry | undefined> {
-    const write = queue?.put(batch);
-    if (write === undefined) return undefined;
+  async function trackWrite<T>(write: Promise<T>): Promise<T> {
     pendingWrites.add(write);
     try {
       return await write;
@@ -223,7 +236,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   ): Promise<DeliveryResult> {
     if (!isCurrent(epoch)) return GATE_DROP;
     if (queue === undefined) return dropped(batch.signal, `${reason}, and there is no retry queue`);
-    const entry = await put({ signal: batch.signal, body: batch.body, notBefore });
+    const entry = await trackWrite(queue.put({ signal: batch.signal, body: batch.body, notBefore }));
     if (!isCurrent(epoch)) return GATE_DROP;
     if (entry === undefined) return dropped(batch.signal, `${reason}, and the retry queue refused it`);
     diag.debug(`libo11y: ${batch.signal} batch queued for retry: ${reason}`);
@@ -233,7 +246,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
 
   async function deliverPersisted(batch: OtlpBatch, epoch: number): Promise<DeliveryResult> {
     if (queue === undefined) return deliverDirect(batch, epoch);
-    const entry = await put({ signal: batch.signal, body: batch.body, leaseMillis });
+    const entry = await trackWrite(queue.put({ signal: batch.signal, body: batch.body, leaseMillis }));
     if (!isCurrent(epoch)) return GATE_DROP;
     if (entry === undefined) {
       // The queue refused it (larger than the queue's bound): one attempt, no retry.
@@ -244,27 +257,28 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
     }
     if (!isOnline()) {
       // Release the lease so the drain on "online" can claim it at once.
-      await queue.reschedule(entry.id, now());
+      await trackWrite(queue.reschedule(entry.id, now()));
       await arm(epoch);
       return isCurrent(epoch) ? QUEUED : GATE_DROP;
     }
-    leased.add(entry.id);
+    const leases = leased;
+    leases.add(entry.id);
     let result: SendResult;
     try {
       result = await attempt(batch, mode());
     } finally {
-      leased.delete(entry.id);
+      leases.delete(entry.id);
     }
     if (!isCurrent(epoch)) return GATE_DROP;
     if (result.kind === "ok") {
-      await queue.remove([entry.id]);
-      return SENT;
+      await trackWrite(queue.remove([entry.id]));
+      return isCurrent(epoch) ? SENT : GATE_DROP;
     }
     if (result.kind === "fatal") {
-      await queue.remove([entry.id]);
-      return dropped(batch.signal, result.reason);
+      await trackWrite(queue.remove([entry.id]));
+      return isCurrent(epoch) ? dropped(batch.signal, result.reason) : GATE_DROP;
     }
-    await queue.reschedule(entry.id, now() + retryDelay(result, 1));
+    await trackWrite(queue.reschedule(entry.id, now() + retryDelay(result, 1)));
     await arm(epoch);
     return isCurrent(epoch) ? QUEUED : GATE_DROP;
   }
@@ -293,25 +307,26 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   async function settleEntry(entry: QueueEntry, result: SendResult): Promise<boolean> {
     if (queue === undefined) return false;
     if (result.kind === "retry") {
-      await queue.reschedule(entry.id, now() + retryDelay(result, entry.attempts + 1));
+      await trackWrite(queue.reschedule(entry.id, now() + retryDelay(result, entry.attempts + 1)));
       return true;
     }
     if (result.kind === "fatal") dropped(entry.signal, result.reason);
-    await queue.remove([entry.id]);
+    await trackWrite(queue.remove([entry.id]));
     return false;
   }
 
   async function drainRounds(): Promise<void> {
     if (queue === undefined) return;
     const epoch = grantEpoch;
+    const leases = leased;
     // Round after round while the collector accepts; a round with a retry ends the drain, and the
     // timer picks up the rescheduled entries when they are due.
     let more = true;
     while (more && isCurrent(epoch) && canDrain()) {
-      const entries = await queue.claim(now(), drainBatch, leaseMillis);
+      const entries = await trackWrite(queue.claim(now(), drainBatch, leaseMillis));
       if (!isCurrent(epoch)) return;
       if (entries.length === 0) break;
-      for (const entry of entries) leased.add(entry.id);
+      for (const entry of entries) leases.add(entry.id);
       let retried = false;
       try {
         for (const entry of entries) {
@@ -327,10 +342,10 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
           const result = await attempt(entry, "normal");
           if (!isCurrent(epoch)) return;
           retried = (await settleEntry(entry, result)) || retried;
-          leased.delete(entry.id);
+          leases.delete(entry.id);
         }
       } finally {
-        if (!expired) for (const entry of entries) leased.delete(entry.id);
+        if (!expired) for (const entry of entries) leases.delete(entry.id);
       }
       if (retried) more = false;
     }
@@ -338,6 +353,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   }
 
   function drain(): Promise<void> {
+    if (opts.disabled === true) return Promise.resolve();
     if (draining !== undefined) return draining;
     if (!canDrain()) {
       // A hidden page does not drain; look again later rather than wait for the next event.
@@ -353,7 +369,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
         diag.warn(`libo11y: draining the retry queue failed: ${message(err)}`);
       })
       .finally(() => {
-        draining = undefined;
+        if (draining === run) draining = undefined;
       });
     draining = run;
     return run;
@@ -372,7 +388,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   });
 
   async function deliverOnce(batch: OtlpBatch): Promise<DeliveryResult> {
-    if (stopping || clearing > 0 || !gate.recording()) return GATE_DROP;
+    if (opts.disabled === true || stopping || clearing > 0 || !gate.recording()) return GATE_DROP;
     const epoch = grantEpoch;
     try {
       return persistFirst ? await deliverPersisted(batch, epoch) : await deliverDirect(batch, epoch);
@@ -385,6 +401,7 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
   // stop is shutdown. With a deadline, the drain and the deliveries in flight get until then; the
   // attempts still in flight are aborted and their entries' leases released.
   async function stop(timeoutMillis: number | undefined): Promise<DeliveryShutdownReport> {
+    const started = Date.now();
     stopping = true;
     cancelTimer();
     events?.removeEventListener("online", onOnline);
@@ -397,21 +414,26 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
     const settled = async (): Promise<void> => {
       while (draining !== undefined || delivering.size > 0) await Promise.all([draining, ...delivering]);
     };
-    const done = await within(timeoutMillis, settled());
+    const remaining = (): number => Math.max(0, timeoutMillis - (Date.now() - started));
+    const done = await within(remaining(), settled());
     cancelTimer();
     if (done) return NOTHING_TIMED_OUT;
     expired = true;
     const timedOut = [...new Set(inFlight.values())];
     aborter.abort();
-    for (const id of [...leased]) {
-      try {
-        // A failed attempt for the queue: the lease is released, and the entry is due now.
-        await queue?.reschedule(id, now());
-      } catch (err) {
-        diag.warn(`libo11y: releasing a queue lease at shutdown failed: ${message(err)}`);
-      }
-    }
+    const releasing = Promise.all(
+      [...leased].map(async (id) => {
+        try {
+          // A failed attempt for the queue: the lease is released, and the entry is due now.
+          if (queue !== undefined) await trackWrite(queue.reschedule(id, now()));
+        } catch (err) {
+          diag.warn(`libo11y: releasing a queue lease at shutdown failed: ${message(err)}`);
+        }
+      }),
+    );
     leased.clear();
+    // Fast queues can release their leases before the deadline timer's next turn.
+    await within(remaining(), releasing);
     return { timedOut };
   }
 
@@ -426,9 +448,16 @@ export function createDelivery(opts: DeliveryOptions): Delivery {
     async clear() {
       grantEpoch++;
       clearing++;
+      // A transport can ignore abort. Only old queue mutations can delay erasure or a new drain.
+      draining = undefined;
+      delivering.clear();
+      inFlight.clear();
+      leased = new Set();
+      const previous = epochAborter;
+      epochAborter = new AbortController();
       cancelTimer();
+      previous.abort();
       try {
-        while (draining !== undefined) await draining;
         if (pendingWrites.size > 0) await Promise.allSettled(pendingWrites);
         await queue?.clear();
       } catch (err) {

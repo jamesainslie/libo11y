@@ -26,6 +26,7 @@ use crate::{Error, Policy};
 
 pub use exemplar::{ExemplarFilter, ExemplarSample, ExemplarValue};
 pub use provider::Libo11yMeterProvider;
+pub(crate) use sink::MetricRetryDrain;
 pub use sink::{MemoryMetricSink, MetricSink};
 
 use exemplar::ExemplarRegistry;
@@ -130,15 +131,17 @@ pub(crate) fn export_interval(env: &EnvLookup) -> Duration {
         .map_or(DEFAULT_EXPORT_INTERVAL, Duration::from_millis)
 }
 
-/// Builds the metric exporter selected by `route` from the environment.
+/// Builds the metric exporter selected by `route` from the environment. An
+/// OTLP exporter stops retrying once `drain` is triggered.
 pub(crate) fn metric_exporter_for(
     route: Route,
     export: &SignalExport,
     env: &EnvLookup,
     error_handler: &ErrorHandler,
+    drain: &MetricRetryDrain,
 ) -> Result<Option<Box<dyn PendingMetricExporter>>, Error> {
     Ok(match route {
-        Route::Otlp => Some(otlp_metric_exporter(export, env, error_handler)?),
+        Route::Otlp => Some(otlp_metric_exporter(export, env, error_handler, drain)?),
         Route::Console => Some(Box::new(PendingSink(ConsoleMetricSink::stdout(
             temporality_preference(env),
         )))),
@@ -161,18 +164,33 @@ fn otlp_metric_exporter(
         )
     )]
     error_handler: &ErrorHandler,
+    #[cfg_attr(
+        not(any(feature = "otlp-http", feature = "otlp-grpc")),
+        allow(unused_variables, reason = "only OTLP transports retry")
+    )]
+    drain: &MetricRetryDrain,
 ) -> Result<Box<dyn PendingMetricExporter>, Error> {
     match export.protocol {
         #[cfg(feature = "otlp-http")]
         crate::export::Protocol::HttpProtobuf | crate::export::Protocol::HttpJson => {
-            let sink = sink::OtlpHttpMetricSink::new(export, env, Arc::clone(error_handler))
-                .map_err(Error::BuildingMetricReader)?;
+            let sink = sink::OtlpHttpMetricSink::new(
+                export,
+                env,
+                Arc::clone(error_handler),
+                drain.clone(),
+            )
+            .map_err(Error::BuildingMetricReader)?;
             Ok(Box::new(PendingSink(sink)))
         }
         #[cfg(feature = "otlp-grpc")]
         crate::export::Protocol::Grpc => {
-            let sink = sink::OtlpGrpcMetricSink::new(export, env, Arc::clone(error_handler))
-                .map_err(Error::BuildingMetricReader)?;
+            let sink = sink::OtlpGrpcMetricSink::new(
+                export,
+                env,
+                Arc::clone(error_handler),
+                drain.clone(),
+            )
+            .map_err(Error::BuildingMetricReader)?;
             Ok(Box::new(PendingSink(sink)))
         }
         #[allow(

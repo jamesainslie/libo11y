@@ -37,15 +37,34 @@ public sealed class BaggageEgressPropagator(TextMapPropagator inner, Func<string
 
     public static TextMapPropagator Build(
         IReadOnlyList<TextMapPropagator>? propagatorsOpt,
+        Func<string, bool>? baggageEgressAllow) =>
+        Compose(ResolvePropagators(propagatorsOpt), baggageEgressAllow);
+
+    internal static (TextMapPropagator Propagator, string Summary) BuildWithSummary(
+        IReadOnlyList<TextMapPropagator>? propagatorsOpt,
         Func<string, bool>? baggageEgressAllow)
     {
-        IReadOnlyList<TextMapPropagator> list = propagatorsOpt is { Count: > 0 }
-            ? propagatorsOpt
-            : [new TraceContextPropagator(), new BaggagePropagator()];
+        var propagators = ResolvePropagators(propagatorsOpt);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var fields = propagators
+            .SelectMany(propagator => propagator.Fields?.Order(StringComparer.Ordinal) ?? Enumerable.Empty<string>())
+            .Where(seen.Add)
+            .ToArray();
+        string summary = fields.Length > 0 ? string.Join(",", fields) : "custom";
+        return (Compose(propagators, baggageEgressAllow), summary);
+    }
 
-        TextMapPropagator inner = list.Count == 1
-            ? list[0]
-            : new CompositeTextMapPropagator(list);
+    private static IReadOnlyList<TextMapPropagator> ResolvePropagators(
+        IReadOnlyList<TextMapPropagator>? propagatorsOpt) =>
+        propagatorsOpt is { Count: > 0 } ? propagatorsOpt : [new TraceContextPropagator(), new BaggagePropagator()];
+
+    private static TextMapPropagator Compose(
+        IReadOnlyList<TextMapPropagator> propagators,
+        Func<string, bool>? baggageEgressAllow)
+    {
+        TextMapPropagator inner = propagators.Count == 1
+            ? propagators[0]
+            : new CompositeTextMapPropagator(propagators);
 
         return new BaggageEgressPropagator(inner, baggageEgressAllow);
     }

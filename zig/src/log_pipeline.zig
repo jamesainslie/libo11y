@@ -218,7 +218,10 @@ pub const LogPipeline = struct {
         var walk: ProcessWalk = .{};
         const from_caller = self.processAttrs(arena, &.{}, raw_attrs, 0, &walk);
         const processed: []const log_record.KeyValue = if (extras.reserved) |reserved| blk: {
-            const out = arena.alloc(log_record.KeyValue, from_caller.len + 1) catch break :blk from_caller;
+            // Without room for the reserved attribute the record is
+            // dropped. Emitting the caller's attributes alone would send an
+            // event with no name, or with one a replacer wrote.
+            const out = arena.alloc(log_record.KeyValue, from_caller.len + 1) catch return;
             out[0] = reserved;
             var n: usize = 1;
             for (from_caller) |a| {
@@ -296,6 +299,8 @@ pub const LogPipeline = struct {
         budget: usize = policy_runtime.composite_walk_budget,
         ancestors: [policy_runtime.max_composite_depth]ProcessAncestor = undefined,
         ancestor_len: usize = 0,
+        /// Set while the walk is inside a value the policy hashes whole.
+        whole: bool = false,
 
         fn spend(w: *ProcessWalk) bool {
             if (w.budget == 0) return false;
@@ -323,6 +328,12 @@ pub const LogPipeline = struct {
     /// cycle detection, and node budget, and invokes `attr_replacer` once
     /// per leaf attribute. A leaf the replacer renames to a reserved
     /// top-level key is dropped too.
+    ///
+    /// A group or list under a key the policy hashes is kept whole: where
+    /// the walk would prune inside it, the value passes as it is. The token
+    /// is computed over the whole value, and the policy's own walk marks
+    /// what lies past its bound as truncated, so pruning here would change
+    /// the token. The replacer still runs on the leaves the walk reaches.
     fn processAttrs(
         self: *const LogPipeline,
         arena: Allocator,
@@ -334,19 +345,19 @@ pub const LogPipeline = struct {
         var out = std.ArrayList(log_record.KeyValue).initCapacity(arena, attrs.len) catch return &.{};
         for (attrs) |a| {
             if (path.len == 0 and isReservedKey(a.key)) continue;
-            // A group or list under a key the policy drops or hashes is
-            // judged whole, so it passes as it is. Pruning it here, at the
-            // walk's depth bound, would change the value the token is
-            // computed over. The policy's own walk is bounded.
-            if (a.key.len > 0 and (a.value == .map or a.value == .array) and self.judgedWhole(arena, path, a.key)) {
-                out.append(arena, a) catch {};
-                continue;
-            }
             if (a.value == .map) {
-                if (depth >= policy_runtime.max_composite_depth or !walk.spend()) continue;
+                const hashed = !walk.whole and a.key.len > 0 and self.hashedWhole(arena, path, a.key);
+                if (hashed) walk.whole = true;
+                defer if (hashed) {
+                    walk.whole = false;
+                };
+
                 const members = a.value.map;
                 if (members.len == 0) continue;
-                if (!walk.enter(true, @intFromPtr(members.ptr))) continue;
+                if (depth >= policy_runtime.max_composite_depth or !walk.spend() or !walk.enter(true, @intFromPtr(members.ptr))) {
+                    if (walk.whole) out.append(arena, a) catch {};
+                    continue;
+                }
                 defer walk.leave();
 
                 if (a.key.len == 0) {
@@ -366,6 +377,11 @@ pub const LogPipeline = struct {
             if (a.key.len == 0) continue;
             var cur = a;
             if (cur.value == .array) {
+                const hashed = !walk.whole and self.hashedWhole(arena, path, cur.key);
+                if (hashed) walk.whole = true;
+                defer if (hashed) {
+                    walk.whole = false;
+                };
                 const processed_arr = self.processArray(arena, path, cur.key, cur.value.array, depth, walk) orelse continue;
                 cur.value = .{ .array = processed_arr };
             }
@@ -382,17 +398,18 @@ pub const LogPipeline = struct {
         return out.items;
     }
 
-    /// Reports whether the policy drops or rewrites the attribute at
-    /// `path` and `key`, judged on its dotted key.
-    fn judgedWhole(self: *const LogPipeline, arena: Allocator, path: []const []const u8, key: []const u8) bool {
-        if (path.len == 0) return self.policy.decide(.logs, key) != .keep;
+    /// Reports whether the policy hashes the attribute at `path` and
+    /// `key`, judged on its dotted key. It only asks: the leg that
+    /// rewrites the value counts the violation.
+    fn hashedWhole(self: *const LogPipeline, arena: Allocator, path: []const []const u8, key: []const u8) bool {
+        if (path.len == 0) return self.policy.actionOf(key) == .rewrite;
         var dotted: Io.Writer.Allocating = .init(arena);
         for (path) |segment| {
             dotted.writer.writeAll(segment) catch return false;
             dotted.writer.writeByte('.') catch return false;
         }
         dotted.writer.writeAll(key) catch return false;
-        return self.policy.decide(.logs, dotted.written()) != .keep;
+        return self.policy.actionOf(dotted.written()) == .rewrite;
     }
 
     fn processArray(
@@ -404,18 +421,21 @@ pub const LogPipeline = struct {
         depth: usize,
         walk: *ProcessWalk,
     ) ?[]const log_record.Value {
-        if (depth >= policy_runtime.max_composite_depth or !walk.spend()) return null;
         if (items.len == 0) return &.{};
-        if (!walk.enter(false, @intFromPtr(items.ptr))) return null;
+        if (depth >= policy_runtime.max_composite_depth or !walk.spend() or !walk.enter(false, @intFromPtr(items.ptr))) {
+            return if (walk.whole) items else null;
+        }
         defer walk.leave();
 
-        var kept = std.ArrayList(log_record.Value).initCapacity(arena, items.len) catch return null;
+        var kept = std.ArrayList(log_record.Value).initCapacity(arena, items.len) catch return if (walk.whole) items else null;
         for (items) |elem| {
             switch (elem) {
                 .map => |members| {
-                    if (depth + 1 >= policy_runtime.max_composite_depth or !walk.spend()) continue;
                     if (members.len == 0) continue;
-                    if (!walk.enter(true, @intFromPtr(members.ptr))) continue;
+                    if (depth + 1 >= policy_runtime.max_composite_depth or !walk.spend() or !walk.enter(true, @intFromPtr(members.ptr))) {
+                        if (walk.whole) kept.appendAssumeCapacity(elem);
+                        continue;
+                    }
                     defer walk.leave();
                     const next_path = arena.alloc([]const u8, path.len + 1) catch continue;
                     @memcpy(next_path[0..path.len], path);
@@ -660,13 +680,31 @@ fn writeTextAttr(w: *Io.Writer, path: *TextPath, kv: log_record.KeyValue) Io.Wri
         return;
     }
     try w.writeByte(' ');
+    // The dotted key is one key. When any part of it needs quoting the
+    // whole key is quoted, as Go's `slog.TextHandler` does, so a key cannot
+    // read as a second field.
+    var quote = textNeedsQuote(kv.key);
+    for (path.keys[0..path.len]) |key| quote = quote or textNeedsQuote(key);
+    if (quote) try w.writeByte('"');
     for (path.keys[0..path.len]) |key| {
-        try w.writeAll(key);
+        if (quote) try writeJsonStrBody(w, key) else try w.writeAll(key);
         try w.writeByte('.');
     }
-    try w.writeAll(kv.key);
+    if (quote) try writeJsonStrBody(w, kv.key) else try w.writeAll(kv.key);
+    if (quote) try w.writeByte('"');
     try w.writeByte('=');
     try writeTextLogVal(w, kv.value);
+}
+
+/// Reports whether `s` must be quoted in the text format: it is empty, it
+/// holds a space, a control character, a quote, `=` or a backslash, or it is
+/// not valid UTF-8.
+fn textNeedsQuote(s: []const u8) bool {
+    if (s.len == 0) return true;
+    for (s) |c| {
+        if (c <= ' ' or c == '"' or c == '=' or c == '\\' or c == 0x7f) return true;
+    }
+    return !std.unicode.utf8ValidateSlice(s);
 }
 
 fn writeTextLogVal(w: *Io.Writer, v: log_record.Value) Io.Writer.Error!void {
@@ -685,14 +723,7 @@ fn writeTextLogVal(w: *Io.Writer, v: log_record.Value) Io.Writer.Error!void {
 }
 
 fn writeTextVal(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
-    const needs_quote = s.len == 0 or for (s) |c| {
-        if (c <= ' ' or c == '"' or c == '=' or c == '\\') break true;
-    } else false;
-    if (!needs_quote) {
-        try w.writeAll(s);
-    } else {
-        try writeJsonStr(w, s);
-    }
+    if (textNeedsQuote(s)) try writeJsonStr(w, s) else try w.writeAll(s);
 }
 
 /// Writes Unix nanoseconds as UTC RFC3339Nano (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`).
@@ -768,9 +799,30 @@ fn writeJsonLogValue(w: *Io.Writer, v: log_record.Value, depth: usize) Io.Writer
 }
 
 fn writeJsonStr(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
-    const hex = "0123456789abcdef";
     try w.writeByte('"');
-    for (s) |b| {
+    try writeJsonStrBody(w, s);
+    try w.writeByte('"');
+}
+
+/// Writes `s` as the inside of a JSON string. Each byte that is not part
+/// of a valid UTF-8 sequence becomes U+FFFD, as Go's `encoding/json` writes
+/// it, so the line stays valid JSON for a strict reader.
+fn writeJsonStrBody(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
+    const hex = "0123456789abcdef";
+    var i: usize = 0;
+    while (i < s.len) {
+        const b = s[i];
+        if (b >= 0x80) {
+            const len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+            if (len == 0 or i + len > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + len])) {
+                try w.writeAll("\u{fffd}");
+                i += 1;
+                continue;
+            }
+            try w.writeAll(s[i .. i + len]);
+            i += len;
+            continue;
+        }
         switch (b) {
             '"' => try w.writeAll("\\\""),
             '\\' => try w.writeAll("\\\\"),
@@ -782,8 +834,8 @@ fn writeJsonStr(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
             0x00...0x07, 0x0b, 0x0e...0x1f => try w.writeAll(&.{ '\\', 'u', '0', '0', hex[b >> 4], hex[b & 0x0f] }),
             else => try w.writeByte(b),
         }
+        i += 1;
     }
-    try w.writeByte('"');
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,4 +1300,170 @@ test "a group under a hashed PII key is tokenized whole, however deep it is" {
     const at = std.mem.indexOf(u8, cap.buf.items, got_key) orelse return error.TestExpectedEqual;
     const rest = cap.buf.items[at + got_key.len ..];
     try testing.expectEqualStrings(want, rest[0..std.mem.indexOfScalar(u8, rest, '"').?]);
+}
+
+test "a replacer still sees a composite under a hashed key, and runs inside a hashed group" {
+    var policy = try policy_runtime.Policy.init(testing.allocator, .hash, "0123456789abcdef0123456789abcdef", .empty, null);
+    defer policy.deinit();
+
+    var cap: TestBufferWriter = .{ .gpa = testing.allocator };
+    defer cap.deinit();
+
+    const replacer: AttrReplacer = .{
+        .replace = struct {
+            fn f(_: ?*anyopaque, path: []const []const u8, attr: log_record.KeyValue, _: Allocator) ?log_record.KeyValue {
+                // A list is a leaf: renaming it to an unclassified key keeps it.
+                if (path.len == 0 and std.mem.eql(u8, attr.key, "client.address")) return .{ .key = "peers", .value = attr.value };
+                // A leaf inside a group under a hashed key is replaced before the hash.
+                if (path.len == 1 and std.mem.eql(u8, attr.key, "raw")) return .{ .key = "clean", .value = attr.value };
+                return attr;
+            }
+        }.f,
+    };
+    var pl = try LogPipeline.init(testing.allocator, testing.io, .info, true, .json, cap.writer(), replacer, null, &.{}, &policy);
+    defer pl.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const list: log_record.Value = .{ .array = &.{ .{ .string = "10.0.0.1" }, .{ .string = "10.0.0.2" } } };
+    const group: log_record.Value = .{ .map = &.{.{ .key = "raw", .value = .{ .string = "10.0.0.3" } }} };
+    const replaced_group: log_record.Value = .{ .map = &.{.{ .key = "clean", .value = .{ .string = "10.0.0.3" } }} };
+    const want = policy.tokenizeLogValue(arena, replaced_group).?;
+
+    pl.emit(.info, .background, "req", &.{
+        .{ .key = "client.address", .value = list },
+        .{ .key = "host.ip", .value = group },
+    });
+    const line = cap.buf.items;
+    try testing.expect(std.mem.indexOf(u8, line, "\"peers\":[\"10.0.0.1\",\"10.0.0.2\"]") != null);
+    const key = "\"host.ip\":\"";
+    const at = std.mem.indexOf(u8, line, key) orelse return error.TestExpectedEqual;
+    const rest = line[at + key.len ..];
+    try testing.expectEqualStrings(want, rest[0..std.mem.indexOfScalar(u8, rest, '"').?]);
+}
+
+test "an event keeps its reserved name or is dropped whole when memory runs out" {
+    var policy = try policy_runtime.Policy.init(testing.allocator, .drop, "", .empty, null);
+    defer policy.deinit();
+
+    const replacer: AttrReplacer = .{
+        .replace = struct {
+            fn f(_: ?*anyopaque, _: []const []const u8, attr: log_record.KeyValue, _: Allocator) ?log_record.KeyValue {
+                if (std.mem.eql(u8, attr.key, "alias")) return .{ .key = spec.event_name_key, .value = attr.value };
+                return attr;
+            }
+        }.f,
+    };
+
+    // Enough attributes that the record does not fit the stack buffer, so
+    // the pipeline has to ask its allocator.
+    var attrs: [240]log_record.KeyValue = undefined;
+    for (&attrs, 0..) |*a, i| a.* = .{ .key = if (i == 0) "alias" else "k", .value = .{ .string = "spoofed" } };
+
+    // Fails one allocation and then recovers, as a process under memory
+    // pressure does. std.testing.FailingAllocator keeps failing, which
+    // also stops the console write and hides the record.
+    const OneShot = struct {
+        child: Allocator,
+        fail_at: usize,
+        seen: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            defer self.seen += 1;
+            if (self.seen == self.fail_at) return null;
+            return self.child.rawAlloc(len, alignment, ra);
+        }
+        fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.child.rawResize(memory, alignment, new_len, ra);
+        }
+        fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.child.rawRemap(memory, alignment, new_len, ra);
+        }
+        fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.child.rawFree(memory, alignment, ra);
+        }
+    };
+
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing: OneShot = .{ .child = testing.allocator, .fail_at = fail_index };
+        var cap: TestBufferWriter = .{ .gpa = testing.allocator };
+        defer cap.deinit();
+        var pl = LogPipeline.init(failing.allocator(), testing.io, .info, true, .json, cap.writer(), replacer, null, &.{}, &policy) catch continue;
+        defer pl.deinit();
+
+        pl.emitWith(.info, .background, "order.placed", &attrs, .{
+            .reserved = log_record.kv(spec.event_name_key, "order.placed"),
+        }) catch {};
+
+        // Whichever allocation failed: no line, or a line with the one true name.
+        const line = cap.buf.items;
+        if (line.len == 0) continue;
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\"event.name\":"));
+        try testing.expect(std.mem.indexOf(u8, line, "\"event.name\":\"order.placed\"") != null);
+    }
+}
+
+test "the text console quotes a key that would read as two fields, and the json console writes valid UTF-8" {
+    var policy = try policy_runtime.Policy.init(testing.allocator, .drop, "", .empty, null);
+    defer policy.deinit();
+
+    {
+        var cap: TestBufferWriter = .{ .gpa = testing.allocator };
+        defer cap.deinit();
+        var pl = try LogPipeline.init(testing.allocator, testing.io, .info, true, .text, cap.writer(), null, null, &.{}, &policy);
+        defer pl.deinit();
+        pl.emit(.info, .background, "req", &.{
+            .{ .key = "label=x trace_id", .value = .{ .string = "forged" } },
+            .{ .key = "grp", .value = .{ .map = &.{.{ .key = "a b", .value = .{ .int = 1 } }} } },
+            .{ .key = "plain", .value = .{ .string = "v" } },
+        });
+        const line = cap.buf.items;
+        // As Go's slog.TextHandler: the whole key is quoted when it needs it.
+        try testing.expect(std.mem.indexOf(u8, line, " \"label=x trace_id\"=forged") != null);
+        try testing.expect(std.mem.indexOf(u8, line, " \"grp.a b\"=1") != null);
+        try testing.expect(std.mem.indexOf(u8, line, " plain=v") != null);
+        try testing.expect(std.mem.indexOf(u8, line, " trace_id=") == null);
+    }
+    {
+        var cap: TestBufferWriter = .{ .gpa = testing.allocator };
+        defer cap.deinit();
+        var pl = try LogPipeline.init(testing.allocator, testing.io, .info, true, .json, cap.writer(), null, null, &.{}, &policy);
+        defer pl.deinit();
+        pl.emit(.info, .background, "bad \xff msg", &.{.{ .key = "k\xfe", .value = .{ .string = "a\xffb" } }});
+        const line = cap.buf.items;
+        try testing.expect(std.unicode.utf8ValidateSlice(line));
+        try testing.expect(std.mem.indexOf(u8, line, "\"k\u{fffd}\":\"a\u{fffd}b\"") != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("bad \u{fffd} msg", parsed.value.object.get("msg").?.string);
+    }
+}
+
+test "a value that contains itself under a hashed key is tokenized in bounded work" {
+    var policy = try policy_runtime.Policy.init(testing.allocator, .hash, "0123456789abcdef0123456789abcdef", .empty, null);
+    defer policy.deinit();
+
+    var cap: TestBufferWriter = .{ .gpa = testing.allocator };
+    defer cap.deinit();
+    var pl = try LogPipeline.init(testing.allocator, testing.io, .info, true, .json, cap.writer(), null, null, &.{}, &policy);
+    defer pl.deinit();
+
+    // A list of four that each are the list itself. Walked to the depth
+    // bound without a budget, it is 4^17 nodes.
+    var items: [4]log_record.Value = undefined;
+    const itself: log_record.Value = .{ .array = &items };
+    for (&items) |*item| item.* = itself;
+
+    pl.emit(.info, .background, "req", &.{.{ .key = "host.ip", .value = itself }});
+    try testing.expect(std.mem.indexOf(u8, cap.buf.items, "\"host.ip\":\"hmac-sha256:") != null);
 }

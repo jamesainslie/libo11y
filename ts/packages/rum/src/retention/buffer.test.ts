@@ -100,19 +100,63 @@ test("put never rejects, even when the queue cannot open", async () => {
   assert.equal(await buffer.flush(recordingDelivery()), 0);
 });
 
-test("flush drops the batches keep refuses", async () => {
+test("flush leaves the batches keep refuses in the buffer, claimable at once", async () => {
   const buffer = createRetentionBuffer({
     open: () => openQueue({ ...RETENTION_QUEUE_DEFAULTS, indexedDB: new IDBFactory() }),
   });
   await buffer.put({ signal: "logs", body: "keep" });
-  await buffer.put({ signal: "logs", body: "drop" });
+  await buffer.put({ signal: "logs", body: "other" });
   const d = recordingDelivery();
   assert.equal(await buffer.flush(d, (b) => b.body === "keep"), 1);
   assert.deepEqual(
     d.sent.map((s) => s.body),
     ["keep"],
   );
-  assert.deepEqual(await buffer.size(), { entries: 0, bytes: 0 });
+  assert.equal((await buffer.size()).entries, 1);
+  assert.equal(await buffer.flush(d), 1, "the refused batch is not left leased");
+  assert.deepEqual(
+    d.sent.map((s) => s.body),
+    ["keep", "other"],
+  );
+  buffer.close();
+});
+
+test("a flush for one session leaves the batches of another session that arrive meanwhile", async () => {
+  const buffer = createRetentionBuffer({
+    open: () => openQueue({ ...RETENTION_QUEUE_DEFAULTS, indexedDB: new IDBFactory() }),
+  });
+  await buffer.put({ signal: "logs", body: "A-1" });
+  const kept = new Set(["A"]);
+  const keep = (b: { body: string }): boolean => kept.has(b.body.slice(0, 1));
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  const d = recordingDelivery();
+  const flushing = buffer.flush(
+    {
+      ...d,
+      async deliver(b) {
+        await held;
+        return d.deliver(b);
+      },
+    },
+    keep,
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  await buffer.put({ signal: "logs", body: "B-1" });
+  release();
+  assert.equal(await flushing, 1);
+  assert.deepEqual(
+    d.sent.map((s) => s.body),
+    ["A-1"],
+  );
+  assert.equal((await buffer.size()).entries, 1, "session B's batch stays");
+  kept.add("B");
+  assert.equal(await buffer.flush(d, keep), 1);
+  assert.deepEqual(
+    d.sent.map((s) => s.body),
+    ["A-1", "B-1"],
+  );
+  assert.equal((await buffer.size()).entries, 0);
   buffer.close();
 });
 

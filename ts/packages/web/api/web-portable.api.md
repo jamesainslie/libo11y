@@ -138,6 +138,7 @@ export interface Delivery {
 export interface DeliveryOptions {
     // (undocumented)
     readonly clearTimer?: (handle: unknown) => void;
+    readonly disabled?: boolean;
     readonly drainBatch?: number;
     readonly events?: EventTarget;
     readonly gate: RecordingGate;
@@ -164,7 +165,7 @@ export type DeliveryOutcome =
 "sent"
 /** Stored in the queue for a later attempt; it is durable when kind is "indexeddb". */
 | "queued"
-/** Not sent and not kept: the gate was closed, the error was fatal, or the queue refused it. */
+/** Not sent and not kept: delivery was disabled, the gate was closed, or the batch was lost. */
 | "dropped";
 
 // @public

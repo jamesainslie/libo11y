@@ -99,3 +99,77 @@ def test_failing_processor_shutdown_still_stops_the_injected_exporter() -> None:
     )
     assert telemetry.shutdown().errors["traces"] is failure
     assert stopped == [True]
+
+
+def test_span_redaction_preserves_sdk_drop_counts_for_attrs_events_and_links() -> None:
+    from opentelemetry.trace import Link, SpanContext, TraceFlags
+
+    processor = Processor()
+    exporter = InMemorySpanExporter()
+    env = {
+        "OTEL_METRICS_EXPORTER": "none",
+        "OTEL_LOGS_EXPORTER": "none",
+        "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT": "2",
+        "OTEL_SPAN_EVENT_COUNT_LIMIT": "1",
+        "OTEL_SPAN_LINK_COUNT_LIMIT": "1",
+        "OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT": "2",
+        "OTEL_LINK_ATTRIBUTE_COUNT_LIMIT": "2",
+    }
+    link_sc_1 = SpanContext(
+        trace_id=0x1111, span_id=0x2222, is_remote=True, trace_flags=TraceFlags(1)
+    )
+    link_sc_2 = SpanContext(
+        trace_id=0x3333, span_id=0x4444, is_remote=True, trace_flags=TraceFlags(1)
+    )
+    with libo11y.init(
+        env=env,
+        service_name="drop-counts",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        span_processor=processor,
+        span_exporter=exporter,
+    ) as telemetry:
+        tracer = telemetry.tracer_provider.get_tracer("test")
+        # Control span with no policy action (BoundedList keeps the newest event/link).
+        with tracer.start_as_current_span(
+            "control",
+            attributes={"a": 1, "b": 2, "c": 3},
+            links=[
+                Link(link_sc_1, attributes={"la": 1}),
+                Link(link_sc_2, attributes={"la": 1, "lb": 2, "lc": 3}),
+            ],
+        ) as sp:
+            sp.add_event("ev1", attributes={"ea": 1})
+            sp.add_event("ev2", attributes={"ea": 1, "eb": 2, "ec": 3})
+
+        # Redacted span hitting identical limits with secrets on span, event, and link.
+        with tracer.start_as_current_span(
+            "redacted",
+            attributes={"a": 1, "http.request.header.authorization": "Bearer s", "c": 3},
+            links=[
+                Link(link_sc_1, attributes={"la": 1}),
+                Link(
+                    link_sc_2,
+                    attributes={"la": 1, "http.request.header.authorization": "Bearer s", "lc": 3},
+                ),
+            ],
+        ) as sp:
+            sp.add_event("ev1", attributes={"ea": 1})
+            sp.add_event(
+                "ev2",
+                attributes={"ea": 1, "http.request.header.authorization": "Bearer s", "ec": 3},
+            )
+
+        assert telemetry.force_flush()
+        for spans in (processor.ended, exporter.get_finished_spans()):
+            ctrl, red = spans
+            assert (ctrl.dropped_attributes, ctrl.dropped_events, ctrl.dropped_links) == (1, 1, 1)
+            assert (red.dropped_attributes, red.dropped_events, red.dropped_links) == (1, 1, 1)
+            assert ctrl.events[0].dropped_attributes == 1
+            assert red.events[0].dropped_attributes == 1
+            assert ctrl.links[0].dropped_attributes == 1
+            assert red.links[0].dropped_attributes == 1
+            assert "http.request.header.authorization" not in (red.attributes or {})
+            assert "http.request.header.authorization" not in (red.events[0].attributes or {})
+            assert "http.request.header.authorization" not in (red.links[0].attributes or {})

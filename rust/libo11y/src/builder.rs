@@ -28,8 +28,8 @@ use crate::log_layer::{AttrReplacer, LevelHandle, LogPipeline, LogSink};
 use crate::logs::{PendingLog, PendingLogExporter, build_logger_provider};
 use crate::metrics::provider::HistogramBucketRule;
 use crate::metrics::{
-    ExemplarFilter, MeterParts, MetricSink, MetricView, PendingMetric, PendingMetricExporter,
-    PendingSink, build_meter_provider, metric_exporter_for,
+    ExemplarFilter, MeterParts, MetricRetryDrain, MetricSink, MetricView, PendingMetric,
+    PendingMetricExporter, PendingSink, build_meter_provider, metric_exporter_for,
 };
 use crate::propagation::{BoxedPropagator, Propagator};
 use crate::resource::build_resource;
@@ -687,7 +687,14 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
 
     // The exporters can fail; the providers cannot, and run threads once
     // built.
-    let exporters = exporters(&mut settings, &selection, &env, &handler)?;
+    let metric_retry_drain = MetricRetryDrain::default();
+    let exporters = exporters(
+        &mut settings,
+        &selection,
+        &env,
+        &handler,
+        &metric_retry_drain,
+    )?;
 
     let metric_failures = ExportFailures::default();
     let (meter_provider, process_metrics) = build_meter_provider(MeterParts {
@@ -773,6 +780,7 @@ pub(crate) fn build_sdk(mut settings: Settings) -> Result<Sdk, Error> {
         meter_provider,
         _process_metrics: process_metrics,
         metric_failures,
+        metric_retry_drain,
         logger_provider,
         log_failures,
         log_pipeline,
@@ -827,6 +835,7 @@ fn exporters(
     selection: &Selection,
     env: &EnvLookup,
     handler: &ErrorHandler,
+    metric_retry_drain: &MetricRetryDrain,
 ) -> Result<Exporters, Error> {
     let metrics = match selection.metrics.route {
         Route::Injected => settings.metric_exporter.take(),
@@ -834,7 +843,7 @@ fn exporters(
             if let Some(unused) = settings.metric_exporter.take() {
                 unused.discard();
             }
-            metric_exporter_for(route, &selection.metrics, env, handler)?
+            metric_exporter_for(route, &selection.metrics, env, handler, metric_retry_drain)?
         }
     };
     let spans = match selection.traces.route {

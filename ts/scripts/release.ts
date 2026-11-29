@@ -138,10 +138,18 @@ interface WorkspacePackage {
   readonly json: PackageJson;
 }
 
+/** Packages under ts/packages/ that version and release on their own tag route, not ts/v*. */
+export const INDEPENDENT_PACKAGES: ReadonlySet<string> = new Set(["mcp"]);
+
 function readPackages(root: string): WorkspacePackage[] {
   const packagesDir = join(root, "packages");
   return readdirSync(packagesDir, { withFileTypes: true })
-    .filter((e) => e.isDirectory() && existsSync(join(packagesDir, e.name, "package.json")))
+    .filter(
+      (e) =>
+        e.isDirectory() &&
+        !INDEPENDENT_PACKAGES.has(e.name) &&
+        existsSync(join(packagesDir, e.name, "package.json")),
+    )
     .map((e) => {
       const dir = join(packagesDir, e.name);
       return { dir, json: JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as PackageJson };

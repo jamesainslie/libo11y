@@ -10,10 +10,8 @@ internal sealed record ComposedResource(
     ResourceBuilder Builder,
     IReadOnlyDictionary<string, object?> Attributes,
     string ServiceName,
-    string Environment,
     string ServiceVersion,
     bool ServiceVersionFallback,
-    string InstanceId,
     string SchemaUrl);
 
 internal static class ResourceComposer
@@ -158,8 +156,7 @@ internal static class ResourceComposer
 
         // ResourceBuilder.CreateEmpty avoids implicit env resource merging so hermetic mode stays 100% isolated.
         var rb = ResourceBuilder.CreateEmpty().AddAttributes(kvList, SpecConstants.SchemaUrl);
-        return new ComposedResource(rb, classified, serviceName, environment, version, resolvedVersion is null,
-            instanceId, SpecConstants.SchemaUrl);
+        return new ComposedResource(rb, classified, serviceName, version, resolvedVersion is null, SpecConstants.SchemaUrl);
     }
 
     private static string? FirstNonBlank(params string?[] values)
