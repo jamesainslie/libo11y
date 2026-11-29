@@ -281,17 +281,21 @@ pub const Telemetry = struct {
     dropped_task: DroppedTask = undefined,
     dropped_task_started: bool = false,
 
-    /// Shuts down the pipeline if not already shut down, then frees all owned
-    /// memory.
+    /// Shuts down the pipeline if not already shut down, waits for the elected
+    /// shutdown call, background shutdown tasks, and any in-flight global
+    /// `std.log` readers, then frees all owned memory.
     pub fn deinit(self: *Telemetry) void {
         if (!self.shutdown_started.load(.acquire)) {
             _ = self.shutdown(null);
-        } else {
-            // Not `shutdown_done`: the call that shut down is still writing
-            // its dropped events after it has published the result.
-            self.shutdown_returned.waitUncancelable(self.io);
         }
+        // Always wait for the elected shutdown caller to return, even if
+        // another caller won the election between the load above and
+        // `shutdown`, before reading task state or freeing owned memory.
+        self.shutdown_returned.waitUncancelable(self.io);
         self.joinShutdownTasks();
+        if (self.global) {
+            log_pipeline_mod.drainStdLogTarget(&self.log_pipeline);
+        }
         self.destroyOwned();
     }
 
@@ -350,6 +354,11 @@ pub const Telemetry = struct {
 
         fn run(task: *DroppedTask) void {
             const t = task.telemetry;
+            // Match Go's context.WithoutCancel: dropped-event writes are not
+            // canceled by shutdown teardown or deinit so surviving sinks do
+            // not lose or tear the o11y.telemetry.dropped line.
+            const prev = t.io.swapCancelProtection(.blocked);
+            defer _ = t.io.swapCancelProtection(prev);
             if (task.report.logs) |err| t.emitDropped(.logs, err);
             if (task.report.metrics) |err| t.emitDropped(.metrics, err);
             if (task.report.traces) |err| t.emitDropped(.traces, err);
@@ -416,7 +425,9 @@ pub const Telemetry = struct {
 
         self.shutdown_report = report;
         if (self.global) {
-            log_pipeline_mod.clearStdLogTarget(&self.log_pipeline);
+            // Detach without waiting for existing std.log readers so a blocked
+            // sink cannot hold shutdown past its deadline. deinit drains them.
+            log_pipeline_mod.detachStdLogTarget(&self.log_pipeline);
             setup_active.store(false, .release);
         }
         // The result is published before the dropped events are written,
@@ -425,11 +436,12 @@ pub const Telemetry = struct {
 
         // Emit o11y.telemetry.dropped to surviving sinks (console + extra) for
         // any signal that failed to shut down cleanly, waiting at most until
-        // the caller's deadline.
+        // the caller's deadline. If no task can be started, skip the
+        // best-effort write rather than blocking inline past the deadline.
         if (!report.ok()) {
             self.dropped_task = .{ .telemetry = self, .report = report };
-            self.dropped_task_started = true;
             if (self.io.concurrent(DroppedTask.run, .{&self.dropped_task})) |future| {
+                self.dropped_task_started = true;
                 self.dropped_task.future = future;
                 if (self.dropped_task.done.waitTimeout(self.io, deadline_mod.timeout(deadline))) |_| {
                     if (self.dropped_task.future) |*f| {
@@ -437,20 +449,20 @@ pub const Telemetry = struct {
                         self.dropped_task.future = null;
                     }
                 } else |_| {
-                    // Best effort: deinit joins the task before freeing the SDK.
+                    // Best effort: deinit awaits the task before freeing the SDK.
                 }
-            } else |_| {
-                DroppedTask.run(&self.dropped_task);
-            }
+            } else |_| {}
         }
 
         return report;
     }
 
     /// Waits for a signal shutdown or dropped-event write that outlived its
-    /// caller's deadline. It asks the task to stop first. A part that ignores
-    /// both its deadline and cancellation holds `deinit` until it returns,
-    /// because the SDK cannot be freed under a task that still uses it.
+    /// caller's deadline. Signal shutdown tasks are asked to cancel first; the
+    /// dropped-event task is awaited without canceling so surviving sinks
+    /// finish writing `o11y.telemetry.dropped`. A part that blocks holds
+    /// `deinit` until it returns, because the SDK cannot be freed under a task
+    /// that still uses it.
     fn joinShutdownTasks(self: *Telemetry) void {
         if (self.shutdown_tasks_started) {
             for (&self.shutdown_tasks) |*task| {
@@ -462,7 +474,7 @@ pub const Telemetry = struct {
         }
         if (self.dropped_task_started) {
             if (self.dropped_task.future) |*future| {
-                future.cancel(self.io);
+                future.await(self.io);
                 self.dropped_task.future = null;
             }
         }
@@ -2788,4 +2800,136 @@ test "shutdown returns by its deadline even when a dropped-event sink blocks" {
     bs.entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
         return error.TestUnexpectedResult;
     };
+}
+
+test "global shutdown returns by its deadline while stdLogFn is blocked, and deinit drains it" {
+    const BlockingWriter = struct {
+        io: Io,
+        in_write: Io.Event = .unset,
+        release_write: Io.Event = .unset,
+
+        fn write(ptr: *anyopaque, bytes: []const u8) log_pipeline_mod.ConsoleWriter.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.indexOf(u8, bytes, "blocked-std-log") != null) {
+                self.in_write.set(self.io);
+                self.release_write.waitUncancelable(self.io);
+            }
+        }
+        fn writer(self: *@This()) log_pipeline_mod.ConsoleWriter {
+            return .{ .custom = .{ .ptr = self, .writeFn = write } };
+        }
+    };
+
+    var bw: BlockingWriter = .{ .io = testing.io };
+    const t = try setup(testing.allocator, testing.io, .{
+        .service_name = "stdlog-shutdown-bound",
+        .environment = "test",
+        .console_writer = bw.writer(),
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+
+    var logger_task = try testing.io.concurrent(struct {
+        fn run() void {
+            log_pipeline_mod.stdLogFn(.info, .default, "blocked-std-log", .{});
+        }
+    }.run, .{});
+
+    bw.in_write.waitUncancelable(testing.io);
+
+    // Shutdown must detach the global std.log target and return promptly
+    // without blocking on the in-flight stdLogFn reader.
+    const started = Io.Clock.awake.now(testing.io);
+    const report = t.shutdown(.fromMilliseconds(40));
+    const elapsed_ms = @divTrunc(Io.Clock.awake.now(testing.io).nanoseconds - started.nanoseconds, std.time.ns_per_ms);
+    try testing.expect(report.ok());
+    try testing.expect(elapsed_ms < 500);
+
+    // deinit must still wait for the in-flight stdLogFn reader before freeing.
+    var deinit_done: std.atomic.Value(bool) = .init(false);
+    var deinit_task = try testing.io.concurrent(struct {
+        fn run(sdk: *Telemetry, done: *std.atomic.Value(bool)) void {
+            sdk.deinit();
+            done.store(true, .release);
+        }
+    }.run, .{ t, &deinit_done });
+
+    testing.io.sleep(.fromMilliseconds(15), .awake) catch {};
+    try testing.expect(!deinit_done.load(.acquire));
+
+    bw.release_write.set(testing.io);
+    logger_task.await(testing.io);
+    deinit_task.await(testing.io);
+    try testing.expect(deinit_done.load(.acquire));
+}
+
+test "deinit does not cancel a cancel-honoring dropped-event sink" {
+    const StuckSpan = struct {
+        release: Io.Event = .unset,
+
+        fn spanProcessor(self: *@This()) processor.SpanProcessor {
+            return .{ .ptr = self, .vtable = &.{ .onStart = onStart, .onEnd = onEnd, .forceFlush = flush, .shutdown = shutdownFn } };
+        }
+        fn onStart(_: *anyopaque, _: Context, _: *span_mod.SpanData) void {}
+        fn onEnd(_: *anyopaque, _: *const span_mod.SpanData) void {}
+        fn flush(_: *anyopaque, _: Deadline) processor.ExportError!void {}
+        fn shutdownFn(ptr: *anyopaque, _: Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.release.waitUncancelable(testing.io);
+        }
+    };
+    const CancelSensitiveSink = struct {
+        io: Io,
+        completed: std.atomic.Value(bool) = .init(false),
+        canceled: std.atomic.Value(bool) = .init(false),
+
+        fn enabled(_: *anyopaque, _: Context, _: log_pipeline_mod.Level) bool {
+            return true;
+        }
+        fn emit(ptr: *anyopaque, _: Context, rec: log_pipeline_mod.SinkRecord) log_pipeline_mod.LogSink.SinkError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            for (rec.attributes) |kv| {
+                if (std.mem.eql(u8, kv.key, spec.event_name_key) and
+                    kv.value == .string and
+                    std.mem.eql(u8, kv.value.string, spec.event.telemetry_dropped))
+                {
+                    // Cancelable sleep simulates a cancelable stdout/network write.
+                    self.io.sleep(.fromMilliseconds(30), .awake) catch {
+                        self.canceled.store(true, .release);
+                        return;
+                    };
+                    self.completed.store(true, .release);
+                    return;
+                }
+            }
+        }
+        fn sink(self: *@This()) log_pipeline_mod.LogSink {
+            return .{ .ptr = self, .vtable = &.{ .enabled = enabled, .emit = emit } };
+        }
+    };
+
+    var stuck: StuckSpan = .{};
+    var sink_state: CancelSensitiveSink = .{ .io = testing.io };
+    const extra_sinks = [_]log_pipeline_mod.LogSink{sink_state.sink()};
+
+    {
+        const t = try init(testing.allocator, testing.io, .{
+            .service_name = "drop-nocancel-svc",
+            .environment = "test",
+            .console_enabled = false,
+            .runtime_metrics = false,
+            .span_processor = stuck.spanProcessor(),
+            .extra_log_sinks = &extra_sinks,
+        });
+        defer t.deinit();
+        defer stuck.release.set(testing.io);
+
+        // The stuck processor consumes the whole deadline, so shutdown returns
+        // immediately after starting DroppedTask; deinit runs right after.
+        const report = t.shutdown(.fromMilliseconds(30));
+        try testing.expectEqual(@as(?processor.ExportError, error.Timeout), report.traces);
+    }
+
+    try testing.expect(!sink_state.canceled.load(.acquire));
+    try testing.expect(sink_state.completed.load(.acquire));
 }

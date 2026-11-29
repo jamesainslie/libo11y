@@ -12958,6 +12958,12 @@ self-metric.
   for it, because the SDK cannot be freed under a task that still uses it.
   When the `Io` cannot start a task for a signal, that signal shuts down on
   the calling task, where only its own deadline handling bounds it.
+  Best-effort `o11y.telemetry.dropped` writes run in a separate non-cancelable
+  task bounded for the initiating caller by its deadline and awaited by
+  `Telemetry.deinit`; if the `Io` cannot start that task, the best-effort
+  write is skipped so shutdown stays bounded. Global `std.log` routing is
+  detached during shutdown without waiting for in-flight readers, and
+  `Telemetry.deinit` drains any in-flight readers before freeing memory.
 - **`o11y.shutdownOnSignals`:** POSIX only, and a compile error for a
   Windows target. One call may be active per process at a time. Canceling
   the calling task ends the wait, and the shutdown then runs as it does

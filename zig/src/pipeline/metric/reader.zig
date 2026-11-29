@@ -327,7 +327,15 @@ pub const PeriodicReader = struct {
             if (stop) return;
             next = deadline_mod.after(io, r.interval);
             r.collectAndExport(deadline_mod.after(io, r.timeout), .{ .allow_shutdown = false, .skip_unregistered = true }) catch |err| switch (err) {
-                error.Canceled, error.Shutdown => return,
+                error.Shutdown => return,
+                error.Canceled => {
+                    r.mutex.lockUncancelable(io);
+                    const stopping = r.stopping;
+                    r.mutex.unlock(io);
+                    if (stopping) return;
+                    io.checkCancel() catch return;
+                    r.on_error.handle("periodic metric reader", err, "exporting metrics failed");
+                },
                 else => r.on_error.handle("periodic metric reader", err, "exporting metrics failed"),
             };
         }

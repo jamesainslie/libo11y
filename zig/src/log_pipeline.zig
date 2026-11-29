@@ -135,6 +135,8 @@ pub const LogPipeline = struct {
     otlp_logger: ?*const pipeline_logger.Logger,
     extra_sinks: []const LogSink,
     policy: *const policy_runtime.Policy,
+    /// Number of in-flight `stdLogFn` calls currently referencing this pipeline.
+    std_log_readers: std.atomic.Value(u32) = .init(0),
 
     pub fn init(
         gpa: Allocator,
@@ -842,77 +844,79 @@ fn writeJsonStrBody(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
 // std.log bridge and opt-in bindThread(ctx)
 // ---------------------------------------------------------------------------
 
-// Atomic reader-writer guard around `active_std_log_pipeline`:
-// - bit 31 (`std_log_writer_bit`): set while installing or clearing the target
-// - bits 0..30: active in-flight `stdLogFn` readers
-// `clearStdLogTarget` sets `std_log_writer_bit` and waits for the reader count
-// to reach zero BEFORE clearing the pointer and returning, so `Telemetry.deinit`
-// can never free the pipeline while a concurrent `stdLogFn` is using it.
-const std_log_writer_bit: u32 = 1 << 31;
-var std_log_state: std.atomic.Value(u32) = .init(0);
+// Spinlock protecting only the pointer install/detach and per-pipeline
+// reader-count increment around `active_std_log_pipeline` (never held across
+// sink writes). `detachStdLogTarget` clears the pointer without waiting on
+// in-flight readers so `Telemetry.shutdown` stays bounded by its deadline;
+// `drainStdLogTarget` waits for `pipeline.std_log_readers` to reach zero
+// before `Telemetry.deinit` frees the pipeline.
+var std_log_lock: std.atomic.Value(bool) = .init(false);
 var active_std_log_pipeline: ?*LogPipeline = null;
 
 threadlocal var bound_context: ?Context = null;
 threadlocal var in_std_log: bool = false;
 
-fn acquireStdLogTarget() ?*LogPipeline {
-    var state = std_log_state.load(.acquire);
-    while (true) {
-        if ((state & std_log_writer_bit) != 0) return null;
-        const next = state + 1;
-        if ((next & std_log_writer_bit) != 0) return null;
-        if (std_log_state.cmpxchgWeak(state, next, .acq_rel, .acquire)) |actual| {
-            state = actual;
-            continue;
-        }
-        const pl = active_std_log_pipeline;
-        if (pl == null) {
-            _ = std_log_state.fetchSub(1, .release);
-            return null;
-        }
-        return pl;
-    }
-}
-
-fn releaseStdLogTarget() void {
-    _ = std_log_state.fetchSub(1, .release);
-}
-
-fn acquireStdLogWriter(io: ?Io) void {
-    while ((std_log_state.fetchOr(std_log_writer_bit, .acq_rel) & std_log_writer_bit) != 0) {
+fn lockStdLog() void {
+    while (std_log_lock.swap(true, .acquire)) {
         std.Thread.yield() catch {};
     }
-    var spins: usize = 0;
-    while ((std_log_state.load(.acquire) & ~std_log_writer_bit) != 0) : (spins += 1) {
-        if (spins < 64) {
-            std.Thread.yield() catch {};
-        } else if (io) |i| {
-            i.sleep(.fromMicroseconds(50), .awake) catch {};
-        } else {
-            std.Thread.yield() catch {};
-        }
-    }
 }
 
-fn releaseStdLogWriter() void {
-    _ = std_log_state.fetchAnd(~std_log_writer_bit, .release);
+fn unlockStdLog() void {
+    std_log_lock.store(false, .release);
+}
+
+fn acquireStdLogTarget() ?*LogPipeline {
+    lockStdLog();
+    defer unlockStdLog();
+    const pl = active_std_log_pipeline orelse return null;
+    _ = pl.std_log_readers.fetchAdd(1, .acq_rel);
+    return pl;
+}
+
+fn releaseStdLogTarget(pl: *LogPipeline) void {
+    _ = pl.std_log_readers.fetchSub(1, .release);
 }
 
 /// Installs `pipeline` as the target of `stdLogFn`. Called by `o11y.setup`.
 pub fn installStdLogTarget(pipeline: *LogPipeline) void {
-    acquireStdLogWriter(pipeline.io);
+    lockStdLog();
     active_std_log_pipeline = pipeline;
-    releaseStdLogWriter();
+    unlockStdLog();
 }
 
-/// Clears the global `std.log` target if it still points to `pipeline`,
-/// waiting for every in-flight `stdLogFn` reader to finish before returning.
-pub fn clearStdLogTarget(pipeline: *LogPipeline) void {
-    acquireStdLogWriter(pipeline.io);
+/// Detaches `pipeline` from `stdLogFn` without waiting for existing readers.
+/// Called by `Telemetry.shutdown` so a blocked `std.log` sink cannot hold
+/// shutdown past its deadline.
+pub fn detachStdLogTarget(pipeline: *LogPipeline) void {
+    lockStdLog();
     if (active_std_log_pipeline == pipeline) {
         active_std_log_pipeline = null;
     }
-    releaseStdLogWriter();
+    unlockStdLog();
+}
+
+/// Detaches `pipeline` (if still active) and waits for every in-flight
+/// `stdLogFn` reader referencing it to exit. Called by `Telemetry.deinit`
+/// before freeing owned memory.
+pub fn drainStdLogTarget(pipeline: *LogPipeline) void {
+    detachStdLogTarget(pipeline);
+    var spins: usize = 0;
+    while (pipeline.std_log_readers.load(.acquire) != 0) : (spins += 1) {
+        if (spins < 64) {
+            std.Thread.yield() catch {};
+        } else {
+            pipeline.io.sleep(.fromMicroseconds(50), .awake) catch {
+                std.Thread.yield() catch {};
+            };
+        }
+    }
+}
+
+/// Clears the global `std.log` target if it still points to `pipeline` and
+/// waits for every in-flight `stdLogFn` reader to finish before returning.
+pub fn clearStdLogTarget(pipeline: *LogPipeline) void {
+    drainStdLogTarget(pipeline);
 }
 
 /// Scope guard returned by `bindThread(ctx)`. Call `defer scope.end();` before
@@ -960,7 +964,7 @@ pub fn stdLogFn(
         std.log.defaultLog(level, scope, format, args);
         return;
     };
-    defer releaseStdLogTarget();
+    defer releaseStdLogTarget(pl);
 
     var msg_buf: [4096]u8 = undefined;
     var w: Io.Writer = .fixed(&msg_buf);
