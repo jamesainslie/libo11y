@@ -68,7 +68,10 @@ export interface Holding {
    * once, and is dropped if allowed is false when its turn comes.
    */
   release(): void;
-  /** Drops the held items of sessionId, or every held item without it. */
+  /**
+   * Drops the held items of sessionId. Without it, as on a revoke, drops every held item and settles
+   * every queued export without exporting it, so none runs under a later grant.
+   */
   discard(sessionId?: string): void;
   /**
    * Stops for good: drops what is held and queued, ends a shutdown still waiting for a release, and
@@ -86,7 +89,7 @@ export interface HoldingLogExporter extends LogRecordExporter, Holding {}
 export interface HoldingOptions {
   /** The most items held. Default HELD_SPANS_MAX or HELD_LOGS_MAX. */
   readonly max?: number;
-  /** False while nothing may be exported, as after a revoke. A queued release that finds it false is dropped. Default always true. */
+  /** False while nothing may be exported, as after a revoke. A queued export that finds it false is dropped. Default always true. */
   readonly allowed?: () => boolean;
   /** How long one export may take. Default 30000. */
   readonly timeoutMillis?: number;
@@ -103,6 +106,8 @@ interface Job<T> {
   readonly items: T[];
   readonly done: (r: ExportResult) => void;
   readonly release: boolean;
+  /** The grant it was queued under. A revoke starts a new one. */
+  readonly epoch: number;
 }
 
 function asError(err: unknown): Error {
@@ -120,9 +125,13 @@ function holding<T>(
   const allowed = o.allowed ?? (() => true);
   const timeoutMillis = o.timeoutMillis ?? HELD_EXPORT_TIMEOUT_MILLIS;
   let held: { readonly id: string | undefined; readonly item: T }[] = [];
-  const jobs: Job<T>[] = [];
+  let jobs: Job<T>[] = [];
+  /** An export whose caller is still waiting for it. */
   let busy = false;
+  /** The inner exporter has not yet called back, even if the export timed out. */
+  let innerBusy = false;
   let closed = false;
+  let epoch = 0;
   /** The first release export that failed and was not yet reported by forceFlush or shutdown. */
   let failure: Error | undefined;
   /** Waiting for every queued and in-flight export to finish. */
@@ -145,6 +154,14 @@ function holding<T>(
     innerStopped ??= Promise.resolve().then(() => inner.shutdown());
     return innerStopped;
   };
+  const shutDown = (): ExportResult => ({
+    code: ExportResultCode.FAILED,
+    error: new Error(`o11y: rum: ${what} exporter is shut down`),
+  });
+  const timedOut = (): ExportResult => ({
+    code: ExportResultCode.FAILED,
+    error: new Error(`o11y: rum: exporting ${what} timed out`),
+  });
   const pump = (): void => {
     while (!busy) {
       const job = jobs.shift();
@@ -152,14 +169,21 @@ function holding<T>(
         settleIdle();
         return;
       }
-      // A release whose turn comes after a revoke exports nothing.
-      if (job.release && (closed || !allowed())) {
-        job.done(SUCCESS);
+      // What waits for its turn after a revoke, or past a grant revoked since, exports nothing.
+      if (closed || !allowed() || job.epoch !== epoch) {
+        job.done(closed && !job.release ? shutDown() : SUCCESS);
+        continue;
+      }
+      // The inner exporter has yet to answer an export that timed out, and never exports two
+      // batches at once: what is queued meanwhile fails.
+      if (innerBusy) {
+        job.done(timedOut());
         continue;
       }
       busy = true;
+      innerBusy = true;
+      let answered = false;
       let finished = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (r: ExportResult): void => {
         if (finished) return;
         finished = true;
@@ -168,25 +192,31 @@ function holding<T>(
         job.done(r);
         pump();
       };
-      timer = setTimeout(
-        () =>
-          finish({
-            code: ExportResultCode.FAILED,
-            error: new Error(`o11y: rum: exporting ${what} timed out`),
-          }),
-        timeoutMillis,
-      );
+      const timer = setTimeout(() => finish(timedOut()), timeoutMillis);
       (timer as { unref?: () => void }).unref?.();
+      const answer = (r: ExportResult): void => {
+        if (answered) return;
+        answered = true;
+        innerBusy = false;
+        finish(r);
+      };
       try {
-        inner.export(job.items, finish);
+        inner.export(job.items, answer);
       } catch (err) {
-        finish({ code: ExportResultCode.FAILED, error: asError(err) });
+        answer({ code: ExportResultCode.FAILED, error: asError(err) });
       }
     }
   };
-  const enqueue = (job: Job<T>): void => {
-    jobs.push(job);
+  const enqueue = (items: T[], done: (r: ExportResult) => void, release: boolean): void => {
+    jobs.push({ items, done, release, epoch });
     pump();
+  };
+  /** Settles every queued export with r without exporting it; a release settles as a success. */
+  const drain = (r: ExportResult): void => {
+    const queued = jobs;
+    jobs = [];
+    for (const job of queued) job.done(job.release ? SUCCESS : r);
+    if (!busy) settleIdle();
   };
   const report = (): void => {
     const err = failure;
@@ -208,7 +238,7 @@ function holding<T>(
       }
       if (held.length > max) held = held.slice(held.length - max);
       if (send.length === 0) done(SUCCESS);
-      else enqueue({ items: send, done, release: false });
+      else enqueue(send, done, false);
     },
     release() {
       if (closed) return;
@@ -221,19 +251,26 @@ function holding<T>(
       }
       held = keep;
       if (send.length === 0) return;
-      enqueue({
-        items: send,
-        release: true,
-        done: (r) => {
+      enqueue(
+        send,
+        (r) => {
           if (r.code === ExportResultCode.SUCCESS) return;
           const err = r.error ?? new Error(`o11y: rum: exporting held ${what} failed`);
           diag.warn(`o11y: rum: exporting held ${what} failed`, err);
           failure ??= err;
         },
-      });
+        true,
+      );
     },
     discard(sessionId) {
-      held = sessionId === undefined ? [] : held.filter((h) => h.id !== sessionId);
+      if (sessionId !== undefined) {
+        held = held.filter((h) => h.id !== sessionId);
+        return;
+      }
+      // A revoke: nothing held or queued under the grant it ends is exported, even after a new grant.
+      held = [];
+      epoch++;
+      drain(SUCCESS);
     },
     async forceFlush() {
       await Promise.race([idle(), aborted]);
@@ -250,14 +287,7 @@ function holding<T>(
       held = [];
       abort();
       // What still waits for its turn is not exported. A queued release is dropped as a revoke drops it.
-      for (const job of jobs.splice(0)) {
-        if (job.release) continue;
-        job.done({
-          code: ExportResultCode.FAILED,
-          error: new Error(`o11y: rum: ${what} exporter is shut down`),
-        });
-      }
-      settleIdle();
+      drain(shutDown());
       try {
         await stopInner();
       } catch (err) {

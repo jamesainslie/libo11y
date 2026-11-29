@@ -399,6 +399,7 @@ export interface RumBus {
 
 // @public (undocumented)
 export interface RumCollector {
+    readonly clear?: () => void | Promise<void>;
     // (undocumented)
     readonly name: CollectorName;
     start(runtime: RumRuntime): () => void;
@@ -769,6 +770,7 @@ export interface SummaryOptions {
     readonly context?: () => Readonly<Record<string, string | number>>;
     readonly emit: (attrs: Record<string, string | number>) => void;
     readonly now: () => number;
+    readonly origin?: () => Readonly<Record<string, string | number>>;
     // (undocumented)
     readonly platform: RUMPlatform;
     readonly visible: () => boolean;

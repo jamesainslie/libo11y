@@ -449,14 +449,15 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     visible: shown,
     context: () => {
       const c = deps.connection();
-      return {
-        ...(c !== undefined && (RUM_CONNECTION_EFFECTIVE_VALUES as readonly string[]).includes(c)
-          ? { [ATTR_RUM_CONNECTION_EFFECTIVE]: c }
-          : {}),
-        ...(settings.configVersion === undefined
-          ? {}
-          : { [ATTR_RUM_CONFIG_VERSION]: settings.configVersion }),
-      };
+      return c !== undefined && (RUM_CONNECTION_EFFECTIVE_VALUES as readonly string[]).includes(c)
+        ? { [ATTR_RUM_CONNECTION_EFFECTIVE]: c }
+        : {};
+    },
+    // The version of the session a view opens in, so a late vital of a view whose session has
+    // rotated since never carries the newer session's version.
+    origin: () => {
+      const v = session.current()?.configVersion;
+      return v === undefined ? {} : { [ATTR_RUM_CONFIG_VERSION]: v };
     },
   });
   // Every client request counts toward the current view's summary (o11y.rum.summary.requests).
@@ -1072,14 +1073,22 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     }
     await storage?.flush?.();
   };
+  /** Asks every collector to remove what it stored. One that fails keeps no other from it. */
+  const clearCollectors = async (): Promise<void> => {
+    for (const r of await Promise.allSettled(resolved.collectors.map(async (c) => c.clear?.()))) {
+      if (r.status === "rejected")
+        diag.debug("o11y: rum: a collector failed to remove what it stored", r.reason);
+    }
+  };
   /**
-   * Removes what RUM stored, in this page or an earlier one: the session, the configuration cache
-   * and the retention buffer. Resolves once stores that write asynchronously have removed them.
+   * Removes what RUM stored, in this page or an earlier one: the session, the configuration cache,
+   * the retention buffer and what each collector stored. Resolves once stores that write
+   * asynchronously have removed them.
    */
   const forgetStored = async (): Promise<void> => {
     // A session started in this page was removed by session.clear when the gate closed.
     if (!everStarted) sessionStore.save(undefined);
-    await Promise.all([clearConfigCache(), retention.clear()]);
+    await Promise.all([clearConfigCache(), retention.clear(), clearCollectors()]);
     await sessionStore.flush?.();
   };
   const offRevoke = gate.onRevoke(async () => {

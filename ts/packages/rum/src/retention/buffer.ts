@@ -2,13 +2,17 @@
  * The retention buffer: detail of a session not yet kept,
  * in its own IndexedDB queue so a reload keeps it and every tab of the session shares it. Flushing
  * claims a few entries at a time with a lease and removes each one once it is handed over, so two
- * tabs that both see the session become kept send each batch once. Where IndexedDB is unavailable,
- * openQueue gives a memory queue and a reload loses it. The queue is opened on first use, so a
- * caller that uses it only after consent creates no database before consent.
+ * tabs that both see the session become kept send each batch once. A flush keeps leased only the
+ * batches it sends: another session's batches it reads are released before it sends anything.
+ * Where IndexedDB is unavailable, openQueue gives a memory queue and a reload loses it. The queue
+ * is opened on first use, so a caller that uses it only after consent creates no database before
+ * consent.
  */
 import type { Delivery, OtlpBatch, PersistentQueue } from "@libo11y/web/portable";
 import { diag } from "@opentelemetry/api";
 import type { RetentionBuffer } from "../contracts/retention.ts";
+
+type QueueEntry = Awaited<ReturnType<PersistentQueue["claim"]>>[number];
 
 /** The retention queue's database and bounds. setupRum's rum.retention overrides the bounds. */
 export const RETENTION_QUEUE_DEFAULTS: {
@@ -61,25 +65,37 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
     async flush(delivery: Delivery, keep?: (batch: OtlpBatch) => boolean) {
       if (closed) return 0;
       let sent = 0;
-      let q: PersistentQueue | undefined;
-      // Batches keep refused, as another session's that is not kept yet. Each stays leased while
-      // this flush claims, so it is not claimed again, and is released at the end for that
-      // session's own flush.
-      const skipped: string[] = [];
       try {
-        q = await queue();
+        const q = await queue();
         if (q === undefined) return 0;
         for (;;) {
-          const entries = await q.claim(now(), CLAIM_BATCH, lease);
-          if (entries.length === 0) return sent;
-          for (const e of entries) {
-            const batch: OtlpBatch = { signal: e.signal, body: e.body };
-            if (keep !== undefined && !keep(batch)) {
-              skipped.push(e.id);
-              continue;
+          // Claims up to CLAIM_BATCH batches keep accepts. Those it refuses, as another session's
+          // that is not kept yet, are released before anything is sent, so that session's own
+          // flush can claim them while this one waits on the network.
+          const matched: QueueEntry[] = [];
+          const refused: string[] = [];
+          try {
+            while (matched.length < CLAIM_BATCH) {
+              const entries = await q.claim(now(), CLAIM_BATCH, lease);
+              if (entries.length === 0) break;
+              for (const e of entries) {
+                if (matched.length < CLAIM_BATCH && (keep === undefined || keep(e))) matched.push(e);
+                else refused.push(e.id);
+              }
             }
+          } finally {
+            for (const id of refused) {
+              try {
+                await q.reschedule(id, now());
+              } catch (err) {
+                diag.warn("o11y: rum: releasing a retention batch failed", err);
+              }
+            }
+          }
+          if (matched.length === 0) return sent;
+          for (const e of matched) {
             // The delivery keeps a retryable failure in its own retry queue, so the entry is done here.
-            await delivery.deliver(batch);
+            await delivery.deliver({ signal: e.signal, body: e.body });
             sent++;
             await q.remove([e.id]);
           }
@@ -87,14 +103,6 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
       } catch (err) {
         diag.warn("o11y: rum: the retention flush failed", err);
         return sent;
-      } finally {
-        for (const id of skipped) {
-          try {
-            await q?.reschedule(id, now());
-          } catch (err) {
-            diag.warn("o11y: rum: releasing a retention batch failed", err);
-          }
-        }
       }
     },
     async discard(match) {

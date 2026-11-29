@@ -171,6 +171,7 @@ export interface RumChromeLike extends ChromeSessionStorageLike {
 
 // @public (undocumented)
 export interface RumCollector {
+    readonly clear?: () => void | Promise<void>;
     // (undocumented)
     readonly name: CollectorName;
     start(runtime: RumRuntime): () => void;
