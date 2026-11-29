@@ -222,7 +222,7 @@ jobs:
       - name: Require the o11yrum release o11ymcp depends on
         if: steps.tag.outputs.dir == 'go/o11ymcp'
         run: |
-          required="$(cd go/o11ymcp && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/jamesainslie/libo11y/go/o11yrum") | .Version')"
+          required="$(cd go/o11ymcp && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/libo11y/libo11y/go/o11yrum") | .Version')"
           git fetch --force --tags origin
           if [[ -z "$required" ]] || ! git rev-parse --verify --quiet "refs/tags/go/o11yrum/$required^{commit}" >/dev/null; then
             echo "::error::go/o11ymcp/go.mod requires go/o11yrum at ${required:-nothing}, which has no go/o11yrum/ release tag"

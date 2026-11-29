@@ -12,7 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/server"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/server"
 )
 
 func TestVersionFlagAndResolution(t *testing.T) {

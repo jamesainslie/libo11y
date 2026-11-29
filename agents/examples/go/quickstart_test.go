@@ -13,12 +13,12 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11yhttp"
-	"github.com/jamesainslie/libo11y/go/o11yrum"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
-	"github.com/jamesainslie/libo11y/go/redact"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11yhttp"
+	"github.com/libo11y/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/redact"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 //go:embed o11y-registry.yaml

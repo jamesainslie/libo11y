@@ -13,8 +13,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // RegistryViolation is one policy violation returned by RegistryCheck.
@@ -51,7 +51,7 @@ func CheckRegistryFile(ctx context.Context, path string) RegistryResult {
 }
 
 // CheckRegistryBytes validates raw application attribute registry YAML bytes
-// using github.com/jamesainslie/libo11y/go's WithAppRegistry validator so the
+// using github.com/libo11y/libo11y/go's WithAppRegistry validator so the
 // verdicts match `libo11y registry check`.
 func CheckRegistryBytes(ctx context.Context, displayPath string, raw []byte) RegistryResult {
 	const virtualName = "app-registry.yaml"

@@ -1,10 +1,10 @@
-module github.com/jamesainslie/libo11y/go/o11ymcp
+module github.com/libo11y/libo11y/go/o11ymcp
 
 go 1.26.0
 
 require (
-	github.com/jamesainslie/libo11y/go v0.4.0
-	github.com/jamesainslie/libo11y/go/o11yrum v0.3.0
+	github.com/libo11y/libo11y/go v0.5.0
+	github.com/libo11y/libo11y/go/o11yrum v0.5.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	gopkg.in/yaml.v3 v3.0.1
 )

@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `github.com/jamesainslie/libo11y/go/o11ymcp` and the
+All notable changes to `github.com/libo11y/libo11y/go/o11ymcp` and the
 `libo11y-mcp` command are documented here. o11ymcp versions independently
 of the other Go modules. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the module
@@ -21,5 +21,5 @@ adheres to [Semantic Versioning](https://semver.org/).
   `agents/llms-full.txt`, Claude Code plugin and marketplace manifests,
   `@libo11y/mcp` npm binary wrapper, and `claude plugin eval` suite.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/go/o11ymcp/v0.1.0...HEAD
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/go/o11ymcp/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11ymcp/v0.1.0...HEAD
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/go/o11ymcp/v0.1.0

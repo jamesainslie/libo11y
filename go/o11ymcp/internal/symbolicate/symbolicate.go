@@ -1,5 +1,5 @@
 // Package symbolicate implements the local-only symbolicate MCP tool using
-// github.com/jamesainslie/libo11y/go/o11yrum's exported Symbolicator API.
+// github.com/libo11y/libo11y/go/o11yrum's exported Symbolicator API.
 package symbolicate
 
 import (
@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 // Request is the typed input for the symbolicate tool.

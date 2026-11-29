@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/validate"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/validate"
 )
 
 // TestRegistryCheckMatchesConformanceVectors verifies that registry_check

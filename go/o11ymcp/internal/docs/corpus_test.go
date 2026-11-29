@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/docs"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/docs"
 )
 
 func TestCorpusLoadsAndSearches(t *testing.T) {

@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/registry"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/registry"
 )
 
 func repoRootOrSkip(t *testing.T) string {

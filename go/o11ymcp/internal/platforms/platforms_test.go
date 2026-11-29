@@ -3,7 +3,7 @@ package platforms_test
 import (
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/platforms"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/platforms"
 )
 
 func TestCatalogAndFilters(t *testing.T) {

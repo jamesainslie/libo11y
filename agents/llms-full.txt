@@ -7405,7 +7405,7 @@ documentation corpus embedded in a single binary.
 ## Installation
 
 ```sh
-go install github.com/jamesainslie/libo11y/go/o11ymcp/cmd/libo11y-mcp@latest
+go install github.com/libo11y/libo11y/go/o11ymcp/cmd/libo11y-mcp@latest
 ```
 
 Node and Claude Code users can also run it via `npx -y @libo11y/mcp` once
