@@ -58,7 +58,7 @@ function failed(err: unknown): TracedReply {
  * listener under context.with(extracted), answers with a TracedReply (awaiting a promise result,
  * returning true), and ignores any message that is not a TracedMessage.
  */
-export function tracedListener(
+function tracedListener(
   propagator: TextMapPropagator,
   listener: TracedMessageListener,
 ): RuntimeMessageListener {
@@ -87,14 +87,30 @@ export function tracedListener(
 /**
  * Traced messaging over chrome with propagator (the telemetry's, so the baggage egress filter
  * applies). sendMessage injects the active context into a TracedMessage and unwraps the
- * TracedReply. onMessage adds a tracedListener.
+ * TracedReply. dispose removes the listeners registered through onMessage.
+ * The worker also reads the listener set to replay messages received during startup.
  */
-export function createTracedMessaging(chrome: ChromeLike, propagator: TextMapPropagator): TracedMessaging {
+export function createTracedMessaging(
+  chrome: ChromeLike,
+  propagator: TextMapPropagator,
+  listeners: Set<RuntimeMessageListener> = new Set(),
+): TracedMessaging & { dispose(): void } {
+  const runtimeMessages = chrome.runtime.onMessage;
   return {
     onMessage(listener: TracedMessageListener): () => void {
       const onRuntimeMessage = tracedListener(propagator, listener);
-      chrome.runtime.onMessage.addListener(onRuntimeMessage);
-      return () => chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+      runtimeMessages.addListener(onRuntimeMessage);
+      listeners.add(onRuntimeMessage);
+      return () => {
+        if (listeners.delete(onRuntimeMessage)) runtimeMessages.removeListener(onRuntimeMessage);
+      };
+    },
+    dispose() {
+      try {
+        for (const listener of listeners) runtimeMessages.removeListener(listener);
+      } finally {
+        listeners.clear();
+      }
     },
     sendMessage<R = unknown>(payload: unknown): Promise<R> {
       const message = tracedMessage(propagator, payload);

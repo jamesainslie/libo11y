@@ -15,12 +15,22 @@ import { gatedLogRecordProcessor, gatedSampler, gatedSpanProcessor, gateOpen } f
 import type { RecordingGate } from "./platform.ts";
 
 function gate(open: boolean): RecordingGate & { open: boolean } {
-  const g = {
-    open,
-    recording: () => g.open,
-    subscribe: () => () => {},
+  const listeners = new Set<(recording: boolean) => void>();
+  return {
+    get open() {
+      return open;
+    },
+    set open(next) {
+      if (next === open) return;
+      open = next;
+      for (const listener of listeners) listener(open);
+    },
+    recording: () => open,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
   };
-  return g;
 }
 
 const TRACE_ID = "0af7651916cd43dd8448eb211c80319c";
@@ -127,7 +137,7 @@ test("gatedLogRecordProcessor without inner.enabled is enabled while open", () =
   assert.equal(p.enabled?.(opts), false);
 });
 
-test("gatedSpanProcessor drops spans that end while the gate is closed", async () => {
+test("gatedSpanProcessor forwards ends only for spans started under the current grant", async () => {
   const g = gate(true);
   const seen: string[] = [];
   const inner: SpanProcessor = {
@@ -149,13 +159,36 @@ test("gatedSpanProcessor drops spans that end while the gate is closed", async (
   };
   const p = gatedSpanProcessor(inner, g);
   const span = (name: string) => ({ name }) as unknown as Span & ReadableSpan;
-  p.onStart(span("a"), ROOT_CONTEXT);
-  p.onEnd(span("a"));
-  p.onStart(span("b"), ROOT_CONTEXT);
+  const a = span("a");
+  const b = span("b");
+  const c = span("c");
+  const d = span("d");
+  const e = span("e");
+  p.onStart(a, ROOT_CONTEXT);
+  p.onEnd(a);
+  p.onStart(b, ROOT_CONTEXT);
+  p.onStart(c, ROOT_CONTEXT);
   g.open = false;
-  p.onEnding?.(span("b"));
-  p.onEnd(span("b"));
+  p.onEnding?.(b);
+  p.onEnd(b);
+  p.onStart(d, ROOT_CONTEXT);
+  g.open = true;
+  p.onEnd(c);
+  p.onEnd(d);
+  p.onStart(e, ROOT_CONTEXT);
+  p.onEnd(e);
   await p.forceFlush();
   await p.shutdown();
-  assert.deepEqual(seen, ["start a", "end a", "start b", "ending b", "flush", "shutdown"]);
+  assert.deepEqual(seen, [
+    "start a",
+    "end a",
+    "start b",
+    "start c",
+    "ending b",
+    "start d",
+    "start e",
+    "end e",
+    "flush",
+    "shutdown",
+  ]);
 });

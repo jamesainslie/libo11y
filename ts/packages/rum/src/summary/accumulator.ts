@@ -1,5 +1,5 @@
 /**
- * The view summary accumulator (design D2, spec 1.3.0 o11y.rum.view.summary). conformance/rum-summary
+ * The view summary accumulator (spec 1.3.0 o11y.rum.view.summary). conformance/rum-summary
  * holds the shared vectors.
  *
  * Rules. A tracked view emits on close, and on flush when it has never emitted (seq 0) or has a

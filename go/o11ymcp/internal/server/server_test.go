@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/server"
+	"github.com/jamesainslie/libo11y/go/o11yrum"
 )
 
 func connectClient(t *testing.T, opts server.Options) *mcp.ClientSession {
@@ -141,7 +143,7 @@ func TestReadOnlyModeExposesLookupToolsOnly(t *testing.T) {
 func TestLocalModeToolsWork(t *testing.T) {
 	cs := connectClient(t, server.Options{Version: "v0.1.0-test", ReadOnly: false})
 	got := toolNames(t, cs)
-	for _, localTool := range []string{"doctor", "gateway_config_check", "registry_check", "remote_config_check"} {
+	for _, localTool := range []string{"doctor", "gateway_config_check", "gateway_probe", "registry_check", "remote_config_check", "symbolicate"} {
 		if !slices.Contains(got, localTool) {
 			t.Fatalf("missing local tool %q in %v", localTool, got)
 		}
@@ -176,6 +178,46 @@ func TestLocalModeToolsWork(t *testing.T) {
 	docOut := callToolJSON(t, cs, "doctor", map[string]any{"path": projDir})
 	if len(docOut["findings"].([]any)) == 0 {
 		t.Fatalf("doctor expected findings for outdated go.mod without setup, got %+v", docOut)
+	}
+
+	// Symbolicate over MCP against a temp source map directory.
+	mapsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(mapsDir, "app.min.js.map"), []byte(`{"version":3,"file":"app.min.js","sources":["src/app.ts"],"names":["run"],"mappings":"AAAAA"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symOut := callToolJSON(t, cs, "symbolicate", map[string]any{
+		"stack":    "Error: x\n    at f (https://shop.example/app.min.js:1:1)\n",
+		"maps_dir": mapsDir,
+	})
+	if symOut["resolved"] != true {
+		t.Fatalf("symbolicate = %+v", symOut)
+	}
+
+	// Gateway probe over MCP against an in-process o11yrum.Handler.
+	rcFile := filepath.Join(t.TempDir(), "remote.json")
+	if err := os.WriteFile(rcFile, []byte(`{"sampling":{"session_sample_rate":1.0}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, err := o11yrum.NewHandler(o11yrum.WithConfig(&o11yrum.Config{
+		Apps: []o11yrum.AppConfig{{
+			ServiceName:      "shop-web",
+			Origins:          []string{"https://shop.example"},
+			RemoteConfigFile: rcFile,
+		}},
+	}))
+	if err != nil {
+		t.Fatalf("o11yrum.NewHandler: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	probeOut := callToolJSON(t, cs, "gateway_probe", map[string]any{
+		"base_url": srv.URL,
+		"service":  "shop-web",
+		"origin":   "https://shop.example",
+	})
+	if probeOut["ok"] != true {
+		t.Fatalf("gateway_probe = %+v", probeOut)
 	}
 }
 

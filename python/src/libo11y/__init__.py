@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from libo11y import buildinfo, detached, proc, redact, spec
+import importlib
+from types import ModuleType
+from typing import TYPE_CHECKING
+
+from libo11y import detached, proc, redact, spec
+
+if TYPE_CHECKING:
+    from libo11y import buildinfo as buildinfo
 from libo11y._internal.logging_handler import force_emit
 from libo11y.errors import (
     AlreadySetup,
@@ -73,3 +80,13 @@ __all__ = [
     "spec",
     "start_record",
 ]
+
+
+def __getattr__(name: str) -> ModuleType:
+    # Load buildinfo lazily so `python -m libo11y.buildinfo` does not trigger
+    # CPython's runpy RuntimeWarning about pre-imported submodules.
+    if name == "buildinfo":
+        module = importlib.import_module("libo11y.buildinfo")
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

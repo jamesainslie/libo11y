@@ -587,7 +587,8 @@ o11y_err_t o11y_attr_replacement_set_key(o11y_attr_replacement_t *dst, const cha
  * Returns O11Y_OK, O11Y_ERR_INVALID_ARGUMENT on NULL inputs, unknown value
  * kinds, non-zero-length NULL slices, cyclic composites, over-depth
  * composites (depth >= 16), or over-budget values (> 2048 nodes), or
- * O11Y_ERR_OUT_OF_MEMORY.
+ * O11Y_ERR_OUT_OF_MEMORY. A NULL map key or a NULL string with
+ * has_len == false is treated as an empty string, matching o11y_log.
  */
 o11y_err_t o11y_attr_replacement_set_value(o11y_attr_replacement_t *dst, const o11y_log_value_t *value);
 
@@ -853,10 +854,13 @@ typedef struct o11y_signal_options {
 /**
  * Installs signal handlers, blocks until a signal arrives, restores SIG_DFL,
  * invokes before_shutdown, and shuts down sdk under one shared deadline.
- * Zeroes out_report on entry. Returns O11Y_ERR_INVALID_ARGUMENT, without
- * waiting, for a NULL sdk, more than 16 signals, non-catchable signals
- * (SIGKILL, SIGSTOP), runtime-reserved signals (SIGIO, plus SIGPIPE on
- * non-Linux POSIX targets), or OS-invalid signal numbers.
+ * At most one call may be active per process because POSIX signal handler
+ * state is process-wide; a concurrent call returns O11Y_ERR_ALREADY_SETUP
+ * immediately without disturbing the active waiter. Zeroes out_report on entry.
+ * Returns O11Y_ERR_INVALID_ARGUMENT, without waiting, for a NULL sdk, more than
+ * 16 signals, non-catchable signals (SIGKILL, SIGSTOP), runtime-reserved
+ * signals (SIGIO, plus SIGPIPE on non-Linux POSIX targets), or OS-invalid
+ * signal numbers.
  */
 o11y_err_t o11y_shutdown_on_signals(
     o11y_sdk_t *sdk,
@@ -1070,9 +1074,11 @@ void o11y_gauge_f64_record(o11y_gauge_f64_t inst, const o11y_ctx_t *ctx, double 
  * Observable instruments. Each function registers callback, which libo11y
  * calls with userdata at every metric collection, on the collecting thread.
  * The callback reports values with o11y_observation_i64_observe or
- * o11y_observation_f64_observe under an internal provider lock, so callbacks
- * must not create or register instruments on the same meter or block past the
- * export deadline. The registration lasts until the SDK is destroyed, so
+ * o11y_observation_f64_observe while the SDK holds its internal MeterProvider
+ * lock, so callbacks must not create or register instruments on any meter
+ * belonging to the same SDK (even with a different scope), call
+ * o11y_force_flush or o11y_shutdown on that SDK, or block past the export
+ * deadline. The registration lasts until the SDK is destroyed, so
  * callback and userdata must stay valid until then. Returns
  * O11Y_ERR_INVALID_ARGUMENT for a NULL meter or callback, O11Y_ERR_SHUTDOWN
  * after shutdown, or O11Y_ERR_OUT_OF_MEMORY if allocation fails.

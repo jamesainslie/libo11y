@@ -270,8 +270,14 @@ pub const Telemetry = struct {
     scope_name: []const u8 = policy_runtime.scope_name,
 
     shutdown_started: std.atomic.Value(bool) = .init(false),
+    /// Set when the shutdown result is published.
     shutdown_done: Io.Event = .unset,
+    /// Set when the call that performed the shutdown has returned, after
+    /// which nothing of its still uses the SDK.
+    shutdown_returned: Io.Event = .unset,
     shutdown_report: ShutdownReport = .{},
+    shutdown_tasks: [3]SignalTask = undefined,
+    shutdown_tasks_started: bool = false,
 
     /// Shuts down the pipeline if not already shut down, then frees all owned
     /// memory.
@@ -279,8 +285,11 @@ pub const Telemetry = struct {
         if (!self.shutdown_started.load(.acquire)) {
             _ = self.shutdown(null);
         } else {
-            self.shutdown_done.waitUncancelable(self.io);
+            // Not `shutdown_done`: the call that shut down is still writing
+            // its dropped events after it has published the result.
+            self.shutdown_returned.waitUncancelable(self.io);
         }
+        self.joinShutdownTasks();
         self.destroyOwned();
     }
 
@@ -290,13 +299,46 @@ pub const Telemetry = struct {
     /// `ShutdownReport`. A caller whose own timeout passes while the first
     /// call is still running stops waiting and gets `error.Timeout` for every
     /// signal.
+    ///
+    /// The first caller returns by its deadline too. A signal that is still
+    /// shutting down then, for example because an injected processor
+    /// ignores its deadline, is reported as `error.Timeout`, and that is the
+    /// result every later call returns. Its shutdown keeps running, and
+    /// `deinit` waits for it.
     pub fn shutdown(self: *Telemetry, timeout: ?Io.Duration) ShutdownReport {
         const dl = deadline_mod.after(self.io, timeout orelse signals_mod.default_shutdown_timeout);
         return self.shutdownBy(dl);
     }
 
+    /// One signal's shutdown, run as its own task so a signal that hangs
+    /// holds neither the others nor the caller.
+    const SignalTask = struct {
+        telemetry: *Telemetry,
+        signal: spec.Signal,
+        deadline: Deadline,
+        done: Io.Event = .unset,
+        result: ?processor.ExportError = null,
+        future: ?Io.Future(void) = null,
+
+        fn run(task: *SignalTask) void {
+            const t = task.telemetry;
+            task.result = switch (task.signal) {
+                .logs => if (t.logger_provider) |p| errorOf(p.shutdown(task.deadline)) else null,
+                .metrics => if (t.meter_provider) |p| errorOf(p.shutdown(task.deadline)) else null,
+                .traces => if (t.tracer_provider) |p| errorOf(p.shutdown(task.deadline)) else null,
+                else => null,
+            };
+            task.done.set(t.io);
+        }
+
+        fn errorOf(result: processor.ExportError!void) ?processor.ExportError {
+            result catch |err| return err;
+            return null;
+        }
+    };
+
     /// Shuts down logs, metrics, and traces concurrently under `deadline`.
-    /// See `shutdown` for what a concurrent or later caller receives.
+    /// See `shutdown` for what each caller receives.
     pub fn shutdownBy(self: *Telemetry, deadline: Deadline) ShutdownReport {
         if (self.shutdown_started.swap(true, .acq_rel)) {
             // A finished shutdown wins over an expired deadline: the event
@@ -310,62 +352,56 @@ pub const Telemetry = struct {
             };
             return self.shutdown_report;
         }
-        defer self.shutdown_done.set(self.io);
+        defer self.shutdown_returned.set(self.io);
+
+        // The signals stop a little ahead of the caller's deadline, a tenth
+        // of the time left and at most 100 ms, as in Go. A signal that only
+        // runs out of time then reports its own error before the caller
+        // stops waiting for it.
+        const left = deadline_mod.remaining(self.io, deadline).nanoseconds;
+        const margin = @min(@divTrunc(@max(left, 0), 10), 100 * std.time.ns_per_ms);
+        const signal_deadline = if (left > 0) deadline_mod.after(self.io, .fromNanoseconds(left - margin)) else deadline;
+
+        const signals = [_]spec.Signal{ .logs, .metrics, .traces };
+        for (&self.shutdown_tasks, signals) |*task, signal| {
+            task.* = .{ .telemetry = self, .signal = signal, .deadline = signal_deadline };
+            task.future = self.io.concurrent(SignalTask.run, .{task}) catch null;
+        }
+        self.shutdown_tasks_started = true;
+        // Without a task to run it in, a signal shuts down on this one.
+        // Skipping it would drop what it has buffered.
+        for (&self.shutdown_tasks) |*task| {
+            if (task.future == null) SignalTask.run(task);
+        }
 
         var report: ShutdownReport = .{};
-        const TaskArg = struct { t: *Telemetry, dl: Deadline };
-        const arg: TaskArg = .{ .t = self, .dl = deadline };
-
-        const log_task = self.io.concurrent(struct {
-            fn run(a: TaskArg) ?processor.ExportError {
-                const lp = a.t.logger_provider orelse return null;
-                lp.shutdown(a.dl) catch |err| return err;
-                return null;
+        for (&self.shutdown_tasks) |*task| {
+            const result: ?processor.ExportError = if (task.done.waitTimeout(self.io, deadline_mod.timeout(deadline))) |_| blk: {
+                if (task.future) |*future| {
+                    future.await(self.io);
+                    task.future = null;
+                }
+                break :blk task.result;
+            } else |err| switch (err) {
+                error.Timeout => error.Timeout,
+                error.Canceled => error.Canceled,
+            };
+            switch (task.signal) {
+                .logs => report.logs = result,
+                .metrics => report.metrics = result,
+                .traces => report.traces = result,
+                else => {},
             }
-        }.run, .{arg});
+        }
 
-        const metric_task = self.io.concurrent(struct {
-            fn run(a: TaskArg) ?processor.ExportError {
-                const mp = a.t.meter_provider orelse return null;
-                mp.shutdown(a.dl) catch |err| return err;
-                return null;
-            }
-        }.run, .{arg});
-
-        const trace_task = self.io.concurrent(struct {
-            fn run(a: TaskArg) ?processor.ExportError {
-                const tp = a.t.tracer_provider orelse return null;
-                tp.shutdown(a.dl) catch |err| return err;
-                return null;
-            }
-        }.run, .{arg});
-
-        report.logs = if (log_task) |f| blk: {
-            var fut = f;
-            break :blk fut.await(self.io);
-        } else |_| blk: {
-            const lp = self.logger_provider orelse break :blk null;
-            lp.shutdown(deadline) catch |err| break :blk err;
-            break :blk null;
-        };
-
-        report.metrics = if (metric_task) |f| blk: {
-            var fut = f;
-            break :blk fut.await(self.io);
-        } else |_| blk: {
-            const mp = self.meter_provider orelse break :blk null;
-            mp.shutdown(deadline) catch |err| break :blk err;
-            break :blk null;
-        };
-
-        report.traces = if (trace_task) |f| blk: {
-            var fut = f;
-            break :blk fut.await(self.io);
-        } else |_| blk: {
-            const tp = self.tracer_provider orelse break :blk null;
-            tp.shutdown(deadline) catch |err| break :blk err;
-            break :blk null;
-        };
+        self.shutdown_report = report;
+        if (self.global) {
+            log_pipeline_mod.clearStdLogTarget(&self.log_pipeline);
+            setup_active.store(false, .release);
+        }
+        // The result is published before the dropped events are written,
+        // so a slow log sink does not hold the other callers.
+        self.shutdown_done.set(self.io);
 
         // Emit o11y.telemetry.dropped to surviving sinks (console + extra) for
         // any signal that failed to shut down cleanly.
@@ -373,14 +409,21 @@ pub const Telemetry = struct {
         if (report.metrics) |err| self.emitDropped(.metrics, err);
         if (report.traces) |err| self.emitDropped(.traces, err);
 
-        self.shutdown_report = report;
-
-        if (self.global) {
-            log_pipeline_mod.clearStdLogTarget(&self.log_pipeline);
-            setup_active.store(false, .release);
-        }
-
         return report;
+    }
+
+    /// Waits for a signal shutdown that outlived its caller's deadline. It
+    /// asks the task to stop first. A part that ignores both its deadline
+    /// and cancellation holds `deinit` until it returns, because the SDK
+    /// cannot be freed under a task that still uses it.
+    fn joinShutdownTasks(self: *Telemetry) void {
+        if (!self.shutdown_tasks_started) return;
+        for (&self.shutdown_tasks) |*task| {
+            if (task.future) |*future| {
+                future.cancel(self.io);
+                task.future = null;
+            }
+        }
     }
 
     /// Flushes logs, metrics, and traces sequentially under one shared timeout
@@ -576,6 +619,7 @@ pub const Telemetry = struct {
     /// Stops internal workers promptly when setup/init fails partway through.
     fn abandon(self: *Telemetry) void {
         if (self.shutdown_started.swap(true, .acq_rel)) return;
+        defer self.shutdown_returned.set(self.io);
         defer self.shutdown_done.set(self.io);
         const past = deadline_mod.after(self.io, .zero);
         if (self.logger_provider) |lp| lp.shutdown(past) catch {};
@@ -801,7 +845,8 @@ fn finishBuild(
 
     const env_exemplar_filter = if (!options.env.isHermetic()) metric_exemplar.filterFromEnv(options.env) else null;
     if (options.exemplar_filter == null and env_exemplar_filter == null and !options.env.isHermetic()) {
-        const raw = std.mem.trim(u8, options.env.getOr("OTEL_METRICS_EXEMPLAR_FILTER", ""), " \t\r\n");
+        // The same characters `filterFromEnv` trims.
+        const raw = std.mem.trim(u8, options.env.getOr("OTEL_METRICS_EXEMPLAR_FILTER", ""), " \t\r\n\x0b\x0c");
         if (raw.len > 0) self.warnConfig(
             options,
             "o11y: OTEL_METRICS_EXEMPLAR_FILTER={s} is not trace_based, always_on or always_off; trace_based applies",
@@ -1119,8 +1164,19 @@ fn loadAppRegistries(
 
         var result = if (raw) |bytes|
             try appregistry.check(gpa, bytes, .{})
-        else
-            try checkParsed(gpa, src.registry.value);
+        else blk: {
+            if (duplicateAttribute(src.registry.value)) |name| {
+                if (diagnostic) |d| {
+                    var w: Io.Writer = .fixed(&d.buf);
+                    w.print("o11y: invalid application registry: {s}: attribute ", .{path}) catch {};
+                    goquote.writeQuoted(&w, name) catch {};
+                    w.writeAll(" is declared twice") catch {};
+                    d.len = w.buffered().len;
+                }
+                return error.InvalidAppRegistry;
+            }
+            break :blk try checkParsed(gpa, src.registry.value);
+        };
         defer result.deinit();
 
         switch (result.outcome) {
@@ -1173,6 +1229,18 @@ fn loadAppRegistries(
         }
     }
     return classes;
+}
+
+/// The first attribute name a parsed registry declares more than once. The
+/// YAML parser refuses a repeated key, so only a registry built in code can
+/// hold one, and the later declaration would otherwise replace the earlier.
+fn duplicateAttribute(registry: appregistry.Registry) ?[]const u8 {
+    for (registry.attributes, 0..) |a, i| {
+        for (registry.attributes[0..i]) |earlier| {
+            if (std.mem.eql(u8, a.name, earlier.name)) return a.name;
+        }
+    }
+    return null;
 }
 
 /// Validates a registry the caller already parsed, as `appregistry.check`
@@ -1238,7 +1306,13 @@ fn bspConfigFromEnv(env: resource_mod.Env) batch.Config {
             cfg.max_export_batch_size = std.math.cast(usize, n) orelse std.math.maxInt(usize);
         };
     }
-    cfg.max_export_batch_size = @min(cfg.max_export_batch_size, cfg.max_queue_size);
+    // As Go's NewBatchSpanProcessor: a batch size above the queue size is
+    // replaced by the default batch size, or by the queue size when that
+    // is smaller.
+    if (cfg.max_export_batch_size > cfg.max_queue_size) {
+        const default_batch: batch.Config = .{};
+        cfg.max_export_batch_size = @min(default_batch.max_export_batch_size, cfg.max_queue_size);
+    }
     return cfg;
 }
 
@@ -1631,6 +1705,56 @@ test "a later shutdown caller stops waiting at its own deadline" {
     try testing.expectEqual(report, t.shutdown(.fromMilliseconds(20)));
 }
 
+test "the first shutdown caller returns by its deadline when a part ignores it" {
+    // A span processor whose shutdown ignores its deadline.
+    const Stuck = struct {
+        release: Io.Event = .unset,
+
+        fn spanProcessor(self: *@This()) processor.SpanProcessor {
+            return .{ .ptr = self, .vtable = &.{ .onStart = onStart, .onEnd = onEnd, .forceFlush = flush, .shutdown = shutdownFn } };
+        }
+        fn onStart(_: *anyopaque, _: Context, _: *span_mod.SpanData) void {}
+        fn onEnd(_: *anyopaque, _: *const span_mod.SpanData) void {}
+        fn flush(_: *anyopaque, _: Deadline) processor.ExportError!void {}
+        fn shutdownFn(ptr: *anyopaque, _: Deadline) processor.ExportError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.release.waitUncancelable(testing.io);
+        }
+    };
+    var stuck: Stuck = .{};
+    var reader = metric_reader.ManualReader.init(testing.io, .{});
+    var console: TestConsole = .{ .gpa = testing.allocator };
+    defer console.deinit();
+
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "svc",
+        .environment = "test",
+        .metric_reader = reader.reader(),
+        .span_processor = stuck.spanProcessor(),
+        .log_export = false,
+        .console_writer = console.writer(),
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    // deinit waits for the stuck part, so it is released first.
+    defer t.deinit();
+    defer stuck.release.set(testing.io);
+
+    const started = Io.Clock.awake.now(testing.io);
+    const report = t.shutdown(.fromMilliseconds(100));
+    const waited = started.durationTo(Io.Clock.awake.now(testing.io));
+    try testing.expect(waited.toMilliseconds() < 5_000);
+
+    // The signal that did not finish is reported, not passed off as clean.
+    try testing.expectEqual(@as(?processor.ExportError, error.Timeout), report.traces);
+    try testing.expectEqual(@as(?processor.ExportError, null), report.metrics);
+    try testing.expectEqual(@as(?processor.ExportError, null), report.logs);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, "\"event.name\":\"o11y.telemetry.dropped\"") != null);
+
+    // Every later call returns that result.
+    try testing.expectEqual(report, t.shutdown(.fromMilliseconds(10)));
+}
+
 test "concurrent shutdown races emits safely and shares the same ShutdownReport" {
     var span_exp = memory_exporter.InMemoryExporter.init(testing.allocator, testing.io);
     defer span_exp.deinit();
@@ -1855,6 +1979,25 @@ test "app_registries accepts a registry the caller already parsed, and validates
     try testing.expect(std.mem.indexOf(u8, console.buf.items, "a@example.com") == null);
     try testing.expect(std.mem.indexOf(u8, console.buf.items, "\"lor.project.id\":\"p-1\"") != null);
 
+    // A YAML file cannot declare a name twice. A parsed value can, and the
+    // later declaration must not quietly win over a stricter earlier one.
+    var twice = registry;
+    twice.attributes = &.{
+        .{ .name = "lor.token", .type = "string", .sensitivity = "secret", .cardinality = "unbounded", .values = &.{}, .brief = "" },
+        .{ .name = "lor.token", .type = "string", .sensitivity = "public", .cardinality = "unbounded", .values = &.{}, .brief = "" },
+    };
+    var twice_diag: resource_mod.Diagnostic = .{};
+    try testing.expectError(error.InvalidAppRegistry, init(testing.allocator, testing.io, .{
+        .service_name = "svc",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .app_registries = &.{.{ .registry = .{ .path = "built-in", .value = twice } }},
+        .diagnostic = &twice_diag,
+    }));
+    try testing.expect(std.mem.indexOf(u8, twice_diag.message(), "lor.token") != null);
+    try testing.expect(std.mem.indexOf(u8, twice_diag.message(), "twice") != null);
+
     // A parsed value goes through the same rules as a file.
     var reserved = registry;
     reserved.namespace = "otel";
@@ -1908,6 +2051,107 @@ test "an event carries exactly one event.name, which a replacer cannot see or ad
     console.buf.clearRetainingCapacity();
     t.logger().info(.background, "plain", .{ .@"event.name" = "mine" });
     try testing.expect(std.mem.indexOf(u8, console.buf.items, "\"event.name\":\"rewritten\"") != null);
+}
+
+test "a hashed composite counts one violation per leg" {
+    var reader = metric_reader.ManualReader.init(testing.io, .{});
+    var console: TestConsole = .{ .gpa = testing.allocator };
+    defer console.deinit();
+
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "svc",
+        .environment = "test",
+        .metric_reader = reader.reader(),
+        .console_writer = console.writer(),
+        .log_export = false,
+        .runtime_metrics = false,
+        .startup_summary = false,
+        .pii_mode = .hash,
+        .pii_hash_key = "0123456789abcdef0123456789abcdef",
+    });
+    defer t.deinit();
+
+    // One PII list, one leg (the console): one violation.
+    t.logger().info(.background, "req", .{ .@"host.ip" = [_][]const u8{ "10.0.0.1", "10.0.0.2" } });
+
+    var rm = try reader.collect(testing.allocator);
+    defer rm.deinit();
+    var count: i64 = 0;
+    for (rm.scope_metrics) |sm| {
+        for (sm.metrics) |m| {
+            if (!std.mem.eql(u8, m.name, spec.metric.schema_violations)) continue;
+            for (m.data.sum.data_points) |pt| {
+                const sig = attribute.find(pt.attributes, spec.Signal.key).?.string;
+                if (std.mem.eql(u8, sig, "logs")) count += pt.value.int;
+            }
+        }
+    }
+    try testing.expectEqual(@as(i64, 1), count);
+}
+
+test "the derived service.instance.id is one per process, and an explicit one still wins" {
+    const Id = struct {
+        fn of(t: *Telemetry) []const u8 {
+            return attribute.find(t.owned_resource.resource.attributes, "service.instance.id").?.string;
+        }
+    };
+    const a = try init(testing.allocator, testing.io, .{ .service_name = "a", .environment = "test", .console_enabled = false, .runtime_metrics = false });
+    defer a.deinit();
+    const b = try init(testing.allocator, testing.io, .{ .service_name = "b", .environment = "test", .console_enabled = false, .runtime_metrics = false });
+    defer b.deinit();
+    // SPEC section 2: outside Kubernetes, a random UUIDv4 per process.
+    try testing.expectEqualStrings(Id.of(a), Id.of(b));
+    try testing.expectEqual(@as(usize, 36), Id.of(a).len);
+
+    const explicit = try init(testing.allocator, testing.io, .{
+        .service_name = "c",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .resource_attributes = &.{attribute.kv("service.instance.id", "fixed-id")},
+    });
+    defer explicit.deinit();
+    try testing.expectEqualStrings("fixed-id", Id.of(explicit));
+
+    const pod = try init(testing.allocator, testing.io, .{
+        .service_name = "d",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .resource_attributes = &.{attribute.kv(spec.attr.k8s_pod_uid, "6f1c3e2a-0b7d-4c55-9a3e-2f0d9b1c7e11")},
+    });
+    defer pod.deinit();
+    try testing.expect(!std.mem.eql(u8, Id.of(pod), Id.of(a)));
+}
+
+test "OTEL_BSP_* map onto the batch settings as Go reads them" {
+    const cfg = bspConfigFromEnv(.{ .pairs = &.{
+        .{ "OTEL_BSP_MAX_QUEUE_SIZE", "4096" },
+        .{ "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1024" },
+        .{ "OTEL_BSP_SCHEDULE_DELAY", "250" },
+        .{ "OTEL_BSP_EXPORT_TIMEOUT", "1500" },
+    } });
+    try testing.expectEqual(@as(usize, 4096), cfg.max_queue_size);
+    try testing.expectEqual(@as(usize, 1024), cfg.max_export_batch_size);
+    try testing.expectEqual(@as(i64, 250), cfg.schedule_delay.toMilliseconds());
+    try testing.expectEqual(@as(i64, 1500), cfg.export_timeout.toMilliseconds());
+
+    // A batch larger than the queue is not cut to the queue size. Go falls
+    // back to the default batch size, or to the queue size when that is
+    // smaller still.
+    const over = bspConfigFromEnv(.{ .pairs = &.{
+        .{ "OTEL_BSP_MAX_QUEUE_SIZE", "1000" },
+        .{ "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "2000" },
+    } });
+    try testing.expectEqual(@as(usize, 512), over.max_export_batch_size);
+    const small = bspConfigFromEnv(.{ .pairs = &.{
+        .{ "OTEL_BSP_MAX_QUEUE_SIZE", "100" },
+        .{ "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "2000" },
+    } });
+    try testing.expectEqual(@as(usize, 100), small.max_export_batch_size);
+    // The default batch against a queue smaller than it.
+    const narrow = bspConfigFromEnv(.{ .pairs = &.{.{ "OTEL_BSP_MAX_QUEUE_SIZE", "100" }} });
+    try testing.expectEqual(@as(usize, 100), narrow.max_export_batch_size);
 }
 
 test "propagator wraps custom propagator in baggage egress filter without globals" {

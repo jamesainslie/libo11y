@@ -53,6 +53,39 @@ _UPDATE_CLAUSE: Final[frozenset[str]] = frozenset(
 
 _TABLE_MODIFIERS: Final[frozenset[str]] = frozenset({"ONLY", "LOW_PRIORITY", "IGNORE"})
 
+_CLAUSE_KEYWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "WHERE",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "NATURAL",
+        "OUTER",
+        "ON",
+        "USING",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "FOR",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "SET",
+        "VALUES",
+        "SELECT",
+        "RETURNING",
+        "WINDOW",
+        "INTO",
+        "FROM",
+    }
+)
+
 
 def _is_digit(c: str) -> bool:
     return "0" <= c <= "9"
@@ -71,8 +104,12 @@ def _is_ident_cont(c: str) -> bool:
     return _is_ident_part(c) or c == "$"
 
 
-def _is_name_start(c: str) -> bool:
-    return _is_ident_start(c) or c in ('"', "`")
+def _is_name_start(c: str, sqlite: bool) -> bool:
+    return _is_ident_start(c) or c in ('"', "`") or (sqlite and c == "[")
+
+
+def _is_name(tok: str, sqlite: bool) -> bool:
+    return bool(tok) and _is_name_start(tok[0], sqlite)
 
 
 def _is_space(c: str) -> bool:
@@ -96,6 +133,34 @@ def _skip_digits(s: str, i: int) -> int:
     while i < n and _is_digit(s[i]):
         i += 1
     return i
+
+
+def _skip_quoted_checked(s: str, i: int, quote: str) -> tuple[int, bool]:
+    """Scan a quoted string where server mode determines backslash escapes.
+
+    If an odd run of backslashes immediately precedes quote, standard and
+    non-standard server modes disagree on whether the string ended, so this
+    fails closed and returns ``(len(s), True)``.
+    """
+    slashes = 0
+    j = i + 1
+    n = len(s)
+    while j < n:
+        ch = s[j]
+        if ch == "\\":
+            slashes += 1
+        elif ch == quote:
+            if slashes % 2 == 1:
+                return n, True
+            if j + 1 < n and s[j + 1] == quote:
+                j += 2
+                slashes = 0
+                continue
+            return j + 1, False
+        else:
+            slashes = 0
+        j += 1
+    return n, False
 
 
 def _skip_quoted(s: str, i: int, quote: str, backslash: bool) -> tuple[int, bool]:
@@ -154,14 +219,13 @@ def _skip_block(s: str, i: int, nested: bool) -> int:
     return n
 
 
-def _skip_versioned_open(s: str, i: int) -> tuple[int, bool]:
+def _is_versioned_comment(s: str, i: int) -> bool:
+    """Report whether s[i:] opens a MySQL /*! or MariaDB /*M! versioned comment."""
     j = i + 2
     n = len(s)
     if j < n and s[j] == "M":
         j += 1
-    if j >= n or s[j] != "!":
-        return 0, False
-    return _skip_digits(s, j + 1), True
+    return j < n and s[j] == "!"
 
 
 def _skip_dollar_quoted(s: str, i: int) -> tuple[int, bool]:
@@ -227,27 +291,49 @@ def _skip_number(s: str, i: int) -> int:
     return i
 
 
-def sanitize(query: str, dialect: Dialect = Dialect.STANDARD) -> str:
-    """Replace every SQL literal with '?' and every comment with a single space."""
+def sanitize(query: str, dialect: Dialect = Dialect.STANDARD) -> tuple[str, bool]:
+    """Replace SQL literals with '?' and comments with a single space.
+
+    Returns ``(sanitized, safe)``. When ``query`` contains a construct whose
+    literal or comment boundaries depend on server settings or version
+    (odd backslash runs before closing quotes in plain PostgreSQL or MySQL
+    strings, or MySQL/MariaDB versioned comments ``/*!`` / ``/*M!``), it fails
+    closed by replacing the remainder of the query and returning
+    ``safe=False`` so callers omit ``db.query.text`` and summarize only the
+    safe prefix.
+    """
     out: list[str] = []
     mysql = dialect is Dialect.MYSQL
     sqlite = dialect is Dialect.SQLITE
     pg = not mysql and not sqlite
-    in_versioned = False
     i = 0
     n = len(query)
 
     while i < n:
         c = query[i]
         if c == "'":
-            i, _ = _skip_quoted(query, i, "'", mysql)
-            out.append("?")
+            if pg or mysql:
+                end, ambiguous = _skip_quoted_checked(query, i, "'")
+                out.append("?")
+                if ambiguous:
+                    return "".join(out), False
+                i = end
+            else:
+                i, _ = _skip_quoted(query, i, "'", False)
+                out.append("?")
         elif pg and c in ("E", "e") and _next(query, i) == "'":
             i, _ = _skip_quoted(query, i + 1, "'", True)
             out.append("?")
         elif c == '"' and not pg:
-            i, _ = _skip_quoted(query, i, '"', mysql)
-            out.append("?")
+            if mysql:
+                end, ambiguous = _skip_quoted_checked(query, i, '"')
+                out.append("?")
+                if ambiguous:
+                    return "".join(out), False
+                i = end
+            else:
+                i, _ = _skip_quoted(query, i, '"', False)
+                out.append("?")
         elif c == '"' or (c == "`" and not pg) or (c == "[" and sqlite):
             end, closed = _skip_quoted_name(query, i)
             out.append(query[i:end] if closed else "?")
@@ -258,16 +344,10 @@ def sanitize(query: str, dialect: Dialect = Dialect.STANDARD) -> str:
             i = _skip_line(query, i)
             out.append(" ")
         elif c == "/" and _next(query, i) == "*":
-            end_v, ok_v = _skip_versioned_open(query, i)
-            if ok_v and mysql:
-                in_versioned = True
-                i = end_v
-            else:
-                i = _skip_block(query, i, pg)
-            out.append(" ")
-        elif in_versioned and c == "*" and _next(query, i) == "/":
-            in_versioned = False
-            i += 2
+            if mysql and _is_versioned_comment(query, i):
+                out.append(" ")
+                return "".join(out), False
+            i = _skip_block(query, i, pg)
             out.append(" ")
         elif pg and c == "$":
             end_d, ok_d = _skip_dollar_quoted(query, i)
@@ -301,23 +381,23 @@ def sanitize(query: str, dialect: Dialect = Dialect.STANDARD) -> str:
         else:
             out.append(c)
             i += 1
-    return "".join(out)
+    return "".join(out), True
 
 
-def _skip_name(s: str, i: int) -> int:
+def _skip_name(s: str, i: int, sqlite: bool) -> int:
     n = len(s)
     while True:
-        if s[i] in ('"', "`"):
-            i, _ = _skip_quoted(s, i, s[i], False)
+        if s[i] in ('"', "`") or (sqlite and s[i] == "["):
+            i, _ = _skip_quoted_name(s, i)
         else:
             i = _skip_ident(s, i)
-        if i + 1 < n and s[i] == "." and _is_name_start(s[i + 1]):
+        if i + 1 < n and s[i] == "." and _is_name_start(s[i + 1], sqlite):
             i += 1
             continue
         return i
 
 
-def _tokenize(s: str) -> list[str]:
+def _tokenize(s: str, sqlite: bool) -> list[str]:
     toks: list[str] = []
     i = 0
     n = len(s)
@@ -325,8 +405,8 @@ def _tokenize(s: str) -> list[str]:
         c = s[i]
         if c in (" ", "\t", "\n", "\r"):
             i += 1
-        elif _is_name_start(c):
-            end = _skip_name(s, i)
+        elif _is_name_start(c, sqlite):
+            end = _skip_name(s, i, sqlite)
             toks.append(s[i:end])
             i = end
         else:
@@ -358,14 +438,56 @@ def _skip_if_exists(toks: list[str], j: int) -> int:
     return n
 
 
-def _unquote_name(tok: str) -> str:
-    if '"' not in tok and "`" not in tok:
+def _check_table_follower(keyword: str, toks: list[str], j: int, sqlite: bool) -> tuple[int, bool]:
+    """Inspect tokens after the table name at toks[j] for a comma-list or table function.
+
+    Matches go/o11ysql's checkTableFollower, skipping optional aliases
+    (``t u``, ``t AS u``, and optional flat column alias lists ``t u(a, b)``).
+    """
+    n = len(toks)
+    next_idx = j + 1
+    if next_idx >= n:
+        return next_idx, False
+    if toks[next_idx] == ",":
+        return next_idx, True
+    if toks[next_idx] == "(" and keyword in ("FROM", "JOIN"):
+        return next_idx, True
+    if keyword not in ("FROM", "JOIN", "UPDATE"):
+        return next_idx, False
+
+    if toks[next_idx].upper() == "AS":
+        if next_idx + 1 >= n or not _is_name(toks[next_idx + 1], sqlite):
+            return next_idx, False
+        next_idx += 2
+    elif _is_name(toks[next_idx], sqlite) and toks[next_idx].upper() not in _CLAUSE_KEYWORDS:
+        next_idx += 1
+    else:
+        return next_idx, False
+
+    if next_idx < n and toks[next_idx] == "(" and keyword in ("FROM", "JOIN"):
+        close_idx = next_idx + 1
+        while close_idx < n and toks[close_idx] not in (")", "("):
+            close_idx += 1
+        if close_idx < n and toks[close_idx] == ")":
+            next_idx = close_idx + 1
+
+    return next_idx, next_idx < n and toks[next_idx] == ","
+
+
+def _unquote_name(tok: str, sqlite: bool) -> str:
+    if '"' not in tok and "`" not in tok and "[" not in tok:
         return tok
     out: list[str] = []
     i = 0
     n = len(tok)
     while i < n:
         q = tok[i]
+        if q == "[" and sqlite:
+            end, closed = _skip_quoted_name(tok, i)
+            inner = tok[i + 1 : end - 1] if closed else tok[i + 1 : end]
+            out.append(inner)
+            i = end
+            continue
         if q not in ('"', "`"):
             out.append(q)
             i += 1
@@ -377,9 +499,10 @@ def _unquote_name(tok: str) -> str:
     return "".join(out)
 
 
-def summarize(sanitized: str) -> tuple[str, str]:
+def summarize(sanitized: str, dialect: Dialect = Dialect.STANDARD) -> tuple[str, str]:
     """Derive bounded (db.operation.name, db.collection.name) from sanitized SQL."""
-    toks = _tokenize(sanitized)
+    sqlite = dialect is Dialect.SQLITE
+    toks = _tokenize(sanitized, sqlite)
     if not toks:
         return "", ""
     operation = toks[0].upper()
@@ -391,21 +514,26 @@ def summarize(sanitized: str) -> tuple[str, str]:
     subquery: list[bool] = []
     collection = ""
     n = len(toks)
-    for k in range(n - 1):
+    k = 0
+    while k < n - 1:
         tok = toks[k]
         if tok == "(":
             first = toks[k + 1].upper()
             subquery.append(first in ("SELECT", "WITH"))
+            k += 1
             continue
         if tok == ")":
             if subquery:
                 subquery.pop()
+            k += 1
             continue
         if subquery and not subquery[-1]:
+            k += 1
             continue
 
         keyword = tok.upper()
         if not _names_table(keyword, toks, k):
+            k += 1
             continue
         j = k + 1
         if keyword == "TABLE":
@@ -414,16 +542,19 @@ def summarize(sanitized: str) -> tuple[str, str]:
             j += 2
         while j < n and toks[j].upper() in _TABLE_MODIFIERS:
             j += 1
-        if j >= n or not toks[j] or not _is_name_start(toks[j][0]):
+        if j >= n or not _is_name(toks[j], sqlite):
             return operation, ""
-        if j + 1 < n and (
-            toks[j + 1] == "," or (toks[j + 1] == "(" and keyword in ("FROM", "JOIN"))
-        ):
+        after, multi = _check_table_follower(keyword, toks, j, sqlite)
+        if multi:
             return operation, ""
-        name = _unquote_name(toks[j])
+        name = _unquote_name(toks[j], sqlite)
         if collection and collection != name:
             return operation, ""
         collection = name
+        if after > k:
+            k = after
+        else:
+            k += 1
 
     if len(collection.encode("utf-8", errors="replace")) > MAX_COLLECTION_LEN:
         return operation, ""

@@ -24,6 +24,11 @@ export interface SessionStore {
   load(): Promise<SessionState | undefined>;
   /** Stores state (undefined removes it) and tells the other contexts. Never throws. */
   save(state: SessionState | undefined): void;
+  /**
+   * Resolves once every earlier save reached storage. Never rejects. A store that writes
+   * asynchronously, as chrome.storage.session does, has it; one that writes at once needs none.
+   */
+  flush?(): Promise<void>;
   /** Calls listener when another context saves. Returns a function that unsubscribes. */
   onChange(listener: (state: SessionState | undefined) => void): () => void;
   close(): void;

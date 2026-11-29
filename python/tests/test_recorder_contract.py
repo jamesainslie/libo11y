@@ -386,3 +386,37 @@ def test_assert_conforms_reports_secret_in_the_clear_on_logging_leg() -> None:
             r"'http\.request\.header\.authorization' in the clear",
         ):
             rec.assert_conforms()
+
+
+def test_assert_conforms_reports_secret_inside_sequence_of_mappings() -> None:
+    with start_recorder(service_name="logging-secret-seq") as rec:
+        leaked = logging.makeLogRecord(
+            {
+                "msg": "leaked-seq",
+                "levelno": logging.INFO,
+                "http": [[{"request": {"header": {"authorization": "Bearer raw"}}}]],
+            }
+        )
+        rec._log_capture.emit(leaked)  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(
+            AssertionError,
+            match=r"logging leg: log record 'leaked-seq' carries secret-classified attribute "
+            r"'http\.request\.header\.authorization' in the clear",
+        ):
+            rec.assert_conforms()
+
+
+def test_assert_triangle_fails_when_log_export_is_disabled() -> None:
+    with start_recorder(service_name="triangle-no-export", log_export=False) as rec:
+        tracer = rec.telemetry.tracer_provider.get_tracer("t")
+        hist = rec.telemetry.meter_provider.get_meter("t").create_histogram("tri.latency", unit="s")
+        with tracer.start_as_current_span("tri-op"):
+            rec.logger().info("stdlib-not-exported")
+            rec.telemetry.logger_provider.get_logger("direct").emit(body="direct-not-exported")
+            hist.record(0.5)
+        with pytest.raises(
+            AssertionError,
+            match=r"triangle: none of 0 log record\(s\) carries the trace and span IDs "
+            r"of one of 1 recorded span\(s\)",
+        ):
+            rec.assert_triangle("tri.latency")

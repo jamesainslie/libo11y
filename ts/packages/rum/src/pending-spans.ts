@@ -1,5 +1,5 @@
 /**
- * Spans that start between a grant and the session loading (R3f). A session store may answer in a
+ * Spans that start between a grant and the session loading. A session store may answer in a
  * later task, as chrome.storage.session does, while web's documentLoad span starts and ends as soon
  * as consent is granted. The span processor holds the spans that start in that window here. Once
  * the session is known, each held span gets session.id and its view's o11y.rum.view.id: at once

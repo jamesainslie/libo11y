@@ -55,7 +55,13 @@ import { alreadySetupError, canaryRejectedError, piiHashKeyError } from "./error
 import { emitEvent, eventAttributes } from "./events.ts";
 import { ExemplarStore } from "./exemplars.ts";
 import { ExportWatch } from "./export-watch.ts";
-import { gatedLogRecordProcessor, gatedSampler, gatedSpanProcessor } from "./gate.ts";
+import {
+  gatedLogExporter,
+  gatedLogRecordProcessor,
+  gatedSampler,
+  gatedSpanExporter,
+  gatedSpanProcessor,
+} from "./gate.ts";
 import { buildResource } from "./identity.ts";
 import { registerExemplarViews } from "./internal/exemplar-views.ts";
 import { errorClass, REPORT_KEY } from "./internal/report.ts";
@@ -866,6 +872,7 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
       }
     }
 
+    const gate = platform.gate;
     if (!config.sdkDisabled) {
       const spanProcessors: SpanProcessor[] = [];
       if (exporters.spanProcessor !== undefined) {
@@ -873,9 +880,10 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
         spanProcessors.push(redactingSpanProcessor(exporters.spanProcessor, counting));
       }
       if (exporters.spanExporter !== undefined) {
+        const redacted = redactingSpanExporter(exporters.spanExporter, policy);
         spanProcessors.push(
           new BatchSpanProcessor({
-            exporter: watches.traces.watch(redactingSpanExporter(exporters.spanExporter, policy)),
+            exporter: watches.traces.watch(gate === undefined ? redacted : gatedSpanExporter(redacted, gate)),
             ...config.batch.spans,
           }),
         );
@@ -883,16 +891,13 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
       // A gate wraps the configured sampler, so nothing is sampled while it is closed (the summary
       // still names the configured sampler), and every span processor, so a span that ends after the
       // gate closed is dropped rather than buffered.
-      const traceGate = platform.gate;
       const sampler =
-        traceGate === undefined ? config.sampler.instance : gatedSampler(config.sampler.instance, traceGate);
+        gate === undefined ? config.sampler.instance : gatedSampler(config.sampler.instance, gate);
       tracerProvider = new TracerProvider({
         resource,
         sampler,
         spanProcessors:
-          traceGate === undefined
-            ? spanProcessors
-            : spanProcessors.map((p) => gatedSpanProcessor(p, traceGate)),
+          gate === undefined ? spanProcessors : spanProcessors.map((p) => gatedSpanProcessor(p, gate)),
       });
       handOver(injected, exporters.spanProcessor);
       handOver(injected, exporters.spanExporter);
@@ -906,16 +911,17 @@ async function build(options: TelemetryOptions, platform: Platform): Promise<Par
         processors.push(new CoalescingLogRecordProcessor(exporters.logProcessor));
       }
       if (exporters.logExporter !== undefined) {
+        const exporter =
+          gate === undefined ? exporters.logExporter : gatedLogExporter(exporters.logExporter, gate);
         processors.push(
           new CoalescingLogRecordProcessor(
             new BatchLogRecordProcessor({
-              exporter: watches.logs.watch(exporters.logExporter),
+              exporter: watches.logs.watch(exporter),
               ...config.batch.logs,
             }),
           ),
         );
       }
-      const gate = platform.gate;
       loggerProvider = new LoggerProvider({
         resource,
         processors: gate === undefined ? processors : processors.map((p) => gatedLogRecordProcessor(p, gate)),

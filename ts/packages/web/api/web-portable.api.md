@@ -8,6 +8,7 @@ import type { Attributes } from '@opentelemetry/api';
 import type { ContextManager } from '@opentelemetry/api';
 import { ExporterRequest } from '@libo11y/core';
 import { ExporterSet } from '@libo11y/core';
+import type { LifecycleOptions } from '@libo11y/core';
 import { LogRecordExporter } from '@opentelemetry/sdk-logs';
 import { PushMetricExporter } from '@opentelemetry/sdk-metrics';
 import type { ReadableLogRecord } from '@opentelemetry/sdk-logs';
@@ -137,6 +138,7 @@ export interface Delivery {
 export interface DeliveryOptions {
     // (undocumented)
     readonly clearTimer?: (handle: unknown) => void;
+    readonly disabled?: boolean;
     readonly drainBatch?: number;
     readonly events?: EventTarget;
     readonly gate: RecordingGate;
@@ -163,7 +165,7 @@ export type DeliveryOutcome =
 "sent"
 /** Stored in the queue for a later attempt; it is durable when kind is "indexeddb". */
 | "queued"
-/** Not sent and not kept: the gate was closed, the error was fatal, or the queue refused it. */
+/** Not sent and not kept: delivery was disabled, the gate was closed, or the batch was lost. */
 | "dropped";
 
 // @public
@@ -421,6 +423,9 @@ export function setActiveConsent(consent: Consent | undefined): void;
 
 // @public
 export function shouldPropagate(url: URL, allow: readonly OriginMatcher[], pageOrigin?: string): boolean;
+
+// @public
+export function shutdownWithin(coreShutdown: (opts?: LifecycleOptions) => Promise<SignalReport>, delivery: Delivery, opts: LifecycleOptions | undefined): Promise<SignalReport>;
 
 // @public
 export type SignalEndpoints = Readonly<Record<OtlpSignal, string | undefined>>;

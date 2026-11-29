@@ -223,6 +223,7 @@ export async function setupContentScriptWith(
       const report = await shutdownWithin(coreShutdown, delivery, opts);
       await cleanup([
         ...uninstalls,
+        messaging.dispose,
         () => {
           if (activeConsent() === controller.consent) setActiveConsent(undefined);
         },

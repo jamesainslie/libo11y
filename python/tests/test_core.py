@@ -581,16 +581,125 @@ def test_unsupported_exporter_and_protocol_rejected() -> None:
         )
 
 
-def test_hermetic_detects_ambient_otel_sdk_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
-    with pytest.raises(libo11y.O11yError, match="OTEL_SDK_DISABLED"):
-        libo11y.init(
-            env=libo11y.HERMETIC,
-            service_name="svc",
-            environment="test",
-            console_enabled=False,
-            runtime_metrics=False,
-        )
+def test_hermetic_and_explicit_env_ignore_ambient_otel_sdk_disabled() -> None:
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import logging\n"
+        "from opentelemetry.sdk.metrics.export import InMemoryMetricReader\n"
+        "from opentelemetry.sdk.trace.export import SimpleSpanProcessor\n"
+        "from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter\n"
+        "import libo11y\n"
+        "from libo11y._internal.logs_bridge import InMemoryLogRecordExporter\n"
+        "for label, env in [\n"
+        "    ('hermetic', libo11y.HERMETIC),\n"
+        "    ('empty', {}),\n"
+        "    ('false', {'OTEL_SDK_DISABLED': 'false'}),\n"
+        "]:\n"
+        "    spans = InMemorySpanExporter()\n"
+        "    reader = InMemoryMetricReader()\n"
+        "    logs = InMemoryLogRecordExporter()\n"
+        "    with libo11y.init(\n"
+        "        env=env,\n"
+        "        service_name='svc',\n"
+        "        environment='test',\n"
+        "        console_enabled=False,\n"
+        "        runtime_metrics=False,\n"
+        "        span_processor=SimpleSpanProcessor(spans),\n"
+        "        metric_reader=reader,\n"
+        "        log_exporter=logs,\n"
+        "    ) as tel:\n"
+        "        with tel.tracer_provider.get_tracer('t').start_as_current_span('op'):\n"
+        "            tel.meter_provider.get_meter('m').create_counter('c').add(1)\n"
+        "            lg = logging.Logger('sub', logging.INFO)\n"
+        "            lg.addHandler(tel.logging_handler())\n"
+        "            lg.info('hello')\n"
+        "        tel.force_flush()\n"
+        "        assert len(spans.get_finished_spans()) == 1, label\n"
+        "        data = reader.get_metrics_data()\n"
+        "        assert data is not None and any(\n"
+        "            m.name == 'c'\n"
+        "            for rm in data.resource_metrics\n"
+        "            for sm in rm.scope_metrics\n"
+        "            for m in sm.metrics\n"
+        "        ), label\n"
+        "        assert len(logs.get_finished_logs()) == 1, label\n"
+    )
+    env = dict(os.environ)
+    env["OTEL_SDK_DISABLED"] = "true"
+    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=60)
+
+
+def test_bad_ambient_otel_propagators_does_not_break_import_cli_or_overrides(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    reg = tmp_path / "app.yaml"
+    reg.write_text(
+        "schema: libo11y.app-registry/v1\n"
+        "namespace: billing\n"
+        "attributes:\n"
+        "  billing.id: {type: string, sensitivity: internal, cardinality: unbounded}\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["OTEL_PROPAGATORS"] = "bogus"
+
+    cli = subprocess.run(
+        [sys.executable, "-m", "libo11y", "registry", "check", str(reg)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    assert "ok (1 attribute in namespace billing)" in cli.stdout
+
+    script = (
+        "from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator\n"
+        "import libo11y\n"
+        "from libo11y.testing import start_recorder\n"
+        "with start_recorder(service_name='rec') as rec:\n"
+        "    with rec.telemetry.tracer_provider.get_tracer('t').start_as_current_span('s'):\n"
+        "        pass\n"
+        "with libo11y.init(\n"
+        "    env=libo11y.HERMETIC, service_name='s', environment='test',\n"
+        "    console_enabled=False, runtime_metrics=False,\n"
+        "):\n"
+        "    pass\n"
+        "with libo11y.init(\n"
+        "    service_name='s', environment='test', console_enabled=False, runtime_metrics=False,\n"
+        "    propagators=(TraceContextTextMapPropagator(),),\n"
+        "    env={\n"
+        "        'OTEL_TRACES_EXPORTER': 'none',\n"
+        "        'OTEL_METRICS_EXPORTER': 'none',\n"
+        "        'OTEL_LOGS_EXPORTER': 'none',\n"
+        "        'OTEL_PROPAGATORS': 'bogus',\n"
+        "    },\n"
+        "):\n"
+        "    pass\n"
+        "for fn in (libo11y.init, libo11y.setup):\n"
+        "    try:\n"
+        "        fn(\n"
+        "            service_name='s', environment='test',\n"
+        "            console_enabled=False, runtime_metrics=False,\n"
+        "        )\n"
+        "    except libo11y.UnknownPropagator:\n"
+        "        pass\n"
+        "    else:\n"
+        "        raise AssertionError(f'{fn.__name__} did not raise UnknownPropagator')\n"
+        "with libo11y.setup(\n"
+        "    env=libo11y.HERMETIC, service_name='s', environment='test',\n"
+        "    console_enabled=False, runtime_metrics=False, startup_summary=False,\n"
+        ") as tel:\n"
+        "    assert 'traceparent' in tel.effective_config()\n"
+    )
+    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=60)
 
 
 def test_shutdown_idempotent_concurrent_and_timeout() -> None:

@@ -16,7 +16,6 @@ from opentelemetry.sdk.version import __version__ as _otel_sdk_version
 from libo11y._internal.env import EnvView, parse_resource_attributes
 from libo11y._internal.identity import derive_instance_id, random_instance_id
 from libo11y._internal.policy import SensitivityPolicy, ViolationRecorder
-from libo11y.buildinfo import read_build_info
 from libo11y.errors import InvalidEnvironment, InvalidOption, NoEnvironment, NoServiceName
 from libo11y.options import Options
 from libo11y.spec import (
@@ -209,9 +208,11 @@ def build_resource(
 
     # Build info file (vcs.ref.head.revision, o11y.build.time, o11y.build.modified).
     if opts.build_info is not None:
+        from libo11y.buildinfo import read_build_info
+
         try:
             bi = read_build_info(opts.build_info)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             raise InvalidOption("build_info", f"cannot read {opts.build_info}: {exc}") from exc
         if bi.revision:
             attrs[ATTR_VCS_REF_HEAD_REVISION] = bi.revision
@@ -235,7 +236,7 @@ def build_resource(
         if option is not None and (value := option.strip()):
             attrs[key] = value
 
-    if not _text(attrs, "service.version") and (
+    if not _text(attrs, "service.version").strip() and (
         dist_version := _detect_distribution_version(opts.distribution)
     ):
         attrs["service.version"] = dist_version
@@ -247,7 +248,7 @@ def build_resource(
     if not _text(attrs, "service.name").strip():
         attrs["service.name"] = f"{_UNKNOWN_SERVICE}:python"
 
-    version_fallback = not _text(attrs, "service.version")
+    version_fallback = not _text(attrs, "service.version").strip()
     if version_fallback:
         attrs["service.version"] = SERVICE_VERSION_FALLBACK
 

@@ -14,6 +14,7 @@ from opentelemetry.metrics import CallbackOptions, Histogram, Meter, MeterProvid
 from opentelemetry.trace import SpanKind, StatusCode, Tracer
 
 from libo11y._internal.http_common import error_type_for_exception
+from libo11y._internal.metrics_bridge import is_global_meter_provider
 from libo11y._internal.sqltext import (
     MAX_QUERY_TEXT_BYTES,
     Dialect,
@@ -125,15 +126,20 @@ class _Instrumenter:
         """Return the span name, attributes and query text for query.
 
         context is the driver cursor or connection that will run query; a
-        psycopg composable is rendered in it before sanitizing.
+        psycopg composable is rendered in it before sanitizing. When
+        ``sanitize`` reports a server-mode or version-dependent ambiguity,
+        ``db.query.text`` is omitted and summary attributes are derived only
+        from the safe prefix.
         """
         raw = _query_text(query, context)
-        sanitized = sanitize(raw, self.dialect)
+        sanitized, safe = sanitize(raw, self.dialect)
         sanitized_utf8 = sanitized.encode("utf-8", errors="replace").decode("utf-8")
-        operation, collection = summarize(sanitized_utf8)
+        operation, collection = summarize(sanitized_utf8, self.dialect)
         name, attrs = self.describe_named(operation, collection)
         qtext = (
-            truncate_utf8(sanitized_utf8, MAX_QUERY_TEXT_BYTES) if self.record_query_text else ""
+            truncate_utf8(sanitized_utf8, MAX_QUERY_TEXT_BYTES)
+            if self.record_query_text and safe
+            else ""
         )
         return name, attrs, qtext
 
@@ -468,14 +474,23 @@ def _pool_attrs(name: str, state: str | None = None) -> dict[str, str]:
 
 # The pool instruments of each meter provider, created on first registration.
 # Weak keys let a provider, and the instruments only it uses, be collected.
+# Global registrations (before setup() via OTel's _ProxyMeterProvider and after
+# setup() via GlobalMeterProvider) share one _PoolInstruments instance because
+# OTel replays the proxy's instruments onto GlobalMeterProvider.
 _POOL_INSTRUMENTS: Final[weakref.WeakKeyDictionary[MeterProvider, _PoolInstruments]] = (
     weakref.WeakKeyDictionary()
 )
+_global_pool_instruments: _PoolInstruments | None = None
 _POOL_INSTRUMENTS_LOCK: Final[threading.Lock] = threading.Lock()
 
 
 def _pool_instruments(mp: MeterProvider) -> _PoolInstruments:
+    global _global_pool_instruments
     with _POOL_INSTRUMENTS_LOCK:
+        if is_global_meter_provider(mp):
+            if _global_pool_instruments is None:
+                _global_pool_instruments = _PoolInstruments(mp.get_meter(_SCOPE_NAME))
+            return _global_pool_instruments
         instruments = _POOL_INSTRUMENTS.get(mp)
         if instruments is None:
             instruments = _PoolInstruments(mp.get_meter(_SCOPE_NAME))

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import {
+  INDEPENDENT_PACKAGES,
   lockfileWorkspaces,
   type PackageJson,
   pack,
@@ -342,13 +343,39 @@ test("the repository's examples are private, so no publish can include them", ()
   }
 });
 
-// The repository's packages, read the way pack reads them: every packages/* directory with a package.json.
+// The repository's lockstep packages, read the way pack reads them: every packages/* directory
+// except independently versioned packages (such as packages/mcp, which releases on go/o11ymcp/v*).
 function repositoryPackages(): PackageJson[] {
   const packagesDir = join(import.meta.dirname, "..", "packages");
   return readdirSync(packagesDir, { withFileTypes: true })
-    .filter((e) => e.isDirectory() && existsSync(join(packagesDir, e.name, "package.json")))
+    .filter(
+      (e) =>
+        e.isDirectory() &&
+        !INDEPENDENT_PACKAGES.has(e.name) &&
+        existsSync(join(packagesDir, e.name, "package.json")),
+    )
     .map((e) => JSON.parse(readFileSync(join(packagesDir, e.name, "package.json"), "utf8")) as PackageJson);
 }
+
+test("pack and setVersion skip independently versioned packages such as packages/mcp", () => {
+  const root = fixture("independent");
+  const mcpDir = mkdirAll(join(root, "packages", "mcp"));
+  const mcpPkg = {
+    name: "@libo11y/mcp",
+    version: "0.1.0",
+    private: true,
+    bin: { "libo11y-mcp": "./bin/libo11y-mcp.js" },
+  };
+  writeJson(join(mcpDir, "package.json"), mcpPkg);
+  setVersion(root, "1.0.0");
+  assert.deepEqual(JSON.parse(readFileSync(join(mcpDir, "package.json"), "utf8")), mcpPkg);
+  const out = join(work, "independent-out");
+  const tarballs = pack(root, out, { allowUnreleased: false, quiet: true });
+  assert.deepEqual(
+    tarballs.map((t) => t.slice(out.length + 1)),
+    ["libo11y-fx-a-1.0.0.tgz", "libo11y-fx-b-1.0.0.tgz"],
+  );
+});
 
 test("the repository's packages publish spec first, then core, each after its @libo11y/* dependencies", () => {
   const order = packOrder(repositoryPackages());
@@ -378,7 +405,10 @@ test("the repository's bun.lock records every package at its package.json versio
   const locked = lockfileWorkspaces(readFileSync(join(root, "bun.lock"), "utf8"));
   const packagesDir = join(root, "packages");
   const dirs = readdirSync(packagesDir, { withFileTypes: true }).filter(
-    (e) => e.isDirectory() && existsSync(join(packagesDir, e.name, "package.json")),
+    (e) =>
+      e.isDirectory() &&
+      !INDEPENDENT_PACKAGES.has(e.name) &&
+      existsSync(join(packagesDir, e.name, "package.json")),
   );
   assert.ok(dirs.length >= 4, "expected at least spec, core, server and test");
   for (const entry of dirs) {
