@@ -4,6 +4,14 @@ import com.sun.management.GarbageCollectionNotificationInfo;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.incubator.metrics.ExtendedDoubleCounterBuilder;
+import io.opentelemetry.api.incubator.metrics.ExtendedDoubleGaugeBuilder;
+import io.opentelemetry.api.incubator.metrics.ExtendedDoubleHistogramBuilder;
+import io.opentelemetry.api.incubator.metrics.ExtendedDoubleUpDownCounterBuilder;
+import io.opentelemetry.api.incubator.metrics.ExtendedLongCounterBuilder;
+import io.opentelemetry.api.incubator.metrics.ExtendedLongGaugeBuilder;
+import io.opentelemetry.api.incubator.metrics.ExtendedLongHistogramBuilder;
+import io.opentelemetry.api.incubator.metrics.ExtendedLongUpDownCounterBuilder;
 import io.opentelemetry.api.metrics.BatchCallback;
 import io.opentelemetry.api.metrics.DoubleCounter;
 import io.opentelemetry.api.metrics.DoubleCounterBuilder;
@@ -386,14 +394,6 @@ public final class PolicyBridges {
             this.policy = policy;
         }
 
-        private Consumer<ObservableLongMeasurement> wrapLongCallback(Consumer<ObservableLongMeasurement> cb) {
-            return measurement -> cb.accept(new PolicyLongObserver(measurement, policy));
-        }
-
-        private Consumer<ObservableDoubleMeasurement> wrapDoubleCallback(Consumer<ObservableDoubleMeasurement> cb) {
-            return measurement -> cb.accept(new PolicyDoubleObserver(measurement, policy));
-        }
-
         /**
          * Registers a callback that observes several instruments at once. The observers this meter's
          * {@code buildObserver()} returns wrap the SDK's own, so they are unwrapped for the SDK, while
@@ -423,388 +423,733 @@ public final class PolicyBridges {
 
         @Override
         public LongCounterBuilder counterBuilder(String name) {
-            LongCounterBuilder b = delegate.counterBuilder(name);
-            return new LongCounterBuilder() {
-                @Override
-                public LongCounterBuilder setDescription(String description) {
-                    b.setDescription(description);
-                    return this;
-                }
-
-                @Override
-                public LongCounterBuilder setUnit(String unit) {
-                    b.setUnit(unit);
-                    return this;
-                }
-
-                @Override
-                public DoubleCounterBuilder ofDoubles() {
-                    DoubleCounterBuilder db = b.ofDoubles();
-                    return new DoubleCounterBuilder() {
-                        @Override
-                        public DoubleCounterBuilder setDescription(String description) {
-                            db.setDescription(description);
-                            return this;
-                        }
-
-                        @Override
-                        public DoubleCounterBuilder setUnit(String unit) {
-                            db.setUnit(unit);
-                            return this;
-                        }
-
-                        @Override
-                        public DoubleCounter build() {
-                            DoubleCounter c = db.build();
-                            return new DoubleCounter() {
-                                @Override
-                                public void add(double value) {
-                                    c.add(value);
-                                }
-
-                                @Override
-                                public void add(double value, Attributes attributes) {
-                                    c.add(value, policy.classifyMetricAttributes(attributes));
-                                }
-
-                                @Override
-                                public void add(double value, Attributes attributes, Context context) {
-                                    c.add(value, policy.classifyMetricAttributes(attributes), context);
-                                }
-                            };
-                        }
-
-                        @Override
-                        public ObservableDoubleCounter buildWithCallback(
-                                Consumer<ObservableDoubleMeasurement> callback) {
-                            return db.buildWithCallback(wrapDoubleCallback(callback));
-                        }
-
-                        @Override
-                        public ObservableDoubleMeasurement buildObserver() {
-                            return new PolicyDoubleObserver(db.buildObserver(), policy);
-                        }
-                    };
-                }
-
-                @Override
-                public LongCounter build() {
-                    LongCounter c = b.build();
-                    return new LongCounter() {
-                        @Override
-                        public void add(long value) {
-                            c.add(value);
-                        }
-
-                        @Override
-                        public void add(long value, Attributes attributes) {
-                            c.add(value, policy.classifyMetricAttributes(attributes));
-                        }
-
-                        @Override
-                        public void add(long value, Attributes attributes, Context context) {
-                            c.add(value, policy.classifyMetricAttributes(attributes), context);
-                        }
-                    };
-                }
-
-                @Override
-                public ObservableLongCounter buildWithCallback(Consumer<ObservableLongMeasurement> callback) {
-                    return b.buildWithCallback(wrapLongCallback(callback));
-                }
-
-                @Override
-                public ObservableLongMeasurement buildObserver() {
-                    return new PolicyLongObserver(b.buildObserver(), policy);
-                }
-            };
+            return InstrumentBuilders.longCounter(delegate.counterBuilder(name), policy);
         }
 
         @Override
         public LongUpDownCounterBuilder upDownCounterBuilder(String name) {
-            LongUpDownCounterBuilder b = delegate.upDownCounterBuilder(name);
-            return new LongUpDownCounterBuilder() {
-                @Override
-                public LongUpDownCounterBuilder setDescription(String description) {
-                    b.setDescription(description);
-                    return this;
-                }
-
-                @Override
-                public LongUpDownCounterBuilder setUnit(String unit) {
-                    b.setUnit(unit);
-                    return this;
-                }
-
-                @Override
-                public DoubleUpDownCounterBuilder ofDoubles() {
-                    DoubleUpDownCounterBuilder db = b.ofDoubles();
-                    return new DoubleUpDownCounterBuilder() {
-                        @Override
-                        public DoubleUpDownCounterBuilder setDescription(String description) {
-                            db.setDescription(description);
-                            return this;
-                        }
-
-                        @Override
-                        public DoubleUpDownCounterBuilder setUnit(String unit) {
-                            db.setUnit(unit);
-                            return this;
-                        }
-
-                        @Override
-                        public DoubleUpDownCounter build() {
-                            DoubleUpDownCounter c = db.build();
-                            return new DoubleUpDownCounter() {
-                                @Override
-                                public void add(double value) {
-                                    c.add(value);
-                                }
-
-                                @Override
-                                public void add(double value, Attributes attributes) {
-                                    c.add(value, policy.classifyMetricAttributes(attributes));
-                                }
-
-                                @Override
-                                public void add(double value, Attributes attributes, Context context) {
-                                    c.add(value, policy.classifyMetricAttributes(attributes), context);
-                                }
-                            };
-                        }
-
-                        @Override
-                        public ObservableDoubleUpDownCounter buildWithCallback(
-                                Consumer<ObservableDoubleMeasurement> callback) {
-                            return db.buildWithCallback(wrapDoubleCallback(callback));
-                        }
-
-                        @Override
-                        public ObservableDoubleMeasurement buildObserver() {
-                            return new PolicyDoubleObserver(db.buildObserver(), policy);
-                        }
-                    };
-                }
-
-                @Override
-                public LongUpDownCounter build() {
-                    LongUpDownCounter c = b.build();
-                    return new LongUpDownCounter() {
-                        @Override
-                        public void add(long value) {
-                            c.add(value);
-                        }
-
-                        @Override
-                        public void add(long value, Attributes attributes) {
-                            c.add(value, policy.classifyMetricAttributes(attributes));
-                        }
-
-                        @Override
-                        public void add(long value, Attributes attributes, Context context) {
-                            c.add(value, policy.classifyMetricAttributes(attributes), context);
-                        }
-                    };
-                }
-
-                @Override
-                public ObservableLongUpDownCounter buildWithCallback(Consumer<ObservableLongMeasurement> callback) {
-                    return b.buildWithCallback(wrapLongCallback(callback));
-                }
-
-                @Override
-                public ObservableLongMeasurement buildObserver() {
-                    return new PolicyLongObserver(b.buildObserver(), policy);
-                }
-            };
+            return InstrumentBuilders.longUpDownCounter(delegate.upDownCounterBuilder(name), policy);
         }
 
         @Override
         public DoubleHistogramBuilder histogramBuilder(String name) {
-            DoubleHistogramBuilder b = delegate.histogramBuilder(name);
-            return new DoubleHistogramBuilder() {
+            return InstrumentBuilders.doubleHistogram(delegate.histogramBuilder(name), policy);
+        }
+
+        @Override
+        public DoubleGaugeBuilder gaugeBuilder(String name) {
+            return InstrumentBuilders.doubleGauge(delegate.gaugeBuilder(name), policy);
+        }
+    }
+
+    /**
+     * Wraps the SDK's instrument builders so every instrument they build classifies its attributes.
+     *
+     * <p>When the OpenTelemetry incubator is on the classpath, the SDK hands out builders that also
+     * implement its {@code Extended...Builder} interfaces, and OpenTelemetry instrumentation sets
+     * attribute advice only on a builder that implements one. The wrapper then implements the same
+     * interface and forwards the advice, so the SDK keeps only the advised keys of what the policy
+     * left. The incubator is an optional dependency, as it is for the SDK: without it, no incubator
+     * type is ever loaded.
+     */
+    private static final class InstrumentBuilders {
+        private static final boolean INCUBATOR_AVAILABLE = incubatorAvailable();
+
+        private InstrumentBuilders() {}
+
+        private static boolean incubatorAvailable() {
+            try {
+                Class.forName(
+                        "io.opentelemetry.api.incubator.metrics.ExtendedLongCounterBuilder",
+                        false,
+                        InstrumentBuilders.class.getClassLoader());
+                return true;
+            } catch (ClassNotFoundException | LinkageError e) {
+                return false;
+            }
+        }
+
+        static LongCounterBuilder longCounter(LongCounterBuilder b, SensitivityPolicy policy) {
+            return INCUBATOR_AVAILABLE
+                    ? IncubatingInstrumentBuilders.longCounter(b, policy)
+                    : new PolicyLongCounterBuilder(b, policy);
+        }
+
+        static DoubleCounterBuilder doubleCounter(DoubleCounterBuilder b, SensitivityPolicy policy) {
+            return INCUBATOR_AVAILABLE
+                    ? IncubatingInstrumentBuilders.doubleCounter(b, policy)
+                    : new PolicyDoubleCounterBuilder(b, policy);
+        }
+
+        static LongUpDownCounterBuilder longUpDownCounter(LongUpDownCounterBuilder b, SensitivityPolicy policy) {
+            return INCUBATOR_AVAILABLE
+                    ? IncubatingInstrumentBuilders.longUpDownCounter(b, policy)
+                    : new PolicyLongUpDownCounterBuilder(b, policy);
+        }
+
+        static DoubleUpDownCounterBuilder doubleUpDownCounter(DoubleUpDownCounterBuilder b, SensitivityPolicy policy) {
+            return INCUBATOR_AVAILABLE
+                    ? IncubatingInstrumentBuilders.doubleUpDownCounter(b, policy)
+                    : new PolicyDoubleUpDownCounterBuilder(b, policy);
+        }
+
+        static DoubleHistogramBuilder doubleHistogram(DoubleHistogramBuilder b, SensitivityPolicy policy) {
+            return INCUBATOR_AVAILABLE
+                    ? IncubatingInstrumentBuilders.doubleHistogram(b, policy)
+                    : new PolicyDoubleHistogramBuilder(b, policy);
+        }
+
+        static LongHistogramBuilder longHistogram(LongHistogramBuilder b, SensitivityPolicy policy) {
+            return INCUBATOR_AVAILABLE
+                    ? IncubatingInstrumentBuilders.longHistogram(b, policy)
+                    : new PolicyLongHistogramBuilder(b, policy);
+        }
+
+        static DoubleGaugeBuilder doubleGauge(DoubleGaugeBuilder b, SensitivityPolicy policy) {
+            return INCUBATOR_AVAILABLE
+                    ? IncubatingInstrumentBuilders.doubleGauge(b, policy)
+                    : new PolicyDoubleGaugeBuilder(b, policy);
+        }
+
+        static LongGaugeBuilder longGauge(LongGaugeBuilder b, SensitivityPolicy policy) {
+            return INCUBATOR_AVAILABLE
+                    ? IncubatingInstrumentBuilders.longGauge(b, policy)
+                    : new PolicyLongGaugeBuilder(b, policy);
+        }
+
+        static Consumer<ObservableLongMeasurement> observeLongs(
+                Consumer<ObservableLongMeasurement> callback, SensitivityPolicy policy) {
+            return measurement -> callback.accept(new PolicyLongObserver(measurement, policy));
+        }
+
+        static Consumer<ObservableDoubleMeasurement> observeDoubles(
+                Consumer<ObservableDoubleMeasurement> callback, SensitivityPolicy policy) {
+            return measurement -> callback.accept(new PolicyDoubleObserver(measurement, policy));
+        }
+    }
+
+    /**
+     * The only class that names the incubator's builder interfaces. {@link InstrumentBuilders} loads
+     * it only when the incubator is on the classpath; each method returns the Extended wrapper when
+     * the SDK's builder is Extended, and the stable wrapper otherwise.
+     */
+    private static final class IncubatingInstrumentBuilders {
+        private IncubatingInstrumentBuilders() {}
+
+        static LongCounterBuilder longCounter(LongCounterBuilder b, SensitivityPolicy policy) {
+            return b instanceof ExtendedLongCounterBuilder e
+                    ? new ExtendedPolicyLongCounterBuilder(e, policy)
+                    : new PolicyLongCounterBuilder(b, policy);
+        }
+
+        static DoubleCounterBuilder doubleCounter(DoubleCounterBuilder b, SensitivityPolicy policy) {
+            return b instanceof ExtendedDoubleCounterBuilder e
+                    ? new ExtendedPolicyDoubleCounterBuilder(e, policy)
+                    : new PolicyDoubleCounterBuilder(b, policy);
+        }
+
+        static LongUpDownCounterBuilder longUpDownCounter(LongUpDownCounterBuilder b, SensitivityPolicy policy) {
+            return b instanceof ExtendedLongUpDownCounterBuilder e
+                    ? new ExtendedPolicyLongUpDownCounterBuilder(e, policy)
+                    : new PolicyLongUpDownCounterBuilder(b, policy);
+        }
+
+        static DoubleUpDownCounterBuilder doubleUpDownCounter(DoubleUpDownCounterBuilder b, SensitivityPolicy policy) {
+            return b instanceof ExtendedDoubleUpDownCounterBuilder e
+                    ? new ExtendedPolicyDoubleUpDownCounterBuilder(e, policy)
+                    : new PolicyDoubleUpDownCounterBuilder(b, policy);
+        }
+
+        static DoubleHistogramBuilder doubleHistogram(DoubleHistogramBuilder b, SensitivityPolicy policy) {
+            return b instanceof ExtendedDoubleHistogramBuilder e
+                    ? new ExtendedPolicyDoubleHistogramBuilder(e, policy)
+                    : new PolicyDoubleHistogramBuilder(b, policy);
+        }
+
+        static LongHistogramBuilder longHistogram(LongHistogramBuilder b, SensitivityPolicy policy) {
+            return b instanceof ExtendedLongHistogramBuilder e
+                    ? new ExtendedPolicyLongHistogramBuilder(e, policy)
+                    : new PolicyLongHistogramBuilder(b, policy);
+        }
+
+        static DoubleGaugeBuilder doubleGauge(DoubleGaugeBuilder b, SensitivityPolicy policy) {
+            return b instanceof ExtendedDoubleGaugeBuilder e
+                    ? new ExtendedPolicyDoubleGaugeBuilder(e, policy)
+                    : new PolicyDoubleGaugeBuilder(b, policy);
+        }
+
+        static LongGaugeBuilder longGauge(LongGaugeBuilder b, SensitivityPolicy policy) {
+            return b instanceof ExtendedLongGaugeBuilder e
+                    ? new ExtendedPolicyLongGaugeBuilder(e, policy)
+                    : new PolicyLongGaugeBuilder(b, policy);
+        }
+    }
+
+    private static class PolicyLongCounterBuilder implements LongCounterBuilder {
+        private final LongCounterBuilder delegate;
+        private final SensitivityPolicy policy;
+
+        PolicyLongCounterBuilder(LongCounterBuilder delegate, SensitivityPolicy policy) {
+            this.delegate = delegate;
+            this.policy = policy;
+        }
+
+        @Override
+        public LongCounterBuilder setDescription(String description) {
+            delegate.setDescription(description);
+            return this;
+        }
+
+        @Override
+        public LongCounterBuilder setUnit(String unit) {
+            delegate.setUnit(unit);
+            return this;
+        }
+
+        @Override
+        public DoubleCounterBuilder ofDoubles() {
+            return InstrumentBuilders.doubleCounter(delegate.ofDoubles(), policy);
+        }
+
+        @Override
+        public LongCounter build() {
+            LongCounter c = delegate.build();
+            return new LongCounter() {
                 @Override
-                public DoubleHistogramBuilder setDescription(String description) {
-                    b.setDescription(description);
-                    return this;
+                public void add(long value) {
+                    c.add(value);
                 }
 
                 @Override
-                public DoubleHistogramBuilder setUnit(String unit) {
-                    b.setUnit(unit);
-                    return this;
+                public void add(long value, Attributes attributes) {
+                    c.add(value, policy.classifyMetricAttributes(attributes));
                 }
 
                 @Override
-                public DoubleHistogramBuilder setExplicitBucketBoundariesAdvice(List<Double> bucketBoundaries) {
-                    b.setExplicitBucketBoundariesAdvice(bucketBoundaries);
-                    return this;
-                }
-
-                @Override
-                public LongHistogramBuilder ofLongs() {
-                    LongHistogramBuilder lb = b.ofLongs();
-                    return new LongHistogramBuilder() {
-                        @Override
-                        public LongHistogramBuilder setDescription(String description) {
-                            lb.setDescription(description);
-                            return this;
-                        }
-
-                        @Override
-                        public LongHistogramBuilder setUnit(String unit) {
-                            lb.setUnit(unit);
-                            return this;
-                        }
-
-                        @Override
-                        public LongHistogramBuilder setExplicitBucketBoundariesAdvice(List<Long> bucketBoundaries) {
-                            lb.setExplicitBucketBoundariesAdvice(bucketBoundaries);
-                            return this;
-                        }
-
-                        @Override
-                        public LongHistogram build() {
-                            LongHistogram h = lb.build();
-                            return new LongHistogram() {
-                                @Override
-                                public void record(long value) {
-                                    h.record(value);
-                                }
-
-                                @Override
-                                public void record(long value, Attributes attributes) {
-                                    h.record(value, policy.classifyMetricAttributes(attributes));
-                                }
-
-                                @Override
-                                public void record(long value, Attributes attributes, Context context) {
-                                    h.record(value, policy.classifyMetricAttributes(attributes), context);
-                                }
-                            };
-                        }
-                    };
-                }
-
-                @Override
-                public DoubleHistogram build() {
-                    DoubleHistogram h = b.build();
-                    return new DoubleHistogram() {
-                        @Override
-                        public void record(double value) {
-                            h.record(value);
-                        }
-
-                        @Override
-                        public void record(double value, Attributes attributes) {
-                            h.record(value, policy.classifyMetricAttributes(attributes));
-                        }
-
-                        @Override
-                        public void record(double value, Attributes attributes, Context context) {
-                            h.record(value, policy.classifyMetricAttributes(attributes), context);
-                        }
-                    };
+                public void add(long value, Attributes attributes, Context context) {
+                    c.add(value, policy.classifyMetricAttributes(attributes), context);
                 }
             };
         }
 
         @Override
-        public DoubleGaugeBuilder gaugeBuilder(String name) {
-            DoubleGaugeBuilder b = delegate.gaugeBuilder(name);
-            return new DoubleGaugeBuilder() {
+        public ObservableLongCounter buildWithCallback(Consumer<ObservableLongMeasurement> callback) {
+            return delegate.buildWithCallback(InstrumentBuilders.observeLongs(callback, policy));
+        }
+
+        @Override
+        public ObservableLongMeasurement buildObserver() {
+            return new PolicyLongObserver(delegate.buildObserver(), policy);
+        }
+    }
+
+    private static class PolicyDoubleCounterBuilder implements DoubleCounterBuilder {
+        private final DoubleCounterBuilder delegate;
+        private final SensitivityPolicy policy;
+
+        PolicyDoubleCounterBuilder(DoubleCounterBuilder delegate, SensitivityPolicy policy) {
+            this.delegate = delegate;
+            this.policy = policy;
+        }
+
+        @Override
+        public DoubleCounterBuilder setDescription(String description) {
+            delegate.setDescription(description);
+            return this;
+        }
+
+        @Override
+        public DoubleCounterBuilder setUnit(String unit) {
+            delegate.setUnit(unit);
+            return this;
+        }
+
+        @Override
+        public DoubleCounter build() {
+            DoubleCounter c = delegate.build();
+            return new DoubleCounter() {
                 @Override
-                public DoubleGaugeBuilder setDescription(String description) {
-                    b.setDescription(description);
-                    return this;
+                public void add(double value) {
+                    c.add(value);
                 }
 
                 @Override
-                public DoubleGaugeBuilder setUnit(String unit) {
-                    b.setUnit(unit);
-                    return this;
+                public void add(double value, Attributes attributes) {
+                    c.add(value, policy.classifyMetricAttributes(attributes));
                 }
 
                 @Override
-                public LongGaugeBuilder ofLongs() {
-                    LongGaugeBuilder lb = b.ofLongs();
-                    return new LongGaugeBuilder() {
-                        @Override
-                        public LongGaugeBuilder setDescription(String description) {
-                            lb.setDescription(description);
-                            return this;
-                        }
-
-                        @Override
-                        public LongGaugeBuilder setUnit(String unit) {
-                            lb.setUnit(unit);
-                            return this;
-                        }
-
-                        @Override
-                        public LongGauge build() {
-                            LongGauge g = lb.build();
-                            return new LongGauge() {
-                                @Override
-                                public void set(long value) {
-                                    g.set(value);
-                                }
-
-                                @Override
-                                public void set(long value, Attributes attributes) {
-                                    g.set(value, policy.classifyMetricAttributes(attributes));
-                                }
-
-                                @Override
-                                public void set(long value, Attributes attributes, Context context) {
-                                    g.set(value, policy.classifyMetricAttributes(attributes), context);
-                                }
-                            };
-                        }
-
-                        @Override
-                        public ObservableLongGauge buildWithCallback(Consumer<ObservableLongMeasurement> callback) {
-                            return lb.buildWithCallback(wrapLongCallback(callback));
-                        }
-
-                        @Override
-                        public ObservableLongMeasurement buildObserver() {
-                            return new PolicyLongObserver(lb.buildObserver(), policy);
-                        }
-                    };
-                }
-
-                @Override
-                public DoubleGauge build() {
-                    DoubleGauge g = b.build();
-                    return new DoubleGauge() {
-                        @Override
-                        public void set(double value) {
-                            g.set(value);
-                        }
-
-                        @Override
-                        public void set(double value, Attributes attributes) {
-                            g.set(value, policy.classifyMetricAttributes(attributes));
-                        }
-
-                        @Override
-                        public void set(double value, Attributes attributes, Context context) {
-                            g.set(value, policy.classifyMetricAttributes(attributes), context);
-                        }
-                    };
-                }
-
-                @Override
-                public ObservableDoubleGauge buildWithCallback(Consumer<ObservableDoubleMeasurement> callback) {
-                    return b.buildWithCallback(wrapDoubleCallback(callback));
-                }
-
-                @Override
-                public ObservableDoubleMeasurement buildObserver() {
-                    return new PolicyDoubleObserver(b.buildObserver(), policy);
+                public void add(double value, Attributes attributes, Context context) {
+                    c.add(value, policy.classifyMetricAttributes(attributes), context);
                 }
             };
+        }
+
+        @Override
+        public ObservableDoubleCounter buildWithCallback(Consumer<ObservableDoubleMeasurement> callback) {
+            return delegate.buildWithCallback(InstrumentBuilders.observeDoubles(callback, policy));
+        }
+
+        @Override
+        public ObservableDoubleMeasurement buildObserver() {
+            return new PolicyDoubleObserver(delegate.buildObserver(), policy);
+        }
+    }
+
+    private static class PolicyLongUpDownCounterBuilder implements LongUpDownCounterBuilder {
+        private final LongUpDownCounterBuilder delegate;
+        private final SensitivityPolicy policy;
+
+        PolicyLongUpDownCounterBuilder(LongUpDownCounterBuilder delegate, SensitivityPolicy policy) {
+            this.delegate = delegate;
+            this.policy = policy;
+        }
+
+        @Override
+        public LongUpDownCounterBuilder setDescription(String description) {
+            delegate.setDescription(description);
+            return this;
+        }
+
+        @Override
+        public LongUpDownCounterBuilder setUnit(String unit) {
+            delegate.setUnit(unit);
+            return this;
+        }
+
+        @Override
+        public DoubleUpDownCounterBuilder ofDoubles() {
+            return InstrumentBuilders.doubleUpDownCounter(delegate.ofDoubles(), policy);
+        }
+
+        @Override
+        public LongUpDownCounter build() {
+            LongUpDownCounter c = delegate.build();
+            return new LongUpDownCounter() {
+                @Override
+                public void add(long value) {
+                    c.add(value);
+                }
+
+                @Override
+                public void add(long value, Attributes attributes) {
+                    c.add(value, policy.classifyMetricAttributes(attributes));
+                }
+
+                @Override
+                public void add(long value, Attributes attributes, Context context) {
+                    c.add(value, policy.classifyMetricAttributes(attributes), context);
+                }
+            };
+        }
+
+        @Override
+        public ObservableLongUpDownCounter buildWithCallback(Consumer<ObservableLongMeasurement> callback) {
+            return delegate.buildWithCallback(InstrumentBuilders.observeLongs(callback, policy));
+        }
+
+        @Override
+        public ObservableLongMeasurement buildObserver() {
+            return new PolicyLongObserver(delegate.buildObserver(), policy);
+        }
+    }
+
+    private static class PolicyDoubleUpDownCounterBuilder implements DoubleUpDownCounterBuilder {
+        private final DoubleUpDownCounterBuilder delegate;
+        private final SensitivityPolicy policy;
+
+        PolicyDoubleUpDownCounterBuilder(DoubleUpDownCounterBuilder delegate, SensitivityPolicy policy) {
+            this.delegate = delegate;
+            this.policy = policy;
+        }
+
+        @Override
+        public DoubleUpDownCounterBuilder setDescription(String description) {
+            delegate.setDescription(description);
+            return this;
+        }
+
+        @Override
+        public DoubleUpDownCounterBuilder setUnit(String unit) {
+            delegate.setUnit(unit);
+            return this;
+        }
+
+        @Override
+        public DoubleUpDownCounter build() {
+            DoubleUpDownCounter c = delegate.build();
+            return new DoubleUpDownCounter() {
+                @Override
+                public void add(double value) {
+                    c.add(value);
+                }
+
+                @Override
+                public void add(double value, Attributes attributes) {
+                    c.add(value, policy.classifyMetricAttributes(attributes));
+                }
+
+                @Override
+                public void add(double value, Attributes attributes, Context context) {
+                    c.add(value, policy.classifyMetricAttributes(attributes), context);
+                }
+            };
+        }
+
+        @Override
+        public ObservableDoubleUpDownCounter buildWithCallback(Consumer<ObservableDoubleMeasurement> callback) {
+            return delegate.buildWithCallback(InstrumentBuilders.observeDoubles(callback, policy));
+        }
+
+        @Override
+        public ObservableDoubleMeasurement buildObserver() {
+            return new PolicyDoubleObserver(delegate.buildObserver(), policy);
+        }
+    }
+
+    private static class PolicyDoubleHistogramBuilder implements DoubleHistogramBuilder {
+        private final DoubleHistogramBuilder delegate;
+        private final SensitivityPolicy policy;
+
+        PolicyDoubleHistogramBuilder(DoubleHistogramBuilder delegate, SensitivityPolicy policy) {
+            this.delegate = delegate;
+            this.policy = policy;
+        }
+
+        @Override
+        public DoubleHistogramBuilder setDescription(String description) {
+            delegate.setDescription(description);
+            return this;
+        }
+
+        @Override
+        public DoubleHistogramBuilder setUnit(String unit) {
+            delegate.setUnit(unit);
+            return this;
+        }
+
+        @Override
+        public DoubleHistogramBuilder setExplicitBucketBoundariesAdvice(List<Double> bucketBoundaries) {
+            delegate.setExplicitBucketBoundariesAdvice(bucketBoundaries);
+            return this;
+        }
+
+        @Override
+        public LongHistogramBuilder ofLongs() {
+            return InstrumentBuilders.longHistogram(delegate.ofLongs(), policy);
+        }
+
+        @Override
+        public DoubleHistogram build() {
+            DoubleHistogram h = delegate.build();
+            return new DoubleHistogram() {
+                @Override
+                public void record(double value) {
+                    h.record(value);
+                }
+
+                @Override
+                public void record(double value, Attributes attributes) {
+                    h.record(value, policy.classifyMetricAttributes(attributes));
+                }
+
+                @Override
+                public void record(double value, Attributes attributes, Context context) {
+                    h.record(value, policy.classifyMetricAttributes(attributes), context);
+                }
+            };
+        }
+    }
+
+    private static class PolicyLongHistogramBuilder implements LongHistogramBuilder {
+        private final LongHistogramBuilder delegate;
+        private final SensitivityPolicy policy;
+
+        PolicyLongHistogramBuilder(LongHistogramBuilder delegate, SensitivityPolicy policy) {
+            this.delegate = delegate;
+            this.policy = policy;
+        }
+
+        @Override
+        public LongHistogramBuilder setDescription(String description) {
+            delegate.setDescription(description);
+            return this;
+        }
+
+        @Override
+        public LongHistogramBuilder setUnit(String unit) {
+            delegate.setUnit(unit);
+            return this;
+        }
+
+        @Override
+        public LongHistogramBuilder setExplicitBucketBoundariesAdvice(List<Long> bucketBoundaries) {
+            delegate.setExplicitBucketBoundariesAdvice(bucketBoundaries);
+            return this;
+        }
+
+        @Override
+        public LongHistogram build() {
+            LongHistogram h = delegate.build();
+            return new LongHistogram() {
+                @Override
+                public void record(long value) {
+                    h.record(value);
+                }
+
+                @Override
+                public void record(long value, Attributes attributes) {
+                    h.record(value, policy.classifyMetricAttributes(attributes));
+                }
+
+                @Override
+                public void record(long value, Attributes attributes, Context context) {
+                    h.record(value, policy.classifyMetricAttributes(attributes), context);
+                }
+            };
+        }
+    }
+
+    private static class PolicyDoubleGaugeBuilder implements DoubleGaugeBuilder {
+        private final DoubleGaugeBuilder delegate;
+        private final SensitivityPolicy policy;
+
+        PolicyDoubleGaugeBuilder(DoubleGaugeBuilder delegate, SensitivityPolicy policy) {
+            this.delegate = delegate;
+            this.policy = policy;
+        }
+
+        @Override
+        public DoubleGaugeBuilder setDescription(String description) {
+            delegate.setDescription(description);
+            return this;
+        }
+
+        @Override
+        public DoubleGaugeBuilder setUnit(String unit) {
+            delegate.setUnit(unit);
+            return this;
+        }
+
+        @Override
+        public LongGaugeBuilder ofLongs() {
+            return InstrumentBuilders.longGauge(delegate.ofLongs(), policy);
+        }
+
+        @Override
+        public DoubleGauge build() {
+            DoubleGauge g = delegate.build();
+            return new DoubleGauge() {
+                @Override
+                public void set(double value) {
+                    g.set(value);
+                }
+
+                @Override
+                public void set(double value, Attributes attributes) {
+                    g.set(value, policy.classifyMetricAttributes(attributes));
+                }
+
+                @Override
+                public void set(double value, Attributes attributes, Context context) {
+                    g.set(value, policy.classifyMetricAttributes(attributes), context);
+                }
+            };
+        }
+
+        @Override
+        public ObservableDoubleGauge buildWithCallback(Consumer<ObservableDoubleMeasurement> callback) {
+            return delegate.buildWithCallback(InstrumentBuilders.observeDoubles(callback, policy));
+        }
+
+        @Override
+        public ObservableDoubleMeasurement buildObserver() {
+            return new PolicyDoubleObserver(delegate.buildObserver(), policy);
+        }
+    }
+
+    private static class PolicyLongGaugeBuilder implements LongGaugeBuilder {
+        private final LongGaugeBuilder delegate;
+        private final SensitivityPolicy policy;
+
+        PolicyLongGaugeBuilder(LongGaugeBuilder delegate, SensitivityPolicy policy) {
+            this.delegate = delegate;
+            this.policy = policy;
+        }
+
+        @Override
+        public LongGaugeBuilder setDescription(String description) {
+            delegate.setDescription(description);
+            return this;
+        }
+
+        @Override
+        public LongGaugeBuilder setUnit(String unit) {
+            delegate.setUnit(unit);
+            return this;
+        }
+
+        @Override
+        public LongGauge build() {
+            LongGauge g = delegate.build();
+            return new LongGauge() {
+                @Override
+                public void set(long value) {
+                    g.set(value);
+                }
+
+                @Override
+                public void set(long value, Attributes attributes) {
+                    g.set(value, policy.classifyMetricAttributes(attributes));
+                }
+
+                @Override
+                public void set(long value, Attributes attributes, Context context) {
+                    g.set(value, policy.classifyMetricAttributes(attributes), context);
+                }
+            };
+        }
+
+        @Override
+        public ObservableLongGauge buildWithCallback(Consumer<ObservableLongMeasurement> callback) {
+            return delegate.buildWithCallback(InstrumentBuilders.observeLongs(callback, policy));
+        }
+
+        @Override
+        public ObservableLongMeasurement buildObserver() {
+            return new PolicyLongObserver(delegate.buildObserver(), policy);
+        }
+    }
+
+    // The Extended wrappers below forward attribute advice to the SDK's Extended builder. Only
+    // IncubatingInstrumentBuilders creates them.
+
+    private static final class ExtendedPolicyLongCounterBuilder extends PolicyLongCounterBuilder
+            implements ExtendedLongCounterBuilder {
+        private final ExtendedLongCounterBuilder extended;
+
+        ExtendedPolicyLongCounterBuilder(ExtendedLongCounterBuilder delegate, SensitivityPolicy policy) {
+            super(delegate, policy);
+            this.extended = delegate;
+        }
+
+        @Override
+        public ExtendedLongCounterBuilder setAttributesAdvice(List<AttributeKey<?>> attributes) {
+            extended.setAttributesAdvice(attributes);
+            return this;
+        }
+    }
+
+    private static final class ExtendedPolicyDoubleCounterBuilder extends PolicyDoubleCounterBuilder
+            implements ExtendedDoubleCounterBuilder {
+        private final ExtendedDoubleCounterBuilder extended;
+
+        ExtendedPolicyDoubleCounterBuilder(ExtendedDoubleCounterBuilder delegate, SensitivityPolicy policy) {
+            super(delegate, policy);
+            this.extended = delegate;
+        }
+
+        @Override
+        public ExtendedDoubleCounterBuilder setAttributesAdvice(List<AttributeKey<?>> attributes) {
+            extended.setAttributesAdvice(attributes);
+            return this;
+        }
+    }
+
+    private static final class ExtendedPolicyLongUpDownCounterBuilder extends PolicyLongUpDownCounterBuilder
+            implements ExtendedLongUpDownCounterBuilder {
+        private final ExtendedLongUpDownCounterBuilder extended;
+
+        ExtendedPolicyLongUpDownCounterBuilder(ExtendedLongUpDownCounterBuilder delegate, SensitivityPolicy policy) {
+            super(delegate, policy);
+            this.extended = delegate;
+        }
+
+        @Override
+        public ExtendedLongUpDownCounterBuilder setAttributesAdvice(List<AttributeKey<?>> attributes) {
+            extended.setAttributesAdvice(attributes);
+            return this;
+        }
+    }
+
+    private static final class ExtendedPolicyDoubleUpDownCounterBuilder extends PolicyDoubleUpDownCounterBuilder
+            implements ExtendedDoubleUpDownCounterBuilder {
+        private final ExtendedDoubleUpDownCounterBuilder extended;
+
+        ExtendedPolicyDoubleUpDownCounterBuilder(
+                ExtendedDoubleUpDownCounterBuilder delegate, SensitivityPolicy policy) {
+            super(delegate, policy);
+            this.extended = delegate;
+        }
+
+        @Override
+        public ExtendedDoubleUpDownCounterBuilder setAttributesAdvice(List<AttributeKey<?>> attributes) {
+            extended.setAttributesAdvice(attributes);
+            return this;
+        }
+    }
+
+    private static final class ExtendedPolicyDoubleHistogramBuilder extends PolicyDoubleHistogramBuilder
+            implements ExtendedDoubleHistogramBuilder {
+        private final ExtendedDoubleHistogramBuilder extended;
+
+        ExtendedPolicyDoubleHistogramBuilder(ExtendedDoubleHistogramBuilder delegate, SensitivityPolicy policy) {
+            super(delegate, policy);
+            this.extended = delegate;
+        }
+
+        @Override
+        public ExtendedDoubleHistogramBuilder setAttributesAdvice(List<AttributeKey<?>> attributes) {
+            extended.setAttributesAdvice(attributes);
+            return this;
+        }
+    }
+
+    private static final class ExtendedPolicyLongHistogramBuilder extends PolicyLongHistogramBuilder
+            implements ExtendedLongHistogramBuilder {
+        private final ExtendedLongHistogramBuilder extended;
+
+        ExtendedPolicyLongHistogramBuilder(ExtendedLongHistogramBuilder delegate, SensitivityPolicy policy) {
+            super(delegate, policy);
+            this.extended = delegate;
+        }
+
+        @Override
+        public ExtendedLongHistogramBuilder setAttributesAdvice(List<AttributeKey<?>> attributes) {
+            extended.setAttributesAdvice(attributes);
+            return this;
+        }
+    }
+
+    private static final class ExtendedPolicyDoubleGaugeBuilder extends PolicyDoubleGaugeBuilder
+            implements ExtendedDoubleGaugeBuilder {
+        private final ExtendedDoubleGaugeBuilder extended;
+
+        ExtendedPolicyDoubleGaugeBuilder(ExtendedDoubleGaugeBuilder delegate, SensitivityPolicy policy) {
+            super(delegate, policy);
+            this.extended = delegate;
+        }
+
+        @Override
+        public ExtendedDoubleGaugeBuilder setAttributesAdvice(List<AttributeKey<?>> attributes) {
+            extended.setAttributesAdvice(attributes);
+            return this;
+        }
+    }
+
+    private static final class ExtendedPolicyLongGaugeBuilder extends PolicyLongGaugeBuilder
+            implements ExtendedLongGaugeBuilder {
+        private final ExtendedLongGaugeBuilder extended;
+
+        ExtendedPolicyLongGaugeBuilder(ExtendedLongGaugeBuilder delegate, SensitivityPolicy policy) {
+            super(delegate, policy);
+            this.extended = delegate;
+        }
+
+        @Override
+        public ExtendedLongGaugeBuilder setAttributesAdvice(List<AttributeKey<?>> attributes) {
+            extended.setAttributesAdvice(attributes);
+            return this;
         }
     }
 

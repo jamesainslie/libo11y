@@ -64,6 +64,16 @@
             <groupId>io.opentelemetry</groupId>
             <artifactId>opentelemetry-extension-trace-propagators</artifactId>
         </dependency>
+        <!-- Optional, as in the OpenTelemetry SDK itself: when an application has the incubator on
+             its classpath (OpenTelemetry instrumentation brings it), the SDK hands out the Extended
+             instrument builders, and the policy meter keeps their attribute advice. Without it, the
+             policy meter never loads an incubator type. -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-api-incubator</artifactId>
+            <version>${opentelemetry.version}-alpha</version>
+            <optional>true</optional>
+        </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
