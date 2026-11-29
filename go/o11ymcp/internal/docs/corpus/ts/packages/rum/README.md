@@ -96,10 +96,11 @@ most 2 MiB and 15 minutes old by default (`rum.retention`). When an error
 or a frustration signal keeps the session, the buffer is sent. A session
 that ends without being kept drops its buffer.
 
-The buffer sends through RUM's own transport, so the spans for a
-`spanExporter` the app injects wait in memory instead, at most 1000 of
-them, and go to that exporter once the session is kept. A reload, a
-revoke or shutdown drops them.
+The buffer sends through RUM's own transport, so spans and log records
+for an injected `spanExporter` or `logExporter`, as well as console-routed
+traces and logs, wait in memory instead (at most 1000 spans and 1000 log
+records), and go to their own exporter once the session is kept. A
+reload, a revoke or shutdown drops them.
 
 ## Privacy
 
@@ -344,13 +345,13 @@ three keys inside `config` and ignores the rest:
 Code sets the limits. Without `limits.sessionSampleRate`, the range is
 `[rate, rate]`, so the rate does not move. A document applies to the next
 session, never to the running one, except for `enabled: false`. The
-newest document and the one before it are cached in `localStorage` under
-`libo11y.rum.config`, so a page that resumes a session keeps the document
-that session started under. A running session keeps its document after
-newer ones push it out of the cache. A new session takes the newest. Each session
-records the version it started under as `o11y.rum.config.version` on its
-`o11y.rum.session.start` event and its view summaries. Revoking consent
-removes the cache.
+newest document, the one before it, and up to 8 pinned documents for
+active sessions are cached in `localStorage` under `libo11y.rum.config`,
+so a reload or another tab resuming a session keeps the document that
+session started under even after newer versions arrive. A new session
+takes the newest. Each session records the version it started under as
+`o11y.rum.config.version` on its `o11y.rum.session.start` event and its
+view summaries. Revoking consent removes the cache.
 
 ## Loading
 
