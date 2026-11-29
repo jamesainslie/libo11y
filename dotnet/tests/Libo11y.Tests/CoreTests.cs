@@ -6,6 +6,7 @@ using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
+using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 using Xunit;
 
@@ -257,11 +258,68 @@ public sealed class CoreTests : IDisposable
         }
     }
 
-    private sealed class DisposalTrackingExporter<T>(Action? onDispose = null) : BaseExporter<T> where T : class
+    [Fact]
+    public async Task ForceFlush_FlushesOtherSignalsAndReturnsWhenTheLogDeadlineExpires()
+    {
+        var logsStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logsReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tracesFlushed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var metricsFlushed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseLogs = new ManualResetEventSlim();
+        var options = HermeticOptions("flush-deadline");
+        options.LogProcessors.Add(new FlushProcessor<LogRecord>(() =>
+        {
+            logsStarted.TrySetResult();
+            try
+            {
+                if (!releaseLogs.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("log flush was not released");
+            }
+            finally
+            {
+                logsReturned.TrySetResult();
+            }
+        }));
+        options.SpanProcessors.Add(new FlushProcessor<Activity>(() => tracesFlushed.TrySetResult()));
+        options.MetricReader = new BaseExportingMetricReader(new DisposalTrackingExporter<Metric>(
+            onExport: () => metricsFlushed.TrySetResult()));
+        using var telemetry = O11y.Init(options);
+        using var meter = telemetry.CreateMeter("flush-deadline");
+        meter.CreateCounter<long>("flush.requests").Add(1);
+
+        var flush = Task.Run(() => telemetry.ForceFlush(TimeSpan.FromSeconds(1)));
+        try
+        {
+            await logsStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.WhenAll(tracesFlushed.Task, metricsFlushed.Task).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(await flush.WaitAsync(TimeSpan.FromSeconds(3)));
+        }
+        finally
+        {
+            releaseLogs.Set();
+            await flush.WaitAsync(TimeSpan.FromSeconds(5));
+            await logsReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    private sealed class FlushProcessor<T>(Action flush) : BaseProcessor<T> where T : class
+    {
+        protected override bool OnForceFlush(int timeoutMilliseconds)
+        {
+            flush();
+            return true;
+        }
+    }
+
+    private sealed class DisposalTrackingExporter<T>(Action? onDispose = null, Action? onExport = null)
+        : BaseExporter<T> where T : class
     {
         public int Disposals { get; private set; }
 
-        public override ExportResult Export(in Batch<T> batch) => ExportResult.Success;
+        public override ExportResult Export(in Batch<T> batch)
+        {
+            onExport?.Invoke();
+            return ExportResult.Success;
+        }
 
         protected override void Dispose(bool disposing)
         {
