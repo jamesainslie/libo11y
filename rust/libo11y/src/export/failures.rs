@@ -80,17 +80,29 @@ impl FailureWindow {
     /// export failures recorded meanwhile that the error does not already
     /// carry, then a count of the failed exports beyond the first five
     /// distinct ones. Empty means nothing failed.
-    pub(crate) fn finish(mut self, result: OTelSdkResult) -> Vec<SharedError> {
+    #[cfg(test)]
+    pub(crate) fn finish(self, result: OTelSdkResult) -> Vec<SharedError> {
+        let initial = match result {
+            Ok(()) => Vec::new(),
+            Err(err) => vec![Arc::new(err) as SharedError],
+        };
+        self.finish_with_errors(initial)
+    }
+
+    /// Closes the window and returns `errors` followed by the export failures
+    /// recorded meanwhile that are not already carried in `errors`'s source
+    /// chains, then a count of the failed exports beyond the first five
+    /// distinct ones. Empty means nothing failed.
+    pub(crate) fn finish_with_errors(mut self, mut errors: Vec<SharedError>) -> Vec<SharedError> {
         let Some(window) = self.window.take() else {
-            return Vec::new();
+            return errors;
         };
         self.failures.remove(&window);
         let state = std::mem::take(&mut *window.0.lock().unwrap_or_else(PoisonError::into_inner));
 
-        let mut errors: Vec<SharedError> = Vec::new();
         let mut carried = Vec::new();
-        if let Err(err) = result {
-            let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+        for err in &errors {
+            let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
             while let Some(e) = source {
                 if carried.len() >= MAX_CHAIN {
                     break;
@@ -98,7 +110,6 @@ impl FailureWindow {
                 carried.push(e.to_string());
                 source = e.source();
             }
-            errors.push(Arc::new(err));
         }
         for (key, failure) in state.errors {
             if !carried.contains(&key) {

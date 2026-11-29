@@ -118,15 +118,16 @@ enum FailureKind {
     /// ran, or both.
     Errors(Vec<SharedError>),
     /// The provider was still running at the deadline or reported a timeout
-    /// itself, optionally accompanied by export failures recorded before the
-    /// timeout.
+    /// itself, optionally accompanied by export failures or sibling errors
+    /// recorded before the timeout.
     TimedOut {
         after: Duration,
         errors: Vec<SharedError>,
     },
-    /// An earlier call's step for the signal was still running, so this
-    /// flush started none: hung providers do not pile up threads.
-    StillRunning,
+    /// An earlier call's step for the signal (or one of its processors) was
+    /// still running, optionally accompanied by export failures or sibling
+    /// errors from other processors in the same signal.
+    StillRunning { errors: Vec<SharedError> },
     /// The provider panicked.
     Panicked,
 }
@@ -140,13 +141,12 @@ impl SignalFailure {
 
     /// Whether the signal's provider was still running at the deadline,
     /// reported a timeout itself, or was still running from an earlier call
-    /// (including when export rejections were also recorded before the
-    /// deadline).
+    /// (including when export rejections or sibling errors were also recorded).
     #[must_use]
     pub fn is_timeout(&self) -> bool {
         matches!(
             self.kind,
-            FailureKind::TimedOut { .. } | FailureKind::StillRunning
+            FailureKind::TimedOut { .. } | FailureKind::StillRunning { .. }
         )
     }
 
@@ -161,18 +161,27 @@ impl SignalFailure {
                     "export_error"
                 }
             }
-            FailureKind::StillRunning => "still_running",
+            FailureKind::StillRunning { errors } => {
+                if errors.is_empty() {
+                    "still_running"
+                } else {
+                    "export_error"
+                }
+            }
             FailureKind::Panicked => "panic",
         }
     }
 
     /// The errors the provider returned and the export failures recorded
     /// while the call ran, the provider's own first. Also yields any export
-    /// failures recorded before a deadline timeout.
+    /// failures or sibling errors recorded alongside a timeout or
+    /// still-running processor.
     pub fn errors(&self) -> impl Iterator<Item = &(dyn std::error::Error + Send + Sync + 'static)> {
         let errors: &[SharedError] = match &self.kind {
-            FailureKind::Errors(errors) | FailureKind::TimedOut { errors, .. } => errors,
-            FailureKind::StillRunning | FailureKind::Panicked => &[],
+            FailureKind::Errors(errors)
+            | FailureKind::TimedOut { errors, .. }
+            | FailureKind::StillRunning { errors } => errors,
+            FailureKind::Panicked => &[],
         };
         errors.iter().map(AsRef::as_ref)
     }
@@ -200,7 +209,13 @@ impl fmt::Display for SignalFailure {
                 }
                 Ok(())
             }
-            FailureKind::StillRunning => f.write_str("still running from an earlier call"),
+            FailureKind::StillRunning { errors } => {
+                f.write_str("still running from an earlier call")?;
+                for err in errors {
+                    write!(f, "\n{err}")?;
+                }
+                Ok(())
+            }
             FailureKind::Panicked => f.write_str("the provider panicked"),
         }
     }
@@ -209,10 +224,12 @@ impl fmt::Display for SignalFailure {
 impl std::error::Error for SignalFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
-            FailureKind::Errors(errors) | FailureKind::TimedOut { errors, .. } => errors
+            FailureKind::Errors(errors)
+            | FailureKind::TimedOut { errors, .. }
+            | FailureKind::StillRunning { errors } => errors
                 .first()
                 .map(|err| err.as_ref() as &(dyn std::error::Error + 'static)),
-            FailureKind::StillRunning | FailureKind::Panicked => None,
+            FailureKind::Panicked => None,
         }
     }
 }
@@ -376,12 +393,56 @@ impl std::error::Error for FlushError {
     }
 }
 
-/// Sentinel message returned from [`TracePipeline::force_flush`](crate::traces::TracePipeline::force_flush)
-/// when a span processor is still running an earlier flush.
+/// Sentinel message returned from direct `SharedSpanProcessor::force_flush`
+/// when a span processor is still running an earlier flush or panic cleanup.
 pub(crate) const STILL_RUNNING_MARKER: &str = "still running from an earlier call";
 
+/// Structured outcome returned by a signal step before folding in recorded
+/// export rejections from its [`FailureWindow`](crate::export::failures::FailureWindow).
+///
+/// Using a typed outcome avoids string-encoding timeouts or re-panicking (which
+/// would invoke the application panic hook a second time) when a multi-processor
+/// trace pipeline reports mixed failures.
+#[derive(Debug, Default)]
+pub(crate) struct StepOutcome {
+    pub(crate) errors: Vec<SharedError>,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) still_running: bool,
+    pub(crate) panicked: bool,
+}
+
+impl From<OTelSdkResult> for StepOutcome {
+    fn from(result: OTelSdkResult) -> Self {
+        match result {
+            Ok(()) => Self::default(),
+            Err(err) => {
+                if let Some(after) = provider_timeout_duration(&err) {
+                    Self {
+                        timeout: Some(after),
+                        ..Self::default()
+                    }
+                } else if matches!(
+                    &err,
+                    OTelSdkError::InternalFailure(msg) if msg == STILL_RUNNING_MARKER
+                ) {
+                    Self {
+                        still_running: true,
+                        ..Self::default()
+                    }
+                } else {
+                    Self {
+                        errors: vec![Arc::new(err) as SharedError],
+                        ..Self::default()
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Error value used when a provider panic is combined with recorded export
-/// failures so neither cause is lost in [`SignalFailure::errors`].
+/// failures, sibling errors, or a timeout so neither cause is lost in
+/// [`SignalFailure::errors`].
 #[derive(Debug)]
 struct ProviderPanickedError;
 
@@ -392,19 +453,6 @@ impl fmt::Display for ProviderPanickedError {
 }
 
 impl std::error::Error for ProviderPanickedError {}
-
-/// Error value used when a still-running processor is combined with recorded
-/// export failures from a sibling processor.
-#[derive(Debug)]
-struct StillRunningError;
-
-impl fmt::Display for StillRunningError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(STILL_RUNNING_MARKER)
-    }
-}
-
-impl std::error::Error for StillRunningError {}
 
 /// Drops a caught panic payload without letting a panicking `Drop` impl unwind
 /// out of a lifecycle worker or suppress its failure report.
@@ -490,7 +538,7 @@ pub(crate) struct Step {
     /// runs.
     pub(crate) failures: Option<ExportFailures>,
     /// Given the time left before the deadline, runs the provider operation.
-    pub(crate) run: Box<dyn FnOnce(Duration) -> OTelSdkResult + Send + 'static>,
+    pub(crate) run: Box<dyn FnOnce(Duration) -> StepOutcome + Send + 'static>,
 }
 
 /// Runs every step on a thread of its own under one deadline, `timeout`
@@ -532,7 +580,7 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
         // wait.
         if claimed && step.busy.as_ref().is_some_and(|busy| !busy.try_claim()) {
             slots.push(Arc::new(Mutex::new(StepSlot::Finished(Some(
-                FailureKind::StillRunning,
+                FailureKind::StillRunning { errors: Vec::new() },
             )))));
             continue;
         }
@@ -565,14 +613,20 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
                     // failure window or releasing `busy` so a payload whose
                     // `Drop` blocks or panics cannot delay publication or
                     // hide recorded export rejections.
-                    let (step_result, payload) = match catch_unwind(AssertUnwindSafe(|| run(left)))
+                    let (step_outcome, payload) = match catch_unwind(AssertUnwindSafe(|| run(left)))
                     {
-                        Ok(res) => (Ok(res), None),
-                        Err(payload) => (Err(()), Some(payload)),
+                        Ok(outcome) => (outcome, None),
+                        Err(payload) => (
+                            StepOutcome {
+                                panicked: true,
+                                ..StepOutcome::default()
+                            },
+                            Some(payload),
+                        ),
                     };
                     let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
                     if let StepSlot::Open(window) = &mut *guard {
-                        let outcome = finish_step_outcome(step_result, window.take());
+                        let outcome = finish_step_outcome(step_outcome, window.take());
                         *guard = StepSlot::Finished(outcome);
                     }
                     payload
@@ -630,7 +684,7 @@ fn collect_step_outcomes(
             let kind = match std::mem::replace(&mut *guard, StepSlot::Finished(None)) {
                 StepSlot::Finished(outcome) => outcome,
                 StepSlot::Open(window) => {
-                    let errors = window.map_or_else(Vec::new, |w| w.finish(Ok(())));
+                    let errors = window.map_or_else(Vec::new, |w| w.finish_with_errors(Vec::new()));
                     Some(FailureKind::TimedOut {
                         after: timeout,
                         errors,
@@ -642,55 +696,38 @@ fn collect_step_outcomes(
         .collect()
 }
 
-/// Converts a step thread's typed outcome (`Ok(OTelSdkResult)` or `Err(())`
-/// for a caught panic) and optional export-failure window into a
-/// [`FailureKind`], preserving recorded export failures even when the step
-/// panicked, timed out, or reported a still-running processor.
+/// Converts a step thread's typed [`StepOutcome`] and optional export-failure
+/// window into a [`FailureKind`], preserving structured timeout/still-running
+/// state and recorded export rejections across mixed processor failures.
 fn finish_step_outcome(
-    step_result: Result<OTelSdkResult, ()>,
+    step: StepOutcome,
     window: Option<crate::export::failures::FailureWindow>,
 ) -> Option<FailureKind> {
-    let Ok(result) = step_result else {
-        let mut errors = match window {
-            Some(window) => window.finish(Ok(())),
-            None => Vec::new(),
-        };
+    let mut errors = match window {
+        Some(window) => window.finish_with_errors(step.errors),
+        None => step.errors,
+    };
+    if let Some(after) = step.timeout {
+        if step.panicked {
+            errors.insert(0, Arc::new(ProviderPanickedError) as SharedError);
+        }
+        return Some(FailureKind::TimedOut { after, errors });
+    }
+    if step.still_running {
+        if step.panicked {
+            errors.insert(0, Arc::new(ProviderPanickedError) as SharedError);
+        }
+        return Some(FailureKind::StillRunning { errors });
+    }
+    if step.panicked {
         return if errors.is_empty() {
             Some(FailureKind::Panicked)
         } else {
             errors.insert(0, Arc::new(ProviderPanickedError) as SharedError);
             Some(FailureKind::Errors(errors))
         };
-    };
-    if let Some(after) = result.as_ref().err().and_then(provider_timeout_duration) {
-        let errors = window.map_or_else(Vec::new, |w| w.finish(Ok(())));
-        return Some(FailureKind::TimedOut { after, errors });
     }
-    let still_running = matches!(
-        &result,
-        Err(OTelSdkError::InternalFailure(msg)) if msg == STILL_RUNNING_MARKER
-    );
-    let errors = match window {
-        Some(window) => {
-            if still_running {
-                let mut recorded = window.finish(Ok(()));
-                if !recorded.is_empty() {
-                    recorded.insert(0, Arc::new(StillRunningError) as SharedError);
-                }
-                recorded
-            } else {
-                window.finish(result)
-            }
-        }
-        None => match result {
-            Ok(()) => Vec::new(),
-            Err(_) if still_running => Vec::new(),
-            Err(err) => vec![Arc::new(err) as SharedError],
-        },
-    };
-    if still_running && errors.is_empty() {
-        Some(FailureKind::StillRunning)
-    } else if errors.is_empty() {
+    if errors.is_empty() {
         None
     } else {
         Some(FailureKind::Errors(errors))
@@ -886,12 +923,16 @@ mod tests {
 
     type Run = Box<dyn FnOnce(Duration) -> OTelSdkResult + Send + 'static>;
 
+    fn run_result(run: Run) -> Box<dyn FnOnce(Duration) -> StepOutcome + Send + 'static> {
+        Box::new(move |left| StepOutcome::from(run(left)))
+    }
+
     fn step(signal: Signal, run: Run) -> Step {
         Step {
             signal,
             busy: Some(Arc::default()),
             failures: None,
-            run,
+            run: run_result(run),
         }
     }
 
@@ -1023,7 +1064,7 @@ mod tests {
                 signal: Signal::Metrics,
                 busy: Some(Arc::clone(&busy)),
                 failures: None,
-                run: hung,
+                run: run_result(hung),
             }],
             Duration::from_millis(50),
         );
@@ -1058,7 +1099,7 @@ mod tests {
                     signal: Signal::Metrics,
                     busy: Some(busy),
                     failures: None,
-                    run: ok(),
+                    run: run_result(ok()),
                 }],
                 Duration::from_secs(5),
             )
@@ -1077,7 +1118,7 @@ mod tests {
                 signal: Signal::Metrics,
                 busy: Some(Arc::clone(&busy)),
                 failures: None,
-                run: hung,
+                run: run_result(hung),
             }],
             Duration::from_millis(50),
         );
@@ -1095,7 +1136,7 @@ mod tests {
                 failures: None,
                 run: Box::new(move |left| {
                     let _ = ran_tx.send(left);
-                    Ok(())
+                    StepOutcome::default()
                 }),
             }],
             Duration::from_secs(20),
@@ -1119,7 +1160,7 @@ mod tests {
                 signal: Signal::Logs,
                 busy: Some(Arc::clone(&busy)),
                 failures: None,
-                run: hung,
+                run: run_result(hung),
             }],
             Duration::from_millis(50),
         );
@@ -1133,7 +1174,7 @@ mod tests {
                 failures: None,
                 run: Box::new(move |left| {
                     let _ = ran_tx.send(left);
-                    Ok(())
+                    StepOutcome::default()
                 }),
             }],
             Duration::from_millis(50),
@@ -1171,7 +1212,7 @@ mod tests {
                         flush_recorder.record(&Err(OTelSdkError::InternalFailure(
                             "in-flight flush export rejected".to_owned(),
                         )));
-                        Ok(())
+                        StepOutcome::default()
                     }),
                 }],
                 Duration::from_secs(10),
@@ -1190,7 +1231,7 @@ mod tests {
                 signal: Signal::Traces,
                 busy: Some(busy),
                 failures: Some(recorder.clone()),
-                run: ok(),
+                run: run_result(ok()),
             }],
             Duration::from_secs(10),
         );
@@ -1318,7 +1359,9 @@ mod tests {
                 signal: Signal::Logs,
                 busy: Some(busy),
                 failures: None,
-                run: Box::new(|_| Err(OTelSdkError::Timeout(Duration::from_millis(40)))),
+                run: Box::new(|_| {
+                    StepOutcome::from(Err(OTelSdkError::Timeout(Duration::from_millis(40))))
+                }),
             }],
             Duration::from_secs(5),
         );
@@ -1422,9 +1465,9 @@ mod tests {
                     recorder.record(&Err(OTelSdkError::InternalFailure(
                         "collector rejected batch".to_owned(),
                     )));
-                    Err(OTelSdkError::InternalFailure(
+                    StepOutcome::from(Err(OTelSdkError::InternalFailure(
                         "Shutdown errors: [Timeout(499ms)]".to_owned(),
-                    ))
+                    )))
                 }),
             }],
             Duration::from_millis(500),
@@ -1730,7 +1773,7 @@ mod tests {
                     )));
                     let _ = recorded_tx.send(());
                     let _ = release_rx.recv();
-                    Ok(())
+                    StepOutcome::default()
                 }),
             }],
             Duration::from_millis(120),

@@ -1071,12 +1071,17 @@ fn dropping_sdk_during_unwind_with_panicking_processor_does_not_abort() {
         .env("LIBO11Y_UNWIND_DROP_CHILD", "1")
         .output()
         .expect("spawn child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "child aborted or failed: status={:?}\nstdout={}\nstderr={}",
+        "child aborted or failed: status={:?}\nstdout={stdout}\nstderr={}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("dropping_sdk_during_unwind_with_panicking_processor_child ... ok")
+            && stdout.contains("1 passed"),
+        "child test did not execute as expected:\n{stdout}"
     );
 }
 
@@ -1105,4 +1110,231 @@ fn dropping_sdk_during_unwind_with_panicking_processor_child() {
         "sibling batch span exporter must still shut down when injected processor panics during Drop"
     );
     assert_eq!(spans_for_check.names(), ["op"]);
+}
+
+#[test]
+fn idle_direct_shutdown_and_drop_stay_bounded_and_flush_sibling_exporter() {
+    // 1. Direct tracer_provider().shutdown_with_timeout() with an idle
+    //    processor that ignores its timeout stays bounded and still flushes
+    //    and shuts down the sibling batch span exporter.
+    let entered = Gate::default();
+    let release = Gate::default();
+    let _release1 = Release(release.clone());
+    let spans = Spans::default();
+    let sdk = hermetic("idle-direct-shutdown-bounded")
+        .with_span_processor(SignalingBlockingShutdown {
+            entered: entered.clone(),
+            release: release.clone(),
+        })
+        .with_span_exporter(spans.clone())
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("direct-op").end();
+
+    let start = Instant::now();
+    let err = sdk
+        .tracer_provider()
+        .shutdown_with_timeout(Duration::from_millis(150))
+        .expect_err("blocking processor times out");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "idle direct shutdown waited {:?}",
+        start.elapsed()
+    );
+    assert!(err.to_string().contains("Timeout(150ms)"), "{err}");
+    entered.wait();
+    assert!(
+        spans.was_shut_down(),
+        "sibling batch exporter must shut down after blocked processor times out"
+    );
+    assert_eq!(spans.names(), ["direct-op"]);
+    release.open();
+
+    // 2. Dropping an un-shut-down Sdk with an idle blocking processor stays
+    //    bounded by upstream SdkTracerProvider::drop's 5s timeout and still
+    //    flushes and shuts down the sibling batch span exporter.
+    let entered = Gate::default();
+    let release = Gate::default();
+    let _release2 = Release(release.clone());
+    let spans = Spans::default();
+    let spans_for_check = spans.clone();
+    let sdk = hermetic("idle-drop-bounded")
+        .with_span_processor(SignalingBlockingShutdown {
+            entered: entered.clone(),
+            release: release.clone(),
+        })
+        .with_span_exporter(spans)
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("drop-op").end();
+
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(sdk);
+        let _ = dropped_tx.send(());
+    });
+    entered.wait();
+    dropped_rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("idle Sdk::drop remained bounded while processor shutdown blocked");
+    dropper.join().expect("dropper joined");
+    assert!(
+        spans_for_check.was_shut_down(),
+        "sibling batch exporter must shut down during Sdk::drop"
+    );
+    assert_eq!(spans_for_check.names(), ["drop-op"]);
+    release.open();
+}
+
+#[derive(Debug)]
+struct TimeoutFlushProcessor(Duration);
+
+impl opentelemetry_sdk::trace::SpanProcessor for TimeoutFlushProcessor {
+    fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+    fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {}
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        Err(opentelemetry_sdk::error::OTelSdkError::Timeout(self.0))
+    }
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+}
+
+#[test]
+fn mixed_trace_timeout_or_still_running_with_batch_rejection_keeps_is_timeout() {
+    // 1. Custom processor returns Timeout from force_flush while the batch
+    //    exporter rejects a queued span.
+    let sdk = hermetic("mixed-timeout-plus-reject")
+        .with_span_processor(TimeoutFlushProcessor(Duration::from_millis(50)))
+        .with_span_exporter(RejectingSpanExporter("collector rejected flush 503"))
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("op").end();
+
+    let err = sdk
+        .force_flush_with_timeout(Duration::from_secs(2))
+        .expect_err("timeout and batch rejection both reported");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(
+        err.failures()[0].is_timeout(),
+        "mixed timeout + export rejection must preserve is_timeout(): {err}"
+    );
+    assert!(
+        err.failures()[0]
+            .errors()
+            .any(|e| e.to_string().contains("collector rejected flush 503")),
+        "missing batch rejection in errors(): {err}"
+    );
+    let _ = sdk.shutdown();
+
+    // 2. Custom processor is still running an earlier flush while the batch
+    //    exporter rejects a fresh queued span.
+    let processor = GatedFlushProcessor::default();
+    let _release = Release(processor.release.clone());
+    let sdk = hermetic("mixed-still-running-plus-reject")
+        .with_span_processor(processor.clone())
+        .with_span_exporter(RejectingSpanExporter("collector rejected second flush 503"))
+        .build()
+        .expect("SDK");
+    let _ = sdk.force_flush_with_timeout(Duration::from_millis(100));
+    processor.flushing.wait();
+
+    sdk.tracer("t").start("op2").end();
+    let err = sdk
+        .force_flush_with_timeout(Duration::from_secs(2))
+        .expect_err("still-running and batch rejection both reported");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(err.failures()[0].signal(), Signal::Traces);
+    assert!(
+        err.failures()[0].is_timeout(),
+        "mixed still-running + export rejection must preserve is_timeout(): {err}"
+    );
+    assert!(
+        err.failures()[0].errors().any(|e| e
+            .to_string()
+            .contains("collector rejected second flush 503")),
+        "missing batch rejection in errors(): {err}"
+    );
+    processor.release.open();
+    let _ = sdk.shutdown();
+}
+
+#[derive(Debug, Clone)]
+struct BlockingDropPanicFlushProcessor {
+    release: Gate,
+    flushes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl opentelemetry_sdk::trace::SpanProcessor for BlockingDropPanicFlushProcessor {
+    fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+    fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {}
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        struct BlockingDrop(Gate);
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
+        self.flushes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::panic::panic_any(BlockingDrop(self.release.clone()));
+    }
+    fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+}
+
+#[test]
+fn repeated_flush_does_not_spawn_workers_while_panic_payload_drop_blocks() {
+    use std::sync::atomic::Ordering;
+
+    let release = Gate::default();
+    let _release = Release(release.clone());
+    let flushes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spans = Spans::default();
+    let sdk = hermetic("blocking-panic-cleanup-gate")
+        .with_span_processor(BlockingDropPanicFlushProcessor {
+            release: release.clone(),
+            flushes: std::sync::Arc::clone(&flushes),
+        })
+        .with_span_exporter(spans.clone())
+        .build()
+        .expect("SDK");
+    sdk.tracer("t").start("first").end();
+
+    // First flush reports the panic immediately without waiting for the
+    // blocking payload destructor, while the healthy batch exporter flushes.
+    let err = sdk
+        .force_flush_with_timeout(Duration::from_secs(2))
+        .expect_err("panicking processor");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert_eq!(
+        err.failures()[0].to_string(),
+        "o11y: flush traces: the provider panicked"
+    );
+    assert_eq!(flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(spans.names(), ["first"]);
+
+    // Repeated flushes while the first worker is still blocked destroying its
+    // panic payload must report still-running without re-entering the
+    // panicking processor, while continuing to flush healthy siblings.
+    sdk.tracer("t").start("second").end();
+    let err = sdk
+        .force_flush_with_timeout(Duration::from_secs(2))
+        .expect_err("cleanup still pending");
+    assert_eq!(err.failures().len(), 1, "{err}");
+    assert!(err.failures()[0].is_timeout(), "{err}");
+    assert_eq!(
+        err.failures()[0].to_string(),
+        "o11y: flush traces: still running from an earlier call"
+    );
+    assert_eq!(flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(spans.names(), ["first", "second"]);
+
+    // Shutdown is not blocked by the deferred panic-payload cleanup.
+    sdk.shutdown_with_timeout(Duration::from_secs(2))
+        .expect("shutdown completes cleanly while payload drop is pending");
+    assert!(spans.was_shut_down());
+    release.open();
 }
