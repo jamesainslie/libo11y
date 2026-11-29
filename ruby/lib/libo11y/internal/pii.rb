@@ -61,17 +61,17 @@ module Libo11y
         if mant.include?(".")
           int_part, frac_part = mant.split(".", 2)
           digits_raw = int_part + frac_part
-          stripped = digits_raw.sub(/\A0+/, "")
+          stripped = strip_leading_zeros(digits_raw)
           leading_zeros = digits_raw.length - stripped.length
           if int_part == "0"
             exp -= leading_zeros
           else
             exp += int_part.length - 1
           end
-          digits = stripped.sub(/0+\z/, "")
+          digits = strip_trailing_zeros(stripped)
         else
           exp += mant.length - 1
-          digits = mant.sub(/0+\z/, "")
+          digits = strip_trailing_zeros(mant)
         end
 
         return neg ? "-0" : "0" if digits.empty?
@@ -181,6 +181,18 @@ module Libo11y
         else
           value.to_s
         end
+      end
+
+      def strip_leading_zeros(str)
+        idx = 0
+        idx += 1 while idx < str.bytesize && str.getbyte(idx) == 48
+        str.byteslice(idx, str.bytesize - idx)
+      end
+
+      def strip_trailing_zeros(str)
+        stop = str.bytesize
+        stop -= 1 while stop.positive? && str.getbyte(stop - 1) == 48
+        str.byteslice(0, stop)
       end
 
       def utf8_string(str)
