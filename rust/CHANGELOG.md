@@ -12,6 +12,8 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Added
 
 - `libo11y`: `Builder::span_level(tracing::Level)` to configure the minimum
@@ -194,9 +196,9 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   `Drop` panics separately, disposing of caught shutdown panic payloads only
   after component destruction, offloading registered span, log, and metric
   exporter destruction to bounded workers with detached panic-payload cleanup,
-  and surfacing terminal exporter shutdown or `Drop` panics through both
-  `Sdk::shutdown` and direct provider shutdown) and a bounded wait (leaking rather than running
-  inline any hook whose worker thread cannot be spawned); isolate injected and
+  and surfacing terminal span and log exporter shutdown or `Drop` panics
+  through both `Sdk::shutdown` and direct provider shutdown) and a bounded wait
+  (leaking rather than running inline any hook whose worker thread cannot be spawned); isolate injected and
   batch span processors independently during both explicit SDK shutdown/flush
   and `Sdk::abandon` with per-processor busy serialization (shared with direct
   `SdkTracerProvider::force_flush()`, which returns `"still running from an
@@ -300,5 +302,6 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   `o11y-registry.yaml`, `#[derive(Redact)]`, `build_info!()`, `ServerLayer`,
   `record_from_context`, and `libo11y-test`.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/rust/v0.1.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/rust/v0.2.0...HEAD
+[0.2.0]: https://github.com/libo11y/libo11y/compare/rust/v0.1.0...rust/v0.2.0
 [0.1.0]: https://github.com/libo11y/libo11y/releases/tag/rust/v0.1.0

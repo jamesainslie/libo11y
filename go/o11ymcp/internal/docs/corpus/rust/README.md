@@ -31,12 +31,12 @@ Add `libo11y` (and any integration crates you need) to `Cargo.toml`:
 
 ```toml
 [dependencies]
-libo11y = "0.1"
-libo11y-http = { version = "0.1", features = ["axum"] }
+libo11y = "0.2"
+libo11y-http = { version = "0.2", features = ["axum"] }
 tracing = "0.1"
 
 [dev-dependencies]
-libo11y-test = "0.1"
+libo11y-test = "0.2"
 ```
 
 Initialize telemetry once at startup with `Sdk::builder().setup()?` (or

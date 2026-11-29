@@ -22,7 +22,7 @@ browsers, Manifest V3 extensions and React Native apps.
 | Zig | Implemented for Zig 0.17.1 (`zig/v0.1.0`) | [`zig/`](zig/) |
 | Python | Implemented for Python 3.12, 3.13, and 3.14 (`python/v0.1.0`) | [`python/`](python/) |
 | C | Implemented for C11 (`c/v0.1.0`, pure C11 ABI backed by `zig/`) | [`c/`](c/) |
-| Rust | Implemented for Rust 1.88+ (`rust/v0.1.0`; `libo11y-sqlx` requires 1.94) | [`rust/`](rust/) |
+| Rust | Implemented for Rust 1.88+ (`rust/v0.2.0`; `libo11y-sqlx` requires 1.94) | [`rust/`](rust/) |
 | Ruby | Implemented for Ruby 3.3 and 3.4 (`ruby/v0.3.0`) | [`ruby/`](ruby/) |
 | .NET | Implemented for .NET 10 (C#, `dotnet/v0.1.0`) | [`dotnet/`](dotnet/) |
 | Java | Implemented for Java 21+ (`java/v0.2.0`, OpenTelemetry, Micrometer, Spring Boot 4) | [`java/`](java/) |
@@ -534,7 +534,7 @@ cargo install libo11y-cli                # `libo11y registry check` binary
 The eleven crates (`libo11y`, `libo11y-spec`, `libo11y-redact`, `libo11y-macros`,
 `libo11y-test`, `libo11y-http`, `libo11y-reqwest`, `libo11y-tonic`,
 `libo11y-connect`, `libo11y-sqlx`, and `libo11y-cli`) release in lockstep from
-a `rust/vX.Y.Z` tag and implement spec 1.2.0. Workspace MSRV is Rust 1.88
+a `rust/vX.Y.Z` tag and implement spec 1.3.0. Workspace MSRV is Rust 1.88
 (edition 2024); `libo11y-sqlx` requires Rust 1.94.
 
 ## Quick start (Rust)
