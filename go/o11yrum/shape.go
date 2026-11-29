@@ -6,7 +6,7 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/rumspec"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/rumspec"
 )
 
 // shapeDetector recognises which RUM span shape a span claims. It keys on

@@ -18,7 +18,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 func loadSimpleFixture(t *testing.T) ([]byte, int) {

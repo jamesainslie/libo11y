@@ -11,7 +11,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 // summaryLogs is one valid view summary for shop-web.

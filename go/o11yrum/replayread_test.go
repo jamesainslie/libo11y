@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 // readToken and readToken2 are the read API's bearer tokens in these

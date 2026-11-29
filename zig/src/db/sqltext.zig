@@ -356,8 +356,8 @@ const Follower = struct {
 };
 
 /// Inspects the tokens after the table name at `toks[j]` for a table-list
-/// comma, directly or after an optional alias and column alias list, or for a
-/// table-function call.
+/// comma (directly or after an optional alias, column alias list, and, under
+/// SQLite, an `INDEXED BY` or `NOT INDEXED` hint) or for a table-function call.
 fn checkTableFollower(keyword: TableKeyword, toks: []const []const u8, j: usize, sqlite: bool) Follower {
     const from_or_join = keyword == .from or keyword == .join;
     var next_idx = j + 1;
@@ -375,12 +375,21 @@ fn checkTableFollower(keyword: TableKeyword, toks: []const []const u8, j: usize,
     if (!from_or_join and keyword != .update) {
         return .{ .after = next_idx, .multi = false };
     }
+    if (sqlite) {
+        const after = skipSQLiteIndexHint(toks, next_idx);
+        if (after != next_idx) {
+            return .{
+                .after = after,
+                .multi = after < toks.len and std.mem.eql(u8, toks[after], ","),
+            };
+        }
+    }
     if (std.ascii.eqlIgnoreCase(toks[next_idx], "AS")) {
-        if (next_idx + 1 >= toks.len or !isName(toks[next_idx + 1], sqlite)) {
+        if (next_idx + 1 >= toks.len or !isTableAlias(toks[next_idx + 1], sqlite)) {
             return .{ .after = next_idx, .multi = false };
         }
         next_idx += 2;
-    } else if (isName(toks[next_idx], sqlite) and !isClauseKeyword(toks[next_idx])) {
+    } else if (isTableAlias(toks[next_idx], sqlite) and !isClauseKeyword(toks[next_idx])) {
         next_idx += 1;
     } else {
         return .{ .after = next_idx, .multi = false };
@@ -397,10 +406,40 @@ fn checkTableFollower(keyword: TableKeyword, toks: []const []const u8, j: usize,
             next_idx = close_idx + 1;
         }
     }
+    if (sqlite) {
+        next_idx = skipSQLiteIndexHint(toks, next_idx);
+    }
     return .{
         .after = next_idx,
         .multi = next_idx < toks.len and std.mem.eql(u8, toks[next_idx], ","),
     };
+}
+
+/// Under SQLite, `sanitize` replaces double-quoted tokens (including
+/// double-quoted table aliases) with `?`, and a bind parameter cannot follow a
+/// table name in FROM/JOIN/UPDATE.
+fn isTableAlias(tok: []const u8, sqlite: bool) bool {
+    return isName(tok, sqlite) or (sqlite and std.mem.eql(u8, tok, "?"));
+}
+
+/// Advances past a SQLite `INDEXED BY <name>` or `NOT INDEXED` clause at
+/// `toks[i]`, returning `i` unchanged when neither is present. Under SQLite,
+/// `sanitize` turns double-quoted index names into `?`.
+fn skipSQLiteIndexHint(toks: []const []const u8, i: usize) usize {
+    if (i + 2 < toks.len and
+        std.ascii.eqlIgnoreCase(toks[i], "INDEXED") and
+        std.ascii.eqlIgnoreCase(toks[i + 1], "BY") and
+        (isName(toks[i + 2], true) or std.mem.eql(u8, toks[i + 2], "?")))
+    {
+        return i + 3;
+    }
+    if (i + 1 < toks.len and
+        std.ascii.eqlIgnoreCase(toks[i], "NOT") and
+        std.ascii.eqlIgnoreCase(toks[i + 1], "INDEXED"))
+    {
+        return i + 2;
+    }
+    return i;
 }
 
 fn namesTable(toks: []const []const u8, k: usize) ?TableKeyword {
@@ -868,6 +907,15 @@ test "sqltext.summarize matches Go cases and clauses" {
         .{ .in = "SELECT * FROM t WHERE a IS DISTINCT FROM b", .op = "SELECT", .coll = "t" },
         .{ .in = "SELECT * FROM \"a\"\"b\"", .op = "SELECT", .coll = "a\"b" },
         .{ .in = "SELECT * FROM `s`.`a``b`", .op = "SELECT", .coll = "s.a`b" },
+        .{ .in = "SELECT * FROM users INDEXED BY users_id, orders", .op = "SELECT", .coll = "", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM users NOT INDEXED, orders", .op = "SELECT", .coll = "", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM users AS u INDEXED BY users_id, orders AS o", .op = "SELECT", .coll = "", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM users AS u NOT INDEXED, orders AS o", .op = "SELECT", .coll = "", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM users INDEXED BY users_id WHERE id = ?", .op = "SELECT", .coll = "users", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM users AS ? INDEXED BY users_id, orders AS o", .op = "SELECT", .coll = "", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM users ? INDEXED BY users_id, orders ?", .op = "SELECT", .coll = "", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM users ?, orders ?", .op = "SELECT", .coll = "", .dialect = .sqlite },
+        .{ .in = "SELECT * FROM users AS ? WHERE id = ?", .op = "SELECT", .coll = "users", .dialect = .sqlite },
     };
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -877,6 +925,22 @@ test "sqltext.summarize matches Go cases and clauses" {
         const s = try summarize(arena.allocator(), tc.in, tc.dialect);
         try testing.expectEqualStrings(tc.op, s.operation);
         try testing.expectEqualStrings(tc.coll, s.collection);
+    }
+
+    // Under SQLite, sanitize turns double-quoted aliases and index names into
+    // `?`. summarize must still recognize the table-list comma after them and
+    // omit db.collection.name.
+    const sqlite_sanitized_queries = [_][]const u8{
+        "SELECT * FROM users AS \"u\" INDEXED BY users_id, orders AS o",
+        "SELECT * FROM users \"u\" INDEXED BY \"users_id\", orders \"o\"",
+        "SELECT * FROM users \"u\", orders \"o\"",
+    };
+    for (sqlite_sanitized_queries) |q| {
+        const san = try sanitize(arena.allocator(), q, .sqlite);
+        try testing.expect(san.safe);
+        const sum = try summarize(arena.allocator(), san.text, .sqlite);
+        try testing.expectEqualStrings("SELECT", sum.operation);
+        try testing.expectEqualStrings("", sum.collection);
     }
 
     // Oversized table name (> 128 bytes) returns empty collection.

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/symbolicate"
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/symbolicate"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 // sampleMap maps:

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import importlib
-import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from types import ModuleType
@@ -26,6 +25,7 @@ from opentelemetry.propagators.textmap import (
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from libo11y._internal.env import EnvView
+from libo11y._internal.logging_handler import default_error_handler
 from libo11y.errors import UnknownPropagator
 from libo11y.options import BaggagePredicate
 from libo11y.spec._goquote import go_quote
@@ -51,6 +51,27 @@ def _allow_all(_key: str) -> bool:
     return True
 
 
+def _baggage_fields_of(prop: TextMapPropagator) -> frozenset[str]:
+    """Return the lowercased carrier field names owned by baggage propagators inside prop."""
+    if isinstance(prop, W3CBaggagePropagator):
+        return frozenset(f.lower() for f in prop.fields)
+    if isinstance(prop, CompositePropagator):
+        fields: set[str] = set()
+        for child in prop._propagators:  # pyright: ignore[reportPrivateUsage]
+            fields.update(_baggage_fields_of(child))
+        return frozenset(fields)
+    return frozenset(f.lower() for f in prop.fields if "baggage" in f.lower())
+
+
+def _clear_baggage_fields(carrier: object, fields: frozenset[str]) -> None:
+    if not fields or not isinstance(carrier, MutableMapping):
+        return
+    mapping = cast(MutableMapping[object, object], carrier)
+    stale = [k for k in list(mapping.keys()) if isinstance(k, str) and k.lower() in fields]
+    for k in stale:
+        mapping.pop(k, None)
+
+
 class BaggageEgressFilterPropagator(TextMapPropagator):
     """Wraps a TextMapPropagator and filters outgoing baggage keys on inject."""
 
@@ -61,6 +82,7 @@ class BaggageEgressFilterPropagator(TextMapPropagator):
     ) -> None:
         self._inner = inner
         self._allow = allow if allow is not None else _allow_all
+        self._baggage_fields = _baggage_fields_of(inner)
 
     def extract(
         self,
@@ -76,11 +98,22 @@ class BaggageEgressFilterPropagator(TextMapPropagator):
         context: Context | None = None,
         setter: Setter[CarrierT] = default_setter,
     ) -> None:
+        _clear_baggage_fields(carrier, self._baggage_fields)
         entries = baggage.get_all(context=context)
         if entries:
             filtered_ctx = baggage.clear(context=context)
             for k, v in entries.items():
-                if self._allow(k):
+                try:
+                    allowed = bool(self._allow(k))
+                except Exception as exc:
+                    default_error_handler(
+                        RuntimeError(
+                            f"baggage_egress_allow raised {type(exc).__name__}, "
+                            "baggage entry omitted"
+                        )
+                    )
+                    allowed = False
+                if allowed:
                     filtered_ctx = baggage.set_baggage(k, v, context=filtered_ctx)
             self._inner.inject(carrier, context=filtered_ctx, setter=setter)
         else:
@@ -178,25 +211,25 @@ _PROPAGATE_IMPORT_LOCK = threading.Lock()
 
 
 def _load_propagate_module(*, allow_env_bypass: bool = False) -> ModuleType:
-    """Import ``opentelemetry.propagate`` on demand.
+    """Import ``opentelemetry.propagate`` on demand using Python's import lock.
 
     OpenTelemetry Python loads ``OTEL_PROPAGATORS`` at import time and raises
     ``ValueError`` on an unknown entry. Deferring the import keeps package
     import, CLI commands, hermetic ``init()``, and explicit ``propagators=``
-    working under an invalid ambient ``OTEL_PROPAGATORS``.
+    working under an invalid ambient ``OTEL_PROPAGATORS``. Using
+    ``importlib.import_module`` directly avoids observing a partially
+    initialized module from ``sys.modules`` during a concurrent import.
     """
-    existing = sys.modules.get("opentelemetry.propagate")
-    if existing is not None:
-        return existing
-    with _PROPAGATE_IMPORT_LOCK:
-        existing = sys.modules.get("opentelemetry.propagate")
-        if existing is not None:
-            return existing
-        try:
-            return importlib.import_module("opentelemetry.propagate")
-        except ValueError as exc:
-            if not allow_env_bypass:
-                raise UnknownPropagator(f"o11y: loading global propagator: {exc}") from exc
+    try:
+        return importlib.import_module("opentelemetry.propagate")
+    except ValueError as exc:
+        if not allow_env_bypass:
+            raise UnknownPropagator(f"o11y: loading global propagator: {exc}") from exc
+        with _PROPAGATE_IMPORT_LOCK:
+            try:
+                return importlib.import_module("opentelemetry.propagate")
+            except ValueError:
+                pass
             # setup() already resolved its own propagator (for example via
             # env=HERMETIC or explicit propagators=). Bootstrap the upstream
             # module without touching os.environ by temporarily pointing its
@@ -208,6 +241,11 @@ def _load_propagate_module(*, allow_env_bypass: bool = False) -> ModuleType:
                 return importlib.import_module("opentelemetry.propagate")
             finally:
                 otel_env.OTEL_PROPAGATORS = orig_key
+
+
+def ensure_global_propagator_loaded() -> None:
+    """Ensure ``opentelemetry.propagate`` is loaded before committing global providers."""
+    _load_propagate_module(allow_env_bypass=True)
 
 
 def get_global_propagator() -> TextMapPropagator:

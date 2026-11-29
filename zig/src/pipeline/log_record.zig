@@ -119,6 +119,37 @@ pub const Severity = enum(u8) {
     fatal2 = 22,
     fatal3 = 23,
     fatal4 = 24,
+
+    /// Standard OpenTelemetry severity text matching Go's `log.Severity.String()`.
+    pub fn text(self: Severity) []const u8 {
+        return switch (self) {
+            .unspecified => "UNDEFINED",
+            .trace => "TRACE",
+            .trace2 => "TRACE2",
+            .trace3 => "TRACE3",
+            .trace4 => "TRACE4",
+            .debug => "DEBUG",
+            .debug2 => "DEBUG2",
+            .debug3 => "DEBUG3",
+            .debug4 => "DEBUG4",
+            .info => "INFO",
+            .info2 => "INFO2",
+            .info3 => "INFO3",
+            .info4 => "INFO4",
+            .warn => "WARN",
+            .warn2 => "WARN2",
+            .warn3 => "WARN3",
+            .warn4 => "WARN4",
+            .@"error" => "ERROR",
+            .error2 => "ERROR2",
+            .error3 => "ERROR3",
+            .error4 => "ERROR4",
+            .fatal => "FATAL",
+            .fatal2 => "FATAL2",
+            .fatal3 => "FATAL3",
+            .fatal4 => "FATAL4",
+        };
+    }
 };
 
 /// A log record to emit. It borrows everything; `Logger.emit` copies it.

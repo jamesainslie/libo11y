@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum"
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // GatewayAppSummary summarizes one validated app from a gateway config.

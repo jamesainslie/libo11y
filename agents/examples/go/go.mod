@@ -1,10 +1,10 @@
-module github.com/jamesainslie/libo11y/agents/examples/go
+module github.com/libo11y/libo11y/agents/examples/go
 
 go 1.26.0
 
 require (
-	github.com/jamesainslie/libo11y/go v0.4.0
-	github.com/jamesainslie/libo11y/go/o11yrum v0.2.0
+	github.com/libo11y/libo11y/go v0.5.0
+	github.com/libo11y/libo11y/go/o11yrum v0.5.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
 )

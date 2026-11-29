@@ -479,11 +479,12 @@ test("excess uncompressed envelopes are dropped before compression when enqueued
   });
   for (let i = 1; i <= 12; i++) up.enqueue(SESSION, tracked(i));
   await settle();
-  // Segment 1 started compressing immediately, and only the newest maxQueue (4) waiting envelopes (9..12) were kept.
-  assert.deepEqual(compressed, [1, 9, 10, 11, 12]);
+  // Segment 1 started compressing immediately and counts toward maxQueue (4), so only the newest
+  // three waiting envelopes (10..12) were kept beside it.
+  assert.deepEqual(compressed, [1, 10, 11, 12]);
   assert.deepEqual(
     sent.map((s) => (s.body as SegmentEnvelope).start),
-    [1, 9, 10, 11, 12],
+    [1, 10, 11, 12],
   );
 });
 
@@ -501,4 +502,115 @@ test("clear drops queued uncompressed envelopes before compression", async () =>
   await settle();
   assert.deepEqual(compressed, [1]);
   assert.equal(sent.length, 0);
+});
+
+/** An uploader whose uploads wait for release, recording what it compressed and sent. */
+function held(maxQueue: number) {
+  const clock = manualTimers(0);
+  const sent: number[] = [];
+  const compressed: number[] = [];
+  const releases: (() => void)[] = [];
+  const up = createUploader({
+    url: "https://app.test/_o11y/v1/replay",
+    service: "shop",
+    fetch: (async (_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(gunzipSync(init.body as Uint8Array).toString("utf8")).start);
+      await new Promise<void>((r) => releases.push(r));
+      return new Response(null, { status: 204 });
+    }) as unknown as typeof fetch,
+    allocate: async () => 0,
+    now: () => clock.now(),
+    allowed: () => true,
+    timers: clock.timers,
+    maxQueue,
+    maxQueueBytes: 4_194_304,
+  });
+  const enqueue = (n: number): void =>
+    up.enqueue(SESSION, {
+      toJSON() {
+        compressed.push(n);
+        return envelope(n);
+      },
+    });
+  const releaseAll = async (): Promise<void> => {
+    for (let i = 0; i < 10; i++) {
+      for (const r of releases.splice(0)) r();
+      await settle();
+    }
+  };
+  return { up, enqueue, sent, compressed, releaseAll };
+}
+
+test("maxQueue counts the segment in flight and the one compressing: with 2, both fill it", async () => {
+  const h = held(2);
+  h.enqueue(1);
+  await settle();
+  assert.deepEqual(h.sent, [1], "segment 1 is in flight");
+  h.enqueue(2); // compressing at once
+  h.enqueue(3);
+  h.enqueue(4);
+  await h.releaseAll();
+  assert.deepEqual(h.compressed, [1, 2], "nothing past the bound is compressed");
+  assert.deepEqual(h.sent, [1, 2]);
+});
+
+test("with maxQueue 1, a segment queued while one compresses is dropped before compression", async () => {
+  const h = held(1);
+  h.enqueue(1);
+  h.enqueue(2);
+  await h.releaseAll();
+  assert.deepEqual(h.compressed, [1]);
+  assert.deepEqual(h.sent, [1]);
+});
+
+test("waiting, compressing, compressed and in-flight segments together never exceed maxQueue", async () => {
+  const h = held(3);
+  h.enqueue(1);
+  await settle(); // 1 in flight
+  h.enqueue(2);
+  await settle(); // 2 compressed, waiting behind 1
+  h.enqueue(3); // compressing
+  h.enqueue(4); // over the bound: the oldest not in flight (2) is dropped
+  h.enqueue(5); // again: 4, still waiting for compression, is dropped
+  await h.releaseAll();
+  assert.deepEqual(h.sent, [1, 3, 5]);
+});
+
+test("the uploader's proceed check turns false after clear and when the session may not upload", async () => {
+  const clock = manualTimers(0);
+  const checks: (() => boolean)[] = [];
+  let allowed = true;
+  const up = createUploader({
+    url: "https://app.test/_o11y/v1/replay",
+    service: "shop",
+    fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
+    allocate: (_id, proceed) => {
+      checks.push(proceed);
+      return new Promise<number>(() => {});
+    },
+    now: () => clock.now(),
+    allowed: () => allowed,
+    timers: clock.timers,
+    maxQueue: 4,
+    maxQueueBytes: 4_194_304,
+  });
+  up.enqueue(SESSION, envelope(1));
+  await settle();
+  const proceed = checks[0];
+  assert.ok(proceed);
+  assert.equal(proceed(), true);
+  allowed = false;
+  assert.equal(proceed(), false, "a session no longer allowed takes no number");
+  allowed = true;
+  up.clear();
+  assert.equal(proceed(), false, "an uploader cleared since takes no number");
+});
+
+test("a compression that outlives clear takes no place in maxQueue", async () => {
+  const h = held(1);
+  h.enqueue(1); // compressing
+  h.up.clear();
+  h.enqueue(2);
+  await h.releaseAll();
+  assert.deepEqual(h.sent, [2]);
 });

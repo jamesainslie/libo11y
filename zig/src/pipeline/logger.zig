@@ -28,10 +28,13 @@ pub const Logger = struct {
 
     /// Emits a record. The trace id, span id and trace flags come from the
     /// span context in `ctx` and from nowhere else: a record has no fields
-    /// for them, so a caller cannot set them (SPEC section 4). An unset
-    /// observed timestamp becomes now. The record is
-    /// copied under the provider's limits, the policy runs over its
-    /// attributes, and every processor sees it in order. Never fails:
+    /// for them, so a caller cannot set them (SPEC section 4). Unset
+    /// spec-required fields receive defaults: `observed_timestamp` becomes
+    /// now, `timestamp` falls back to `observed_timestamp`, `severity`
+    /// defaults to `.info`, `severity_text` defaults to `severity.text()`,
+    /// and an `.empty` body becomes `""`.
+    /// The record is copied under the provider's limits, the policy runs over
+    /// its attributes, and every processor sees it in order. Never fails:
     /// without processors, after shutdown, or when memory runs out, the
     /// record is dropped.
     pub fn emit(logger: *const Logger, ctx: Context, record: log_record.Record) void {
@@ -42,6 +45,10 @@ pub const Logger = struct {
 
         var r = record;
         if (r.observed_timestamp == 0) r.observed_timestamp = span_mod.nowUnixNano(provider.io);
+        if (r.timestamp == 0) r.timestamp = r.observed_timestamp;
+        if (r.severity == .unspecified) r.severity = .info;
+        if (r.severity_text.len == 0) r.severity_text = r.severity.text();
+        if (r.body == .empty) r.body = .{ .string = "" };
 
         const data = LogData.create(provider.gpa, r, &provider.resource, &logger.scope, provider.limits) orelse return;
         defer data.release();

@@ -542,9 +542,10 @@ def allowed_alias_ratio(decodes: int) -> float:
 
 
 def is_merge_key(node: YamlNode) -> bool:
-    return (
-        isinstance(node, ScalarNode)
-        and node.style is None
-        and node.value == "<<"
-        and short_tag(node.tag) in _MERGE_TAGS
-    )
+    """Match yaml.v3's isMerge: unquoted ``<<`` or explicit ``!!merge`` tag on ``<<``."""
+    if not isinstance(node, ScalarNode) or node.value != "<<":
+        return False
+    tag = short_tag(node.tag)
+    if tag == "!!merge":
+        return True
+    return node.style is None and tag in _MERGE_TAGS

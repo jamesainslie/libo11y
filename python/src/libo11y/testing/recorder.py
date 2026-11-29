@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Final, cast
 
+from opentelemetry import context as context_api
 from opentelemetry import trace
+from opentelemetry.context import Context
 from opentelemetry.sdk.metrics import Exemplar, TraceBasedExemplarFilter
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricsData
 from opentelemetry.sdk.trace import ReadableSpan
@@ -92,11 +94,6 @@ class _Emission:
     active_span_id: int
 
 
-def _ids_of_current_span() -> tuple[int, int]:
-    sc = trace.get_current_span().get_span_context()
-    return (sc.trace_id, sc.span_id) if sc.is_valid else (0, 0)
-
-
 def _carried_id(record: logging.LogRecord, key: str) -> str | None:
     value = record.__dict__.get(key)
     return value if isinstance(value, str) and value else None
@@ -151,14 +148,17 @@ class _EmissionProcessor(LogRecordProcessor):
         self._emissions: list[_Emission] = []
 
     def on_emit(self, log_record: ReadWriteLogRecord) -> None:
-        active_trace_id, active_span_id = _ids_of_current_span()
         lr = log_record.log_record
+        rec_ctx = cast(Context | None, lr.context)
+        ctx = rec_ctx if rec_ctx is not None else context_api.get_current()
+        sc = trace.get_current_span(ctx).get_span_context()
+        expected_trace_id, expected_span_id = (sc.trace_id, sc.span_id) if sc.is_valid else (0, 0)
         entry = _Emission(
             body=str(lr.body),
             trace_id=lr.trace_id or 0,
             span_id=lr.span_id or 0,
-            active_trace_id=active_trace_id,
-            active_span_id=active_span_id,
+            active_trace_id=expected_trace_id,
+            active_span_id=expected_span_id,
         )
         with self._lock:
             self._emissions.append(entry)

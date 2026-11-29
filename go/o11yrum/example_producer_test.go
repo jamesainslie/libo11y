@@ -6,7 +6,7 @@ import (
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 // The producer is registered with a metric reader before the handler

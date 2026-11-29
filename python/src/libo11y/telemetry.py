@@ -39,6 +39,7 @@ from libo11y._internal.metrics_bridge import (
 from libo11y._internal.policy import SensitivityPolicy, ViolationRecorder, load_app_registries
 from libo11y._internal.propagators import (
     build_propagator,
+    ensure_global_propagator_loaded,
     set_global_propagator,
     swap_global_propagator,
 )
@@ -46,7 +47,15 @@ from libo11y._internal.resource import build_resource
 from libo11y._internal.runtime_metrics import register_runtime_metrics
 from libo11y._internal.trace_bridge import GlobalTracerProvider, build_tracer_provider
 from libo11y.errors import AlreadySetup, CanaryRejected, InvalidOption, O11yError
-from libo11y.options import ConsoleFormat, Options, level_name, parse_log_level, validate_options
+from libo11y.options import (
+    ConsoleFormat,
+    Options,
+    level_name,
+    normalize_console_format,
+    normalize_pii_mode,
+    parse_log_level,
+    validate_options,
+)
 from libo11y.spec import (
     ATTR_RULE,
     ATTR_SIGNAL,
@@ -60,6 +69,7 @@ from libo11y.spec import (
 _GLOBAL_LOCK = threading.Lock()
 _global_telemetry: Telemetry | None = None
 _global_setup_in_progress = False
+_active_global_component_ids: set[int] = set()
 _GLOBAL_TRACES = GlobalTracerProvider()
 _GLOBAL_METERS = GlobalMeterProvider()
 _GLOBAL_LOGS = GlobalLoggerProvider()
@@ -173,16 +183,33 @@ def _stop_all(steps: tuple[_SignalStep, ...], timeout_millis: int) -> None:
         raise ExceptionGroup("o11y: stopping telemetry components", errors)
 
 
-def _injected_components(opts: Options) -> dict[str, tuple[_SignalStep, ...]]:
+def _option_component_ids(opts: Options) -> frozenset[int]:
+    ids: set[int] = set()
+    for component in (
+        opts.span_processor,
+        opts.span_exporter,
+        opts.metric_reader,
+        opts.log_exporter,
+    ):
+        if component is not None:
+            ids.add(id(component))
+    return frozenset(ids)
+
+
+def _injected_components(
+    opts: Options,
+    *,
+    skip_ids: frozenset[int] = frozenset(),
+) -> dict[str, tuple[_SignalStep, ...]]:
     traces: list[_SignalStep] = []
-    if opts.span_processor is not None:
+    if opts.span_processor is not None and id(opts.span_processor) not in skip_ids:
         stop_processor = opts.span_processor.shutdown
         traces.append(lambda _: stop_processor())
-    if opts.span_exporter is not None:
+    if opts.span_exporter is not None and id(opts.span_exporter) not in skip_ids:
         traces.append(partial(shutdown_exporter, opts.span_exporter.shutdown))
     reader = opts.metric_reader
     metrics: tuple[_SignalStep, ...] = ()
-    if reader is not None:
+    if reader is not None and id(reader) not in skip_ids:
         # The upstream reader leaves its unused variadic keywords untyped.
         metrics = (lambda millis: reader.shutdown(millis),)  # pyright: ignore[reportUnknownMemberType]
     return {
@@ -190,7 +217,7 @@ def _injected_components(opts: Options) -> dict[str, tuple[_SignalStep, ...]]:
         "metrics": metrics,
         "logs": (
             (partial(shutdown_exporter, opts.log_exporter.shutdown),)
-            if opts.log_exporter is not None
+            if opts.log_exporter is not None and id(opts.log_exporter) not in skip_ids
             else ()
         ),
     }
@@ -245,7 +272,7 @@ def _build_effective_config(
 
     if not opts.console_enabled:
         console = "off"
-    elif opts.console_format is ConsoleFormat.TEXT:
+    elif normalize_console_format(opts.console_format) is ConsoleFormat.TEXT:
         console = "text"
     else:
         console = "json"
@@ -297,6 +324,7 @@ class Telemetry:
         failures: Mapping[str, ExportFailures],
         ownership: Mapping[str, tuple[_SignalStep, ...]],
         is_global: bool,
+        owned_component_ids: frozenset[int] = frozenset(),
     ) -> None:
         self._tracer_provider = tracer_provider
         self._meter_provider = meter_provider
@@ -308,6 +336,7 @@ class Telemetry:
         self._shutdown_timeout = shutdown_timeout
         self._failures = failures
         self._ownership = ownership
+        self._owned_component_ids = owned_component_ids
         self._is_global = is_global
         self._root_handler_attached = False
         self._prev_root_level: int | None = None
@@ -419,6 +448,9 @@ class Telemetry:
         if run_canary:
             self._emit_canary(cfg_attrs)
 
+        # Resolve opentelemetry.propagate before installing or binding any global
+        # provider so a loader failure leaves process globals untouched.
+        ensure_global_propagator_loaded()
         register_global_providers(_GLOBAL_TRACES, _GLOBAL_METERS, _GLOBAL_LOGS, install=True)
         _GLOBAL_METERS.bind(self.meter_provider)
         _GLOBAL_TRACES.bind(self.tracer_provider)
@@ -521,6 +553,7 @@ class Telemetry:
                 with _GLOBAL_LOCK:
                     if _global_telemetry is self:
                         _global_telemetry = None
+                        _active_global_component_ids.difference_update(self._owned_component_ids)
                     self._shutdown_report = report
                     self._shutdown_done.set()
         return report
@@ -583,9 +616,11 @@ def _assemble_telemetry(
         check_export_selection(env, configured)
 
     app_classes = load_app_registries(opts.app_registry)
+    pii_mode = normalize_pii_mode(opts.pii_mode)
+    console_format = normalize_console_format(opts.console_format)
     recorder = ViolationRecorder()
     policy = SensitivityPolicy(
-        pii_mode=opts.pii_mode,
+        pii_mode=pii_mode,
         pii_hash_key=opts.pii_hash_key,
         app_classes=app_classes,
         recorder=recorder,
@@ -617,9 +652,10 @@ def _assemble_telemetry(
     tracer_provider = traces.provider
     meter_provider = meters.provider
     logger_provider = logs.provider
+    raw_meter_provider = meter_provider._inner  # pyright: ignore[reportPrivateUsage]
 
     # Wire the violation counter onto the policy's ViolationRecorder.
-    violation_counter = meter_provider.sdk_provider.get_meter("libo11y").create_counter(
+    violation_counter = raw_meter_provider.get_meter("libo11y").create_counter(
         name=METRIC_SCHEMA_VIOLATIONS,
         unit="{violation}",
         description="Schema and sensitivity policy violations observed by libo11y.",
@@ -635,7 +671,7 @@ def _assemble_telemetry(
     recorder.attach(_record_violation)
 
     if opts.runtime_metrics and not disabled:
-        register_runtime_metrics(meter_provider.sdk_provider)
+        register_runtime_metrics(raw_meter_provider)
 
     level = parse_log_level(opts.log_level)
     handler = O11yLoggingHandler(
@@ -644,7 +680,7 @@ def _assemble_telemetry(
         logger_provider=logger_provider,
         console_enabled=opts.console_enabled,
         console_writer=opts.console_writer,
-        console_format=opts.console_format,
+        console_format=console_format,
         log_export=opts.log_export and not disabled,
         attr_replacer=opts.attr_replacer,
         extra_handlers=opts.extra_log_handlers,
@@ -677,6 +713,7 @@ def _assemble_telemetry(
         failures=failures,
         ownership=ownership,
         is_global=is_global,
+        owned_component_ids=_option_component_ids(opts) if is_global else frozenset(),
     )
     return tel, cfg_attrs
 
@@ -715,17 +752,28 @@ def setup(options: Options | None = None, **kwargs: Any) -> Telemetry:
     Raises AlreadySetup if a global Telemetry handle is already active or being set up.
     """
     global _global_telemetry, _global_setup_in_progress
+    try:
+        opts = _merge_options(options, kwargs)
+    except O11yError:
+        raise
+    except Exception as exc:
+        raise O11yError(f"o11y: setting up telemetry: {exc}") from exc
+
+    claimed_ids = _option_component_ids(opts)
+    protected_ids: frozenset[int] = frozenset()
     with _GLOBAL_LOCK:
         already_setup = _global_telemetry is not None or _global_setup_in_progress
-        if not already_setup:
+        if already_setup:
+            protected_ids = frozenset(_active_global_component_ids)
+        else:
             _global_setup_in_progress = True
+            _active_global_component_ids.update(claimed_ids)
 
     tel: Telemetry | None = None
     succeeded = False
     try:
-        opts = _merge_options(options, kwargs)
         if already_setup:
-            _discard(_injected_components(opts))
+            _discard(_injected_components(opts, skip_ids=protected_ids))
             raise AlreadySetup()
         try:
             register_global_providers(_GLOBAL_TRACES, _GLOBAL_METERS, _GLOBAL_LOGS, install=False)
@@ -750,4 +798,6 @@ def setup(options: Options | None = None, **kwargs: Any) -> Telemetry:
         finally:
             if not already_setup:
                 with _GLOBAL_LOCK:
+                    if not succeeded:
+                        _active_global_component_ids.difference_update(claimed_ids)
                     _global_setup_in_progress = False

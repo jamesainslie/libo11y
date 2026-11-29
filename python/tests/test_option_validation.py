@@ -165,3 +165,55 @@ def test_histogram_buckets_option_is_a_mapping_of_boundaries() -> None:
         localns={"LogRecordExporter": logs_bridge.LogRecordExporter},
     )
     assert hints["histogram_buckets"] == Mapping[str, Sequence[float]]
+
+
+def test_pii_hash_key_option_type_hint_accepts_bytes_and_bytearray() -> None:
+    hints = get_type_hints(
+        libo11y.Options,
+        localns={"LogRecordExporter": logs_bridge.LogRecordExporter},
+    )
+    assert hints["pii_hash_key"] == bytes | bytearray | None
+
+
+def test_pii_mode_and_console_format_validate_and_normalize_strings() -> None:
+    import io
+
+    # Passing pii_mode="hash" as a string without a key must raise PIIHashKey.
+    with pytest.raises(libo11y.PIIHashKey):
+        _init(pii_mode="hash")
+
+    # Passing pii_mode="hash" with a key and console_format="text" must honor both.
+    buf = io.StringIO()
+    with _init(
+        pii_mode="hash",
+        pii_hash_key=b"k" * 32,
+        console_enabled=True,
+        console_format="text",
+        console_writer=buf,
+    ) as tel:
+        assert "o11y.config.console=text" in tel.effective_config()
+        tel.event("test.ev", {"host.ip": "192.0.2.10"})
+    line = buf.getvalue()
+    assert "level=INFO" in line
+    assert "192.0.2.10" not in line
+    assert "host.ip=" in line
+
+    # Passing pii_mode="allow" as a string must keep PII in the clear.
+    buf2 = io.StringIO()
+    with _init(
+        pii_mode="allow",
+        console_enabled=True,
+        console_format="json",
+        console_writer=buf2,
+    ) as tel:
+        tel.event("test.ev", {"host.ip": "192.0.2.10"})
+    assert "192.0.2.10" in buf2.getvalue()
+
+    # Unknown string values or non-strings must raise InvalidOption.
+    for bad_pii in ("keep", "DROP", 123, None):
+        with pytest.raises(libo11y.InvalidOption, match="pii_mode"):
+            _init(pii_mode=bad_pii)
+
+    for bad_fmt in ("logfmt", "JSON", 123, None):
+        with pytest.raises(libo11y.InvalidOption, match="console_format"):
+            _init(console_format=bad_fmt)

@@ -10,7 +10,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 // metricByName finds one metric in rm.

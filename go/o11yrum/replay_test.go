@@ -17,7 +17,7 @@ import (
 
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 const replaySession = "0b7e5c1e-6f2a-4c55-9b1e-1f2d3c4b5a69"

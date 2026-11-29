@@ -12,7 +12,7 @@ import (
 
 // scopeName is the instrumentation scope of the gateway's own telemetry
 // and of the metrics it derives.
-const scopeName = "github.com/jamesainslie/libo11y/go/o11yrum"
+const scopeName = "github.com/libo11y/libo11y/go/o11yrum"
 
 // Self-telemetry attribute keys. Only the specification may mint o11y.*
 // names, so the gateway's own use o11yrum.*.

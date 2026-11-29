@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
@@ -43,7 +44,13 @@ class Record:
             self._attrs[key] = base + delta
 
     def max(self, key: str, value: float) -> None:
-        """Record the larger of the existing float value and value for key."""
+        """Record the larger of the existing float value and value for key.
+
+        NaN values are ignored, matching Go's Record.Max. A key holding a value
+        of another kind is replaced by float(value).
+        """
+        if math.isnan(value):
+            return
         with self._lock:
             cur = self._attrs.get(key)
             if isinstance(cur, (int, float)) and not isinstance(cur, bool) and cur >= value:

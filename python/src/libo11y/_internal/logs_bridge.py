@@ -7,10 +7,11 @@ runtime lives behind this module so SDK 1.45.* changes are contained in one plac
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from opentelemetry import _logs as logs_api
 from opentelemetry import context as context_api
@@ -28,6 +29,7 @@ from opentelemetry.sdk._logs import (
     ReadableLogRecord,
     ReadWriteLogRecord,
 )
+from opentelemetry.sdk._logs._internal import std_to_otel  # pyright: ignore[reportPrivateUsage]
 from opentelemetry.sdk._logs.export import (
     BatchLogRecordProcessor,
     ConsoleLogRecordExporter,
@@ -53,7 +55,7 @@ from libo11y._internal.exporters import (
 )
 from libo11y._internal.policy import SensitivityPolicy
 from libo11y.errors import ForeignProvider, O11yError
-from libo11y.options import Options
+from libo11y.options import Options, level_name
 
 __all__ = [
     "GlobalLoggerProvider",
@@ -80,26 +82,26 @@ _CLASSIFIED_RECORD: ContextVar[LogRecord | None] = ContextVar(
 _RESERVED_CORRELATION_KEYS: frozenset[str] = frozenset({"trace_id", "span_id"})
 span_contextmanager = _agnosticcontextmanager
 
-_SEVERITY_MAP: dict[int, tuple[SeverityNumber, str]] = {
-    logging.DEBUG: (SeverityNumber.DEBUG, "DEBUG"),
-    logging.INFO: (SeverityNumber.INFO, "INFO"),
-    logging.WARNING: (SeverityNumber.WARN, "WARN"),
-    logging.ERROR: (SeverityNumber.ERROR, "ERROR"),
-    logging.CRITICAL: (SeverityNumber.FATAL, "FATAL"),
-}
-
 
 def severity_for_level(levelno: int) -> tuple[SeverityNumber, str]:
-    """Map Python logging level number to OpenTelemetry SeverityNumber and text."""
-    if levelno >= logging.CRITICAL:
-        return _SEVERITY_MAP[logging.CRITICAL]
-    if levelno >= logging.ERROR:
-        return _SEVERITY_MAP[logging.ERROR]
-    if levelno >= logging.WARNING:
-        return _SEVERITY_MAP[logging.WARNING]
-    if levelno >= logging.INFO:
-        return _SEVERITY_MAP[logging.INFO]
-    return _SEVERITY_MAP[logging.DEBUG]
+    """Map Python logging level number to OpenTelemetry SeverityNumber and text.
+
+    Uses OpenTelemetry Python's ``std_to_otel`` mapping for intermediate levels
+    at or above DEBUG (10) and TRACE..TRACE4 below DEBUG so every emitted
+    record carries a specified severity number, while ``SeverityText`` matches
+    ``level_name(levelno)`` across console output and ``o11y.config.level``.
+    """
+    if levelno >= logging.DEBUG:
+        sev_num = std_to_otel(levelno)
+    elif levelno >= 7:
+        sev_num = SeverityNumber.TRACE4
+    elif levelno >= 4:
+        sev_num = SeverityNumber.TRACE3
+    elif levelno >= 2:
+        sev_num = SeverityNumber.TRACE2
+    else:
+        sev_num = SeverityNumber.TRACE
+    return sev_num, level_name(levelno)
 
 
 class PolicyLogRecordProcessor(LogRecordProcessor):
@@ -119,11 +121,21 @@ class PolicyLogRecordProcessor(LogRecordProcessor):
         rec = log_record.log_record
         already = _CLASSIFIED_RECORD.get() is rec
         if not already:
-            ctx = rec.context or context_api.get_current()
+            rec_ctx = cast(Context | None, rec.context)
+            ctx = rec_ctx if rec_ctx is not None else context_api.get_current()
             sc = trace.get_current_span(ctx).get_span_context()
             rec.trace_id = sc.trace_id
             rec.span_id = sc.span_id
             rec.trace_flags = sc.trace_flags
+
+            if not rec.observed_timestamp:
+                rec.observed_timestamp = time.time_ns()
+            if not rec.timestamp:
+                rec.timestamp = rec.observed_timestamp
+            if rec.severity_number is None or rec.severity_number is SeverityNumber.UNSPECIFIED:
+                rec.severity_number = SeverityNumber.INFO
+            if not rec.severity_text:
+                rec.severity_text = rec.severity_number.name
 
             orig_attrs = rec.attributes
             if orig_attrs:
@@ -233,6 +245,76 @@ class LogPipeline:
     failures: ExportFailures
 
 
+class _ContextPreservingLogger(logs_api.Logger):
+    """Wraps an SDK Logger so explicit empty Context() does not inherit the ambient span."""
+
+    def __init__(self, inner: logs_api.Logger) -> None:
+        super().__init__(
+            inner._name,  # pyright: ignore[reportPrivateUsage]
+            inner._version,  # pyright: ignore[reportPrivateUsage]
+            inner._schema_url,  # pyright: ignore[reportPrivateUsage]
+            inner._attributes,  # pyright: ignore[reportPrivateUsage]
+        )
+        self._inner = inner
+
+    def emit(
+        self,
+        record: LogRecord | None = None,
+        *,
+        timestamp: int | None = None,
+        observed_timestamp: int | None = None,
+        context: Context | None = None,
+        severity_number: SeverityNumber | None = None,
+        severity_text: str | None = None,
+        body: AnyValue | None = None,
+        attributes: Attributes = None,
+        event_name: str | None = None,
+        exception: BaseException | None = None,
+    ) -> None:
+        if record is not None:
+            self._inner.emit(record)
+            return
+        if context is not None and not context:
+            # Upstream LogRecord.__init__ checks `if not context: context = get_current()`.
+            # Bind INVALID_SPAN so the context is truthy while resolving to no active span.
+            context = trace.set_span_in_context(trace.INVALID_SPAN, context)
+        self._inner.emit(
+            timestamp=timestamp,
+            observed_timestamp=observed_timestamp,
+            context=context,
+            severity_number=severity_number,
+            severity_text=severity_text,
+            body=body,
+            attributes=attributes,
+            event_name=event_name,
+            exception=exception,
+        )
+
+    def enabled(
+        self,
+        *,
+        context: Context | None = None,
+        severity_number: SeverityNumber | None = None,
+        event_name: str | None = None,
+    ) -> bool:
+        return self._inner.enabled(
+            context=context, severity_number=severity_number, event_name=event_name
+        )
+
+
+class _LibO11yLoggerProvider(LoggerProvider):
+    """LoggerProvider preserving explicit empty Context() on Logger.emit()."""
+
+    def get_logger(
+        self,
+        name: str,
+        version: str | None = None,
+        schema_url: str | None = None,
+        attributes: Attributes | None = None,
+    ) -> logs_api.Logger:
+        return _ContextPreservingLogger(super().get_logger(name, version, schema_url, attributes))
+
+
 def build_logger_provider(
     opts: Options,
     env: EnvView,
@@ -246,7 +328,7 @@ def build_logger_provider(
     has no processor, so an injected exporter receives nothing.
     """
     failures = ExportFailures("logs")
-    provider = LoggerProvider(
+    provider = _LibO11yLoggerProvider(
         resource=resource,
         shutdown_on_exit=False,
         log_record_limits=_build_log_limits(env),

@@ -9,7 +9,7 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/rumspec"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/rumspec"
 )
 
 // attrPolicy re-applies the specification's attribute rules to client

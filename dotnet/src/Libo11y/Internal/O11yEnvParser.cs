@@ -1,6 +1,8 @@
 using System.Collections;
+using System.Diagnostics;
 using System.Globalization;
 using OpenTelemetry.Exporter;
+using OpenTelemetry.Metrics;
 
 namespace Libo11y.Internal;
 
@@ -157,6 +159,24 @@ internal static class O11yEnvParser
             return val;
         }
         return defaultValue;
+    }
+
+    public static MetricReaderTemporalityPreference ParseMetricTemporality(IReadOnlyDictionary<string, string> env)
+    {
+        const string variable = "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE";
+        switch (NonBlankSetting(env, variable)?.ToLowerInvariant())
+        {
+            case "delta":
+                return MetricReaderTemporalityPreference.Delta;
+            case "lowmemory":
+                return MetricReaderTemporalityPreference.LowMemory;
+            case "cumulative":
+            case null:
+                return MetricReaderTemporalityPreference.Cumulative;
+            default:
+                Trace.TraceWarning($"o11y: ignoring invalid {variable}");
+                return MetricReaderTemporalityPreference.Cumulative;
+        }
     }
 
     public static ExemplarFilterMode ParseExemplarFilter(ExemplarFilterMode? opt, IReadOnlyDictionary<string, string> env)

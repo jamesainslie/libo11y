@@ -31,8 +31,13 @@ export interface SummaryOptions {
   readonly now: () => number;
   /** Whether the page is visible now. */
   readonly visible: () => boolean;
-  /** Optional attributes added to every summary: o11y.rum.connection.effective, o11y.rum.config.version. */
+  /** Optional attributes added to every summary, read as it is emitted: o11y.rum.connection.effective. */
   readonly context?: () => Readonly<Record<string, string | number>>;
+  /**
+   * Optional attributes read once, when a view opens, and added to every summary of that view, late
+   * vitals included: o11y.rum.config.version of the session the view opened in.
+   */
+  readonly origin?: () => Readonly<Record<string, string | number>>;
 }
 
 interface Tracked {
@@ -46,6 +51,7 @@ interface Tracked {
   resumedAt: number | undefined;
   open: boolean;
   pinned: boolean;
+  readonly origin: Readonly<Record<string, string | number>> | undefined;
 }
 
 export function createSummaryAccumulator(opts: SummaryOptions): SummaryAccumulator {
@@ -64,7 +70,8 @@ export function createSummaryAccumulator(opts: SummaryOptions): SummaryAccumulat
     accrue(t);
     if (!pending(t)) return;
     const attrs: Record<string, string | number> = {
-      ...(opts.context?.() ?? {}),
+      ...opts.context?.(),
+      ...t.origin,
       [ATTR_RUM_PLATFORM]: opts.platform,
       [ATTR_RUM_VIEW_ID]: t.view.id,
       [ATTR_RUM_VIEW_NAME]: t.view.name,
@@ -101,6 +108,7 @@ export function createSummaryAccumulator(opts: SummaryOptions): SummaryAccumulat
         resumedAt: opts.visible() ? opts.now() : undefined,
         open: true,
         pinned: false,
+        origin: opts.origin?.(),
       };
       tracked.set(view.id, t);
       current = t;

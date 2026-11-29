@@ -133,12 +133,16 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     state ??= readStorage();
     return state;
   };
+  /** Saves s as the state, with the documents other tabs pinned since added before its own. */
   const save = (s: State): void => {
+    let pinned = readStorage().pinned;
+    for (const d of s.pinned) pinned = pinning(pinned, d);
+    state = { ...s, pinned };
     const cache: Cache = {
       ...(s.etag === undefined ? {} : { etag: s.etag }),
       ...(s.doc === undefined ? {} : { body: wire(s.doc) }),
       ...(s.prior === undefined ? {} : { prior: wire(s.prior) }),
-      ...(s.pinned.length === 0 ? {} : { pinned: s.pinned.map(wire) }),
+      ...(pinned.length === 0 ? {} : { pinned: pinned.map(wire) }),
     };
     try {
       o.storage?.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cache));
@@ -187,8 +191,7 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     const cur = load();
     if (got.status === 404) {
       if (cur.doc === undefined) return false;
-      state = { etag: undefined, doc: undefined, prior: cur.doc, pinned: cur.pinned };
-      save(state);
+      save({ etag: undefined, doc: undefined, prior: cur.doc, pinned: cur.pinned });
       return true;
     }
     if (got.status !== 200) return false;
@@ -196,8 +199,7 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     if (doc === undefined) return false;
     const etag = got.etag ?? `"${doc.version}"`;
     const changed = doc.version !== cur.doc?.version;
-    state = changed ? { etag, doc, prior: cur.doc ?? cur.prior, pinned: cur.pinned } : { ...cur, etag };
-    save(state);
+    save(changed ? { etag, doc, prior: cur.doc ?? cur.prior, pinned: cur.pinned } : { ...cur, etag });
     return changed;
   };
 
@@ -218,23 +220,15 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     current: () => load().doc,
     find(version) {
       if (version === undefined) return undefined;
-      const live = load();
-      const here = known(live, version);
-      if (here !== undefined) return here;
       // Another tab may have cached the document a session it started runs under. What storage
-      // holds replaces the state in memory only when it has that document, and never drops the
-      // live document for none (storage that is missing, or a write that failed).
-      const stored = readStorage();
-      const there = known(stored, version);
-      if (there === undefined) return undefined;
-      state = stored.doc === undefined ? { ...live, pinned: stored.pinned } : stored;
-      return there;
+      // holds is only read: the live document and its ETag change by a fetch alone, which reports
+      // the change to onChange.
+      return known(load(), version) ?? known(readStorage(), version);
     },
     pin(doc) {
       const s = load();
       if (s.pinned[s.pinned.length - 1] === doc) return;
-      state = { ...s, pinned: pinning(s.pinned, doc) };
-      save(state);
+      save({ ...s, pinned: pinning(s.pinned, doc) });
     },
     refresh,
     start(onChange) {

@@ -12,8 +12,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/aggregate"
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/rumspec"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/aggregate"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/rumspec"
 )
 
 // flatten renders produced metrics as name{k=v,...} keys with sorted

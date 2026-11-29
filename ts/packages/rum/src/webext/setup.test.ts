@@ -604,3 +604,130 @@ test("a context that starts denied has removed what an earlier context stored on
   assert.equal(ext.sessionStored.has(SESSION_STORAGE_KEY), false);
   assert.equal(ext.stored.has(CONFIG_STORAGE_KEY), false);
 });
+
+/** The values of the sum points named name in OTLP JSON metric bodies. */
+function sums(bodies: readonly string[], name: string): number[] {
+  return bodies.flatMap((b) => {
+    const body = JSON.parse(b) as {
+      resourceMetrics: {
+        scopeMetrics: {
+          metrics: { name: string; sum?: { dataPoints: { asInt?: string; asDouble?: number }[] } }[];
+        }[];
+      }[];
+    };
+    return body.resourceMetrics.flatMap((rm) =>
+      rm.scopeMetrics.flatMap((sm) =>
+        sm.metrics
+          .filter((m) => m.name === name)
+          .flatMap((m) => (m.sum?.dataPoints ?? []).map((p) => Number(p.asInt ?? p.asDouble))),
+      ),
+    );
+  });
+}
+
+/** Captures what ConsoleMetricExporter prints for the counter named name, until restore. */
+function consoleCounter(name: string): { values: () => number[]; restore: () => void } {
+  const printed: unknown[] = [];
+  const originalDir = console.dir;
+  console.dir = (entry?: unknown) => void printed.push(entry);
+  return {
+    values: () =>
+      printed.flatMap((entry) => {
+        const m = entry as { descriptor?: { name?: string }; dataPoints?: { value: number }[] };
+        return m?.descriptor?.name === name ? (m.dataPoints ?? []).map((p) => p.value) : [];
+      }),
+    restore: () => {
+      console.dir = originalDir;
+    },
+  };
+}
+
+for (const route of ["otlp", "console"] as const) {
+  test(`an extension context's ${route} metrics export nothing recorded before a revoke`, async () => {
+    const ext = createFakeExtension(EXT_ID);
+    ext.stored.set(CONSENT_STORAGE_KEY, "granted");
+    const received = fakeWorker(ext);
+    const printed = consoleCounter("ext.counter");
+    let t: RumExtensionTelemetry | undefined;
+    try {
+      t = await setupRumExtensionWith(
+        {
+          ...OPTS,
+          context: "page",
+          ...(route === "console" ? { env: { OTEL_METRICS_EXPORTER: "console" } } : {}),
+        },
+        rig(ext, "page").deps,
+      );
+      const counter = t.meterProvider.getMeter("m").createCounter("ext.counter");
+      counter.add(9);
+      // Granted again before the revoke resolves: the revoke's flush still finds the gate closed.
+      const revoked = t.consent.revoke();
+      t.consent.grant();
+      await revoked;
+      await t.forceFlush();
+      await ext.settle();
+      const exported = (): number[] =>
+        route === "console"
+          ? printed.values()
+          : sums(
+              received.filter((m) => m.signal === "metrics").map((m) => m.body),
+              "ext.counter",
+            );
+      assert.deepEqual(exported(), [], "nothing recorded before the revoke is exported");
+      counter.add(1);
+      await t.forceFlush();
+      await ext.settle();
+      assert.deepEqual(exported(), [1]);
+    } finally {
+      await t?.shutdown();
+      printed.restore();
+    }
+  });
+
+  test(`setupRumWorker's ${route} metrics export nothing recorded before a revoke`, async () => {
+    const ext = createFakeExtension(EXT_ID);
+    const worker = ext.context({ url: `${BASE_URL}worker.js` });
+    const sent: string[] = [];
+    const printed = consoleCounter("worker.counter");
+    const t = await setupRumWorkerWith(
+      {
+        ...OPTS,
+        endpoint: "https://app.test/_o11y",
+        consent: { initial: "granted" },
+        ...(route === "console" ? { env: { OTEL_METRICS_EXPORTER: "console" } } : {}),
+      },
+      {
+        worker: {
+          ...defaultWorkerDeps(),
+          chrome: worker.chrome,
+          openQueue: async (o) => createMemoryQueue(o),
+          createHttpTransport: () => ({
+            send: async (b) => {
+              if (b.signal === "metrics") sent.push(b.body);
+              return { kind: "ok" };
+            },
+          }),
+        },
+        fetch: (async () => new Response(null, { status: 200 })) as unknown as typeof fetch,
+      },
+    );
+    try {
+      const exported = (): number[] =>
+        route === "console" ? printed.values() : sums(sent, "worker.counter");
+      const counter = t.meterProvider.getMeter("m").createCounter("worker.counter");
+      counter.add(9);
+      // Granted again before the revoke resolves: the revoke's flush still finds the gate closed.
+      const revoked = t.consent.revoke();
+      t.consent.grant();
+      await revoked;
+      await t.forceFlush();
+      assert.deepEqual(exported(), [], "nothing recorded before the revoke is exported");
+      counter.add(1);
+      await t.forceFlush();
+      assert.deepEqual(exported(), [1]);
+    } finally {
+      await t.shutdown();
+      printed.restore();
+    }
+  });
+}

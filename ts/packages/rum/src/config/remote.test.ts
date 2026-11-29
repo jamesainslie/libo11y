@@ -250,7 +250,61 @@ test("find reads a document another tab cached since this one loaded", async () 
   const b = client(scripted(new Response(body("v2"), { status: 200 })).f, storage).c;
   await b.refresh();
   assert.equal(a.find("v2")?.version, "v2");
-  assert.equal(a.current()?.version, "v2");
+  assert.equal(a.current()?.version, "v1", "find never changes the live document");
+});
+
+test("find of a stored version leaves the live document, so the next poll still reports a kill switch", async () => {
+  const storage = createFakeStorage();
+  const { f, seen } = scripted(
+    new Response(body("v1", { enabled: true }), { status: 200, headers: { ETag: '"v1"' } }),
+    new Response(body("v2", { enabled: false }), { status: 200, headers: { ETag: '"v2"' } }),
+  );
+  const { c, t } = client(f, storage);
+  const changes: (boolean | undefined)[] = [];
+  const stop = c.start((d) => changes.push(d?.enabled));
+  await settle();
+  assert.deepEqual(changes, [true]);
+  // Another tab cached a newer document that switches RUM off, and pinned an older one.
+  storage.setItem(
+    CONFIG_STORAGE_KEY,
+    JSON.stringify({
+      etag: '"v2"',
+      body: { version: "v2", config: { enabled: false } },
+      pinned: [{ version: "v0", config: {} }],
+    }),
+  );
+  assert.equal(c.find("v0")?.version, "v0");
+  assert.equal(c.current()?.version, "v1");
+  assert.equal(c.current()?.enabled, true);
+  t.advance(1000);
+  await settle();
+  stop();
+  assert.equal(new Headers(seen[1]?.init.headers).get("If-None-Match"), '"v1"', "the live ETag is kept");
+  assert.deepEqual(changes, [true, false], "the kill switch reaches onChange");
+});
+
+test("a tab's save keeps the documents other tabs pinned", async () => {
+  const storage = createFakeStorage();
+  const tabB = client(
+    scripted(
+      new Response(body("v1"), { status: 200 }),
+      new Response(body("v3"), { status: 200 }),
+      new Response(body("v4"), { status: 200 }),
+    ).f,
+    storage,
+  ).c;
+  await tabB.refresh();
+  const tabA = client(scripted(new Response(body("v2"), { status: 200 })).f, storage).c;
+  await tabA.refresh();
+  const v2 = tabA.find("v2");
+  assert.ok(v2);
+  tabA.pin?.(v2);
+  // tabB refreshes from the older state it holds in memory.
+  await tabB.refresh();
+  await tabB.refresh();
+  const fresh = client(scripted().f, storage).c;
+  assert.equal(fresh.current()?.version, "v4");
+  assert.equal(fresh.find("v2")?.version, "v2", "tabA's pin survived tabB's saves");
 });
 
 test("find of an absent version keeps the live document and its ETag when there is no cache storage", async () => {

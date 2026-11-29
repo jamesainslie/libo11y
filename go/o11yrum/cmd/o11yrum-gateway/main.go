@@ -51,10 +51,10 @@ import (
 	"syscall"
 	"time"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11yrum"
-	"github.com/jamesainslie/libo11y/go/o11yrum/s3store"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11yrum/s3store"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // version is set at build time with -ldflags "-X main.version=...". When

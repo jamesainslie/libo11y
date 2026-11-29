@@ -14,7 +14,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.version import __version__ as _otel_sdk_version
 
 from libo11y._internal.env import EnvView, parse_resource_attributes
-from libo11y._internal.identity import derive_instance_id, random_instance_id
+from libo11y._internal.identity import derive_instance_id, process_instance_id
 from libo11y._internal.policy import SensitivityPolicy, ViolationRecorder
 from libo11y.errors import InvalidEnvironment, InvalidOption, NoEnvironment, NoServiceName
 from libo11y.options import Options
@@ -259,7 +259,7 @@ def build_resource(
             pod_name=_text(attrs, ATTR_K8S_POD_NAME),
             namespace=_text(attrs, ATTR_K8S_NAMESPACE_NAME),
         )
-        attrs["service.instance.id"] = derived if derived is not None else random_instance_id()
+        attrs["service.instance.id"] = derived if derived is not None else process_instance_id()
 
     # Classify resource attributes once through the sensitivity policy.
     classified, _ = policy.classify_flat(Signal.RESOURCE, attrs)

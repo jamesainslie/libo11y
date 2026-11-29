@@ -72,7 +72,7 @@ flowchart LR
 
 ## Public API idiom
 
-- `libo11y.setup(options=None, **kwargs)` installs the globals and the `logging` route, then runs the startup canary. A second call raises `AlreadySetup`. `libo11y.init(...)` builds an SDK without globals or a canary. Both return a `Telemetry`.
+- `libo11y.setup(options=None, **kwargs)` builds the SDK, runs the startup canary before installing globals, and then installs the globals and the `logging` route. A second call raises `AlreadySetup`. `libo11y.init(...)` builds an SDK without globals or a canary. Both return a `Telemetry`.
 - `Telemetry` is a context manager. Leaving the `with` block shuts it down.
 - Errors derive from `O11yError`: `AlreadySetup`, `NoServiceName`, `NoEnvironment`, `InvalidEnvironment`, `PIIHashKey`, `InvalidAppRegistry`, `CanaryRejected`, `UnsupportedProtocol` and `ExporterError`. Each carries Go's message text.
 - `Options` is a frozen dataclass. `setup` and `init` also accept its fields as keyword arguments. A field set in code wins over the environment, and the environment wins over the default.
@@ -99,7 +99,7 @@ Spans come from the SDK `TracerProvider`. The samplers are always on, always off
 
 ### Export
 
-`OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER` accept `otlp`, `console` and `none`. Any other value, including `prometheus`, raises `UnsupportedProtocol`, as in TypeScript and Zig. OTLP over HTTP sends protobuf. The `OTEL_EXPORTER_OTLP_*` variables set endpoints, headers, timeouts, compression, a CA bundle and client certificates, both general and per signal. libo11y reads them and passes the values to the exporters.
+`OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER` accept `otlp`, `console` and `none`. Any other value, including `prometheus`, raises `ExporterError` with Go's message shape, while an unsupported `OTEL_EXPORTER_OTLP_*PROTOCOL` raises `UnsupportedProtocol`. OTLP over HTTP sends protobuf. The `OTEL_EXPORTER_OTLP_*` variables set endpoints, headers, timeouts, compression, a CA bundle and client certificates, both general and per signal. libo11y reads them and passes the values to the exporters.
 
 ### Shutdown
 
@@ -113,7 +113,7 @@ Python packages carry no VCS information. `service.version` comes from the `vers
 
 ### Runtime metrics
 
-The runtime metrics are on by default. They are the semantic-convention `cpython.gc.collections`, `cpython.gc.collected_objects` and `cpython.gc.uncollectable_objects`, plus `process.cpu.time`, `process.memory.usage`, `process.thread.count` and `process.unix.file_descriptor.count`. They come from `gc`, `resource`, `threading` and `/proc` on Linux, with no psutil. `runtime_metrics=False` turns them off.
+The runtime metrics are on by default. They are the semantic-convention `cpython.gc.collections`, `cpython.gc.collected_objects` and `cpython.gc.uncollectable_objects`, plus `process.cpu.time`, `process.memory.usage`, `process.thread.count` and `process.unix.file_descriptor.count`. They come from `gc`, `resource` (with `os.times()` fallback), and `/proc/self` on Linux, with no psutil; unsupported OS metrics are omitted. `runtime_metrics=False` turns them off.
 
 ### Sensitivity policy
 
@@ -125,7 +125,7 @@ One key-based policy per SDK reads the generated specification tables and any ap
 
 ### Application registry
 
-The `app_registry` option names a file. Setup validates it with the rules and messages of the Go validator and classifies its keys like specification keys on every signal. The validator composes the YAML into nodes with PyYAML and resolves tags with libo11y's own resolver, which follows yaml.v3 rather than YAML 1.1. It produces the parse-error kinds that `conformance/README.md` requires, with Go's `%q` quoting through the generated `goprint` ranges. The 92 cases in `conformance/appregistry/` gate it.
+The `app_registry` option names a file. Setup validates it with the rules and messages of the Go validator and classifies its keys like specification keys on every signal. The validator composes the YAML into nodes with PyYAML and resolves tags with libo11y's own resolver, which follows yaml.v3 rather than YAML 1.1. It produces the parse-error kinds that `conformance/README.md` requires, with Go's `%q` quoting through the generated `goprint` ranges. The 46 cases (92 files) in `conformance/appregistry/` gate it.
 
 ### Events and wide events
 
@@ -145,9 +145,9 @@ With `env=HERMETIC` (or an explicit `env=` mapping), libo11y passes every settin
 - **`wsgi`.** The same middleware for WSGI applications, with route templates from Flask's `url_rule` and Django's `resolver_match`.
 - **`httpx`.** Sync and async transports that wrap an inner transport. They inject context and record client spans and `http.client.request.duration`.
 - **`requests`.** An `HTTPAdapter` with the same behaviour, mounted on a `Session`. libo11y does not patch `requests` globally, so the OTLP exporter's own requests are never instrumented.
-- **`grpc`.** Server and client interceptors for grpcio, sync and `grpc.aio`, with the RPC semantic conventions and `rpc.server.duration` and `rpc.client.duration`.
-- **`connect`.** Server and client interceptors for the official Connect Python library, with the canonical line from `o11yconnect`. The P0 spike picks between `connectrpc` 0.13 and `connect-python` 0.9.
-- **`dbapi`.** A wrapper for DB-API 2 connections and cursors. It emits client spans only under a parent span, sanitized `db.query.text` for PostgreSQL and SQLite, `db.client.operation.duration` with exemplars, and pool metrics for psycopg_pool.
+- **`grpc`.** Server and client interceptors for grpcio, sync and `grpc.aio`, with the RPC semantic conventions and `rpc.server.call.duration` and `rpc.client.call.duration`.
+- **`connect`.** Server and client interceptors for `connectrpc`, with the canonical line from `o11yconnect` and per-step context isolation for sync server and client streaming RPCs.
+- **`dbapi`.** A wrapper for DB-API 2 connections and cursors. It emits client spans only under a parent span, sanitized `db.query.text` for PostgreSQL, SQLite, MySQL, and MariaDB, `db.client.operation.duration` with exemplars, and pool metrics for psycopg_pool.
 
 ## Testing
 

@@ -787,3 +787,29 @@ def test_operation_duration_carries_an_exemplar_of_the_client_span(
     assert sc is not None
     exemplars = rec.exemplars("db.client.operation.duration")
     assert any(ex.trace_id == sc.trace_id and ex.span_id == sc.span_id for ex in exemplars)
+
+
+def test_dbapi_wrappers_forward_attribute_writes_and_cursor_next(rec: Recorder) -> None:
+    raw = sqlite3.connect(":memory:")
+    conn = dbapi.wrap(raw, system="sqlite", telemetry=rec.telemetry)
+    try:
+        conn.execute("CREATE TABLE items (id INTEGER, name TEXT)")
+        conn.executemany("INSERT INTO items VALUES (?, ?)", [(1, "a"), (2, "b"), (3, "c")])
+
+        conn.row_factory = sqlite3.Row
+        assert conn.row_factory is sqlite3.Row
+        cur = conn.execute("SELECT id, name FROM items ORDER BY id")
+        first = next(cur)
+        assert isinstance(first, sqlite3.Row)
+        assert first["id"] == 1 and first["name"] == "a"
+
+        cur2 = conn.cursor()
+        cur2.arraysize = 2
+        assert cur2.arraysize == 2
+        cur2.execute("SELECT id, name FROM items ORDER BY id")
+        batch = cur2.fetchmany()
+        assert len(batch) == 2
+        assert [row["id"] for row in batch] == [1, 2]
+        assert next(cur2)["id"] == 3
+    finally:
+        conn.close()

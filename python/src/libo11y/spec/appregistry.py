@@ -230,74 +230,105 @@ class _Decoder:
 
         return self._decode(raw, _inner)
 
+    def _is_map_node(self, node: YamlNode) -> bool:
+        target = self._aliases[id(node)] if isinstance(node, AliasNode) else node
+        return isinstance(target, MappingNode)
+
+    def _collect_string_keys(self, parent: MappingNode, keys: set[str]) -> None:
+        for k, _ in parent.pairs:
+
+            def _key_str(n: YamlNode) -> str | None:
+                if not isinstance(n, ScalarNode):
+                    return None
+                v = self._scalar(n)
+                return v.text if (not v.is_null and v.is_string) else None
+
+            ks = self._decode(k, _key_str)
+            if ks is not None:
+                keys.add(ks)
+
     def decode_mapping(
         self,
         raw: YamlNode,
         on_key: Callable[[str, YamlNode], None],
         merged: set[str] | None = None,
     ) -> None:
-        def _inner(node: YamlNode) -> None:
-            if self._null_or_wrong_scalar(node):
-                return
-            if not isinstance(node, MappingNode):
-                self.wrong_type = True
-                return
-            if self._has_duplicates(node):
-                return
-            merge_node: YamlNode | None = None
-            has_merge = False
-            for k, v in node.pairs:
-                if is_merge_key(k):
-                    merge_node = v
-                    has_merge = True
+        # Process mapping and nested merge chains iteratively so deeply nested
+        # merges accepted by the scanner cannot overflow Python's call stack.
+        stack: list[tuple[bool, YamlNode | int, set[str] | None]] = [(True, raw, merged)]
+        open_aliases: list[int] = []
+        try:
+            while stack:
+                is_enter, payload, cur_merged = stack.pop()
+                if not is_enter:
+                    aid = int(payload)  # type: ignore[arg-type]
+                    self._alias_depth -= 1
+                    self._expanding.discard(aid)
+                    if open_aliases and open_aliases[-1] == aid:
+                        open_aliases.pop()
                     continue
-                name = self.decode_string(k)
-                if name is None:
+
+                cur_node = payload
+                assert not isinstance(cur_node, int)
+                self.count()
+                if isinstance(cur_node, AliasNode):
+                    aid = id(cur_node)
+                    if aid in self._expanding:
+                        raise YamlSyntaxError(f"anchor '{cur_node.anchor}' value contains itself")
+                    self._expanding.add(aid)
+                    self._alias_depth += 1
+                    open_aliases.append(aid)
+                    stack.append((False, aid, None))
+                    stack.append((True, self._aliases[aid], cur_merged))
                     continue
-                if merged is not None:
-                    if name in merged:
+
+                if self._null_or_wrong_scalar(cur_node):
+                    continue
+                if not isinstance(cur_node, MappingNode):
+                    self.wrong_type = True
+                    continue
+                if self._has_duplicates(cur_node):
+                    continue
+
+                merge_node: YamlNode | None = None
+                has_merge = False
+                for k, v in cur_node.pairs:
+                    if is_merge_key(k):
+                        merge_node = v
+                        has_merge = True
                         continue
-                    merged.add(name)
-                on_key(name, v)
-            if has_merge and merge_node is not None:
-                self._merge(node, merge_node, on_key, merged)
+                    name = self.decode_string(k)
+                    if name is None:
+                        continue
+                    if cur_merged is not None:
+                        if name in cur_merged:
+                            continue
+                        cur_merged.add(name)
+                    on_key(name, v)
 
-        self._decode(raw, _inner)
-
-    def _merge(
-        self,
-        parent: MappingNode,
-        source: YamlNode,
-        on_key: Callable[[str, YamlNode], None],
-        merged: set[str] | None,
-    ) -> None:
-        keys = set[str]() if merged is None else merged
-        if merged is None:
-            for k, _ in parent.pairs:
-
-                def _key_str(n: YamlNode) -> str | None:
-                    if not isinstance(n, ScalarNode):
-                        return None
-                    v = self._scalar(n)
-                    return v.text if (not v.is_null and v.is_string) else None
-
-                ks = self._decode(k, _key_str)
-                if ks is not None:
-                    keys.add(ks)
-
-        def _is_map(n: YamlNode) -> bool:
-            target = self._aliases[id(n)] if isinstance(n, AliasNode) else n
-            return isinstance(target, MappingNode)
-
-        if isinstance(source, SequenceNode):
-            for item in source.items:
-                if not _is_map(item):
-                    raise YamlSyntaxError("map merge requires map or sequence of maps as the value")
-                self.decode_mapping(item, on_key, keys)
-            return
-        if not _is_map(source):
-            raise YamlSyntaxError("map merge requires map or sequence of maps as the value")
-        self.decode_mapping(source, on_key, keys)
+                if has_merge and merge_node is not None:
+                    keys = set[str]() if cur_merged is None else cur_merged
+                    if cur_merged is None:
+                        self._collect_string_keys(cur_node, keys)
+                    if isinstance(merge_node, SequenceNode):
+                        for item in merge_node.items:
+                            if not self._is_map_node(item):
+                                raise YamlSyntaxError(
+                                    "map merge requires map or sequence of maps as the value"
+                                )
+                        for item in reversed(merge_node.items):
+                            stack.append((True, item, keys))
+                    else:
+                        if not self._is_map_node(merge_node):
+                            raise YamlSyntaxError(
+                                "map merge requires map or sequence of maps as the value"
+                            )
+                        stack.append((True, merge_node, keys))
+        finally:
+            while open_aliases:
+                aid = open_aliases.pop()
+                self._alias_depth -= 1
+                self._expanding.discard(aid)
 
     def decode_struct(
         self,

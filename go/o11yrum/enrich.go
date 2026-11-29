@@ -11,7 +11,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/uaparse"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/uaparse"
 )
 
 // clientInfo is what the gateway derives from the request itself. It never

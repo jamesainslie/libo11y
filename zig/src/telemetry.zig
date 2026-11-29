@@ -278,6 +278,8 @@ pub const Telemetry = struct {
     shutdown_report: ShutdownReport = .{},
     shutdown_tasks: [3]SignalTask = undefined,
     shutdown_tasks_started: bool = false,
+    dropped_task: DroppedTask = undefined,
+    dropped_task_started: bool = false,
 
     /// Shuts down the pipeline if not already shut down, then frees all owned
     /// memory.
@@ -334,6 +336,24 @@ pub const Telemetry = struct {
         fn errorOf(result: processor.ExportError!void) ?processor.ExportError {
             result catch |err| return err;
             return null;
+        }
+    };
+
+    /// Best-effort dropped-event emission after shutdown, run as its own task
+    /// so a blocking log sink cannot hold the initiating caller past its
+    /// deadline.
+    const DroppedTask = struct {
+        telemetry: *Telemetry,
+        report: ShutdownReport,
+        done: Io.Event = .unset,
+        future: ?Io.Future(void) = null,
+
+        fn run(task: *DroppedTask) void {
+            const t = task.telemetry;
+            if (task.report.logs) |err| t.emitDropped(.logs, err);
+            if (task.report.metrics) |err| t.emitDropped(.metrics, err);
+            if (task.report.traces) |err| t.emitDropped(.traces, err);
+            task.done.set(t.io);
         }
     };
 
@@ -404,24 +424,46 @@ pub const Telemetry = struct {
         self.shutdown_done.set(self.io);
 
         // Emit o11y.telemetry.dropped to surviving sinks (console + extra) for
-        // any signal that failed to shut down cleanly.
-        if (report.logs) |err| self.emitDropped(.logs, err);
-        if (report.metrics) |err| self.emitDropped(.metrics, err);
-        if (report.traces) |err| self.emitDropped(.traces, err);
+        // any signal that failed to shut down cleanly, waiting at most until
+        // the caller's deadline.
+        if (!report.ok()) {
+            self.dropped_task = .{ .telemetry = self, .report = report };
+            self.dropped_task_started = true;
+            if (self.io.concurrent(DroppedTask.run, .{&self.dropped_task})) |future| {
+                self.dropped_task.future = future;
+                if (self.dropped_task.done.waitTimeout(self.io, deadline_mod.timeout(deadline))) |_| {
+                    if (self.dropped_task.future) |*f| {
+                        f.await(self.io);
+                        self.dropped_task.future = null;
+                    }
+                } else |_| {
+                    // Best effort: deinit joins the task before freeing the SDK.
+                }
+            } else |_| {
+                DroppedTask.run(&self.dropped_task);
+            }
+        }
 
         return report;
     }
 
-    /// Waits for a signal shutdown that outlived its caller's deadline. It
-    /// asks the task to stop first. A part that ignores both its deadline
-    /// and cancellation holds `deinit` until it returns, because the SDK
-    /// cannot be freed under a task that still uses it.
+    /// Waits for a signal shutdown or dropped-event write that outlived its
+    /// caller's deadline. It asks the task to stop first. A part that ignores
+    /// both its deadline and cancellation holds `deinit` until it returns,
+    /// because the SDK cannot be freed under a task that still uses it.
     fn joinShutdownTasks(self: *Telemetry) void {
-        if (!self.shutdown_tasks_started) return;
-        for (&self.shutdown_tasks) |*task| {
-            if (task.future) |*future| {
+        if (self.shutdown_tasks_started) {
+            for (&self.shutdown_tasks) |*task| {
+                if (task.future) |*future| {
+                    future.cancel(self.io);
+                    task.future = null;
+                }
+            }
+        }
+        if (self.dropped_task_started) {
+            if (self.dropped_task.future) |*future| {
                 future.cancel(self.io);
-                task.future = null;
+                self.dropped_task.future = null;
             }
         }
     }
@@ -1726,33 +1768,36 @@ test "the first shutdown caller returns by its deadline when a part ignores it" 
     var console: TestConsole = .{ .gpa = testing.allocator };
     defer console.deinit();
 
-    const t = try init(testing.allocator, testing.io, .{
-        .service_name = "svc",
-        .environment = "test",
-        .metric_reader = reader.reader(),
-        .span_processor = stuck.spanProcessor(),
-        .log_export = false,
-        .console_writer = console.writer(),
-        .runtime_metrics = false,
-        .startup_summary = false,
-    });
-    // deinit waits for the stuck part, so it is released first.
-    defer t.deinit();
-    defer stuck.release.set(testing.io);
+    {
+        const t = try init(testing.allocator, testing.io, .{
+            .service_name = "svc",
+            .environment = "test",
+            .metric_reader = reader.reader(),
+            .span_processor = stuck.spanProcessor(),
+            .log_export = false,
+            .console_writer = console.writer(),
+            .runtime_metrics = false,
+            .startup_summary = false,
+        });
+        // deinit waits for the stuck part and dropped-event task, so stuck is released first.
+        defer t.deinit();
+        defer stuck.release.set(testing.io);
 
-    const started = Io.Clock.awake.now(testing.io);
-    const report = t.shutdown(.fromMilliseconds(100));
-    const waited = started.durationTo(Io.Clock.awake.now(testing.io));
-    try testing.expect(waited.toMilliseconds() < 5_000);
+        const started = Io.Clock.awake.now(testing.io);
+        const report = t.shutdown(.fromMilliseconds(100));
+        const waited = started.durationTo(Io.Clock.awake.now(testing.io));
+        try testing.expect(waited.toMilliseconds() < 5_000);
 
-    // The signal that did not finish is reported, not passed off as clean.
-    try testing.expectEqual(@as(?processor.ExportError, error.Timeout), report.traces);
-    try testing.expectEqual(@as(?processor.ExportError, null), report.metrics);
-    try testing.expectEqual(@as(?processor.ExportError, null), report.logs);
+        // The signal that did not finish is reported, not passed off as clean.
+        try testing.expectEqual(@as(?processor.ExportError, error.Timeout), report.traces);
+        try testing.expectEqual(@as(?processor.ExportError, null), report.metrics);
+        try testing.expectEqual(@as(?processor.ExportError, null), report.logs);
+
+        // Every later call returns that result.
+        try testing.expectEqual(report, t.shutdown(.fromMilliseconds(10)));
+    }
+    // After deinit joins the bounded dropped-event task, console has the event.
     try testing.expect(std.mem.indexOf(u8, console.buf.items, "\"event.name\":\"o11y.telemetry.dropped\"") != null);
-
-    // Every later call returns that result.
-    try testing.expectEqual(report, t.shutdown(.fromMilliseconds(10)));
 }
 
 test "concurrent shutdown races emits safely and shares the same ShutdownReport" {
@@ -2673,4 +2718,74 @@ test "OTLP/gRPC end-to-end exports traces, metrics, and logs respecting sensitiv
     try testing.expect(span_ip_hash != null);
     try testing.expect(log_ip_hash != null);
     try testing.expectEqualStrings(span_ip_hash.?, log_ip_hash.?);
+}
+
+test "shutdown returns by its deadline even when a dropped-event sink blocks" {
+    const FailingSpanExporter = struct {
+        fn exportSpans(_: *anyopaque, _: []const *const @import("pipeline/span.zig").SpanData, _: Deadline) processor.ExportError!void {
+            return;
+        }
+        fn shutdown(_: *anyopaque, _: Deadline) processor.ExportError!void {
+            return error.ExportFailed;
+        }
+        fn exporter(self: *@This()) processor.SpanExporter {
+            return .{ .ptr = self, .vtable = &.{ .exportSpans = exportSpans, .shutdown = shutdown } };
+        }
+    };
+    const BlockingSink = struct {
+        io: Io,
+        entered: Io.Event = .unset,
+        release: Io.Event = .unset,
+
+        fn enabled(_: *anyopaque, _: Context, _: log_pipeline_mod.Level) bool {
+            return true;
+        }
+        fn emit(ptr: *anyopaque, _: Context, rec: log_pipeline_mod.SinkRecord) log_pipeline_mod.LogSink.SinkError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            for (rec.attributes) |kv| {
+                if (std.mem.eql(u8, kv.key, spec.event_name_key) and
+                    kv.value == .string and
+                    std.mem.eql(u8, kv.value.string, spec.event.telemetry_dropped))
+                {
+                    self.entered.set(self.io);
+                    self.release.waitUncancelable(self.io);
+                    return;
+                }
+            }
+        }
+        fn sink(self: *@This()) log_pipeline_mod.LogSink {
+            return .{ .ptr = self, .vtable = &.{ .enabled = enabled, .emit = emit } };
+        }
+    };
+
+    var exp: FailingSpanExporter = .{};
+    var sp: processor.SimpleSpanProcessor = .init(testing.io, exp.exporter(), .{});
+    var bs: BlockingSink = .{ .io = testing.io };
+    const extra_sinks = [_]log_pipeline_mod.LogSink{bs.sink()};
+
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "drop-bound-svc",
+        .environment = "test",
+        .console_enabled = false,
+        .runtime_metrics = false,
+        .span_processor = sp.processor(),
+        .extra_log_sinks = &extra_sinks,
+    });
+    defer {
+        bs.release.set(testing.io);
+        t.deinit();
+    }
+
+    const start = Io.Clock.awake.now(testing.io);
+    const report = t.shutdown(.fromMilliseconds(40));
+    const elapsed_ms = @divTrunc(Io.Clock.awake.now(testing.io).nanoseconds - start.nanoseconds, std.time.ns_per_ms);
+
+    try testing.expectEqual(@as(?processor.ExportError, error.ExportFailed), report.traces);
+    // Must not hang waiting for the blocked sink past the shutdown deadline.
+    try testing.expect(elapsed_ms < 500);
+
+    // Ensure the sink actually received the dropped event before releasing it.
+    bs.entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+        return error.TestUnexpectedResult;
+    };
 }

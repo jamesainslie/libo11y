@@ -4,7 +4,7 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "4bbe65b584abf554bdadc76eb557faeab42608ac76c4ddc1483da1b38d0ce037",
+      "sha256": "173d888ce4bce957ff11389662d9d91e4d1bf383f4edad65f6af06e3404bc95f",
       "bytes": 37549
     },
     {
@@ -32,15 +32,15 @@
       "path": "agents/skills/libo11y-contributing/references/releases.md",
       "title": "Releases and Tag Routes",
       "category": "skill",
-      "sha256": "88f986a04439a2b20081286d9aba5c6b88be72335c403665e8bb9b41372a5201",
+      "sha256": "bc81dabd3e64640884f5b43bc6efcc4dc9315fc38862acc1896183625e9d167c",
       "bytes": 4110
     },
     {
       "path": "agents/skills/libo11y-contributing/references/repo-map.md",
       "title": "Repository Map",
       "category": "skill",
-      "sha256": "25655d0bbad12f0f9e724d2b24e3b3f4a943bfeebc536a19d1a5f1cdf7a1e9dc",
-      "bytes": 4985
+      "sha256": "9eff60590254d7fb951e76ce15da0b16c8dfcc98a6561b4242f5539fa630f42d",
+      "bytes": 4980
     },
     {
       "path": "agents/skills/libo11y-contributing/references/spec-changes.md",
@@ -60,8 +60,8 @@
       "path": "agents/skills/libo11y/references/concepts.md",
       "title": "libo11y Concepts and Data Model",
       "category": "skill",
-      "sha256": "fad8bf5724b392debfeac6dd4df685aada4ed8437067177f23ecb9b931f95596",
-      "bytes": 10763
+      "sha256": "4859672c2c1d659d1f242b3bac0ac1e2b2e155050ffdef055403cefbd4bd58ed",
+      "bytes": 10758
     },
     {
       "path": "agents/skills/libo11y/references/conventions.md",
@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "30c21dc15d1f468f2d7764bf2fc60d06f292753cb87910965868d29b698ba48c",
-      "bytes": 118605
+      "sha256": "b346e7e7b797469b4524de5092bb0a3da7d201d87901e7e65259de4200b76204",
+      "bytes": 118844
     },
     {
       "path": "docs/RUM.md",
@@ -326,15 +326,15 @@
       "path": "go/o11ymcp/README.md",
       "title": "libo11y-mcp",
       "category": "readme",
-      "sha256": "800f43c29b3d13770d602723beca051c48d436ee3cdb84aa260fcdccf8a2a190",
-      "bytes": 846
+      "sha256": "1545bf57960b1be624617df90765773fedb84ddbd2082aeae04b4a265046514a",
+      "bytes": 841
     },
     {
       "path": "go/o11yrum/README.md",
       "title": "o11yrum",
       "category": "readme",
-      "sha256": "3575057a47e7ed8c148c615ee43fc411208270d367f806649f41648854aa4ba5",
-      "bytes": 31462
+      "sha256": "e21ab7d9924eed5acbaaefe91efb4744f1515d619c87ca80600f157e775ecaba",
+      "bytes": 31427
     },
     {
       "path": "go/o11ysql/README.md",
@@ -347,8 +347,8 @@
       "path": "java/README.md",
       "title": "libo11y Java",
       "category": "readme",
-      "sha256": "3d30db3c34db42c9c22093df2fc008e8feb3a034f31b4efcc78c3ceab5195e06",
-      "bytes": 33200
+      "sha256": "f96c5ff3ed94af559c0e765685dff593fb3ff0a5cd768199e5527cbe1bdfe329",
+      "bytes": 38217
     },
     {
       "path": "ops/README.md",
@@ -361,8 +361,8 @@
       "path": "python/README.md",
       "title": "libo11y (Python)",
       "category": "readme",
-      "sha256": "c85eeede6136f0d38cbe615ef76eb3d548cda47dcddf892a576b0908d0470f1a",
-      "bytes": 11758
+      "sha256": "ec99c411136e325e1da1538c9d16e53ab4dd92d85cf0a28513f85fb648d5e289",
+      "bytes": 12308
     },
     {
       "path": "ruby/README.md",
@@ -480,15 +480,15 @@
       "path": "ts/packages/rum/README.md",
       "title": "@libo11y/rum",
       "category": "readme",
-      "sha256": "ae50ea0c00caa1b68529d202d0c0437d9c96cca8b3f7c74dc9ab481625c4cd21",
-      "bytes": 21990
+      "sha256": "9dbf8853e745ebbc2eadb5287660fced35b455caf79166316972cd511292cc8b",
+      "bytes": 22095
     },
     {
       "path": "ts/packages/server/README.md",
       "title": "@libo11y/server",
       "category": "readme",
-      "sha256": "b981d7ac7b000e9dd1eb24ee7127b184d53f55668c4b2ea2cb640b6cbb514439",
-      "bytes": 20677
+      "sha256": "067f0913a2f33420229fd466bc88928a1f22216b4e1d68a994ccea86225fc119",
+      "bytes": 21118
     },
     {
       "path": "ts/packages/sourcemaps/README.md",

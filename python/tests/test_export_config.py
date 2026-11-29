@@ -205,16 +205,21 @@ def test_compression_from_the_mapping_applies_over_http(collector: Collector) ->
     assert collector.wait_for(1)[0].headers["content-encoding"] == "gzip"
 
 
-def _sessions_created_by(build: Callable[[], libo11y.Telemetry]) -> list[requests.Session]:
-    """Run build and return the requests sessions it created."""
-    gc.collect()
-    before = {id(obj) for obj in gc.get_objects() if isinstance(obj, requests.Session)}
+def _sessions_created_by(
+    build: Callable[[], libo11y.Telemetry],
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[requests.Session]:
+    """Run build and return the requests sessions it created without heap scanning."""
+    created: list[requests.Session] = []
+    orig_init = requests.Session.__init__
+
+    def _track_init(self: requests.Session, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(requests.Session, "__init__", _track_init)
     with build():
-        return [
-            obj
-            for obj in gc.get_objects()
-            if isinstance(obj, requests.Session) and id(obj) not in before
-        ]
+        return list(created)
 
 
 @pytest.mark.parametrize("signal", _SIGNALS)
@@ -225,7 +230,9 @@ def test_ambient_tls_files_do_not_apply_over_http(
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "/ambient/client.pem")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_CLIENT_KEY", "/ambient/client.key")
 
-    sessions = _sessions_created_by(lambda: _init(_only(signal, "https://collector:4318")))
+    sessions = _sessions_created_by(
+        lambda: _init(_only(signal, "https://collector:4318")), monkeypatch
+    )
 
     assert len(sessions) == 1
     assert sessions[0].verify is True
@@ -245,7 +252,7 @@ def test_tls_files_from_the_mapping_apply_over_http(
         OTEL_EXPORTER_OTLP_CLIENT_KEY="/explicit/client.key",
     )
 
-    sessions = _sessions_created_by(lambda: _init(env))
+    sessions = _sessions_created_by(lambda: _init(env), monkeypatch)
 
     assert len(sessions) == 1
     assert sessions[0].verify == "/explicit/ca.pem"

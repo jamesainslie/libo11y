@@ -16,7 +16,7 @@ set -euo pipefail
 
 version="${1:-v0.1.0}"
 plain="${version#v}"
-module="github.com/jamesainslie/libo11y"
+module="github.com/libo11y/libo11y"
 
 work="$(mktemp -d)"
 cleanup() {
@@ -61,12 +61,12 @@ git -c advice.detachedHead=false clone --quiet --branch "go/o11ymcp/$version" "$
 		echo "o11ymcp-release-check: go/o11ymcp/go.mod has a replace directive; go install of the command at a tag refuses one" >&2
 		exit 1
 	fi
-	req_go="$(go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/jamesainslie/libo11y/go") | .Version')"
+	req_go="$(go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/libo11y/libo11y/go") | .Version')"
 	if [[ -z "$req_go" ]] || ! git -C "$repo_root" rev-parse --verify --quiet "refs/tags/go/$req_go^{commit}" >/dev/null; then
 		echo "o11ymcp-release-check: go/o11ymcp/go.mod requires go at ${req_go:-nothing}, which has no go/ release tag" >&2
 		exit 1
 	fi
-	req_rum="$(go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/jamesainslie/libo11y/go/o11yrum") | .Version')"
+	req_rum="$(go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/libo11y/libo11y/go/o11yrum") | .Version')"
 	if [[ -z "$req_rum" ]] || ! git -C "$repo_root" rev-parse --verify --quiet "refs/tags/go/o11yrum/$req_rum^{commit}" >/dev/null; then
 		echo "o11ymcp-release-check: go/o11ymcp/go.mod requires go/o11yrum at ${req_rum:-nothing}, which has no go/o11yrum/ release tag" >&2
 		exit 1

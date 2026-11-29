@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/platforms"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/platforms"
 )
 
 // PackageUsage records one libo11y dependency discovered in a manifest.
@@ -410,7 +410,7 @@ func languageForPackage(p PackageUsage) string {
 	// Pure spec, test, cli or gateway-only packages do not require app Setup.
 	switch p.Package {
 	case "@libo11y/spec", "@libo11y/test", "@libo11y/sourcemaps",
-		"github.com/jamesainslie/libo11y/go/o11yrum", "github.com/jamesainslie/libo11y/go/o11ymcp",
+		"github.com/libo11y/libo11y/go/o11yrum", "github.com/libo11y/libo11y/go/o11ymcp",
 		"libo11y-spec", "libo11y-test", "libo11y-cli",
 		"Libo11y.Spec", "Libo11y.Testing", "Libo11y.Cli",
 		"ing.o11y:libo11y-spec", "ing.o11y:libo11y-test", "ing.o11y:libo11y-cli", "ing.o11y:libo11y-bom",

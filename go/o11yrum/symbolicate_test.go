@@ -15,8 +15,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/stacktrace"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/stacktrace"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 const fixtureScript = "https://shop.example/assets/app.js"

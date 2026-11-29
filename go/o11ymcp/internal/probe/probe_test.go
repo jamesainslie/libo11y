@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/probe"
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/probe"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 func startGateway(t *testing.T, app o11yrum.AppConfig) *httptest.Server {

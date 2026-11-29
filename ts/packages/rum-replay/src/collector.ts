@@ -21,7 +21,9 @@
  * - o11y.rum.error and o11y.rum.frustration events carry o11y.rum.replay.segment, the number of the
  *   session's segment being sent or last sent, once one has been numbered.
  * - The stop drops everything not sent. On a revoke it also removes the shared segment counter; a
- *   stop while consent holds (shutdown, kill switch) leaves it for the session's other tabs.
+ *   stop while consent holds (shutdown, kill switch) leaves it for the session's other tabs. RUM's
+ *   erasure (a denied start, a revoke) removes the counter through clear, even if replay never
+ *   started in this page.
  */
 import { O11yError } from "@libo11y/core";
 import type { RumCollector, RumRuntime, SessionState, ViewState } from "@libo11y/rum";
@@ -185,6 +187,11 @@ export function replayWith(deps: ReplayDeps | (() => ReplayDeps), options: Repla
   let loadFailed = false;
   return {
     name: "replay",
+    // RUM erases its storage on a denied start and a revoke even when replay never started here.
+    clear() {
+      const storage = (typeof deps === "function" ? deps() : deps).storage;
+      if (storage !== undefined) clearSequence(storage);
+    },
     start(rt) {
       const d = typeof deps === "function" ? deps() : deps;
       const service = rt.telemetry.resource?.attributes["service.name"];
@@ -213,7 +220,9 @@ export function replayWith(deps: ReplayDeps | (() => ReplayDeps), options: Repla
         service,
         ...(rt.settings().clientToken === undefined ? {} : { clientToken: rt.settings().clientToken }),
         fetch: d.fetch ?? globalThis.fetch,
-        allocate: (id) => allocateSegment(id, storage, locks, () => rt.gate.recording()),
+        // proceed runs inside the lock: an uploader cleared since (a revoke, even one a grant
+        // followed) or a session no longer kept writes no counter.
+        allocate: (id, proceed) => allocateSegment(id, storage, locks, proceed),
         now: d.now,
         allowed: (id) => rt.gate.recording() && rt.session.decide(id) === "send",
         timers: d.timers,

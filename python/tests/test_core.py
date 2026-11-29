@@ -564,9 +564,34 @@ def test_hostile_environment_ignored_in_hermetic_mode(monkeypatch: pytest.Monkey
 
 
 def test_unsupported_exporter_and_protocol_rejected() -> None:
-    with pytest.raises(libo11y.UnsupportedProtocol):
+    with pytest.raises(
+        libo11y.ExporterError,
+        match=r'o11y: building metric exporter: unsupported exporter "prometheus"',
+    ):
         libo11y.init(
             env={"OTEL_METRICS_EXPORTER": "prometheus"},
+            service_name="svc",
+            environment="test",
+            console_enabled=False,
+        )
+
+    with pytest.raises(
+        libo11y.ExporterError,
+        match=r'o11y: building span exporter: unsupported exporter "jaeger"',
+    ):
+        libo11y.init(
+            env={"OTEL_TRACES_EXPORTER": "jaeger"},
+            service_name="svc",
+            environment="test",
+            console_enabled=False,
+        )
+
+    with pytest.raises(
+        libo11y.ExporterError,
+        match=r'o11y: building log exporter: unsupported exporter "syslog"',
+    ):
+        libo11y.init(
+            env={"OTEL_LOGS_EXPORTER": "syslog"},
             service_name="svc",
             environment="test",
             console_enabled=False,
@@ -934,3 +959,135 @@ def test_otel_log_exporter_failure_never_crashes_host() -> None:
         finally:
             logger.removeHandler(tel.logging_handler())
     assert errs == []
+
+
+def test_meter_provider_hides_raw_sdk_and_filters_derived_views_and_exemplars() -> None:
+    from opentelemetry.sdk.metrics import AlwaysOnExemplarFilter
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from opentelemetry.sdk.metrics.view import View
+
+    reader = InMemoryMetricReader()
+    derived_view = View(instrument_name="demo.latency", name="demo.latency.derived")
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="svc",
+        environment="test",
+        metric_reader=reader,
+        views=(derived_view,),
+        histogram_buckets={"demo.latency": [0.1, 0.5, 1.0]},
+        exemplar_filter=AlwaysOnExemplarFilter(),
+        console_enabled=False,
+        runtime_metrics=False,
+    ) as tel:
+        assert not hasattr(tel.meter_provider, "sdk_provider")
+        tracer = tel.tracer_provider.get_tracer("test")
+        hist = tel.meter_provider.get_meter("test").create_histogram("demo.latency", unit="s")
+        with tracer.start_as_current_span("op"):
+            hist.record(
+                0.25,
+                {
+                    "http.request.method": "GET",
+                    "http.request.header.authorization": "Bearer s3cr3t",
+                    "host.ip": "192.0.2.10",
+                },
+            )
+        data = reader.get_metrics_data()
+        assert data is not None
+        found_derived = False
+        for rm in data.resource_metrics:
+            for sm in rm.scope_metrics:
+                for metric in sm.metrics:
+                    if metric.name == "demo.latency.derived":
+                        found_derived = True
+                        for pt in metric.data.data_points:
+                            attrs = dict(pt.attributes or {})
+                            assert attrs == {"http.request.method": "GET"}
+                            for ex in getattr(pt, "exemplars", ()) or ():
+                                ex_attrs = dict(getattr(ex, "filtered_attributes", {}) or {})
+                                assert "http.request.header.authorization" not in ex_attrs
+                                assert "host.ip" not in ex_attrs
+        assert found_derived
+
+
+def test_baggage_egress_clears_stale_carrier_and_fails_closed_on_throwing_predicate() -> None:
+    from opentelemetry import baggage, trace
+
+    def _deny_all(_k: str) -> bool:
+        return False
+
+    # 1. Reused carrier with stale baggage must be cleared when predicate denies all.
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="svc",
+        environment="test",
+        baggage_egress_allow=_deny_all,
+        console_enabled=False,
+        runtime_metrics=False,
+    ) as tel:
+        tracer = tel.tracer_provider.get_tracer("test")
+        with tracer.start_as_current_span("op"):
+            ctx = baggage.set_baggage("secret", "v1")
+            carrier: dict[str, str] = {
+                "baggage": "stale=1",
+                "Baggage": "stale2=2",
+                "x-keep": "yes",
+            }
+            tel.inject(carrier, ctx)
+            assert "baggage" not in carrier
+            assert "Baggage" not in carrier
+            assert "traceparent" in carrier
+            assert carrier["x-keep"] == "yes"
+
+    # 2. Throwing predicate fails closed per key and still injects traceparent + allowed keys.
+    def flaky_allow(key: str) -> bool:
+        if key == "bad":
+            raise RuntimeError("boom-secret-detail")
+        return key == "good"
+
+    with libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="svc",
+        environment="test",
+        baggage_egress_allow=flaky_allow,
+        console_enabled=False,
+        runtime_metrics=False,
+    ) as tel:
+        tracer = tel.tracer_provider.get_tracer("test")
+        with tracer.start_as_current_span("op"):
+            ctx = baggage.set_baggage("bad", "deny")
+            ctx = baggage.set_baggage("good", "allow", context=ctx)
+            ctx = trace.set_span_in_context(trace.get_current_span(), ctx)
+            carrier2: dict[str, str] = {"baggage": "old=1"}
+            tel.inject(carrier2, ctx)
+            assert "traceparent" in carrier2
+            assert carrier2.get("baggage") == "good=allow"
+
+
+def test_record_max_ignores_nan_and_replaces_non_numeric_values() -> None:
+    from libo11y.testing import start_recorder
+
+    rec_empty = libo11y.Record()
+    rec_empty.max("latency", float("nan"))
+    assert rec_empty.snapshot() == {}
+
+    rec_pop = libo11y.Record()
+    rec_pop.max("latency", 1.5)
+    rec_pop.max("latency", float("nan"))
+    rec_pop.max("latency", 0.5)
+    assert rec_pop.snapshot()["latency"] == 1.5
+
+    rec_pop.set("other", "not-a-number")
+    rec_pop.max("other", 2.0)
+    assert rec_pop.snapshot()["other"] == 2.0
+
+    rec_pop.set("flag", True)
+    rec_pop.max("flag", 0.25)
+    assert rec_pop.snapshot()["flag"] == 0.25
+
+    with start_recorder() as recorder:
+        rec_pop.emit_event(recorder.telemetry, "test.wide")
+        [log] = recorder.otel_logs()
+        attrs = dict(log.log_record.attributes or {})
+        assert attrs["latency"] == 1.5
+        assert attrs["other"] == 2.0
+        assert attrs["flag"] == 0.25

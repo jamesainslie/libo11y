@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/doctor"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/doctor"
 )
 
 func writeFixture(t *testing.T, root, rel, content string) {

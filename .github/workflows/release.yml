@@ -202,13 +202,13 @@ jobs:
         env:
           DIR: ${{ steps.tag.outputs.dir }}
         run: |
-          required="$(cd "$DIR" && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/jamesainslie/libo11y/go") | .Version')"
+          required="$(cd "$DIR" && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/libo11y/libo11y/go") | .Version')"
           git fetch --force --tags origin
           if [[ -z "$required" ]] || ! git rev-parse --verify --quiet "refs/tags/go/$required^{commit}" >/dev/null; then
             echo "::error::$DIR/go.mod requires the parent at ${required:-nothing}, which has no go/ release tag"
             exit 1
           fi
-          echo "$DIR requires github.com/jamesainslie/libo11y/go $required, released as go/$required"
+          echo "$DIR requires github.com/libo11y/libo11y/go $required, released as go/$required"
       - name: Require O11YRUM_RELEASE_VERSION at the tag's version
         if: steps.tag.outputs.dir == 'go/o11yrum'
         env:
@@ -222,7 +222,7 @@ jobs:
       - name: Require the o11yrum release o11ymcp depends on
         if: steps.tag.outputs.dir == 'go/o11ymcp'
         run: |
-          required="$(cd go/o11ymcp && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/jamesainslie/libo11y/go/o11yrum") | .Version')"
+          required="$(cd go/o11ymcp && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/libo11y/libo11y/go/o11yrum") | .Version')"
           git fetch --force --tags origin
           if [[ -z "$required" ]] || ! git rev-parse --verify --quiet "refs/tags/go/o11yrum/$required^{commit}" >/dev/null; then
             echo "::error::go/o11ymcp/go.mod requires go/o11yrum at ${required:-nothing}, which has no go/o11yrum/ release tag"
@@ -663,6 +663,7 @@ jobs:
 
   proxy:
     needs: [verify, release]
+    if: always() && needs.verify.result == 'success' && needs.release.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -710,7 +711,7 @@ jobs:
   # registry and pin it by the digest the job summary prints.
   image:
     needs: [verify, release]
-    if: needs.verify.outputs.dir == 'go/o11yrum'
+    if: always() && needs.verify.result == 'success' && needs.release.result == 'success' && needs.verify.outputs.dir == 'go/o11yrum'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

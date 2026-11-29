@@ -133,7 +133,9 @@ adhere to [Semantic Versioning](https://semver.org/).
   `flush()` method that `revoke()` awaits so asynchronous stores (such as
   `@libo11y/rum-react-native` and `@libo11y/rum/webext`) finish removing
   stored data before revocation completes. `RemoteConfigClient` adds an
-  optional `pin()` method and `RumPlatformOptions` adds `logExporter`.
+  optional `pin()` method, `RumPlatformOptions` adds `logExporter`, and
+  `RumCollector` adds an optional `clear()` hook called on denied start
+  and revocation.
 
 ### Fixed
 
@@ -215,8 +217,19 @@ adhere to [Semantic Versioning](https://semver.org/).
   removed source files.
 - `@libo11y/core`: `WideRecord.max()` ignores `NaN`, matching Go's
   `Record.Max`. Consent gating wraps SDK-managed span and log exporters
-  (including injected and console exporters) so a revocation flush drops
-  buffered records instead of exporting them.
+  (including injected and console exporters) and injected metric readers
+  so revocation flushes drop buffered records and establish the cumulative
+  metric baseline. `RedactingLogRecordProcessor` defaults missing
+  `severityNumber` (INFO) and `severityText` on direct `LoggerProvider`
+  records, and `LogPipeline` seals `event.name` after normalization and
+  `attrReplacer`, matching Go.
+- `@libo11y/server`: `instrumentServe` strips any leading method prefix
+  from route templates and names spans `<METHOD> <route>` using the
+  normalized request method (`HTTP` for non-standard methods), matching
+  Go's `o11yhttp`.
+- `@libo11y/sourcemaps`: delete-after-upload groups source maps by
+  canonical file identity (`realpath`) so a successful upload cannot
+  delete a shared symlink target while another script's upload failed.
 - `@libo11y/test`: `assertCorrelated()` checks `span_id` alongside
   `trace_id`, matching Go's `AssertCorrelated` and `docs/SPEC.md`.
 - `@libo11y/web`, `@libo11y/webext` and `@libo11y/react-native`: consent
@@ -263,7 +276,25 @@ adhere to [Semantic Versioning](https://semver.org/).
   resumed session names an unresolved remote config version.
 - `@libo11y/webext`: content script `shutdown()` removes traced
   `onMessage` listeners registered through `createTracedMessaging`,
-  matching worker shutdown.
+  matching worker shutdown. Worker forwarded batch acceptance tracks the
+  grant epoch and pending queue writes so revoke-then-regrant during an
+  in-flight `put()` refuses and deletes the pre-revoke batch before
+  revocation resolves.
+- `@libo11y/web`: `fetch` and `XHR` instrumentation re-check the starting
+  grant after `onStart` returns before applying propagation headers.
+- `@libo11y/rum` and `@libo11y/rum-replay`: holding exporters invalidate
+  all queued direct and promotion jobs on revoke/close and stay serialized
+  across export timeouts; historical `remote.find()` lookups stay separate
+  from live config and ETag and cache saves merge cross-tab pinned
+  documents; `@libo11y/rum/webext` passes the consent gate to
+  `createExporterSet`; retention flushes release unmatched leases before
+  network sends so overlapping session promotions deliver their own
+  batches; view summaries pin their originating session's config version;
+  replay erases `libo11y.rum.replay.seq` via `RumCollector.clear()` on
+  denied start, pending-to-revoke and `OTEL_SDK_DISABLED=true`, checks
+  uploader generation and session eligibility inside the Web Lock before
+  writing storage, and enforces one unified `maxQueue` cap across waiting,
+  compressing, pending and active segments.
 
 ## [0.4.0] - 2026-11-27
 

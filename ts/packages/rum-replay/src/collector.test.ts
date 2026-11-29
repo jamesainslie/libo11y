@@ -549,3 +549,47 @@ test("a resumed session with an unresolved or mismatched configVersion keeps rep
   assert.equal(w.rec.starts, 1, "matching remote version starts recorder");
   stop();
 });
+
+test("clear removes the segment counter even when replay never started", async () => {
+  const w = world();
+  w.storage.setItem(SEQUENCE_KEY, JSON.stringify({ sessions: [[SESSION, 3]] }));
+  await replayWith(w.deps).clear?.();
+  assert.equal(w.storage.getItem(SEQUENCE_KEY), null);
+});
+
+test("clear is harmless without localStorage", async () => {
+  const w = world();
+  await replayWith({ ...w.deps, storage: undefined }).clear?.();
+});
+
+test("a segment lock granted after a revoke and a new grant never writes the revoked session's counter", async () => {
+  const w = world();
+  const grants: (() => void)[] = [];
+  const deps: ReplayDeps = {
+    ...w.deps,
+    locks: {
+      request: <T>(_name: string, cb: () => Promise<T> | T): Promise<T> =>
+        new Promise<void>((r) => grants.push(r)).then(cb),
+    },
+  };
+  const collector = replayWith(deps);
+  const stop = collector.start(w.rt);
+  segment(w);
+  await settle(w);
+  assert.equal(grants.length, 1, "the upload waits on the lock");
+  w.rt.gate.open = false;
+  stop();
+  await collector.clear?.();
+  // Granted again: a new session starts and replay with it.
+  w.rt.gate.open = true;
+  w.rt.setSessionState({ ...(w.rt.session.current() as SessionState), id: OTHER });
+  const stop2 = collector.start(w.rt);
+  for (const g of grants.splice(0)) g();
+  await settle(w);
+  assert.ok(
+    !(w.storage.getItem(SEQUENCE_KEY) ?? "").includes(SESSION),
+    "the revoked session is not written back",
+  );
+  assert.equal(w.uploads.length, 0);
+  stop2();
+});

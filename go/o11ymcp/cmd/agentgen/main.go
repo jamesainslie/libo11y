@@ -16,8 +16,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/platforms"
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/registry"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/platforms"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/registry"
 )
 
 func main() {

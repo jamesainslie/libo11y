@@ -12,13 +12,13 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/docs"
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/doctor"
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/platforms"
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/probe"
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/registry"
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/symbolicate"
-	"github.com/jamesainslie/libo11y/go/o11ymcp/internal/validate"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/docs"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/doctor"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/platforms"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/probe"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/registry"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/symbolicate"
+	"github.com/libo11y/libo11y/go/o11ymcp/internal/validate"
 )
 
 // Default response size caps in bytes.

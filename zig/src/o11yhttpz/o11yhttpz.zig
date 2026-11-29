@@ -66,8 +66,6 @@ pub fn extractRouteData(req: *const httpz.Request) ?[]const u8 {
 pub const Options = struct {
     /// The SDK whose tracer, meter, propagator, and logger/event pipeline to use.
     telemetry: *o11y.Telemetry,
-    /// Fallback operation name when no route template is known.
-    operation: []const u8 = "",
     /// URL scheme stamped on `url.scheme` (default `"http"`).
     scheme: []const u8 = "http",
     /// Internet-facing endpoint: inbound trace context starts a new root span
@@ -207,8 +205,7 @@ pub const Middleware = struct {
             break :blk if (r.len > 0) r else null;
         } else null;
 
-        const op: ?[]const u8 = if (self.options.operation.len > 0) self.options.operation else null;
-        const span_name = common.formatSpanName(req.arena, norm.normalized, initial_route, op) catch common.methodSpanToken(norm.normalized);
+        const span_name = common.formatSpanName(req.arena, norm.normalized, initial_route) catch common.methodSpanToken(norm.normalized);
 
         // Assemble initial HTTP server semconv attributes.
         var attrs_buf: [10]o11y.Attribute = undefined;
@@ -239,8 +236,11 @@ pub const Middleware = struct {
             }
         }
         if (initial_route) |r| {
-            attrs_buf[attr_n] = o11y.kv("http.route", common.routeOnly(r));
-            attr_n += 1;
+            const ro = common.routeOnly(r);
+            if (ro.len > 0) {
+                attrs_buf[attr_n] = o11y.kv("http.route", ro);
+                attr_n += 1;
+            }
         }
 
         var start_opts: o11y.StartOptions = .{
@@ -287,9 +287,12 @@ pub const Middleware = struct {
             attachServerTiming(res, state.span.spanContext());
         }
 
-        const route_only: ?[]const u8 = if (state.route) |r| common.routeOnly(r) else null;
+        const route_only: ?[]const u8 = if (state.route) |r| blk: {
+            const ro = common.routeOnly(r);
+            break :blk if (ro.len > 0) ro else null;
+        } else null;
         if (state.route_updated) {
-            if (common.formatSpanName(req.arena, norm.normalized, state.route, op)) |new_name| {
+            if (common.formatSpanName(req.arena, norm.normalized, state.route)) |new_name| {
                 state.span.setName(new_name);
             } else |_| {}
             if (route_only) |ro| {

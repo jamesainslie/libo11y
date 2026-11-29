@@ -10,14 +10,14 @@
 #
 # Needs git, go and jq.
 #
-# Usage: o11yrum-release-check.sh [VERSION]   (default v0.4.0; `make
+# Usage: o11yrum-release-check.sh [VERSION]   (default v0.5.0; `make
 # o11yrum-release-check` and `make release-check` pass
 # O11YRUM_RELEASE_VERSION). A release commit moves the default here and in
 # the Makefile together.
 set -euo pipefail
 
-version="${1:-v0.4.0}"
-module="github.com/jamesainslie/libo11y"
+version="${1:-v0.5.0}"
+module="github.com/libo11y/libo11y"
 
 work="$(mktemp -d)"
 cleanup() {
@@ -73,7 +73,7 @@ git -c advice.detachedHead=false clone --quiet --branch "go/o11yrum/$version" "$
 		echo "o11yrum-release-check: go/o11yrum/go.mod has a replace directive; go install of the command at a tag refuses one" >&2
 		exit 1
 	fi
-	required="$(go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/jamesainslie/libo11y/go") | .Version')"
+	required="$(go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/libo11y/libo11y/go") | .Version')"
 	if [[ -z "$required" ]] || ! git -C "$repo_root" rev-parse --verify --quiet "refs/tags/go/$required^{commit}" >/dev/null; then
 		echo "o11yrum-release-check: go/o11yrum/go.mod requires the parent at ${required:-nothing}, which has no go/ release tag" >&2
 		exit 1
@@ -107,7 +107,7 @@ import (
 	"net/http/httptest"
 	"strings"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 func main() {

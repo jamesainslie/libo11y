@@ -914,3 +914,77 @@ def test_direct_otel_log_policy_preserves_bounded_attributes_and_drop_count() ->
         assert red.dropped_attributes == 1
         assert isinstance(red.log_record.attributes, BoundedAttributes)
         assert "http.request.header.authorization" not in red.log_record.attributes
+
+
+def test_intermediate_log_level_aligns_console_otlp_and_effective_config(
+    make_pipeline: Callable[..., _Pipeline],
+) -> None:
+    from opentelemetry._logs import SeverityNumber
+
+    p = make_pipeline(log_level=25)
+    assert "o11y.config.level=INFO+5 " in p.rec.telemetry.effective_config()
+    p.logger().log(25, "notice-msg")
+
+    console_rec = json.loads(p.console.getvalue().splitlines()[-1])
+    assert console_rec["level"] == "INFO+5"
+    assert console_rec["msg"] == "notice-msg"
+
+    [otlp_rec] = [r.log_record for r in p.rec.otel_logs() if r.log_record.body == "notice-msg"]
+    assert otlp_rec.severity_text == "INFO+5"
+    assert otlp_rec.severity_number is SeverityNumber.INFO4
+    assert SeverityNumber.INFO.value < otlp_rec.severity_number.value < SeverityNumber.WARN.value
+
+
+def test_direct_otel_log_fills_required_defaults_and_honors_explicit_empty_context(
+    make_pipeline: Callable[..., _Pipeline],
+) -> None:
+    from opentelemetry._logs import SeverityNumber
+    from opentelemetry.context import Context
+
+    p = make_pipeline()
+    tracer = p.rec.telemetry.tracer_provider.get_tracer("test")
+    otel_logger = p.rec.telemetry.logger_provider.get_logger("direct")
+
+    otel_logger.emit(body="bare")
+    # Pre-built LogRecord with empty Context() created outside any span.
+    prebuilt_empty = LogRecord(body="prebuilt-empty", context=Context())
+    with tracer.start_as_current_span("outer"):
+        otel_logger.emit(body="detached", context=Context())
+        otel_logger.emit(prebuilt_empty)
+
+    by_body = {r.log_record.body: r.log_record for r in p.rec.otel_logs()}
+
+    bare = by_body["bare"]
+    assert bare.observed_timestamp is not None and bare.observed_timestamp > 0
+    assert bare.timestamp is not None and bare.timestamp > 0
+    assert bare.severity_number is SeverityNumber.INFO
+    assert bare.severity_text == "INFO"
+
+    for name in ("detached", "prebuilt-empty"):
+        rec = by_body[name]
+        assert rec.trace_id == 0
+        assert rec.span_id == 0
+
+
+def test_event_attribute_named_get_message_does_not_drop_event(
+    make_pipeline: Callable[..., _Pipeline],
+) -> None:
+    extra = _ListHandler()
+    p = make_pipeline(extra=extra)
+
+    p.rec.telemetry.event("custom.ev", {"getMessage": "oops", "ok": 1})
+
+    assert p.errors == []
+    console_rec = json.loads(p.console.getvalue().splitlines()[-1])
+    assert console_rec["msg"] == "custom.ev"
+    assert console_rec["getMessage"] == "oops"
+    assert console_rec["ok"] == 1
+
+    [otlp_rec] = [r.log_record for r in p.rec.otel_logs() if r.log_record.body == "custom.ev"]
+    otlp_attrs = dict(otlp_rec.attributes or {})
+    assert otlp_attrs["getMessage"] == "oops"
+    assert otlp_attrs["ok"] == 1
+
+    assert len(extra.records) == 1
+    assert extra.records[0].getMessage() == "custom.ev"
+    assert extra.records[0].__dict__["ok"] == 1

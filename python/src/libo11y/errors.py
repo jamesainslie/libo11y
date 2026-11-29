@@ -100,7 +100,7 @@ class CanaryRejected(O11yError):
 
 
 class UnsupportedProtocol(O11yError):
-    """Raised when an unsupported exporter or OTLP protocol is requested."""
+    """Raised when an unsupported OTLP protocol is requested."""
 
 
 class ExporterError(O11yError):
