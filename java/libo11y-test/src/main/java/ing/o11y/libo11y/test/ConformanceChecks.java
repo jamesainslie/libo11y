@@ -7,6 +7,9 @@ import ing.o11y.libo11y.spec.generated.Spec;
 import ing.o11y.libo11y.spec.generated.SpecTables;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.common.KeyValue;
+import io.opentelemetry.api.common.Value;
+import io.opentelemetry.api.common.ValueType;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.metrics.data.ExemplarData;
 import io.opentelemetry.sdk.metrics.data.LongPointData;
@@ -17,10 +20,13 @@ import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.data.EventData;
 import io.opentelemetry.sdk.trace.data.LinkData;
 import io.opentelemetry.sdk.trace.data.SpanData;
+import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -118,7 +124,10 @@ final class ConformanceChecks {
 
     /**
      * Reports every secret-classified attribute in the clear on a log record or structured log
-     * entry, and every registered event record lacking an attribute its contract requires.
+     * entry, and every registered event record lacking an attribute its contract requires. Nested
+     * map and key-value list members are checked under their dotted keys, whether they hold a
+     * scalar or a composite, and the lists and arrays among them are walked for the maps they hold.
+     * Event contracts are checked against the top-level keys.
      */
     static void checkLogs(
             SensitivityClassifier policy,
@@ -128,8 +137,12 @@ final class ConformanceChecks {
         for (LogRecordData lr : records) {
             String body = lr.getBodyValue() == null ? "" : lr.getBodyValue().asString();
             List<String> keys = new ArrayList<>();
-            lr.getAttributes().forEach((k, v) -> keys.add(k.getKey()));
-            for (String key : keys) {
+            Set<String> walked = new LinkedHashSet<>();
+            lr.getAttributes().forEach((k, v) -> {
+                keys.add(k.getKey());
+                walkValueKeys(k.getKey(), v, walked::add);
+            });
+            for (String key : walked) {
                 if (isSecret(policy, key)) {
                     problems.add("log record " + quote(body) + " carries secret-classified attribute " + quote(key)
                             + " in the clear");
@@ -144,12 +157,14 @@ final class ConformanceChecks {
             }
         }
         for (StructuredLogger.LogEntry entry : entries) {
-            walkKeys("", entry.attributes(), new IdentityHashMap<>(), key -> {
+            Set<String> walked = new LinkedHashSet<>();
+            walkMapKeys("", entry.attributes(), Collections.newSetFromMap(new IdentityHashMap<>()), walked::add);
+            for (String key : walked) {
                 if (isSecret(policy, key)) {
                     problems.add("log entry " + quote(entry.message()) + " carries secret-classified attribute "
                             + quote(key) + " in the clear");
                 }
-            });
+            }
         }
     }
 
@@ -239,20 +254,73 @@ final class ConformanceChecks {
         return policy.sensitivityOf(key) == SpecTables.Sensitivity.SECRET;
     }
 
-    /** Visits the dotted key of every leaf under a nested structured-log attribute map. */
-    private static void walkKeys(
-            String prefix, Map<?, ?> map, IdentityHashMap<Object, Boolean> seen, Consumer<String> visit) {
-        if (seen.put(map, Boolean.TRUE) != null) {
+    /**
+     * Visits {@code key}, which holds {@code value} on a log record, and the dotted key of every
+     * member of a key-value list under it, as {@code LogAttributeClassifier} judges them. Array
+     * elements share their holder's key, so an array is walked for the lists it holds.
+     */
+    private static void walkValueKeys(String key, Object value, Consumer<String> visit) {
+        visit.accept(key);
+        walkValueMembers(key, value, visit);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void walkValueMembers(String key, Object value, Consumer<String> visit) {
+        if (!(value instanceof Value<?> v)) {
+            return;
+        }
+        if (v.getType() == ValueType.KEY_VALUE_LIST) {
+            for (KeyValue m : (List<KeyValue>) v.getValue()) {
+                walkValueKeys(key + "." + m.getKey(), m.getValue(), visit);
+            }
+        } else if (v.getType() == ValueType.ARRAY) {
+            for (Value<?> e : (List<Value<?>>) v.getValue()) {
+                walkValueMembers(key, e, visit);
+            }
+        }
+    }
+
+    /**
+     * Visits the dotted key of every member of a structured-log attribute map, at every depth and
+     * whatever its value, as the sensitivity policy judges them. Collection and array elements share
+     * their holder's key, so they are walked for the maps they hold. {@code active} holds the
+     * composites on the current path, so a cycle ends the walk.
+     */
+    private static void walkMapKeys(String prefix, Map<?, ?> map, Set<Object> active, Consumer<String> visit) {
+        if (!active.add(map)) {
             return;
         }
         for (Map.Entry<?, ?> e : map.entrySet()) {
             String key = prefix.isEmpty() ? String.valueOf(e.getKey()) : prefix + "." + e.getKey();
-            if (e.getValue() instanceof Map<?, ?> nested) {
-                walkKeys(key, nested, seen, visit);
-            } else {
-                visit.accept(key);
-            }
+            visit.accept(key);
+            walkMembers(key, e.getValue(), active, visit);
         }
+        active.remove(map);
+    }
+
+    private static void walkMembers(String key, @Nullable Object value, Set<Object> active, Consumer<String> visit) {
+        if (value instanceof Map<?, ?> nested) {
+            walkMapKeys(key, nested, active, visit);
+        } else if (value instanceof Collection<?> coll) {
+            walkElements(key, coll, coll, active, visit);
+        } else if (value != null && value.getClass().isArray() && !(value instanceof byte[])) {
+            List<@Nullable Object> elements = new ArrayList<>();
+            for (int i = 0; i < Array.getLength(value); i++) {
+                elements.add(Array.get(value, i));
+            }
+            walkElements(key, value, elements, active, visit);
+        }
+    }
+
+    private static void walkElements(
+            String key, Object identity, Iterable<?> elements, Set<Object> active, Consumer<String> visit) {
+        if (!active.add(identity)) {
+            return;
+        }
+        for (Object el : elements) {
+            walkMembers(key, el, active, visit);
+        }
+        active.remove(identity);
     }
 
     private static String quote(@Nullable String s) {
