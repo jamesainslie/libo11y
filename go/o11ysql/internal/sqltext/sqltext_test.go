@@ -188,6 +188,15 @@ func TestSummarize(t *testing.T) {
 		{`MERGE INTO dst USING ((VALUES (?))) AS s(id) ON dst.id = s.id WHEN MATCHED THEN DELETE`, "MERGE", "", sqltext.DialectStandard},
 		{`MERGE INTO dst USING (TABLE src) ON dst.id = src.id WHEN MATCHED THEN DELETE`, "MERGE", "", sqltext.DialectStandard},
 		{`DELETE FROM dst USING (TABLE src) WHERE dst.id = src.id`, "DELETE", "", sqltext.DialectStandard},
+		{`DELETE FROM t USING (a JOIN b ON a.id = b.id) WHERE t.id = a.id`, "DELETE", "", sqltext.DialectStandard},
+		{`MERGE INTO t USING (a JOIN b ON a.id = b.id) ON t.id = a.id WHEN MATCHED THEN DELETE`, "MERGE", "", sqltext.DialectStandard},
+		{`DELETE FROM t USING ((a JOIN b ON a.id = b.id)) WHERE t.id = a.id`, "DELETE", "", sqltext.DialectStandard},
+		{`DELETE FROM t USING (a CROSS JOIN b) WHERE t.id = a.id`, "DELETE", "", sqltext.DialectStandard},
+		{`DELETE FROM t USING (a) WHERE t.id = a.id`, "DELETE", "", sqltext.DialectStandard},
+		{`MERGE INTO t USING (a) ON t.id = a.id WHEN MATCHED THEN DELETE`, "MERGE", "", sqltext.DialectStandard},
+		{`DELETE FROM t USING (a, b) WHERE t.id = a.id`, "DELETE", "", sqltext.DialectStandard},
+		{`DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b ON a.id = b.id) USING (a)`, "DELETE", "", sqltext.DialectStandard},
+		{`DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)`, "DELETE", "t", sqltext.DialectStandard},
 		{`SELECT * FROM t1 USE INDEX (), t2`, "SELECT", "", sqltext.DialectMySQL},
 		{`DELETE FROM unnest USING unnest(?)`, "DELETE", "", sqltext.DialectStandard},
 	}
@@ -271,6 +280,7 @@ func TestSummarizeLinear(t *testing.T) {
 		"TABLE IF":          {"CREATE" + strings.Repeat(" TABLE IF", 50_000) + " EXISTS t", sqltext.DialectStandard},
 		"unclosed index":    {"SELECT" + strings.Repeat(" FROM t FORCE INDEX ( SELECT", 20_000), sqltext.DialectMySQL},
 		"unclosed sampling": {"SELECT" + strings.Repeat(" FROM t TABLESAMPLE SYSTEM ( SELECT", 20_000), sqltext.DialectStandard},
+		"unclosed using":    {"DELETE t FROM t JOIN t USING (" + strings.Repeat("id, ", 50_000), sqltext.DialectStandard},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
