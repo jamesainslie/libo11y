@@ -361,24 +361,30 @@ impl Sdk {
     }
 
     /// Stops an SDK that setup is discarding: nothing in it is worth
-    /// flushing, so the providers are told to stop at once, on a detached
-    /// thread so the caller does not wait, and a later shutdown reports a
-    /// clean, finished one.
+    /// flushing, so each signal's provider is told to stop independently with
+    /// panic recovery and a bounded wait, so a hanging or panicking processor
+    /// on one signal cannot block or starve another signal or retain the full
+    /// SDK, and a later shutdown reports a clean, finished one.
     pub(crate) fn abandon(&self) {
         if !self.0.shutdown.claim_finished() {
             return;
         }
         self.0.metric_retry_drain.trigger();
-        let inner = Arc::clone(&self.0);
-        let _ = std::thread::Builder::new()
-            .name("libo11y-abandon".to_owned())
-            .spawn(move || {
-                if let Some(logs) = &inner.logger_provider {
-                    let _ = logs.shutdown_with_timeout(Duration::ZERO);
-                }
-                let _ = inner.tracer_provider.shutdown_with_timeout(Duration::ZERO);
-                let _ = inner.meter_provider.shutdown_with_timeout(Duration::ZERO);
-            });
+        let mut stops: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(3);
+        if let Some(logs) = self.0.logger_provider.clone() {
+            stops.push(Box::new(move || {
+                let _ = logs.shutdown_with_timeout(Duration::ZERO);
+            }));
+        }
+        let traces = self.0.tracer_provider.clone();
+        stops.push(Box::new(move || {
+            let _ = traces.shutdown_with_timeout(Duration::ZERO);
+        }));
+        let metrics = self.0.meter_provider.clone();
+        stops.push(Box::new(move || {
+            let _ = metrics.shutdown_with_timeout(Duration::ZERO);
+        }));
+        crate::lifecycle::discard_all(stops);
     }
 
     /// Shuts every signal down on a blocking thread with the default

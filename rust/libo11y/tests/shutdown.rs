@@ -9,8 +9,11 @@ use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::trace::{Span as _, Tracer as _};
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 
-use common::{Gate, HangingMetrics, HangingSpans, Release, ShutdownCounter, Spans, hermetic};
-use libo11y::{EnvLookup, Environment, PiiMode, Sdk, Signal};
+use common::{
+    BlockingShutdown, Gate, HangingMetrics, HangingSpans, PanickingShutdown, Release,
+    ShutdownCounter, Spans, hermetic,
+};
+use libo11y::{EnvLookup, Environment, Error, PiiMode, Sdk, Signal};
 
 /// Wide on purpose: it catches a call that ignores its deadline, not a
 /// slow machine.
@@ -302,4 +305,60 @@ fn mid_exporter_failure_and_replacement_shut_down_injected_parts_once() {
             assert_eq!(counter.count(), 1, "mid-exporters failure: {name}");
         }
     }
+}
+
+#[test]
+fn blocking_and_panicking_hooks_do_not_stall_or_abort_failed_build() {
+    let gate = Gate::default();
+    let _release = Release(gate.clone());
+    let (metric_exp, extra_sink, log_exp) = (
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+        ShutdownCounter::default(),
+    );
+
+    // Rejected build with a hanging span exporter and panicking span processor
+    // returns its typed error promptly and still shuts down healthy siblings.
+    let start = Instant::now();
+    let err = Sdk::builder()
+        .environment(Environment::Test)
+        .without_otel_env()
+        .with_span_exporter(BlockingShutdown(gate.clone()))
+        .with_span_processor(PanickingShutdown)
+        .with_metric_exporter(metric_exp.clone())
+        .with_extra_metric_sink(extra_sink.clone())
+        .with_log_exporter(log_exp.clone())
+        .build()
+        .expect_err("no service name");
+    assert!(matches!(err, Error::NoServiceName), "{err}");
+    assert!(start.elapsed() < BOUND, "{:?}", start.elapsed());
+    for (name, counter) in [
+        ("metric exporter", &metric_exp),
+        ("extra metric sink", &extra_sink),
+        ("log exporter", &log_exp),
+    ] {
+        assert_eq!(counter.count(), 1, "isolated failed build: {name}");
+    }
+
+    // Replacing a panicking component does not panic or disturb the replacement.
+    let healthy = ShutdownCounter::default();
+    let sdk = hermetic("replace-panicking")
+        .with_span_exporter(PanickingShutdown)
+        .with_span_exporter(healthy.clone())
+        .build()
+        .expect("SDK");
+    sdk.shutdown().expect("shutdown");
+    assert_eq!(healthy.count(), 1, "replacement shut down once");
+
+    // Panicking during an active unwind does not abort the process and still
+    // shuts down sibling components.
+    let sibling = ShutdownCounter::default();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _builder = hermetic("unwind-safe")
+            .with_span_processor(PanickingShutdown)
+            .with_metric_exporter(sibling.clone());
+        panic!("simulated caller panic");
+    }));
+    assert!(unwound.is_err(), "caller panic propagates unchanged");
+    assert_eq!(sibling.count(), 1, "sibling shut down during unwind");
 }

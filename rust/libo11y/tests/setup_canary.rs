@@ -5,11 +5,12 @@ mod common;
 
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use opentelemetry::logs::AnyValue;
 use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
 
-use common::hermetic;
+use common::{BlockingShutdown, Gate, PanickingShutdown, Release, ShutdownCounter, hermetic};
 use libo11y::{BoxError, Error, LogRecord, LogSink};
 
 #[derive(Debug, Clone, Default)]
@@ -68,6 +69,60 @@ fn global_tracer_records() -> bool {
     span.span_context().is_valid()
 }
 
+fn assert_rejected_canary_isolates_blocking_and_panicking_processors() {
+    const BOUND: Duration = Duration::from_secs(10);
+
+    // A blocking span processor during a rejected startup canary must not
+    // stall setup() or starve meter and log provider shutdown.
+    let gate = Gate::default();
+    let _release = Release(gate.clone());
+    let (metric_exp, log_exp) = (ShutdownCounter::default(), ShutdownCounter::default());
+    let start = Instant::now();
+    let err = hermetic("canary-blocking-proc")
+        .without_console_log()
+        .with_extra_log_sink(FailingSink)
+        .with_span_processor(BlockingShutdown(gate))
+        .with_metric_exporter(metric_exp.clone())
+        .with_log_exporter(log_exp.clone())
+        .setup()
+        .expect_err("canary rejected with blocking processor");
+    assert!(matches!(err, Error::StartupCanary(_)), "{err}");
+    assert!(start.elapsed() < BOUND, "{:?}", start.elapsed());
+    assert_eq!(
+        metric_exp.count(),
+        1,
+        "meter shut down despite blocking span proc"
+    );
+    assert_eq!(
+        log_exp.count(),
+        1,
+        "logger shut down despite blocking span proc"
+    );
+
+    // A panicking span processor during a rejected startup canary must not
+    // suppress StartupCanary or prevent sibling signals from shutting down.
+    let (metric_exp, log_exp) = (ShutdownCounter::default(), ShutdownCounter::default());
+    let err = hermetic("canary-panicking-proc")
+        .without_console_log()
+        .with_extra_log_sink(FailingSink)
+        .with_span_processor(PanickingShutdown)
+        .with_metric_exporter(metric_exp.clone())
+        .with_log_exporter(log_exp.clone())
+        .setup()
+        .expect_err("canary rejected with panicking processor");
+    assert!(matches!(err, Error::StartupCanary(_)), "{err}");
+    assert_eq!(
+        metric_exp.count(),
+        1,
+        "meter shut down despite panicking span proc"
+    );
+    assert_eq!(
+        log_exp.count(),
+        1,
+        "logger shut down despite panicking span proc"
+    );
+}
+
 #[test]
 fn startup_canary_lifecycle() {
     // 1. build() emits no startup canary, while effective_config() is available.
@@ -111,6 +166,8 @@ fn startup_canary_lifecycle() {
         !tracing::dispatcher::has_been_set(),
         "no global tracing subscriber installed"
     );
+
+    assert_rejected_canary_isolates_blocking_and_panicking_processors();
 
     // 4. Setup emits the canary even when log level is ERROR, and a re-entrant setup from a sink
     //    fails fast with AlreadySetup without deadlocking.
