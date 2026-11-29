@@ -211,7 +211,7 @@ RUBY_RELEASE_VERSION ?= v0.2.0
 
 # The version every java/ POM carries, which java-release-check.sh
 # validates. Moves only in a release commit.
-JAVA_RELEASE_VERSION ?= v0.1.0
+JAVA_RELEASE_VERSION ?= v0.2.0
 
 # The o11yrum gateway module's own version line (go/o11yrum/vX.Y.Z), which
 # o11yrum-release-check.sh validates and the release workflow requires to

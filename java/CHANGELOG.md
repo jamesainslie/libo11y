@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+Reworks `libo11y-spring-boot-starter` to extend Spring Boot 4.2+'s `spring-boot-starter-opentelemetry` and Micrometer Observation pipeline instead of replacing them, introduces typed `Spec` keys/enums and JSpecify nullness annotations, and fixes the `java/v0.1.0` review defects across redaction, SQL sanitization, OTLP/Logback/shutdown bounds, and container ID detection.
+
 ### Added
 
 - `O11y.createPolicy`, `O11yPolicy`, `ExportObserver`, `O11y.Attachment`, and `O11y.attach` for attaching libo11y's sensitivity policy, structured logger, Logback bridge, and bounded shutdown onto host-owned OpenTelemetry SDK providers.
@@ -108,7 +112,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `O11yObservationHandler`, `O11yMicrometerTracing` and `O11yAutoConfiguration` guard `OtelSpan.toOtel` with `instanceof OtelSpan`, so non-OTel Micrometer tracers (such as `Tracer.NOOP`) do not throw `ClassCastException` on observation stop.
 - `libo11y registry check` catches `InvalidPathException` on malformed path arguments and exits with status 2 instead of an uncaught exception.
 - `O11yRecorder.forceFlush()` captures metrics and exemplars before a best-effort `telemetry.forceFlush(FLUSH_TIMEOUT)`, `assertConforms()` runs all signal flushes concurrently under one deadline while reporting flush and batch export failures and retains delta metric batches across recorder-driven collections without counting cumulative points twice, and `topLevelJsonStrings` requires complete valid RFC 8259 JSON objects with ASCII hex escapes and unique top-level correlation keys.
-- `scripts/java-release-check.sh` checks `find`'s exit status before reading the staged-artifact inventory, compares staged artifacts with `cmp -s` so comparison errors fail closed, and verifies both Maven 3.9 and Maven 3.10 `_remote.repositories` origin markers.
+- `scripts/java-release-check.sh` checks `find`'s exit status before reading the staged-artifact inventory, compares staged artifacts with `cmp -s` so comparison errors fail closed, verifies both Maven 3.9 and Maven 3.10 `_remote.repositories` origin markers, and hardens release artifact signing.
+- `YamlV3Parser` and `AppRegistryValidator` decode YAML merge keys iteratively, `SqlSanitizer` aligns Unicode folding, and `O11yEnvParser` aligns env parsing.
+- `LogAttributeClassifier` and `ClassifiedLogRecord` hash raw PII before applying log length limits, bound `Value`/`BYTES` length limiting, and restore depth-before-budget traversal order.
 
 ### Deprecated
 
@@ -143,5 +149,6 @@ The first release. It implements spec 1.3.0.
 - `OtlpHttpReceiver`, which decodes OTLP/HTTP protobuf, plain or gzip, into the `opentelemetry-proto` types, with `spans`, `logRecords`, `metrics` and `metricPoints` and the `assertNoAttributeKey`, `assertNoAttributeValue` and `assertLogsCorrelated` assertions. There is no OTLP/gRPC receiver.
 - `libo11y-cli`: `libo11y registry check`, with the same output and exit statuses as the Go binary. The jar runs with `java -jar` when its dependency jars sit beside it.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/java/v0.1.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/java/v0.2.0...HEAD
+[0.2.0]: https://github.com/libo11y/libo11y/compare/java/v0.1.0...java/v0.2.0
 [0.1.0]: https://github.com/libo11y/libo11y/releases/tag/java/v0.1.0

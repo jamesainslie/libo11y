@@ -33,7 +33,7 @@ browsers, Manifest V3 extensions and React Native apps.
 | Rust | Implemented for Rust 1.88+ (`rust/v0.1.0`; `libo11y-sqlx` requires 1.94) | [`rust/`](rust/) |
 | Ruby | Implemented for Ruby 3.3 and 3.4 (`ruby/v0.2.0`) | [`ruby/`](ruby/) |
 | .NET | Implemented for .NET 10 (C#, `dotnet/v0.1.0`) | [`dotnet/`](dotnet/) |
-| Java | Implemented for Java 21+ (`java/v0.1.0`, OpenTelemetry, Micrometer, Spring Boot 4) | [`java/`](java/) |
+| Java | Implemented for Java 21+ (`java/v0.2.0`, OpenTelemetry, Micrometer, Spring Boot 4) | [`java/`](java/) |
 
 ## Design principles
 
@@ -676,7 +676,7 @@ documentation.
 <dependency>
     <groupId>ing.o11y</groupId>
     <artifactId>libo11y-spring-boot-starter</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 
@@ -719,18 +719,19 @@ error is an `O11yException` with a typed code. Closing the handle (`try` with
 resources) runs bounded concurrent shutdown across all three signals. Use
 `O11y.init` for non-global handles in tests and dependency injection.
 
-In Spring Boot applications, add `libo11y-spring-boot-starter` and set
-`spring.application.name` and `libo11y.environment`. Auto-configuration wires a
-single OTLP pipeline for OpenTelemetry, Micrometer (`O11yMeterRegistry` with
-sensitivity filtering and trace-based exemplars), `ObservationRegistry`,
-SLF4J/Logback, Spring MVC (one `SERVER` span and an
-`http.server.request.duration` histogram per request), `RestClient`,
-`RestTemplate`, JDBC `DataSource`, and `SmartLifecycle` graceful shutdown. The
-`Server-Timing` header (`libo11y.http.server-timing`) and the
-`o11y.request.summary` canonical line (`libo11y.http.canonical-line`) are
-opt-in. The starter installs no process globals unless
-`libo11y.install-global=true`. See [`java/README.md`](java/README.md) for the
-full Java documentation.
+In Spring Boot 4.2+ applications, add `libo11y-spring-boot-starter` and set
+`spring.application.name` and `libo11y.environment`. Auto-configuration extends
+Spring Boot's `spring-boot-starter-opentelemetry` and Micrometer Observation
+pipeline with libo11y's sensitivity policy, `O11yMeterRegistry` (with
+sensitivity filtering and trace-based exemplars, or Boot's OTLP meter registry
+via `libo11y.metrics-route=boot-otlp`), SLF4J/Logback, HTTP server/client
+observation conventions for Spring MVC, `RestClient`, `RestTemplate`,
+`WebClient`, and `@ImportHttpServices`, JDBC `DataSource`, and `SmartLifecycle`
+graceful shutdown. The `Server-Timing` header (`libo11y.http.server-timing`) and
+the `o11y.request.summary` canonical line (`libo11y.http.canonical-line`) are
+opt-in. The starter attaches to Boot's `OpenTelemetry` bean and installs no
+process globals. See [`java/README.md`](java/README.md) for the full Java
+documentation.
 
 ## Versioning
 
@@ -4568,7 +4569,7 @@ OpenTelemetry Ruby (`opentelemetry-sdk`, `opentelemetry-metrics-sdk`,
 by row. .NET (`dotnet/`, `dotnet/v0.1.0`)
 targets .NET 10 over `OpenTelemetry` 1.21.0 (`Activity`, `Meter`, `ILogger`),
 shipping `Libo11y.Spec`, `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db`,
-`Libo11y.Testing`, and `Libo11y.Cli`. Java (`java/`, `java/v0.1.0`) targets
+`Libo11y.Testing`, and `Libo11y.Cli`. Java (`java/`, `java/v0.2.0`) targets
 Java 21+ over OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer
 Tracing 1.8.0 and Spring Boot 4.2.0, shipping `libo11y-bom`, `libo11y-spec`,
 `libo11y`, `libo11y-micrometer`, `libo11y-spring-boot-starter`,
@@ -4803,7 +4804,7 @@ a deliberately different form or leave a gap.
 
 ## Java status
 
-The Java columns describe the `libo11y-*` Maven artifacts (`java/v0.1.0`) on
+The Java columns describe the `libo11y-*` Maven artifacts (`java/v0.2.0`) on
 Java 21 and later, built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0,
 Micrometer Tracing 1.8.0 and Spring Boot 4.2.0. The rows are the capabilities
 of the matrix above, in the same order.
@@ -4979,14 +4980,9 @@ them on 2026-11-28, and the next .NET release fixes them.
   from libo11y's own instrumentation.
 - The `o11y.config.*` keys differ from the registered ones.
 
-`java/v0.1.0` has this known defect. It is tracked in
-[#184](https://github.com/libo11y/libo11y/issues/184) and is being fixed
-for the next Java release.
-
-- The container detector reads the container ID from `/proc/self/cgroup`
-  only. On a cgroup v2 host it reports no `container.id`, and on a host that
-  is not a container it can report a short wrong value, such as `3` taken from
-  a systemd session scope name.
+`java/v0.1.0` had several, including cgroup v2 container ID detection
+([#184](https://github.com/libo11y/libo11y/issues/184)), which `java/v0.2.0`
+fixed. [`java/CHANGELOG.md`](../java/CHANGELOG.md) lists them.
 
 `ruby/v0.1.0` had several, which the first review of the Ruby implementation
 found and `ruby/v0.2.0` fixed. [`ruby/CHANGELOG.md`](../ruby/CHANGELOG.md)
@@ -8156,11 +8152,6 @@ requires.
 
 Java 21+ implementation of the libo11y telemetry contract ([docs/DESIGN.md](../docs/DESIGN.md)) built on OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer Tracing 1.8.0, and Spring Boot 4.2.0 (spec 1.3.0).
 
-This README describes the code on `main`, which has changes that are not
-released yet. [CHANGELOG.md](CHANGELOG.md) lists them under `Unreleased`.
-The README for the latest release is at the
-[`java/v0.1.0` tag](https://github.com/libo11y/libo11y/blob/java/v0.1.0/java/README.md).
-
 ## Modules (`groupId: ing.o11y`)
 
 | Artifact | Purpose |
@@ -8184,7 +8175,7 @@ the dependencies:
         <dependency>
             <groupId>ing.o11y</groupId>
             <artifactId>libo11y-bom</artifactId>
-            <version>0.1.0</version>
+            <version>0.2.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -8232,8 +8223,8 @@ with its POM, sources and javadoc in Maven repository layout. Download and
 unpack it next to your build:
 
 ```sh
-curl -fsSLO https://github.com/libo11y/libo11y/releases/download/java/v0.1.0/libo11y-java-v0.1.0-maven-repository.tar.gz
-tar -xzf libo11y-java-v0.1.0-maven-repository.tar.gz
+curl -fsSLO https://github.com/libo11y/libo11y/releases/download/java/v0.2.0/libo11y-java-v0.2.0-maven-repository.tar.gz
+tar -xzf libo11y-java-v0.2.0-maven-repository.tar.gz
 ```
 
 Then add the directory as a repository. In Maven:
@@ -8242,7 +8233,7 @@ Then add the directory as a repository. In Maven:
 <repositories>
     <repository>
         <id>libo11y-release</id>
-        <url>file://${project.basedir}/libo11y-java-v0.1.0-maven-repository</url>
+        <url>file://${project.basedir}/libo11y-java-v0.2.0-maven-repository</url>
     </repository>
 </repositories>
 ```
@@ -8251,7 +8242,7 @@ In Gradle:
 
 ```kotlin
 repositories {
-    maven { url = uri("libo11y-java-v0.1.0-maven-repository") }
+    maven { url = uri("libo11y-java-v0.2.0-maven-repository") }
     mavenCentral()
 }
 ```
@@ -8798,7 +8789,7 @@ code is `INVALID_CARRIER`.
 `libo11y-cli` validates application registry files:
 
 ```sh
-java -jar libo11y-cli-0.1.0.jar registry check registry.yaml
+java -jar libo11y-cli-0.2.0.jar registry check registry.yaml
 ```
 
 The dependency jars must sit beside the CLI jar. The command prints one
