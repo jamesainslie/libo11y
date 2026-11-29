@@ -61,6 +61,9 @@ internal sealed class PolicyActivityExporter(BaseExporter<Activity> inner, Sensi
     }
 }
 
+// The SDK preserves the typed attribute list when it calls log processors.
+internal sealed class ClassifiedLogAttributes(int capacity) : List<KeyValuePair<string, object?>>(capacity);
+
 /// <summary>
 /// Classifies attributes on direct OpenTelemetry LogRecords before export.
 /// </summary>
@@ -68,9 +71,8 @@ internal sealed class PolicyLogRecordProcessor(SensitivityPolicy policy) : BaseP
 {
     public override void OnEnd(LogRecord data)
     {
-        if (data.Attributes is null || data.Attributes.Count == 0) return;
-        var classified = policy.ClassifyLogAttributes(data.Attributes);
-        data.Attributes = classified.Select(kv => new KeyValuePair<string, object?>(kv.Key, kv.Value)).ToList();
+        if (data.Attributes is not { Count: > 0 } attributes || attributes is ClassifiedLogAttributes) return;
+        data.Attributes = [.. policy.ClassifyLogAttributes(attributes)];
     }
 }
 
@@ -196,6 +198,9 @@ internal sealed class O11yLogRouter(
             }
 
             var classified = policy.ClassifyLogAttributes(rawAttrs, attrReplacer);
+            classified.Remove("trace_id");
+            classified.Remove("span_id");
+            classified.Remove("{OriginalFormat}");
             var record = new O11yLogRecord(now, now, sevNum, sevText, body, eventName, traceId, spanId, classified);
 
             if (consoleEnabled && consoleWriter is not null && (forced || level >= consoleLevel))
@@ -232,7 +237,7 @@ internal sealed class O11yLogRouter(
             {
                 try
                 {
-                    var state = new List<KeyValuePair<string, object?>>(classified.Count + 1);
+                    var state = new ClassifiedLogAttributes(classified.Count + 1);
                     foreach (var (k, v) in classified)
                     {
                         state.Add(new KeyValuePair<string, object?>(k, v));
@@ -296,13 +301,14 @@ internal sealed class O11yLoggerProvider(O11yLogRouter router) : ILoggerProvider
             Func<TState, Exception?, string> formatter)
         {
             if (!IsEnabled(logLevel)) return;
-            string body = formatter(state, exception);
+            string? template = null;
             var attrs = new Dictionary<string, object?>(StringComparer.Ordinal);
             if (state is IEnumerable<KeyValuePair<string, object?>> kvs)
             {
                 foreach (var (k, v) in kvs)
                 {
-                    if (k != "{OriginalFormat}") attrs[k] = v;
+                    if (k == "{OriginalFormat}") template = v as string;
+                    else attrs[k] = v;
                 }
             }
             if (exception is not null)
@@ -311,7 +317,8 @@ internal sealed class O11yLoggerProvider(O11yLogRouter router) : ILoggerProvider
                 attrs["exception.message"] = exception.Message;
                 attrs["error.type"] = exception.GetType().FullName ?? exception.GetType().Name;
             }
-            router.Emit(logLevel, body, attrs, eventName: string.IsNullOrEmpty(eventId.Name) ? null : eventId.Name);
+            router.Emit(logLevel, template ?? formatter(state, exception), attrs,
+                eventName: string.IsNullOrEmpty(eventId.Name) ? null : eventId.Name);
         }
     }
 }

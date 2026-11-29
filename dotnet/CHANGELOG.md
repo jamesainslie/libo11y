@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve structured `ILogger` message templates across console, OTLP and extra sinks so classified values stay in attributes.
+- Apply log attribute policy once before fan-out and reserve `trace_id` and `span_id` for correlation.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added
