@@ -61,6 +61,11 @@ public static class O11yEnv
     private sealed class HermeticMap : Dictionary<string, string> { }
 }
 
+/// <summary>Configuration for a telemetry handle.</summary>
+/// <remarks>
+/// Exporters, metric readers, and span and log processors supplied here become SDK-owned when
+/// initialization begins. Use separate instances for separate telemetry handles.
+/// </remarks>
 public sealed class O11yOptions
 {
     public string? ServiceName { get; set; }

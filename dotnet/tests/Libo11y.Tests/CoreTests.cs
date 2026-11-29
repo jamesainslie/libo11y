@@ -139,6 +139,8 @@ public sealed class CoreTests : IDisposable
         var enteredCanary = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var finishCanary = new ManualResetEventSlim();
         var first = HermeticOptions("first-global");
+        var sharedExporter = new DisposalTrackingExporter<Activity>();
+        first.SpanExporter = sharedExporter;
         first.ExtraLogSinks.Add(_ =>
         {
             enteredCanary.SetResult();
@@ -146,6 +148,9 @@ public sealed class CoreTests : IDisposable
         });
 
         var second = HermeticOptions("second-global");
+        var unusedExporter = new DisposalTrackingExporter<LogRecord>();
+        second.SpanExporter = sharedExporter;
+        second.LogExporter = unusedExporter;
         int secondCanaries = 0;
         second.ExtraLogSinks.Add(_ => secondCanaries++);
         var firstSetup = Task.Run(() => O11y.Setup(first));
@@ -157,12 +162,15 @@ public sealed class CoreTests : IDisposable
                 using var losingSetup = O11y.Setup(second);
             });
             Assert.Equal(0, secondCanaries);
+            Assert.Equal((1, 1), (unusedExporter.Shutdowns, unusedExporter.Disposals));
+            Assert.Equal((0, 0), (sharedExporter.Shutdowns, sharedExporter.Disposals));
         }
         finally
         {
             finishCanary.Set();
             using var winner = await firstSetup.WaitAsync(TimeSpan.FromSeconds(5));
         }
+        Assert.Equal((1, 1), (sharedExporter.Shutdowns, sharedExporter.Disposals));
     }
 
     [Theory]
@@ -193,6 +201,60 @@ public sealed class CoreTests : IDisposable
         if (metrics is not null) Assert.Equal(1, metrics.Disposals);
         Assert.False(source.HasListeners());
         using var replacement = O11y.Setup(HermeticOptions("recovered-global"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Init_ClosesInjectedComponentsThatNeverReachAProvider(bool disabled)
+    {
+        var spans = new DisposalTrackingExporter<Activity>();
+        var metrics = new DisposalTrackingExporter<Metric>();
+        var logs = new DisposalTrackingExporter<LogRecord>();
+        var spanProcessor = new DisposalTrackingProcessor<Activity>();
+        var logProcessor = new DisposalTrackingProcessor<LogRecord>();
+        var options = HermeticOptions("unattached-injected-components");
+        options.SpanExporter = spans;
+        options.MetricReader = new BaseExportingMetricReader(metrics);
+        options.LogExporter = logs;
+        options.SpanProcessors.Add(spanProcessor);
+        options.LogProcessors.Add(logProcessor);
+        if (disabled) options.Env = new Dictionary<string, string> { ["OTEL_SDK_DISABLED"] = "true" };
+        else options.Environment = "invalid";
+
+        using var telemetry = disabled ? O11y.Init(options) : null;
+        if (!disabled)
+        {
+            Assert.Throws<InvalidEnvironmentException>(() =>
+            {
+                using var unexpected = O11y.Init(options);
+            });
+        }
+
+        Assert.Equal((1, 1), (spans.Shutdowns, spans.Disposals));
+        Assert.Equal((1, 1), (metrics.Shutdowns, metrics.Disposals));
+        Assert.Equal((1, 1), (logs.Shutdowns, logs.Disposals));
+        Assert.Equal((1, 1), (spanProcessor.Shutdowns, spanProcessor.Disposals));
+        Assert.Equal((1, 1), (logProcessor.Shutdowns, logProcessor.Disposals));
+    }
+
+    [Fact]
+    public void Init_OwnsEachInjectedProcessorInstanceOnce()
+    {
+        var spans = new DisposalTrackingProcessor<Activity>();
+        var logs = new DisposalTrackingProcessor<LogRecord>();
+        var options = HermeticOptions("duplicate-processor");
+        options.SpanProcessors = [spans, spans];
+        options.LogProcessors = [logs, logs];
+
+        using var telemetry = O11y.Init(options);
+        Assert.Equal((0, 0), (spans.Shutdowns, spans.Disposals));
+        Assert.Equal((0, 0), (logs.Shutdowns, logs.Disposals));
+
+        var report = telemetry.Shutdown();
+        Assert.Equal((1, 1), (spans.Shutdowns, spans.Disposals));
+        Assert.Equal((1, 1), (logs.Shutdowns, logs.Disposals));
+        Assert.True(report.IsOk);
     }
 
     [Fact]
@@ -500,12 +562,19 @@ public sealed class CoreTests : IDisposable
     private sealed class DisposalTrackingExporter<T>(Action? onDispose = null, Action? onExport = null)
         : BaseExporter<T> where T : class
     {
+        public int Shutdowns { get; private set; }
         public int Disposals { get; private set; }
 
         public override ExportResult Export(in Batch<T> batch)
         {
             onExport?.Invoke();
             return ExportResult.Success;
+        }
+
+        protected override bool OnShutdown(int timeoutMilliseconds)
+        {
+            Shutdowns++;
+            return base.OnShutdown(timeoutMilliseconds);
         }
 
         protected override void Dispose(bool disposing)
@@ -515,6 +584,24 @@ public sealed class CoreTests : IDisposable
                 Disposals++;
                 onDispose?.Invoke();
             }
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class DisposalTrackingProcessor<T> : BaseProcessor<T> where T : class
+    {
+        public int Shutdowns { get; private set; }
+        public int Disposals { get; private set; }
+
+        protected override bool OnShutdown(int timeoutMilliseconds)
+        {
+            Shutdowns++;
+            return base.OnShutdown(timeoutMilliseconds);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Disposals++;
             base.Dispose(disposing);
         }
     }

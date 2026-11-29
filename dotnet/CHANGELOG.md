@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Honor each concurrent shutdown caller's wait deadline while sharing one provider shutdown and its final result.
 - Reject setup when an injected log exporter fails to accept the startup canary. Report failed shutdown signals through `o11y.telemetry.dropped` on the JSON console and extra sinks.
 - Report injected span and log export failures that occur during flush or shutdown.
+- Close injected exporters, readers, and processors when initialization fails or disables the SDK. A rejected global setup leaves components already owned by the active setup with that owner.
+- Register each injected processor instance once.
 
 ## [0.1.0] - 2026-11-28
 

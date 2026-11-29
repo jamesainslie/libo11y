@@ -24,7 +24,7 @@ namespace Libo11y;
 public static class O11y
 {
     private static readonly object GlobalLock = new();
-    private static object? _globalClaim;
+    private static InjectedComponents? _globalClaim;
 
     /// <summary>
     /// The libo11y .NET release this assembly was built from, such as <c>0.1.0</c>.
@@ -51,32 +51,46 @@ public static class O11y
     public static Telemetry Setup(O11yOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        var claim = new object();
+        var injected = new InjectedComponents(options);
+        InjectedComponents? active;
         lock (GlobalLock)
         {
-            if (_globalClaim is not null) throw new AlreadySetupException();
-            _globalClaim = claim;
+            active = _globalClaim;
+            _globalClaim ??= injected;
         }
 
         try
         {
-            return Build(options, claim);
+            using (injected)
+            {
+                if (active is not null)
+                {
+                    injected.PreserveOwnedBy(active);
+                    throw new AlreadySetupException();
+                }
+                return Build(options, injected, installGlobals: true);
+            }
         }
         catch
         {
-            ReleaseGlobalClaim(claim);
+            if (active is null) ReleaseGlobalClaim(injected);
             throw;
         }
     }
 
-    public static Telemetry Init(O11yOptions options) => Build(options, globalClaim: null);
+    public static Telemetry Init(O11yOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        using var injected = new InjectedComponents(options);
+        return Build(options, injected, installGlobals: false);
+    }
 
     public static void ResetGlobalForTesting()
     {
         lock (GlobalLock) _globalClaim = null;
     }
 
-    private static void ReleaseGlobalClaim(object claim)
+    private static void ReleaseGlobalClaim(InjectedComponents claim)
     {
         lock (GlobalLock)
         {
@@ -158,12 +172,12 @@ public static class O11y
         return (sampler, name);
     }
 
-    private static Telemetry Build(O11yOptions options, object? globalClaim)
+    private static Telemetry Build(O11yOptions options, InjectedComponents injected, bool installGlobals)
     {
         var rollback = new Stack<IDisposable>();
         try
         {
-            return Build(options, globalClaim, rollback);
+            return Build(options, injected, installGlobals, rollback);
         }
         catch
         {
@@ -175,9 +189,9 @@ public static class O11y
         }
     }
 
-    private static Telemetry Build(O11yOptions options, object? globalClaim, Stack<IDisposable> rollback)
+    private static Telemetry Build(
+        O11yOptions options, InjectedComponents injected, bool installGlobals, Stack<IDisposable> rollback)
     {
-        ArgumentNullException.ThrowIfNull(options);
         var ownedDisposables = new List<IDisposable>();
         void Own(IDisposable disposable)
         {
@@ -300,10 +314,15 @@ public static class O11y
                 tb.AddSource(src);
             }
 
-            if (options.SpanExporter is not null)
+            if (options.SpanExporter is { } spanExporter)
             {
                 traceExportFailures = new ExportFailures();
-                tb.AddProcessor(new ObservedActivityExportProcessor(options.SpanExporter, traceExportFailures));
+                var processor = new ObservedActivityExportProcessor(spanExporter, traceExportFailures);
+                tb.AddProcessor(_ =>
+                {
+                    injected.Transfer(spanExporter);
+                    return processor;
+                });
             }
             else if (traceClient is not null)
             {
@@ -338,9 +357,10 @@ public static class O11y
                 tb.AddConsoleExporter();
             }
 
-            foreach (var sp in options.SpanProcessors)
+            foreach (var processor in options.SpanProcessors
+                .Distinct<BaseProcessor<Activity>>(ReferenceEqualityComparer.Instance))
             {
-                tb.AddProcessor(sp);
+                tb.AddProcessor(_ => injected.Transfer(processor));
             }
 
             tracerProvider = tb.Build();
@@ -381,9 +401,9 @@ public static class O11y
                 mb.AddView(instrument => relay.IsExportInstrument(instrument) && matches(instrument.Name) ? view : null);
             }
 
-            if (options.MetricReader is not null)
+            if (options.MetricReader is { } metricReader)
             {
-                mb.AddReader(options.MetricReader);
+                mb.AddReader(_ => injected.Transfer(metricReader));
             }
             else if (metricClient is not null)
             {
@@ -441,13 +461,12 @@ public static class O11y
 
         if (!sdkDisabled)
         {
-            var processors = new List<BaseProcessor<LogRecord>> { new PolicyLogRecordProcessor(policy) };
-            if (options.LogExporter is not null)
+            var logExporter = options.LogExporter;
+            if (logExporter is not null)
             {
                 logExportFailures = new ExportFailures();
                 logExportProcessor = new ObservedLogExportProcessor(
-                    options.LogExporter, logExportFailures, checkCanary: globalClaim is not null);
-                processors.Add(logExportProcessor);
+                    logExporter, logExportFailures, checkCanary: installGlobals);
             }
 
             Uri? otlpEndpoint = null;
@@ -468,11 +487,6 @@ public static class O11y
                 exportTimeout = O11yEnvParser.ParseInt(envMap, "OTEL_BLRP_EXPORT_TIMEOUT", 30_000);
             }
 
-            foreach (var lp in options.LogProcessors)
-            {
-                processors.Add(lp);
-            }
-
             var logServices = new ServiceCollection();
             ConfigureSdkEnvironment(logServices);
             logServices.AddLogging(builder =>
@@ -484,9 +498,19 @@ public static class O11y
                     o.IncludeFormattedMessage = true;
                     o.IncludeScopes = true;
                     o.ParseStateValues = true;
-                    foreach (var proc in processors)
+                    o.AddProcessor(new PolicyLogRecordProcessor(policy));
+                    if (logExporter is not null && logExportProcessor is { } exporterProcessor)
                     {
-                        o.AddProcessor(proc);
+                        o.AddProcessor(_ =>
+                        {
+                            injected.Transfer(logExporter);
+                            return exporterProcessor;
+                        });
+                    }
+                    foreach (var processor in options.LogProcessors
+                        .Distinct<BaseProcessor<LogRecord>>(ReferenceEqualityComparer.Instance))
+                    {
+                        o.AddProcessor(_ => injected.Transfer(processor));
                     }
                     if (otlpEndpoint is not null && logClient is not null)
                     {
@@ -535,7 +559,7 @@ public static class O11y
         rollback.Push(loggerFactory);
 
         // Startup canary on global setup only (before installing globals)
-        if (globalClaim is not null)
+        if (installGlobals)
         {
             var canaryAttrs = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var (key, value) in cfg)
@@ -559,8 +583,8 @@ public static class O11y
             }
         }
 
-        Action? onGlobalShutdown = globalClaim is not null
-            ? () => ReleaseGlobalClaim(globalClaim)
+        Action? onGlobalShutdown = installGlobals
+            ? () => ReleaseGlobalClaim(injected)
             : null;
 
         var telemetry = new Telemetry(
@@ -582,11 +606,11 @@ public static class O11y
             onGlobalShutdown: onGlobalShutdown,
             ownedDisposables: ownedDisposables);
 
-        if (globalClaim is not null)
+        if (installGlobals)
         {
             lock (GlobalLock)
             {
-                if (!ReferenceEquals(_globalClaim, globalClaim)) throw new AlreadySetupException();
+                if (!ReferenceEquals(_globalClaim, injected)) throw new AlreadySetupException();
                 Sdk.SetDefaultTextMapPropagator(propagator);
             }
         }
