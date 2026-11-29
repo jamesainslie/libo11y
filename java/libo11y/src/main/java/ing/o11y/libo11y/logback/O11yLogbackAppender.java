@@ -5,6 +5,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.classic.spi.IThrowableProxy;
+import ch.qos.logback.classic.spi.ThrowableProxy;
 import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import ch.qos.logback.core.Appender;
 import ch.qos.logback.core.ConsoleAppender;
@@ -35,6 +36,11 @@ import org.slf4j.helpers.MessageFormatter;
  * it detaches exactly that appender. While libo11y's console leg is enabled, an installation also
  * detaches the root logger's {@link ConsoleAppender}s, which would otherwise print every event a
  * second time without classification, and restores them when the last such installation is closed.
+ *
+ * <p>Records carry the event's own timestamp ({@link ILoggingEvent#getInstant()}) so they keep
+ * their occurrence time even behind a Logback {@code AsyncAppender}. Trace correlation reads
+ * {@link Context#current()} when the event is appended, so automatic trace correlation requires
+ * synchronous attachment (or propagating the OpenTelemetry context onto the worker thread).
  *
  * <p>A log line emitted on the same thread while any libo11y appender is appending (by a sink or
  * an exporter, for example) is not routed back through libo11y. Events from the OpenTelemetry
@@ -182,20 +188,42 @@ public final class O11yLogbackAppender extends UnsynchronizedAppenderBase<ILoggi
         Severity severity = mapSeverity(event.getLevel());
         IThrowableProxy tp = event.getThrowableProxy();
         if (tp != null) {
-            attrs.put("exception.type", tp.getClassName());
-            if (tp.getMessage() != null) {
-                attrs.put("exception.message", tp.getMessage());
+            if (tp.getClassName() != null) {
+                attrs.put("exception.type", tp.getClassName());
+                if (severity == Severity.ERROR) {
+                    attrs.put("error.type", tp.getClassName());
+                }
             }
-            attrs.put("exception.stacktrace", ThrowableProxyUtil.asString(tp));
-            if (severity == Severity.ERROR) {
-                attrs.put("error.type", tp.getClassName());
+            if (isCleanThrowableProxy(tp)) {
+                if (tp.getMessage() != null) {
+                    attrs.put("exception.message", tp.getMessage());
+                }
+                attrs.put("exception.stacktrace", ThrowableProxyUtil.asString(tp));
+            } else if (tp.getMessage() != null) {
+                attrs.put("exception.message", Redact.REDACTED);
             }
         }
         if (isOpenTelemetryDiagnostic(event.getLoggerName())) {
-            telemetry.logger().emitLocal(Context.current(), severity, formatMessage(event), attrs);
+            telemetry.logger().emitLocal(Context.current(), event.getInstant(), severity, formatMessage(event), attrs);
             return;
         }
-        telemetry.logger().emit(Context.current(), severity, formatMessage(event), null, attrs, false);
+        telemetry
+                .logger()
+                .emit(Context.current(), event.getInstant(), severity, formatMessage(event), null, attrs, false);
+    }
+
+    /**
+     * Reports whether {@code tp} wraps a real {@link Throwable} whose fields, causes, and
+     * suppressed exceptions carry no capture-time protection. Any proxy whose underlying throwable
+     * is unavailable or fails {@link Redact#scrub(Object)} fails closed so exception messages and
+     * stack traces cannot leak protected fields.
+     */
+    private static boolean isCleanThrowableProxy(IThrowableProxy tp) {
+        if (tp.getClass() != ThrowableProxy.class) {
+            return false;
+        }
+        Throwable raw = ((ThrowableProxy) tp).getThrowable();
+        return raw != null && !Redact.REDACTED.equals(Redact.scrub(raw));
     }
 
     /** Reports whether {@code loggerName} is {@code io.opentelemetry} or a logger below it. */

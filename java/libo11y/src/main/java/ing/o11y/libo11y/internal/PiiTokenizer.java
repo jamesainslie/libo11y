@@ -1,10 +1,13 @@
 package ing.o11y.libo11y.internal;
 
+import io.opentelemetry.api.common.KeyValue;
+import io.opentelemetry.api.common.Value;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
 import java.math.RoundingMode;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
@@ -14,6 +17,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -59,6 +63,19 @@ public final class PiiTokenizer {
     private record ObjPair(String key, Object value) {}
 
     public static String canonicalFloat(double value) {
+        return formatFloat(value, -4, 6, true);
+    }
+
+    /**
+     * Formats a finite float as Go's {@code encoding/json} and {@code slog.NewJSONHandler} do:
+     * fixed notation for {@code 1e-6 <= |v| < 1e21} without a trailing {@code .0}, and lowercase
+     * scientific notation ({@code 1e-7}, {@code 1e+21}) outside that range.
+     */
+    public static String canonicalJsonFloat(double value) {
+        return formatFloat(value, -6, 21, false);
+    }
+
+    private static String formatFloat(double value, int minFixedExp, int maxFixedExp, boolean padTwoDigitExp) {
         if (Double.isNaN(value)) {
             return "NaN";
         }
@@ -128,11 +145,13 @@ public final class PiiTokenizer {
         }
 
         String prefix = neg ? "-" : "";
-        if (exp < -4 || exp >= 6) {
+        if (exp < minFixedExp || exp >= maxFixedExp) {
             String body = digits.length() == 1 ? digits : digits.charAt(0) + "." + digits.substring(1);
             String sign = exp >= 0 ? "+" : "-";
             int absExp = Math.abs(exp);
-            String expFmt = absExp < 100 ? String.format(Locale.ROOT, "%02d", absExp) : Integer.toString(absExp);
+            String expFmt = padTwoDigitExp && absExp < 100
+                    ? String.format(Locale.ROOT, "%02d", absExp)
+                    : Integer.toString(absExp);
             return prefix + body + "e" + sign + expFmt;
         }
 
@@ -273,6 +292,9 @@ public final class PiiTokenizer {
         if (value instanceof byte[] bytes) {
             return Base64.getEncoder().encodeToString(bytes);
         }
+        if (value instanceof Value<?> otelValue) {
+            return buildOtelValue(otelValue, depth, walk);
+        }
         if (value instanceof Map<?, ?> map) {
             if (!walk.enter(map)) {
                 return CANONICAL_TRUNCATED;
@@ -326,6 +348,66 @@ public final class PiiTokenizer {
             }
         }
         return value.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object buildOtelValue(Value<?> v, int depth, Walk walk) {
+        return switch (v.getType()) {
+            case EMPTY -> "";
+            case STRING -> String.valueOf(v.getValue());
+            case BOOLEAN -> Boolean.TRUE.equals(v.getValue()) ? "true" : "false";
+            case LONG -> String.valueOf(v.getValue());
+            case DOUBLE -> canonicalFloat(((Number) v.getValue()).doubleValue());
+            case BYTES -> {
+                ByteBuffer buf = ((ByteBuffer) v.getValue()).duplicate();
+                byte[] bytes = new byte[buf.remaining()];
+                buf.get(bytes);
+                yield Base64.getEncoder().encodeToString(bytes);
+            }
+            case ARRAY -> {
+                if (!walk.enter(v)) {
+                    yield CANONICAL_TRUNCATED;
+                }
+                try {
+                    List<Value<?>> elements = (List<Value<?>>) v.getValue();
+                    List<Object> list = new ArrayList<>(elements.size());
+                    for (Value<?> el : elements) {
+                        list.add(buildNode(el, depth + 1, walk));
+                    }
+                    yield list;
+                } finally {
+                    walk.leave(v);
+                }
+            }
+            case KEY_VALUE_LIST -> {
+                if (!walk.enter(v)) {
+                    yield CANONICAL_TRUNCATED;
+                }
+                try {
+                    List<KeyValue> members = (List<KeyValue>) v.getValue();
+                    if (members.isEmpty()) {
+                        yield EMPTY_OBJECT;
+                    }
+                    Map<String, Value<?>> collapsed = new LinkedHashMap<>();
+                    for (KeyValue m : members) {
+                        collapsed.put(m.getKey(), m.getValue());
+                    }
+                    List<Entry> pairs = new ArrayList<>(collapsed.size());
+                    for (Map.Entry<String, Value<?>> e : collapsed.entrySet()) {
+                        String ks = e.getKey() == null ? "" : e.getKey();
+                        pairs.add(new Entry(ks.getBytes(StandardCharsets.UTF_8), ks, e.getValue()));
+                    }
+                    pairs.sort((a, b) -> Arrays.compareUnsigned(a.utf8Key(), b.utf8Key()));
+                    List<ObjPair> out = new ArrayList<>(pairs.size());
+                    for (Entry e : pairs) {
+                        out.add(new ObjPair(e.key(), buildNode(e.val(), depth + 1, walk)));
+                    }
+                    yield out;
+                } finally {
+                    walk.leave(v);
+                }
+            }
+        };
     }
 
     public static String canonicalValue(@Nullable Object value) {

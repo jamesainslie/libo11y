@@ -1,11 +1,13 @@
 package ing.o11y.libo11y;
 
+import ing.o11y.libo11y.internal.PiiTokenizer;
 import ing.o11y.libo11y.internal.SensitivityPolicy;
 import ing.o11y.libo11y.internal.SeverityNames;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
+import io.opentelemetry.api.common.KeyValue;
 import io.opentelemetry.api.common.Value;
 import io.opentelemetry.api.logs.LogRecordBuilder;
 import io.opentelemetry.api.logs.Logger;
@@ -17,6 +19,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -126,7 +129,20 @@ public final class StructuredLogger {
         this.consoleOutput = consoleOutput;
         this.attrReplacer = attrReplacer;
         this.extraSinks = extraSinks == null ? List.of() : List.copyOf(extraSinks);
-        this.boundAttrs = boundAttrs == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(boundAttrs));
+        this.boundAttrs = copyNonNullKeys(boundAttrs);
+    }
+
+    private static Map<String, Object> copyNonNullKeys(@Nullable Map<String, Object> attrs) {
+        if (attrs == null || attrs.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> copy = new LinkedHashMap<>(attrs.size());
+        for (Map.Entry<String, Object> e : attrs.entrySet()) {
+            if (e.getKey() != null) {
+                copy.put(e.getKey(), e.getValue());
+            }
+        }
+        return copy.isEmpty() ? Map.of() : Collections.unmodifiableMap(copy);
     }
 
     /**
@@ -139,7 +155,11 @@ public final class StructuredLogger {
     public StructuredLogger with(@Nullable Map<String, Object> attrs) {
         Map<String, Object> merged = new LinkedHashMap<>(boundAttrs);
         if (attrs != null) {
-            merged.putAll(attrs);
+            for (Map.Entry<String, Object> e : attrs.entrySet()) {
+                if (e.getKey() != null) {
+                    merged.put(e.getKey(), e.getValue());
+                }
+            }
         }
         return new StructuredLogger(
                 otelLogger,
@@ -161,9 +181,11 @@ public final class StructuredLogger {
      * @param value the attribute value; a {@code null} value is left off every record
      * @return the child logger
      */
-    public StructuredLogger with(String key, @Nullable Object value) {
+    public StructuredLogger with(@Nullable String key, @Nullable Object value) {
         Map<String, Object> merged = new LinkedHashMap<>(boundAttrs);
-        merged.put(key, value);
+        if (key != null) {
+            merged.put(key, value);
+        }
         return new StructuredLogger(
                 otelLogger,
                 policy,
@@ -305,7 +327,32 @@ public final class StructuredLogger {
             @Nullable String eventName,
             @Nullable Map<String, Object> attrs,
             boolean bypassLevelGate) {
-        emitRecord(context, severity, message, eventName, attrs, bypassLevelGate, false, true);
+        emitRecord(context, null, severity, message, eventName, attrs, bypassLevelGate, false, true);
+    }
+
+    /**
+     * Emits one record on every leg with an explicit event timestamp (for log bridges such as
+     * Logback that carry the time the event occurred rather than the time an async worker writes
+     * it). A {@code null} timestamp defaults to {@link Instant#now()}.
+     *
+     * @param context the context whose span the record is correlated with, or {@code null} for the
+     *     current one
+     * @param timestamp when the event happened, or {@code null} for now
+     * @param severity the record's severity
+     * @param message the message, or {@code null} for none
+     * @param eventName the event name, or {@code null} for an ordinary record
+     * @param attrs the attributes, or {@code null}
+     * @param bypassLevelGate {@code true} to write the record whatever the minimum level
+     */
+    public void emit(
+            @Nullable Context context,
+            @Nullable Instant timestamp,
+            Severity severity,
+            @Nullable String message,
+            @Nullable String eventName,
+            @Nullable Map<String, Object> attrs,
+            boolean bypassLevelGate) {
+        emitRecord(context, timestamp, severity, message, eventName, attrs, bypassLevelGate, false, true);
     }
 
     /**
@@ -321,7 +368,26 @@ public final class StructuredLogger {
      */
     public void emitLocal(
             @Nullable Context context, Severity severity, String message, @Nullable Map<String, Object> attrs) {
-        emitRecord(context, severity, message, null, attrs, false, false, false);
+        emitRecord(context, null, severity, message, null, attrs, false, false, false);
+    }
+
+    /**
+     * Emits a local-only record with an explicit event timestamp, as {@link #emitLocal(Context,
+     * Severity, String, Map)} does.
+     *
+     * @param context the context whose span the record is correlated with, or null for the current one
+     * @param timestamp when the event happened, or {@code null} for now
+     * @param severity the record's severity, gated by the minimum level
+     * @param message the record's message
+     * @param attrs the record's attributes, or null
+     */
+    public void emitLocal(
+            @Nullable Context context,
+            @Nullable Instant timestamp,
+            Severity severity,
+            String message,
+            @Nullable Map<String, Object> attrs) {
+        emitRecord(context, timestamp, severity, message, null, attrs, false, false, false);
     }
 
     /**
@@ -335,7 +401,7 @@ public final class StructuredLogger {
             String message,
             @Nullable String eventName,
             @Nullable Map<String, Object> attrs) {
-        emitRecord(context, severity, message, eventName, attrs, true, false, false);
+        emitRecord(context, null, severity, message, eventName, attrs, true, false, false);
     }
 
     /**
@@ -343,11 +409,12 @@ public final class StructuredLogger {
      * {@link O11y#setup} can fail with {@code CANARY_REJECTED}.
      */
     void emitStartupCanary(@Nullable Context context, String eventName, @Nullable Map<String, Object> attrs) {
-        emitRecord(context, Severity.INFO, eventName, eventName, attrs, true, true, true);
+        emitRecord(context, null, Severity.INFO, eventName, eventName, attrs, true, true, true);
     }
 
     private void emitRecord(
             @Nullable Context context,
+            @Nullable Instant timestamp,
             Severity severity,
             @Nullable String message,
             @Nullable String eventName,
@@ -361,45 +428,66 @@ public final class StructuredLogger {
             return;
         }
 
+        boolean hasEventName = eventName != null && !eventName.isEmpty();
         Map<String, Object> merged = new LinkedHashMap<>(boundAttrs);
         if (attrs != null) {
-            merged.putAll(attrs);
-        }
-        if (eventName != null && !eventName.isEmpty()) {
-            merged.put(Spec.EVENT_NAME_KEY, eventName);
+            for (Map.Entry<String, Object> e : attrs.entrySet()) {
+                if (e.getKey() != null) {
+                    merged.put(e.getKey(), e.getValue());
+                }
+            }
         }
 
-        // Scrub capture-time @O11yRedact / Secret / Masked objects first
-        Map<String, Object> scrubbed = new LinkedHashMap<>(merged.size());
+        // Scrub capture-time @O11yRedact / Secret / Masked / Value objects with a fresh node budget
+        // per top-level attribute, matching SensitivityPolicy and Go's per-attribute composite walk.
+        Map<String, Object> scrubbed = new LinkedHashMap<>(Math.min(merged.size(), 64));
         for (Map.Entry<String, Object> e : merged.entrySet()) {
-            Object val = Redact.scrub(e.getValue());
+            String key = e.getKey();
+            if (key == null || (hasEventName && Spec.EVENT_NAME_KEY.equals(key))) {
+                continue;
+            }
+            Object val = Redact.scrubBounded(e.getValue(), new Redact.Budget(SensitivityPolicy.MAX_NODES));
             if (attrReplacer != null) {
-                val = attrReplacer.apply(e.getKey(), val);
+                val = attrReplacer.apply(key, val);
+                if (val != null) {
+                    val = Redact.scrubBounded(val, new Redact.Budget(SensitivityPolicy.MAX_NODES));
+                }
             }
             // After the replacer, so only the correlation layer writes trace_id and span_id.
-            if (val != null && !RESERVED_KEYS.contains(e.getKey())) {
-                scrubbed.put(e.getKey(), val);
+            if (val != null && !RESERVED_KEYS.contains(key)) {
+                scrubbed.put(key, val);
             }
         }
 
         // Single SensitivityPolicy pass (counts violations once per emitted record)
         Map<String, Object> clean = policy.classifyLogMap(scrubbed, true);
+        if (hasEventName) {
+            Map<String, Object> withEvent = new LinkedHashMap<>(clean.size() + 1);
+            withEvent.putAll(clean);
+            withEvent.put(Spec.EVENT_NAME_KEY, eventName);
+            clean = withEvent;
+        }
+
+        // Freeze every nested container and isolate mutable byte[] leaves before any sink sees them.
+        boolean[] hasBytes = {false};
+        Map<String, Object> frozen = freezeMap(clean, hasBytes);
+
+        // Build immutable OTLP attributes before extra sinks run, so a sink cannot mutate them.
+        Attributes otelAttrs = null;
+        if (otelLogger != null && toOtlp) {
+            AttributesBuilder ab = Attributes.builder();
+            putOtelAttributes(frozen, ab);
+            otelAttrs = ab.build();
+        }
 
         SpanContext sc = Span.fromContext(ctx).getSpanContext();
         String traceId = sc.isValid() ? sc.getTraceId() : "";
         String spanId = sc.isValid() ? sc.getSpanId() : "";
         String traceFlags = sc.isValid() ? sc.getTraceFlags().asHex() : "";
 
-        Instant now = Instant.now();
-        LogEntry entry = new LogEntry(
-                now,
-                severity,
-                message == null ? "" : message,
-                eventName,
-                traceId,
-                spanId,
-                traceFlags,
-                Collections.unmodifiableMap(clean));
+        Instant recordTime = timestamp != null ? timestamp : Instant.now();
+        String body = message == null ? "" : message;
+        LogEntry entry = new LogEntry(recordTime, severity, body, eventName, traceId, spanId, traceFlags, frozen);
 
         // 1. Console JSON leg
         if (consoleEnabled && consoleOutput != null) {
@@ -421,9 +509,14 @@ public final class StructuredLogger {
         }
 
         // 2. Extra sinks, each isolated from the caller and from the others
+        boolean cloneBytesPerSink = hasBytes[0] && extraSinks.size() > 1;
         for (Consumer<LogEntry> sink : extraSinks) {
+            LogEntry sinkEntry = cloneBytesPerSink
+                    ? new LogEntry(
+                            recordTime, severity, body, eventName, traceId, spanId, traceFlags, cloneBytesInMap(frozen))
+                    : entry;
             try {
-                sink.accept(entry);
+                sink.accept(sinkEntry);
             } catch (RuntimeException ex) {
                 if (failOnSinkError) {
                     throw ex;
@@ -433,23 +526,68 @@ public final class StructuredLogger {
         }
 
         // 3. OTLP log leg
-        if (otelLogger != null && toOtlp) {
+        if (otelLogger != null && toOtlp && otelAttrs != null) {
             LogRecordBuilder builder = otelLogger
                     .logRecordBuilder()
-                    .setTimestamp(now)
+                    .setTimestamp(recordTime)
                     .setSeverity(severity)
                     .setSeverityText(SeverityNames.slogName(severity))
-                    .setBody(entry.message())
+                    .setBody(body)
                     // Marked as classified so the policy processor does not tokenize a token again.
                     .setContext(classifiedMark.apply(ctx));
             if (eventName != null && !eventName.isEmpty()) {
                 builder.setEventName(eventName);
             }
-            AttributesBuilder ab = Attributes.builder();
-            flattenForOtel("", clean, ab);
-            builder.setAllAttributes(ab.build());
+            builder.setAllAttributes(otelAttrs);
             builder.emit();
         }
+    }
+
+    private static Map<String, Object> freezeMap(Map<String, Object> raw, boolean[] hasBytes) {
+        if (raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> copy = new LinkedHashMap<>(raw.size());
+        for (Map.Entry<String, Object> e : raw.entrySet()) {
+            copy.put(e.getKey(), freezeValue(e.getValue(), hasBytes));
+        }
+        return Collections.unmodifiableMap(copy);
+    }
+
+    private static @Nullable Object freezeValue(@Nullable Object v, boolean[] hasBytes) {
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof byte[] bytes) {
+            hasBytes[0] = true;
+            return bytes.clone();
+        }
+        if (v instanceof Map<?, ?> m) {
+            if (m.isEmpty()) {
+                return Map.of();
+            }
+            Map<String, Object> copy = new LinkedHashMap<>(m.size());
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                copy.put(String.valueOf(e.getKey()), freezeValue(e.getValue(), hasBytes));
+            }
+            return Collections.unmodifiableMap(copy);
+        }
+        if (v instanceof List<?> list) {
+            if (list.isEmpty()) {
+                return List.of();
+            }
+            List<@Nullable Object> copy = new ArrayList<>(list.size());
+            for (Object el : list) {
+                copy.add(freezeValue(el, hasBytes));
+            }
+            return Collections.unmodifiableList(copy);
+        }
+        return v;
+    }
+
+    private static Map<String, Object> cloneBytesInMap(Map<String, Object> frozen) {
+        boolean[] ignored = {false};
+        return freezeMap(frozen, ignored);
     }
 
     /**
@@ -461,19 +599,16 @@ public final class StructuredLogger {
         INTERNAL.log(level, ex, () -> "libo11y " + sink + " log sink failed; the record was dropped on that sink");
     }
 
-    private static void flattenForOtel(String prefix, Map<String, Object> map, AttributesBuilder ab) {
+    private static void putOtelAttributes(Map<String, Object> map, AttributesBuilder ab) {
         for (Map.Entry<String, Object> e : map.entrySet()) {
-            String key = prefix.isEmpty() ? e.getKey() : prefix + "." + e.getKey();
+            String key = e.getKey();
             Object v = e.getValue();
             if (v == null) {
                 continue;
             }
             switch (v) {
-                case Map<?, ?> nested -> {
-                    Map<String, Object> typed = new LinkedHashMap<>();
-                    nested.forEach((nk, nv) -> typed.put(String.valueOf(nk), nv));
-                    flattenForOtel(key, typed, ab);
-                }
+                // Export top-level maps as KEY_VALUE_LIST, matching maps inside lists and Go's otelslog MapValue.
+                case Map<?, ?> nested -> ab.put(AttributeKey.valueKey(key), elementValue(nested));
                 case Boolean b -> ab.put(AttributeKey.booleanKey(key), b);
                 case Long l -> ab.put(AttributeKey.longKey(key), l);
                 case Integer i -> ab.put(AttributeKey.longKey(key), i.longValue());
@@ -482,7 +617,7 @@ public final class StructuredLogger {
                 case Double d -> ab.put(AttributeKey.doubleKey(key), d);
                 case Float f -> ab.put(AttributeKey.doubleKey(key), f.doubleValue());
                 // A bytes value, as Go's otelslog bridge exports a []byte.
-                case byte[] bytes -> ab.put(AttributeKey.valueKey(key), Value.of(bytes));
+                case byte[] bytes -> ab.put(AttributeKey.valueKey(key), Value.of(bytes.clone()));
                 case List<?> list -> putList(ab, key, list);
                 default -> ab.put(AttributeKey.stringKey(key), String.valueOf(v));
             }
@@ -490,48 +625,59 @@ public final class StructuredLogger {
     }
 
     /**
-     * Puts a homogeneous list of integers, floats or booleans as a typed array. A list holding a
-     * null or a byte array, which no typed array can carry, becomes a list value whose null
-     * elements are empty values, as Go's otelslog bridge exports a nil element. Any other list
-     * becomes strings.
+     * Puts a homogeneous list of integers, floats, booleans, or strings as a typed array. Any
+     * heterogeneous list or list containing nulls, byte arrays, maps, or nested lists becomes a
+     * recursive OpenTelemetry {@link Value} array so wire types match Go's otelslog bridge.
      */
     private static void putList(AttributesBuilder ab, String key, List<?> list) {
-        if (list.stream().anyMatch(o -> o == null || o instanceof byte[])) {
-            ab.put(
-                    AttributeKey.valueKey(key),
-                    Value.of(list.stream().map(StructuredLogger::elementValue).toList()));
-        } else if (!list.isEmpty() && list.stream().allMatch(StructuredLogger::isIntegral)) {
+        if (list.isEmpty()) {
+            ab.put(AttributeKey.stringArrayKey(key), List.of());
+        } else if (list.stream().allMatch(StructuredLogger::isIntegral)) {
             ab.put(
                     AttributeKey.longArrayKey(key),
                     list.stream().map(o -> ((Number) o).longValue()).toList());
-        } else if (!list.isEmpty() && list.stream().allMatch(o -> o instanceof Double || o instanceof Float)) {
+        } else if (list.stream().allMatch(o -> o instanceof Double || o instanceof Float)) {
             ab.put(
                     AttributeKey.doubleArrayKey(key),
                     list.stream().map(o -> ((Number) o).doubleValue()).toList());
-        } else if (!list.isEmpty() && list.stream().allMatch(o -> o instanceof Boolean)) {
+        } else if (list.stream().allMatch(o -> o instanceof Boolean)) {
             ab.put(
                     AttributeKey.booleanArrayKey(key),
                     list.stream().map(o -> (Boolean) o).toList());
-        } else {
+        } else if (list.stream().allMatch(o -> o instanceof String)) {
             ab.put(
                     AttributeKey.stringArrayKey(key),
-                    list.stream().map(String::valueOf).toList());
+                    list.stream().map(o -> (String) o).toList());
+        } else {
+            ab.put(
+                    AttributeKey.valueKey(key),
+                    Value.of(list.stream().map(StructuredLogger::elementValue).toList()));
         }
     }
 
     private static Value<?> elementValue(@Nullable Object o) {
         return switch (o) {
             case null -> Value.empty();
-            case byte[] bytes -> Value.of(bytes);
+            case byte[] bytes -> Value.of(bytes.clone());
             case Boolean b -> Value.of(b);
             case Double d -> Value.of(d);
             case Float f -> Value.of(f.doubleValue());
             case String s -> Value.of(s);
+            case Map<?, ?> map -> {
+                KeyValue[] kvs = new KeyValue[map.size()];
+                int i = 0;
+                for (Map.Entry<?, ?> e : map.entrySet()) {
+                    kvs[i++] = KeyValue.of(String.valueOf(e.getKey()), elementValue(e.getValue()));
+                }
+                yield Value.of(kvs);
+            }
+            case List<?> nested ->
+                Value.of(nested.stream().map(StructuredLogger::elementValue).toList());
             default -> isIntegral(o) ? Value.of(((Number) o).longValue()) : Value.of(String.valueOf(o));
         };
     }
 
-    private static boolean isIntegral(Object o) {
+    private static boolean isIntegral(@Nullable Object o) {
         return o instanceof Long || o instanceof Integer || o instanceof Short || o instanceof Byte;
     }
 
@@ -546,7 +692,7 @@ public final class StructuredLogger {
     public static String formatJson(LogEntry entry) {
         StringBuilder sb = new StringBuilder(256);
         sb.append('{');
-        appendField(sb, "time", entry.timestamp().toString(), false);
+        appendField(sb, "time", formatRfc3339Nano(entry.timestamp()), false);
         appendField(sb, "level", SeverityNames.slogName(entry.severity()), true);
         appendField(sb, "msg", entry.message(), true);
         if (!entry.traceId().isEmpty()) {
@@ -567,6 +713,26 @@ public final class StructuredLogger {
         return sb.toString();
     }
 
+    /**
+     * Formats an instant as Go's {@code time.RFC3339Nano} in UTC: nanosecond precision with
+     * trailing fractional zeros removed (so {@code .100Z} becomes {@code .1Z}).
+     */
+    static String formatRfc3339Nano(Instant instant) {
+        String iso = instant.toString();
+        int dot = iso.indexOf('.');
+        if (dot < 0 || !iso.endsWith("Z")) {
+            return iso;
+        }
+        int end = iso.length() - 1;
+        while (end > dot + 1 && iso.charAt(end - 1) == '0') {
+            end--;
+        }
+        if (end == dot + 1) {
+            return iso.substring(0, dot) + "Z";
+        }
+        return end == iso.length() - 1 ? iso : iso.substring(0, end) + "Z";
+    }
+
     private static void appendField(StringBuilder sb, String key, String val, boolean comma) {
         if (comma) {
             sb.append(',');
@@ -584,17 +750,9 @@ public final class StructuredLogger {
         } else if (val instanceof Integer || val instanceof Long || val instanceof Short || val instanceof Byte) {
             sb.append(val);
         } else if (val instanceof Double d) {
-            if (Double.isFinite(d)) {
-                sb.append(d);
-            } else {
-                appendJsonString(sb, d.toString());
-            }
+            appendJsonFloat(sb, d);
         } else if (val instanceof Float f) {
-            if (Float.isFinite(f)) {
-                sb.append(f);
-            } else {
-                appendJsonString(sb, f.toString());
-            }
+            appendJsonFloat(sb, f.doubleValue());
         } else if (val instanceof byte[] bytes) {
             // Base64, as Go's encoding/json writes a []byte.
             appendJsonString(sb, Base64.getEncoder().encodeToString(bytes));
@@ -624,6 +782,14 @@ public final class StructuredLogger {
             sb.append(']');
         } else {
             appendJsonString(sb, String.valueOf(val));
+        }
+    }
+
+    private static void appendJsonFloat(StringBuilder sb, double d) {
+        if (Double.isFinite(d)) {
+            sb.append(PiiTokenizer.canonicalJsonFloat(d));
+        } else {
+            appendJsonString(sb, "!ERROR:json: unsupported value: " + PiiTokenizer.canonicalFloat(d));
         }
     }
 
