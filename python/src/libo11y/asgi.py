@@ -17,6 +17,7 @@ from libo11y._internal.http_common import (
     django_route,
     is_django_handler,
     is_path_ignored,
+    required_http_port,
     reset_route_slot,
     safe_format_span_name,
     set_current_route,
@@ -230,12 +231,15 @@ def _request_attributes(
     scope: ASGIScope, path: str, headers: Mapping[str, str]
 ) -> dict[str, AttributeValue]:
     attrs: dict[str, AttributeValue] = {"url.path": path}
+    raw_scheme: object = scope.get("scheme")
+    scheme = raw_scheme if isinstance(raw_scheme, str) and raw_scheme else "http"
     host_header = headers.get("host") or headers.get(":authority")
     addr, port = split_host_port(host_header) if host_header else (None, None)
     if addr is not None:
         attrs["server.address"] = addr
-        if port is not None:
-            attrs["server.port"] = port
+        effective_port = required_http_port(scheme, port)
+        if effective_port is not None:
+            attrs["server.port"] = effective_port
     else:
         server: object = scope.get("server")
         if isinstance(server, list | tuple):
@@ -246,9 +250,10 @@ def _request_attributes(
                     len(server_seq) >= 2
                     and isinstance(server_seq[1], int)
                     and not isinstance(server_seq[1], bool)
-                    and server_seq[1] > 0
                 ):
-                    attrs["server.port"] = server_seq[1]
+                    effective_port = required_http_port(scheme, server_seq[1])
+                    if effective_port is not None:
+                        attrs["server.port"] = effective_port
     client: object = scope.get("client")
     if isinstance(client, list | tuple):
         client_seq = cast(Sequence[object], client)

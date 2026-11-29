@@ -1246,3 +1246,99 @@ def test_wsgi_decodes_latin1_path_info_for_ignore_paths_and_url_path() -> None:
         assert _attrs(span)["url.path"] == "/café"
         assert env2["PATH_INFO"] == latin1_cafe
         assert seen_path_info[-1] == latin1_cafe
+
+
+async def test_server_authority_handles_huge_ports_and_omits_default_ports() -> None:
+    huge_port = "9" * 5000
+
+    async def ok_app(
+        scope: o11y_asgi.ASGIScope, receive: o11y_asgi.ASGIReceive, send: o11y_asgi.ASGISend
+    ) -> None:
+        del scope, receive
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def noop_receive() -> o11y_asgi.ASGIMessage:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(message: o11y_asgi.ASGIMessage) -> None:
+        del message
+
+    with start_recorder() as rec:
+        mw = o11y_asgi.ASGIMiddleware(ok_app, telemetry=rec.telemetry)
+        scopes: tuple[o11y_asgi.ASGIScope, ...] = (
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/huge-host",
+                "scheme": "http",
+                "server": ("10.0.0.1", 8080),
+                "headers": [(b"host", f"example.com:{huge_port}".encode())],
+            },
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/huge-v6",
+                "scheme": "http",
+                "server": ("10.0.0.1", 8080),
+                "headers": [(b"host", f"[::1]:{huge_port}".encode())],
+            },
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/default-http",
+                "scheme": "http",
+                "server": ("10.0.0.1", 80),
+                "headers": [(b"host", b"example.com:80")],
+            },
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/default-https",
+                "scheme": "https",
+                "server": ("10.0.0.1", 443),
+                "headers": [(b"host", b"example.com:443")],
+            },
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/socket-default",
+                "scheme": "http",
+                "server": ("10.0.0.1", 80),
+                "headers": [],
+            },
+        )
+        for scope in scopes:
+            await mw(scope, noop_receive, noop_send)
+        spans = [_attrs(s) for s in _server_spans(rec)]
+
+    assert (spans[0]["server.address"], spans[0]["server.port"]) == ("10.0.0.1", 8080)
+    assert (spans[1]["server.address"], spans[1]["server.port"]) == ("10.0.0.1", 8080)
+    assert spans[2]["server.address"] == "example.com"
+    assert "server.port" not in spans[2]
+    assert spans[3]["server.address"] == "example.com"
+    assert "server.port" not in spans[3]
+    assert spans[4]["server.address"] == "10.0.0.1"
+    assert "server.port" not in spans[4]
+
+    with start_recorder() as rec:
+        wsgi_mw = o11y_wsgi.WSGIMiddleware(_wsgi_app([b"ok"]), telemetry=rec.telemetry)
+        for env in (
+            _environ("/huge-host", HTTP_HOST=f"example.com:{huge_port}", SERVER_PORT="8080"),
+            _environ("/huge-port", SERVER_NAME="10.0.0.2", SERVER_PORT=huge_port),
+            _environ("/default-http", HTTP_HOST="example.com:80", **{"wsgi.url_scheme": "http"}),
+            _environ("/default-https", HTTP_HOST="example.com:443", **{"wsgi.url_scheme": "https"}),
+            _environ("/socket-default", SERVER_NAME="10.0.0.2", SERVER_PORT="80"),
+        ):
+            list(wsgi_mw(env, _StartResponse()))
+        wspans = [_attrs(s) for s in rec.spans()]
+
+    assert (wspans[0]["server.address"], wspans[0]["server.port"]) == ("localhost", 8080)
+    assert wspans[1]["server.address"] == "10.0.0.2"
+    assert "server.port" not in wspans[1]
+    assert wspans[2]["server.address"] == "example.com"
+    assert "server.port" not in wspans[2]
+    assert wspans[3]["server.address"] == "example.com"
+    assert "server.port" not in wspans[3]
+    assert wspans[4]["server.address"] == "10.0.0.2"
+    assert "server.port" not in wspans[4]

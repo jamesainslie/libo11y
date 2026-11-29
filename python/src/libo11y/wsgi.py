@@ -20,6 +20,8 @@ from libo11y._internal.http_common import (
     django_route,
     is_django_handler,
     is_path_ignored,
+    parse_port,
+    required_http_port,
     safe_format_span_name,
     set_current_route,
     split_host_port,
@@ -122,23 +124,26 @@ def _request_attributes(
     environ: WSGIEnvironment, path: str, headers: dict[str, str]
 ) -> dict[str, AttributeValue]:
     attrs: dict[str, AttributeValue] = {"url.path": path}
+    raw_scheme: object = environ.get("wsgi.url_scheme")
+    scheme = raw_scheme if isinstance(raw_scheme, str) and raw_scheme else "http"
     http_host: object = environ.get("HTTP_HOST")
     addr, port = (
         split_host_port(http_host) if isinstance(http_host, str) and http_host else (None, None)
     )
     if addr is not None:
         attrs["server.address"] = addr
-        if port is not None:
-            attrs["server.port"] = port
+        effective_port = required_http_port(scheme, port)
+        if effective_port is not None:
+            attrs["server.port"] = effective_port
     else:
         server_name: object = environ.get("SERVER_NAME")
         if isinstance(server_name, str) and server_name:
             attrs["server.address"] = server_name
         server_port: object = environ.get("SERVER_PORT")
-        if isinstance(server_port, str) and server_port.isascii() and server_port.isdigit():
-            parsed_port = int(server_port)
-            if parsed_port > 0:
-                attrs["server.port"] = parsed_port
+        parsed_port = parse_port(server_port) if isinstance(server_port, str) else None
+        effective_port = required_http_port(scheme, parsed_port)
+        if effective_port is not None:
+            attrs["server.port"] = effective_port
     remote_addr: object = environ.get("REMOTE_ADDR")
     if isinstance(remote_addr, str) and remote_addr:
         attrs["client.address"] = remote_addr
