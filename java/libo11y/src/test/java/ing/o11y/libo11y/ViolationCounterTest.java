@@ -27,7 +27,8 @@ class ViolationCounterTest {
                 .setAttribute(key, value)
                 .startSpan();
         span.end();
-        t.forceFlush(Duration.ofSeconds(5));
+        ShutdownReport flushed = t.forceFlush(Duration.ofSeconds(5));
+        assertTrue(flushed.isOk(), "flush failed: " + flushed);
     }
 
     @Test
@@ -147,6 +148,54 @@ class ViolationCounterTest {
                 .build());
         try {
             endSpan(t, SECRET, "Bearer x");
+            assertEquals(1, TestReaders.violations(reader, "traces", "secret_attribute"));
+        } finally {
+            t.shutdown();
+        }
+    }
+
+    @Test
+    void twoInjectedProcessorsCountOneSpanViolationOnce() {
+        CollectingReader reader = new CollectingReader();
+        CollectingSpanExporter first = new CollectingSpanExporter();
+        CollectingSpanExporter second = new CollectingSpanExporter();
+        java.util.concurrent.atomic.AtomicInteger started = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger endedOnStartOnly = new java.util.concurrent.atomic.AtomicInteger();
+        io.opentelemetry.sdk.trace.SpanProcessor startOnly = new io.opentelemetry.sdk.trace.SpanProcessor() {
+            @Override
+            public void onStart(
+                    io.opentelemetry.context.Context parent, io.opentelemetry.sdk.trace.ReadWriteSpan span) {
+                started.incrementAndGet();
+            }
+
+            @Override
+            public boolean isStartRequired() {
+                return true;
+            }
+
+            @Override
+            public void onEnd(io.opentelemetry.sdk.trace.ReadableSpan span) {
+                endedOnStartOnly.incrementAndGet();
+            }
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+        };
+        Telemetry t = O11y.init(TestReaders.baseOptions(reader)
+                .addSpanProcessor(SimpleSpanProcessor.create(first))
+                .addSpanProcessor(SimpleSpanProcessor.create(second))
+                .addSpanProcessor(startOnly)
+                .build());
+        try {
+            endSpan(t, SECRET, "Bearer x");
+            assertEquals(1, first.spans.size());
+            assertEquals(1, second.spans.size());
+            assertEquals(null, first.spans.get(0).getAttributes().get(AttributeKey.stringKey(SECRET)));
+            assertEquals(null, second.spans.get(0).getAttributes().get(AttributeKey.stringKey(SECRET)));
+            assertEquals(1, started.get(), "the start-only processor saw no start");
+            assertEquals(0, endedOnStartOnly.get(), "a processor that needs no end got one");
             assertEquals(1, TestReaders.violations(reader, "traces", "secret_attribute"));
         } finally {
             t.shutdown();

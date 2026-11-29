@@ -4,6 +4,7 @@ import ing.o11y.libo11y.internal.BaggageEgressPropagator;
 import ing.o11y.libo11y.internal.EndpointSanitizer;
 import ing.o11y.libo11y.internal.ExportFailures;
 import ing.o11y.libo11y.internal.O11yEnvParser;
+import ing.o11y.libo11y.internal.OrderedFlush;
 import ing.o11y.libo11y.internal.PolicyBridges;
 import ing.o11y.libo11y.internal.ResourceComposer;
 import ing.o11y.libo11y.internal.SensitivityPolicy;
@@ -503,15 +504,20 @@ public final class O11y {
                         .build();
                 owned.own(Spec.Signal.TRACES, batch, batch::shutdown);
                 owned.handOver(spanExporter);
-                tracerBuilder.addSpanProcessor(batch);
+                // The wrapper makes a flush cover every span ended before it (see OrderedFlush).
+                tracerBuilder.addSpanProcessor(new OrderedFlush.Spans(batch));
                 tracePartsHanded.add(batch);
             }
             // When an exporter path already counts a span's violations, the injected processors'
             // redaction of the same span records none, so one attribute is one violation.
+            // One policy processor in front of every injected processor, so an ended span is
+            // classified, and each violation counted, once however many processors receive it. The
+            // composite keeps each processor's own start and end requirements.
             SensitivityPolicy processorPolicy = spanExporter != null ? policy.silent() : policy;
-            for (SpanProcessor sp : options.spanProcessors()) {
-                tracerBuilder.addSpanProcessor(new PolicyBridges.PolicySpanProcessor(sp, processorPolicy));
-                tracePartsHanded.add(sp);
+            if (!options.spanProcessors().isEmpty()) {
+                tracerBuilder.addSpanProcessor(new PolicyBridges.PolicySpanProcessor(
+                        SpanProcessor.composite(options.spanProcessors()), processorPolicy));
+                tracePartsHanded.addAll(options.spanProcessors());
             }
         }
         SdkTracerProvider tracerProvider = tracerBuilder.build();
@@ -529,8 +535,7 @@ public final class O11y {
                 SdkMeterProvider.builder().setResource(composed.resource()).setExemplarFilter(otelExemplarFilter);
         for (Map.Entry<String, List<Double>> bucketEntry :
                 options.histogramBuckets().entrySet()) {
-            @SuppressWarnings("deprecation")
-            Aggregation bucketAgg = Aggregation.explicitBucketHistogram(bucketEntry.getValue());
+            Aggregation bucketAgg = bucketAggregation(bucketEntry.getKey(), bucketEntry.getValue());
             meterBuilder.registerView(
                     InstrumentSelector.builder().setName(bucketEntry.getKey()).build(),
                     View.builder().setAggregation(bucketAgg).build());
@@ -610,7 +615,9 @@ public final class O11y {
                         .build();
                 owned.own(Spec.Signal.LOGS, batch, batch::shutdown);
                 owned.handOver(logExporter);
-                logProcessors.add(batch);
+                // The wrapper makes a flush cover every record emitted before it (see OrderedFlush).
+                logProcessors.add(new OrderedFlush.Logs(batch));
+                logPartsHanded.add(batch);
             }
             logProcessors.addAll(options.logRecordProcessors());
             if (!logProcessors.isEmpty()) {
@@ -661,6 +668,37 @@ public final class O11y {
                 logFailures,
                 owned.unowned(),
                 onShutdownComplete));
+    }
+
+    /**
+     * Builds the explicit bucket aggregation of {@code instrument}, after checking what the SDK
+     * would reject with an untyped exception: every boundary a finite number, in strictly
+     * ascending order.
+     *
+     * @throws O11yException {@code INVALID_OPTION} for an invalid boundary list
+     */
+    private static Aggregation bucketAggregation(String instrument, List<Double> boundaries) {
+        String problem = null;
+        for (int i = 0; i < boundaries.size() && problem == null; i++) {
+            double b = boundaries.get(i);
+            if (!Double.isFinite(b)) {
+                problem = "boundary " + b + " is not a finite number";
+            } else if (i > 0 && boundaries.get(i - 1) >= b) {
+                problem = "boundaries must be in strictly ascending order";
+            }
+        }
+        if (problem == null) {
+            try {
+                @SuppressWarnings("deprecation")
+                Aggregation aggregation = Aggregation.explicitBucketHistogram(boundaries);
+                return aggregation;
+            } catch (IllegalArgumentException ex) {
+                problem = ex.getMessage();
+            }
+        }
+        throw new O11yException(
+                O11yException.ErrorCode.INVALID_OPTION,
+                "invalid histogram buckets for " + instrument + " " + boundaries + ": " + problem);
     }
 
     /** Builds the propagators {@code OTEL_PROPAGATORS} names; none listed means the W3C default, {@code none} means nothing. */

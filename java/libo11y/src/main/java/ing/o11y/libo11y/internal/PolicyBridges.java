@@ -135,7 +135,11 @@ public final class PolicyBridges {
         }
     }
 
-    /** Wraps an injected SpanProcessor so onEnd receives redacted SpanData while onStart sees live spans. */
+    /**
+     * Wraps the injected span processors, as one composite, so onEnd receives redacted SpanData
+     * while onStart sees live spans. libo11y registers one instance in front of all of them, so an
+     * ended span is classified, and each violation counted, exactly once.
+     */
     public static final class PolicySpanProcessor implements SpanProcessor {
         private final SpanProcessor delegate;
         private final SensitivityPolicy policy;

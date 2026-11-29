@@ -68,17 +68,19 @@ public final class Signals {
                     long remaining = Math.max(1L, deadlineNanos - System.nanoTime());
                     ShutdownReport report = telemetry.shutdown(Duration.ofNanos(remaining));
                     if (!report.isOk()) {
-                        telemetry.reportFailure(report);
+                        telemetry.reportFailure(report, deadlineNanos);
                     }
                     Throwable failure = callbackFailure.get();
                     if (failure != null) {
-                        telemetry.reportProblem("shutdown callback failed: " + failure);
+                        telemetry.reportProblem("shutdown callback failed: " + failure, deadlineNanos);
                         if (failure instanceof Error error) {
                             throw error;
                         }
                     } else if (!callbackDone) {
-                        telemetry.reportProblem("shutdown callback did not finish within half the " + budget.toMillis()
-                                + " ms budget; telemetry was shut down without waiting for it");
+                        telemetry.reportProblem(
+                                "shutdown callback did not finish within half the " + budget.toMillis()
+                                        + " ms budget; telemetry was shut down without waiting for it",
+                                deadlineNanos);
                     }
                 },
                 "libo11y-shutdown-hook");

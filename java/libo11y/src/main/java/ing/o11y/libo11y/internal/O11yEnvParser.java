@@ -25,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.IntConsumer;
 import org.jspecify.annotations.Nullable;
@@ -216,8 +217,9 @@ public final class O11yEnvParser {
 
         /**
          * Resolves the OTLP exporter settings of {@code signal} ({@link #TRACES}, {@link #METRICS}
-         * or {@link #LOGS}), with the per-signal variables over the general ones, and validates
-         * them: protocol, endpoint URL and TLS files.
+         * or {@link #LOGS}), and validates them: protocol, endpoint URL and TLS files. Each
+         * per-signal variable that is set replaces its general one whole, as the OpenTelemetry
+         * specification says: the header list included, so no general header is merged in.
          *
          * @throws O11yException {@code UNSUPPORTED_PROTOCOL} or {@code EXPORTER}, and
          *     {@code INVALID_OPTION} for an unknown temporality preference
@@ -235,25 +237,32 @@ public final class O11yEnvParser {
             }
             String endpoint = endpoint(signal, protocol);
 
-            Map<String, String> headers = new LinkedHashMap<>();
-            headers.putAll(parseKeyValuePairs(get("OTEL_EXPORTER_OTLP_HEADERS")));
-            headers.putAll(parseKeyValuePairs(get("OTEL_EXPORTER_OTLP_" + signal + "_HEADERS")));
+            // The per-signal list replaces the general one, as in Go and the OpenTelemetry SDKs, so
+            // credentials meant for the general collector never reach a separately configured one.
+            Map<String, String> headers = parseKeyValuePairs(perSignal(signal, "HEADERS"));
 
-            Duration timeout = parseMillis(perSignal(signal, "TIMEOUT"), DEFAULT_TIMEOUT);
-            String compression = perSignal(signal, "COMPRESSION").trim().toLowerCase(Locale.ROOT);
-            if (NONE.equals(compression)) {
-                compression = "";
+            // A value that is not valid counts as unset, as the specification says, so the general
+            // variable applies in its place.
+            Duration timeout = parseMillis(get("OTEL_EXPORTER_OTLP_" + signal + "_TIMEOUT"));
+            if (timeout == null) {
+                timeout = parseMillis(get("OTEL_EXPORTER_OTLP_TIMEOUT"), DEFAULT_TIMEOUT);
+            }
+            String compression = compression(get("OTEL_EXPORTER_OTLP_" + signal + "_COMPRESSION"));
+            if (compression == null) {
+                compression = Objects.requireNonNullElse(compression(get("OTEL_EXPORTER_OTLP_COMPRESSION")), "");
             }
 
             AggregationTemporalitySelector temporality = METRICS.equals(signal) ? temporality() : null;
-            return new SignalConfig(
-                    protocol,
-                    endpoint,
-                    Collections.unmodifiableMap(headers),
-                    timeout,
-                    compression,
-                    tls(signal),
-                    temporality);
+            return new SignalConfig(protocol, endpoint, headers, timeout, compression, tls(signal), temporality);
+        }
+
+        /** Returns {@code gzip}, or an empty string for {@code none}, or {@code null} when {@code raw} names neither. */
+        private static @Nullable String compression(String raw) {
+            String value = raw.trim().toLowerCase(Locale.ROOT);
+            if ("gzip".equals(value)) {
+                return "gzip";
+            }
+            return NONE.equals(value) ? "" : null;
         }
 
         /** Returns the per-signal variable {@code OTEL_EXPORTER_OTLP_<signal>_<suffix>}, or the general one. */

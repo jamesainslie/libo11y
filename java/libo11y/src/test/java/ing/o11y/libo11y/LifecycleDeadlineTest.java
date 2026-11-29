@@ -1,0 +1,284 @@
+package ing.o11y.libo11y;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import ing.o11y.libo11y.spec.generated.Spec;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.logs.LogRecordProcessor;
+import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
+import io.opentelemetry.sdk.logs.data.LogRecordData;
+import io.opentelemetry.sdk.metrics.InstrumentType;
+import io.opentelemetry.sdk.metrics.data.AggregationTemporality;
+import io.opentelemetry.sdk.metrics.export.CollectionRegistration;
+import io.opentelemetry.sdk.metrics.export.MetricReader;
+import io.opentelemetry.sdk.trace.ReadWriteSpan;
+import io.opentelemetry.sdk.trace.ReadableSpan;
+import io.opentelemetry.sdk.trace.SpanProcessor;
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/** User callbacks cannot hold shutdown, close or forceFlush past their deadline (Sol 5, Gemini 11). */
+class LifecycleDeadlineTest {
+    private final CountDownLatch release = new CountDownLatch(1);
+
+    @BeforeEach
+    void resetGlobal() {
+        O11y.resetForTesting();
+    }
+
+    @AfterEach
+    void releaseAndReset() {
+        release.countDown();
+        O11y.resetForTesting();
+    }
+
+    private static O11yOptions.Builder options() {
+        return O11yOptions.builder()
+                .hermetic()
+                .serviceName("deadline-test")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleOutput(new ByteArrayOutputStream())
+                .runtimeMetrics(false);
+    }
+
+    private static long millisSince(long startNanos) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+    }
+
+    private void await() {
+        try {
+            release.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void eventually(BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("timed out waiting for " + what);
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    @Test
+    void aBlockedExtraSinkCannotHoldShutdownOrTheGlobalPastTheDeadline() throws Exception {
+        AtomicBoolean sinkReached = new AtomicBoolean();
+        TestParts.StoppableSpanExporter spans = new TestParts.StoppableSpanExporter(true);
+        Telemetry t = O11y.setup(options()
+                .spanExporter(spans)
+                .addExtraLogSink(e -> {
+                    if (Spec.Events.TELEMETRY_DROPPED.equals(e.eventName())) {
+                        sinkReached.set(true);
+                        await();
+                    }
+                })
+                .build());
+        t.tracer("deadline").spanBuilder("lost").startSpan().end();
+
+        long start = System.nanoTime();
+        ShutdownReport report = t.shutdown(Duration.ofMillis(400));
+        long took = millisSince(start);
+        assertTrue(took < 1_500, "a blocked sink held shutdown for " + took + " ms");
+        assertNotNull(report.traceError());
+        eventually(sinkReached::get, "the dropped event to reach the sink");
+
+        // The shared result and the global are published whatever the sink does.
+        long again = System.nanoTime();
+        assertSame(report, t.shutdown(Duration.ofSeconds(5)));
+        assertTrue(millisSince(again) < 1_000, "a later caller waited on the blocked sink");
+        assertNull(O11y.global());
+        Telemetry next = O11y.setup(options().build());
+        next.shutdown();
+    }
+
+    @Test
+    void aBlockedConsoleCannotHoldCloseBeyondTheShutdownTimeout() {
+        OutputStream blocking = new OutputStream() {
+            @Override
+            public void write(int b) {
+                write(new byte[] {(byte) b}, 0, 1);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                String text = new String(b, off, len, StandardCharsets.UTF_8);
+                if (text.contains(Spec.Events.TELEMETRY_DROPPED) || text.contains("shutdown failed")) {
+                    await();
+                }
+            }
+        };
+        TestParts.StoppableSpanExporter spans = new TestParts.StoppableSpanExporter(true);
+        Telemetry t = O11y.init(options()
+                .consoleOutput(blocking)
+                .spanExporter(spans)
+                .shutdownTimeout(Duration.ofMillis(400))
+                .build());
+        t.tracer("deadline").spanBuilder("lost").startSpan().end();
+        long start = System.nanoTime();
+        t.close();
+        long took = millisSince(start);
+        assertTrue(took < 1_500, "a blocked console held close for " + took + " ms");
+    }
+
+    @Test
+    void aBlockedTraceProcessorCannotStopTheOtherSignalsFlushing() {
+        AtomicBoolean metricsFlushed = new AtomicBoolean();
+        AtomicBoolean logsFlushed = new AtomicBoolean();
+        SpanProcessor hung = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode forceFlush() {
+                await();
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        MetricReader reader = new MetricReader() {
+            @Override
+            public void register(CollectionRegistration registration) {}
+
+            @Override
+            public CompletableResultCode forceFlush() {
+                metricsFlushed.set(true);
+                return CompletableResultCode.ofSuccess();
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofSuccess();
+            }
+
+            @Override
+            public AggregationTemporality getAggregationTemporality(InstrumentType instrumentType) {
+                return AggregationTemporality.CUMULATIVE;
+            }
+        };
+        LogRecordProcessor logs = new LogRecordProcessor() {
+            @Override
+            public void onEmit(Context context, ReadWriteLogRecord logRecord) {}
+
+            @Override
+            public CompletableResultCode forceFlush() {
+                logsFlushed.set(true);
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        Telemetry t = O11y.init(options()
+                .addSpanProcessor(hung)
+                .metricReader(reader)
+                .addLogRecordProcessor(logs)
+                .build());
+        try {
+            long start = System.nanoTime();
+            ShutdownReport report = t.forceFlush(Duration.ofMillis(300));
+            long took = millisSince(start);
+            assertTrue(took < 1_500, "a blocked processor held forceFlush for " + took + " ms");
+            assertInstanceOf(TimeoutException.class, report.traceError(), "" + report);
+            assertNull(report.metricError(), "" + report);
+            assertNull(report.logError(), "" + report);
+            assertTrue(metricsFlushed.get(), "the metrics flush never started");
+            assertTrue(logsFlushed.get(), "the logs flush never started");
+        } finally {
+            release.countDown();
+            t.shutdown();
+        }
+    }
+
+    /** A log processor whose shutdown blocks, recording the event names and bodies it receives. */
+    private final class HungLogProcessor implements LogRecordProcessor {
+        final List<String> seen = new CopyOnWriteArrayList<>();
+        final AtomicBoolean shutdownCalled = new AtomicBoolean();
+
+        @Override
+        public void onEmit(Context context, ReadWriteLogRecord logRecord) {
+            LogRecordData data = logRecord.toLogRecordData();
+            seen.add(Objects.toString(data.getEventName(), "") + "|"
+                    + (data.getBodyValue() == null ? "" : data.getBodyValue().asString()));
+        }
+
+        @Override
+        public CompletableResultCode shutdown() {
+            shutdownCalled.set(true);
+            await();
+            return CompletableResultCode.ofSuccess();
+        }
+    }
+
+    @Test
+    void shutdownDiagnosticsReachTheLocalSinksOnlyAsRegisteredEvents() throws Exception {
+        List<StructuredLogger.LogEntry> local = new CopyOnWriteArrayList<>();
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        HungLogProcessor otlp = new HungLogProcessor();
+        TestParts.StoppableSpanExporter spans = new TestParts.StoppableSpanExporter(true);
+        Telemetry t = O11y.init(options()
+                .consoleOutput(console)
+                .spanExporter(spans)
+                .addLogRecordProcessor(otlp)
+                .addExtraLogSink(local::add)
+                .shutdownTimeout(Duration.ofMillis(300))
+                .build());
+        t.tracer("diagnostics").spanBuilder("lost").startSpan().end();
+        t.close();
+
+        eventually(
+                () -> local.stream()
+                                .filter(e -> Spec.Events.TELEMETRY_DROPPED.equals(e.eventName()))
+                                .count()
+                        == 2,
+                "a dropped event for traces and for logs");
+        eventually(
+                () -> console.toString(StandardCharsets.UTF_8).contains("telemetry shutdown failed"),
+                "the close failure on the console");
+        assertTrue(otlp.shutdownCalled.get());
+        for (StructuredLogger.LogEntry e : local) {
+            if (!Spec.Events.TELEMETRY_DROPPED.equals(e.eventName())) {
+                continue;
+            }
+            assertEquals(Spec.Events.TELEMETRY_DROPPED, e.attributes().get(Spec.EVENT_NAME_KEY), "" + e);
+            assertNotNull(e.attributes().get(Spec.Attributes.SIGNAL.getKey()), "" + e);
+            assertNotNull(e.attributes().get("error.type"), "" + e);
+        }
+        for (String record : otlp.seen) {
+            assertFalse(record.contains(Spec.Events.TELEMETRY_DROPPED), "the OTLP leg got " + record);
+            assertFalse(record.contains("shutdown failed"), "the OTLP leg got " + record);
+        }
+    }
+}
