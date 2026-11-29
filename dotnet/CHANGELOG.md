@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Honor HTTP client propagation filters on the default transport. With a filter, the client returns redirects to the caller so the destination can be checked on a separate request.
 - Honor each concurrent shutdown caller's wait deadline while sharing one provider shutdown and its final result.
 - Reject setup when an injected log exporter fails to accept the startup canary. Report failed shutdown signals through `o11y.telemetry.dropped` on the JSON console and extra sinks.
+- Report injected span and log export failures that occur during flush or shutdown.
 
 ## [0.1.0] - 2026-11-28
 

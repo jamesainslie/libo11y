@@ -313,6 +313,53 @@ public sealed class CoreTests : IDisposable
         Assert.Equal(0, sdkExports);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownAsync_ReportsAnInjectedLogExportThatFailsWhileStopping(bool throws)
+    {
+        var enteredExport = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseExport = new ManualResetEventSlim();
+        using var exportReturned = new ManualResetEventSlim();
+        var exporter = new RejectingLogExporter(throws, beforeExport: () =>
+        {
+            enteredExport.TrySetResult();
+            if (!releaseExport.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("export was not released");
+        }, shutdown: () =>
+        {
+            releaseExport.Set();
+            return exportReturned.Wait(TimeSpan.FromSeconds(3));
+        });
+        var options = HermeticOptions("log-export-shutdown");
+        options.LogExporter = exporter;
+        var events = new List<O11yLogRecord>();
+        options.ExtraLogSinks.Add(events.Add);
+        await using var telemetry = O11y.Init(options);
+
+        var export = Task.Run(() =>
+        {
+            try { telemetry.Log(LogLevel.Information, "in-flight log export"); }
+            finally { exportReturned.Set(); }
+        });
+        try
+        {
+            await enteredExport.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var report = await telemetry.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(6));
+            Assert.Null(report.TracesError);
+            Assert.Null(report.MetricsError);
+            var error = Assert.IsType<ExporterException>(report.LogsError);
+            Assert.Contains("1 failed export", error.Message);
+            Assert.Null(error.InnerException);
+            var dropped = Assert.Single(events, record => record.EventName == SpecEvents.TelemetryDropped);
+            Assert.Equal("logs", dropped.Attributes[SpecAttributes.Signal]);
+        }
+        finally
+        {
+            releaseExport.Set();
+            await export.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
     [Fact]
     public async Task ShutdownAsync_DroppedEventSinkDoesNotBlockTheSharedReportOrExtendTheDeadline()
     {
@@ -472,7 +519,8 @@ public sealed class CoreTests : IDisposable
         }
     }
 
-    private sealed class RejectingLogExporter(bool throws) : BaseExporter<LogRecord>
+    private sealed class RejectingLogExporter(bool throws, Action? beforeExport = null, Func<bool>? shutdown = null)
+        : BaseExporter<LogRecord>
     {
         public List<string?> Events { get; } = [];
         public int Disposals { get; private set; }
@@ -480,9 +528,12 @@ public sealed class CoreTests : IDisposable
         public override ExportResult Export(in Batch<LogRecord> batch)
         {
             foreach (var record in batch) Events.Add(record.EventId.Name);
+            beforeExport?.Invoke();
             if (throws) throw new InvalidOperationException("exporter rejected record");
             return ExportResult.Failure;
         }
+
+        protected override bool OnShutdown(int timeoutMilliseconds) => shutdown?.Invoke() ?? true;
 
         protected override void Dispose(bool disposing)
         {
