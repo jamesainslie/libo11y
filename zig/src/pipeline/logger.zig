@@ -38,14 +38,15 @@ pub const Logger = struct {
     /// without processors, after shutdown, or when memory runs out, the
     /// record is dropped.
     pub fn emit(logger: *const Logger, ctx: Context, record: log_record.Record) void {
-        logger.emitWithRequiredKey(ctx, record, null);
+        logger.emitWithRequiredAttr(ctx, record, null);
     }
 
     /// Emits a record, dropping it without calling any processor if
-    /// `required_key` is non-null and does not survive classification and
-    /// attribute limits (used by `Telemetry.event` so an event never reaches
-    /// an OTLP sink without `event.name`).
-    pub fn emitWithRequiredKey(logger: *const Logger, ctx: Context, record: log_record.Record, required_key: ?[]const u8) void {
+    /// `required_attr` is non-null and its key and exact value do not survive
+    /// classification and attribute limits (used by `Telemetry.event` so an
+    /// event never reaches an OTLP sink without its caller-supplied
+    /// `event.name`).
+    pub fn emitWithRequiredAttr(logger: *const Logger, ctx: Context, record: log_record.Record, required_attr: ?log_record.KeyValue) void {
         const provider = logger.provider orelse return;
         if (provider.processors.len == 0) return;
         if (!provider.beginOperation()) return;
@@ -67,8 +68,9 @@ pub const Logger = struct {
             provider.policy,
         ) orelse return;
         defer data.release();
-        if (required_key) |rk| {
-            if (log_record.find(data.attributes, rk) == null) return;
+        if (required_attr) |req| {
+            const got = log_record.find(data.attributes, req.key) orelse return;
+            if (!got.eql(req.value)) return;
         }
         const sc = ctx.span_context;
         if (sc.isValid()) {

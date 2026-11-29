@@ -717,6 +717,7 @@ const log_value_budget: usize = 2048;
 const LogValueAncestor = struct {
     is_map: bool,
     addr: usize,
+    len: usize,
 };
 
 const LogValueWalk = struct {
@@ -730,12 +731,12 @@ const LogValueWalk = struct {
         return true;
     }
 
-    fn enter(w: *LogValueWalk, is_map: bool, addr: usize) bool {
+    fn enter(w: *LogValueWalk, is_map: bool, addr: usize, len: usize) bool {
         for (w.ancestors[0..w.ancestor_len]) |a| {
-            if (a.is_map == is_map and a.addr == addr) return false;
+            if (a.is_map == is_map and a.addr == addr and a.len == len) return false;
         }
         if (w.ancestor_len >= w.ancestors.len) return false;
-        w.ancestors[w.ancestor_len] = .{ .is_map = is_map, .addr = addr };
+        w.ancestors[w.ancestor_len] = .{ .is_map = is_map, .addr = addr, .len = len };
         w.ancestor_len += 1;
         return true;
     }
@@ -753,7 +754,7 @@ fn cloneLogValue(arena: Allocator, v: log_record.Value, depth: usize, w: *LogVal
         .bytes => |b| .{ .bytes = try arena.dupe(u8, b) },
         .array => |items| blk: {
             if (items.len == 0) break :blk .{ .array = &.{} };
-            if (!w.enter(false, @intFromPtr(items.ptr))) break :blk .empty;
+            if (!w.enter(false, @intFromPtr(items.ptr), items.len)) break :blk .empty;
             defer w.leave();
             const cap = @min(items.len, w.budget);
             const out = try arena.alloc(log_record.Value, cap);
@@ -767,7 +768,7 @@ fn cloneLogValue(arena: Allocator, v: log_record.Value, depth: usize, w: *LogVal
         },
         .map => |pairs| blk: {
             if (pairs.len == 0) break :blk .{ .map = &.{} };
-            if (!w.enter(true, @intFromPtr(pairs.ptr))) break :blk .empty;
+            if (!w.enter(true, @intFromPtr(pairs.ptr), pairs.len)) break :blk .empty;
             defer w.leave();
             const cap = @min(pairs.len, w.budget);
             const out = try arena.alloc(log_record.KeyValue, cap);
@@ -799,7 +800,7 @@ fn maskLogValue(arena: Allocator, v: log_record.Value, depth: usize, w: *LogValu
         .bytes => |b| .{ .string = try allocXs(arena, b.len) },
         .array => |items| blk: {
             if (items.len == 0) break :blk .{ .array = &.{} };
-            if (!w.enter(false, @intFromPtr(items.ptr))) break :blk .{ .string = redacted_literal };
+            if (!w.enter(false, @intFromPtr(items.ptr), items.len)) break :blk .{ .string = redacted_literal };
             defer w.leave();
             const cap = @min(items.len, w.budget);
             const out = try arena.alloc(log_record.Value, cap);
@@ -813,7 +814,7 @@ fn maskLogValue(arena: Allocator, v: log_record.Value, depth: usize, w: *LogValu
         },
         .map => |pairs| blk: {
             if (pairs.len == 0) break :blk .{ .map = &.{} };
-            if (!w.enter(true, @intFromPtr(pairs.ptr))) break :blk .{ .string = redacted_literal };
+            if (!w.enter(true, @intFromPtr(pairs.ptr), pairs.len)) break :blk .{ .string = redacted_literal };
             defer w.leave();
             const cap = @min(pairs.len, w.budget);
             const out = try arena.alloc(log_record.KeyValue, cap);

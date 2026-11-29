@@ -3325,9 +3325,8 @@ spans and the resource is counted on the `o11y.schema.violations` metric.
   deep-copying replacement values through `o11y_attr_replacement_set_key` and
   `o11y_attr_replacement_set_value`), so renaming a key to a classified name
   cannot bypass it. Nested maps and arrays are walked on their dotted keys:
-  non-hashed composites past depth 16, on a cycle, or past 2048 composite nodes
-  are dropped without emitting JSON `null` (scalar array elements do not spend
-  the composite budget), while composites under `O11Y_PII_HASH` are tokenized
+  non-hashed composites past depth 16, on a cycle, or past 2048 nodes
+  are dropped or truncated without emitting JSON `null`, while composites under `O11Y_PII_HASH` are tokenized
   whole with canonical `"truncated"` markers past depth 16, cycles, or the
   2048-node PII walk budget, matching `o11y_pii_hash_value` and Go. A
   context from `o11y_ctx_with_force_emit` bypasses the level gate, as
