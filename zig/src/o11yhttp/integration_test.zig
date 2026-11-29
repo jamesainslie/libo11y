@@ -1201,3 +1201,225 @@ test "o11yhttp loopback: recordStatus after direct raw.respond prevents double-w
     try testing.expectEqual(@as(i64, 202), ev.attr("http.response.status_code").?.int);
     try testing.expectEqualStrings("failure", ev.attrString(spec.Outcome.key).?);
 }
+
+test "o11yhttp: cross-origin redirect strips sensitive extra_headers and egress filter strips caller baggage" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{
+        .baggage_egress_allow = struct {
+            fn denyAll(_: []const u8) bool {
+                return false;
+            }
+        }.denyAll,
+    });
+    defer rec.deinit();
+
+    const Capture = struct {
+        saw_auth: bool = false,
+        saw_proxy_auth: bool = false,
+        saw_cookie: bool = false,
+        saw_baggage: bool = false,
+        saw_host_override: bool = false,
+    };
+
+    var dest_cap: Capture = .{};
+    const DestHandler = struct {
+        fn run(cap: *Capture, sreq: *o11yhttp.ServerRequest) !void {
+            if (sreq.header("authorization") != null) cap.saw_auth = true;
+            if (sreq.header("proxy-authorization") != null) cap.saw_proxy_auth = true;
+            if (sreq.header("cookie") != null) cap.saw_cookie = true;
+            if (sreq.header("baggage") != null) cap.saw_baggage = true;
+            if (sreq.header("host")) |h| {
+                if (std.mem.eql(u8, h, "orig.example.test")) cap.saw_host_override = true;
+            }
+            try sreq.respond("dest-ok", .{});
+        }
+    };
+    const dest = try LoopbackServer(*Capture, DestHandler.run).start(testing.allocator, testing.io, .{
+        .telemetry = rec.telemetry(),
+    }, &dest_cap);
+    defer dest.deinit();
+
+    const RedirectCtx = struct {
+        dest_url: []const u8,
+        origin_saw_baggage: bool = false,
+    };
+    const dest_url = try dest.url(testing.allocator, "/final");
+    defer testing.allocator.free(dest_url);
+    var rctx: RedirectCtx = .{ .dest_url = dest_url };
+
+    const OriginHandler = struct {
+        fn run(ctx: *RedirectCtx, sreq: *o11yhttp.ServerRequest) !void {
+            if (sreq.header("baggage") != null) ctx.origin_saw_baggage = true;
+            try sreq.respond("", .{
+                .status = .found,
+                .extra_headers = &.{.{ .name = "location", .value = ctx.dest_url }},
+            });
+        }
+    };
+    const origin = try LoopbackServer(*RedirectCtx, OriginHandler.run).start(testing.allocator, testing.io, .{
+        .telemetry = rec.telemetry(),
+    }, &rctx);
+    defer origin.deinit();
+
+    var std_client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer std_client.deinit();
+    const client = o11yhttp.Client.init(&std_client, .{ .telemetry = rec.telemetry() });
+
+    const start_url = try origin.url(testing.allocator, "/start");
+    defer testing.allocator.free(start_url);
+    const res = try client.fetch(.background, .{
+        .location = .{ .url = start_url },
+        .extra_headers = &.{
+            .{ .name = "Authorization", .value = "Bearer secret-token" },
+            .{ .name = "Proxy-Authorization", .value = "Basic secret" },
+            .{ .name = "Cookie", .value = "sid=secret" },
+            .{ .name = "Host", .value = "orig.example.test" },
+            .{ .name = "baggage", .value = "tenant=leaked" },
+        },
+    });
+    try testing.expectEqual(std.http.Status.ok, res.status);
+    try origin.waitHandled(1);
+    try dest.waitHandled(1);
+
+    // Same-origin hop must not forward caller-supplied baggage when egress filter denies all.
+    try testing.expect(!rctx.origin_saw_baggage);
+    // Cross-origin hop must strip sensitive headers supplied in extra_headers.
+    try testing.expect(!dest_cap.saw_auth);
+    try testing.expect(!dest_cap.saw_proxy_auth);
+    try testing.expect(!dest_cap.saw_cookie);
+    try testing.expect(!dest_cap.saw_baggage);
+    try testing.expect(!dest_cap.saw_host_override);
+}
+
+test "o11yhttp: client consumes 103 Early Hints, supports manual 100 Continue, and does not pool 101" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const RawServer = struct {
+        listener: std.Io.net.Server,
+        port: u16,
+        task: std.Io.Future(void),
+
+        fn start(io: Io, raw_responses: []const []const u8) !*@This() {
+            const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+            const listener = try addr.listen(io, .{});
+            const self = try testing.allocator.create(@This());
+            self.* = .{
+                .listener = listener,
+                .port = listener.socket.address.getPort(),
+                .task = undefined,
+            };
+            self.task = try io.concurrent(serve, .{ self, io, raw_responses });
+            return self;
+        }
+
+        fn serve(self: *@This(), io: Io, raw_responses: []const []const u8) void {
+            for (raw_responses) |resp_bytes| {
+                const stream = self.listener.accept(io) catch return;
+                defer stream.close(io);
+                var rbuf: [1024]u8 = undefined;
+                var wbuf: [1024]u8 = undefined;
+                var r = stream.reader(io, &rbuf);
+                var w = stream.writer(io, &wbuf);
+                // Read until end of request headers.
+                var seen: [4]u8 = .{ 0, 0, 0, 0 };
+                while (true) {
+                    const b = r.interface.takeByte() catch break;
+                    seen[0] = seen[1];
+                    seen[1] = seen[2];
+                    seen[2] = seen[3];
+                    seen[3] = b;
+                    if (std.mem.eql(u8, &seen, "\r\n\r\n")) break;
+                }
+                w.interface.writeAll(resp_bytes) catch {};
+                w.interface.flush() catch {};
+            }
+        }
+
+        fn deinit(self: *@This(), io: Io) void {
+            self.task.await(io);
+            self.listener.deinit(io);
+            testing.allocator.destroy(self);
+        }
+    };
+
+    const responses = [_][]const u8{
+        // 1. 103 Early Hints followed by 200 OK
+        "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        // 2. 100 Continue followed by 200 OK (manual handle_continue = false)
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        // 3. 101 Switching Protocols
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+    };
+
+    const srv = try RawServer.start(testing.io, &responses);
+    defer srv.deinit(testing.io);
+
+    var std_client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer std_client.deinit();
+    const client = o11yhttp.Client.init(&std_client, .{ .telemetry = rec.telemetry() });
+
+    const u = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/interim", .{srv.port});
+    defer testing.allocator.free(u);
+
+    // 1. fetch must skip 103 Early Hints and return 200 with body.
+    var body: Io.Writer.Allocating = .init(testing.allocator);
+    defer body.deinit();
+    const r1 = try client.fetch(.background, .{
+        .location = .{ .url = u },
+        .response_writer = &body.writer,
+    });
+    try testing.expectEqual(std.http.Status.ok, r1.status);
+    try testing.expectEqualStrings("hello", body.written());
+    const sp1 = try expectSpanOfKind(rec, "GET", .client);
+    try testing.expectEqual(@as(i64, 200), findAttr(sp1.attributes.items, "http.response.status_code").?.int);
+    rec.reset();
+
+    // 2. Manual 100 Continue: first receiveHead returns 100 without ending span; second returns 200.
+    const uri = try std.Uri.parse(u);
+    var req2 = try client.request(.background, .POST, uri, .{ .handle_continue = false });
+    defer req2.deinit();
+    try req2.sendBodiless();
+    const head100 = try req2.receiveHead(&.{});
+    try testing.expectEqual(std.http.Status.@"continue", head100.head.status);
+    try testing.expectEqual(@as(usize, 0), rec.spans().len);
+    const head200 = try req2.receiveHead(&.{});
+    try testing.expectEqual(std.http.Status.ok, head200.head.status);
+    const sp2 = try expectSpanOfKind(rec, "POST", .client);
+    try testing.expectEqual(@as(i64, 200), findAttr(sp2.attributes.items, "http.response.status_code").?.int);
+    rec.reset();
+
+    // 3. 101 Switching Protocols marks connection closing so it is not pooled.
+    var req3 = try client.request(.background, .GET, uri, .{});
+    defer req3.deinit();
+    try req3.sendBodiless();
+    const head101 = try req3.receiveHead(&.{});
+    try testing.expectEqual(std.http.Status.switching_protocols, head101.head.status);
+    try testing.expect(req3.raw.connection.?.closing);
+}
+
+test "o11yhttp loopback: url.path records percent-decoded path matching Go otelhttp" {
+    const rec = try o11ytest.start(testing.allocator, testing.io, .{});
+    defer rec.deinit();
+
+    const Handler = struct {
+        fn run(sreq: *o11yhttp.ServerRequest) !void {
+            sreq.setRoute("/files/{name}");
+            try sreq.respond("ok", .{});
+        }
+    };
+    const srv = try LoopbackServer(void, Handler.run).start(testing.allocator, testing.io, .{
+        .telemetry = rec.telemetry(),
+    }, {});
+    defer srv.deinit();
+
+    var std_client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer std_client.deinit();
+    const u = try srv.url(testing.allocator, "/files/a%20b");
+    defer testing.allocator.free(u);
+    const res = try std_client.fetch(.{ .location = .{ .url = u } });
+    try testing.expectEqual(std.http.Status.ok, res.status);
+    try srv.waitHandled(1);
+
+    const sp = try rec.expectSpan("GET /files/{name}");
+    try testing.expectEqualStrings("/files/a b", findAttr(sp.attributes.items, "url.path").?.string);
+}

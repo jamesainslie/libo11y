@@ -218,7 +218,7 @@ pub const Middleware = struct {
         }
         attrs_buf[attr_n] = o11y.kv("url.scheme", self.options.scheme);
         attr_n += 1;
-        attrs_buf[attr_n] = o11y.kv("url.path", req.url.path);
+        attrs_buf[attr_n] = o11y.kv("url.path", decoded_path);
         attr_n += 1;
         if (req.header("host")) |host_hdr| {
             const hp = common.parseHostPort(host_hdr, common.defaultPortForScheme(self.options.scheme));
