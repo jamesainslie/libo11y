@@ -374,37 +374,63 @@ or Spring Boot shape a deliberately different form or leave a gap.
 These are places where a release breaks a rule of the design contract.
 Each one is a defect to fix, not a decision.
 
-`ts/v0.4.0` has these known defects in its released packages (`core`,
-`server`, `web`, `webext`, `spec` and `test`). The TypeScript council
-reviews found them on 2026-11-28, and the next TypeScript release
-(`ts/v0.5.0`) fixes them; [`ts/CHANGELOG.md`](../ts/CHANGELOG.md)
-describes each fix under `Unreleased`.
+`ts/v0.4.0` has these known defects across its thirteen released packages
+(`spec`, `core`, `server`, `test`, `web`, `webext`, `rum`, `rum-react`,
+`rum-tanstack-router`, `rum-connect`, `rum-replay`, `react-native` and
+`sourcemaps`). The TypeScript council reviews found them on 2026-11-28 and
+2026-11-29, and the next TypeScript release (`ts/v0.5.0`) fixes them;
+[`ts/CHANGELOG.md`](../ts/CHANGELOG.md) describes each fix under
+`Unreleased`.
 
 - Consent revocation did not invalidate the active grant epoch on spans,
-  in-flight fetch/XHR duration metrics, injected span/log exporters,
-  cumulative metrics or in-flight delivery retries; a denied start did not
-  clear an existing offline queue, and `delivery.clear()` waited on
-  in-flight network sends before clearing durable storage.
+  in-flight fetch/XHR duration metrics and propagation headers (browser
+  and React Native), injected span/log exporters and metric readers,
+  buffered exemplars, cumulative metrics, in-flight delivery retries or
+  extension worker batch acceptance; a denied start did not clear an
+  existing offline queue, and `delivery.clear()` waited on in-flight
+  network sends before clearing durable storage.
 - `OTEL_SDK_DISABLED=true` did not install a no-op tracer provider, did
   not shut down discarded injected exporters/processors, and still allowed
   platform retry-queue drains and webext worker batch acceptance.
-- `shutdown({ timeoutMillis })` did not bound web/webext delivery drains
-  or lease rescheduling by the caller's deadline, and a failed `setupWith`
-  could flush buffered records or wait on hung exporters.
+- `shutdown({ timeoutMillis })` did not bound web/webext/React Native
+  delivery drains or lease rescheduling by the caller's deadline, and a
+  failed `setupWith` could flush buffered records or wait on hung
+  exporters.
 - Log sensitivity could expand an `Error` under a classified key into
-  `exception.*`, `attrReplacer` could add top-level `trace_id`/`span_id`,
-  an injected `logProcessor` disabled the platform OTLP log exporter,
+  `exception.*`, `attrReplacer` could add top-level `trace_id`/`span_id`
+  or drop `event.name`, direct `LoggerProvider` records omitted default
+  `severityNumber`, `severityText` and empty-string `body`, an injected
+  `logProcessor` disabled the platform OTLP log exporter,
   `WideRecord.max(NaN)` overwrote finite maxima, and `assertCorrelated`
   did not check `span_id`.
 - `instrumentServe` sent an all-zero `Server-Timing` traceparent on
-  invalid span contexts, server `instrumentFetch` did not redact
-  presigned-URL signature query keys, browser fetch/XHR instrumentation
-  could fail requests on telemetry errors, and `@libo11y/webext` did not
-  remove traced `onMessage` listeners on shutdown.
-- Compiled app registries were not validated at setup, exemplar series did
-  not preserve attribute value types or renamed metric views, integer
+  invalid span contexts and did not normalize method prefixes or slashless
+  route templates to match Go's `o11yhttp`; server `instrumentFetch` did
+  not redact presigned-URL signature query keys; browser fetch/XHR
+  instrumentation could fail requests on telemetry errors; and
+  `@libo11y/webext` did not remove traced `onMessage` listeners on
+  shutdown.
+- Compiled app registries were not validated at setup, `buildResource` did
+  not fall back on blank `service.version` overrides or whitespace-only
+  `service.version`/`service.instance.id`, exemplar series did not
+  preserve attribute value types or renamed metric views, integer
   `OTEL_*` variables accepted trailing junk, and OTLP endpoint/protocol
   precedence and strict `http/json` validation diverged from the contract.
+- `@libo11y/rum`: holding exporters could export pre-revoke batches under
+  a later grant or overlap across timeouts; retention flushes could hand
+  pre-revoke batches to delivery after revoke+regrant or starve concurrent
+  sessions' flushes; `@libo11y/rum/webext` metrics ignored the consent
+  gate and `setupRumExtension` did not memoize `shutdown()`; remote config
+  lookups could mutate live state on misses, overwrite shared docs/pin
+  order across tabs, or fall back to code defaults instead of the newest
+  cached document when a resumed session's version was missing.
+- `@libo11y/rum-replay`: segment numbers could be allocated after a revoke
+  or fail to clear across tabs, retries did not re-check session
+  eligibility, `maxQueue` was not unified across pre-compression and
+  compressed segments, and `replay().clear()` touched host-page storage in
+  extension content scripts.
+- `@libo11y/sourcemaps`: `--delete` could delete a symlink-shared source
+  map whose upload for another script had failed.
 
 `dotnet/v0.1.0` has these known defects. The first council review found
 them on 2026-11-28, and the next .NET release fixes them.
