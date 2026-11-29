@@ -360,9 +360,6 @@ module Libo11y
         text.byteslice(0, cut)
       end
 
-      USING_DERIVED_SOURCES = Set.new(%w[SELECT WITH VALUES TABLE]).freeze
-      private_constant :USING_DERIVED_SOURCES
-
       def names_table?(keyword, k, ctx)
         toks = ctx[:toks]
         prev = k.positive? ? toks[k - 1].upcase : ""
@@ -395,7 +392,6 @@ module Libo11y
         idx = open_idx + 1
         loop do
           return false if idx >= last || !name?(toks[idx], sqlite)
-          return false if USING_DERIVED_SOURCES.include?(toks[idx].upcase)
 
           idx += 1
           return false if idx >= last

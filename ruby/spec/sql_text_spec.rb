@@ -165,7 +165,10 @@ RSpec.describe Libo11y::Internal::SqlText do
         ["MERGE INTO t USING (a) ON t.id = a.id WHEN MATCHED THEN DELETE", "MERGE", ""],
         ["DELETE FROM t USING (a, b) WHERE t.id = a.id", "DELETE", ""],
         ["DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b ON a.id = b.id) USING (a)", "DELETE", ""],
-        ["DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)", "DELETE", "t"]
+        ["DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)", "DELETE", "t"],
+        ["DELETE FROM t USING t AS a JOIN t AS b USING (values) WHERE t.values = a.values", "DELETE", "t"],
+        ["MERGE INTO t USING t AS a JOIN t AS b USING (values) ON t.values = a.values WHEN MATCHED THEN DELETE", "MERGE", "t"],
+        ["DELETE t FROM t JOIN t AS b USING (VALUES (?))", "DELETE", ""]
       ].each do |query, op, coll|
         expect(described_class.summarize(query, :standard)).to eq([op, coll]), query
       end
