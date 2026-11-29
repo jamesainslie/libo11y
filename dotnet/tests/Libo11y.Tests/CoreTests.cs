@@ -212,6 +212,44 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ShutdownAsync_ConcurrentCallersHaveIndependentWaitDeadlines()
+    {
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var exporter = new DisposalTrackingExporter<Activity>(() =>
+        {
+            disposing.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("disposal was not released");
+        });
+        var options = HermeticOptions("shared-shutdown");
+        options.SpanExporter = exporter;
+        await using var telemetry = O11y.Init(options);
+
+        var first = telemetry.ShutdownAsync(Timeout.InfiniteTimeSpan);
+        try
+        {
+            await disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var second = await telemetry.ShutdownAsync(TimeSpan.FromMilliseconds(100))
+                .WaitAsync(TimeSpan.FromSeconds(3));
+
+            Assert.IsType<ExporterException>(second.TracesError);
+            Assert.Null(second.MetricsError);
+            Assert.Null(second.LogsError);
+            Assert.False(first.IsCompleted);
+        }
+        finally
+        {
+            release.Set();
+            await first.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        var completed = await first;
+        Assert.True(completed.IsOk);
+        Assert.Same(completed, await telemetry.ShutdownAsync(TimeSpan.Zero));
+        Assert.Equal(1, exporter.Disposals);
+    }
+
+    [Fact]
     public async Task CreateMeter_RejectsNewMetersOnceShutdownStarts()
     {
         await using var telemetry = O11y.Init(HermeticOptions("closed-meter-provider"));

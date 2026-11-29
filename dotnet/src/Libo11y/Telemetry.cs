@@ -27,7 +27,10 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     private readonly Action? _onGlobalShutdown;
     private readonly List<IDisposable> _ownedDisposables;
     private readonly object _shutdownLock = new();
-    private Task<ShutdownReport>? _shutdownTask;
+    private ShutdownOperation? _shutdown;
+
+    private sealed record ShutdownOperation(
+        Task<ShutdownReport> Completion, Func<TimeSpan, ShutdownReport> Snapshot);
 
     public TracerProvider? TracerProvider => _tracerProvider;
     public MeterProvider? MeterProvider => _meterProvider;
@@ -83,7 +86,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     {
         lock (_shutdownLock)
         {
-            ObjectDisposedException.ThrowIf(_shutdownTask is not null, this);
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
             var meter = new Meter(new MeterOptions(name) { Version = version, Scope = _metricScope });
             _ownedDisposables.Add(meter);
             return meter;
@@ -134,19 +137,23 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Idempotent, bounded, concurrent shutdown across traces, metrics, and logs.
+    /// Shuts down traces, metrics, and logs concurrently. The first call sets the provider
+    /// shutdown budget. Each concurrent caller can limit how long it waits for the shared result.
     /// </summary>
     public Task<ShutdownReport> ShutdownAsync(TimeSpan? timeout = null)
     {
+        long started = Stopwatch.GetTimestamp();
         lock (_shutdownLock)
         {
-            if (_shutdownTask is not null) return _shutdownTask;
+            if (_shutdown is { Completion.IsCompleted: true } completed) return completed.Completion;
 
             var budget = NormalizeShutdownTimeout(timeout ?? ShutdownTimeout);
+            if (_shutdown is not null) return WaitForShutdownAsync(_shutdown, budget, started);
+
             var disposables = _ownedDisposables.ToArray();
             _ownedDisposables.Clear();
-            _shutdownTask = RunShutdownAsync(budget, disposables);
-            return _shutdownTask;
+            _shutdown = StartShutdown(budget, started, disposables);
+            return _shutdown.Completion;
         }
     }
 
@@ -178,9 +185,21 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     private static Task<T> RunSignal<T>(Func<T> operation) => Task.Factory.StartNew(operation, CancellationToken.None,
         TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
 
-    private async Task<ShutdownReport> RunShutdownAsync(TimeSpan timeout, IDisposable[] disposables)
+    private static async Task<ShutdownReport> WaitForShutdownAsync(
+        ShutdownOperation shutdown, TimeSpan timeout, long started)
     {
-        long started = Stopwatch.GetTimestamp();
+        try
+        {
+            return await shutdown.Completion.WaitAsync(RemainingShutdownBudget(timeout, started)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return shutdown.Snapshot(timeout);
+        }
+    }
+
+    private ShutdownOperation StartShutdown(TimeSpan timeout, long started, IDisposable[] disposables)
+    {
         Task<Exception?> ShutdownSignal(
             string name, Func<int, bool>? action, IDisposable? provider, IDisposable? loggerFactory = null)
         {
@@ -219,18 +238,28 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
             foreach (var disposable in disposables) DisposeQuietly(disposable);
         });
 
-        try
+        ShutdownReport Snapshot(TimeSpan waitBudget)
         {
-            await cleanup.WaitAsync(RemainingShutdownBudget(timeout, started)).ConfigureAwait(false);
+            Exception? Result(Task<Exception?> task, string name) => task.IsCompletedSuccessfully
+                ? task.Result
+                : new ExporterException($"o11y: {name} shutdown timed out after {waitBudget.TotalSeconds:F1}s");
+
+            return new ShutdownReport(Result(tracesTask, "traces"), Result(metricsTask, "metrics"), Result(logsTask, "logs"));
         }
-        catch (TimeoutException) { }
-        finally { _onGlobalShutdown?.Invoke(); }
 
-        Exception? Result(Task<Exception?> task, string name) => task.IsCompletedSuccessfully
-            ? task.Result
-            : new ExporterException($"o11y: {name} shutdown timed out after {timeout.TotalSeconds:F1}s");
+        async Task<ShutdownReport> CompleteAsync()
+        {
+            try
+            {
+                await cleanup.WaitAsync(RemainingShutdownBudget(timeout, started)).ConfigureAwait(false);
+            }
+            catch (TimeoutException) { }
+            finally { _onGlobalShutdown?.Invoke(); }
 
-        return new ShutdownReport(Result(tracesTask, "traces"), Result(metricsTask, "metrics"), Result(logsTask, "logs"));
+            return Snapshot(timeout);
+        }
+
+        return new ShutdownOperation(CompleteAsync(), Snapshot);
     }
 
     private static void DisposeQuietly(IDisposable? disposable)
