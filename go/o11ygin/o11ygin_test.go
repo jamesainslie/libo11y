@@ -1,8 +1,10 @@
 package o11ygin_test
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -215,5 +217,74 @@ func TestFilterRunsOnceBeforeContextMutation(t *testing.T) {
 	}
 	if got := recorded.Result().Header.Get("Server-Timing"); got == "" {
 		t.Error("Server-Timing header missing for admitted HTML request")
+	}
+}
+
+// TestMultipartFormCopiedBackToOriginalRequest verifies that parsing a
+// multipart upload inside a Gin handler copies MultipartForm back to the
+// original *http.Request on every instrumented path (plain and Server-Timing,
+// normal return and panic) so net/http can clean up spilled temporary files.
+func TestMultipartFormCopiedBackToOriginalRequest(t *testing.T) {
+	modes := map[string][]o11ygin.Option{
+		"plain":         nil,
+		"server timing": {o11ygin.WithServerTiming()},
+		"filtered pass": {o11ygin.WithFilter(func(*http.Request) bool { return true })},
+	}
+	for mode, opts := range modes {
+		for _, panics := range []bool{false, true} {
+			name := mode
+			if panics {
+				name += "/panic"
+			}
+			t.Run(name, func(t *testing.T) {
+				sdk, _ := newSDK(t)
+				router := newRouter(sdk, opts...)
+				router.POST("/upload", func(c *gin.Context) {
+					if err := c.Request.ParseMultipartForm(1); err != nil {
+						t.Errorf("ParseMultipartForm: %v", err)
+					}
+					if panics {
+						panic("upload boom")
+					}
+					c.Status(http.StatusNoContent)
+				})
+
+				var body bytes.Buffer
+				mw := multipart.NewWriter(&body)
+				fw, err := mw.CreateFormFile("file", "a.txt")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fw.Write(bytes.Repeat([]byte("x"), 2048)); err != nil {
+					t.Fatal(err)
+				}
+				if err := mw.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				req := httptest.NewRequest(http.MethodPost, "/upload", &body)
+				req.Header.Set("Content-Type", mw.FormDataContentType())
+				t.Cleanup(func() {
+					if req.MultipartForm != nil {
+						_ = req.MultipartForm.RemoveAll()
+					}
+				})
+
+				var recovered any
+				func() {
+					defer func() { recovered = recover() }()
+					router.ServeHTTP(httptest.NewRecorder(), req)
+				}()
+				if panics && recovered != "upload boom" {
+					t.Fatalf("recover() = %v, want upload boom", recovered)
+				}
+				if !panics && recovered != nil {
+					t.Fatalf("unexpected panic: %v", recovered)
+				}
+				if req.MultipartForm == nil {
+					t.Fatal("original request MultipartForm is nil; net/http would leak temp files")
+				}
+			})
+		}
 	}
 }

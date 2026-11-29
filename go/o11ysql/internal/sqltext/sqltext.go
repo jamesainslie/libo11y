@@ -187,17 +187,17 @@ var clauseKeywords = map[string]bool{
 	"USING": true, "GROUP": true, "ORDER": true, "HAVING": true, "LIMIT": true,
 	"OFFSET": true, "FETCH": true, "FOR": true, "UNION": true, "INTERSECT": true,
 	"EXCEPT": true, "SET": true, "VALUES": true, "SELECT": true, "RETURNING": true,
-	"WINDOW": true, "INTO": true, "FROM": true,
+	"WINDOW": true, "INTO": true, "FROM": true, "TABLESAMPLE": true,
 }
 
 // Summarize returns the operation and collection names of a sanitized
 // statement (see [Sanitize]). The operation is the first keyword, upper
 // cased, when it is a known SQL operation, and empty otherwise; a
 // statement that starts with WITH has none. The collection is the one
-// table the statement names after FROM, JOIN, INTO, UPDATE, or TABLE,
-// without quotes and with its schema when qualified (including SQLite
-// [bracket] identifiers under DialectSQLite). It is empty when the
-// statement names no table, more than one (including comma-separated
+// table the statement names after FROM, JOIN, INTO, UPDATE, TABLE, or
+// DELETE/MERGE USING, without quotes and with its schema when qualified
+// (including SQLite [bracket] identifiers under DialectSQLite). It is empty
+// when the statement names no table, more than one (including comma-separated
 // aliased tables), a subquery, or a table function, as the semantic
 // conventions ask, and for SHOW, whose FROM names a database. Keywords
 // inside the parentheses of a function call, such as EXTRACT(YEAR FROM ts),
@@ -232,7 +232,7 @@ func Summarize(sanitized string, dialect Dialect) (operation, collection string)
 			continue // inside a call or a column list
 		}
 		keyword := strings.ToUpper(toks[k])
-		if !namesTable(keyword, toks, k) {
+		if !namesTable(operation, keyword, toks, k) {
 			continue
 		}
 		j := k + 1
@@ -269,10 +269,10 @@ func Summarize(sanitized string, dialect Dialect) (operation, collection string)
 
 // checkTableFollower inspects the tokens after the table name at toks[j]
 // for a table-list comma (directly or after an optional alias, column alias
-// list, and, under SQLite, INDEXED BY or NOT INDEXED hint) or a
-// table-function call. It returns the index past any skipped tokens (so
-// Summarize stays linear) and whether the table belongs to a multi-table
-// list or table function.
+// list, SQLite INDEXED BY / NOT INDEXED hint, MySQL index hint, or
+// TABLESAMPLE clause) or a table-function call. It returns the index past
+// any skipped tokens (so Summarize stays linear) and whether the table
+// belongs to a multi-table list or table function.
 func checkTableFollower(keyword string, toks []string, j int, sqlite bool) (int, bool) {
 	nextIdx := j + 1
 	if nextIdx >= len(toks) {
@@ -281,20 +281,20 @@ func checkTableFollower(keyword string, toks []string, j int, sqlite bool) (int,
 	if toks[nextIdx] == "," {
 		return nextIdx, true // a list of tables
 	}
-	if toks[nextIdx] == "(" && (keyword == "FROM" || keyword == "JOIN") {
+	if toks[nextIdx] == "(" && (keyword == "FROM" || keyword == "JOIN" || keyword == "USING") {
 		return nextIdx, true // a table function
 	}
-	if keyword != "FROM" && keyword != "JOIN" && keyword != "UPDATE" {
+	if keyword != "FROM" && keyword != "JOIN" && keyword != "UPDATE" && keyword != "USING" {
 		return nextIdx, false
 	}
-	if sqlite {
-		if after := skipSQLiteIndexHint(toks, nextIdx); after != nextIdx {
-			return after, after < len(toks) && toks[after] == ","
-		}
+	if after, unclosed := skipTableHints(toks, nextIdx, sqlite); unclosed {
+		return len(toks), true
+	} else if after != nextIdx {
+		return after, after < len(toks) && toks[after] == ","
 	}
 	// Under DialectSQLite, Sanitize replaces double-quoted tokens (including
 	// double-quoted table aliases) with ?, and a bind parameter cannot follow a
-	// table name in FROM/JOIN/UPDATE.
+	// table name in FROM/JOIN/UPDATE/USING.
 	isAlias := func(tok string) bool {
 		return isName(tok, sqlite) || (sqlite && tok == "?")
 	}
@@ -309,7 +309,7 @@ func checkTableFollower(keyword string, toks []string, j int, sqlite bool) (int,
 	default:
 		return nextIdx, false
 	}
-	if nextIdx < len(toks) && toks[nextIdx] == "(" && (keyword == "FROM" || keyword == "JOIN") {
+	if nextIdx < len(toks) && toks[nextIdx] == "(" && (keyword == "FROM" || keyword == "JOIN" || keyword == "USING") {
 		// Skip an optional flat column alias list: FROM users u(a, b), orders o
 		closeIdx := nextIdx + 1
 		for closeIdx < len(toks) && toks[closeIdx] != ")" && toks[closeIdx] != "(" {
@@ -319,10 +319,125 @@ func checkTableFollower(keyword string, toks []string, j int, sqlite bool) (int,
 			nextIdx = closeIdx + 1
 		}
 	}
-	if sqlite {
-		nextIdx = skipSQLiteIndexHint(toks, nextIdx)
+	var unclosed bool
+	nextIdx, unclosed = skipTableHints(toks, nextIdx, sqlite)
+	if unclosed {
+		return len(toks), true
 	}
 	return nextIdx, nextIdx < len(toks) && toks[nextIdx] == ","
+}
+
+// skipTableHints advances past SQLite index hints (INDEXED BY / NOT INDEXED),
+// MySQL index hints ({USE|FORCE|IGNORE} {INDEX|KEY} [FOR ...] (...)), and
+// TABLESAMPLE clauses that may stand between a table name (or its alias) and
+// a table-list comma. unclosed is true when a hint's parenthesized list runs
+// to the end of toks without a matching ")", so Summarize fails closed in
+// linear time.
+func skipTableHints(toks []string, i int, sqlite bool) (int, bool) {
+	for {
+		prev := i
+		if sqlite {
+			i = skipSQLiteIndexHint(toks, i)
+		}
+		var unclosed bool
+		if i, unclosed = skipMySQLIndexHints(toks, i); unclosed {
+			return len(toks), true
+		}
+		if i, unclosed = skipTableSample(toks, i); unclosed {
+			return len(toks), true
+		}
+		if i == prev {
+			return i, false
+		}
+	}
+}
+
+// skipMySQLIndexHints advances past zero or more MySQL index hints:
+// {USE|FORCE|IGNORE} {INDEX|KEY} [FOR {JOIN|ORDER BY|GROUP BY}] (...).
+func skipMySQLIndexHints(toks []string, i int) (int, bool) {
+	for i+2 < len(toks) {
+		first := strings.ToUpper(toks[i])
+		if first != "USE" && first != "FORCE" && first != "IGNORE" {
+			break
+		}
+		second := strings.ToUpper(toks[i+1])
+		if second != "INDEX" && second != "KEY" {
+			break
+		}
+		p := i + 2
+		if p < len(toks) && strings.EqualFold(toks[p], "FOR") {
+			p++
+			switch {
+			case p < len(toks) && strings.EqualFold(toks[p], "JOIN"):
+				p++
+			case p+1 < len(toks) && (strings.EqualFold(toks[p], "ORDER") || strings.EqualFold(toks[p], "GROUP")) && strings.EqualFold(toks[p+1], "BY"):
+				p += 2
+			default:
+				return i, false
+			}
+		}
+		after, unclosed := skipBalancedParens(toks, p)
+		if unclosed {
+			return len(toks), true
+		}
+		if after == p {
+			return i, false
+		}
+		i = after
+	}
+	return i, false
+}
+
+// skipTableSample advances past a TABLESAMPLE <method> (...) [REPEATABLE (...)]
+// clause at toks[i], returning (i, false) if none is present.
+func skipTableSample(toks []string, i int) (int, bool) {
+	if i+2 >= len(toks) || !strings.EqualFold(toks[i], "TABLESAMPLE") {
+		return i, false
+	}
+	p := i + 1
+	if isName(toks[p], false) {
+		p++
+	}
+	after, unclosed := skipBalancedParens(toks, p)
+	if unclosed {
+		return len(toks), true
+	}
+	if after == p {
+		return i, false
+	}
+	p = after
+	if p < len(toks) && strings.EqualFold(toks[p], "REPEATABLE") {
+		rep, repUnclosed := skipBalancedParens(toks, p+1)
+		if repUnclosed {
+			return len(toks), true
+		}
+		if rep > p+1 {
+			p = rep
+		}
+	}
+	return p, false
+}
+
+// skipBalancedParens advances past a balanced (...) group starting at toks[p].
+// It returns (p, false) when toks[p] is not "(", (end, false) when a matching
+// ")" is found, and (len(toks), true) when "(" is unclosed.
+func skipBalancedParens(toks []string, p int) (int, bool) {
+	if p >= len(toks) || toks[p] != "(" {
+		return p, false
+	}
+	depth := 1
+	for i := p + 1; i < len(toks); i++ {
+		switch toks[i] {
+		case "(":
+			depth++
+		case ")":
+			depth--
+			if depth == 0 {
+				return i + 1, false
+			}
+		}
+	}
+	return len(toks), true
 }
 
 // skipSQLiteIndexHint advances past a SQLite INDEXED BY <name> or
@@ -341,7 +456,7 @@ func skipSQLiteIndexHint(toks []string, i int) int {
 
 // namesTable reports whether keyword, the upper-cased toks[k], is followed
 // by a table name.
-func namesTable(keyword string, toks []string, k int) bool {
+func namesTable(operation, keyword string, toks []string, k int) bool {
 	prev := ""
 	if k > 0 {
 		prev = strings.ToUpper(toks[k-1])
@@ -353,6 +468,8 @@ func namesTable(keyword string, toks []string, k int) bool {
 		return prev != "DISTINCT" // a IS DISTINCT FROM b compares values
 	case "UPDATE":
 		return !updateClause[prev]
+	case "USING":
+		return (operation == "DELETE" || operation == "MERGE") && k+1 < len(toks) && toks[k+1] != "("
 	}
 	return false
 }

@@ -163,6 +163,22 @@ func TestSummarize(t *testing.T) {
 		{`SELECT * FROM users ? INDEXED BY users_id, orders ?`, "SELECT", "", sqltext.DialectSQLite},
 		{`SELECT * FROM users ?, orders ?`, "SELECT", "", sqltext.DialectSQLite},
 		{`SELECT * FROM users AS ? WHERE id = ?`, "SELECT", "users", sqltext.DialectSQLite},
+		{`DELETE FROM orders USING customers WHERE orders.cid = customers.id`, "DELETE", "", sqltext.DialectStandard},
+		{`MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = ?`, "MERGE", "", sqltext.DialectStandard},
+		{`SELECT * FROM t1 FORCE INDEX (i), t2`, "SELECT", "", sqltext.DialectMySQL},
+		{`SELECT * FROM t1 AS a USE INDEX FOR JOIN (i1) IGNORE KEY FOR ORDER BY (i2), t2`, "SELECT", "", sqltext.DialectMySQL},
+		{`SELECT * FROM t1 FORCE INDEX (i) WHERE id = ?`, "SELECT", "t1", sqltext.DialectMySQL},
+		{`SELECT * FROM t TABLESAMPLE SYSTEM (?), u`, "SELECT", "", sqltext.DialectStandard},
+		{`SELECT * FROM t AS x TABLESAMPLE BERNOULLI (?) REPEATABLE (?), u`, "SELECT", "", sqltext.DialectStandard},
+		{`SELECT * FROM t TABLESAMPLE SYSTEM (?) WHERE id = ?`, "SELECT", "t", sqltext.DialectStandard},
+		{`SELECT * FROM a JOIN b USING (id)`, "SELECT", "", sqltext.DialectStandard},
+		{`SELECT * FROM t JOIN t USING (id)`, "SELECT", "t", sqltext.DialectStandard},
+		{`DELETE FROM t USING t, u WHERE t.id = u.id`, "DELETE", "", sqltext.DialectStandard},
+		{`DELETE FROM t USING t WHERE t.id = ?`, "DELETE", "t", sqltext.DialectStandard},
+		{`DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b USING (id))`, "DELETE", "t", sqltext.DialectStandard},
+		{`MERGE INTO t USING (SELECT * FROM s) src ON t.id = src.id WHEN MATCHED THEN DELETE`, "MERGE", "", sqltext.DialectStandard},
+		{`SELECT * FROM t1 USE INDEX (), t2`, "SELECT", "", sqltext.DialectMySQL},
+		{`DELETE FROM unnest USING unnest(?)`, "DELETE", "", sqltext.DialectStandard},
 	}
 	for _, tc := range cases {
 		op, coll := sqltext.Summarize(tc.in, tc.dialect)
@@ -234,18 +250,30 @@ func TestSummarizeClauses(t *testing.T) {
 }
 
 // TestSummarizeLinear guards against a scan that restarts at every
-// keyword: a long run of TABLE IF must not take quadratic time.
+// keyword: long runs of TABLE IF or unclosed hint parentheses must not take
+// quadratic time.
 func TestSummarizeLinear(t *testing.T) {
-	q := "CREATE" + strings.Repeat(" TABLE IF", 50_000) + " EXISTS t"
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sqltext.Summarize(q, sqltext.DialectStandard)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Summarize took more than 5s on 450 KB of TABLE IF")
+	cases := map[string]struct {
+		query   string
+		dialect sqltext.Dialect
+	}{
+		"TABLE IF":          {"CREATE" + strings.Repeat(" TABLE IF", 50_000) + " EXISTS t", sqltext.DialectStandard},
+		"unclosed index":    {"SELECT" + strings.Repeat(" FROM t FORCE INDEX ( SELECT", 20_000), sqltext.DialectMySQL},
+		"unclosed sampling": {"SELECT" + strings.Repeat(" FROM t TABLESAMPLE SYSTEM ( SELECT", 20_000), sqltext.DialectStandard},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				sqltext.Summarize(tc.query, tc.dialect)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Summarize took more than 5s on %s", name)
+			}
+		})
 	}
 }
 

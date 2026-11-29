@@ -197,6 +197,7 @@ func TestNewOTLPSinkValidates(t *testing.T) {
 		"http with userinfo":       {Endpoint: "http://s3cr3t@collector:4318"},
 		"http with query":          {Endpoint: "http://collector:4318?api_key=s3cr3t"},
 		"http with fragment":       {Endpoint: "http://collector:4318#frag"},
+		"http bare fragment":       {Endpoint: "http://collector:4318#"},
 		"http bad header name":     {Endpoint: "http://collector:4318", Headers: map[string]string{"bad key": "x"}},
 		"http bad header value":    {Endpoint: "http://collector:4318", Headers: map[string]string{"X-Foo": "abc\nInjected: 1"}},
 		"http duplicate case key":  {Endpoint: "http://collector:4318", Headers: map[string]string{"Authorization": "a", "authorization": "b"}},
@@ -209,6 +210,7 @@ func TestNewOTLPSinkValidates(t *testing.T) {
 		"grpc with path":           {Endpoint: "http://collector:4317/otlp", Protocol: "grpc"},
 		"grpc with query":          {Endpoint: "http://collector:4317?token=s3cr3t", Protocol: "grpc"},
 		"grpc with fragment":       {Endpoint: "http://collector:4317#frag", Protocol: "grpc"},
+		"grpc bare fragment":       {Endpoint: "http://collector:4317#", Protocol: "grpc"},
 		"grpc with userinfo":       {Endpoint: "http://u:s3cr3t@collector:4317", Protocol: "grpc"},
 		"grpc pseudo header":       {Endpoint: "http://collector:4317", Protocol: "grpc", Headers: map[string]string{":authority": "x"}},
 		"grpc reserved connection": {Endpoint: "http://collector:4317", Protocol: "grpc", Headers: map[string]string{"Connection": "keep-alive"}},
@@ -956,6 +958,11 @@ func TestGRPCTarget(t *testing.T) {
 		s := newSink(t, OTLPSinkConfig{Endpoint: in, Protocol: "grpc"})
 		if s.conn.Target() != want.target {
 			t.Errorf("conn.Target() for %q = %q, want %q", in, s.conn.Target(), want.target)
+		}
+	}
+	for _, bad := range []string{"http://collector:4317#", "https://collector#"} {
+		if _, _, _, err := grpcTarget(bad); err == nil {
+			t.Errorf("grpcTarget(%q) succeeded, want bare-fragment rejection", bad)
 		}
 	}
 }

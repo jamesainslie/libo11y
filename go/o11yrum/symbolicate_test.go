@@ -9,12 +9,14 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
+	"github.com/libo11y/libo11y/go/o11yrum/internal/sourcemap"
 	"github.com/libo11y/libo11y/go/o11yrum/internal/stacktrace"
 	"github.com/libo11y/libo11y/go/o11ytest"
 )
@@ -563,6 +565,73 @@ func TestCacheRefusesOversizedObject(t *testing.T) {
 	c := newMapCache(store, testSymCfg, int64(len(raw)-1), time.Now)
 	if _, err := c.get(context.Background(), "k"); err == nil {
 		t.Fatal("an object over the size cap was parsed")
+	}
+}
+
+type gatedFirstGetStore struct {
+	*memStore
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (s *gatedFirstGetStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if s.calls.Add(1) == 1 {
+		close(s.started)
+		<-s.release
+		return nil, ErrNotFound
+	}
+	return s.memStore.Get(ctx, key)
+}
+
+// TestCacheInvalidateFencesInFlightLoad verifies that a lookup starting after
+// invalidate never joins an in-flight singleflight load that began before the
+// upload, and that the stale pre-upload miss cannot poison the cache.
+func TestCacheInvalidateFencesInFlightLoad(t *testing.T) {
+	store := &gatedFirstGetStore{
+		memStore: newMemStore(),
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	c := newMapCache(store, testSymCfg, 0, time.Now)
+
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_, _ = c.get(context.Background(), "k")
+	}()
+	<-store.started
+
+	if err := store.Put(context.Background(), "k", fixtureMap(t)); err != nil {
+		t.Fatal(err)
+	}
+	c.invalidate("k")
+
+	// Lookup started after upload + invalidate must not block on or join the
+	// pre-upload flight, and must see the newly uploaded map.
+	gotCh := make(chan *sourcemap.Map, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		m, err := c.get(context.Background(), "k")
+		errCh <- err
+		gotCh <- m
+	}()
+	select {
+	case err := <-errCh:
+		m := <-gotCh
+		if err != nil || m == nil {
+			t.Fatalf("post-invalidate get = (%v, %v), want non-nil map", m, err)
+		}
+	case <-time.After(2 * time.Second):
+		close(store.release)
+		t.Fatal("post-invalidate get joined pre-upload in-flight load instead of starting fresh")
+	}
+
+	// Let the stale pre-upload miss finish; the newly cached map must remain.
+	close(store.release)
+	<-firstDone
+	if m, err, cached := c.lookup("k"); !cached || err != nil || m == nil {
+		t.Fatalf("after stale miss finished, lookup = (%v, %v, %v), want cached map", m, err, cached)
 	}
 }
 
