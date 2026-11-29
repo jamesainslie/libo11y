@@ -8,8 +8,6 @@ Core OpenTelemetry platform for React Native 0.88+ on Hermes (preview, first shi
 npm install @libo11y/react-native
 ```
 
-Until its first npm publish, install from the `ts/v0.4.0` GitHub Release tarball (`libo11y-react-native-0.4.0.tgz`).
-
 ## Expo setup
 
 Import `setupExpo` from `@libo11y/react-native/expo` (requires Expo SDK 58+ peer packages `expo-application`, `expo-device`, `expo-file-system`, `expo-updates`). It wires device file storage (`expoFileStorage`), native `service.version`, `o11y.rum.app.update_id`, and `o11y.rum.device.class` automatically.
