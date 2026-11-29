@@ -142,6 +142,22 @@ RSpec.describe "Libo11y core" do
         )
       end.to raise_error(Libo11y::NoServiceName)
 
+      expect do
+        Libo11y.init(
+          service_name: "\u00A0",
+          environment: "test",
+          env: Libo11y::HERMETIC
+        )
+      end.to raise_error(Libo11y::NoServiceName)
+
+      expect do
+        Libo11y.init(
+          service_name: "checkout",
+          env: Libo11y::HERMETIC,
+          resource_attributes: { "deployment.environment.name" => " production " }
+        )
+      end.to raise_error(Libo11y::InvalidEnvironment)
+
       tel = Libo11y.init(
         service_name: "checkout",
         environment: "test",
@@ -156,6 +172,20 @@ RSpec.describe "Libo11y core" do
         expect(tel.resource.attributes["service.instance.id"]).not_to be_empty
       ensure
         tel.shutdown(timeout: 2)
+      end
+
+      relaxed = Libo11y.init(
+        service_name: "checkout",
+        strict_identity: false,
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "deployment.environment.name" => 7 }
+      )
+      begin
+        expect(relaxed.resource.attributes["deployment.environment.name"]).to eq(7)
+      ensure
+        relaxed.shutdown(timeout: 2)
       end
     end
   end

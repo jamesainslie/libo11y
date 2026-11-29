@@ -752,9 +752,12 @@ module Libo11y
         def stream_accepted?(store, stream)
           return metric_store_has_stream?(store, stream) if store.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
 
+          queued = {}.compare_by_identity
+          queued[store] = true
           state = {
             queue: [[store, 0]],
             seen: {}.compare_by_identity,
+            queued: queued,
             visited: 0,
             enqueue_budget: MAX_SCAN_ENQUEUE,
             found_metric_store: false,
@@ -812,10 +815,11 @@ module Libo11y
 
         def push_candidate?(state, node, next_depth, front: false)
           return true if scalar_leaf?(node) || node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStream)
-          return true if state[:seen].key?(node)
+          return true if state[:seen].key?(node) || state[:queued].key?(node)
           return false if state[:enqueue_budget] <= 0
 
           state[:enqueue_budget] -= 1
+          state[:queued][node] = true
           if front
             state[:queue].unshift([node, next_depth])
           else
@@ -829,11 +833,11 @@ module Libo11y
           when Array then scan_array?(state, node, next_depth, stream)
           when Set then scan_set?(state, node, next_depth, stream)
           when Hash then scan_hash?(state, node, next_depth, stream)
-          when Struct
-            node.each do |val|
-              return true if check_candidate_store?(state, val, stream)
-              break unless push_candidate?(state, val, next_depth, front: true)
-            end
+          when Struct, Data
+            vals = node.is_a?(Struct) ? node.to_a : node.deconstruct
+            return true if vals.any? { |val| check_candidate_store?(state, val, stream) }
+
+            vals.reverse_each { |val| break unless push_candidate?(state, val, next_depth, front: true) }
             false
           else
             # Check ivars in reverse when unshifting to preserve order and
@@ -858,6 +862,8 @@ module Libo11y
 
           if elem.is_a?(Struct)
             elem.any? { |val| val.equal?(stream) }
+          elsif elem.is_a?(Data)
+            elem.deconstruct.any? { |val| val.equal?(stream) }
           else
             elem.instance_variables.any? { |ivar| elem.instance_variable_get(ivar).equal?(stream) }
           end
@@ -953,13 +959,11 @@ module Libo11y
         def run_step(step, ...)
           return OpenTelemetry::SDK::Metrics::Export::SUCCESS unless @inner.respond_to?(step)
 
-          result = @inner.public_send(step, ...)
-          if result.is_a?(Integer)
-            if result == OpenTelemetry::SDK::Metrics::Export::TIMEOUT
-              record_failure(Timeout::Error.new("the metrics #{step} timed out"), OpenTelemetry::SDK::Metrics::Export::TIMEOUT)
-            elsif !result.zero?
-              record_failure(ExporterError.new("the metrics #{step} failed"), OpenTelemetry::SDK::Metrics::Export::FAILURE)
-            end
+          code = Bridges.normalize_lifecycle_status(@inner.public_send(step, ...))
+          if code == OpenTelemetry::SDK::Metrics::Export::TIMEOUT
+            record_failure(Timeout::Error.new("the metrics #{step} timed out"), OpenTelemetry::SDK::Metrics::Export::TIMEOUT)
+          elsif code != OpenTelemetry::SDK::Metrics::Export::SUCCESS
+            record_failure(ExporterError.new("the metrics #{step} failed"), OpenTelemetry::SDK::Metrics::Export::FAILURE)
           end
           OpenTelemetry::SDK::Metrics::Export::SUCCESS
         rescue StandardError => e
@@ -981,6 +985,16 @@ module Libo11y
       # shutdown when exporter#force_flush raises.
       module ObservedPeriodicReader
         FLUSH_RESULT_KEY = :libo11y_periodic_export_result
+        EXPORT_TRACK_KEY = :libo11y_periodic_export_track
+        EXPORT_NONEMPTY_KEY = :libo11y_periodic_export_nonempty
+
+        def collect(...)
+          metrics = super
+          if Thread.current[EXPORT_TRACK_KEY]
+            Thread.current[EXPORT_NONEMPTY_KEY] = metrics.respond_to?(:empty?) ? !metrics.empty? : !metrics.nil?
+          end
+          metrics
+        end
 
         def force_flush(*args, **kwargs, &)
           prev = Thread.current[FLUSH_RESULT_KEY]
@@ -988,12 +1002,13 @@ module Libo11y
           Thread.current[FLUSH_RESULT_KEY] = slot
           begin
             super_meth = ObservedPeriodicReader.instance_method(:force_flush).bind(self).super_method
-            status = if drop_timeout_kwarg?(args, kwargs, super_meth)
-                       super(&)
-                     else
-                       super
-                     end
-            return status unless status.is_a?(Integer) && status == OpenTelemetry::SDK::Metrics::Export::SUCCESS
+            raw_status = if drop_timeout_kwarg?(args, kwargs, super_meth)
+                           super(&)
+                         else
+                           super
+                         end
+            status = Bridges.normalize_lifecycle_status(raw_status)
+            return status unless status == OpenTelemetry::SDK::Metrics::Export::SUCCESS
 
             failed = slot.find { |code| !code.nil? && !(code.is_a?(Integer) && code == OpenTelemetry::SDK::Metrics::Export::SUCCESS) }
             return status if failed.nil?
@@ -1050,7 +1065,18 @@ module Libo11y
         end
 
         def export(timeout: nil)
-          result = super
+          prev_track = Thread.current[EXPORT_TRACK_KEY]
+          prev_nonempty = Thread.current[EXPORT_NONEMPTY_KEY]
+          Thread.current[EXPORT_TRACK_KEY] = true
+          Thread.current[EXPORT_NONEMPTY_KEY] = false
+          result = begin
+            super
+          ensure
+            nonempty = Thread.current[EXPORT_NONEMPTY_KEY]
+            Thread.current[EXPORT_TRACK_KEY] = prev_track
+            Thread.current[EXPORT_NONEMPTY_KEY] = prev_nonempty
+          end
+          result = OpenTelemetry::SDK::Metrics::Export::FAILURE if result.nil? && nonempty
           Thread.current[FLUSH_RESULT_KEY]&.push(result)
           record_observed_export_result(result)
           result
@@ -1305,6 +1331,111 @@ module Libo11y
         end
       end
 
+      # Coordinates per-reader serialization (via ReaderGate) with cross-reader
+      # concurrency under a shared monotonic deadline for PolicyMeterProvider.
+      class ReaderCoordinator
+        ReaderGate = Struct.new(:mutex, :stopped)
+        private_constant :ReaderGate
+
+        def initialize(failures)
+          @failures = failures
+          @mutex = Mutex.new
+          @gates = {}.compare_by_identity
+        end
+
+        def shutdown(readers, timeout)
+          return OpenTelemetry::SDK::Metrics::Export::SUCCESS if readers.empty?
+
+          deadline = timeout ? monotonic + timeout : nil
+          run_concurrently(readers, deadline) do |reader|
+            gate(reader).mutex.synchronize do
+              gate(reader).stopped = true
+              invoke_step(reader, :shutdown, step_timeout(deadline, timeout))
+            end
+          end
+        end
+
+        def flush_and_shutdown(readers, timeout)
+          return OpenTelemetry::SDK::Metrics::Export::SUCCESS if readers.empty?
+
+          deadline = timeout ? monotonic + timeout : nil
+          run_concurrently(readers, deadline) do |reader|
+            g = gate(reader)
+            g.mutex.synchronize do
+              flush_status = if deadline && monotonic >= deadline
+                               OpenTelemetry::SDK::Metrics::Export::TIMEOUT
+                             else
+                               invoke_step(reader, :force_flush, step_timeout(deadline, timeout))
+                             end
+              g.stopped = true
+              shutdown_status = invoke_step(reader, :shutdown, step_timeout(deadline, timeout))
+              [flush_status, shutdown_status].grep(Integer).max || OpenTelemetry::SDK::Metrics::Export::SUCCESS
+            end
+          end
+        end
+
+        def force_flush(readers, timeout)
+          return OpenTelemetry::SDK::Metrics::Export::SUCCESS if readers.empty?
+
+          deadline = timeout ? monotonic + timeout : nil
+          run_concurrently(readers, deadline) do |reader|
+            g = gate(reader)
+            g.mutex.synchronize do
+              next OpenTelemetry::SDK::Metrics::Export::SUCCESS if g.stopped
+              next OpenTelemetry::SDK::Metrics::Export::TIMEOUT if deadline && monotonic >= deadline
+
+              invoke_step(reader, :force_flush, step_timeout(deadline, timeout))
+            end
+          end
+        end
+
+        private
+
+        def gate(reader)
+          @mutex.synchronize { @gates[reader] ||= ReaderGate.new(Mutex.new, false) }
+        end
+
+        def monotonic
+          Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        end
+
+        def step_timeout(deadline, initial_timeout)
+          return initial_timeout if deadline.nil?
+
+          [deadline - monotonic, 0.001].max
+        end
+
+        def run_concurrently(readers, deadline)
+          results = Array.new(readers.length)
+          threads = readers.each_with_index.map do |reader, idx|
+            Thread.new { results[idx] = yield reader }
+          end
+          timed_out = false
+          threads.each do |thread|
+            remaining = deadline ? [deadline - monotonic, 0].max : nil
+            timed_out = true unless remaining ? thread.join(remaining) : thread.join
+          end
+          return OpenTelemetry::SDK::Metrics::Export::TIMEOUT if timed_out
+
+          results.grep(Integer).max || OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+
+        def invoke_step(reader, step, timeout)
+          return OpenTelemetry::SDK::Metrics::Export::SUCCESS unless reader.respond_to?(step)
+
+          raw = if Bridges.takes_timeout?(reader, step)
+                  reader.public_send(step, timeout: timeout)
+                else
+                  reader.public_send(step)
+                end
+          Bridges.normalize_lifecycle_status(raw)
+        rescue StandardError => e
+          @failures&.record(e)
+          OpenTelemetry.handle_error(exception: e, message: "Fail to #{step} MetricReader.")
+          OpenTelemetry::SDK::Metrics::Export::FAILURE
+        end
+      end
+
       # Policy-enforcing MeterProvider wrapper: classifies attributes before SDK recording so
       # every derived View stream and every Exemplar receives filtered attributes (PII always dropped).
       class PolicyMeterProvider
@@ -1330,13 +1461,12 @@ module Libo11y
           @internal_instruments = []
           @readers = {}.compare_by_identity
           @partial_readers = {}.compare_by_identity
-          @reader_gates = {}.compare_by_identity
+          @coordinator = ReaderCoordinator.new(failures)
           @closed = false
         end
 
-        ReaderGate = Struct.new(:mutex, :stopped)
         EMPTY_SCOPE_ATTRIBUTES = {}.freeze
-        private_constant :ReaderGate, :EMPTY_SCOPE_ATTRIBUTES
+        private_constant :EMPTY_SCOPE_ATTRIBUTES
 
         def meter(name, version: nil, attributes: nil)
           safe_name = Bridges.snapshot_utf8(name)
@@ -1513,16 +1643,8 @@ module Libo11y
         def shutdown(timeout: nil)
           readers = claim_readers_for_shutdown
           return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
-          return OpenTelemetry::SDK::Metrics::Export::SUCCESS if readers.empty?
 
-          deadline = timeout ? monotonic + timeout : nil
-          run_readers_concurrently(readers, timeout, deadline: deadline) do |reader, _|
-            gate = reader_gate(reader)
-            gate.mutex.synchronize do
-              gate.stopped = true
-              invoke_reader_step(reader, :shutdown, step_timeout(deadline, timeout))
-            end
-          end
+          @coordinator.shutdown(readers, timeout)
         end
 
         # Flushes and shuts down every registered reader concurrently under one
@@ -1534,50 +1656,15 @@ module Libo11y
         def flush_and_shutdown(timeout: nil)
           readers = claim_readers_for_shutdown
           return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
-          return OpenTelemetry::SDK::Metrics::Export::SUCCESS if readers.empty?
 
-          deadline = timeout ? monotonic + timeout : nil
-          run_readers_concurrently(readers, timeout, deadline: deadline) do |reader, _|
-            gate = reader_gate(reader)
-            gate.mutex.synchronize do
-              flush_status = invoke_reader_step(reader, :force_flush, step_timeout(deadline, timeout))
-              gate.stopped = true
-              shutdown_status = invoke_reader_step(reader, :shutdown, step_timeout(deadline, timeout))
-              [flush_status, shutdown_status].grep(Integer).max || OpenTelemetry::SDK::Metrics::Export::SUCCESS
-            end
-          end
+          @coordinator.flush_and_shutdown(readers, timeout)
         end
 
         def force_flush(timeout: nil)
-          readers = snapshot_active_readers
-          return OpenTelemetry::SDK::Metrics::Export::SUCCESS if readers.empty?
-
-          deadline = timeout ? monotonic + timeout : nil
-          run_readers_concurrently(readers, timeout, deadline: deadline) do |reader, _|
-            gate = reader_gate(reader)
-            gate.mutex.synchronize do
-              next OpenTelemetry::SDK::Metrics::Export::SUCCESS if gate.stopped
-
-              invoke_reader_step(reader, :force_flush, step_timeout(deadline, timeout))
-            end
-          end
+          @coordinator.force_flush(snapshot_active_readers, timeout)
         end
 
         private
-
-        def reader_gate(reader)
-          @mutex.synchronize { @reader_gates[reader] ||= ReaderGate.new(Mutex.new, false) }
-        end
-
-        def monotonic
-          Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        end
-
-        def step_timeout(deadline, initial_timeout)
-          return initial_timeout if deadline.nil?
-
-          [deadline - monotonic, 0.001].max
-        end
 
         def claim_readers_for_shutdown
           @mutex.synchronize do
@@ -1603,36 +1690,6 @@ module Libo11y
 
             @inner.metric_readers.dup
           end
-        end
-
-        def run_readers_concurrently(readers, timeout, deadline: nil)
-          deadline ||= timeout ? monotonic + timeout : nil
-          results = Array.new(readers.length)
-          threads = readers.each_with_index.map do |reader, idx|
-            Thread.new { results[idx] = yield reader, timeout }
-          end
-          timed_out = false
-          threads.each do |thread|
-            remaining = deadline ? [deadline - monotonic, 0].max : nil
-            timed_out = true unless remaining ? thread.join(remaining) : thread.join
-          end
-          return OpenTelemetry::SDK::Metrics::Export::TIMEOUT if timed_out
-
-          results.grep(Integer).max || OpenTelemetry::SDK::Metrics::Export::SUCCESS
-        end
-
-        def invoke_reader_step(reader, step, timeout)
-          return OpenTelemetry::SDK::Metrics::Export::SUCCESS unless reader.respond_to?(step)
-
-          if Bridges.takes_timeout?(reader, step)
-            reader.public_send(step, timeout: timeout)
-          else
-            reader.public_send(step)
-          end
-        rescue StandardError => e
-          @failures&.record(e)
-          OpenTelemetry.handle_error(exception: e, message: "Fail to #{step} MetricReader.")
-          OpenTelemetry::SDK::Metrics::Export::FAILURE
         end
       end
 
@@ -2138,6 +2195,22 @@ module Libo11y
 
         # A keyword, not a positional parameter that happens to be named timeout.
         meth.parameters.any? { |kind, parameter| kind == :keyrest || (%i[key keyreq].include?(kind) && parameter == :timeout) }
+      end
+
+      # Normalizes a lifecycle return value (force_flush / shutdown) to an OTel
+      # Export status Integer. Accepts Integer 0 (SUCCESS), nil (void Ruby
+      # method), or true (boolean duck-typed success); treats Integer TIMEOUT
+      # as TIMEOUT; treats non-zero Integers, false, floats (0.0, 2.0), and any
+      # other invalid value as FAILURE.
+      def normalize_lifecycle_status(result)
+        return OpenTelemetry::SDK::Metrics::Export::SUCCESS if result.nil? || result.equal?(true)
+
+        if result.is_a?(Integer)
+          return OpenTelemetry::SDK::Metrics::Export::SUCCESS if result.zero?
+          return OpenTelemetry::SDK::Metrics::Export::TIMEOUT if result == OpenTelemetry::SDK::Metrics::Export::TIMEOUT
+        end
+
+        OpenTelemetry::SDK::Metrics::Export::FAILURE
       end
 
       READER_OWNERSHIP_ERROR = "MetricReader cannot be registered with more than one MeterProvider"

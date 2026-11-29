@@ -71,8 +71,15 @@ def ident_node?(node)
 end
 
 def unwrap_paren(node)
-  while node.is_a?(Array) && node[0] == :paren && node[1].is_a?(Array) && !node[1].empty?
-    node = node[1].last
+  loop do
+    if node.is_a?(Array) && node[0] == :paren && node[1].is_a?(Array) && !node[1].empty?
+      node = node[1].last
+    elsif node.is_a?(Array) && node[0] == :begin && node[1].is_a?(Array) && node[1][0] == :bodystmt &&
+          node[1][1].is_a?(Array) && !node[1][1].empty?
+      node = node[1][1].last
+    else
+      break
+    end
   end
   node
 end

@@ -82,6 +82,7 @@ expect_failure "fails safe-navigation binding&.break" 1 "a.rb:1: binding.break i
 expect_failure "fails safe-navigation puts" 1 "a.rb:1: puts in library code" "$(tree safe-puts 'a.rb=$stdout&.puts "hi"')"
 expect_failure "fails safe-navigation Kernel&.p" 1 "a.rb:1: p in library code" "$(tree safe-p 'a.rb=Kernel&.p(1)')"
 expect_failure "fails parenthesized (binding).pry" 1 "a.rb:1: binding.pry in library code" "$(tree paren-pry 'a.rb=(binding).pry')"
+expect_failure "fails begin-wrapped (begin; binding; end).pry" 1 "a.rb:1: binding.pry in library code" "$(tree begin-pry 'a.rb=(begin; binding; end).pry')"
 expect_failure "fails parenthesized (::Kernel).p" 1 "a.rb:1: p in library code" "$(tree paren-kernel-p 'a.rb=(::Kernel).p(3)')"
 expect_failure "fails self.p" 1 "a.rb:1: p in library code" "$(tree self-p 'a.rb=self.p 1')"
 expect_failure "fails binding.irb" 1 "a.rb:1: binding.irb in library code" "$(tree irb 'a.rb=binding.irb')"

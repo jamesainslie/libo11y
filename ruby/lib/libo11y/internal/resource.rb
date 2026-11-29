@@ -147,10 +147,10 @@ module Libo11y
         version_fallback = version_text.empty?
         attrs["service.version"] = version_fallback ? UNKNOWN_VERSION : version_text
         ensure_instance_id(attrs)
-        attrs.delete("deployment.environment.name") if string_attr(attrs, "deployment.environment.name").empty?
+        attrs.delete("deployment.environment.name") if attrs["deployment.environment.name"] == ""
 
         service_name = attrs["service.name"]
-        environment = attrs["deployment.environment.name"].to_s
+        environment = raw_string_attr(attrs, "deployment.environment.name")
         version = attrs["service.version"]
         instance_id = attrs["service.instance.id"]
 
@@ -211,11 +211,24 @@ module Libo11y
         nil
       end
 
-      # Returns the trimmed String value of attrs[key], or "" when missing or not
-      # a String, matching Go's resourceString.
+      # Trims Go Unicode White_Space after normalizing to valid UTF-8 so
+      # non-UTF-8 or BINARY values never raise EncodingError.
+      def trim_unicode_space(str)
+        Spec::AppRegistry.go_trim_space(SensitivityPolicy.utf8_safe(str))
+      end
+
+      # Returns the Go-trimmed (Unicode White_Space) String value of attrs[key],
+      # or "" when missing or not a String, matching Go's strings.TrimSpace(resourceString(...)).
       def string_attr(attrs, key)
         val = attrs[key]
-        val.is_a?(String) ? val.strip : ""
+        val.is_a?(String) ? trim_unicode_space(val) : ""
+      end
+
+      # Returns the raw String value of attrs[key] without trimming, or "" when
+      # missing or not a String, matching Go's resourceString.
+      def raw_string_attr(attrs, key)
+        val = attrs[key]
+        val.is_a?(String) ? val : ""
       end
 
       def apply_named_options(attrs, options, build_info)
@@ -226,7 +239,7 @@ module Libo11y
           "service.version" => options.version,
           "service.instance.id" => options.service_instance_id
         }.each do |key, option|
-          text = option.to_s.strip
+          text = trim_unicode_space(option.to_s)
           attrs[key] = text unless text.empty?
         end
         return unless string_attr(attrs, "service.version").empty?
@@ -259,7 +272,7 @@ module Libo11y
           attrs["service.name"] = name
         end
 
-        environment = string_attr(attrs, "deployment.environment.name")
+        environment = raw_string_attr(attrs, "deployment.environment.name")
         allowed = Spec::ENVIRONMENT_VALUES.to_a.map(&:to_s) | Array(options.extra_environments).map(&:to_s)
         if environment.empty?
           raise NoEnvironment if options.strict_identity
@@ -273,7 +286,6 @@ module Libo11y
 
           recorder&.record(Spec::Signal::RESOURCE, "identity_environment_invalid")
         end
-        attrs["deployment.environment.name"] = environment
       end
 
       # An attribute value OpenTelemetry accepts. A list of strings, of

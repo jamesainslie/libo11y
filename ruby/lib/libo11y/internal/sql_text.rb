@@ -161,6 +161,7 @@ module Libo11y
         return [operation, ""] if operation == "SHOW"
 
         subquery = [] # per open parenthesis: whether it holds a subquery
+        seen_join = false # top-level JOIN seen, so a later USING (col, ...) can be a join column list
         collection = ""
         last = toks.length
         k = -1
@@ -176,7 +177,10 @@ module Libo11y
           next if !subquery.empty? && !subquery.last # inside a call or a column list
 
           keyword = tok.upcase
-          next unless names_table?(operation, keyword, toks, k, !subquery.empty?)
+          ctx = { op: operation, toks: toks, in_subquery: !subquery.empty?, seen_join: seen_join, sqlite: sqlite }
+          next unless names_table?(keyword, k, ctx)
+
+          seen_join = true if keyword == "JOIN" && subquery.empty?
 
           j = k + 1
           j = skip_if_exists(toks, j) if keyword == "TABLE"
@@ -359,28 +363,47 @@ module Libo11y
       USING_DERIVED_SOURCES = Set.new(%w[SELECT WITH VALUES TABLE]).freeze
       private_constant :USING_DERIVED_SOURCES
 
-      def names_table?(operation, keyword, toks, k, in_subquery)
+      def names_table?(keyword, k, ctx)
+        toks = ctx[:toks]
         prev = k.positive? ? toks[k - 1].upcase : ""
         case keyword
         when "JOIN", "INTO", "TABLE" then true
         when "FROM" then prev != "DISTINCT" # a IS DISTINCT FROM b compares values
         when "UPDATE" then !UPDATE_CLAUSE.include?(prev)
-        when "USING" then using_names_table?(operation, toks, k, in_subquery)
+        when "USING" then using_names_table?(k, ctx)
         else false
         end
       end
 
-      def using_names_table?(operation, toks, k, in_subquery)
-        return false if !%w[DELETE MERGE].include?(operation) || in_subquery
+      def using_names_table?(k, ctx)
+        return false if !%w[DELETE MERGE].include?(ctx[:op]) || ctx[:in_subquery]
+
+        toks = ctx[:toks]
         return true unless k + 1 < toks.length && toks[k + 1] == "("
 
-        # Distinguish JOIN ... USING (col, ...) from derived sources
-        # such as MERGE/DELETE ... USING (VALUES|SELECT|WITH|TABLE ...).
-        pos = k + 1
-        pos += 1 while pos < toks.length && toks[pos] == "("
-        return true if pos >= toks.length # fail closed on a truncated USING (
+        # A top-level USING (...) in DELETE or MERGE can only be a
+        # JOIN ... USING (col, ...) column list after a top-level JOIN and when
+        # the parenthesized group is a closed flat identifier list. Any other
+        # parenthesized USING source names a table source so summarize fails closed.
+        !ctx[:seen_join] || !flat_column_list?(toks, k + 1, ctx[:sqlite])
+      end
 
-        USING_DERIVED_SOURCES.include?(toks[pos].upcase)
+      def flat_column_list?(toks, open_idx, sqlite)
+        last = toks.length
+        return false if open_idx >= last || toks[open_idx] != "("
+
+        idx = open_idx + 1
+        loop do
+          return false if idx >= last || !name?(toks[idx], sqlite)
+          return false if USING_DERIVED_SOURCES.include?(toks[idx].upcase)
+
+          idx += 1
+          return false if idx >= last
+          return true if toks[idx] == ")"
+          return false if toks[idx] != ","
+
+          idx += 1
+        end
       end
 
       def skip_if_exists(toks, j)

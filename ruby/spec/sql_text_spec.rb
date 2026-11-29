@@ -148,16 +148,29 @@ RSpec.describe Libo11y::Internal::SqlText do
   end
 
   describe ".summarize on MERGE/DELETE USING derived sources" do
-    it "fails closed to empty collection when USING introduces a derived source or truncated paren" do
+    it "matches go/o11ysql seenJoin and flat column list rules for parenthesized USING clauses" do
       [
-        ["MERGE INTO accounts USING (VALUES (1)) AS src(id) ON accounts.id = src.id WHEN MATCHED THEN UPDATE SET id = src.id", "MERGE"],
-        ["MERGE INTO accounts USING (TABLE staging) AS src ON accounts.id = src.id WHEN MATCHED THEN UPDATE SET id = src.id", "MERGE"],
-        ["DELETE FROM orders USING (VALUES (1)) AS v(id) WHERE orders.id = v.id", "DELETE"],
-        ["DELETE FROM orders USING (SELECT id FROM orders) s WHERE orders.id = s.id", "DELETE"],
-        ["DELETE FROM orders USING (", "DELETE"]
-      ].each do |query, op|
-        expect(described_class.summarize(query, :postgres)).to eq([op, ""]), query
+        ["MERGE INTO accounts USING (VALUES (1)) AS src(id) ON accounts.id = src.id WHEN MATCHED THEN UPDATE SET id = src.id", "MERGE", ""],
+        ["MERGE INTO accounts USING (TABLE staging) AS src ON accounts.id = src.id WHEN MATCHED THEN UPDATE SET id = src.id", "MERGE", ""],
+        ["DELETE FROM orders USING (VALUES (1)) AS v(id) WHERE orders.id = v.id", "DELETE", ""],
+        ["DELETE FROM orders USING (SELECT id FROM orders) s WHERE orders.id = s.id", "DELETE", ""],
+        ["DELETE FROM orders USING (", "DELETE", ""],
+        ["DELETE FROM orders USING (col", "DELETE", ""],
+        ["DELETE FROM orders USING ()", "DELETE", ""],
+        ["DELETE FROM t USING (a JOIN b ON a.id = b.id) WHERE t.id = a.id", "DELETE", ""],
+        ["MERGE INTO t USING (a JOIN b ON a.id = b.id) ON t.id = a.id WHEN MATCHED THEN DELETE", "MERGE", ""],
+        ["DELETE FROM t USING ((a JOIN b ON a.id = b.id)) WHERE t.id = a.id", "DELETE", ""],
+        ["DELETE FROM t USING (a CROSS JOIN b) WHERE t.id = a.id", "DELETE", ""],
+        ["DELETE FROM t USING (a) WHERE t.id = a.id", "DELETE", ""],
+        ["MERGE INTO t USING (a) ON t.id = a.id WHEN MATCHED THEN DELETE", "MERGE", ""],
+        ["DELETE FROM t USING (a, b) WHERE t.id = a.id", "DELETE", ""],
+        ["DELETE FROM t WHERE id IN (SELECT a.id FROM t a JOIN t b ON a.id = b.id) USING (a)", "DELETE", ""],
+        ["DELETE t FROM t JOIN t AS t2 USING (id, tenant_id)", "DELETE", "t"]
+      ].each do |query, op, coll|
+        expect(described_class.summarize(query, :standard)).to eq([op, coll]), query
       end
+      unclosed = "DELETE t FROM t JOIN t USING (#{"id, " * 5_000}"
+      expect(described_class.summarize(unclosed, :standard)).to eq(["DELETE", ""])
     end
   end
 end

@@ -283,7 +283,7 @@ module Libo11y
     def every(steps)
       first = nil
       statuses = steps.map do |step|
-        step.call
+        Internal::Bridges.normalize_lifecycle_status(step.call)
       rescue StandardError => e
         first ||= e
         nil

@@ -66,10 +66,9 @@ module Libo11y
       def stop_unused(signal, timeout:)
         errors = unclaimed(signal).filter_map do |part|
           status = Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: timeout) : part.shutdown
-          if status.is_a?(Integer) && status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
-            raise Timeout::Error, "the injected #{part.class} timed out"
-          end
-          raise ExporterError, "the injected #{part.class} answered #{status}" if status.is_a?(Integer) && !status.zero?
+          code = Bridges.normalize_lifecycle_status(status)
+          raise Timeout::Error, "the injected #{part.class} timed out" if code == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+          raise ExporterError, "the injected #{part.class} answered #{status.inspect}" unless code == OpenTelemetry::SDK::Trace::Export::SUCCESS
 
           nil
         rescue StandardError => e
