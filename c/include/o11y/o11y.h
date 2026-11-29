@@ -1152,14 +1152,17 @@ void o11y_record_destroy(o11y_record_t *rec);
 /**
  * Records attr on rec, deep-copying its key and value synchronously at call
  * time so the caller may free or reuse input buffers immediately after return.
- * Composite capture is bounded per call (4096 composite nodes per map member,
- * 32768 total composite nodes, depth 34) with cycle detection; nodes past the
- * bound fail closed (dropped on non-hashed keys, "truncated" under O11Y_PII_HASH).
+ * Composite capture is bounded per top-level attribute (32768 total composite
+ * nodes, depth 34, and a 4096-node branch cap reset for each map member at
+ * every map level) with cycle detection; nodes past the bound fail closed
+ * (dropped on non-hashed keys, "truncated" under O11Y_PII_HASH).
  */
 void o11y_record_set(o11y_record_t *rec, o11y_log_attr_t attr);
 /**
  * Records attrs on rec in order, deep-copying keys and values synchronously at
- * call time so the caller may free or reuse input buffers immediately after return.
+ * call time so the caller may free or reuse input buffers immediately after
+ * return. Each attribute in attrs receives its own composite capture budget
+ * (see o11y_record_set).
  */
 void o11y_record_set_attrs(o11y_record_t *rec, const o11y_log_attr_t *attrs, size_t attrs_len);
 void o11y_record_add(o11y_record_t *rec, const char *key, int64_t delta);

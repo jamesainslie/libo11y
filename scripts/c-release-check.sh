@@ -123,8 +123,9 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 		done <<<"$glibc_vers"
 	fi
 	if [[ "$check_no_avx" -eq 1 ]]; then
-		if objdump -d "$prefix/lib/libo11y.so" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" "$prefix/bin/libo11y" | grep -qE '%[yz]mm[0-9]|vzeroupper|[[:space:]]v[a-z0-9]+[[:space:]].*%xmm'; then
-			fail "baseline x86_64 artifact contains AVX/VEX/AVX-512 instructions"
+		avx_hits="$(objdump -d "$prefix/lib/libo11y.so" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" "$prefix/bin/libo11y" | awk '/%[yz]mm[0-9]|vzero(upper|all)|[ \t]v[a-z0-9]+[ \t].*%xmm/ { n++ } END { print n + 0 }')"
+		if [[ "$avx_hits" -ne 0 ]]; then
+			fail "baseline x86_64 artifact contains AVX/VEX/AVX-512 instructions ($avx_hits matches)"
 		fi
 		echo "c-release-check: verified Linux baseline (GLIBC <= ${max_glibc:-unset}, no AVX/VEX instructions)"
 	fi

@@ -76,6 +76,11 @@ pub fn abiFingerprint() u64 {
             @sizeOf(o11y.LogValue),
             @alignOf(o11y.LogValue),
             @sizeOf(ReplacerContext),
+            @alignOf(ReplacerContext),
+            @offsetOf(ReplacerContext, "owner_trampoline"),
+            @offsetOf(ReplacerContext, "policy"),
+            @offsetOf(ReplacerContext, "entry_index"),
+            @offsetOf(ReplacerContext, "dropped_placeholders"),
             @sizeOf(ReplacerOriginalEntry),
         };
         for (metrics) |m| {
@@ -147,7 +152,6 @@ pub const RecordEntry = struct {
 pub const RecordHandle = struct {
     rec: o11y.Record,
     mutex: rt.Mutex = .{},
-    arena: std.heap.ArenaAllocator,
     entries: std.ArrayList(RecordEntry) = .empty,
 };
 
@@ -637,15 +641,18 @@ pub const ReplacerOriginalEntry = struct {
     dropped_if_not_hashed: bool = false,
 };
 
-/// Per-call side-table active whenever `attr_replacer` is configured,
-/// preserving original array inputs across bounded conversion so a key-only
-/// rename to a hashed PII attribute produces the exact canonical token and
-/// callback placeholder behavior stays identical across all PII modes.
+/// Per-call side-table active whenever `attr_replacer` is configured.
+/// Under `O11Y_PII_HASH`, preserves original array inputs in an O(1) key-pointer
+/// index so a direct or parent-group rename to a hashed PII key produces the
+/// exact canonical token. Outside `O11Y_PII_HASH`, records only dropped
+/// placeholder key pointers with zero ancestor/source copying.
 pub const ReplacerContext = struct {
     owner_trampoline: *const anyopaque,
     policy: *const Policy,
     arena: Allocator,
     entries: std.ArrayList(ReplacerOriginalEntry) = .empty,
+    entry_index: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    dropped_placeholders: std.AutoHashMapUnmanaged(usize, void) = .empty,
 
     pub fn recordArray(
         self: *ReplacerContext,
@@ -654,23 +661,38 @@ pub const ReplacerContext = struct {
         walk_opt: ?*const WalkState,
         dropped_if_not_hashed: bool,
     ) Allocator.Error!void {
+        const key_ptr = @intFromPtr(key_slice.ptr);
+        if (self.policy.pii_mode != .hash) {
+            if (dropped_if_not_hashed) {
+                try self.dropped_placeholders.put(self.arena, key_ptr, {});
+            }
+            return;
+        }
+        const owned_source: ReplacerSourceValue = switch (source) {
+            .c_val => source,
+            .record_val => |rv| .{ .record_val = try cloneRecordValue(self.arena, rv) },
+        };
         var entry: ReplacerOriginalEntry = .{
-            .key_ptr = @intFromPtr(key_slice.ptr),
-            .source = source,
+            .key_ptr = key_ptr,
+            .source = owned_source,
             .dropped_if_not_hashed = dropped_if_not_hashed,
         };
         if (walk_opt) |w| {
             @memcpy(entry.ancestors[0..w.ancestor_len], w.ancestors[0..w.ancestor_len]);
             entry.ancestor_len = w.ancestor_len;
         }
+        const idx = self.entries.items.len;
         try self.entries.append(self.arena, entry);
+        try self.entry_index.put(self.arena, key_ptr, idx);
     }
 
     pub fn findByKeyPtr(self: *const ReplacerContext, key_ptr: usize) ?*const ReplacerOriginalEntry {
-        for (self.entries.items) |*e| {
-            if (e.key_ptr == key_ptr) return e;
-        }
-        return null;
+        const idx = self.entry_index.get(key_ptr) orelse return null;
+        return &self.entries.items[idx];
+    }
+
+    pub fn isDroppedPlaceholder(self: *const ReplacerContext, key_ptr: usize) bool {
+        return self.dropped_placeholders.contains(key_ptr);
     }
 };
 
@@ -1011,13 +1033,67 @@ pub fn convertLogAttrsWithReplacer(
                 .key = try arena.dupe(u8, key),
                 .value = val,
             });
+        } else if (key.len > 0 and (src.value.kind == .map or (src.value.kind == .array and replacer_ctx == null))) {
+            // Preserve valid top-level elided composites through event deduplication
+            // so an empty map (or elided array) overrides an earlier value for the
+            // same key before LogPipeline.processAttrs elides the empty group.
+            out.appendAssumeCapacity(.{
+                .key = try arena.dupe(u8, key),
+                .value = .{ .map = &.{} },
+            });
         }
     }
     return out.items;
 }
 
+pub fn freeRecordValue(alloc: Allocator, v: RecordValue) void {
+    switch (v) {
+        .empty, .bool, .int, .double, .truncated, .invalid => {},
+        .string => |s| if (s.len > 0) alloc.free(s),
+        .bytes => |b| if (b.len > 0) alloc.free(b),
+        .array => |items| {
+            for (items) |item| freeRecordValue(alloc, item);
+            if (items.len > 0) alloc.free(items);
+        },
+        .map => |entries| {
+            for (entries) |e| {
+                if (e.key.len > 0) alloc.free(e.key);
+                freeRecordValue(alloc, e.value);
+            }
+            if (entries.len > 0) alloc.free(entries);
+        },
+    }
+}
+
+pub fn cloneRecordValue(arena: Allocator, v: RecordValue) Allocator.Error!RecordValue {
+    return switch (v) {
+        .empty, .bool, .int, .double, .truncated, .invalid => v,
+        .string => |s| .{ .string = if (s.len > 0) try arena.dupe(u8, s) else "" },
+        .bytes => |b| .{ .bytes = if (b.len > 0) try arena.dupe(u8, b) else &.{} },
+        .array => |items| blk: {
+            if (items.len == 0) break :blk .{ .array = &.{} };
+            const out = try arena.alloc(RecordValue, items.len);
+            for (items, out) |item, *dst| {
+                dst.* = try cloneRecordValue(arena, item);
+            }
+            break :blk .{ .array = out };
+        },
+        .map => |entries| blk: {
+            if (entries.len == 0) break :blk .{ .map = &.{} };
+            const out = try arena.alloc(RecordEntry, entries.len);
+            for (entries, out) |e, *dst| {
+                dst.* = .{
+                    .key = if (e.key.len > 0) try arena.dupe(u8, e.key) else "",
+                    .value = try cloneRecordValue(arena, e.value),
+                };
+            }
+            break :blk .{ .map = out };
+        },
+    };
+}
+
 /// Captures a C log value into a policy-deferred `RecordValue` owned by
-/// `arena` (for `o11y_record_set` / `o11y_record_set_attrs`). Preserves
+/// `alloc` (for `o11y_record_set` / `o11y_record_set_attrs`). Preserves
 /// insertion order, full container lengths, scalar elements, and invalid-kind
 /// markers while bounding cycles, depth, per-branch composite nodes
 /// (`record_capture_branch_budget`), and total composite nodes
@@ -1025,7 +1101,7 @@ pub fn convertLogAttrsWithReplacer(
 /// nested PII member or drop an insertion-earlier non-PII sibling before
 /// policy runs at `o11y_record_emit_event`.
 pub fn captureRecordValue(
-    arena: Allocator,
+    alloc: Allocator,
     v: c.LogValue,
     depth: usize,
     total_remaining: *usize,
@@ -1040,7 +1116,7 @@ pub fn captureRecordValue(
                 (if (sv.has_len) d[0..sv.len] else std.mem.span(@as([*:0]const u8, @ptrCast(d))))
             else
                 "";
-            break :blk .{ .string = try arena.dupe(u8, slice) };
+            break :blk .{ .string = if (slice.len > 0) try alloc.dupe(u8, slice) else "" };
         },
         .bool => .{ .bool = v.value.bool_val },
         .int => .{ .int = v.value.int_val },
@@ -1048,7 +1124,7 @@ pub fn captureRecordValue(
         .bytes => blk: {
             const bv = v.value.bytes_val;
             if (bv.len == 0 or bv.data == null) break :blk .{ .bytes = &.{} };
-            break :blk .{ .bytes = try arena.dupe(u8, bv.data.?[0..bv.len]) };
+            break :blk .{ .bytes = try alloc.dupe(u8, bv.data.?[0..bv.len]) };
         },
         .array => blk: {
             if (depth > record_capture_max_depth or total_remaining.* == 0 or branch_remaining.* == 0) break :blk .truncated;
@@ -1058,14 +1134,20 @@ pub fn captureRecordValue(
             branch_remaining.* -= 1;
             if (!walk.enter(.array, @intFromPtr(av.items.?), av.len)) break :blk .truncated;
             defer walk.leave();
-            const out = try arena.alloc(RecordValue, av.len);
+            const out = try alloc.alloc(RecordValue, av.len);
+            var filled: usize = 0;
+            errdefer {
+                for (out[0..filled]) |item| freeRecordValue(alloc, item);
+                alloc.free(out);
+            }
             for (av.items.?[0..av.len], out) |item, *dst| {
                 const is_comp = item.kind == .array or item.kind == .map;
                 if (is_comp and (depth + 1 > record_capture_max_depth or total_remaining.* == 0 or branch_remaining.* == 0)) {
                     dst.* = .truncated;
                 } else {
-                    dst.* = try captureRecordValue(arena, item, depth + 1, total_remaining, branch_remaining, walk);
+                    dst.* = try captureRecordValue(alloc, item, depth + 1, total_remaining, branch_remaining, walk);
                 }
+                filled += 1;
             }
             break :blk .{ .array = out };
         },
@@ -1078,18 +1160,30 @@ pub fn captureRecordValue(
             if (!walk.enter(.map, @intFromPtr(mv.items.?), mv.len)) break :blk .truncated;
             defer walk.leave();
             const items = mv.items.?[0..mv.len];
-            const out = try arena.alloc(RecordEntry, mv.len);
+            const out = try alloc.alloc(RecordEntry, mv.len);
+            var filled: usize = 0;
+            errdefer {
+                for (out[0..filled]) |e| {
+                    if (e.key.len > 0) alloc.free(e.key);
+                    freeRecordValue(alloc, e.value);
+                }
+                alloc.free(out);
+            }
             for (items, out) |item, *dst| {
                 const is_comp = item.value.kind == .array or item.value.kind == .map;
                 var member_branch: usize = @min(total_remaining.*, record_capture_branch_budget);
                 const captured: RecordValue = if (is_comp and (depth + 1 > record_capture_max_depth or total_remaining.* == 0 or member_branch == 0))
                     .truncated
                 else
-                    try captureRecordValue(arena, item.value, depth + 1, total_remaining, &member_branch, walk);
+                    try captureRecordValue(alloc, item.value, depth + 1, total_remaining, &member_branch, walk);
+                errdefer freeRecordValue(alloc, captured);
+                const raw_key = rt.cStrOrEmpty(item.key);
+                const key_copy: []const u8 = if (raw_key.len > 0) try alloc.dupe(u8, raw_key) else "";
                 dst.* = .{
-                    .key = try arena.dupe(u8, rt.cStrOrEmpty(item.key)),
+                    .key = key_copy,
                     .value = captured,
                 };
+                filled += 1;
             }
             break :blk .{ .map = out };
         },
@@ -1348,10 +1442,12 @@ pub const AttrReplacerTrampoline = struct {
             const candidate: *const ReplacerContext = @ptrCast(@alignCast(raw));
             break :blk if (candidate.owner_trampoline == raw_ptr) candidate else null;
         } else null;
-        const orig_entry: ?*const ReplacerOriginalEntry = if (attr.value == .array and attr.key.len > 0 and rctx != null)
-            rctx.?.findByKeyPtr(@intFromPtr(attr.key.ptr))
+        const key_ptr: usize = if (attr.value == .array and attr.key.len > 0) @intFromPtr(attr.key.ptr) else 0;
+        const orig_entry: ?*const ReplacerOriginalEntry = if (key_ptr != 0 and rctx != null and rctx.?.policy.pii_mode == .hash)
+            rctx.?.findByKeyPtr(key_ptr)
         else
             null;
+        const is_non_hash_placeholder = key_ptr != 0 and rctx != null and rctx.?.policy.pii_mode != .hash and rctx.?.isDroppedPlaceholder(key_ptr);
 
         const key_z = rt.dupeZ(arena, attr.key) catch return null;
         const c_val = zigLogValueToC(arena, attr.value, 0) catch return null;
@@ -1383,9 +1479,9 @@ pub const AttrReplacerTrampoline = struct {
             return res;
         }
         if (orig_entry) |orig| {
-            if (repl.has_key and rctx != null) {
-                const new_dotted = joinDottedKey(arena, groups, repl.key) catch return null;
-                if (isHashedKey(rctx.?.policy, new_dotted)) {
+            if (rctx != null and (repl.has_key or groups.len > 0)) {
+                const final_dotted = joinDottedKey(arena, groups, res.key) catch return null;
+                if (isHashedKey(rctx.?.policy, final_dotted)) {
                     res.value = switch (orig.source) {
                         .c_val => |cv| blk: {
                             var hwalk: WalkState = .{ .remaining = 2 * o11y.pii.walk_budget };
@@ -1402,6 +1498,8 @@ pub const AttrReplacerTrampoline = struct {
                 }
             }
             if (orig.dropped_if_not_hashed) return null;
+        } else if (is_non_hash_placeholder) {
+            return null;
         }
         return res;
     }

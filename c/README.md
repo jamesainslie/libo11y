@@ -286,9 +286,10 @@ spans and the resource is counted on the `o11y.schema.violations` metric.
   are dropped or truncated without emitting JSON `null`, while composites under `O11Y_PII_HASH` are tokenized
   whole with canonical `"truncated"` markers past depth 16, cycles, or the
   2048-node PII walk budget, matching `o11y_pii_hash_value` and Go.
-  `o11y_record_set` deep-copies composite values up to 4096 composite nodes per
-  map member and 32768 total composite nodes (depth 34), failing closed past the
-  bound before policy runs at `o11y_record_emit_event`. A
+  `o11y_record_set` (and each top-level attribute of `o11y_record_set_attrs`)
+  deep-copies composite values up to 32768 total composite nodes and depth 34
+  (with a 4096-node branch cap reset per map member at each map level), failing
+  closed past the bound before policy runs at `o11y_record_emit_event`. A
   context from `o11y_ctx_with_force_emit` bypasses the level gate, as
   `o11y_event` does.
 - Capture-time redaction. C has no reflection, so the caller redacts a

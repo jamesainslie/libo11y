@@ -1734,8 +1734,9 @@ jobs:
               exit 1
             fi
           done <<<"$glibc_vers"
-          if objdump -d "$prefix/lib/libo11y.so" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" "$prefix/bin/libo11y" | grep -qE '%[yz]mm[0-9]|vzeroupper|[[:space:]]v[a-z0-9]+[[:space:]].*%xmm'; then
-            echo "baseline x86_64 artifact contains AVX/VEX/AVX-512 instructions" >&2
+          avx_hits="$(objdump -d "$prefix/lib/libo11y.so" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" "$prefix/bin/libo11y" | awk '/%[yz]mm[0-9]|vzero(upper|all)|[ \t]v[a-z0-9]+[ \t].*%xmm/ { n++ } END { print n + 0 }')"
+          if [[ "$avx_hits" -ne 0 ]]; then
+            echo "baseline x86_64 artifact contains AVX/VEX/AVX-512 instructions ($avx_hits matches)" >&2
             exit 1
           fi
           cp LICENSE c/README.md c/CHANGELOG.md "$prefix/"
