@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry.Exporter;
 using Xunit;
 
 namespace Libo11y.Tests;
@@ -587,6 +588,59 @@ public sealed class OtlpConfigurationTests
 
         Assert.Contains(message, Encoding.UTF8.GetString(Assert.Single(receiver.LogRequests).Body));
         Assert.NotNull(telemetry.LoggerProvider);
+    }
+
+    [Fact]
+    public async Task ForceFlush_ReportsRejectedInjectedOtlpSpansOnlyInTheAffectedCall()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var collector = builder.Build();
+        var requests = new ConcurrentQueue<byte[]>();
+        collector.MapPost("/v1/traces", async context =>
+        {
+            using var body = new MemoryStream();
+            await context.Request.Body.CopyToAsync(body, context.RequestAborted);
+            requests.Enqueue(body.ToArray());
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        });
+        await collector.StartAsync();
+
+        const string service = "rejected-injected-otlp";
+        using var source = new ActivitySource(service);
+        var options = new O11yOptions
+        {
+            ServiceName = service,
+            Environment = "test",
+            Env = O11yEnv.Hermetic,
+            RuntimeMetrics = false,
+            ConsoleEnabled = false,
+            SpanExporter = new ExportDuringFlush(new OtlpExporterOptions
+            {
+                Endpoint = new Uri(new Uri(Assert.Single(collector.Urls)), "/v1/traces"),
+                Protocol = OtlpExportProtocol.HttpProtobuf,
+                Headers = "",
+                TimeoutMilliseconds = 2000,
+            }, () => source.StartActivity("export during flush")?.Dispose()),
+        };
+        await using var telemetry = O11y.Init(options);
+
+        bool flushed = telemetry.ForceFlush();
+        Assert.Contains("export during flush", Encoding.UTF8.GetString(Assert.Single(requests)));
+        Assert.False(flushed);
+        Assert.True(telemetry.ForceFlush());
+    }
+
+    private sealed class ExportDuringFlush(OtlpExporterOptions options, Action export) : OtlpTraceExporter(options)
+    {
+        private Action? _export = export;
+
+        protected override bool OnForceFlush(int timeoutMilliseconds)
+        {
+            Interlocked.Exchange(ref _export, null)?.Invoke();
+            return base.OnForceFlush(timeoutMilliseconds);
+        }
     }
 
     private static async Task WaitForLogRequestAsync(OtlpHttpReceiver receiver)

@@ -284,6 +284,7 @@ public static class O11y
 
         // 1. TracerProvider
         TracerProvider? tracerProvider = null;
+        ExportFailures? traceExportFailures = null;
         if (!sdkDisabled)
         {
             var tb = Sdk.CreateTracerProviderBuilder()
@@ -301,7 +302,8 @@ public static class O11y
 
             if (options.SpanExporter is not null)
             {
-                tb.AddProcessor(new SimpleActivityExportProcessor(options.SpanExporter));
+                traceExportFailures = new ExportFailures();
+                tb.AddProcessor(new ObservedActivityExportProcessor(options.SpanExporter, traceExportFailures));
             }
             else if (traceClient is not null)
             {
@@ -434,22 +436,18 @@ public static class O11y
         LoggerProvider? otelLoggerProvider = null;
         ILogger? otelBridgeLogger = null;
         ServiceProvider? logServiceProvider = null;
-        CanaryLogExportProcessor? canaryProcessor = null;
+        ObservedLogExportProcessor? logExportProcessor = null;
+        ExportFailures? logExportFailures = null;
 
         if (!sdkDisabled)
         {
             var processors = new List<BaseProcessor<LogRecord>> { new PolicyLogRecordProcessor(policy) };
             if (options.LogExporter is not null)
             {
-                if (globalClaim is not null)
-                {
-                    canaryProcessor = new CanaryLogExportProcessor(options.LogExporter);
-                    processors.Add(canaryProcessor);
-                }
-                else
-                {
-                    processors.Add(new SimpleLogRecordExportProcessor(options.LogExporter));
-                }
+                logExportFailures = new ExportFailures();
+                logExportProcessor = new ObservedLogExportProcessor(
+                    options.LogExporter, logExportFailures, checkCanary: globalClaim is not null);
+                processors.Add(logExportProcessor);
             }
 
             Uri? otlpEndpoint = null;
@@ -553,7 +551,7 @@ public static class O11y
                     eventName: SpecEvents.TelemetryConfigured,
                     forceOverride: true,
                     throwOnSinkError: true);
-                canaryProcessor?.CompleteCanary();
+                logExportProcessor?.CompleteCanary();
             }
             catch (Exception ex)
             {
@@ -567,9 +565,11 @@ public static class O11y
 
         var telemetry = new Telemetry(
             tracerProvider: tracerProvider,
+            traceExportFailures: traceExportFailures,
             meterProvider: meterProvider,
             metricScope: metricScope,
             loggerProvider: otelLoggerProvider,
+            logExportFailures: logExportFailures,
             logServices: logServiceProvider,
             loggerFactory: loggerFactory,
             logRouter: router,

@@ -17,9 +17,11 @@ namespace Libo11y;
 public sealed class Telemetry : IDisposable, IAsyncDisposable
 {
     private readonly TracerProvider? _tracerProvider;
+    private readonly ExportFailures? _traceExportFailures;
     private readonly MeterProvider? _meterProvider;
     private readonly MetricRelay.OwnedScope _metricScope;
     private readonly LoggerProvider? _loggerProvider;
+    private readonly ExportFailures? _logExportFailures;
     private readonly IDisposable? _logServices;
     private readonly ILoggerFactory _loggerFactory;
     private readonly O11yLogRouter _logRouter;
@@ -45,9 +47,11 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
 
     internal Telemetry(
         TracerProvider? tracerProvider,
+        ExportFailures? traceExportFailures,
         MeterProvider? meterProvider,
         MetricRelay.OwnedScope metricScope,
         LoggerProvider? loggerProvider,
+        ExportFailures? logExportFailures,
         IDisposable? logServices,
         ILoggerFactory loggerFactory,
         O11yLogRouter logRouter,
@@ -61,9 +65,11 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         List<IDisposable> ownedDisposables)
     {
         _tracerProvider = tracerProvider;
+        _traceExportFailures = traceExportFailures;
         _meterProvider = meterProvider;
         _metricScope = metricScope;
         _loggerProvider = loggerProvider;
+        _logExportFailures = logExportFailures;
         _logServices = logServices;
         _loggerFactory = loggerFactory;
         _logRouter = logRouter;
@@ -115,10 +121,16 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     public void Log(LogLevel level, string message, IReadOnlyDictionary<string, object?>? attributes = null) =>
         _logRouter.Emit(level, message, attributes);
 
+    /// <summary>
+    /// Flushes all signals concurrently within the timeout. Injected span and log
+    /// export failures reported during this call make the result false.
+    /// </summary>
     public bool ForceFlush(TimeSpan? timeout = null)
     {
         var budget = NormalizeShutdownTimeout(timeout ?? ShutdownTimeout);
         long started = Stopwatch.GetTimestamp();
+        long traceFailuresBefore = _traceExportFailures?.Count ?? 0;
+        long logFailuresBefore = _logExportFailures?.Count ?? 0;
         Task<bool> FlushSignal(Func<int, bool>? flush)
         {
             if (flush is null) return Task.FromResult(true);
@@ -133,7 +145,9 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         var metrics = FlushSignal(_meterProvider is null ? null : _meterProvider.ForceFlush);
         var logs = FlushSignal(_loggerProvider is null ? null : _loggerProvider.ForceFlush);
         var results = Task.WhenAll(traces, metrics, logs);
-        return results.Wait(RemainingShutdownBudget(budget, started)) && results.Result.All(success => success);
+        return results.Wait(RemainingShutdownBudget(budget, started)) && results.Result.All(success => success)
+            && (_traceExportFailures?.Count ?? 0) == traceFailuresBefore
+            && (_logExportFailures?.Count ?? 0) == logFailuresBefore;
     }
 
     /// <summary>
@@ -235,6 +249,9 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
 
     private ShutdownOperation StartShutdown(TimeSpan timeout, long started, IDisposable[] disposables)
     {
+        long traceFailuresBefore = _traceExportFailures?.Count ?? 0;
+        long logFailuresBefore = _logExportFailures?.Count ?? 0;
+
         Task<Exception?> ShutdownSignal(
             string name, Func<int, bool>? action, IDisposable? provider, IDisposable? loggerFactory = null)
         {
@@ -275,11 +292,20 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
 
         ShutdownReport Snapshot(TimeSpan waitBudget)
         {
-            Exception? Result(Task<Exception?> task, string name) => task.IsCompletedSuccessfully
-                ? task.Result
-                : new ExporterException($"o11y: {name} shutdown timed out after {waitBudget.TotalSeconds:F1}s");
+            Exception? Result(Task<Exception?> task, string name, long exportFailures = 0)
+            {
+                var failure = task.IsCompletedSuccessfully
+                    ? task.Result
+                    : new ExporterException($"o11y: {name} shutdown timed out after {waitBudget.TotalSeconds:F1}s");
+                if (exportFailures == 0) return failure;
 
-            return new ShutdownReport(Result(tracesTask, "traces"), Result(metricsTask, "metrics"), Result(logsTask, "logs"));
+                return new ExporterException($"o11y: {name} exporter reported {exportFailures} failed export(s)", failure);
+            }
+
+            return new ShutdownReport(
+                Result(tracesTask, "traces", (_traceExportFailures?.Count ?? 0) - traceFailuresBefore),
+                Result(metricsTask, "metrics"),
+                Result(logsTask, "logs", (_logExportFailures?.Count ?? 0) - logFailuresBefore));
         }
 
         async Task<ShutdownReport> CompleteAsync()
