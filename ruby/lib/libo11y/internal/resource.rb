@@ -143,16 +143,14 @@ module Libo11y
         apply_named_options(attrs, options, build_info)
         enforce_identity(attrs, options, recorder)
 
-        version_text = string_attr(attrs, "service.version")
-        version_fallback = version_text.empty?
-        attrs["service.version"] = version_fallback ? UNKNOWN_VERSION : version_text
+        version_fallback = string_attr(attrs, "service.version").empty?
+        attrs["service.version"] = UNKNOWN_VERSION if version_fallback
         ensure_instance_id(attrs)
-        attrs.delete("deployment.environment.name") if attrs["deployment.environment.name"] == ""
 
-        service_name = attrs["service.name"]
+        service_name = raw_string_attr(attrs, "service.name")
         environment = raw_string_attr(attrs, "deployment.environment.name")
-        version = attrs["service.version"]
-        instance_id = attrs["service.instance.id"]
+        version = raw_string_attr(attrs, "service.version")
+        instance_id = raw_string_attr(attrs, "service.instance.id")
 
         # Classify the entire resource through the sensitivity policy once at construction
         classified, = policy.classify_flat(Spec::Signal::RESOURCE, attrs)
@@ -224,11 +222,11 @@ module Libo11y
         val.is_a?(String) ? trim_unicode_space(val) : ""
       end
 
-      # Returns the raw String value of attrs[key] without trimming, or "" when
-      # missing or not a String, matching Go's resourceString.
+      # Returns the UTF-8-normalized raw String value of attrs[key] without
+      # trimming, or "" when missing or not a String, matching Go's resourceString.
       def raw_string_attr(attrs, key)
         val = attrs[key]
-        val.is_a?(String) ? val : ""
+        val.is_a?(String) ? SensitivityPolicy.utf8_safe(val) : ""
       end
 
       def apply_named_options(attrs, options, build_info)
@@ -252,9 +250,9 @@ module Libo11y
         return unless string_attr(attrs, "service.instance.id").empty?
 
         attrs["service.instance.id"] = Identity.derive_instance_id(
-          pod_uid: string_attr(attrs, "k8s.pod.uid"),
-          pod_name: string_attr(attrs, "k8s.pod.name"),
-          namespace: string_attr(attrs, "k8s.namespace.name")
+          pod_uid: raw_string_attr(attrs, "k8s.pod.uid"),
+          pod_name: raw_string_attr(attrs, "k8s.pod.name"),
+          namespace: raw_string_attr(attrs, "k8s.namespace.name")
         ) || Identity.random_instance_id
       end
 
@@ -267,13 +265,12 @@ module Libo11y
           raise NoServiceName if options.strict_identity
 
           recorder&.record(Spec::Signal::RESOURCE, "identity_service_name")
-          attrs["service.name"] = "unknown_service" if name.empty?
-        else
-          attrs["service.name"] = name
+          attrs["service.name"] = "unknown_service" if name.empty? && !attrs["service.name"].is_a?(String)
         end
 
         environment = raw_string_attr(attrs, "deployment.environment.name")
-        allowed = Spec::ENVIRONMENT_VALUES.to_a.map(&:to_s) | Array(options.extra_environments).map(&:to_s)
+        allowed = Spec::ENVIRONMENT_VALUES.to_a.map(&:to_s) |
+                  Array(options.extra_environments).map { |e| SensitivityPolicy.utf8_safe(e.to_s) }
         if environment.empty?
           raise NoEnvironment if options.strict_identity
 

@@ -2118,6 +2118,202 @@ RSpec.describe "Telemetry lifecycle" do
       ensure
         exp_handle.shutdown(timeout: 2)
       end
+
+      # 10. Deterministic shared-deadline check (pre-coordinator delay skips reader), trace/log
+      #     processor & exporter lifecycle normalization, parallel trace/log processor shutdown,
+      #     and StreamGuard deep+shallow shared Data path.
+      delay_q = Queue.new
+      delay_reader = Class.new(OpenTelemetry::SDK::Metrics::Export::MetricReader) do
+        attr_reader :flushes
+
+        def initialize
+          @flushes = 0
+          super
+        end
+
+        def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @flushes += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new
+      delay_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: delay_reader
+      )
+      begin
+        delay_handle.meter_provider.singleton_class.prepend(Module.new do
+          define_method(:force_flush) do |timeout: nil|
+            delay_q.pop
+            super(timeout: timeout)
+          end
+        end)
+        expect(delay_handle.force_flush(timeout: 0.05)).to be(false)
+        delay_q << :go
+        sleep(0.05)
+        expect(delay_reader.flushes).to eq(0)
+      ensure
+        delay_handle.shutdown(timeout: 2)
+      end
+
+      [false, 0.0, 2.0, -1].each do |bad_ret|
+        sp = Class.new do
+          def on_start(_span, _ctx); end
+          def on_finish(_span); end
+          define_method(:force_flush) { |**| bad_ret }
+          define_method(:shutdown) { |**| bad_ret }
+        end.new
+        lp = Class.new do
+          def on_emit(_rec, _ctx); end
+          define_method(:force_flush) { |**| bad_ret }
+          define_method(:shutdown) { |**| bad_ret }
+        end.new
+        bad_tel = Libo11y.init(
+          service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+          console_enabled: false, runtime_metrics: false,
+          span_processors: [sp], log_processors: [lp]
+        )
+        expect(bad_tel.force_flush(timeout: 2)).to be(false)
+        bad_rep = bad_tel.shutdown(timeout: 2)
+        expect(bad_rep.traces_error).not_to be_nil
+        expect(bad_rep.logs_error).not_to be_nil
+
+        se = Class.new do
+          def export(_spans, timeout: nil) = OpenTelemetry::SDK::Trace::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+          define_method(:force_flush) { |**| bad_ret }
+          define_method(:shutdown) { |**| bad_ret }
+        end.new
+        le = Class.new do
+          def export(_recs, timeout: nil) = OpenTelemetry::SDK::Logs::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+          define_method(:force_flush) { |**| bad_ret }
+          define_method(:shutdown) { |**| bad_ret }
+        end.new
+        bad_exp_tel = Libo11y.init(
+          service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+          console_enabled: false, runtime_metrics: false,
+          span_exporter: se, log_exporter: le
+        )
+        expect(bad_exp_tel.force_flush(timeout: 2)).to be(false)
+        bad_exp_rep = bad_exp_tel.shutdown(timeout: 2)
+        expect(bad_exp_rep.traces_error).not_to be_nil
+        expect(bad_exp_rep.logs_error).not_to be_nil
+      end
+
+      # Blocked trace/log processor 1 still allows sibling processor 2 to shut down cleanly.
+      p_gate = Queue.new
+      sp1 = Class.new do
+        def initialize(queue) = @queue = queue
+        def on_start(_span, _ctx); end
+        def on_finish(_span); end
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Trace::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @queue.pop
+          OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end.new(p_gate)
+      sp2 = Class.new do
+        attr_reader :closed
+
+        def initialize = @closed = false
+        def on_start(_span, _ctx); end
+        def on_finish(_span); end
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Trace::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @closed = true
+          OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end.new
+      lp1 = Class.new do
+        def initialize(queue) = @queue = queue
+        def on_emit(_rec, _ctx); end
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Logs::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @queue.pop
+          OpenTelemetry::SDK::Logs::Export::SUCCESS
+        end
+      end.new(p_gate)
+      lp2 = Class.new do
+        attr_reader :closed
+
+        def initialize = @closed = false
+        def on_emit(_rec, _ctx); end
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Logs::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @closed = true
+          OpenTelemetry::SDK::Logs::Export::SUCCESS
+        end
+      end.new
+      par_tel = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false,
+        span_processors: [sp1, sp2], log_processors: [lp1, lp2]
+      )
+      par_rep = par_tel.shutdown(timeout: 0.1)
+      expect(par_rep.ok?).to be(false)
+      expect(sp2.closed).to be(true)
+      expect(lp2.closed).to be(true)
+      2.times { p_gate << :unblock }
+
+      # StreamGuard: deep (14-layer) + shallow (1-layer) paths to one shared Data wrapper around MetricStore.
+      dw = Data.define(:child)
+      shared_sdk = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+      shared_data = dw.new(shared_sdk)
+      deep_path = 14.times.reduce([shared_data]) { |acc, _| dw.new(acc) }
+      dual_path_store = Class.new do
+        def initialize(deep_path, shallow_path, target)
+          @attempts = []
+          @deep = deep_path
+          @shallow = shallow_path
+          @failed = false
+          @target = target
+        end
+
+        def add_metric_stream(stream)
+          @attempts << stream
+          if !@failed && stream.name == "hits6"
+            @failed = true
+            raise "dual path boom"
+          end
+          @target.add_metric_stream(stream)
+        end
+
+        def collect = @target.collect
+      end.new(deep_path, dw.new(shared_data), shared_sdk)
+      # Remove @target direct ivar by reading through @shallow so scan actually traverses deep + shallow Data paths.
+      dual_path_store.remove_instance_variable(:@target)
+      dual_path_store.define_singleton_method(:add_metric_stream) do |stream|
+        @attempts << stream
+        if !@failed && stream.name == "hits6"
+          @failed = true
+          raise "dual path boom"
+        end
+        @shallow.child.child.add_metric_stream(stream)
+      end
+      dual_path_store.define_singleton_method(:collect) { @shallow.child.child.collect }
+      dp_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false
+      )
+      begin
+        hits6 = dp_handle.meter("dp").create_counter("hits6")
+        dp_rdr = Class.new do
+          attr_reader :metric_store
+
+          def initialize(store) = @metric_store = store
+          def collect = @metric_store.collect
+          def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end.new(dual_path_store)
+        expect { dp_handle.meter_provider.add_metric_reader(dp_rdr) }.to raise_error(RuntimeError)
+        expect { dp_handle.meter_provider.add_metric_reader(dp_rdr) }.not_to raise_error
+        hits6.add(11)
+        expect(dual_path_store.collect.select { |m| m.name == "hits6" }.map { |m| m.data_points.first.value }).to eq([11])
+      ensure
+        dp_handle.shutdown(timeout: 2)
+      end
     end
 
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do

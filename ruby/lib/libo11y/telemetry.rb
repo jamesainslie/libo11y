@@ -178,7 +178,8 @@ module Libo11y
     # @raise [ArgumentError] when timeout is not a number
     def force_flush(timeout: nil)
       secs = resolve_timeout(timeout)
-      each_signal("flush", secs, monotonic + secs) { |provider| provider.force_flush(timeout: secs) }.empty?
+      deadline = monotonic + secs
+      each_signal("flush", secs, deadline) { |provider| provider.force_flush(timeout: [deadline - monotonic, 0.001].max) }.empty?
     end
 
     def inspect
@@ -234,10 +235,12 @@ module Libo11y
         end
         # What the options injected and no provider took, as under OTEL_SDK_DISABLED.
         steps << -> { @injected.stop_unused(signal, timeout: left.call) }
+        status = nil
         begin
-          every(steps)
+          status = every(steps)
         ensure
-          @injected.release_signal(signal)
+          in_flight = provider.respond_to?(:shutdown_in_flight?) && provider.shutdown_in_flight?
+          @injected.release_signal(signal) unless status == OpenTelemetry::SDK::Trace::Export::TIMEOUT || in_flight
         end
       end
       report_dropped(errors, deadline)
@@ -308,6 +311,7 @@ module Libo11y
       lock = Mutex.new
       threads = SIGNALS.to_h do |signal|
         thread = Thread.new do
+          Thread.current[Internal::Bridges::DEADLINE_KEY] = deadline
           status, failed = @failures.fetch(signal).during { yield providers.fetch(signal), signal }
           original = failed.first
           # The SDK's code for a part that ran out of time.
@@ -319,6 +323,8 @@ module Libo11y
           lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{cause}", original) } if cause
         rescue StandardError => e
           lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{e.message}", e) }
+        ensure
+          Thread.current[Internal::Bridges::DEADLINE_KEY] = nil
         end
         [signal, thread]
       end
@@ -401,9 +407,10 @@ module Libo11y
       def abandon(built, injected, is_global)
         stops = built.map do |provider|
           lambda do
-            provider.shutdown(timeout: 1.0)
+            status = provider.shutdown(timeout: 1.0)
           ensure
-            release_provider_signal(provider, injected)
+            in_flight = provider.respond_to?(:shutdown_in_flight?) && provider.shutdown_in_flight?
+            release_provider_signal(provider, injected) unless status == OpenTelemetry::SDK::Trace::Export::TIMEOUT || in_flight
           end
         end
         stops.concat(injected.discards)
@@ -416,7 +423,7 @@ module Libo11y
         end
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + FAILED_START_CLEANUP
         all_done = threads.map { |thread| thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }.all?
-        injected.release_all! if all_done
+        injected.release_all! if all_done && built.empty?
         reset_global! if is_global
       end
 

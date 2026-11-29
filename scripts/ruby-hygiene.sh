@@ -26,7 +26,7 @@ fi
 
 ruby -rripper - "$root" <<'RUBY'
 root = ARGV.fetch(0)
-CALLS = %w[puts print pp debugger byebug].freeze
+CALLS = %w[puts print printf putc pp debugger byebug].freeze
 BREAKPOINTS = %w[pry irb break b].freeze
 BLANK = %i[on_sp on_ignored_nl on_comment].freeze
 
@@ -70,45 +70,57 @@ def ident_node?(node)
   node.is_a?(Array) && node[0] == :@ident
 end
 
-def unwrap_paren(node)
-  loop do
-    if node.is_a?(Array) && node[0] == :paren && node[1].is_a?(Array) && !node[1].empty?
-      node = node[1].last
-    elsif node.is_a?(Array) && node[0] == :begin && node[1].is_a?(Array) && node[1][0] == :bodystmt &&
-          node[1][1].is_a?(Array) && !node[1][1].empty?
-      node = node[1][1].last
-    else
-      break
+# Returns all possible tail expression nodes of a receiver, unwrapping
+# parentheses and begin/rescue/else blocks so receivers from any branch
+# (such as (begin; raise; rescue; binding; end).pry) are inspected.
+def receiver_tails(node, out = [])
+  return out unless node.is_a?(Array)
+
+  if node[0] == :paren && node[1].is_a?(Array) && !node[1].empty?
+    receiver_tails(node[1].last, out)
+  elsif node[0] == :begin && node[1].is_a?(Array) && node[1][0] == :bodystmt
+    body, rescue_clause, else_clause = node[1][1], node[1][2], node[1][3]
+    receiver_tails(body.last, out) if body.is_a?(Array) && !body.empty?
+    while rescue_clause.is_a?(Array) && rescue_clause[0] == :rescue
+      rbody = rescue_clause[3]
+      receiver_tails(rbody.last, out) if rbody.is_a?(Array) && !rbody.empty?
+      rescue_clause = rescue_clause[4]
     end
+    if else_clause.is_a?(Array) && else_clause[0] == :else && else_clause[1].is_a?(Array) && !else_clause[1].empty?
+      receiver_tails(else_clause[1].last, out)
+    end
+  else
+    out << node
   end
-  node
+  out
 end
 
 # Whether a receiver node is the constant Kernel or ::Kernel.
 def kernel?(node)
-  node = unwrap_paren(node)
-  node.is_a?(Array) && %i[var_ref top_const_ref].include?(node[0]) && node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Kernel"
+  receiver_tails(node).any? do |tail|
+    %i[var_ref top_const_ref].include?(tail[0]) && tail[1].is_a?(Array) && tail[1][0] == :@const && tail[1][1] == "Kernel"
+  end
 end
 
 def self_receiver?(node)
-  node = unwrap_paren(node)
-  node.is_a?(Array) && node[0] == :var_ref && node[1].is_a?(Array) && node[1][0] == :@kw && node[1][1] == "self"
+  receiver_tails(node).any? do |tail|
+    tail[0] == :var_ref && tail[1].is_a?(Array) && tail[1][0] == :@kw && tail[1][1] == "self"
+  end
 end
 
 # Whether a receiver node is a call to binding (bare, with parens, or on Kernel).
 def binding_call?(node)
-  node = unwrap_paren(node)
-  return false unless node.is_a?(Array)
-
-  case node[0]
-  when :vcall, :fcall
-    ident_node?(node[1]) && node[1][1] == "binding"
-  when :method_add_arg
-    binding_call?(node[1])
-  when :call
-    ident_node?(node[3]) && node[3][1] == "binding" && (kernel?(node[1]) || self_receiver?(node[1]))
-  else
-    false
+  receiver_tails(node).any? do |tail|
+    case tail[0]
+    when :vcall, :fcall
+      ident_node?(tail[1]) && tail[1][1] == "binding"
+    when :method_add_arg
+      binding_call?(tail[1])
+    when :call
+      ident_node?(tail[3]) && tail[3][1] == "binding" && (kernel?(tail[1]) || self_receiver?(tail[1]))
+    else
+      false
+    end
   end
 end
 

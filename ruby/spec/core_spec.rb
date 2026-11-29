@@ -187,6 +187,45 @@ RSpec.describe "Libo11y core" do
       ensure
         relaxed.shutdown(timeout: 2)
       end
+
+      # Non-UTF-8 and invalid UTF-8 deployment.environment.name values are UTF-8 normalized.
+      ["\xFF".dup.force_encoding(Encoding::UTF_8), "bogus".encode(Encoding::UTF_16LE)].each do |bad_env|
+        expect do
+          Libo11y.init(
+            service_name: "checkout",
+            env: Libo11y::HERMETIC,
+            resource_attributes: { "deployment.environment.name" => bad_env }
+          )
+        end.to raise_error(Libo11y::InvalidEnvironment)
+      end
+      utf16_tel = Libo11y.init(
+        service_name: "checkout",
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "deployment.environment.name" => "production".encode(Encoding::UTF_16LE) }
+      )
+      begin
+        expect(utf16_tel.resource.attributes["deployment.environment.name"]).to eq("production")
+      ensure
+        utf16_tel.shutdown(timeout: 2)
+      end
+
+      # Explicit resource_attributes identity values preserve raw spacing and empty env under strict_identity: false.
+      padded = Libo11y.init(
+        strict_identity: false,
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "service.name" => "  checkout  ", "service.version" => "  v1  ", "deployment.environment.name" => "" }
+      )
+      begin
+        expect(padded.resource.attributes["service.name"]).to eq("  checkout  ")
+        expect(padded.resource.attributes["service.version"]).to eq("  v1  ")
+        expect(padded.resource.attributes["deployment.environment.name"]).to eq("")
+      ensure
+        padded.shutdown(timeout: 2)
+      end
     end
   end
 
