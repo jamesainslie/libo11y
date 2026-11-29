@@ -44,7 +44,24 @@ cleanup() {
 trap cleanup EXIT
 
 prefix="$tmp/prefix"
-(cd "$repo_root/c" && zig build -j"${ZIG_BUILD_J:-4}" -Doptimize=ReleaseSafe --prefix "$prefix")
+build_target_args=()
+max_glibc=""
+check_no_avx=0
+if [[ "$(uname -s)" == "Linux" ]]; then
+	arch="$(uname -m)"
+	if [[ "$arch" == "x86_64" || "$arch" == "aarch64" ]]; then
+		target_triple="${C_RELEASE_TARGET:-${arch}-linux-gnu.2.28}"
+		target_cpu="${C_RELEASE_CPU:-baseline}"
+		build_target_args+=("-Dtarget=$target_triple" "-Dcpu=$target_cpu")
+		if [[ "$target_triple" == *.gnu.* ]]; then
+			max_glibc="${target_triple##*.gnu.}"
+		fi
+		if [[ "$arch" == "x86_64" && "$target_cpu" == "baseline" ]]; then
+			check_no_avx=1
+		fi
+	fi
+fi
+(cd "$repo_root/c" && zig build -j"${ZIG_BUILD_J:-4}" -Doptimize=ReleaseSafe "${build_target_args[@]}" --prefix "$prefix")
 
 for rel in \
 	include/o11y/spec.h \
@@ -94,6 +111,19 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 	[[ -z "$bad_test" ]] || fail "libo11ytest.a exports core o11y_ symbols: $bad_test"
 	nm -g --defined-only "$prefix/lib/libo11ytest.a" | awk 'NF == 3 && $2 ~ /[TWDBRS]/ && $3 == "o11y_test_start" {found=1} END {exit !found}' ||
 		fail "libo11ytest.a missing o11y_test_start"
+	if [[ -n "$max_glibc" ]]; then
+		while IFS= read -r ver; do
+			[[ -z "$ver" ]] && continue
+			if [[ "$(printf '%s\n%s\n' "$ver" "$max_glibc" | sort -V | tail -n 1)" != "$max_glibc" ]]; then
+				fail "libo11y.so requires GLIBC_$ver, exceeding baseline GLIBC_$max_glibc"
+			fi
+		done < <(readelf --version-info "$prefix/lib/libo11y.so" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -Vu)
+	fi
+	if [[ "$check_no_avx" -eq 1 ]]; then
+		if objdump -d "$prefix/lib/libo11y.so" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" "$prefix/bin/libo11y" | grep -qE '%[yz]mm[0-9]|vzeroupper'; then
+			fail "baseline x86_64 artifact contains AVX/AVX-512 instructions"
+		fi
+	fi
 elif [[ "$(uname -s)" == "Darwin" ]]; then
 	otool -D "$prefix/lib/libo11y.dylib" | tail -n 1 | grep -qxF "@rpath/libo11y.$abi_ver.dylib" ||
 		fail "libo11y.dylib missing expected install_name @rpath/libo11y.$abi_ver.dylib"
