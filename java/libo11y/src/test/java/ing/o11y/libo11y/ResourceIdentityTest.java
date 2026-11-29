@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import ing.o11y.libo11y.TestReaders.CollectingReader;
@@ -16,6 +17,7 @@ import io.opentelemetry.sdk.metrics.data.MetricDataType;
 import io.opentelemetry.sdk.resources.Resource;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class ResourceIdentityTest {
@@ -152,6 +154,78 @@ class ResourceIdentityTest {
             assertEquals("{thread}", threads.getUnit());
         } finally {
             t.shutdown();
+        }
+    }
+
+    @Test
+    void identityTrimmingMatchesGoUnicodeSpaceRule() {
+        String nbsp = "\u00A0";
+        O11yException ex = assertThrows(
+                O11yException.class,
+                () -> O11y.init(O11yOptions.builder()
+                        .hermetic()
+                        .serviceName(nbsp + nbsp)
+                        .environment("production")
+                        .runtimeMetrics(false)
+                        .build()));
+        assertEquals(O11yException.ErrorCode.NO_SERVICE_NAME, ex.code());
+
+        Telemetry t = O11y.init(O11yOptions.builder()
+                .hermetic()
+                .serviceName(nbsp + "orders" + nbsp)
+                .serviceVersion(nbsp + "1.2.3" + "\u2003")
+                .serviceNamespace("\u3000" + "commerce" + nbsp)
+                .environment(nbsp + "production" + nbsp)
+                .extraEnvironments(Set.of(nbsp + "canary" + nbsp))
+                .runtimeMetrics(false)
+                .build());
+        try {
+            Resource res = t.resource();
+            assertEquals("orders", attr(res, "service.name"));
+            assertEquals("1.2.3", attr(res, "service.version"));
+            assertEquals("commerce", attr(res, "service.namespace"));
+            assertEquals("production", attr(res, "deployment.environment.name"));
+        } finally {
+            t.shutdown();
+        }
+
+        Telemetry extra = O11y.init(O11yOptions.builder()
+                .hermetic()
+                .serviceName("orders")
+                .environment(nbsp + "canary" + nbsp)
+                .extraEnvironments(Set.of(nbsp + "canary" + nbsp))
+                .runtimeMetrics(false)
+                .build());
+        try {
+            assertEquals("canary", attr(extra.resource(), "deployment.environment.name"));
+        } finally {
+            extra.shutdown();
+        }
+    }
+
+    @Test
+    void fallbackInstanceIdIsReusedAcrossHandlesInOneProcess() {
+        Telemetry first = O11y.init(O11yOptions.builder()
+                .hermetic()
+                .serviceName("svc-a")
+                .environment("test")
+                .runtimeMetrics(false)
+                .build());
+        Telemetry second = O11y.init(O11yOptions.builder()
+                .hermetic()
+                .serviceName("svc-b")
+                .environment("test")
+                .runtimeMetrics(false)
+                .build());
+        try {
+            String id1 = attr(first.resource(), "service.instance.id");
+            String id2 = attr(second.resource(), "service.instance.id");
+            assertNotNull(id1);
+            assertFalse(id1.isEmpty());
+            assertEquals(id1, id2, "two handles in the same JVM without pod identity must share one UUIDv4");
+        } finally {
+            first.shutdown();
+            second.shutdown();
         }
     }
 }
