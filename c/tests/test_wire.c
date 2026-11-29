@@ -12,10 +12,12 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "o11y/test.h"
@@ -471,6 +473,355 @@ static void test_cross_library_signal_refcount_both_orders(void) {
 #endif
 }
 
+static uint64_t monotonic_ms(void) {
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool entered;
+    bool release;
+} blocking_drop_sink_t;
+
+static bool blocking_drop_enabled(void *userdata, o11y_level_t level, bool force_emit) {
+    (void)userdata;
+    (void)level;
+    (void)force_emit;
+    return true;
+}
+
+static o11y_err_t blocking_drop_emit(
+    void *userdata,
+    uint64_t time_unix_nano,
+    o11y_level_t level,
+    const char *message,
+    o11y_span_context_t span_context,
+    const o11y_log_attr_t *attrs,
+    size_t attrs_len) {
+    (void)time_unix_nano;
+    (void)level;
+    (void)message;
+    (void)span_context;
+    blocking_drop_sink_t *st = (blocking_drop_sink_t *)userdata;
+    bool is_dropped = false;
+    for (size_t i = 0; i < attrs_len; i++) {
+        if (attrs[i].key &&
+            strcmp(attrs[i].key, "event.name") == 0 &&
+            attrs[i].value.kind == O11Y_LOG_VAL_STRING &&
+            attrs[i].value.value.str_val.data &&
+            strcmp(attrs[i].value.value.str_val.data, O11Y_EVENT_TELEMETRY_DROPPED) == 0) {
+            is_dropped = true;
+            break;
+        }
+    }
+    if (!is_dropped) return O11Y_OK;
+    pthread_mutex_lock(&st->mu);
+    st->entered = true;
+    pthread_cond_broadcast(&st->cv);
+    while (!st->release) {
+        pthread_cond_wait(&st->cv, &st->mu);
+    }
+    pthread_mutex_unlock(&st->mu);
+    return O11Y_OK;
+}
+
+typedef struct {
+    o11y_sdk_t *sdk;
+    uint64_t timeout_ms;
+    o11y_shutdown_report_t report;
+    o11y_err_t err;
+    uint64_t elapsed_ms;
+} shutdown_thread_arg_t;
+
+static void *shutdown_thread_main(void *arg) {
+    shutdown_thread_arg_t *a = (shutdown_thread_arg_t *)arg;
+    uint64_t t0 = monotonic_ms();
+    a->err = o11y_shutdown(a->sdk, a->timeout_ms, &a->report);
+    a->elapsed_ms = monotonic_ms() - t0;
+    return NULL;
+}
+
+static void test_shutdown_bounds_dropped_sink_and_concurrent_waiter(void) {
+    /* Part 1: slow dropped-event sink cannot hold initiating o11y_shutdown past deadline. */
+    o11y_test_http_reply_t fail_replies[4];
+    memset(fail_replies, 0, sizeof(fail_replies));
+    for (size_t i = 0; i < 4; i++) fail_replies[i].status = 500;
+    o11y_test_http_receiver_options_t rx_opts = {
+        .replies = fail_replies,
+        .replies_len = 4,
+    };
+    o11y_test_http_receiver_t *rx = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_http_receiver_start(&rx_opts, &rx));
+    ASSERT_NOT_NULL(rx);
+
+    blocking_drop_sink_t sink_state;
+    pthread_mutex_init(&sink_state.mu, NULL);
+    pthread_cond_init(&sink_state.cv, NULL);
+    sink_state.entered = false;
+    sink_state.release = false;
+
+    o11y_log_sink_t extra_sinks[] = {
+        { .enabled = blocking_drop_enabled, .emit = blocking_drop_emit, .userdata = &sink_state },
+    };
+    o11y_env_pair_t env[] = {
+        { "OTEL_EXPORTER_OTLP_ENDPOINT", o11y_test_http_receiver_url(rx) },
+        { "OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf" },
+        { "OTEL_TRACES_EXPORTER", "otlp" },
+        { "OTEL_METRICS_EXPORTER", "none" },
+        { "OTEL_LOGS_EXPORTER", "none" },
+        { "OTEL_BSP_SCHEDULE_DELAY", "60000" },
+    };
+    o11y_options_t opts = o11y_options_default();
+    opts.env_mode = O11Y_ENV_PAIRS;
+    opts.env_pairs = env;
+    opts.env_pairs_len = 6;
+    opts.service_name = "c-drop-bound";
+    opts.environment = O11Y_ENVIRONMENT_TEST;
+    opts.console_enabled = false;
+    opts.runtime_metrics = false;
+    opts.extra_log_sinks = extra_sinks;
+    opts.extra_log_sinks_len = 1;
+
+    o11y_sdk_t *sdk = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_init(&opts, &sdk, NULL));
+    ASSERT_NOT_NULL(sdk);
+
+    o11y_span_t *sp = o11y_tracer_start(o11y_tracer(sdk, "drop"), NULL, "fail-batch", NULL);
+    o11y_span_end(sp);
+
+    o11y_shutdown_report_t report = {0};
+    uint64_t t0 = monotonic_ms();
+    o11y_err_t serr = o11y_shutdown(sdk, 120, &report);
+    uint64_t elapsed = monotonic_ms() - t0;
+
+    ASSERT_EQ_ERR(O11Y_ERR_EXPORTER, serr);
+    ASSERT_EQ_ERR(O11Y_ERR_EXPORTER, report.traces);
+    ASSERT_EQ_ERR(O11Y_OK, report.logs);
+    ASSERT_EQ_ERR(O11Y_OK, report.metrics);
+    ASSERT_TRUE(elapsed < 1000u);
+
+    /* Confirm the dropped-event sink actually ran, then unblock it before destroy. */
+    pthread_mutex_lock(&sink_state.mu);
+    struct timespec wait_end;
+    clock_gettime(CLOCK_REALTIME, &wait_end);
+    wait_end.tv_sec += 2;
+    while (!sink_state.entered) {
+        if (pthread_cond_timedwait(&sink_state.cv, &sink_state.mu, &wait_end) != 0) break;
+    }
+    bool saw_dropped = sink_state.entered;
+    sink_state.release = true;
+    pthread_cond_broadcast(&sink_state.cv);
+    pthread_mutex_unlock(&sink_state.mu);
+    ASSERT_TRUE(saw_dropped);
+
+    o11y_destroy(sdk);
+    o11y_test_http_receiver_destroy(rx);
+    pthread_cond_destroy(&sink_state.cv);
+    pthread_mutex_destroy(&sink_state.mu);
+
+    /* Part 2: concurrent shutdown waiter returns O11Y_ERR_TIMEOUT at its own shorter deadline. */
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(listen_fd >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ_INT(0, bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)));
+    ASSERT_EQ_INT(0, listen(listen_fd, 4));
+    socklen_t alen = sizeof(addr);
+    ASSERT_EQ_INT(0, getsockname(listen_fd, (struct sockaddr *)&addr, &alen));
+    char hang_url[64];
+    snprintf(hang_url, sizeof(hang_url), "http://127.0.0.1:%u", (unsigned)ntohs(addr.sin_port));
+
+    o11y_env_pair_t hang_env[] = {
+        { "OTEL_EXPORTER_OTLP_ENDPOINT", hang_url },
+        { "OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf" },
+        { "OTEL_TRACES_EXPORTER", "otlp" },
+        { "OTEL_METRICS_EXPORTER", "none" },
+        { "OTEL_LOGS_EXPORTER", "none" },
+        { "OTEL_BSP_SCHEDULE_DELAY", "60000" },
+    };
+    o11y_options_t hopts = o11y_options_default();
+    hopts.env_mode = O11Y_ENV_PAIRS;
+    hopts.env_pairs = hang_env;
+    hopts.env_pairs_len = 6;
+    hopts.service_name = "c-concurrent-shutdown";
+    hopts.environment = O11Y_ENVIRONMENT_TEST;
+    hopts.console_enabled = false;
+    hopts.runtime_metrics = false;
+
+    o11y_sdk_t *hsdk = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_init(&hopts, &hsdk, NULL));
+    ASSERT_NOT_NULL(hsdk);
+
+    o11y_span_t *hsp = o11y_tracer_start(o11y_tracer(hsdk, "hang"), NULL, "slow-op", NULL);
+    o11y_span_end(hsp);
+
+    shutdown_thread_arg_t first = { .sdk = hsdk, .timeout_ms = 500 };
+    shutdown_thread_arg_t second = { .sdk = hsdk, .timeout_ms = 60 };
+    pthread_t t1, t2;
+    ASSERT_EQ_INT(0, pthread_create(&t1, NULL, shutdown_thread_main, &first));
+    struct timespec nap = { .tv_sec = 0, .tv_nsec = 30 * 1000 * 1000 };
+    nanosleep(&nap, NULL);
+    ASSERT_EQ_INT(0, pthread_create(&t2, NULL, shutdown_thread_main, &second));
+
+    ASSERT_EQ_INT(0, pthread_join(t2, NULL));
+    ASSERT_EQ_INT(0, pthread_join(t1, NULL));
+
+    ASSERT_EQ_ERR(O11Y_ERR_TIMEOUT, second.err);
+    ASSERT_EQ_ERR(O11Y_ERR_TIMEOUT, second.report.logs);
+    ASSERT_EQ_ERR(O11Y_ERR_TIMEOUT, second.report.metrics);
+    ASSERT_EQ_ERR(O11Y_ERR_TIMEOUT, second.report.traces);
+    ASSERT_TRUE(second.elapsed_ms < first.elapsed_ms);
+    ASSERT_TRUE(first.report.traces != O11Y_OK);
+    ASSERT_EQ_ERR(O11Y_OK, first.report.logs);
+    ASSERT_EQ_ERR(O11Y_OK, first.report.metrics);
+
+    o11y_destroy(hsdk);
+    close(listen_fd);
+}
+
+typedef struct {
+    int listen_fd;
+    char ids[2][64];
+    size_t captured;
+} instance_id_server_t;
+
+static void extract_json_instance_id(const char *body, char out[64]) {
+    out[0] = '\0';
+    const char *key = strstr(body, "\"service.instance.id\"");
+    if (!key) return;
+    const char *sv = strstr(key, "\"stringValue\":\"");
+    if (!sv) return;
+    sv += strlen("\"stringValue\":\"");
+    const char *end = strchr(sv, '"');
+    if (!end) return;
+    size_t n = (size_t)(end - sv);
+    if (n >= 64) n = 63;
+    memcpy(out, sv, n);
+    out[n] = '\0';
+}
+
+static void *instance_id_server_main(void *arg) {
+    instance_id_server_t *srv = (instance_id_server_t *)arg;
+    for (size_t i = 0; i < 2; i++) {
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char buf[32768];
+        size_t total = 0;
+        size_t content_len = 0;
+        const char *body = NULL;
+        while (total + 1 < sizeof(buf)) {
+            ssize_t r = read(cfd, buf + total, sizeof(buf) - 1 - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+            buf[total] = '\0';
+            if (!body) {
+                char *sep = strstr(buf, "\r\n\r\n");
+                if (sep) {
+                    body = sep + 4;
+                    const char *cl = strstr(buf, "Content-Length:");
+                    if (!cl) cl = strstr(buf, "content-length:");
+                    if (cl && cl < sep) content_len = (size_t)strtoul(cl + 15, NULL, 10);
+                }
+            }
+            if (body && (total - (size_t)(body - buf)) >= content_len) break;
+        }
+        if (body) {
+            extract_json_instance_id(body, srv->ids[srv->captured]);
+            srv->captured++;
+        }
+        const char *resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        ssize_t ignored = write(cfd, resp, strlen(resp));
+        (void)ignored;
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_shared_process_instance_id_across_core_and_recorder(void) {
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(listen_fd >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ_INT(0, bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)));
+    ASSERT_EQ_INT(0, listen(listen_fd, 4));
+    socklen_t alen = sizeof(addr);
+    ASSERT_EQ_INT(0, getsockname(listen_fd, (struct sockaddr *)&addr, &alen));
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)ntohs(addr.sin_port));
+
+    instance_id_server_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.listen_fd = listen_fd;
+    pthread_t srv_thread;
+    ASSERT_EQ_INT(0, pthread_create(&srv_thread, NULL, instance_id_server_main, &srv));
+
+    o11y_env_pair_t env[] = {
+        { "OTEL_EXPORTER_OTLP_ENDPOINT", url },
+        { "OTEL_EXPORTER_OTLP_PROTOCOL", "http/json" },
+        { "OTEL_EXPORTER_OTLP_COMPRESSION", "none" },
+        { "OTEL_TRACES_EXPORTER", "otlp" },
+        { "OTEL_METRICS_EXPORTER", "none" },
+        { "OTEL_LOGS_EXPORTER", "none" },
+    };
+    o11y_options_t opts = o11y_options_default();
+    opts.env_mode = O11Y_ENV_PAIRS;
+    opts.env_pairs = env;
+    opts.env_pairs_len = 6;
+    opts.service_name = "c-instance-id";
+    opts.environment = O11Y_ENVIRONMENT_TEST;
+    opts.console_enabled = false;
+    opts.runtime_metrics = false;
+
+    for (int i = 0; i < 2; i++) {
+        o11y_sdk_t *sdk = NULL;
+        ASSERT_EQ_ERR(O11Y_OK, o11y_init(&opts, &sdk, NULL));
+        o11y_span_t *sp = o11y_tracer_start(o11y_tracer(sdk, "iid"), NULL, "op", NULL);
+        o11y_span_end(sp);
+        ASSERT_EQ_ERR(O11Y_OK, o11y_shutdown(sdk, 5000, NULL));
+        o11y_destroy(sdk);
+    }
+
+    ASSERT_EQ_INT(0, pthread_join(srv_thread, NULL));
+    close(listen_fd);
+    ASSERT_EQ_SIZE(2, srv.captured);
+    ASSERT_EQ_SIZE(36, strlen(srv.ids[0]));
+    ASSERT_EQ_STR(srv.ids[0], srv.ids[1]);
+
+    o11y_test_recorder_t *rec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(NULL, &rec, NULL));
+    o11y_span_t *rsp = o11y_tracer_start(o11y_tracer(o11y_test_sdk(rec), "iid"), NULL, "rec-op", NULL);
+    o11y_span_end(rsp);
+    const o11y_test_span_t *captured = o11y_test_find_span(rec, "rec-op");
+    ASSERT_NOT_NULL(captured);
+    const char *rec_id = o11y_test_span_resource_attr_str(captured, "service.instance.id");
+    ASSERT_NOT_NULL(rec_id);
+    ASSERT_EQ_STR(srv.ids[0], rec_id);
+    o11y_test_destroy(rec);
+
+    /* Explicit service.instance.id still overrides the shared process ID. */
+    o11y_attr_t explicit_res[] = { o11y_kv_str("service.instance.id", "explicit-instance-42") };
+    o11y_test_options_t topts = o11y_test_options_default();
+    topts.resource_attributes = explicit_res;
+    topts.resource_attributes_len = 1;
+    o11y_test_recorder_t *erec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&topts, &erec, NULL));
+    o11y_span_t *esp = o11y_tracer_start(o11y_tracer(o11y_test_sdk(erec), "iid"), NULL, "exp-op", NULL);
+    o11y_span_end(esp);
+    const o11y_test_span_t *ecap = o11y_test_find_span(erec, "exp-op");
+    ASSERT_NOT_NULL(ecap);
+    ASSERT_EQ_STR("explicit-instance-42", o11y_test_span_resource_attr_str(ecap, "service.instance.id"));
+    o11y_test_destroy(erec);
+}
+
 int main(void) {
     RUN_TEST(test_otlp_http_protobuf_and_gzip);
     RUN_TEST(test_otlp_http_json_and_retry);
@@ -478,5 +829,7 @@ int main(void) {
     RUN_TEST(test_otlp_grpc_h2c_and_mtls);
     RUN_TEST(test_receiver_validation_and_error_handler);
     RUN_TEST(test_cross_library_signal_refcount_both_orders);
+    RUN_TEST(test_shutdown_bounds_dropped_sink_and_concurrent_waiter);
+    RUN_TEST(test_shared_process_instance_id_across_core_and_recorder);
     TEST_SUMMARY("test_wire");
 }

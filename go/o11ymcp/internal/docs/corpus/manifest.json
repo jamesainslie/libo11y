@@ -263,8 +263,8 @@
       "path": "c/README.md",
       "title": "libo11y for C11",
       "category": "readme",
-      "sha256": "0cb04b9b24a398d7ea14ad7274d1e2a21a1a6d677acbb551b956aaeb1100d26b",
-      "bytes": 18082
+      "sha256": "fd50c8c2f792698138cf9db9c3ccf6a464692704d88048c8965112f134f79666",
+      "bytes": 18861
     },
     {
       "path": "docs/CONVENTIONS.md",
@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "61f41dbc827d66521e52f6dba47df4ade735fb28f4dd02ca8237d7728c599dac",
-      "bytes": 115621
+      "sha256": "416574d9215a2eb74b96dcd0dd80d36ae0a4f96d8053d2464800813fea29af6d",
+      "bytes": 116136
     },
     {
       "path": "docs/RUM.md",

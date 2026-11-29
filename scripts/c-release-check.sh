@@ -285,7 +285,7 @@ cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
 	-I"$prefix/include" "$tmp/shared_consumer.c" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -lo11y -lpthread -lm \
 	-o "$tmp/shared_consumer"
 "$tmp/shared_consumer"
-c++ -std=c++17 -Wall -Wextra -Werror -Wpedantic \
+c++ -std=c++17 -Wall -Wextra -Wshadow -Werror -Wpedantic \
 	-I"$prefix/include" -x c++ "$tmp/shared_consumer.c" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -lo11y -lpthread -lm \
 	-o "$tmp/shared_consumer_cpp"
 "$tmp/shared_consumer_cpp"

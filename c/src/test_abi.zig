@@ -27,6 +27,7 @@ extern "c" fn o11y__runtime_acquire_net_signals() void;
 extern "c" fn o11y__runtime_release_net_signals() void;
 extern "c" fn o11y__detach_observables(provider: ?*const anyopaque) ?*anyopaque;
 extern "c" fn o11y__free_observables(list: ?*anyopaque) void;
+extern "c" fn o11y__process_instance_id(out_buf: ?*[o11y.identity.uuid_text_len]u8) void;
 
 // =========================================================================
 // Internal Handle Wrappers
@@ -145,7 +146,10 @@ fn startRecorder(opts: c.TestOptions, diag_out: ?*c.Diagnostic) (o11y.SetupError
         diag_out,
     );
     const extra_envs = try abi.buildExtraEnvs(arena, opts.extra_environments, opts.extra_environments_len, diag_out);
-    const res_attrs = try abi.convertAttrsStrict(arena, opts.resource_attributes, opts.resource_attributes_len, diag_out);
+    const raw_res_attrs = try abi.convertAttrsStrict(arena, opts.resource_attributes, opts.resource_attributes_len, diag_out);
+    var shared_pid: [o11y.identity.uuid_text_len]u8 = undefined;
+    o11y__process_instance_id(&shared_pid);
+    const res_attrs = try abi.appendSharedProcessInstanceId(arena, .hermetic, raw_res_attrs, &shared_pid);
     const extra_sinks = try abi.buildExtraSinks(arena, opts.extra_log_sinks, opts.extra_log_sinks_len, diag_out);
     const app_regs = try abi.buildAppRegistries(arena, opts.app_registries, opts.app_registries_len, diag_out);
     const hist_buckets = try abi.buildHistogramBuckets(arena, opts.histogram_buckets, opts.histogram_buckets_len, diag_out);
@@ -781,7 +785,7 @@ fn tlsOptions(comptime T: type, tls: c.TestTlsOptions) error{InvalidArgument}!?T
 }
 
 fn millis(ms: u64) Io.Duration {
-    return .fromMilliseconds(@intCast(@min(ms, std.math.maxInt(i64))));
+    return abi.durationFromTimeoutMs(ms);
 }
 
 export fn o11y_test_http_receiver_start(
