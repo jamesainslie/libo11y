@@ -176,7 +176,7 @@ module Libo11y
           next if !subquery.empty? && !subquery.last # inside a call or a column list
 
           keyword = tok.upcase
-          next unless names_table?(operation, keyword, toks, k)
+          next unless names_table?(operation, keyword, toks, k, !subquery.empty?)
 
           j = k + 1
           j = skip_if_exists(toks, j) if keyword == "TABLE"
@@ -356,15 +356,31 @@ module Libo11y
         text.byteslice(0, cut)
       end
 
-      def names_table?(operation, keyword, toks, k)
+      USING_DERIVED_SOURCES = Set.new(%w[SELECT WITH VALUES TABLE]).freeze
+      private_constant :USING_DERIVED_SOURCES
+
+      def names_table?(operation, keyword, toks, k, in_subquery)
         prev = k.positive? ? toks[k - 1].upcase : ""
         case keyword
         when "JOIN", "INTO", "TABLE" then true
         when "FROM" then prev != "DISTINCT" # a IS DISTINCT FROM b compares values
         when "UPDATE" then !UPDATE_CLAUSE.include?(prev)
-        when "USING" then %w[DELETE MERGE].include?(operation) && k + 1 < toks.length && toks[k + 1] != "("
+        when "USING" then using_names_table?(operation, toks, k, in_subquery)
         else false
         end
+      end
+
+      def using_names_table?(operation, toks, k, in_subquery)
+        return false if !%w[DELETE MERGE].include?(operation) || in_subquery
+        return true unless k + 1 < toks.length && toks[k + 1] == "("
+
+        # Distinguish JOIN ... USING (col, ...) from derived sources
+        # such as MERGE/DELETE ... USING (VALUES|SELECT|WITH|TABLE ...).
+        pos = k + 1
+        pos += 1 while pos < toks.length && toks[pos] == "("
+        return true if pos >= toks.length # fail closed on a truncated USING (
+
+        USING_DERIVED_SOURCES.include?(toks[pos].upcase)
       end
 
       def skip_if_exists(toks, j)

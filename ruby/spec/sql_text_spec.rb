@@ -146,4 +146,18 @@ RSpec.describe Libo11y::Internal::SqlText do
       end
     end
   end
+
+  describe ".summarize on MERGE/DELETE USING derived sources" do
+    it "fails closed to empty collection when USING introduces a derived source or truncated paren" do
+      [
+        ["MERGE INTO accounts USING (VALUES (1)) AS src(id) ON accounts.id = src.id WHEN MATCHED THEN UPDATE SET id = src.id", "MERGE"],
+        ["MERGE INTO accounts USING (TABLE staging) AS src ON accounts.id = src.id WHEN MATCHED THEN UPDATE SET id = src.id", "MERGE"],
+        ["DELETE FROM orders USING (VALUES (1)) AS v(id) WHERE orders.id = v.id", "DELETE"],
+        ["DELETE FROM orders USING (SELECT id FROM orders) s WHERE orders.id = s.id", "DELETE"],
+        ["DELETE FROM orders USING (", "DELETE"]
+      ].each do |query, op|
+        expect(described_class.summarize(query, :postgres)).to eq([op, ""]), query
+      end
+    end
+  end
 end

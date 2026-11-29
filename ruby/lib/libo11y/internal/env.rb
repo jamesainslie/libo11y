@@ -90,10 +90,12 @@ module Libo11y
         raw = env_map[var_name]
         return default if raw.nil? || raw.strip.empty?
 
-        first = raw.split(",").first.to_s.strip.downcase
-        raise UnsupportedProtocol, "o11y: unsupported exporter #{first.inspect} in #{var_name}" unless SUPPORTED_EXPORTERS.include?(first)
+        parts = raw.split(",", -1).map { |part| part.strip.downcase }
+        if parts.length != 1 || !SUPPORTED_EXPORTERS.include?(parts.first)
+          raise UnsupportedProtocol, "o11y: unsupported exporter #{raw.strip.inspect} in #{var_name}"
+        end
 
-        first
+        parts.first
       end
 
       def parse_protocol(env_map, signal_var)

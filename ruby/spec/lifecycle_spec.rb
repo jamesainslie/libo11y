@@ -1786,6 +1786,180 @@ RSpec.describe "Telemetry lifecycle" do
       ensure
         sg_handle.shutdown(timeout: 2)
       end
+
+      # 8. Per-reader serialization between force_flush and shutdown, StreamGuard with 64 object
+      #    diagnostics / 6-layer wrapper / entry-wrapper store, float 0.0 export failure, and
+      #    non-Hash advisory option alongside explicit_bucket_boundaries.
+      enter_q = Queue.new
+      release_q = Queue.new
+      serial_reader = Class.new(OpenTelemetry::SDK::Metrics::Export::MetricReader) do
+        attr_reader :saw_closed_in_flush, :max_concurrent
+
+        def initialize(enter_q, release_q)
+          @enter_q = enter_q
+          @release_q = release_q
+          @closed = false
+          @first_flush = true
+          @active = 0
+          @max_concurrent = 0
+          @saw_closed_in_flush = false
+          @lock = Mutex.new
+          super()
+        end
+
+        def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          first = @lock.synchronize do
+            @active += 1
+            @max_concurrent = [@max_concurrent, @active].max
+            was_first = @first_flush
+            @first_flush = false
+            was_first
+          end
+          if first
+            @enter_q << :entered
+            @release_q.pop
+          end
+          @lock.synchronize { @saw_closed_in_flush ||= @closed }
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        ensure
+          @lock.synchronize { @active -= 1 }
+        end
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @lock.synchronize { @closed = true }
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new(enter_q, release_q)
+      ser_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: serial_reader
+      )
+      flush_thread = Thread.new { ser_handle.force_flush(timeout: 5) }
+      expect(enter_q.pop).to eq(:entered)
+      shut_thread = Thread.new { ser_handle.shutdown(timeout: 5) }
+      sleep(0.05)
+      expect(shut_thread.alive?).to be(true)
+      release_q << :go
+      expect(flush_thread.value).to be(true)
+      expect(shut_thread.value.ok?).to be(true)
+      expect(serial_reader.saw_closed_in_flush).to be(false)
+      expect(serial_reader.max_concurrent).to eq(1)
+
+      # StreamGuard: 64 object diagnostics ahead of [MetricStore], 6-layer wrapper, and entry-wrapper store.
+      obj_diag_store = Class.new do
+        def initialize
+          @attempts = []
+          @diagnostics = Array.new(64) { Object.new }
+          @holder = [OpenTelemetry::SDK::Metrics::State::MetricStore.new]
+          @failed = false
+        end
+
+        def add_metric_stream(stream)
+          @attempts << stream
+          if !@failed && stream.name == "hits4"
+            @failed = true
+            raise "obj diag boom"
+          end
+          @holder.first.add_metric_stream(stream)
+        end
+
+        def collect = @holder.first.collect
+      end.new
+      wrap_cls = Struct.new(:inner)
+      deep_inner = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+      deep_wrapped = 6.times.reduce(deep_inner) { |acc, _| wrap_cls.new(acc) }
+      deep_store = Class.new do
+        def initialize(wrapped)
+          @wrapped = wrapped
+          @failed = false
+        end
+
+        def unwrap
+          cur = @wrapped
+          cur = cur.inner while cur.respond_to?(:inner)
+          cur
+        end
+
+        def add_metric_stream(stream)
+          unwrap.add_metric_stream(stream)
+          return if @failed || stream.name != "hits4"
+
+          @failed = true
+          raise "deep boom"
+        end
+
+        def collect = unwrap.collect
+      end.new(deep_wrapped)
+      entry_cls = Struct.new(:stream)
+      entry_store = Class.new do
+        attr_reader :entries
+
+        def initialize(entry_cls)
+          @entry_cls = entry_cls
+          @entries = []
+          @failed = false
+        end
+
+        def add_metric_stream(stream)
+          @entries << @entry_cls.new(stream)
+          return if @failed || stream.name != "hits4"
+
+          @failed = true
+          raise "entry boom"
+        end
+
+        def collect
+          now = OpenTelemetry::Common::Utilities.time_in_nanoseconds
+          @entries.flat_map { |e| e.stream.collect(now, now) }
+        end
+      end.new(entry_cls)
+      sg2 = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false
+      )
+      begin
+        m4 = sg2.meter("sg2")
+        expect { m4.create_histogram("h_bad_adv", explicit_bucket_boundaries: [1, 2], advisory: "bad") }.not_to raise_error
+        hits4 = m4.create_counter("hits4")
+        [obj_diag_store, deep_store, entry_store].each do |st|
+          rdr = Class.new do
+            attr_reader :metric_store
+
+            def initialize(store) = @metric_store = store
+            def collect = @metric_store.collect
+            def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+            def shutdown(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          end.new(st)
+          expect { sg2.meter_provider.add_metric_reader(rdr) }.to raise_error(RuntimeError)
+          expect { sg2.meter_provider.add_metric_reader(rdr) }.not_to raise_error
+        end
+        hits4.add(7)
+        expect(obj_diag_store.collect.select { |m| m.name == "hits4" }.map { |m| m.data_points.first.value }).to eq([7])
+        expect(deep_inner.instance_variable_get(:@metric_streams).count { |s| s.name == "hits4" }).to eq(1)
+        expect(entry_store.entries.count { |e| e.stream.name == "hits4" }).to eq(1)
+      ensure
+        sg2.shutdown(timeout: 2)
+      end
+
+      # Float 0.0 and non-Integer export returns count as failures across ObservedExporter and ObservedPeriodicReader.
+      zero_float_exp = Class.new do
+        def export(_items, timeout: nil) = 0.0 # rubocop:disable Lint/UnusedMethodArgument
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Metrics::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+        def shutdown(timeout: nil) = OpenTelemetry::SDK::Metrics::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+      end.new
+      zf_reader = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(
+        exporter: zero_float_exp, export_interval_millis: 60_000
+      )
+      zf_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: zf_reader
+      )
+      begin
+        zf_handle.meter("zf").create_counter("c").add(1)
+        expect(zf_handle.force_flush(timeout: 2)).to be(false)
+      ensure
+        zf_handle.shutdown(timeout: 2)
+      end
     end
 
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do

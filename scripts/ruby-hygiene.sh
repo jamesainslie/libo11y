@@ -56,7 +56,7 @@ def ast_findings(tree, found = [])
     line = tree[3][2][0]
     if CALLS.include?(name)
       found << [line, name]
-    elsif name == "p" && kernel?(tree[1])
+    elsif name == "p" && (kernel?(tree[1]) || self_receiver?(tree[1]))
       found << [line, "p"]
     elsif BREAKPOINTS.include?(name) && binding_call?(tree[1])
       found << [line, "binding.#{name}"]
@@ -70,13 +70,27 @@ def ident_node?(node)
   node.is_a?(Array) && node[0] == :@ident
 end
 
+def unwrap_paren(node)
+  while node.is_a?(Array) && node[0] == :paren && node[1].is_a?(Array) && !node[1].empty?
+    node = node[1].last
+  end
+  node
+end
+
 # Whether a receiver node is the constant Kernel or ::Kernel.
 def kernel?(node)
+  node = unwrap_paren(node)
   node.is_a?(Array) && %i[var_ref top_const_ref].include?(node[0]) && node[1].is_a?(Array) && node[1][0] == :@const && node[1][1] == "Kernel"
+end
+
+def self_receiver?(node)
+  node = unwrap_paren(node)
+  node.is_a?(Array) && node[0] == :var_ref && node[1].is_a?(Array) && node[1][0] == :@kw && node[1][1] == "self"
 end
 
 # Whether a receiver node is a call to binding (bare, with parens, or on Kernel).
 def binding_call?(node)
+  node = unwrap_paren(node)
   return false unless node.is_a?(Array)
 
   case node[0]
@@ -85,7 +99,7 @@ def binding_call?(node)
   when :method_add_arg
     binding_call?(node[1])
   when :call
-    ident_node?(node[3]) && node[3][1] == "binding" && kernel?(node[1])
+    ident_node?(node[3]) && node[3][1] == "binding" && (kernel?(node[1]) || self_receiver?(node[1]))
   else
     false
   end

@@ -240,5 +240,14 @@ RSpec.describe "Application registries at setup" do
     it "reports a syntax error of the first document before everything else" do
       expect(kind("schema: \"a \\/ b\"\nsurprise: 1\n---\nb: 1\n")).to eq("syntax")
     end
+
+    it "decodes deeply nested YAML << merge chains iteratively without overflowing the stack" do
+      depth = 2_500
+      text = "schema: libo11y.app-registry/v1\nnamespace: acme\nattributes:\n  acme.a: " \
+             "#{"{<<: " * depth}{type: string, sensitivity: internal, cardinality: unbounded}#{"}" * depth}\n"
+      reg = Libo11y::Spec::AppRegistry.parse(text)
+      expect(reg.attributes.fetch("acme.a").type).to eq("string")
+      expect(reg.attributes.fetch("acme.a").sensitivity).to eq("internal")
+    end
   end
 end

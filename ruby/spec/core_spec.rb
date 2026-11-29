@@ -121,14 +121,42 @@ RSpec.describe "Libo11y core" do
       expect(span_exp.finished_spans).to be_empty
     end
 
-    it "rejects unsupported exporters like prometheus" do
+    it "rejects unsupported exporters like prometheus and comma-separated exporter lists" do
+      ["prometheus", "otlp,prometheus", "otlp,console", "none,otlp", "otlp,"].each do |val|
+        expect do
+          Libo11y.init(
+            service_name: "checkout",
+            environment: "production",
+            env: { "OTEL_METRICS_EXPORTER" => val }
+          )
+        end.to raise_error(Libo11y::UnsupportedProtocol), val
+      end
+    end
+
+    it "treats non-String identity resource attributes as missing, matching Go" do
       expect do
         Libo11y.init(
-          service_name: "checkout",
-          environment: "production",
-          env: { "OTEL_METRICS_EXPORTER" => "prometheus" }
+          environment: "test",
+          env: Libo11y::HERMETIC,
+          resource_attributes: { "service.name" => 42 }
         )
-      end.to raise_error(Libo11y::UnsupportedProtocol)
+      end.to raise_error(Libo11y::NoServiceName)
+
+      tel = Libo11y.init(
+        service_name: "checkout",
+        environment: "test",
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "service.version" => 42, "service.instance.id" => 99 }
+      )
+      begin
+        expect(tel.resource.attributes["service.version"]).to eq("0.0.0-unknown")
+        expect(tel.resource.attributes["service.instance.id"]).to be_a(String)
+        expect(tel.resource.attributes["service.instance.id"]).not_to be_empty
+      ensure
+        tel.shutdown(timeout: 2)
+      end
     end
   end
 

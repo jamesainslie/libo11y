@@ -78,7 +78,7 @@ module Libo11y
           if result.is_a?(Integer) && result == TIMEOUT
             # Named as a timeout, so that error.type tells it from a rejection.
             @failures.record(Timeout::Error.new("the #{@signal} export timed out"))
-          elsif result != SUCCESS
+          elsif !result.is_a?(Integer) || result != SUCCESS
             @failures.record(ExporterError.new("the #{@signal} export failed"))
           end
           result
@@ -683,9 +683,9 @@ module Libo11y
       # streams succeeded so retries never register duplicates and rejected
       # streams can be pruned from instruments.
       class StreamGuard
-        MAX_SCAN_DEPTH = 4
-        MAX_SCAN_NODES = 64
-        MAX_SCAN_ENQUEUE = 256
+        MAX_SCAN_DEPTH = 16
+        MAX_SCAN_NODES = 512
+        MAX_SCAN_ENQUEUE = 512
         MAX_COLLECTION_SCAN = 4_096
         private_constant :MAX_SCAN_DEPTH, :MAX_SCAN_NODES, :MAX_SCAN_ENQUEUE, :MAX_COLLECTION_SCAN
 
@@ -741,11 +741,14 @@ module Libo11y
         # Detects whether store (an SDK MetricStore, a subclass, or a duck-typed
         # delegator) already retained the freshly constructed stream before
         # raising. Direct MetricStore instances check only @metric_streams.
-        # Duck-typed wrappers run a bounded BFS: if any wrapped SDK MetricStore
-        # is reachable, those stores are authoritative (so audit arrays like
-        # @attempts cannot cause false positives). Pure custom stores without a
-        # backing MetricStore fall back to checking collection entries (Array,
-        # Hash keys/values, Set) while ignoring scalar diagnostic ivars.
+        # Duck-typed wrappers run a bounded BFS (depth 16, 512 nodes, 4096
+        # entries per collection): direct MetricStore members inside containers
+        # are checked immediately before recursing into collection elements,
+        # and if any reachable SDK MetricStore is found those stores are
+        # authoritative over wrapper audit arrays (such as @attempts). Pure
+        # custom stores without a backing MetricStore fall back to checking
+        # collection entries (Array, Set, Hash, including 1-level Struct or
+        # entry-wrapper objects) while ignoring scalar diagnostic ivars.
         def stream_accepted?(store, stream)
           return metric_store_has_stream?(store, stream) if store.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
 
@@ -778,7 +781,7 @@ module Libo11y
             break if state[:visited] >= MAX_SCAN_NODES
             next if depth >= MAX_SCAN_DEPTH
 
-            enqueue_children(state, node, depth + 1, stream)
+            return true if enqueue_children?(state, node, depth + 1, stream)
           end
           !state[:found_metric_store] && state[:found_in_collection]
         end
@@ -796,61 +799,111 @@ module Libo11y
           node.nil? || node.equal?(true) || node.equal?(false) || node.is_a?(Numeric) || node.is_a?(Symbol) || node.is_a?(String)
         end
 
-        def push_candidate?(state, node, next_depth)
+        def check_candidate_store?(state, node, stream)
+          return false unless node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
+          return false if state[:seen].key?(node)
+
+          state[:found_metric_store] = true
+          return true if metric_store_has_stream?(node, stream)
+
+          state[:seen][node] = true
+          false
+        end
+
+        def push_candidate?(state, node, next_depth, front: false)
           return true if scalar_leaf?(node) || node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStream)
+          return true if state[:seen].key?(node)
           return false if state[:enqueue_budget] <= 0
 
           state[:enqueue_budget] -= 1
-          state[:queue] << [node, next_depth]
+          if front
+            state[:queue].unshift([node, next_depth])
+          else
+            state[:queue] << [node, next_depth]
+          end
           true
         end
 
-        def enqueue_children(state, node, next_depth, stream)
+        def enqueue_children?(state, node, next_depth, stream)
           case node
-          when Array then scan_array(state, node, next_depth, stream)
-          when Set then scan_set(state, node, next_depth, stream)
-          when Hash then scan_hash(state, node, next_depth, stream)
+          when Array then scan_array?(state, node, next_depth, stream)
+          when Set then scan_set?(state, node, next_depth, stream)
+          when Hash then scan_hash?(state, node, next_depth, stream)
           when Struct
-            node.each { |val| break unless push_candidate?(state, val, next_depth) }
-          else
-            node.instance_variables.each do |ivar|
-              break unless push_candidate?(state, node.instance_variable_get(ivar), next_depth)
+            node.each do |val|
+              return true if check_candidate_store?(state, val, stream)
+              break unless push_candidate?(state, val, next_depth, front: true)
             end
+            false
+          else
+            # Check ivars in reverse when unshifting to preserve order and
+            # prioritize direct wrapper ivars/containers ahead of deep element lists.
+            ivars = node.instance_variables
+            ivars.each do |ivar|
+              val = node.instance_variable_get(ivar)
+              return true if check_candidate_store?(state, val, stream)
+            end
+            ivars.reverse_each do |ivar|
+              val = node.instance_variable_get(ivar)
+              break unless push_candidate?(state, val, next_depth, front: true)
+            end
+            false
           end
         end
 
-        def scan_array(state, list, next_depth, stream)
-          scanned = 0
-          list.reverse_each do |el|
-            state[:found_in_collection] = true if el.equal?(stream)
-            break unless push_candidate?(state, el, next_depth)
+        def entry_holds_stream?(elem, stream)
+          return true if elem.equal?(stream)
+          return false if scalar_leaf?(elem) || elem.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStream)
+          return false if elem.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore) || elem.is_a?(Array) || elem.is_a?(Hash) || elem.is_a?(Set)
 
+          if elem.is_a?(Struct)
+            elem.any? { |val| val.equal?(stream) }
+          else
+            elem.instance_variables.any? { |ivar| elem.instance_variable_get(ivar).equal?(stream) }
+          end
+        end
+
+        def scan_array?(state, list, next_depth, stream)
+          scanned = 0
+          list.reverse_each do |elem|
+            return true if check_candidate_store?(state, elem, stream)
+
+            state[:found_in_collection] = true if !state[:found_metric_store] && !state[:found_in_collection] && entry_holds_stream?(elem, stream)
+            push_candidate?(state, elem, next_depth)
             scanned += 1
             break if scanned >= MAX_COLLECTION_SCAN
           end
+          false
         end
 
-        def scan_set(state, set, next_depth, stream)
+        def scan_set?(state, set, next_depth, stream)
           scanned = 0
-          set.each do |el|
-            state[:found_in_collection] = true if el.equal?(stream)
-            break unless push_candidate?(state, el, next_depth)
+          set.each do |elem|
+            return true if check_candidate_store?(state, elem, stream)
 
+            state[:found_in_collection] = true if !state[:found_metric_store] && !state[:found_in_collection] && entry_holds_stream?(elem, stream)
+            push_candidate?(state, elem, next_depth)
             scanned += 1
             break if scanned >= MAX_COLLECTION_SCAN
           end
+          false
         end
 
-        def scan_hash(state, hash, next_depth, stream)
+        def scan_hash?(state, hash, next_depth, stream)
           scanned = 0
           hash.each do |k, v|
-            state[:found_in_collection] = true if k.equal?(stream) || v.equal?(stream)
-            break unless push_candidate?(state, k, next_depth)
-            break unless push_candidate?(state, v, next_depth)
+            return true if check_candidate_store?(state, k, stream) || check_candidate_store?(state, v, stream)
 
+            if !state[:found_metric_store] && !state[:found_in_collection] &&
+               (entry_holds_stream?(k, stream) || entry_holds_stream?(v, stream))
+              state[:found_in_collection] = true
+            end
+            push_candidate?(state, k, next_depth)
+            push_candidate?(state, v, next_depth)
             scanned += 1
             break if scanned >= MAX_COLLECTION_SCAN
           end
+          false
         end
       end
 
@@ -940,9 +993,12 @@ module Libo11y
                      else
                        super
                      end
-            return status unless status == OpenTelemetry::SDK::Metrics::Export::SUCCESS
+            return status unless status.is_a?(Integer) && status == OpenTelemetry::SDK::Metrics::Export::SUCCESS
 
-            slot.find { |code| code.is_a?(Integer) && code != OpenTelemetry::SDK::Metrics::Export::SUCCESS } || status
+            failed = slot.find { |code| !code.nil? && !(code.is_a?(Integer) && code == OpenTelemetry::SDK::Metrics::Export::SUCCESS) }
+            return status if failed.nil?
+
+            failed.is_a?(Integer) ? failed : OpenTelemetry::SDK::Metrics::Export::FAILURE
           ensure
             Thread.current[FLUSH_RESULT_KEY] = prev
           end
@@ -1009,9 +1065,9 @@ module Libo11y
         def record_observed_export_result(result)
           failures = @libo11y_export_failures
           return if failures.nil? || raw_exporter.is_a?(ObservedExporter)
-          return unless result.is_a?(Integer) && !result.zero?
+          return if result.nil? || (result.is_a?(Integer) && result == OpenTelemetry::SDK::Metrics::Export::SUCCESS)
 
-          error = if result == OpenTelemetry::SDK::Metrics::Export::TIMEOUT
+          error = if result.is_a?(Integer) && result == OpenTelemetry::SDK::Metrics::Export::TIMEOUT
                     Timeout::Error.new("the metrics export timed out")
                   else
                     ExporterError.new("the metrics export failed")
@@ -1274,11 +1330,13 @@ module Libo11y
           @internal_instruments = []
           @readers = {}.compare_by_identity
           @partial_readers = {}.compare_by_identity
+          @reader_gates = {}.compare_by_identity
           @closed = false
         end
 
+        ReaderGate = Struct.new(:mutex, :stopped)
         EMPTY_SCOPE_ATTRIBUTES = {}.freeze
-        private_constant :EMPTY_SCOPE_ATTRIBUTES
+        private_constant :ReaderGate, :EMPTY_SCOPE_ATTRIBUTES
 
         def meter(name, version: nil, attributes: nil)
           safe_name = Bridges.snapshot_utf8(name)
@@ -1457,12 +1515,20 @@ module Libo11y
           return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
           return OpenTelemetry::SDK::Metrics::Export::SUCCESS if readers.empty?
 
-          run_readers_concurrently(readers, timeout) { |reader, rem| invoke_reader_step(reader, :shutdown, rem) }
+          deadline = timeout ? monotonic + timeout : nil
+          run_readers_concurrently(readers, timeout, deadline: deadline) do |reader, _|
+            gate = reader_gate(reader)
+            gate.mutex.synchronize do
+              gate.stopped = true
+              invoke_reader_step(reader, :shutdown, step_timeout(deadline, timeout))
+            end
+          end
         end
 
         # Flushes and shuts down every registered reader concurrently under one
-        # shared deadline so a reader blocked in force_flush or shutdown never
-        # keeps healthy readers running.
+        # shared deadline while serializing operations on each individual reader
+        # so an in-flight flush finishes before its reader closes and one
+        # blocked reader never keeps other healthy readers running.
         #
         # @api private
         def flush_and_shutdown(timeout: nil)
@@ -1472,9 +1538,13 @@ module Libo11y
 
           deadline = timeout ? monotonic + timeout : nil
           run_readers_concurrently(readers, timeout, deadline: deadline) do |reader, _|
-            flush_status = invoke_reader_step(reader, :force_flush, step_timeout(deadline, timeout))
-            shutdown_status = invoke_reader_step(reader, :shutdown, step_timeout(deadline, timeout))
-            [flush_status, shutdown_status].grep(Integer).max || OpenTelemetry::SDK::Metrics::Export::SUCCESS
+            gate = reader_gate(reader)
+            gate.mutex.synchronize do
+              flush_status = invoke_reader_step(reader, :force_flush, step_timeout(deadline, timeout))
+              gate.stopped = true
+              shutdown_status = invoke_reader_step(reader, :shutdown, step_timeout(deadline, timeout))
+              [flush_status, shutdown_status].grep(Integer).max || OpenTelemetry::SDK::Metrics::Export::SUCCESS
+            end
           end
         end
 
@@ -1482,10 +1552,22 @@ module Libo11y
           readers = snapshot_active_readers
           return OpenTelemetry::SDK::Metrics::Export::SUCCESS if readers.empty?
 
-          run_readers_concurrently(readers, timeout) { |reader, rem| invoke_reader_step(reader, :force_flush, rem) }
+          deadline = timeout ? monotonic + timeout : nil
+          run_readers_concurrently(readers, timeout, deadline: deadline) do |reader, _|
+            gate = reader_gate(reader)
+            gate.mutex.synchronize do
+              next OpenTelemetry::SDK::Metrics::Export::SUCCESS if gate.stopped
+
+              invoke_reader_step(reader, :force_flush, step_timeout(deadline, timeout))
+            end
+          end
         end
 
         private
+
+        def reader_gate(reader)
+          @mutex.synchronize { @reader_gates[reader] ||= ReaderGate.new(Mutex.new, false) }
+        end
 
         def monotonic
           Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -1670,7 +1752,8 @@ module Libo11y
           end
 
           bounds = Bridges.normalize_histogram_boundaries(raw_bounds, source: source)
-          options.merge(advisory: (options[:advisory] || {}).merge(explicit_bucket_boundaries: bounds))
+          base_advisory = options[:advisory].is_a?(Hash) ? options[:advisory] : {}
+          options.merge(advisory: base_advisory.merge(explicit_bucket_boundaries: bounds))
         rescue ArgumentError => e
           OpenTelemetry.handle_error(message: "libo11y: ignoring invalid #{e.message.delete_prefix("libo11y: ")}")
           advisory = options[:advisory].is_a?(Hash) ? options[:advisory].except(:explicit_bucket_boundaries) : nil
@@ -2155,15 +2238,6 @@ module Libo11y
           READER_OWNERS_MUTEX.synchronize do
             READER_OWNERS.delete(raw) if READER_OWNERS[raw].equal?(owner)
             release_upstream_reader(raw, sdk_provider)
-          end
-        end
-
-        def part_owned_by_other?(part, owner, signal: nil)
-          return true if signal == :metrics && reader_owned?(part)
-
-          PART_OWNERS_MUTEX.synchronize do
-            existing = PART_OWNERS[part]
-            !existing.nil? && !existing.equal?(owner)
           end
         end
 

@@ -140,30 +140,14 @@ module Libo11y
         attrs["service.name"] = env_name if env_name
 
         attrs.merge!((options.resource_attributes || {}).transform_keys { |k| SensitivityPolicy.normalize_key(k) })
-        {
-          "service.name" => options.service_name,
-          "service.namespace" => options.service_namespace,
-          "deployment.environment.name" => options.environment,
-          "service.version" => options.version,
-          "service.instance.id" => options.service_instance_id
-        }.each do |key, option|
-          text = option.to_s.strip
-          attrs[key] = text unless text.empty?
-        end
-        # A blank version, from the environment or resource_attributes, is
-        # no version, so the build info still gives one.
-        attrs["service.version"] = build_version(build_info) if attrs["service.version"].to_s.strip.empty?
-
+        apply_named_options(attrs, options, build_info)
         enforce_identity(attrs, options, recorder)
 
-        version_fallback = attrs["service.version"].to_s.strip.empty?
-        attrs["service.version"] = UNKNOWN_VERSION if version_fallback
-        if attrs["service.instance.id"].to_s.strip.empty?
-          attrs["service.instance.id"] = Identity.derive_instance_id(
-            pod_uid: attrs["k8s.pod.uid"].to_s, pod_name: attrs["k8s.pod.name"].to_s, namespace: attrs["k8s.namespace.name"].to_s
-          ) || Identity.random_instance_id
-        end
-        attrs.delete("deployment.environment.name") if attrs["deployment.environment.name"].to_s.strip.empty?
+        version_text = string_attr(attrs, "service.version")
+        version_fallback = version_text.empty?
+        attrs["service.version"] = version_fallback ? UNKNOWN_VERSION : version_text
+        ensure_instance_id(attrs)
+        attrs.delete("deployment.environment.name") if string_attr(attrs, "deployment.environment.name").empty?
 
         service_name = attrs["service.name"]
         environment = attrs["deployment.environment.name"].to_s
@@ -227,11 +211,45 @@ module Libo11y
         nil
       end
 
+      # Returns the trimmed String value of attrs[key], or "" when missing or not
+      # a String, matching Go's resourceString.
+      def string_attr(attrs, key)
+        val = attrs[key]
+        val.is_a?(String) ? val.strip : ""
+      end
+
+      def apply_named_options(attrs, options, build_info)
+        {
+          "service.name" => options.service_name,
+          "service.namespace" => options.service_namespace,
+          "deployment.environment.name" => options.environment,
+          "service.version" => options.version,
+          "service.instance.id" => options.service_instance_id
+        }.each do |key, option|
+          text = option.to_s.strip
+          attrs[key] = text unless text.empty?
+        end
+        return unless string_attr(attrs, "service.version").empty?
+
+        bv = build_version(build_info)
+        attrs["service.version"] = bv if bv
+      end
+
+      def ensure_instance_id(attrs)
+        return unless string_attr(attrs, "service.instance.id").empty?
+
+        attrs["service.instance.id"] = Identity.derive_instance_id(
+          pod_uid: string_attr(attrs, "k8s.pod.uid"),
+          pod_name: string_attr(attrs, "k8s.pod.name"),
+          namespace: string_attr(attrs, "k8s.namespace.name")
+        ) || Identity.random_instance_id
+      end
+
       # Applies the tier-0 identity contract. Under strict identity a
       # violation raises. Otherwise each one is counted on
       # o11y.schema.violations.
       def enforce_identity(attrs, options, recorder)
-        name = attrs["service.name"].to_s.strip
+        name = string_attr(attrs, "service.name")
         if name.empty? || name == "unknown_service" || name.start_with?("unknown_service:")
           raise NoServiceName if options.strict_identity
 
@@ -241,7 +259,7 @@ module Libo11y
           attrs["service.name"] = name
         end
 
-        environment = attrs["deployment.environment.name"].to_s.strip
+        environment = string_attr(attrs, "deployment.environment.name")
         allowed = Spec::ENVIRONMENT_VALUES.to_a.map(&:to_s) | Array(options.extra_environments).map(&:to_s)
         if environment.empty?
           raise NoEnvironment if options.strict_identity

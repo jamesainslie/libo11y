@@ -116,22 +116,39 @@ module Libo11y
 
         private
 
-        def decode_node(raw, &block)
-          count
-          return block.call(raw) unless raw.is_a?(YamlV3::AliasNode)
+        def decode_node(raw)
+          node, entered = enter_aliases(raw)
+          yield node
+        ensure
+          unwind_aliases(entered) if entered
+        end
 
-          aid = raw.object_id
-          raise YamlV3::SyntaxError, "anchor '#{raw.anchor}' value contains itself" if @expanding[aid]
+        def unwind_aliases(entered)
+          return if entered.empty?
 
-          target = @aliases.fetch(raw)
-          @expanding[aid] = true
-          @alias_depth += 1
-          begin
-            decode_node(target, &block)
-          ensure
-            @alias_depth -= 1
-            @expanding.delete(aid)
+          @alias_depth -= entered.length
+          entered.each { |aid| @expanding.delete(aid) }
+        end
+
+        def enter_aliases(raw)
+          entered = []
+          node = raw
+          loop do
+            count
+            break unless node.is_a?(YamlV3::AliasNode)
+
+            aid = node.object_id
+            raise YamlV3::SyntaxError, "anchor '#{node.anchor}' value contains itself" if @expanding[aid]
+
+            node = @aliases.fetch(node)
+            @expanding[aid] = true
+            @alias_depth += 1
+            entered << aid
           end
+          [node, entered]
+        rescue StandardError
+          unwind_aliases(entered)
+          raise
         end
 
         def resolve(node)
@@ -196,68 +213,85 @@ module Libo11y
           end
         end
 
-        def decode_mapping(raw, merged = nil, &on_key)
-          decode_node(raw) do |node|
-            return if null_or_wrong_scalar?(node)
-
-            unless node.is_a?(YamlV3::MappingNode)
-              @wrong_type = true
-              return
-            end
-            return if duplicates?(node)
-
-            merge_node = nil
-            has_merge = false
-            node.pairs.each do |k, v|
-              if YamlV3.merge_key?(k)
-                merge_node = v
-                has_merge = true
+        def decode_mapping(raw, &)
+          stack = [[:enter_map, raw, nil, false]]
+          active_aliases = []
+          begin
+            while (frame = stack.pop)
+              if frame[0] == :exit_aliases
+                unwind_aliases(active_aliases.pop)
                 next
               end
-              name = decode_string(k)
-              next if name.nil?
-
-              if merged
-                next if merged[name]
-
-                merged[name] = true
-              end
-              on_key.call(name, v)
+              process_mapping_frame(frame, stack, active_aliases, &)
             end
-            merge_into(node, merge_node, merged, &on_key) if has_merge && !merge_node.nil?
+          ensure
+            unwind_aliases(active_aliases.pop) until active_aliases.empty?
           end
         end
 
-        def merge_into(parent, source, merged, &on_key)
-          keys = merged || {}
-          if merged.nil?
-            parent.pairs.each do |pair|
-              ks = decode_node(pair[0]) do |n|
-                next nil unless n.is_a?(YamlV3::ScalarNode)
+        def process_mapping_frame(frame, stack, active_aliases, &)
+          _, raw, merged, verify_merge = frame
+          raise YamlV3::SyntaxError, "map merge requires map or sequence of maps as the value" if verify_merge && !merge_map?(raw)
 
-                v = resolve(n)
-                !v.is_null && v.is_string ? v.text : nil
-              end
-              keys[ks] = true unless ks.nil?
+          node, entered = enter_aliases(raw)
+          unless entered.empty?
+            active_aliases << entered
+            stack << [:exit_aliases]
+          end
+          return if null_or_wrong_scalar?(node)
+          return (@wrong_type = true) unless node.is_a?(YamlV3::MappingNode)
+          return if duplicates?(node)
+
+          merge_node, has_merge = emit_mapping_pairs(node, merged, &)
+          enqueue_merge(stack, node, merge_node, merged) if has_merge && !merge_node.nil?
+        end
+
+        def emit_mapping_pairs(node, merged)
+          merge_node = nil
+          has_merge = false
+          node.pairs.each do |k, v|
+            if YamlV3.merge_key?(k)
+              merge_node = v
+              has_merge = true
+              next
             end
-          end
+            name = decode_string(k)
+            next if name.nil? || merged&.[](name)
 
-          is_map = lambda do |n|
-            target = n.is_a?(YamlV3::AliasNode) ? @aliases[n] : n
-            target.is_a?(YamlV3::MappingNode)
+            merged[name] = true if merged
+            yield name, v
           end
+          [merge_node, has_merge]
+        end
 
+        def merge_map?(node)
+          target = node.is_a?(YamlV3::AliasNode) ? @aliases[node] : node
+          target.is_a?(YamlV3::MappingNode)
+        end
+
+        def enqueue_merge(stack, parent, source, merged)
+          keys = merged || collect_merge_keys(parent)
           if source.is_a?(YamlV3::SequenceNode)
-            source.items.each do |item|
-              raise YamlV3::SyntaxError, "map merge requires map or sequence of maps as the value" unless is_map.call(item)
-
-              decode_mapping(item, keys, &on_key)
-            end
+            source.items.reverse_each { |item| stack << [:enter_map, item, keys, true] }
             return
           end
-          raise YamlV3::SyntaxError, "map merge requires map or sequence of maps as the value" unless is_map.call(source)
+          raise YamlV3::SyntaxError, "map merge requires map or sequence of maps as the value" unless merge_map?(source)
 
-          decode_mapping(source, keys, &on_key)
+          stack << [:enter_map, source, keys, false]
+        end
+
+        def collect_merge_keys(parent)
+          keys = {}
+          parent.pairs.each do |pair|
+            ks = decode_node(pair[0]) do |n|
+              next nil unless n.is_a?(YamlV3::ScalarNode)
+
+              v = resolve(n)
+              !v.is_null && v.is_string ? v.text : nil
+            end
+            keys[ks] = true unless ks.nil?
+          end
+          keys
         end
 
         def decode_struct(raw, fields, &on_field)
