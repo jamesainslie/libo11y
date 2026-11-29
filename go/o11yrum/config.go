@@ -16,7 +16,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/rumspec"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/rumspec"
 )
 
 // Config is the gateway configuration, read from one YAML file. Zero

@@ -10,7 +10,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/aggregate"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/aggregate"
 )
 
 // Reasons an app metric data point is dropped.

@@ -22,8 +22,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/sync/singleflight"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/sourcemap"
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/stacktrace"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/sourcemap"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/stacktrace"
 )
 
 // SymbolicationConfig bounds the source map cache and the work done per

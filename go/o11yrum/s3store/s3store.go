@@ -20,7 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 // Config locates the bucket. Only Bucket is required.

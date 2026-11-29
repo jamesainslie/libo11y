@@ -15,8 +15,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/aggregate"
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/rumspec"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/aggregate"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/rumspec"
 )
 
 // updateVectors rewrites the committed vectors instead of checking them:

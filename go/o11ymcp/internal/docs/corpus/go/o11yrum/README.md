@@ -16,13 +16,13 @@ are in [`CHANGELOG.md`](CHANGELOG.md).
 Install the command:
 
 ```sh
-go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.4.0
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.5.0
 ```
 
 Or run the container image, built for `linux/amd64` and `linux/arm64`:
 
 ```sh
-docker pull ghcr.io/jamesainslie/o11yrum-gateway:0.4.0
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.5.0
 ```
 
 Each release tags the image `X.Y.Z`. A release without a `-prerelease`
@@ -32,12 +32,12 @@ digest. Every
 image carries build provenance, which you can check before you mirror it:
 
 ```sh
-gh attestation verify oci://ghcr.io/jamesainslie/o11yrum-gateway:0.4.0 --repo jamesainslie/libo11y
+gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:0.5.0 --repo libo11y/libo11y
 ```
 
 Use the module as a library with `go get
-github.com/jamesainslie/libo11y/go/o11yrum@v0.4.0`. It requires
-`github.com/jamesainslie/libo11y/go` v0.4.0 or later.
+github.com/libo11y/libo11y/go/o11yrum@v0.5.0`. It requires
+`github.com/libo11y/libo11y/go` v0.5.0 or later.
 
 ## Running the gateway
 
@@ -547,7 +547,7 @@ spec:
     seccompProfile: {type: RuntimeDefault}
   containers:
     - name: o11yrum-gateway
-      image: ghcr.io/jamesainslie/o11yrum-gateway@sha256:<digest>
+      image: ghcr.io/libo11y/o11yrum-gateway@sha256:<digest>
       ports:
         - {name: http, containerPort: 8080}
       env:

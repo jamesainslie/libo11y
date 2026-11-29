@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 // sweepFixture builds a handler over store with the given replay block

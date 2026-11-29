@@ -9,7 +9,7 @@ Each language and product versions independently using path-prefixed semver tags
 |---|---|---|---|
 | `spec` | `spec/v1.3.0` | `1.3.0` | released |
 | `go` | `go/v0.5.0` | `1.3.0` | released |
-| `go/o11yrum` | `go/o11yrum/v0.3.0` | `1.3.0` | released |
+| `go/o11yrum` | `go/o11yrum/v0.5.0` | `1.3.0` | released |
 | `ts` | `ts/v0.4.0` | `1.3.0` | released |
 | `rust` | `rust/v0.1.0` | `1.2.0` | released |
 | `python` | `python/v0.1.0` | `1.2.0` | released |

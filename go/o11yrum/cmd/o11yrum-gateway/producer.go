@@ -12,7 +12,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 // producerName is the gateway's entry in OTEL_METRICS_PRODUCERS.

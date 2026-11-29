@@ -202,13 +202,13 @@ jobs:
         env:
           DIR: ${{ steps.tag.outputs.dir }}
         run: |
-          required="$(cd "$DIR" && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/jamesainslie/libo11y/go") | .Version')"
+          required="$(cd "$DIR" && go mod edit -json | jq -r '.Require[] | select(.Path == "github.com/libo11y/libo11y/go") | .Version')"
           git fetch --force --tags origin
           if [[ -z "$required" ]] || ! git rev-parse --verify --quiet "refs/tags/go/$required^{commit}" >/dev/null; then
             echo "::error::$DIR/go.mod requires the parent at ${required:-nothing}, which has no go/ release tag"
             exit 1
           fi
-          echo "$DIR requires github.com/jamesainslie/libo11y/go $required, released as go/$required"
+          echo "$DIR requires github.com/libo11y/libo11y/go $required, released as go/$required"
       - name: Require O11YRUM_RELEASE_VERSION at the tag's version
         if: steps.tag.outputs.dir == 'go/o11yrum'
         env:

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 const (

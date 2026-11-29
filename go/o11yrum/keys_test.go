@@ -3,7 +3,7 @@ package o11yrum
 import (
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/rumspec"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/rumspec"
 )
 
 func TestKeysAreDefinedBySpec(t *testing.T) {

@@ -10,8 +10,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/aggregate"
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/rumspec"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/aggregate"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/rumspec"
 )
 
 // MetricDefinition is an operator-defined metric: a counter or histogram

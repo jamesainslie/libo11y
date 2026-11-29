@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `github.com/jamesainslie/libo11y/go/o11yrum` and the
+All notable changes to `github.com/libo11y/libo11y/go/o11yrum` and the
 `o11yrum-gateway` command are documented here. o11yrum versions
 independently of the other Go modules. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the module
@@ -8,12 +8,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-29
+
+### Changed
+
+- Moved the Go module path from `github.com/jamesainslie/libo11y/go/o11yrum`
+  to `github.com/libo11y/libo11y/go/o11yrum` and the container image to
+  `ghcr.io/libo11y/o11yrum-gateway`. Requires
+  `github.com/libo11y/libo11y/go` v0.5.0 or later.
+
 ## [0.4.0] - 2026-11-29
 
 OTLP/gRPC egress, OTLP failure classification with `Retry-After` /
 `RetryInfo` propagation, collector `PartialSuccess` surfacing, and
 HTTP/gRPC sink hardening. It still requires
-`github.com/jamesainslie/libo11y/go` v0.4.0 or later.
+`github.com/libo11y/libo11y/go` v0.4.0 or later.
 
 ### Added
 
@@ -75,7 +84,7 @@ HTTP/gRPC sink hardening. It still requires
 Exported stack trace symbolication so local tools such as `libo11y-mcp`
 can map minified JavaScript stacks to original sources and compute
 gateway-compatible error fingerprints. It still requires
-`github.com/jamesainslie/libo11y/go` v0.4.0 or later.
+`github.com/libo11y/libo11y/go` v0.4.0 or later.
 
 ### Added
 
@@ -100,7 +109,7 @@ gateway-compatible error fingerprints. It still requires
 
 Session replay: the gateway stores the segments `@libo11y/rum-replay`
 uploads, serves them on an internal read API and erases them on request.
-It still requires `github.com/jamesainslie/libo11y/go` v0.4.0 or later.
+It still requires `github.com/libo11y/libo11y/go` v0.4.0 or later.
 
 ### Added
 
@@ -160,7 +169,7 @@ It still requires `github.com/jamesainslie/libo11y/go` v0.4.0 or later.
 
 ## [0.1.0] - 2026-11-27
 
-The first release. It requires `github.com/jamesainslie/libo11y/go`
+The first release. It requires `github.com/libo11y/libo11y/go`
 v0.4.0 or later.
 
 ### Added
@@ -235,16 +244,17 @@ v0.4.0 or later.
   failing, before it stops accepting connections and drains.
 - `o11yrum-gateway -version` reports the module version Go records in the
   binary when no version was linked in, so `go install
-  github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.1.0`
+  github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.1.0`
   reports `v0.1.0`.
-- The container image `ghcr.io/jamesainslie/o11yrum-gateway`: a static
+- The container image `ghcr.io/libo11y/o11yrum-gateway`: a static
   binary on distroless for `linux/amd64` and `linux/arm64`, running as
   user 65532 with nothing to write at runtime unless a `filesystem` object
   store is configured, published by the release
   workflow with attested build provenance.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.4.0...HEAD
-[0.4.0]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.3.0...go/o11yrum/v0.4.0
-[0.3.0]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.2.0...go/o11yrum/v0.3.0
-[0.2.0]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.1.0...go/o11yrum/v0.2.0
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/go/o11yrum/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.0...HEAD
+[0.5.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.4.0...go/o11yrum/v0.5.0
+[0.4.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.3.0...go/o11yrum/v0.4.0
+[0.3.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.2.0...go/o11yrum/v0.3.0
+[0.2.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.1.0...go/o11yrum/v0.2.0
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/go/o11yrum/v0.1.0

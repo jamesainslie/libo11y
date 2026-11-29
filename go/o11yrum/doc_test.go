@@ -3,7 +3,7 @@ package o11yrum_test
 import (
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum"
+	"github.com/libo11y/libo11y/go/o11yrum"
 )
 
 func TestSignalValues(t *testing.T) {

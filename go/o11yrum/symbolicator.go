@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/stacktrace"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/stacktrace"
 )
 
 // SymbolicationFrameStatus classifies how one stack frame was handled during

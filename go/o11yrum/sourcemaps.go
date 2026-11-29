@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/sourcemap"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/sourcemap"
 )
 
 // Upload outcomes recorded in o11yrum.sourcemaps.uploads.

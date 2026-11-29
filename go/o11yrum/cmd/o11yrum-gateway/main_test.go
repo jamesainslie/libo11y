@@ -305,7 +305,7 @@ func TestReadyzFailsWhenShutdownBegins(t *testing.T) {
 
 func TestResolveVersion(t *testing.T) {
 	info := func(v string) *debug.BuildInfo {
-		return &debug.BuildInfo{Main: debug.Module{Path: "github.com/jamesainslie/libo11y/go/o11yrum", Version: v}}
+		return &debug.BuildInfo{Main: debug.Module{Path: "github.com/libo11y/libo11y/go/o11yrum", Version: v}}
 	}
 	for name, tc := range map[string]struct {
 		linked string

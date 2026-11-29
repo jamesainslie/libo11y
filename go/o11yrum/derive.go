@@ -5,8 +5,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/aggregate"
-	"github.com/jamesainslie/libo11y/go/o11yrum/internal/rumspec"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/aggregate"
+	"github.com/libo11y/libo11y/go/o11yrum/internal/rumspec"
 )
 
 // Histogram bounds of the derived vitals. Every rating threshold is a

@@ -14,7 +14,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 const uploadConfig = `
