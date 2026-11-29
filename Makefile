@@ -187,7 +187,7 @@ TS_RELEASE_VERSION ?= v0.5.0
 
 # The version the Zig package manifests (build.zig.zon and zig/build.zig.zon)
 # carry, which zig-release-check.sh validates. Moves only in a release commit.
-ZIG_RELEASE_VERSION ?= v0.1.0
+ZIG_RELEASE_VERSION ?= v0.2.0
 
 # The version python/pyproject.toml carries, which python-release-check.sh
 # validates. Moves only in a release commit.

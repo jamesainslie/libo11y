@@ -10,6 +10,8 @@ Requires Zig 0.17.1.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Added
 
 - `o11y`: the `o11y.identity`, `o11y.pii`, `o11y.endpoint`, and
@@ -422,5 +424,6 @@ Requires Zig 0.17.1.
   client spans, `db.client.operation.duration` with exemplars, SQLite SQL
   sanitizer, and extended SQLite error codes.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/zig/v0.1.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/zig/v0.2.0...HEAD
+[0.2.0]: https://github.com/libo11y/libo11y/compare/zig/v0.1.0...zig/v0.2.0
 [0.1.0]: https://github.com/libo11y/libo11y/releases/tag/zig/v0.1.0

@@ -27,7 +27,7 @@ browsers, Manifest V3 extensions and React Native apps.
 |----------|--------|----------|
 | Go | Implemented | [`go/`](go/) |
 | TypeScript | Implemented for Bun, Node, browsers and Manifest V3 extensions. The browser packages first ship in `ts/v0.2.1`, browser RUM in `ts/v0.3.0`, and session replay and the React Native preview in `ts/v0.4.0` | [`ts/`](ts/) |
-| Zig | Implemented for Zig 0.17.1 (`zig/v0.1.0`) | [`zig/`](zig/) |
+| Zig | Implemented for Zig 0.17.1 (`zig/v0.2.0`) | [`zig/`](zig/) |
 | Python | Implemented for Python 3.12, 3.13, and 3.14 (`python/v0.1.0`) | [`python/`](python/) |
 | C | Implemented for C11 (`c/v0.2.0`, pure C11 ABI backed by `zig/`) | [`c/`](c/) |
 | Rust | Implemented for Rust 1.88+ (`rust/v0.2.0`; `libo11y-sqlx` requires 1.94) | [`rust/`](rust/) |
@@ -367,14 +367,14 @@ and [`ts/packages/web`](ts/packages/web) and
 ## Installation (Zig)
 
 ```sh
-zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0
+zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.2.0
 ```
 
 Requires Zig 0.17.1. The package exports `o11y`, `o11ytest`, and `o11yhttp`
 by default, plus option-gated integrations `o11yhttpz` (`.httpz = true`),
 `o11ypg` (`.pg = true`), and `o11ysqlite` (`.sqlite = true`) whose
 third-party libraries are lazy and fetched only when enabled. It implements
-spec 1.2.0.
+spec 1.3.0.
 
 ## Quick start (Zig)
 
@@ -3439,7 +3439,7 @@ libo11y/
   scripts/       release and schema checks, with their tests
   rust/          Rust workspace (rust/v0.1.0)
   java/          Java 21+ Maven reactor (OpenTelemetry, Micrometer, Spring Boot 4)
-  zig/           Zig package (zig/v0.1.0), published through the
+  zig/           Zig package (zig/v0.2.0), published through the
                  root build.zig and build.zig.zon shim
   python/        Python package (python/v0.1.0), published to PyPI as
                  libo11y with optional extras
@@ -4544,7 +4544,7 @@ The TypeScript columns describe the `@libo11y/*` packages on Bun 1.3.13 and
 Node 24. They are built on OpenTelemetry JS 3.x (`@opentelemetry/api`
 1.10.0, the SDK packages at 3.1.1 and the OTLP exporters at 0.301.1).
 
-The Zig columns describe `libo11y-zig` (`zig/v0.1.0`) on Zig 0.17.1. Because
+The Zig columns describe `libo11y-zig` (`zig/v0.2.0`) on Zig 0.17.1. Because
 upstream `opentelemetry-zig` did not meet the contract (process-global
 configuration, un-deadlined shutdown and retries, unredacted exemplars,
 missing TLS client certs/ALPN), libo11y Zig owns its telemetry pipeline
@@ -4586,7 +4586,7 @@ capabilities row by row. All three pass the full shared `conformance/` suite
 cases).
 
 The matrix describes the latest releases: `go/v0.5.1`, `ts/v0.5.0`,
-`zig/v0.1.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.2.0`.
+`zig/v0.2.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.2.0`.
 
 A status describes how a capability is designed and built. It does not say
 the release is free of defects in it. The section "Known defects in the
@@ -12749,7 +12749,7 @@ harness.
 Fetch the package into your `build.zig.zon`:
 
 ```sh
-zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0
+zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.2.0
 ```
 
 Wire the modules you need in `build.zig`:
