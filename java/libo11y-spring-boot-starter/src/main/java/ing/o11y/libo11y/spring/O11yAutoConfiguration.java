@@ -530,7 +530,7 @@ public class O11yAutoConfiguration {
      * @return the post-processor
      */
     @Bean
-    public static BeanPostProcessor libo11ySdkShutdownTrackingPostProcessor(
+    static BeanPostProcessor libo11ySdkShutdownTrackingPostProcessor(
             ObjectProvider<SdkShutdownCoordinator> coordinatorProvider) {
         return new BeanPostProcessor() {
             @Override
@@ -557,7 +557,7 @@ public class O11yAutoConfiguration {
      * @return the bean factory post-processor
      */
     @Bean
-    public static BeanFactoryPostProcessor libo11ySdkShutdownPostProcessor() {
+    static BeanFactoryPostProcessor libo11ySdkShutdownPostProcessor() {
         return (ConfigurableListableBeanFactory beanFactory) -> {
             for (String name : beanFactory.getBeanDefinitionNames()) {
                 Class<?> type = beanFactory.getType(name, false);
