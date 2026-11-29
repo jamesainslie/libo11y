@@ -866,6 +866,39 @@ RSpec.describe "Telemetry lifecycle" do
       expect([log_proc.shutdowns, span_proc.shutdowns, duck_reader.shutdowns]).to eq([1, 1, 1])
     end
 
+    it "rejects registering a duck-typed reader on a plain SDK MeterProvider after libo11y already owns it" do
+      duck_reader = Class.new do
+        attr_reader :shutdowns, :metric_store
+
+        def initialize
+          @shutdowns = 0
+          @metric_store = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+        end
+
+        def collect = []
+        def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+
+        def shutdown(**)
+          @shutdowns += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new
+
+      handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: duck_reader
+      )
+      plain_mp = OpenTelemetry::SDK::Metrics::MeterProvider.new
+      begin
+        expect { plain_mp.add_metric_reader(duck_reader) }.to raise_error(ArgumentError, /more than one MeterProvider/)
+        plain_mp.shutdown
+        expect(duck_reader.shutdowns).to eq(0)
+      ensure
+        handle.shutdown
+      end
+      expect(duck_reader.shutdowns).to eq(1)
+    end
+
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
       mp = OpenTelemetry::SDK::Metrics::MeterProvider
       expect(mp.const_defined?(:READER_OWNERS, false)).to be(true)

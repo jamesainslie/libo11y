@@ -450,5 +450,81 @@ RSpec.describe "What reaches the wire and the SDK" do
         receiver.stop
       end
     end
+
+    it "snapshots injected BatchLogRecordProcessor records, drops UTF-16LE secret keys, and scrubs invalid UTF-8 on direct logs and spans" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      begin
+        log_exporter = OpenTelemetry::Exporter::OTLP::Logs::LogsExporter.new(endpoint: "#{receiver.endpoint}/v1/logs")
+        batch_proc = OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor.new(log_exporter, schedule_delay: 60_000)
+        mutator = Class.new do
+          def on_emit(log_record, _context)
+            log_record.attributes["http.request.header.authorization"] = "Bearer injected"
+            log_record.attributes["tags"] << "mutated" if log_record.attributes["tags"].is_a?(Array)
+          end
+
+          def force_flush(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
+        end.new
+
+        tel = Libo11y.init(
+          service_name: "wire-r12",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          log_processors: [batch_proc, mutator],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_METRICS_EXPORTER" => "none",
+            "OTEL_BSP_SCHEDULE_DELAY" => "60000"
+          }
+        )
+        begin
+          # Re-adding the same wrapped batch processor on the same provider stays idempotent.
+          tel.logger_provider.add_log_record_processor(batch_proc)
+
+          auth_u16 = "http.request.header.authorization".encode(Encoding::UTF_16LE)
+          tel.logger.info("from-logger", { auth_u16 => "Bearer logger", "tags" => ["clean"] })
+          tel.logger_provider.logger(name: "native").on_emit(
+            body: "bad\xffbody".b,
+            event_name: "ev\xff".b,
+            attributes: { auth_u16 => "Bearer native", "raw" => "a\xffb".b, "tags" => ["clean"] }
+          )
+          tel.logger_provider.logger(name: "native").on_emit(body: "healthy-sibling", attributes: { "ok" => "1" })
+
+          tel.tracer("wire").in_span("bad\xffspan".b, attributes: { auth_u16 => "Bearer span", "raw" => "x\xffy".b }) do |span|
+            span.add_event("ev\xff".b, attributes: { "note" => "e\xff".b })
+            span.status = OpenTelemetry::Trace::Status.error("err\xff".b)
+          end
+          tel.tracer("wire").in_span("healthy-span", attributes: { "ok" => "1" }) { nil }
+
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        log_records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(log_records.length).to eq(3)
+        expect(log_records.map { |r| r.body.string_value }).to contain_exactly("from-logger", "bad\uFFFDbody", "healthy-sibling")
+        log_records.each do |rec|
+          attrs = rec.attributes.to_h do |kv|
+            val = kv.value.value == :array_value ? kv.value.array_value.values.map(&:string_value) : kv.value.string_value
+            [kv.key, val]
+          end
+          expect(attrs).not_to have_key("http.request.header.authorization")
+          expect(attrs["tags"]).to eq(["clean"]) if attrs.key?("tags")
+          expect(attrs["raw"]).to eq("a\uFFFDb") if attrs.key?("raw")
+        end
+
+        spans = receiver.trace_requests.flat_map(&:resource_spans).flat_map(&:scope_spans).flat_map(&:spans)
+        expect(spans.map(&:name)).to contain_exactly("bad\uFFFDspan", "healthy-span")
+        bad_span = spans.find { |s| s.name == "bad\uFFFDspan" }
+        expect(bad_span.status.message).to eq("err\uFFFD")
+        expect(bad_span.attributes.to_h { |kv| [kv.key, kv.value.string_value] }).to eq("raw" => "x\uFFFDy")
+      ensure
+        receiver.stop
+      end
+    end
   end
 end

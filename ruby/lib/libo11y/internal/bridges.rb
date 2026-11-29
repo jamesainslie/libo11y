@@ -119,40 +119,82 @@ module Libo11y
         end
 
         def self.redact_span_data(sd, policy)
+          name = Bridges.scrub_utf8(sd.name)
+          name_changed = !name.equal?(sd.name)
+          new_status, status_changed = redact_status(sd.status)
+
           attrs, attrs_changed = policy.classify_flat(Spec::Signal::TRACES, sd.attributes)
+          scrubbed_attrs = Bridges.scrub_utf8(attrs)
+          attrs_changed ||= !scrubbed_attrs.equal?(attrs)
 
-          events_changed = false
-          new_events = sd.events&.map do |ev|
-            ev_attrs, changed = policy.classify_flat(Spec::Signal::TRACES, ev.attributes)
-            if changed
-              events_changed = true
-              OpenTelemetry::SDK::Trace::Event.new(ev.name, ev_attrs, ev.timestamp)
-            else
-              ev
-            end
-          end
+          new_events, events_changed = redact_events(sd.events, policy)
+          new_links, links_changed = redact_links(sd.links, policy)
 
-          links_changed = false
-          new_links = sd.links&.map do |lk|
-            lk_attrs, changed = policy.classify_flat(Spec::Signal::TRACES, lk.attributes)
-            if changed
-              links_changed = true
-              OpenTelemetry::Trace::Link.new(lk.span_context, lk_attrs)
-            else
-              lk
-            end
-          end
+          return sd unless name_changed || status_changed || attrs_changed || events_changed || links_changed
 
-          return sd unless attrs_changed || events_changed || links_changed
-
-          # A copy with the three members set, so every other member stays,
+          # A copy with the modified members set, so every other member stays,
           # also one a later SDK release adds to the struct.
           redacted = sd.dup
-          redacted.attributes = attrs
+          redacted.name = name if name_changed
+          redacted.status = new_status if status_changed
+          redacted.attributes = scrubbed_attrs
           redacted.events = new_events
           redacted.links = new_links
           redacted
         end
+
+        def self.redact_status(status)
+          return [status, false] unless status
+
+          desc = Bridges.scrub_utf8(status.description)
+          return [status, false] if desc.equal?(status.description)
+
+          [rebuild_status(status, desc), true]
+        end
+
+        def self.redact_events(events, policy)
+          return [events, false] unless events
+
+          changed = false
+          updated = events.map do |ev|
+            ev_name = Bridges.scrub_utf8(ev.name)
+            ev_attrs, attr_changed = policy.classify_flat(Spec::Signal::TRACES, ev.attributes)
+            scrubbed = Bridges.scrub_utf8(ev_attrs)
+            if attr_changed || !ev_name.equal?(ev.name) || !scrubbed.equal?(ev_attrs)
+              changed = true
+              OpenTelemetry::SDK::Trace::Event.new(ev_name, scrubbed, ev.timestamp)
+            else
+              ev
+            end
+          end
+          [updated, changed]
+        end
+
+        def self.redact_links(links, policy)
+          return [links, false] unless links
+
+          changed = false
+          updated = links.map do |lk|
+            lk_attrs, attr_changed = policy.classify_flat(Spec::Signal::TRACES, lk.attributes)
+            scrubbed = Bridges.scrub_utf8(lk_attrs)
+            if attr_changed || !scrubbed.equal?(lk_attrs)
+              changed = true
+              OpenTelemetry::Trace::Link.new(lk.span_context, scrubbed)
+            else
+              lk
+            end
+          end
+          [updated, changed]
+        end
+
+        def self.rebuild_status(status, description)
+          case status.code
+          when OpenTelemetry::Trace::Status::OK then OpenTelemetry::Trace::Status.ok(description)
+          when OpenTelemetry::Trace::Status::ERROR then OpenTelemetry::Trace::Status.error(description)
+          else OpenTelemetry::Trace::Status.unset(description)
+          end
+        end
+        private_class_method :redact_status, :redact_events, :redact_links, :rebuild_status
       end
 
       # Hands the injected span processors each finished span as a redacted
@@ -233,7 +275,9 @@ module Libo11y
         end
 
         def include?(processor)
-          @processors.any? { |known| known.equal?(processor) }
+          @processors.any? do |known|
+            known.equal?(processor) || (known.is_a?(SnapshotLogRecordProcessor) && known.wraps?(processor))
+          end
         end
 
         def on_emit(log_record, context)
@@ -265,6 +309,10 @@ module Libo11y
           @inner = inner
         end
 
+        def wraps?(processor)
+          equal?(processor) || @inner.equal?(processor)
+        end
+
         def on_emit(log_record, context)
           detached = log_record.to_log_record_data.dup
           detached.severity_text = deep_copy(detached.severity_text)
@@ -287,26 +335,40 @@ module Libo11y
         def deep_copy(value, active = {}.compare_by_identity)
           case value
           when Hash
-            return value if active.key?(value)
+            return active[value] if active.key?(value)
 
-            active[value] = true
+            copy = {}
+            active[value] = copy
             begin
-              value.each_with_object({}) { |(k, v), out| out[k.is_a?(String) ? k.dup : k] = deep_copy(v, active) }
+              value.each do |k, v|
+                safe_key = k.is_a?(String) ? copy_string(k) : k
+                copy[safe_key] = deep_copy(v, active)
+              end
             ensure
               active.delete(value)
             end
+            copy
           when Array
-            return value if active.key?(value)
+            return active[value] if active.key?(value)
 
-            active[value] = true
+            copy = []
+            active[value] = copy
             begin
-              value.map { |el| deep_copy(el, active) }
+              value.each { |el| copy << deep_copy(el, active) }
             ensure
               active.delete(value)
             end
-          when String then value.dup
+            copy
+          when String then copy_string(value)
           else value
           end
+        end
+
+        def copy_string(str)
+          safe = SensitivityPolicy.utf8_safe(str)
+          return safe if safe.frozen? || !safe.equal?(str)
+
+          safe.dup
         end
       end
 
@@ -449,9 +511,17 @@ module Libo11y
           return if classified
 
           attrs = log_record.attributes
-          return if attrs.nil? || attrs.empty?
+          classified_attrs = attrs.nil? || attrs.empty? ? attrs : @policy.classify_log_attributes(attrs, seen: seen)
+          scrubbed_body = Bridges.scrub_utf8(log_record.body)
+          log_record.body = scrubbed_body unless scrubbed_body.equal?(log_record.body)
+          scrubbed_severity = Bridges.scrub_utf8(log_record.severity_text)
+          log_record.severity_text = scrubbed_severity unless scrubbed_severity.equal?(log_record.severity_text)
+          scrubbed_event = Bridges.scrub_utf8(log_record.event_name)
+          log_record.event_name = scrubbed_event unless scrubbed_event.equal?(log_record.event_name)
+          return if classified_attrs.nil?
 
-          log_record.attributes = @policy.classify_log_attributes(attrs, seen: seen)
+          scrubbed_attrs = Bridges.scrub_utf8(classified_attrs)
+          log_record.attributes = scrubbed_attrs unless scrubbed_attrs.equal?(attrs)
         end
 
         def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
@@ -601,7 +671,7 @@ module Libo11y
             next OpenTelemetry.logger.warn("libo11y: add_span_processor after shutdown, the processor is not added") if @closed
             next if @group&.include?(processor)
 
-            claimed = Bridges.claim_part!(processor, @owner)
+            claimed = Ownership.claim_part!(processor, @owner)
             if @group.nil?
               @group = PolicySpanProcessor.new([], @group_policy, @failures)
               register(@group)
@@ -616,7 +686,7 @@ module Libo11y
           @group_lock.synchronize { @closed = true }
           super
         ensure
-          Bridges.release_parts(@owned_processors, @owner)
+          Ownership.release_parts(@owned_processors, @owner)
         end
       end
 
@@ -653,12 +723,17 @@ module Libo11y
             next OpenTelemetry.logger.warn("libo11y: add_log_record_processor after shutdown, the processor is not added") if @closed
             next if @group&.include?(processor)
 
-            claimed = Bridges.claim_part!(processor, @owner)
+            claimed = Ownership.claim_part!(processor, @owner)
             if @group.nil?
               @group = IsolatedLogProcessors.new([], @failures)
               register(@group)
             end
-            @group.add(processor)
+            target = if processor.is_a?(OpenTelemetry::SDK::Logs::Export::BatchLogRecordProcessor)
+                       SnapshotLogRecordProcessor.new(processor)
+                     else
+                       processor
+                     end
+            @group.add(target)
             @owned_processors << processor if claimed
           end
           nil
@@ -668,7 +743,7 @@ module Libo11y
           @group_lock.synchronize { @closed = true }
           super
         ensure
-          Bridges.release_parts(@owned_processors, @owner)
+          Ownership.release_parts(@owned_processors, @owner)
         end
 
         # Copies the caller's attributes before the SDK builds a LogRecord:
@@ -732,7 +807,7 @@ module Libo11y
         def add_metric_reader(reader)
           return nil if @disabled
 
-          raw = Bridges.unwrap_reader(reader)
+          raw = Ownership.unwrap_reader(reader)
           @mutex.synchronize do
             if @closed
               OpenTelemetry.logger.warn("libo11y: add_metric_reader after shutdown, the reader is not added")
@@ -740,11 +815,11 @@ module Libo11y
             end
             return nil if @readers[raw]
 
-            Bridges.claim_reader(raw, self, part_owner: @owner)
+            Ownership.claim_reader(raw, self, part_owner: @owner, sdk_provider: @inner)
             begin
-              @inner.add_metric_reader(Bridges.reader_for_provider(raw, @failures))
+              @inner.add_metric_reader(Ownership.reader_for_provider(raw, @failures))
             rescue StandardError
-              Bridges.release_reader(raw, self)
+              Ownership.release_reader(raw, self, sdk_provider: @inner)
               raise
             end
             @readers[raw] = true
@@ -906,6 +981,48 @@ module Libo11y
 
       module_function
 
+      # Scrubs strings (and strings inside Hashes or Arrays) to valid UTF-8,
+      # returning value unchanged when nothing needed scrubbing.
+      def scrub_utf8(value, active = {}.compare_by_identity)
+        case value
+        when String
+          SensitivityPolicy.utf8_safe(value)
+        when Hash
+          return value if active.key?(value)
+
+          changed = false
+          active[value] = true
+          begin
+            out = value.each_with_object({}) do |(k, v), acc|
+              nk = k.is_a?(String) ? SensitivityPolicy.utf8_safe(k) : k
+              nv = scrub_utf8(v, active)
+              changed = true unless nk.equal?(k) && nv.equal?(v)
+              acc[nk] = nv
+            end
+            changed ? out : value
+          ensure
+            active.delete(value)
+          end
+        when Array
+          return value if active.key?(value)
+
+          changed = false
+          active[value] = true
+          begin
+            out = value.map do |el|
+              nel = scrub_utf8(el, active)
+              changed = true unless nel.equal?(el)
+              nel
+            end
+            changed ? out : value
+          ensure
+            active.delete(value)
+          end
+        else
+          value
+        end
+      end
+
       # A view's options, checked, with its attribute_keys classified as
       # metric attributes are: a secret or PII key is dropped. The SDK adds
       # those attributes to every measurement the view matches, after the
@@ -937,112 +1054,155 @@ module Libo11y
       end
 
       READER_OWNERSHIP_ERROR = "MetricReader cannot be registered with more than one MeterProvider"
-      READER_OWNERS = ObjectSpace::WeakMap.new
-      READER_OWNERS_MUTEX = Mutex.new
-      PART_OWNERS = ObjectSpace::WeakMap.new
-      PART_OWNERS_MUTEX = Mutex.new
-      private_constant :READER_OWNERS, :READER_OWNERS_MUTEX, :PART_OWNERS, :PART_OWNERS_MUTEX
 
-      # A metric reader as the SDK's meter provider gets it from libo11y.
-      def reader_for_provider(reader, failures)
-        reader.is_a?(IsolatedReader) ? reader : IsolatedReader.new(reader, failures)
-      end
+      # Tracks single-provider ownership for metric readers and injected parts
+      # across libo11y handles and plain OpenTelemetry SDK MeterProvider instances.
+      module Ownership
+        READER_OWNERS = ObjectSpace::WeakMap.new
+        READER_OWNERS_MUTEX = Mutex.new
+        PART_OWNERS = ObjectSpace::WeakMap.new
+        PART_OWNERS_MUTEX = Mutex.new
+        private_constant :READER_OWNERS, :READER_OWNERS_MUTEX, :PART_OWNERS, :PART_OWNERS_MUTEX
 
-      def unwrap_reader(reader)
-        reader.is_a?(IsolatedReader) ? reader.__getobj__ : reader
-      end
+        module_function
 
-      def reader_owned?(reader)
-        raw = unwrap_reader(reader)
-        return true if READER_OWNERS_MUTEX.synchronize { !READER_OWNERS[raw].nil? }
+        def reader_for_provider(reader, failures)
+          reader.is_a?(IsolatedReader) ? reader : IsolatedReader.new(reader, failures)
+        end
 
-        upstream_reader_owned?(raw)
-      end
+        def unwrap_reader(reader)
+          reader.is_a?(IsolatedReader) ? reader.__getobj__ : reader
+        end
 
-      # Checks whether a plain OpenTelemetry::SDK::Metrics::MeterProvider
-      # already owns raw (both MetricReader subclasses and duck-typed readers).
-      def upstream_reader_owned?(raw)
-        mp = OpenTelemetry::SDK::Metrics::MeterProvider
-        if mp.const_defined?(:READER_OWNERS, false)
+        def reader_owned?(reader)
+          raw = unwrap_reader(reader)
+          return true if READER_OWNERS_MUTEX.synchronize { !READER_OWNERS[raw].nil? }
+
+          upstream_reader_owned?(raw)
+        end
+
+        def upstream_reader_owners
+          mp = OpenTelemetry::SDK::Metrics::MeterProvider
+          return [nil, nil] unless mp.const_defined?(:READER_OWNERS, false)
+
           owners = mp.const_get(:READER_OWNERS)
           mutex = mp.const_defined?(:READER_OWNERS_MUTEX, false) ? mp.const_get(:READER_OWNERS_MUTEX) : nil
-          owned = mutex ? mutex.synchronize { !owners[raw].nil? } : !owners[raw].nil?
-          return true if owned
+          [owners, mutex]
         end
-        !raw.instance_variable_get(:@meter_provider).nil?
-      end
 
-      def claim_reader(reader, owner, part_owner: nil)
-        raw = unwrap_reader(reader)
-        PART_OWNERS_MUTEX.synchronize do
-          existing_part = PART_OWNERS[raw]
-          raise ArgumentError, READER_OWNERSHIP_ERROR if !existing_part.nil? && !existing_part.equal?(part_owner)
+        # Checks whether a plain OpenTelemetry::SDK::Metrics::MeterProvider
+        # already owns raw (both MetricReader subclasses and duck-typed readers).
+        def upstream_reader_owned?(raw, allowed_owner = nil)
+          owners, mutex = upstream_reader_owners
+          if owners
+            existing = mutex ? mutex.synchronize { owners[raw] } : owners[raw]
+            return true if existing && !existing.equal?(allowed_owner)
+          end
+          provider = raw.instance_variable_get(:@meter_provider)
+          !provider.nil? && !provider.equal?(allowed_owner)
+        end
 
-          READER_OWNERS_MUTEX.synchronize do
-            existing = READER_OWNERS[raw]
-            raise ArgumentError, READER_OWNERSHIP_ERROR if existing && !existing.equal?(owner)
-            raise ArgumentError, READER_OWNERSHIP_ERROR if existing.nil? && upstream_reader_owned?(raw)
+        def claim_upstream_reader(raw, sdk_provider)
+          owners, mutex = upstream_reader_owners
+          if owners
+            claim = lambda do
+              existing = owners[raw]
+              raise ArgumentError, READER_OWNERSHIP_ERROR if existing && !existing.equal?(sdk_provider)
 
-            READER_OWNERS[raw] = owner
+              provider = raw.instance_variable_get(:@meter_provider)
+              raise ArgumentError, READER_OWNERSHIP_ERROR if !provider.nil? && !provider.equal?(sdk_provider)
+
+              owners[raw] = sdk_provider if sdk_provider
+            end
+            mutex ? mutex.synchronize(&claim) : claim.call
+          elsif upstream_reader_owned?(raw, sdk_provider)
+            raise ArgumentError, READER_OWNERSHIP_ERROR
           end
         end
-      end
 
-      def release_reader(reader, owner)
-        raw = unwrap_reader(reader)
-        READER_OWNERS_MUTEX.synchronize do
-          READER_OWNERS.delete(raw) if READER_OWNERS[raw].equal?(owner)
+        def release_upstream_reader(raw, sdk_provider)
+          return unless sdk_provider
+
+          owners, mutex = upstream_reader_owners
+          return unless owners
+
+          release = -> { owners.delete(raw) if owners[raw].equal?(sdk_provider) }
+          mutex ? mutex.synchronize(&release) : release.call
         end
-      end
 
-      def part_owned_by_other?(part, owner, signal: nil)
-        return true if signal == :metrics && reader_owned?(part)
+        def claim_reader(reader, owner, part_owner: nil, sdk_provider: nil)
+          raw = unwrap_reader(reader)
+          PART_OWNERS_MUTEX.synchronize do
+            existing_part = PART_OWNERS[raw]
+            raise ArgumentError, READER_OWNERSHIP_ERROR if !existing_part.nil? && !existing_part.equal?(part_owner)
 
-        PART_OWNERS_MUTEX.synchronize do
-          existing = PART_OWNERS[part]
-          !existing.nil? && !existing.equal?(owner)
-        end
-      end
+            READER_OWNERS_MUTEX.synchronize do
+              existing = READER_OWNERS[raw]
+              raise ArgumentError, READER_OWNERSHIP_ERROR if existing && !existing.equal?(owner)
 
-      # Atomically verifies that none of parts_by_signal are owned by another
-      # active handle or provider, and claims them for owner. Raises
-      # ArgumentError without mutating ownership on conflict.
-      def reserve_parts!(parts_by_signal, owner)
-        PART_OWNERS_MUTEX.synchronize do
-          parts_by_signal.each do |signal, list|
-            list.each do |part|
-              raise ArgumentError, READER_OWNERSHIP_ERROR if signal == :metrics && reader_owned?(part)
-
-              existing = PART_OWNERS[part]
-              if !existing.nil? && !existing.equal?(owner)
-                raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle"
-              end
+              claim_upstream_reader(raw, sdk_provider)
+              READER_OWNERS[raw] = owner
             end
           end
-          parts_by_signal.each_value do |list|
-            list.each { |part| PART_OWNERS[part] = owner }
+        end
+
+        def release_reader(reader, owner, sdk_provider: nil)
+          raw = unwrap_reader(reader)
+          READER_OWNERS_MUTEX.synchronize do
+            READER_OWNERS.delete(raw) if READER_OWNERS[raw].equal?(owner)
+            release_upstream_reader(raw, sdk_provider)
           end
         end
-      end
 
-      # Claims part for owner during late provider registration. Returns false
-      # if owner already holds part, raises ArgumentError if another active
-      # handle holds part, and returns true when newly claimed.
-      def claim_part!(part, owner)
-        PART_OWNERS_MUTEX.synchronize do
-          existing = PART_OWNERS[part]
-          return false if existing.equal?(owner)
+        def part_owned_by_other?(part, owner, signal: nil)
+          return true if signal == :metrics && reader_owned?(part)
 
-          raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle" unless existing.nil?
-
-          PART_OWNERS[part] = owner
-          true
+          PART_OWNERS_MUTEX.synchronize do
+            existing = PART_OWNERS[part]
+            !existing.nil? && !existing.equal?(owner)
+          end
         end
-      end
 
-      def release_parts(parts, owner)
-        PART_OWNERS_MUTEX.synchronize do
-          parts.each { |part| PART_OWNERS.delete(part) if PART_OWNERS[part].equal?(owner) }
+        # Atomically verifies that none of parts_by_signal are owned by another
+        # active handle or provider, and claims them for owner. Raises
+        # ArgumentError without mutating ownership on conflict.
+        def reserve_parts!(parts_by_signal, owner)
+          PART_OWNERS_MUTEX.synchronize do
+            parts_by_signal.each do |signal, list|
+              list.each do |part|
+                raise ArgumentError, READER_OWNERSHIP_ERROR if signal == :metrics && reader_owned?(part)
+
+                existing = PART_OWNERS[part]
+                if !existing.nil? && !existing.equal?(owner)
+                  raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle"
+                end
+              end
+            end
+            parts_by_signal.each_value do |list|
+              list.each { |part| PART_OWNERS[part] = owner }
+            end
+          end
+        end
+
+        # Claims part for owner during late provider registration. Returns false
+        # if owner already holds part, raises ArgumentError if another active
+        # handle holds part, and returns true when newly claimed.
+        def claim_part!(part, owner)
+          PART_OWNERS_MUTEX.synchronize do
+            existing = PART_OWNERS[part]
+            return false if existing.equal?(owner)
+
+            raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle" unless existing.nil?
+
+            PART_OWNERS[part] = owner
+            true
+          end
+        end
+
+        def release_parts(parts, owner)
+          PART_OWNERS_MUTEX.synchronize do
+            parts.each { |part| PART_OWNERS.delete(part) if PART_OWNERS[part].equal?(owner) }
+          end
         end
       end
 

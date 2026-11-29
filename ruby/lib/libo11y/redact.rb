@@ -247,17 +247,12 @@ module Libo11y
     end
 
     def self.protect_fields(value, floor, depth, active)
-      levels = value.class.o11y_redact_levels
-      names = value.respond_to?(:members) ? value.members : value.instance_variables.map { |iv| iv.to_s.delete_prefix("@").to_sym }
-      names.each_with_object({}) do |name, out|
-        level = [levels.fetch(name.to_sym, PASSTHROUGH), floor].max
-        next if level == OMIT
-
-        out[name.to_s] = if level == REDACT
+      field_specs(value, TAG_OF.fetch(floor, :passthrough)).each_with_object({}) do |(name, tag), out|
+        out[name.to_s] = if tag == :redact
                            REDACTED
                          else
-                           field = value.respond_to?(name) ? value.public_send(name) : value.instance_variable_get(:"@#{name}")
-                           protect(field, level, depth + 1, active)
+                           level = tag == :passthrough ? PASSTHROUGH : LEVELS.fetch(tag)
+                           protect(read_field(value, name), level, depth + 1, active)
                          end
       end
     end

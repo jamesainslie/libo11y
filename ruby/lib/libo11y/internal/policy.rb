@@ -45,6 +45,23 @@ module Libo11y
 
       attr_reader :pii_mode
 
+      # Normalizes any String to valid UTF-8 so encoding differences (such as
+      # UTF-16LE or BINARY) match the UTF-8 registry tables and never break
+      # console JSON or OTLP protobuf encoding. Returns str unchanged when it
+      # is already valid UTF-8.
+      def self.utf8_safe(str)
+        return str unless str.is_a?(String)
+        return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
+        return str.dup.force_encoding(Encoding::UTF_8).scrub if [Encoding::UTF_8, Encoding::BINARY].include?(str.encoding)
+
+        str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      end
+
+      # Converts an attribute key to a valid UTF-8 String before policy lookup.
+      def self.normalize_key(raw_key)
+        utf8_safe(raw_key.to_s)
+      end
+
       # Loads the registries of the app_registries option and returns the
       # sensitivity class of each key they declare. A source is a compiled
       # registry, a Pathname, or a String. A String of one line is a path,
@@ -164,7 +181,8 @@ module Libo11y
         changed = false
         out = {}
         attrs.each do |raw_k, raw_v|
-          k = raw_k.to_s
+          k = self.class.normalize_key(raw_k)
+          changed = true unless k.equal?(raw_k)
           act = decide(signal, k)
           if act == :drop
             changed = true
@@ -186,7 +204,7 @@ module Libo11y
 
         out = {}
         attrs.each do |raw_k, raw_v|
-          k = raw_k.to_s
+          k = self.class.normalize_key(raw_k)
           next unless metric_keep?(k)
 
           out[k] = render(raw_v)
@@ -215,22 +233,11 @@ module Libo11y
         elsif !seen.nil?
           active[seen] = true
         end
-        walk = LogWalk.new(PII::MAX_COMPOSITE_NODES, active, replacer, key_origins)
+        walk = LogCapture::Walk.new(PII::MAX_COMPOSITE_NODES, active, replacer, key_origins, PII::MAX_COMPOSITE_NODES)
         walk_hash(attrs, [], walk, :passthrough).first
       end
 
       private
-
-      LogWalk = Struct.new(:budget, :active, :replacer, :key_origins) do
-        # Takes one node from the budget and reports whether any remained.
-        def spend?
-          return false if budget <= 0
-
-          self.budget -= 1
-          true
-        end
-      end
-      private_constant :LogWalk
 
       # Renders a Secret, Masked or Fields value, also inside a Hash or Array.
       def render(value)
@@ -249,7 +256,7 @@ module Libo11y
         mapping.each do |raw_k, raw_v|
           return [out, true] unless walk.spend? # the budget is spent: drop the remaining members
 
-          k = raw_k.to_s
+          k = self.class.normalize_key(raw_k)
           origin = groups.empty? ? walk.key_origins&.[](k) : nil
           changed = walk_member(out, groups, walk, key: k, raw_v: raw_v, floor: floor, origin: origin) || changed
         end
@@ -265,36 +272,33 @@ module Libo11y
           return [out, true] unless walk.spend?
 
           raw = next_floor == :redact ? Redact::REDACTED : Redact.read_field(fields, name)
-          changed = walk_member(out, groups, walk, key: name.to_s, raw_v: raw, floor: next_floor, origin: nil) || changed
+          changed = walk_member(out, groups, walk, key: self.class.normalize_key(name), raw_v: raw, floor: next_floor, origin: nil) || changed
         end
         [out, changed]
       end
 
       def walk_member(out, groups, walk, key:, raw_v:, floor:, origin:)
         with_origin(walk.active, origin) do
-          # Capture-time redaction for O(1) leaf wrappers first so a replacer
-          # never sees a raw Secret or Masked, without eagerly traversing Fields.
-          val = case raw_v
-                when Redact::Secret then Redact::REDACTED
-                when Redact::Masked then raw_v.to_s
-                else raw_v
-                end
+          val, effective_floor = LogCapture.capture_member(raw_v, floor, walk, groups.length + 1)
+          return true if val.equal?(LogCapture::DROPPED)
 
           if walk.replacer
-            replaced = walk.replacer.call(groups, key, val)
+            replaced = walk.replacer.call(groups.dup, key, val)
+            return true if replaced.nil?
+
             key, val = replaced
-            key = key.to_s
-            return true if replaced.nil? || key.empty?
+            key = self.class.normalize_key(key)
+            return true if key.empty?
           end
 
           case decide(Spec::Signal::LOGS, (groups + [key]).join("."))
           when :drop
             true
           when :rewrite
-            out[key] = tokenize(val, floor: floor)
+            out[key] = tokenize(val, floor: effective_floor)
             false
           else
-            member, keep, member_changed = walk_value(val, groups + [key], 0, walk, floor)
+            member, keep, member_changed = walk_value(val, groups + [key], 0, walk, effective_floor)
             out[key] = member if keep
             member_changed
           end
@@ -359,6 +363,131 @@ module Libo11y
           member, keep, member_changed = walk_value(el, path, depth + 1, walk, floor)
           changed ||= member_changed
           kept << member if keep
+        end
+        [kept, changed]
+      end
+    end
+
+    # Capture-time redaction helpers used by SensitivityPolicy before
+    # attr_replacer runs on log attributes.
+    module LogCapture
+      DROPPED = Object.new.freeze
+      Walk = Struct.new(:budget, :active, :replacer, :key_origins, :capture_budget) do
+        def spend?
+          return false if budget <= 0
+
+          self.budget -= 1
+          true
+        end
+
+        def spend_capture?
+          return false if capture_budget <= 0
+
+          self.capture_budget -= 1
+          true
+        end
+      end
+
+      module_function
+
+      # Applies capture-time redaction before attr_replacer runs, while keeping
+      # traversal lazy when no replacer is configured. Whenever capture
+      # redaction already resolved the value, the returned floor resets to
+      # :passthrough so a Secret under :mask is never double-masked.
+      def capture_member(raw_v, floor, walk, next_path_len)
+        return [Redact::REDACTED, :passthrough] if floor == :redact || raw_v.is_a?(Redact::Secret)
+        return [raw_v.to_s, :passthrough] if raw_v.is_a?(Redact::Masked)
+        return [nil, :passthrough] if raw_v.nil?
+
+        unless raw_v.is_a?(Hash) || raw_v.is_a?(Array) || raw_v.is_a?(Redact::Fields)
+          return [floor == :mask ? Redact.mask_string(raw_v) : raw_v, :passthrough]
+        end
+        return [raw_v, floor] unless walk.replacer
+
+        captured, keep = capture_composite(raw_v, floor: floor, path_len: next_path_len, depth: 0, walk: walk, seen: {}.compare_by_identity)
+        keep ? [captured, :passthrough] : [DROPPED, :passthrough]
+      end
+
+      # Produces a bounded, cycle-safe capture-redacted copy of a composite
+      # before handing it to attr_replacer so the replacer cannot see raw
+      # Secret, Masked, or tagged Redact::Fields values.
+      def capture_composite(value, floor:, path_len:, depth:, walk:, seen:)
+        return [Redact::REDACTED, true] if floor == :redact
+
+        case value
+        when nil then return [nil, true]
+        when Redact::Secret then return [Redact::REDACTED, true]
+        when Redact::Masked then return [value.to_s, true]
+        when Hash, Array, Redact::Fields then nil
+        else
+          return [floor == :mask ? Redact.mask_string(value) : value, true]
+        end
+
+        if depth >= PII::MAX_COMPOSITE_DEPTH || path_len > PII::MAX_COMPOSITE_DEPTH ||
+           !walk.spend_capture? || walk.active.key?(value) || seen.key?(value)
+          return [nil, false]
+        end
+
+        seen[value] = true
+        begin
+          out, changed = case value
+                         when Hash then capture_hash(value, floor: floor, path_len: path_len, walk: walk, seen: seen)
+                         when Redact::Fields then capture_fields(value, floor: floor, path_len: path_len, walk: walk, seen: seen)
+                         else capture_array(value, floor: floor, path_len: path_len, depth: depth, walk: walk, seen: seen)
+                         end
+          [out, !out.empty? || !changed]
+        ensure
+          seen.delete(value)
+        end
+      end
+
+      def capture_hash(mapping, floor:, path_len:, walk:, seen:)
+        out = {}
+        changed = false
+        mapping.each do |raw_k, raw_v|
+          return [out, true] unless walk.spend_capture?
+
+          member, keep = capture_composite(raw_v, floor: floor, path_len: path_len + 1, depth: 0, walk: walk, seen: seen)
+          if keep
+            out[SensitivityPolicy.normalize_key(raw_k)] = member
+          else
+            changed = true
+          end
+        end
+        [out, changed]
+      end
+
+      def capture_fields(fields, floor:, path_len:, walk:, seen:)
+        out = {}
+        changed = false
+        Redact.field_specs(fields, floor).each do |name, next_floor|
+          return [out, true] unless walk.spend_capture?
+
+          raw = next_floor == :redact ? Redact::REDACTED : Redact.read_field(fields, name)
+          member, keep = capture_composite(raw, floor: next_floor, path_len: path_len + 1, depth: 0, walk: walk, seen: seen)
+          if keep
+            out[SensitivityPolicy.normalize_key(name)] = member
+          else
+            changed = true
+          end
+        end
+        [out, changed]
+      end
+
+      def capture_array(list, floor:, path_len:, depth:, walk:, seen:)
+        kept = []
+        changed = false
+        list.each do |el|
+          unless walk.spend_capture?
+            changed = true
+            break
+          end
+          member, keep = capture_composite(el, floor: floor, path_len: path_len, depth: depth + 1, walk: walk, seen: seen)
+          if keep
+            kept << member
+          else
+            changed = true
+          end
         end
         [kept, changed]
       end

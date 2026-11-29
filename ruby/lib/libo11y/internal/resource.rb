@@ -8,6 +8,7 @@ require_relative "../errors"
 require_relative "../spec"
 require_relative "env"
 require_relative "identity"
+require_relative "policy"
 
 module Libo11y
   module Internal
@@ -138,7 +139,7 @@ module Libo11y
         env_name = Env.value(env_map, "OTEL_SERVICE_NAME")
         attrs["service.name"] = env_name if env_name
 
-        attrs.merge!((options.resource_attributes || {}).transform_keys(&:to_s))
+        attrs.merge!((options.resource_attributes || {}).transform_keys { |k| SensitivityPolicy.normalize_key(k) })
         {
           "service.name" => options.service_name,
           "service.namespace" => options.service_namespace,
@@ -262,9 +263,12 @@ module Libo11y
       # strings.
       def normalize_otel_value(v)
         case v
-        when String, Integer, Float, TrueClass, FalseClass then v
-        when Array then typed_list?(v) ? v : v.map(&:to_s)
-        else v.to_s
+        when String then SensitivityPolicy.utf8_safe(v)
+        when Integer, Float, TrueClass, FalseClass then v
+        when Array
+          items = typed_list?(v) ? v : v.map(&:to_s)
+          items.map { |el| el.is_a?(String) ? SensitivityPolicy.utf8_safe(el) : el }
+        else SensitivityPolicy.utf8_safe(v.to_s)
         end
       end
 

@@ -398,6 +398,30 @@ RSpec.describe "Propagation beyond a request" do
       end.to raise_error(Libo11y::InvalidCarrier, /32768 byte limit/)
     end
 
+    it "matches Go baggage.Parse at the 64-member cap, rejects malformed property escapes, and scrubs invalid UTF-8 on restore" do
+      sixty_four = (1..64).map { |i| "k#{i}=v#{i}" }.join(",")
+      capped_header = "#{sixty_four},k1=late"
+      capped_carrier = Libo11y::Detached::Carrier.new(traceparent, "", capped_header)
+      capped_roundtrip = Libo11y::Detached::Carrier.unmarshal_text(capped_carrier.marshal_text)
+
+      expect(OpenTelemetry::Baggage.value("k1", context: Libo11y::Detached.restore_baggage(capped_carrier))).to eq("v1")
+      expect(OpenTelemetry::Baggage.value("k1", context: Libo11y::Detached.restore_baggage(capped_roundtrip))).to eq("v1")
+
+      bad_prop = Libo11y::Detached::Carrier.new(traceparent, "", "a=1;meta=%zz,b=2")
+      bad_prop_rt = Libo11y::Detached::Carrier.unmarshal_text(bad_prop.marshal_text)
+      expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(bad_prop))).to eq("b" => "2")
+      expect(OpenTelemetry::Baggage.values(context: Libo11y::Detached.restore_baggage(bad_prop_rt))).to eq("b" => "2")
+
+      invalid_utf8 = Libo11y::Detached::Carrier.new(traceparent, "", "a=%FF")
+      invalid_utf8_rt = Libo11y::Detached::Carrier.unmarshal_text(invalid_utf8.marshal_text)
+      direct_val = OpenTelemetry::Baggage.value("a", context: Libo11y::Detached.restore_baggage(invalid_utf8))
+      rt_val = OpenTelemetry::Baggage.value("a", context: Libo11y::Detached.restore_baggage(invalid_utf8_rt))
+      expect(direct_val).to eq("\uFFFD")
+      expect(direct_val.valid_encoding?).to be(true)
+      expect(rt_val).to eq("\uFFFD")
+      expect(rt_val.valid_encoding?).to be(true)
+    end
+
     it "does not fail a request, an outbound call or the handle's own inject and extract" do
       trace_context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator
       Libo11y::Testing.start_recorder(propagators: [bad, trace_context]) do |rec|

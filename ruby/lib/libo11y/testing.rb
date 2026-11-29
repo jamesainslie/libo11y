@@ -68,7 +68,7 @@ module Libo11y
           stripped = line.strip
           next if stripped.empty?
 
-          JSON.parse(stripped)
+          JSON.parse(stripped, max_nesting: false)
         end
       end
 

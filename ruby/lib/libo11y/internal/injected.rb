@@ -29,7 +29,7 @@ module Libo11y
       # provider is built, raising ArgumentError if another active handle or
       # provider already owns one of them.
       def reserve!
-        Bridges.reserve_parts!(@parts, self)
+        Bridges::Ownership.reserve_parts!(@parts, self)
       end
 
       # Marks the parts of signal as owned by the provider built around them.
@@ -39,7 +39,7 @@ module Libo11y
 
       # Releases ownership entries held by this handle after shutdown or abandon.
       def release_all!
-        Bridges.release_parts(@parts.values.flatten, self)
+        Bridges::Ownership.release_parts(@parts.values.flatten, self)
       end
 
       # Shuts down the parts of signal that no provider owns, each once.
@@ -79,7 +79,7 @@ module Libo11y
           # One at a time, so a part listed twice is claimed once. Any part
           # already owned by another active handle or provider is left alone.
           @parts.fetch(signal).select do |part|
-            next false if Bridges.part_owned_by_other?(part, self, signal: signal)
+            next false if Bridges::Ownership.part_owned_by_other?(part, self, signal: signal)
             next false if @stopped[part]
 
             @stopped[part] = true
