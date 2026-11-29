@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+This release ships the Ruby council hardening fixes from Rounds 2 through 30, including breaking renames (`Libo11y::Proc` -> `Libo11y::ChildProcess`, removal of `sdk_provider`) and strict sensitivity, encoding, ownership, and shutdown guarantees across all three OTLP signals.
+
 ### Changed
 
 - `Telemetry#tracer` takes `version:` and `attributes:` as keywords, as `Telemetry#meter` does and as the OpenTelemetry API now asks, and `#meter` takes `attributes:` too. The version as a second positional argument still works. 0.2.0 took keywords given to `tracer` for the version.
@@ -55,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `shutdown_timeout` must be a finite number of seconds above 0, and `exemplar_filter` one of the three filters. Both raise `ArgumentError` at `setup` and `init`. A `timeout:` that is infinite or not a number raises `ArgumentError` from `shutdown` and `force_flush`.
 - `Testing::Recorder#assert_conforms!` also fails for a secret key of an application registry that reached a sink in the clear. 0.2.0 looked for the specification's secret keys only.
 - Adding an already-stopped `PeriodicMetricReader` to a handle's meter provider raises `ArgumentError` instead of registering a reader whose background export loop is dead.
-- `DB::Client` and `SqlText.summarize` treat form feed (`\f`) as whitespace and compare qualified table names by their unquoted identifier component boundaries, accepting optional SQL whitespace around `.`.
+- `DB::Client` SQL query summarization treats form feed (`\f`) as whitespace and compares qualified table names by their unquoted identifier component boundaries, accepting optional SQL whitespace around `.`.
 
 ### Fixed
 
@@ -231,6 +235,7 @@ This release fixes most of what the first review of 0.1.0 found. It changes an o
 - Integrations: `Libo11y::Rack::Middleware`, `Libo11y::HttpClient`, and `Libo11y::DB::Client`. The DB client removes literals and comments with the same dialect-aware lexer as `go/o11ysql` (PostgreSQL dollar quoting, escape strings and nested comments, MySQL backslash escapes, double-quoted strings, `#` and versioned comments, SQLite parameters), records `db.query.text` only for `postgresql`, `sqlite`, `mysql` and `mariadb`, capped at 4096 bytes, names the span after the operation and table, and never records a driver's error message.
 - Hermetic test harness (`Libo11y::Testing::Recorder` and `OtlpHttpReceiver`). `OtlpHttpReceiver` serves through WEBrick, which the gem does not depend on. A consumer adds `gem "webrick"` to its test group.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/ruby/v0.2.0...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/ruby/v0.3.0...HEAD
+[0.3.0]: https://github.com/libo11y/libo11y/compare/ruby/v0.2.0...ruby/v0.3.0
 [0.2.0]: https://github.com/libo11y/libo11y/compare/ruby/v0.1.0...ruby/v0.2.0
 [0.1.0]: https://github.com/libo11y/libo11y/releases/tag/ruby/v0.1.0
