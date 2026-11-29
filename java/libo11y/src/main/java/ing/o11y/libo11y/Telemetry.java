@@ -435,16 +435,35 @@ public final class Telemetry implements AutoCloseable {
                 runtimeErr = ex;
             }
         }
+        ExportFailures.Window traceWindow = spanFailures.open();
+        ExportFailures.Window metricWindow = metricFailures.open();
+        ExportFailures.Window logWindow = logFailures.open();
         CompletableFuture<Throwable> traces =
-                startShutdown(Spec.Signal.TRACES, sdkTracerProvider::shutdown, spanFailures);
+                startShutdown(Spec.Signal.TRACES, sdkTracerProvider::shutdown, traceWindow, spanFailures);
         CompletableFuture<Throwable> metrics =
-                startShutdown(Spec.Signal.METRICS, sdkMeterProvider::shutdown, metricFailures);
-        CompletableFuture<Throwable> logs = startShutdown(Spec.Signal.LOGS, sdkLoggerProvider::shutdown, logFailures);
+                startShutdown(Spec.Signal.METRICS, sdkMeterProvider::shutdown, metricWindow, metricFailures);
+        CompletableFuture<Throwable> logs =
+                startShutdown(Spec.Signal.LOGS, sdkLoggerProvider::shutdown, logWindow, logFailures);
 
-        Throwable traceErr = await(Spec.Signal.TRACES, "shutdown", traces, deadlineNanos);
-        Throwable metricErr = combine(runtimeErr, await(Spec.Signal.METRICS, "shutdown", metrics, deadlineNanos));
-        Throwable logErr = await(Spec.Signal.LOGS, "shutdown", logs, deadlineNanos);
-        return new ShutdownReport(traceErr, metricErr, logErr);
+        try {
+            Throwable traceErr =
+                    combine(await(Spec.Signal.TRACES, "shutdown", traces, deadlineNanos), traceWindow.close());
+            spanFailures.close();
+            Throwable metricErr = combine(
+                    runtimeErr,
+                    combine(await(Spec.Signal.METRICS, "shutdown", metrics, deadlineNanos), metricWindow.close()));
+            metricFailures.close();
+            Throwable logErr = combine(await(Spec.Signal.LOGS, "shutdown", logs, deadlineNanos), logWindow.close());
+            logFailures.close();
+            return new ShutdownReport(traceErr, metricErr, logErr);
+        } finally {
+            traceWindow.close();
+            metricWindow.close();
+            logWindow.close();
+            spanFailures.close();
+            metricFailures.close();
+            logFailures.close();
+        }
     }
 
     /**
@@ -453,9 +472,11 @@ public final class Telemetry implements AutoCloseable {
      * {@code null}, once every part has finished, however long that takes.
      */
     private CompletableFuture<Throwable> startShutdown(
-            Spec.Signal signal, Supplier<CompletableResultCode> provider, ExportFailures failures) {
+            Spec.Signal signal,
+            Supplier<CompletableResultCode> provider,
+            ExportFailures.Window window,
+            ExportFailures failures) {
         CompletableFuture<Throwable> done = new CompletableFuture<>();
-        ExportFailures.Window window = failures.open();
         List<Supplier<CompletableResultCode>> steps = new ArrayList<>();
         steps.add(provider);
         steps.addAll(unownedParts.getOrDefault(signal, List.of()));
@@ -607,6 +628,9 @@ public final class Telemetry implements AutoCloseable {
         if (!shutdownFuture.compareAndSet(null, CompletableFuture.completedFuture(ShutdownReport.OK))) {
             return;
         }
+        spanFailures.close();
+        metricFailures.close();
+        logFailures.close();
         List<Supplier<CompletableResultCode>> stops = new ArrayList<>();
         if (runtimeMetrics != null) {
             stops.add(() -> {
@@ -618,16 +642,35 @@ public final class Telemetry implements AutoCloseable {
         stops.add(sdkTracerProvider::shutdown);
         stops.add(sdkMeterProvider::shutdown);
         unownedParts.values().forEach(stops::addAll);
+        long deadlineNanos = System.nanoTime() + defaultShutdownTimeout.toNanos();
+        List<Thread> workers = new ArrayList<>(stops.size());
+        int idx = 0;
         for (Supplier<CompletableResultCode> stop : stops) {
+            int n = ++idx;
+            workers.add(Thread.ofPlatform()
+                    .daemon()
+                    .name("libo11y-abandon-telemetry-" + n)
+                    .start(() -> {
+                        try {
+                            CompletableResultCode unused = stop.get();
+                        } catch (RuntimeException ex) {
+                            synchronized (primary) {
+                                primary.addSuppressed(ex);
+                            }
+                        }
+                    }));
+        }
+        for (Thread worker : workers) {
+            long remaining = deadlineNanos - System.nanoTime();
+            if (remaining <= 0L) {
+                break;
+            }
             try {
-                // Abandon stops without waiting, so the result is not read.
-                CompletableResultCode unused = stop.get();
-            } catch (RuntimeException ex) {
-                primary.addSuppressed(ex);
+                worker.join(Duration.ofNanos(remaining));
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
             }
         }
-        spanFailures.close();
-        metricFailures.close();
-        logFailures.close();
     }
 }
