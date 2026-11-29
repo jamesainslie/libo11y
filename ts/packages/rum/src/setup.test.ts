@@ -1367,6 +1367,58 @@ for (const configVersion of ["v-missing", undefined]) {
   });
 }
 
+test("a resumed session's own document another tab pinned since applies on the next 304 refresh", async () => {
+  const storage = createFakeStorage();
+  const now = Date.now();
+  storage.setItem(
+    SESSION_STORAGE_KEY,
+    JSON.stringify({
+      v: 1,
+      id: "s1",
+      startedAt: now,
+      lastActivityAt: now,
+      sampled: true,
+      configVersion: "v1",
+    }),
+  );
+  storage.setItem(
+    CONFIG_STORAGE_KEY,
+    JSON.stringify({ etag: '"v2"', body: { version: "v2", config: { collectors: { actions: false } } } }),
+  );
+  const calls: string[] = [];
+  const c = configFetch();
+  const h = harness({ storage, fetch: c.f });
+  open = await setupRumWith(
+    {
+      ...OPTS,
+      consent: { initial: "granted" },
+      rum: {
+        collectors: [recorder("actions", calls), recorder("errors", calls)],
+        remoteConfig: remoteConfig({ refreshMillis: 5 }),
+      },
+    },
+    h.deps,
+  );
+  const rt = runtimeOf(open);
+  assert.ok(rt);
+  const signals: string[] = [];
+  rt.bus.subscribe((sig) => signals.push(sig.type));
+  await until(() => c.urls.length >= 1, "the first refresh");
+  assert.equal(rt.settings().configVersion, "v2", "the newest document applies meanwhile");
+  assert.deepEqual(calls, ["start errors"]);
+  // Another tab pins the session's own document; every refresh after answers 304.
+  storage.setItem(CONFIG_PINNED_STORAGE_KEY, JSON.stringify([{ version: "v1", config: {} }]));
+  const before = c.urls.length;
+  await until(() => c.urls.length > before + 1, "a 304 refresh");
+  await until(() => rt.settings().configVersion === "v1", "the session's own document");
+  assert.deepEqual(calls, ["start errors", "start actions"], "the actions collector starts");
+  assert.deepEqual(
+    signals.filter((t) => t === "config"),
+    ["config"],
+    "collectors already running (replay) hear that the session's own document arrived",
+  );
+});
+
 test("enabled false stops RUM at once and enabled true starts it again", async () => {
   const calls: string[] = [];
   const c = configFetch(

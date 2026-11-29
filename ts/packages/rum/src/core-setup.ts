@@ -944,7 +944,12 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
         killed = remote?.current()?.enabled === false;
         await activate(gen);
         if (gen !== generation || !gate.recording()) return;
-        stopRemote = remote?.start(onRemote);
+        // A refresh that changed nothing (a 304) may still find the session's own document, which
+        // another tab pinned since. A session without a version finds none.
+        stopRemote = remote?.start(onRemote, () => {
+          const s = session.current();
+          if (pinned?.id !== s?.id && sessionDocument(s)) onRemote(remote?.current());
+        });
       } catch (err) {
         // A start that failed releases the spans waiting for its session, so no export stalls.
         if (gen === generation) pending.discard();

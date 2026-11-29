@@ -237,7 +237,7 @@ export interface RemoteConfigClient {
     find(version: string | undefined): RemoteConfigDocument | undefined;
     pin?(doc: RemoteConfigDocument): void;
     refresh(): Promise<boolean>;
-    start(onChange: (doc: RemoteConfigDocument | undefined) => void): () => void;
+    start(onChange: (doc: RemoteConfigDocument | undefined) => void, onRefresh?: () => void): () => void;
 }
 
 // @public (undocumented)

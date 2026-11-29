@@ -4,8 +4,10 @@
  * synchronously, so this reads the stored values once, keeps them in memory and follows other
  * contexts' writes through storage.onChanged. Writes go to memory at once and to storage after,
  * and flush resolves once they reached storage. An update (a pin) reads the stored value afresh
- * under an extension-wide lock where the context has navigator.locks, so contexts pinning at once
- * keep every pin in order.
+ * under navigator.locks where the context runs on the extension's origin, serialized across
+ * extension-origin contexts, so contexts pinning at once keep every pin in order. A content script's
+ * navigator.locks is the host page's, so it updates without a lock. A removal runs under the same
+ * lock, and an update begun before it writes nothing.
  */
 import { diag } from "@opentelemetry/api";
 import { CONFIG_PINNED_STORAGE_KEY, CONFIG_STORAGE_KEY, type RemoteConfigStorage } from "../config/remote.ts";
@@ -24,10 +26,26 @@ export interface ConfigLocks {
 
 const KEYS = [CONFIG_STORAGE_KEY, CONFIG_PINNED_STORAGE_KEY];
 
-/** A cache over chrome.storage.local once the stored values are read, or undefined without the area. Never rejects. */
+function isExtensionOrigin(chrome: RumChromeLike): boolean {
+  const base = chrome.runtime.getURL?.("");
+  const href = globalThis.location?.href;
+  if (base === undefined || base === "" || href === undefined) return false;
+  try {
+    return new URL(href).origin === new URL(base).origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A cache over chrome.storage.local once the stored values are read, or undefined without the area.
+ * locks null updates without a lock. Never rejects.
+ */
 export async function chromeConfigStorage(
   chrome: RumChromeLike,
-  locks: ConfigLocks | undefined = (globalThis.navigator as { locks?: ConfigLocks } | undefined)?.locks,
+  locks: ConfigLocks | null | undefined = isExtensionOrigin(chrome)
+    ? (globalThis.navigator as { locks?: ConfigLocks } | undefined)?.locks
+    : undefined,
 ): Promise<(ConfigStorage & { close(): void }) | undefined> {
   const area = chrome.storage?.local;
   if (area === undefined) return undefined;
@@ -54,19 +72,27 @@ export async function chromeConfigStorage(
     values.set(key, value);
     return area.set({ [key]: value });
   };
+  const locked = (key: string, run: () => Promise<void>): void => track(locks?.request(key, run) ?? run());
+  /** Bumped by each removal, so an update begun before it writes nothing. */
+  let removals = 0;
   return {
     getItem: (key) => values.get(key) ?? null,
     setItem: (key, value) => track(set(key, value)),
     removeItem(key) {
+      removals++;
       keep(key, undefined);
-      track(area.remove(key));
+      locked(key, () => area.remove(key));
     },
     updateItem(key, fn) {
-      const update = async (): Promise<void> => {
-        keep(key, (await area.get(key))[key]);
+      const gen = removals;
+      locked(key, async () => {
+        if (gen !== removals) return;
+        const stored = (await area.get(key))[key];
+        // Removed since the update began, before or while it waited on the lock or the read.
+        if (gen !== removals) return;
+        keep(key, stored);
         await set(key, fn(values.get(key) ?? null));
-      };
-      track(locks?.request(key, update) ?? update());
+      });
     },
     async flush() {
       await Promise.all([...writes]);

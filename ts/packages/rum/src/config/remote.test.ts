@@ -201,6 +201,27 @@ test("start calls onChange with each new document, and with undefined when it go
   assert.deepEqual(seen, ["c1", "c2", undefined]);
 });
 
+test("start calls onRefresh after each refresh that changed nothing, and never after a change", async () => {
+  const { f } = scripted(
+    new Response(body("c1"), { status: 200 }),
+    new Response(null, { status: 304 }),
+    new Response(null, { status: 304 }),
+  );
+  const { c, t } = client(f);
+  const seen: string[] = [];
+  const stop = c.start(
+    (d) => seen.push(`change ${d?.version}`),
+    () => seen.push("refresh"),
+  );
+  for (let i = 0; i < 3; i++) {
+    await settle();
+    t.advance(1000);
+  }
+  await settle();
+  stop();
+  assert.deepEqual(seen.slice(0, 3), ["change c1", "refresh", "refresh"]);
+});
+
 test("a refresh that never answers does not stack requests", async () => {
   let calls = 0;
   const f = (() => {

@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createFakeExtension, type FakeExtension } from "../../../webext/src/test-support/fake-chrome.ts";
+import {
+  createFakeExtension,
+  type FakeChrome,
+  type FakeExtension,
+} from "../../../webext/src/test-support/fake-chrome.ts";
 import { CONFIG_PINNED_STORAGE_KEY, CONFIG_STORAGE_KEY, createRemoteConfig } from "../config/remote.ts";
+import { withGlobals } from "../test-support/globals.ts";
 import { manualTimers } from "../test-support/manual-timers.ts";
 import { type ConfigLocks, chromeConfigStorage } from "./config-storage.ts";
 
@@ -117,4 +122,109 @@ test("the pin entry is read at open and follows other contexts' writes", async (
   assert.equal(two.storage.getItem(CONFIG_PINNED_STORAGE_KEY), null);
   one.storage.close();
   two.storage.close();
+});
+
+/** chrome whose storage.local.get, once paused, answers only on release, with what it read before. */
+function gatedGet(chrome: FakeChrome) {
+  const area = chrome.storage?.local;
+  const storage = chrome.storage;
+  assert.ok(area && storage);
+  let gate: Promise<void> | undefined;
+  let release = (): void => {};
+  const gated: FakeChrome = {
+    ...chrome,
+    storage: {
+      ...storage,
+      local: {
+        ...area,
+        async get(key) {
+          const read = await area.get(key);
+          await gate;
+          return read;
+        },
+      },
+    },
+  };
+  return {
+    chrome: gated,
+    pause(): void {
+      gate = new Promise((r) => {
+        release = r;
+      });
+    },
+    release: () => release(),
+  };
+}
+
+test("a removal while an update waits on its read leaves the key removed, without locks", async () => {
+  const ext = createFakeExtension();
+  ext.stored.set(CONFIG_PINNED_STORAGE_KEY, "old");
+  const g = gatedGet(ext.context({ url: "chrome-extension://x/page.html" }).chrome);
+  const storage = await chromeConfigStorage(g.chrome, undefined);
+  assert.ok(storage);
+  g.pause();
+  storage.updateItem?.(CONFIG_PINNED_STORAGE_KEY, () => "pinned");
+  await ext.settle();
+  storage.removeItem(CONFIG_PINNED_STORAGE_KEY);
+  g.release();
+  await storage.flush();
+  await ext.settle();
+  assert.equal(ext.stored.has(CONFIG_PINNED_STORAGE_KEY), false, "the stale update wrote nothing back");
+  assert.equal(storage.getItem(CONFIG_PINNED_STORAGE_KEY), null);
+  storage.close();
+});
+
+test("a removal while an update waits on the lock leaves the key removed", async () => {
+  const ext = createFakeExtension();
+  const locks = fakeLocks();
+  const storage = await chromeConfigStorage(
+    ext.context({ url: "chrome-extension://x/page.html" }).chrome,
+    locks,
+  );
+  assert.ok(storage);
+  let unlock = (): void => {};
+  const gate = new Promise<void>((r) => {
+    unlock = r;
+  });
+  // Another context holds the lock.
+  const held = locks.request(CONFIG_PINNED_STORAGE_KEY, () => gate);
+  storage.updateItem?.(CONFIG_PINNED_STORAGE_KEY, () => "pinned");
+  storage.removeItem(CONFIG_PINNED_STORAGE_KEY);
+  unlock();
+  await held;
+  await storage.flush();
+  await ext.settle();
+  assert.equal(ext.stored.has(CONFIG_PINNED_STORAGE_KEY), false, "the stale update wrote nothing back");
+  assert.equal(storage.getItem(CONFIG_PINNED_STORAGE_KEY), null);
+  storage.close();
+});
+
+test("only a context on the extension's origin takes navigator.locks, never a content script's host page", async () => {
+  const requested: string[] = [];
+  const locks: ConfigLocks = {
+    async request(name, cb) {
+      requested.push(name);
+      await cb();
+    },
+  };
+  const ext = createFakeExtension();
+  const location = { href: "https://host.test/page" };
+  const restore = withGlobals({ navigator: { locks }, location });
+  try {
+    const content = await chromeConfigStorage(ext.context({ tabId: 1 }).chrome);
+    assert.ok(content);
+    content.updateItem?.(CONFIG_PINNED_STORAGE_KEY, () => "a");
+    await content.flush();
+    assert.deepEqual(requested, [], "the host page's lock manager is never used");
+    content.close();
+    location.href = `chrome-extension://${ext.id}/page.html`;
+    const page = await chromeConfigStorage(ext.context().chrome);
+    assert.ok(page);
+    page.updateItem?.(CONFIG_PINNED_STORAGE_KEY, () => "b");
+    await page.flush();
+    assert.deepEqual(requested, [CONFIG_PINNED_STORAGE_KEY], "an extension page serializes its updates");
+    page.close();
+  } finally {
+    restore();
+  }
 });
