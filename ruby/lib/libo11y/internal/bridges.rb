@@ -666,11 +666,17 @@ module Libo11y
       end
 
       # Wraps a reader's MetricStore during partial registration to track which
-      # streams succeeded so retries never register duplicates.
+      # streams succeeded so retries never register duplicates and rejected
+      # streams can be pruned from instruments.
       class StreamGuard
-        def initialize(inner, attached, lock)
+        MAX_SCAN_DEPTH = 4
+        MAX_SCAN_NODES = 64
+        private_constant :MAX_SCAN_DEPTH, :MAX_SCAN_NODES
+
+        def initialize(inner, attached, rejected, lock)
           @inner = inner
           @attached = attached
+          @rejected = rejected
           @lock = lock
         end
 
@@ -682,7 +688,14 @@ module Libo11y
           @lock.synchronize { @attached[key] = true }
           nil
         rescue StandardError
-          @lock.synchronize { @attached[key] = true } if stream_accepted?(@inner, stream)
+          accepted = stream_accepted?(@inner, stream)
+          @lock.synchronize do
+            if accepted
+              @attached[key] = true
+            else
+              @rejected[stream] = true
+            end
+          end
           raise
         end
 
@@ -709,11 +722,36 @@ module Libo11y
 
         private
 
+        # Detects whether store (an SDK MetricStore, a subclass, or a duck-typed
+        # delegator) already retained the freshly constructed stream before
+        # raising, by scanning its object references for exact identity.
         def stream_accepted?(store, stream)
-          return false unless store.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
+          references_stream?(store, stream, 0, [MAX_SCAN_NODES], {}.compare_by_identity)
+        end
 
-          streams = store.instance_variable_get(:@metric_streams)
-          streams.is_a?(Array) && streams.any? { |existing| existing.equal?(stream) }
+        def references_stream?(node, stream, depth, budget, seen)
+          return true if node.equal?(stream)
+          return false if depth >= MAX_SCAN_DEPTH || node.nil? || node == true || node == false || node.is_a?(Numeric) || node.is_a?(Symbol)
+          return false if seen.key?(node)
+
+          budget[0] -= 1
+          return false if budget[0].negative?
+
+          seen[node] = true
+          scan_children?(node, stream, depth + 1, budget, seen)
+        end
+
+        def scan_children?(node, stream, next_depth, budget, seen)
+          case node
+          when Array
+            node.any? { |el| references_stream?(el, stream, next_depth, budget, seen) }
+          when Hash
+            node.each_value.any? { |val| references_stream?(val, stream, next_depth, budget, seen) }
+          else
+            node.instance_variables.any? do |ivar|
+              references_stream?(node.instance_variable_get(ivar), stream, next_depth, budget, seen)
+            end
+          end
         end
       end
 
@@ -727,17 +765,23 @@ module Libo11y
       end
 
       # Prepended onto PeriodicMetricReader instances registered with libo11y
-      # so rejected or timed-out exports on user-injected readers propagate to
-      # Telemetry#force_flush and Telemetry#shutdown.
+      # so rejected, timed-out, or raising exports on user-injected readers
+      # propagate to Telemetry#force_flush and Telemetry#shutdown without
+      # terminating the reader's background worker thread.
       module ObservedPeriodicReader
         FLUSH_RESULT_KEY = :libo11y_periodic_export_result
 
-        def force_flush(timeout: nil)
+        def force_flush(*args, **kwargs, &)
           prev = Thread.current[FLUSH_RESULT_KEY]
           slot = []
           Thread.current[FLUSH_RESULT_KEY] = slot
           begin
-            status = super
+            status = if args.empty? && kwargs.size == 1 && kwargs.key?(:timeout) &&
+                        !Bridges.method_takes_timeout?(method(:force_flush).super_method)
+                       super(&)
+                     else
+                       super
+                     end
             return status unless status == OpenTelemetry::SDK::Metrics::Export::SUCCESS
 
             slot.find { |code| !code.nil? && code != OpenTelemetry::SDK::Metrics::Export::SUCCESS } || status
@@ -755,7 +799,9 @@ module Libo11y
           result
         rescue StandardError => e
           @libo11y_export_failures&.record(e) unless @exporter.is_a?(ObservedExporter)
-          raise
+          OpenTelemetry.handle_error(exception: e, message: "libo11y: #{@exporter.class} raised in export")
+          Thread.current[FLUSH_RESULT_KEY]&.push(OpenTelemetry::SDK::Metrics::Export::FAILURE)
+          OpenTelemetry::SDK::Metrics::Export::FAILURE
         end
 
         def record_observed_export_result(result)
@@ -787,6 +833,7 @@ module Libo11y
           @stream_lock = Mutex.new
           @tracking_streams = false
           @attached_streams = {}
+          @rejected_streams = {}.compare_by_identity
         end
 
         # @api private
@@ -804,11 +851,20 @@ module Libo11y
           @stream_lock.synchronize { @attached_streams.key?(key) }
         end
 
+        # @api private
+        def drain_rejected_streams
+          @stream_lock.synchronize do
+            drained = @rejected_streams
+            @rejected_streams = {}.compare_by_identity
+            drained
+          end
+        end
+
         def metric_store
           store = __getobj__.metric_store
           return store unless @stream_lock.synchronize { @tracking_streams }
 
-          StreamGuard.new(store, @attached_streams, @stream_lock)
+          StreamGuard.new(store, @attached_streams, @rejected_streams, @stream_lock)
         end
 
         def shutdown(timeout: nil)
@@ -855,12 +911,14 @@ module Libo11y
         end
 
         def tracer(deprecated_name = nil, deprecated_version = nil, name: nil, version: nil, attributes: nil)
+          scrubbed_attrs = Bridges.scrub_otel_value(attributes, homogeneous_arrays: true)
+          snap_attrs = scrubbed_attrs.nil? ? nil : LogCapture.otel_safe_flat_value(scrubbed_attrs, snapshot: true)
           super(
             Bridges.scrub_utf8(deprecated_name),
             Bridges.scrub_utf8(deprecated_version),
             name: Bridges.scrub_utf8(name),
             version: Bridges.scrub_utf8(version),
-            attributes: Bridges.scrub_otel_value(attributes, homogeneous_arrays: true)
+            attributes: snap_attrs
           )
         end
 
@@ -1027,10 +1085,8 @@ module Libo11y
           safe_attributes = Bridges.scrub_otel_value(attributes, homogeneous_arrays: true)
           norm_attributes = if safe_attributes.nil?
                               EMPTY_SCOPE_ATTRIBUTES
-                            elsif safe_attributes.frozen?
-                              safe_attributes
                             else
-                              safe_attributes.dup.freeze
+                              LogCapture.otel_safe_flat_value(safe_attributes, snapshot: true)
                             end
           key = [safe_name, safe_version, norm_attributes]
           @mutex.synchronize do
@@ -1090,6 +1146,7 @@ module Libo11y
           begin
             @inner.add_metric_reader(isolated)
           rescue StandardError
+            prune_rejected_streams(isolated)
             if @inner.metric_readers.any? { |known| known.equal?(isolated) }
               @partial_readers[raw] = isolated
             else
@@ -1101,6 +1158,17 @@ module Libo11y
           end
           isolated.stop_tracking_streams!
           @readers[raw] = true
+        end
+
+        def prune_rejected_streams(isolated)
+          rejected = isolated.drain_rejected_streams
+          return if rejected.empty?
+
+          entries = @internal_instruments + @meters.values.flat_map(&:tracked_instruments)
+          entries.each do |entry|
+            streams = entry.last.instance_variable_get(:@metric_streams)
+            streams.reject! { |ms| rejected.key?(ms) } if streams.is_a?(Array)
+          end
         end
 
         def ensure_sanitized_collect(raw)
@@ -1133,6 +1201,9 @@ module Libo11y
           partial.stop_tracking_streams!
           @partial_readers.delete(raw)
           @readers[raw] = true
+        rescue StandardError
+          prune_rejected_streams(partial)
+          raise
         end
 
         public
@@ -1236,7 +1307,14 @@ module Libo11y
         def create_histogram(name, explicit_bucket_boundaries: nil, **options)
           safe_name = Bridges.scrub_utf8(name)
           options = scrub_instrument_options(options)
-          options[:advisory] = (options[:advisory] || {}).merge(explicit_bucket_boundaries: explicit_bucket_boundaries) if explicit_bucket_boundaries
+          if explicit_bucket_boundaries
+            bounds = Bridges.normalize_histogram_boundaries(explicit_bucket_boundaries, source: "explicit_bucket_boundaries")
+            options[:advisory] = (options[:advisory] || {}).merge(explicit_bucket_boundaries: bounds)
+          elsif options[:advisory].is_a?(Hash) && options[:advisory].key?(:explicit_bucket_boundaries)
+            raw_bounds = options[:advisory][:explicit_bucket_boundaries]
+            bounds = Bridges.normalize_histogram_boundaries(raw_bounds, source: "advisory.explicit_bucket_boundaries")
+            options[:advisory] = options[:advisory].merge(explicit_bucket_boundaries: bounds)
+          end
           instrument = @inner.create_histogram(safe_name, **options)
           track_instrument(instrument, name: safe_name, unit: options[:unit], description: options[:description])
           PolicySyncInstrument.new(instrument, @policy)
@@ -1337,37 +1415,50 @@ module Libo11y
         end
       end
 
-      # Cycle-safe UTF-8 and OTLP int64 value scrubbing helpers.
+      # Cycle-safe, bounded UTF-8 and OTLP int64 value scrubbing helpers.
       module Sanitize
+        MAX_SCRUB_DEPTH = 256
+        private_constant :MAX_SCRUB_DEPTH
+
         module_function
 
-        def scrub_otel_value(value, active: {}.compare_by_identity, homogeneous_arrays: false)
+        def scrub_otel_value(value, active: {}.compare_by_identity, homogeneous_arrays: false, depth: 0, budget: [PII::MAX_COMPOSITE_NODES])
           case value
           when String
             SensitivityPolicy.utf8_safe(value)
           when Integer
             value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? value : value.to_s
           when Hash
-            scrub_hash(value, active: active, homogeneous_arrays: homogeneous_arrays)
+            scrub_hash(value, active: active, homogeneous_arrays: homogeneous_arrays, depth: depth, budget: budget)
           when Array
-            scrub_array(value, active: active, homogeneous_arrays: homogeneous_arrays)
+            scrub_array(value, active: active, homogeneous_arrays: homogeneous_arrays, depth: depth, budget: budget)
           else
             value
           end
         end
 
-        def scrub_hash(hash, active:, homogeneous_arrays:)
+        def scrub_hash(hash, active:, homogeneous_arrays:, depth:, budget:)
+          return {} if depth >= MAX_SCRUB_DEPTH
+
+          budget[0] -= 1
+          return {} if budget[0].negative?
+
           changed = false
           active[hash] = true
           begin
             out = {}
             hash.each do |k, v|
+              budget[0] -= 1
+              if budget[0].negative?
+                changed = true
+                break
+              end
               if (v.is_a?(Hash) || v.is_a?(Array)) && active.key?(v)
                 changed = true
                 next
               end
               nk = k.is_a?(String) ? SensitivityPolicy.utf8_safe(k) : k
-              nv = scrub_otel_value(v, active: active, homogeneous_arrays: homogeneous_arrays)
+              nv = scrub_otel_value(v, active: active, homogeneous_arrays: homogeneous_arrays, depth: depth + 1, budget: budget)
               changed = true unless nk.equal?(k) && nv.equal?(v)
               out[nk] = nv
             end
@@ -1377,17 +1468,27 @@ module Libo11y
           end
         end
 
-        def scrub_array(list, active:, homogeneous_arrays:)
+        def scrub_array(list, active:, homogeneous_arrays:, depth:, budget:)
+          return [] if depth >= MAX_SCRUB_DEPTH
+
+          budget[0] -= 1
+          return [] if budget[0].negative?
+
           changed = false
           active[list] = true
           begin
             out = []
             list.each do |el|
+              budget[0] -= 1
+              if budget[0].negative?
+                changed = true
+                break
+              end
               if (el.is_a?(Hash) || el.is_a?(Array)) && active.key?(el)
                 changed = true
                 next
               end
-              nel = scrub_otel_value(el, active: active, homogeneous_arrays: homogeneous_arrays)
+              nel = scrub_otel_value(el, active: active, homogeneous_arrays: homogeneous_arrays, depth: depth + 1, budget: budget)
               changed = true unless nel.equal?(el)
               out << nel
             end
@@ -1457,7 +1558,7 @@ module Libo11y
           updated = exemplars.map do |ex|
             val_changed = coerce_number?(ex.value)
             attrs = ex.filtered_attributes
-            scrubbed = attrs ? LogCapture.otel_safe_flat_value(attrs) : attrs
+            scrubbed = attrs ? LogCapture.otel_safe_attr_map(attrs) : attrs
             attrs_changed = !scrubbed.equal?(attrs)
             if val_changed || attrs_changed
               changed = true
@@ -1483,6 +1584,7 @@ module Libo11y
           return false unless data_point.respond_to?(:sum=)
 
           return true if %i[sum min max].any? { |field| coerce_number?(data_point.public_send(field)) }
+          return true if data_point.respond_to?(:zero_threshold=) && coerce_number?(data_point.zero_threshold)
 
           data_point.respond_to?(:explicit_bounds=) && data_point.explicit_bounds.is_a?(Array) &&
             data_point.explicit_bounds.any? { |bound| coerce_number?(bound) }
@@ -1493,10 +1595,33 @@ module Libo11y
             val = copy.public_send(field)
             copy.public_send(:"#{field}=", val.to_f) if coerce_number?(val)
           end
+          copy.zero_threshold = copy.zero_threshold.to_f if copy.respond_to?(:zero_threshold=) && coerce_number?(copy.zero_threshold)
+          coerce_explicit_bounds!(copy)
+        end
+
+        def coerce_explicit_bounds!(copy)
           return unless copy.respond_to?(:explicit_bounds=) && copy.explicit_bounds.is_a?(Array)
           return unless copy.explicit_bounds.any? { |bound| coerce_number?(bound) }
 
-          copy.explicit_bounds = copy.explicit_bounds.map { |bound| coerce_number?(bound) ? bound.to_f : bound }
+          coerced = copy.explicit_bounds.map { |bound| coerce_number?(bound) ? bound.to_f : bound }
+          counts = copy.respond_to?(:bucket_counts=) && copy.bucket_counts.is_a?(Array) ? copy.bucket_counts : nil
+          unless counts && counts.length == coerced.length + 1
+            copy.explicit_bounds = coerced
+            return
+          end
+
+          merged_bounds = []
+          merged_counts = [counts.first]
+          coerced.each_with_index do |bound, idx|
+            if !merged_bounds.empty? && bound <= merged_bounds.last
+              merged_counts[-1] += counts[idx + 1]
+            else
+              merged_bounds << bound
+              merged_counts << counts[idx + 1]
+            end
+          end
+          copy.explicit_bounds = merged_bounds
+          copy.bucket_counts = merged_counts
         end
       end
 
@@ -1510,19 +1635,51 @@ module Libo11y
         Sanitize.scrub_otel_value(value, homogeneous_arrays: homogeneous_arrays)
       end
 
+      # Validates and normalizes explicit histogram bucket boundaries to finite,
+      # strictly increasing Float values so recording-time bucket assignment
+      # matches OTLP protobuf double explicit_bounds.
+      #
+      # @raise [ArgumentError]
+      def normalize_histogram_boundaries(boundaries, source: "histogram_buckets")
+        list = Array(boundaries)
+        floats = list.map do |bound|
+          unless bound.is_a?(Numeric) && bound.real?
+            raise ArgumentError, "libo11y: #{source} boundaries must be finite real numbers, got #{bound.inspect}"
+          end
+
+          f = bound.to_f
+          raise ArgumentError, "libo11y: #{source} boundaries must be finite real numbers, got #{bound.inspect}" unless f.finite?
+
+          f
+        end
+        floats.each_cons(2) do |prev, curr|
+          next if prev < curr
+
+          raise ArgumentError, "libo11y: #{source} boundaries must remain strictly increasing as floats"
+        end
+        floats
+      end
+
       # A view's options, checked, with its attribute_keys classified as
       # metric attributes are: a secret or PII key is dropped. The SDK adds
       # those attributes to every measurement the view matches, after the
       # meter has classified the measurement's own.
       #
       # @raise [ArgumentError] for an aggregation that is not one of the
-      #   SDK's, through which the SDK would record nothing, and for
-      #   attribute_keys that do not convert to a Hash
+      #   SDK's, through which the SDK would record nothing, for explicit
+      #   histogram boundaries that are not finite and strictly increasing as
+      #   floats, and for attribute_keys that do not convert to a Hash
       def classified_view(options, policy)
         aggregation = options[:aggregation]
         unless aggregation.class.name.to_s.rpartition("::").first == "OpenTelemetry::SDK::Metrics::Aggregation"
           raise ArgumentError, "libo11y: a view needs an :aggregation from OpenTelemetry::SDK::Metrics::Aggregation, got #{aggregation.inspect}"
         end
+
+        if aggregation.is_a?(OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram)
+          raw_bounds = aggregation.instance_variable_get(:@boundaries)
+          normalize_histogram_boundaries(raw_bounds, source: "view aggregation") if raw_bounds
+        end
+
         return options if options[:attribute_keys].nil?
 
         # The SDK takes anything that converts to a Hash.
@@ -1536,8 +1693,14 @@ module Libo11y
       # and force_flush methods do. The SDK's in-memory pull exporter is one
       # whose do not.
       def takes_timeout?(object, name)
+        method_takes_timeout?(object.method(name))
+      end
+
+      def method_takes_timeout?(meth)
+        return false if meth.nil?
+
         # A keyword, not a positional parameter that happens to be named timeout.
-        object.method(name).parameters.any? { |kind, parameter| kind == :keyrest || (%i[key keyreq].include?(kind) && parameter == :timeout) }
+        meth.parameters.any? { |kind, parameter| kind == :keyrest || (%i[key keyreq].include?(kind) && parameter == :timeout) }
       end
 
       READER_OWNERSHIP_ERROR = "MetricReader cannot be registered with more than one MeterProvider"
@@ -1778,20 +1941,90 @@ module Libo11y
         end
       end
 
+      # Encodes instrumentation scope attributes and stamps the specification's
+      # resource schema URL on OTLP trace, metric, and log requests.
+      module OtlpEnvelope
+        SCOPE_ATTRS_FIBER_KEY = :libo11y_otlp_scope_attrs
+        private_constant :SCOPE_ATTRS_FIBER_KEY
+
+        module_function
+
+        def key_value(key, value)
+          Opentelemetry::Proto::Common::V1::KeyValue.new(key: Bridges.scrub_utf8(key.to_s), value: any_value(value))
+        end
+
+        def any_value(value)
+          any = Opentelemetry::Proto::Common::V1::AnyValue.new
+          case value
+          when String then any.string_value = Bridges.scrub_utf8(value)
+          when Integer
+            if value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)
+              any.int_value = value
+            else
+              any.string_value = value.to_s
+            end
+          when Float then any.double_value = value
+          when true, false then any.bool_value = value
+          when Array then any.array_value = Opentelemetry::Proto::Common::V1::ArrayValue.new(values: value.map { |el| any_value(el) })
+          when Hash then any.kvlist_value = Opentelemetry::Proto::Common::V1::KeyValueList.new(values: value.map { |k, v| key_value(k, v) })
+          end
+          any
+        end
+
+        def extract_scope_attrs(items)
+          items.group_by(&:resource).values.map do |resource_items|
+            resource_items.group_by(&:instrumentation_scope).keys.map do |scope|
+              attrs = scope.respond_to?(:attributes) ? scope.attributes : nil
+              attrs.is_a?(Hash) && !attrs.empty? ? attrs : nil
+            end
+          end
+        end
+
+        def apply(request, field, scope_field, scopes_by_resource)
+          request.public_send(field).each_with_index do |entry, r_idx|
+            entry.schema_url = Spec::SCHEMA_URL if entry.schema_url.empty?
+            next unless scope_field && scopes_by_resource
+
+            entry.public_send(scope_field).each_with_index do |scope_entry, s_idx|
+              attrs = scopes_by_resource.dig(r_idx, s_idx)
+              next unless attrs && scope_entry.scope && scope_entry.scope.attributes.empty?
+
+              attrs.each { |k, v| scope_entry.scope.attributes << key_value(k, v) }
+            end
+          end
+        end
+
+        def with_scope_attrs(items, scope_field)
+          prev = Thread.current[SCOPE_ATTRS_FIBER_KEY]
+          Thread.current[SCOPE_ATTRS_FIBER_KEY] = scope_field ? extract_scope_attrs(items) : nil
+          yield
+        ensure
+          Thread.current[SCOPE_ATTRS_FIBER_KEY] = prev
+        end
+
+        def current_scope_attrs
+          Thread.current[SCOPE_ATTRS_FIBER_KEY]
+        end
+      end
+
       # Makes an OTLP exporter write the specification's schema URL on each
-      # resource it sends. The upstream exporters do not write a schema URL.
-      # Each one builds its request and hands the bytes to its private
-      # send_bytes, so that method is the one place to add it for all three.
-      # An exporter without that method is returned as it is, and the wire
-      # test then fails.
-      def stamp_schema_url(exporter, request_class, field)
+      # resource it sends and preserve instrumentation scope attributes that
+      # opentelemetry-exporter-otlp-common omits. Each exporter builds its
+      # request and hands the bytes to send_bytes, so wrapping export and
+      # send_bytes handles all three signals uniformly.
+      def stamp_schema_url(exporter, request_class, field, scope_field = nil)
         return exporter unless exporter.respond_to?(:send_bytes, true)
 
         stamp = Module.new do
+          define_method(:export) do |data, timeout: nil|
+            items = data.is_a?(Array) ? data : data.to_a
+            OtlpEnvelope.with_scope_attrs(items, scope_field) { super(items, timeout: timeout) }
+          end
+
           define_method(:send_bytes) do |bytes, timeout:|
             unless bytes.nil?
               request = request_class.decode(bytes)
-              request.public_send(field).each { |entry| entry.schema_url = Spec::SCHEMA_URL if entry.schema_url.empty? }
+              OtlpEnvelope.apply(request, field, scope_field, OtlpEnvelope.current_scope_attrs)
               bytes = request_class.encode(request)
             end
             super(bytes, timeout: timeout)
@@ -1825,7 +2058,7 @@ module Libo11y
           ssl_verify_mode: Env.ssl_verify_mode(env_map),
           **tls
         )
-        stamp_schema_url(exporter, Opentelemetry::Proto::Collector::Trace::V1::ExportTraceServiceRequest, :resource_spans)
+        stamp_schema_url(exporter, Opentelemetry::Proto::Collector::Trace::V1::ExportTraceServiceRequest, :resource_spans, :scope_spans)
       end
 
       def build_otlp_metric_exporter(env_map)
@@ -1844,13 +2077,14 @@ module Libo11y
           default_aggregation: { histogram: histogram_aggregation(env_map) },
           **tls
         )
+        stamp_schema_url(exporter, Opentelemetry::Proto::Collector::Metrics::V1::ExportMetricsServiceRequest, :resource_metrics, :scope_metrics)
         sanitize_export = Module.new do
           def export(metrics, timeout: nil)
             super(Sanitize.sanitize_metrics(metrics), timeout: timeout)
           end
         end
         exporter.singleton_class.prepend(sanitize_export)
-        stamp_schema_url(exporter, Opentelemetry::Proto::Collector::Metrics::V1::ExportMetricsServiceRequest, :resource_metrics)
+        exporter
       end
 
       # The histogram aggregation OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION
@@ -1877,7 +2111,7 @@ module Libo11y
           ssl_verify_mode: Env.ssl_verify_mode(env_map),
           **tls
         )
-        stamp_schema_url(exporter, Opentelemetry::Proto::Collector::Logs::V1::ExportLogsServiceRequest, :resource_logs)
+        stamp_schema_url(exporter, Opentelemetry::Proto::Collector::Logs::V1::ExportLogsServiceRequest, :resource_logs, :scope_logs)
       end
     end
   end

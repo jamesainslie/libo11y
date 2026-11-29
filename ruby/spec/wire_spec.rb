@@ -758,5 +758,66 @@ RSpec.describe "What reaches the wire and the SDK" do
         receiver.stop
       end
     end
+
+    it "preserves OTLP instrumentation scope attributes, sanitizes exponential zero_threshold, and validates histogram bounds" do
+      require "bigdecimal"
+      expect do
+        Libo11y.init(
+          service_name: "bad-bounds", environment: Libo11y::Spec::Environment::TEST,
+          env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+          histogram_buckets: { "h" => [1 << 63, (1 << 63) + 1] }
+        )
+      end.to raise_error(ArgumentError, /strictly increasing as floats/)
+
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      errors = []
+      previous_handler = OpenTelemetry.error_handler
+      OpenTelemetry.error_handler = ->(exception: nil, message: nil) { errors << (exception&.message || message) }
+      begin
+        exp_agg = OpenTelemetry::SDK::Metrics::Aggregation::ExponentialBucketHistogram.new(zero_threshold: BigDecimal("0.1"))
+        tel = Libo11y.init(
+          service_name: "wire-r17",
+          version: "1.0.0",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          views: [{ name: "exp_h", aggregation: exp_agg }],
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_LOGS_EXPORTER" => "none",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
+        )
+        begin
+          tel.tracer("svc", version: "1.0", attributes: { "scope.id" => "a" }).in_span("op_a") { nil }
+          tel.tracer("svc", version: "1.0", attributes: { "scope.id" => "b" }).in_span("op_b") { nil }
+          tel.meter("svc", version: "1.0", attributes: { "scope.id" => "a" }).create_counter("hits").add(1)
+          tel.meter("svc", version: "1.0", attributes: { "scope.id" => "b" }).create_counter("hits").add(2)
+          tel.meter("svc").create_histogram("exp_h").record(1.5)
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        expect(errors).to be_empty
+        span_scopes = receiver.trace_requests.flat_map(&:resource_spans).flat_map(&:scope_spans).map do |ss|
+          [ss.scope.name, ss.scope.attributes.to_h { |kv| [kv.key, kv.value.string_value] }]
+        end
+        expect(span_scopes).to include(["svc", { "scope.id" => "a" }], ["svc", { "scope.id" => "b" }])
+
+        metric_scopes = receiver.metric_requests.flat_map(&:resource_metrics).flat_map(&:scope_metrics).map do |sm|
+          [sm.scope.name, sm.scope.attributes.to_h { |kv| [kv.key, kv.value.string_value] }, sm.metrics.map(&:name)]
+        end
+        expect(metric_scopes).to include(
+          ["svc", { "scope.id" => "a" }, ["hits"]],
+          ["svc", { "scope.id" => "b" }, ["hits"]],
+          ["svc", {}, ["exp_h"]]
+        )
+      ensure
+        OpenTelemetry.error_handler = previous_handler
+        receiver.stop
+      end
+    end
   end
 end

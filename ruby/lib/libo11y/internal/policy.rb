@@ -422,123 +422,12 @@ module Libo11y
         str.b.force_encoding(Encoding::UTF_8).scrub
       end
 
-      def safe_string(str, snapshot:)
-        safe = utf8_safe(str)
-        return safe unless snapshot && !safe.frozen?
-
-        safe.dup.freeze
+      def otel_safe_attr_map(attrs, snapshot: false)
+        OtelSafe.attr_map(attrs, snapshot: snapshot)
       end
 
-      # Scrubs a scalar, Hash, or Array attribute value for OTLP encoding:
-      # strings become valid UTF-8, integers outside signed int64 become
-      # strings, cycles are cut, and top-level flat arrays homogenize only
-      # when an out-of-range integer was coerced to a String. Returns value
-      # unchanged without allocating when nothing needed scrubbing or
-      # snapshotting. When snapshot is true, mutable Strings, Arrays, and
-      # Hashes are copied and frozen so later caller mutations cannot alter
-      # retained SDK aggregation keys.
-      def otel_safe_flat_value(value, active = nil, root = nil, top_level: true, snapshot: false)
-        case value
-        when String then safe_string(value, snapshot: snapshot)
-        when Integer then safe_integer(value, snapshot: snapshot)
-        when Hash then otel_safe_hash(value, active, root, snapshot: snapshot)
-        when Array then otel_safe_array(value, active, root, top_level: top_level, snapshot: snapshot)
-        else value
-        end
-      end
-
-      def safe_integer(value, snapshot:)
-        return value if value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)
-
-        str = value.to_s
-        snapshot ? str.freeze : str
-      end
-
-      def cycle?(node, parent, active, root)
-        node.equal?(parent) || node.equal?(root) || (!active.nil? && active.key?(node))
-      end
-
-      def otel_safe_child(child, parent, active, root, snapshot:)
-        return otel_safe_flat_value(child, active, root, top_level: false, snapshot: snapshot) unless child.is_a?(Hash) || child.is_a?(Array)
-        return otel_safe_flat_value(child, nil, parent, top_level: false, snapshot: snapshot) if active.nil? && root.nil?
-
-        if active.nil?
-          next_active = {}.compare_by_identity
-          next_active[root] = true
-          next_active[parent] = true
-          return otel_safe_flat_value(child, next_active, root, top_level: false, snapshot: snapshot)
-        end
-
-        active[parent] = true
-        begin
-          otel_safe_flat_value(child, active, root, top_level: false, snapshot: snapshot)
-        ensure
-          active.delete(parent)
-        end
-      end
-
-      def copy_hash_prefix(hash, stop_key)
-        copy = {}
-        hash.each do |hk, hv|
-          break if hk.equal?(stop_key)
-
-          copy[hk] = hv
-        end
-        copy
-      end
-
-      def otel_safe_hash(hash, active, root, snapshot: false)
-        out = nil
-        hash.each do |k, v|
-          if (v.is_a?(Hash) || v.is_a?(Array)) && cycle?(v, hash, active, root)
-            out ||= copy_hash_prefix(hash, k)
-            next
-          end
-          nk = k.is_a?(String) ? safe_string(k, snapshot: snapshot) : k
-          nv = otel_safe_child(v, hash, active, root, snapshot: snapshot)
-          if out
-            out[nk] = nv
-          elsif !nk.equal?(k) || !nv.equal?(v)
-            out = copy_hash_prefix(hash, k)
-            out[nk] = nv
-          end
-        end
-        return out.freeze if out && snapshot
-        return out if out
-        return hash.dup.freeze if snapshot && !hash.frozen?
-
-        hash
-      end
-
-      def otel_safe_array(list, active, root, top_level:, snapshot: false)
-        mapped = nil
-        int_coerced = false
-        idx = 0
-        len = list.length
-        while idx < len
-          el = list[idx]
-          if (el.is_a?(Hash) || el.is_a?(Array)) && cycle?(el, list, active, root)
-            mapped ||= list[0, idx]
-          else
-            nel = otel_safe_child(el, list, active, root, snapshot: snapshot)
-            int_coerced = true if el.is_a?(Integer) && nel.is_a?(String)
-            if mapped
-              mapped << nel
-            elsif !nel.equal?(el)
-              mapped = list[0, idx]
-              mapped << nel
-            end
-          end
-          idx += 1
-        end
-        if top_level && int_coerced && mapped.any?(String) && !mapped.all?(String)
-          mapped = mapped.map { |el| safe_string(el.to_s, snapshot: snapshot) }
-        end
-        return mapped.freeze if mapped && snapshot
-        return mapped if mapped
-        return list.dup.freeze if snapshot && !list.frozen?
-
-        list
+      def otel_safe_flat_value(value, snapshot: false)
+        OtelSafe.flat_value(value, snapshot: snapshot)
       end
 
       # Applies capture-time redaction before attr_replacer runs, while keeping
@@ -582,15 +471,22 @@ module Libo11y
       end
 
       def dirty_children?(value, walk_active:, path_len:, depth:, budget:, seen:)
-        is_hash = value.is_a?(Hash)
-        next_path = is_hash ? path_len + 1 : path_len
-        next_depth = is_hash ? 0 : depth + 1
-        enum = is_hash ? value.each_value : value.each
-        enum.each do |child|
-          budget[0] -= 1
-          return true if budget[0].negative? || Redact.redactable?(child)
-          next unless child.is_a?(Hash) || child.is_a?(Array)
-          return true if dirty_composite?(child, walk_active: walk_active, path_len: next_path, depth: next_depth, budget: budget, seen: seen)
+        if value.is_a?(Hash)
+          next_path = path_len + 1
+          value.each_value do |child|
+            budget[0] -= 1
+            return true if budget[0].negative? || Redact.redactable?(child)
+            next unless child.is_a?(Hash) || child.is_a?(Array)
+            return true if dirty_composite?(child, walk_active: walk_active, path_len: next_path, depth: 0, budget: budget, seen: seen)
+          end
+        else
+          next_depth = depth + 1
+          value.each do |child|
+            budget[0] -= 1
+            return true if budget[0].negative? || Redact.redactable?(child)
+            next unless child.is_a?(Hash) || child.is_a?(Array)
+            return true if dirty_composite?(child, walk_active: walk_active, path_len: path_len, depth: next_depth, budget: budget, seen: seen)
+          end
         end
         false
       end
@@ -679,6 +575,170 @@ module Libo11y
           end
         end
         [kept, changed]
+      end
+    end
+
+    # Bounded, cycle-safe OTLP attribute value scrubber with zero allocations
+    # on clean shallow inputs and deep snapshotting when snapshot: true.
+    module OtelSafe
+      module_function
+
+      def attr_map(attrs, snapshot: false)
+        return attrs unless attrs.is_a?(Hash)
+
+        out = nil
+        attrs.each do |k, v|
+          nk = k.is_a?(String) ? safe_string(k, snapshot: snapshot) : k
+          nv = flat_value(v, top_level: true, snapshot: snapshot)
+          out = update_hash(out, attrs, k, nk, nv) if out || !nk.equal?(k) || !nv.equal?(v)
+        end
+        finalize(out, attrs, snapshot)
+      end
+
+      def flat_value(value, active = nil, root = nil, top_level: true, snapshot: false, depth: 0, budget: nil)
+        case value
+        when String then safe_string(value, snapshot: snapshot)
+        when Integer then safe_integer(value, snapshot: snapshot)
+        when Hash then scrub_hash(value, active, root, snapshot: snapshot, depth: depth, budget: budget)
+        when Array then scrub_array(value, active, root, top_level: top_level, snapshot: snapshot, depth: depth, budget: budget)
+        else value
+        end
+      end
+
+      def safe_string(str, snapshot:)
+        safe = LogCapture.utf8_safe(str)
+        return safe unless snapshot && !safe.frozen?
+
+        safe.dup.freeze
+      end
+
+      def safe_integer(value, snapshot:)
+        return value if value.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX)
+
+        str = value.to_s
+        snapshot ? str.freeze : str
+      end
+
+      def cycle?(node, parent, active, root)
+        (node.is_a?(Hash) || node.is_a?(Array)) && (node.equal?(parent) || node.equal?(root) || (!active.nil? && active.key?(node)))
+      end
+
+      def spend_budget?(budget)
+        return true if budget.nil?
+
+        budget[0] -= 1
+        !budget[0].negative?
+      end
+
+      def finalize(copy, original, snapshot)
+        return copy.freeze if copy && snapshot
+        return copy if copy
+        return original.dup.freeze if snapshot && !original.frozen?
+
+        original
+      end
+
+      def update_hash(out, hash, orig_key, new_key, new_val)
+        out ||= copy_hash_prefix(hash, orig_key)
+        out[new_key] = new_val
+        out
+      end
+
+      def scrub_child(child, parent, active, root, snapshot:, depth:, budget:)
+        next_depth = depth + 1
+        unless child.is_a?(Hash) || child.is_a?(Array)
+          return flat_value(child, active, root, top_level: false, snapshot: snapshot, depth: next_depth, budget: budget)
+        end
+        return flat_value(child, nil, parent, top_level: false, snapshot: snapshot, depth: next_depth, budget: budget) if active.nil? && root.nil?
+
+        if active.nil?
+          next_active = {}.compare_by_identity
+          next_active[root] = true
+          next_active[parent] = true
+          return flat_value(child, next_active, root, top_level: false, snapshot: snapshot, depth: next_depth, budget: budget)
+        end
+
+        active[parent] = true
+        begin
+          flat_value(child, active, root, top_level: false, snapshot: snapshot, depth: next_depth, budget: budget)
+        ensure
+          active.delete(parent)
+        end
+      end
+
+      def copy_hash_prefix(hash, stop_key)
+        copy = {}
+        hash.each do |hk, hv|
+          break if hk.equal?(stop_key)
+
+          copy[hk] = hv
+        end
+        copy
+      end
+
+      def scrub_hash(hash, active, root, snapshot: false, depth: 0, budget: nil)
+        return snapshot ? {}.freeze : {} if depth >= Redact::MAX_DEPTH
+
+        budget ||= [PII::MAX_COMPOSITE_NODES] if depth >= 2 || hash.size > 16
+        return snapshot ? {}.freeze : {} unless spend_budget?(budget)
+
+        out = nil
+        hash.each do |k, v|
+          unless spend_budget?(budget)
+            out ||= copy_hash_prefix(hash, k)
+            break
+          end
+          if cycle?(v, hash, active, root)
+            out ||= copy_hash_prefix(hash, k)
+            next
+          end
+          nk = k.is_a?(String) ? safe_string(k, snapshot: snapshot) : k
+          nv = scrub_child(v, hash, active, root, snapshot: snapshot, depth: depth, budget: budget)
+          out = update_hash(out, hash, k, nk, nv) if out || !nk.equal?(k) || !nv.equal?(v)
+        end
+        finalize(out, hash, snapshot)
+      end
+
+      def scrub_array(list, active, root, top_level:, snapshot: false, depth: 0, budget: nil)
+        return snapshot ? [].freeze : [] if depth >= Redact::MAX_DEPTH
+
+        budget ||= [PII::MAX_COMPOSITE_NODES] if depth >= 2 || list.length > 16
+        return snapshot ? [].freeze : [] unless spend_budget?(budget)
+
+        mapped = scan_array(list, active, root, top_level: top_level, snapshot: snapshot, depth: depth, budget: budget)
+        finalize(mapped, list, snapshot)
+      end
+
+      def scan_array(list, active, root, top_level:, snapshot:, depth:, budget:)
+        mapped = nil
+        int_coerced = false
+        idx = 0
+        len = list.length
+        while idx < len
+          unless spend_budget?(budget)
+            mapped ||= list[0, idx]
+            break
+          end
+          elem = list[idx]
+          if cycle?(elem, list, active, root)
+            mapped ||= list[0, idx]
+          else
+            next_elem = scrub_child(elem, list, active, root, snapshot: snapshot, depth: depth, budget: budget)
+            int_coerced = true if elem.is_a?(Integer) && next_elem.is_a?(String)
+            mapped = append_item(mapped, list, idx, next_elem) if mapped || !next_elem.equal?(elem)
+          end
+          idx += 1
+        end
+        if top_level && int_coerced && mapped.any?(String) && !mapped.all?(String)
+          mapped = mapped.map { |item| safe_string(item.to_s, snapshot: snapshot) }
+        end
+        mapped
+      end
+
+      def append_item(mapped, list, idx, next_elem)
+        mapped ||= list[0, idx]
+        mapped << next_elem
+        mapped
       end
     end
   end

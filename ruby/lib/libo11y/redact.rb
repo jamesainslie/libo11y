@@ -13,6 +13,8 @@ module Libo11y
 
     # Nesting deeper than this renders as REDACTED.
     MAX_DEPTH = 32
+    # Maximum nodes examined in one Redact.render call.
+    MAX_NODES = 2048
 
     PASSTHROUGH = 0
     MASK = 1
@@ -209,53 +211,82 @@ module Libo11y
     end
 
     # Returns value with every Secret, Masked and Fields object inside it
-    # rendered. Hashes and Arrays are walked. Nesting past MAX_DEPTH and a
-    # reference back into the value being walked (or any active ancestor
-    # passed in active) render as REDACTED.
+    # rendered. Hashes and Arrays are walked within MAX_DEPTH and MAX_NODES.
+    # Nesting past MAX_DEPTH, nodes past MAX_NODES, and a reference back into
+    # the value being walked (or any active ancestor passed in active) render
+    # as REDACTED.
     def self.render(value, active: nil)
       seen = {}.compare_by_identity
       active&.each_key { |obj| seen[obj] = true }
-      protect(value, PASSTHROUGH, 0, seen)
+      protect(value, PASSTHROUGH, 0, seen, [MAX_NODES])
     end
 
     # floor is the strictest protection of the fields that hold value.
-    def self.protect(value, floor, depth, active)
+    def self.protect(value, floor, depth, active, budget)
       return REDACTED if floor >= REDACT || depth > MAX_DEPTH
+
+      budget[0] -= 1
+      return REDACTED if budget[0].negative?
 
       case value
       when nil then nil
       when Secret then REDACTED
       when Masked then value.to_s
-      when Fields, Hash, Array then protect_composite(value, floor, depth, active)
+      when Fields, Hash, Array then protect_composite(value, floor, depth, active, budget)
       else floor == MASK ? mask_string(value) : value
       end
     end
 
-    def self.protect_composite(value, floor, depth, active)
+    def self.protect_composite(value, floor, depth, active, budget)
       return REDACTED if active.key?(value)
 
       active[value] = true
       begin
         case value
-        when Fields then protect_fields(value, floor, depth, active)
-        when Hash then value.to_h { |k, v| [k.to_s, protect(v, floor, depth + 1, active)] }
-        else value.map { |v| protect(v, floor, depth + 1, active) }
+        when Fields then protect_fields(value, floor, depth, active, budget)
+        when Hash then protect_hash(value, floor, depth, active, budget)
+        else protect_array(value, floor, depth, active, budget)
         end
       ensure
         active.delete(value)
       end
     end
 
-    def self.protect_fields(value, floor, depth, active)
-      field_specs(value, TAG_OF.fetch(floor, :passthrough)).each_with_object({}) do |(name, tag), out|
+    def self.protect_hash(value, floor, depth, active, budget)
+      out = {}
+      value.each do |k, v|
+        break if budget[0] <= 0
+
+        out[k.to_s] = protect(v, floor, depth + 1, active, budget)
+      end
+      out
+    end
+
+    def self.protect_array(value, floor, depth, active, budget)
+      out = []
+      value.each do |v|
+        break if budget[0] <= 0
+
+        out << protect(v, floor, depth + 1, active, budget)
+      end
+      out
+    end
+
+    def self.protect_fields(value, floor, depth, active, budget)
+      out = {}
+      field_specs(value, TAG_OF.fetch(floor, :passthrough)).each do |name, tag|
+        break if budget[0] <= 0
+
         out[name.to_s] = if tag == :redact
+                           budget[0] -= 1
                            REDACTED
                          else
                            level = tag == :passthrough ? PASSTHROUGH : LEVELS.fetch(tag)
-                           protect(read_field(value, name), level, depth + 1, active)
+                           protect(read_field(value, name), level, depth + 1, active, budget)
                          end
       end
+      out
     end
-    private_class_method :protect, :protect_composite, :protect_fields
+    private_class_method :protect, :protect_composite, :protect_hash, :protect_array, :protect_fields
   end
 end

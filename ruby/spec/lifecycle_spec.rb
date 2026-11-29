@@ -1122,6 +1122,138 @@ RSpec.describe "Telemetry lifecycle" do
       expect(report.metrics_error).to be_a(Libo11y::ExporterError)
     end
 
+    it "keeps periodic workers alive past transient exceptions, supports zero-arg force_flush, prunes rejected streams, and snapshots scope attrs" do
+      # 1. Transient exception on scheduled export keeps worker alive and runs exporter shutdown.
+      transient_exporter = Class.new do
+        attr_reader :exports, :shutdowns
+
+        def initialize
+          @exports = 0
+          @shutdowns = 0
+          @failed = false
+        end
+
+        def export(_metrics, timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          unless @failed
+            @failed = true
+            raise "transient export failure"
+          end
+          @exports += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+
+        def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @shutdowns += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new
+
+      # 2. Zero-arg force_flush subclass on PeriodicMetricReader works cleanly.
+      zero_arg_reader = Class.new(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) do
+        attr_reader :flushes
+
+        def initialize(**)
+          @flushes = 0
+          super
+        end
+
+        def force_flush
+          @flushes += 1
+          super
+        end
+      end.new(exporter: transient_exporter, export_interval_millis: 30)
+
+      handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: zero_arg_reader
+      )
+      begin
+        scope_arr = ["original"]
+        m1 = handle.meter("scoped", attributes: { "tag" => scope_arr })
+        scope_arr[0] = "changed"
+        m2 = handle.meter("scoped", attributes: { "tag" => ["changed"] })
+        expect(m1).not_to equal(m2)
+        expect(m1.instance_variable_get(:@inner).instance_variable_get(:@instrumentation_scope).attributes).to eq("tag" => ["original"])
+
+        c = m1.create_counter("c_tick")
+        c.add(1)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2.0
+        while transient_exporter.exports < 1 && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          c.add(1)
+          sleep 0.02
+        end
+        expect(transient_exporter.exports).to be >= 1
+        expect(handle.force_flush(timeout: 5)).to be(true)
+
+        # 3. Pre-super raise prunes rejected stream; duck-typed delegating store avoids duplicates.
+        pre_super = Class.new(OpenTelemetry::SDK::Metrics::State::MetricStore) do
+          def initialize
+            super
+            @failed = false
+          end
+
+          def add_metric_stream(stream)
+            unless @failed
+              @failed = true
+              raise "pre super"
+            end
+            super
+          end
+        end.new
+        pre_reader = Class.new do
+          attr_reader :metric_store
+
+          def initialize(store) = @metric_store = store
+          def collect = @metric_store.collect
+          def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end.new(pre_super)
+
+        raw_c = c.instance_variable_get(:@inner)
+        before_streams = raw_c.instance_variable_get(:@metric_streams).length
+        expect { handle.meter_provider.add_metric_reader(pre_reader) }.to raise_error(RuntimeError, "pre super")
+        expect(raw_c.instance_variable_get(:@metric_streams).length).to eq(before_streams)
+        expect { handle.meter_provider.add_metric_reader(pre_reader) }.not_to raise_error
+
+        duck_store = Class.new do
+          def initialize
+            @backing = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+            @failed = false
+          end
+
+          def add_metric_stream(stream)
+            @backing.add_metric_stream(stream)
+            return if @failed
+
+            @failed = true
+            raise "duck post delegate"
+          end
+
+          def collect = @backing.collect
+        end.new
+        duck_reader = Class.new do
+          attr_reader :metric_store
+
+          def initialize(store) = @metric_store = store
+          def collect = @metric_store.collect
+          def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          def shutdown(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end.new(duck_store)
+
+        expect { handle.meter_provider.add_metric_reader(duck_reader) }.to raise_error(RuntimeError, "duck post delegate")
+        expect { handle.meter_provider.add_metric_reader(duck_reader) }.not_to raise_error
+        c.add(5)
+        expect(duck_reader.collect.count { |m| m.name == "c_tick" }).to eq(1)
+      ensure
+        expect(handle.shutdown(timeout: 5).ok?).to be(true)
+      end
+      expect(transient_exporter.shutdowns).to eq(1)
+    end
+
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
       mp = OpenTelemetry::SDK::Metrics::MeterProvider
       expect(mp.const_defined?(:READER_OWNERS, false)).to be(true)

@@ -277,21 +277,38 @@ module Libo11y
             key, value = pair.to_s.split("=", 2)
             next if value.nil?
 
-            meta = normalize_metadata(raw_meta)
+            meta = restore_metadata(raw_meta)
             decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(trim_ows(value)))
             builder.set_value(trim_ows(key), decoded, metadata: meta)
           end
         end
       end
 
+      # Strips empty property segments while preserving raw non-empty segments,
+      # matching Go's otel/baggage normalizeMetadata for wire filtering and
+      # 8192-byte size checks.
       def normalize_metadata(raw_meta)
+        return nil if raw_meta.nil? || raw_meta.empty?
+
+        cleaned = raw_meta.split(";", -1).reject(&:empty?).join(";")
+        cleaned.empty? ? nil : cleaned
+      end
+
+      # Normalizes property whitespace and percent-encoding for restored
+      # baggage metadata, matching Go's Property.String().
+      def restore_metadata(raw_meta)
         return nil if raw_meta.nil? || raw_meta.empty?
 
         cleaned = raw_meta.split(";", -1).filter_map do |segment|
           next if segment.empty?
 
           key, value = trim_ows(segment).split("=", 2)
-          value.nil? ? trim_ows(key) : "#{trim_ows(key)}=#{trim_ows(value)}"
+          if value.nil?
+            trim_ows(key)
+          else
+            decoded = replace_invalid_utf8_bytes(URI.decode_uri_component(trim_ows(value)))
+            "#{trim_ows(key)}=#{value_escape(decoded)}"
+          end
         end.join(";")
         cleaned.empty? ? nil : cleaned
       end

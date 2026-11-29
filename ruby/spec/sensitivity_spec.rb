@@ -921,6 +921,30 @@ RSpec.describe "Sensitivity classification on every signal" do
       after = GC.stat(:total_allocated_objects)
       expect(after - before).to be < 50
     end
+
+    it "bounds DAG metric attributes, deep native log bodies, and aligns exemplar overflow normalization" do
+      dag = ["leaf"]
+      30.times { dag = [dag, dag] }
+      deep = "leaf"
+      5_000.times { deep = [deep] }
+
+      Libo11y::Testing.start_recorder do |rec|
+        counter = rec.telemetry.meter("m").create_counter("c_dag")
+        counter.add(1, attributes: { "d" => dag })
+        expect(rec.metrics.find { |m| m.name == "c_dag" }.data_points.first.value).to eq(1)
+
+        raw_logger = rec.telemetry.logger_provider.logger(name: "raw")
+        raw_logger.on_emit(body: deep)
+        raw_logger.on_emit(body: dag)
+        expect(rec.logs.length).to eq(2)
+      end
+
+      ex = OpenTelemetry::SDK::Metrics::Exemplar::Exemplar.new(
+        { "ids" => [1, 1 << 70], "mixed" => [1, "x"] }, 1, 123_456, "\x01" * 8, "\x02" * 16
+      )
+      sanitized = Libo11y::Internal::Bridges::Sanitize.sanitize_exemplars([ex]).first.first
+      expect(sanitized.filtered_attributes).to eq("ids" => ["1", (1 << 70).to_s], "mixed" => [1, "x"])
+    end
   end
 end
 

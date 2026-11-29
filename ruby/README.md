@@ -124,7 +124,7 @@ libo11y owns an injected exporter, processor or reader from the start and shuts 
 
 ### Upstream internals
 
-libo11y uses three parts of the OpenTelemetry Ruby gems that those gems call internal: the OTLP exporters' private send method, where it adds the resource schema URL; the metrics SDK's view selector, with which it decides whether a view replaces a built-in one; and `MeterProvider::READER_OWNERS` / `READER_OWNERS_MUTEX`, with which it enforces single-provider metric reader ownership across plain SDK and libo11y meter providers. So the gemspec holds the three OTLP exporters, the metrics SDK and the logs SDK to the minor versions the suite runs against. A newer minor version needs a libo11y release.
+libo11y uses several parts of the OpenTelemetry Ruby gems that those gems call internal: the OTLP exporters' private `send_bytes` method, where it adds the resource schema URL and instrumentation scope attributes; the metrics SDK's view selector and `ExplicitBucketHistogram` `@boundaries`, with which it validates explicit bucket boundaries and decides whether a view replaces a built-in one; `MeterProvider::READER_OWNERS` / `READER_OWNERS_MUTEX`, `MeterProvider.reader_config`, `register_with_new_metric_store`, `MetricStore` `@metric_streams`, and instrument `@metric_streams`, with which it enforces single-provider metric reader ownership and duplicate-free partial retries; and `PeriodicMetricReader`'s private `export` method, with which it observes injected periodic reader export failures without terminating the background worker thread. So the gemspec holds the three OTLP exporters, the metrics SDK and the logs SDK to the minor versions the suite runs against. A newer minor version needs a libo11y release.
 
 ## Per-signal guarantees and caveats
 

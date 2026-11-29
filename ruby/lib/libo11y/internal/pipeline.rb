@@ -247,7 +247,7 @@ module Libo11y
         buckets.each do |name, boundaries|
           next if views.any? { |view| HistogramBuckets.selected_by?(view, name) }
 
-          safe_bounds = Array(boundaries).map { |b| Bridges::Sanitize.coerce_number?(b) ? b.to_f : b }
+          safe_bounds = Bridges.normalize_histogram_boundaries(boundaries, source: "histogram_buckets[#{name.inspect}]")
           aggregation = OpenTelemetry::SDK::Metrics::Aggregation::ExplicitBucketHistogram.new(boundaries: safe_bounds)
           # Selected by its meter too, so a histogram of the same name in
           # the caller's own meter is not given these boundaries.

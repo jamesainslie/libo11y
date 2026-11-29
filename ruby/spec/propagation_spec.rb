@@ -440,11 +440,17 @@ RSpec.describe "Propagation beyond a request" do
       empty_prop_filtered = Libo11y::Detached::Carrier.new(traceparent, "", "k=v;;p,=bad")
       expect(Libo11y::Detached::Carrier.unmarshal_text(empty_prop_filtered.marshal_text).baggage).to eq("k=v;;p")
 
-      ws_prop = Libo11y::Detached::Carrier.new(traceparent, "", "a=1; ,k=v;\t,c=3; ;p,b=2; p = 1 ")
-      expect(Libo11y::Detached::Carrier.unmarshal_text(ws_prop.marshal_text).baggage).to eq("b=2; p = 1 ")
+      ws_prop = Libo11y::Detached::Carrier.new(traceparent, "", "a=1; ,k=v;\t,c=3; ;p,b=2; p = %41 ")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(ws_prop.marshal_text).baggage).to eq("b=2; p = %41 ")
       restored_ws = Libo11y::Detached.restore_baggage(ws_prop)
       expect(OpenTelemetry::Baggage.values(context: restored_ws)).to eq("b" => "2")
-      expect(OpenTelemetry::Baggage.raw_entries(context: restored_ws)["b"].metadata).to eq("p=1")
+      expect(OpenTelemetry::Baggage.raw_entries(context: restored_ws)["b"].metadata).to eq("p=A")
+
+      dup_ws = Libo11y::Detached::Carrier.new(traceparent, "", "a=1; p = x ,a=1;p=x,invalid")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(dup_ws.marshal_text).baggage).to eq("a=1;p=x")
+
+      padded_overflow = Libo11y::Detached::Carrier.new(traceparent, "", "keep=yes,x=#{"%FF" * 900};#{" " * 100}p=1")
+      expect(Libo11y::Detached::Carrier.unmarshal_text(padded_overflow.marshal_text).baggage).to eq("keep=yes")
     end
 
     it "does not fail a request, an outbound call or the handle's own inject and extract" do
