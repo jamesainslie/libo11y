@@ -49,12 +49,16 @@ adhere to [Semantic Versioning](https://semver.org/).
   and gated injected metric readers share, and adds `ExemplarStore.clear()`
   to clear buffered exemplars on consent revocation.
 - `@libo11y/web` exports the `OtlpSignal` type used by the web extension
-  messaging protocol, and `PersistentQueue.claim()` adds an optional
-  `match` predicate applied atomically inside the claim transaction.
-  `@libo11y/rum` `RetentionBuffer.flush()` adds an optional `allowed`
-  guard. `@libo11y/core/testing` exports the types used by its test
-  platform and exemplar store, and `@libo11y/react-native/expo` exports
-  its referenced option types.
+  messaging protocol, `PersistentQueue.claim()` adds an optional `match`
+  predicate applied atomically inside the claim transaction, and
+  `PersistentQueue.clear()` and `Delivery.clear()` add an optional
+  `requireSuccess` flag. `@libo11y/rum` exports `RemoteConfigStorage`
+  (with optional `updateItem`), adds `{ type: "config" }` to `RumSignal`,
+  exports `CONFIG_PINNED_STORAGE_KEY` from `./core` and `./internal`, and
+  adds an optional `allowed` guard to `RetentionBuffer.flush()`.
+  `@libo11y/core/testing` exports the types used by its test platform and
+  exemplar store, and `@libo11y/react-native/expo` exports its referenced
+  option types.
 
 ### Changed
 
@@ -324,6 +328,36 @@ adhere to [Semantic Versioning](https://semver.org/).
   captures `grantEpoch` before awaiting `refreshConsent()` so forwarded
   batches paused during consent refresh cannot survive a revoke and queue
   under a later grant.
+- `@libo11y/core`, `@libo11y/web` and `@libo11y/webext`: buffered log
+  records are tagged with their active grant generation so a revocation
+  flush that hits its deadline never exports pre-revoke logs after a
+  regrant; built-in and injected metric exporters hold exports closed
+  until a post-revocation cumulative baseline is established even when an
+  earlier slow collection finishes after a regrant; `consent.grant()`
+  routes a newly asserted privacy-signal denial of an active grant
+  through full revocation cleanup; `@libo11y/webext` persists a monotonic
+  revocation generation across `chrome.storage.local` so sleeping workers
+  and live contexts never miss a revoke followed by a regrant;
+  `LogPipeline` preserves cyclic back-edges and over-depth boundary nodes
+  past normalization so PII hashes and violation counts match
+  `policy.tokenOf()` and Go; and `SensitivityPolicy.logAttributes()`
+  allocates a fresh 2048-node `CompositeWalk` per top-level composite
+  attribute with zero node cost for scalar array elements, matching Go.
+- `@libo11y/rum`, `@libo11y/rum-replay` and `@libo11y/rum-react-native`:
+  `RetentionBuffer.flush()` checks eligibility before opening storage and
+  always removes a batch once handed to delivery; remote config pins are
+  stored separately under `libo11y.rum.config.pinned` (serialized across
+  extension contexts via `updateItem` and preloaded/cleared in React
+  Native and webext) so stale-context pins never overwrite a newer
+  document or ETag and fetch saves never drop in-memory pins; and
+  `rum-replay` starts a waiting recording when a resumed session's exact
+  remote config document arrives later without restarting an already
+  running recording.
+- `@libo11y/sourcemaps`: upload confirmation requires `201 Created` and a
+  JSON body with a non-empty `key` before reporting success or deleting
+  local maps under `--delete`, HTTP error bodies are redacted before
+  truncation, and transport error cause chains are sanitized before being
+  attached to `UploadError.cause`.
 
 ## [0.4.0] - 2026-11-27
 
