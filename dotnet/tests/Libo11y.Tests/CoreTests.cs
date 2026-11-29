@@ -455,6 +455,93 @@ public sealed class CoreTests : IDisposable
         rec.AssertConforms();
     }
 
+    [Fact]
+    public void Logger_ExportsTheTemplateWithoutRenderingClassifiedValues()
+    {
+        using var recorder = new O11yRecorder();
+        const string template = "sending request with {http.request.header.authorization}";
+        recorder.Telemetry.Logger.LogInformation(template, "classified credential");
+
+        Assert.Equal(template, Assert.Single(recorder.SinkRecords).Body);
+        var console = Assert.Single(recorder.ConsoleRecords());
+        Assert.Equal(template, console["msg"].GetString());
+        Assert.DoesNotContain("http.request.header.authorization", console.Keys);
+        var exported = Assert.Single(recorder.Logs());
+        Assert.Equal(template, exported.Body);
+        Assert.DoesNotContain("http.request.header.authorization", exported.Attributes.Keys);
+    }
+
+    [Fact]
+    public void Log_AppliesThePiiHashOnceBeforeFanOut()
+    {
+        const string attribute = "device.id";
+        const string value = "example-device";
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.PiiMode = PiiMode.Hash;
+            options.PiiHashKey = Encoding.UTF8.GetBytes("0123456789abcdef0123456789abcdef");
+            options.ResourceAttributes[attribute] = value;
+        });
+
+        recorder.Telemetry.Log(LogLevel.Information, "device connected", new Dictionary<string, object?>
+        {
+            [attribute] = value,
+        });
+
+        string expected = Assert.IsType<string>(recorder.Telemetry.ResourceAttributes[attribute]);
+        Assert.StartsWith("hmac-sha256:", expected);
+        Assert.Equal(expected, Assert.Single(recorder.ConsoleRecords())[attribute].GetString());
+        Assert.Equal(expected, Assert.Single(recorder.SinkRecords).Attributes[attribute]);
+        Assert.Equal(expected, Assert.Single(recorder.Logs()).Attributes[attribute]);
+
+        var violations = Assert.Single(recorder.Metrics(), metric => metric.Name == SpecMetrics.SchemaViolations);
+        var counts = new List<long>();
+        foreach (ref readonly var point in violations.GetMetricPoints())
+        {
+            foreach (var tag in point.Tags)
+            {
+                if (tag.Key == SpecAttributes.Signal && Equals(tag.Value, Signal.Logs))
+                {
+                    counts.Add(point.GetSumLong());
+                }
+            }
+        }
+        Assert.Equal(1, Assert.Single(counts));
+    }
+
+    [Fact]
+    public void Log_ReplacerCannotSetTheReservedCorrelationKeys()
+    {
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.AttrReplacer = (_, key, value) => key switch
+            {
+                "app.trace" => ("trace_id", value),
+                "app.span" => ("span_id", value),
+                _ => (key, value),
+            };
+        });
+        using var activity = new Activity("request").SetIdFormat(ActivityIdFormat.W3C).Start();
+
+        recorder.Telemetry.Log(LogLevel.Information, "request handled", new Dictionary<string, object?>
+        {
+            ["app.trace"] = "caller-trace",
+            ["app.span"] = "caller-span",
+        });
+
+        var console = Assert.Single(recorder.ConsoleRecords());
+        Assert.Equal(activity.TraceId.ToHexString(), console["trace_id"].GetString());
+        Assert.Equal(activity.SpanId.ToHexString(), console["span_id"].GetString());
+        var sink = Assert.Single(recorder.SinkRecords);
+        Assert.DoesNotContain("trace_id", sink.Attributes.Keys);
+        Assert.DoesNotContain("span_id", sink.Attributes.Keys);
+        var exported = Assert.Single(recorder.Logs());
+        Assert.Equal(activity.TraceId.ToHexString(), exported.TraceId);
+        Assert.Equal(activity.SpanId.ToHexString(), exported.SpanId);
+        Assert.DoesNotContain("trace_id", exported.Attributes.Keys);
+        Assert.DoesNotContain("span_id", exported.Attributes.Keys);
+    }
+
     private sealed class PaymentPayload
     {
         public int Id { get; init; }
