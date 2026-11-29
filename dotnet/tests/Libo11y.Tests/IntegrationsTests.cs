@@ -162,4 +162,30 @@ public sealed class IntegrationsTests
         Assert.Equal("SELECT * FROM users WHERE email = ? AND id = ?", dbSpan.GetTagItem("db.query.text"));
         Assert.Contains(rec.Metrics(), m => m.Name == "db.client.operation.duration");
     }
+
+    [Theory]
+    [InlineData("postgresql", "SELECT $$private$$", "SELECT ?")]
+    [InlineData("mysql", """SELECT 'a\'private'""", null)]
+    [InlineData("mssql", "SELECT 'private'", null)]
+    public void DbClient_RecordsErrorTypeWithoutCopyingDriverText(string system, string sql, string? expectedQuery)
+    {
+        const string parentSource = "db.error.parent";
+        using var recorder = new O11yRecorder(options => options.ActivitySources = [parentSource]);
+        using var source = new ActivitySource(parentSource);
+        var client = new O11yDbClient(system, telemetry: recorder.Telemetry);
+        var failure = new InvalidOperationException("driver included a private literal");
+
+        using (var parent = source.StartActivity("request"))
+        {
+            Assert.NotNull(parent);
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() =>
+                client.Execute<int>(sql, () => throw failure)));
+        }
+
+        var span = Assert.Single(recorder.Spans(), span => span.Kind == ActivityKind.Client);
+        Assert.Equal(ActivityStatusCode.Error, span.Status);
+        Assert.Null(span.StatusDescription);
+        Assert.Equal(typeof(InvalidOperationException).FullName, span.GetTagItem("error.type"));
+        Assert.Equal(expectedQuery, span.GetTagItem("db.query.text"));
+    }
 }

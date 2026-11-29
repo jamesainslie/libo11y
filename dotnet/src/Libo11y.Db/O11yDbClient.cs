@@ -41,7 +41,6 @@ public sealed class O11yDbClient
     public T Execute<T>(string sql, Func<T> action, string? operation = null)
     {
         string op = operation ?? SqlSanitizer.ExtractOperation(sql);
-        string? sanitized = SqlSanitizer.Sanitize(sql, _dbSystem);
 
         var metricTags = new List<KeyValuePair<string, object?>>
         {
@@ -78,6 +77,7 @@ public sealed class O11yDbClient
         if (activity is not null)
         {
             foreach (var (k, v) in metricTags) activity.SetTag(k, v);
+            string? sanitized = SqlSanitizer.Sanitize(sql, _dbSystem);
             if (!string.IsNullOrEmpty(sanitized)) activity.SetTag("db.query.text", sanitized);
         }
 
@@ -87,7 +87,7 @@ public sealed class O11yDbClient
         }
         catch (Exception ex)
         {
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.SetStatus(ActivityStatusCode.Error);
             activity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
             metricTags.Add(new("error.type", ex.GetType().FullName ?? ex.GetType().Name));
             throw;
