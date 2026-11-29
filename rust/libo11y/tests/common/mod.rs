@@ -3,7 +3,7 @@
 #![allow(dead_code, reason = "each test binary uses a different part")]
 
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use opentelemetry::{Context, Value};
 use opentelemetry_sdk::Resource;
@@ -110,6 +110,16 @@ impl Gate {
         *open.lock().expect("gate") = true;
         cv.notify_all();
     }
+
+    /// Opens the gate after `delay` on a background thread so a blocking hook
+    /// regression fails an elapsed-time bound instead of hanging the test.
+    pub fn open_after(&self, delay: Duration) {
+        let gate = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            gate.open();
+        });
+    }
 }
 
 /// Opens its gate when dropped, so a hung export ends with the test.
@@ -212,6 +222,16 @@ pub struct ShutdownCounter(Arc<std::sync::atomic::AtomicUsize>);
 impl ShutdownCounter {
     pub fn count(&self) -> usize {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits up to `timeout` for `count()` to reach `want`, then asserts exact
+    /// equality so asynchronous background teardown under load does not flake.
+    pub fn wait_for(&self, want: usize, timeout: Duration, label: &str) {
+        let deadline = Instant::now() + timeout;
+        while self.count() < want && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(self.count(), want, "{label}");
     }
 
     fn bump(&self) {
@@ -345,5 +365,23 @@ impl SpanProcessor for PanickingShutdown {
 
     fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
         panic!("injected span processor shutdown panic")
+    }
+}
+
+impl PushMetricExporter for PanickingShutdown {
+    async fn export(&self, _: &ResourceMetrics) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        panic!("injected metric exporter shutdown panic")
+    }
+
+    fn temporality(&self) -> opentelemetry_sdk::metrics::Temporality {
+        opentelemetry_sdk::metrics::Temporality::Cumulative
     }
 }
