@@ -209,8 +209,18 @@ Requires Zig 0.17.1.
   original headers, which on a cross-origin redirect still held the trace
   context and privileged headers it was meant to strip.
 - `o11yhttp.Client` does not send a typed `Authorization` or `Host` header
-  (`headers.authorization`, `headers.host`) to another origin after a
-  redirect. Only the header lists were stripped.
+  (`headers.authorization`, `headers.host`) or sensitive `extra_headers`
+  (`Authorization`, `Proxy-Authorization`, `Cookie`, `Host`) to another
+  origin after a redirect, and always rebuilds configured propagation
+  headers from the current context so caller-supplied `baggage` is not
+  forwarded when `baggage_egress_allow` filters all members.
+- `o11yhttp.Client` advances past interim 1xx responses (such as
+  `103 Early Hints`) until the final response head, preserves manual
+  `handle_continue = false` handling for `100 Continue` without ending the
+  span early, and marks upgraded `101 Switching Protocols` connections
+  closing so they are never returned to the HTTP connection pool.
+- `o11yhttp.Server` and `o11yhttpz.Middleware` record the percent-decoded
+  request path on `url.path`, matching Go's `otelhttp`.
 - `o11yhttp.Client.fetch` returns an error for a response body that does
   not decompress. It dereferenced a null error and crashed.
 - `o11yhttp.Client` treats a 1xx, 204 or 304 response as having no body,

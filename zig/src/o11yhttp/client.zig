@@ -356,13 +356,14 @@ pub const Client = struct {
 
         for (extra) |h| {
             const shadowed = headerInList(h.name, inj.headers.items) or
-                (!allow_prop and nameInSlice(h.name, prop_fields));
+                nameInSlice(h.name, prop_fields) or
+                (!same_origin and isSensitiveRedirectHeader(h.name));
             if (!shadowed) try wire.append(arena, h);
         }
         if (keep_priv) {
             for (privileged) |h| {
                 const shadowed = headerInList(h.name, inj.headers.items) or
-                    (!allow_prop and nameInSlice(h.name, prop_fields));
+                    nameInSlice(h.name, prop_fields);
                 if (!shadowed) {
                     try priv_out.append(arena, h);
                     try wire.append(arena, h);
@@ -480,6 +481,9 @@ pub const ClientRequest = struct {
     left_origin: bool = false,
     /// Whether the last response received is one that never has a body.
     bodyless: bool = false,
+    /// Set after returning an interim `100 Continue` response to a caller with
+    /// `handle_continue = false`, until a final response head is received.
+    awaiting_final_head: bool = false,
     /// Whether `receiveHead` ends the span. `Client.fetch` clears it and
     /// ends the span after it has read the body.
     finish_on_head: bool = true,
@@ -519,12 +523,50 @@ pub const ClientRequest = struct {
         redirect_buffer: []u8,
     ) std.http.Client.Request.ReceiveHeadError!std.http.Client.Response {
         var aux_buf = redirect_buffer;
+        const max_interim_heads: usize = 16;
+        var interim_heads: usize = 0;
         while (true) {
             var resp = self.raw.receiveHead(&.{}) catch |err| {
                 self.recordFailure(err);
                 return err;
             };
             const head = &resp.head;
+            if (head.status == .@"continue" and !self.raw.handle_continue) {
+                // Caller opted into manual 100 Continue handling. Return the
+                // interim head without ending the span, and reset reader state
+                // so the follow-up receiveHead reads the final response head.
+                self.bodyless = true;
+                self.awaiting_final_head = true;
+                if (self.raw.reader.state == .received_head) {
+                    self.raw.reader.state = .ready;
+                }
+                return resp;
+            }
+            if (head.status == .switching_protocols) {
+                // An upgraded connection is no longer speaking HTTP and must
+                // not be returned to the client's connection pool.
+                self.awaiting_final_head = false;
+                self.bodyless = true;
+                if (self.raw.connection) |conn| conn.closing = true;
+                if (self.finish_on_head) self.finishWith(head.status);
+                return resp;
+            }
+            if (head.status.class() == .informational) {
+                // Other 1xx responses (e.g. 102 Processing, 103 Early Hints)
+                // have no body and are followed by another response head on
+                // the same connection.
+                interim_heads += 1;
+                if (interim_heads > max_interim_heads) {
+                    if (self.raw.connection) |conn| conn.closing = true;
+                    self.recordFailure(error.HttpHeadersInvalid);
+                    return error.HttpHeadersInvalid;
+                }
+                if (self.raw.reader.state == .received_head) {
+                    self.raw.reader.state = .ready;
+                }
+                continue;
+            }
+            self.awaiting_final_head = false;
             // As in `std.http.Client.Request.receiveHead`: any response to
             // HEAD, and a 304, ends at its header block and is returned
             // as it is, never followed as a redirect.
@@ -657,6 +699,12 @@ pub const ClientRequest = struct {
             self.span.end();
         }
         if (self.has_raw) {
+            // If the caller stopped after a manual 100 Continue without
+            // reading the final response, never return the connection to the
+            // HTTP pool.
+            if (self.awaiting_final_head) {
+                if (self.raw.connection) |conn| conn.closing = true;
+            }
             // `Request.deinit` drains an unread body so the connection can
             // be reused. A bodyless response has none, and a 304 can name
             // a Content-Length it never sends, so the drain would wait.
@@ -675,6 +723,16 @@ pub const ClientRequest = struct {
         self.client.finishError(&self.span, self.parent_ctx, self.info, self.start_time, err);
     }
 };
+
+/// Reports whether `name` is a credential or origin-bound header that must
+/// never be forwarded across a cross-origin redirect even when supplied via
+/// `extra_headers`.
+fn isSensitiveRedirectHeader(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "authorization") or
+        std.ascii.eqlIgnoreCase(name, "proxy-authorization") or
+        std.ascii.eqlIgnoreCase(name, "cookie") or
+        std.ascii.eqlIgnoreCase(name, "host");
+}
 
 /// Reports whether a response with `status` never has a body: 1xx, 204
 /// and 304 (RFC 9110 section 6.4.1).

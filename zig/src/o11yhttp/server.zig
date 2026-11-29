@@ -174,7 +174,7 @@ pub const Server = struct {
         }
         attrs_buf[attr_n] = o11y.kv("url.scheme", self.options.scheme);
         attr_n += 1;
-        attrs_buf[attr_n] = o11y.kv("url.path", sreq.path_str);
+        attrs_buf[attr_n] = o11y.kv("url.path", decoded_path);
         attr_n += 1;
         if (sreq.header("host")) |host_hdr| {
             const hp = common.parseHostPort(host_hdr, common.defaultPortForScheme(self.options.scheme));
