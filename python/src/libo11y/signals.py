@@ -134,62 +134,6 @@ def shutdown_on_signals(
     return report
 
 
-@contextmanager
-def _async_signal_handlers(
-    loop: asyncio.AbstractEventLoop,
-    signals: Iterable[signal.Signals] | None,
-    triggered: asyncio.Event,
-    *,
-    has_stop_event: bool,
-) -> Generator[None]:
-    """Install POSIX loop.add_signal_handler callbacks while restoring prior signal handlers."""
-    if threading.current_thread() is not threading.main_thread():
-        if not has_stop_event:
-            raise RuntimeError("signal shutdown requires the main thread or an explicit stop_event")
-        yield
-        return
-
-    sig_list = list(dict.fromkeys(_default_signals() if signals is None else signals))
-    previous: dict[signal.Signals, _SignalHandler | int] = {}
-    installed: list[signal.Signals] = []
-    use_fallback = False
-
-    try:
-        for sig in sig_list:
-            handler = signal.getsignal(sig)
-            if handler is None:
-                raise RuntimeError(f"the previous handler for {sig.name} cannot be restored")
-            previous[sig] = handler
-            try:
-                loop.add_signal_handler(sig, triggered.set)
-                installed.append(sig)
-            except NotImplementedError:
-                use_fallback = True
-                break
-        if use_fallback:
-            for sig in installed:
-                loop.remove_signal_handler(sig)
-                signal.signal(sig, previous[sig])
-            installed.clear()
-            previous.clear()
-
-            def _trigger() -> None:
-                loop.call_soon_threadsafe(triggered.set)
-
-            with _signal_handlers(
-                sig_list,
-                _trigger,
-                has_stop_event=has_stop_event,
-            ):
-                yield
-            return
-        yield
-    finally:
-        for sig in installed:
-            loop.remove_signal_handler(sig)
-            signal.signal(sig, previous[sig])
-
-
 async def ashutdown_on_signals(
     telemetry: Telemetry,
     *,
@@ -198,15 +142,17 @@ async def ashutdown_on_signals(
     timeout: float | None = None,
     stop_event: asyncio.Event | None = None,
 ) -> ShutdownReport:
-    """Wait asynchronously and restore signal handlers before running the callback."""
+    """Wait asynchronously, preserving existing event loop signal registrations."""
     budget = _budget(telemetry, timeout)
     loop = asyncio.get_running_loop()
     triggered = stop_event if stop_event is not None else asyncio.Event()
 
+    def trigger() -> None:
+        loop.call_soon_threadsafe(triggered.set)
+
     try:
-        with _async_signal_handlers(
-            loop, signals, triggered, has_stop_event=stop_event is not None
-        ):
+        # asyncio does not expose existing loop signal callbacks for restoration.
+        with _signal_handlers(signals, trigger, has_stop_event=stop_event is not None):
             await triggered.wait()
     except asyncio.CancelledError:
         await telemetry.ashutdown(timeout=budget)

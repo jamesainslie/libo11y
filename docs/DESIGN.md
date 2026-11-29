@@ -161,8 +161,8 @@ overriding SDK option (`OTEL_GO_X_PER_SERIES_START_TIMESTAMPS` and
 `OTEL_GO_X_DEPRECATED_RUNTIME_METRICS`) still apply, and keys named in
 `OTEL_RESOURCE_ATTRIBUTES` that the library resource does not define are
 exported with empty values because the OTEL providers always merge the
-environment resource. In Python, two upstream SDK reads have no constructor
-override (see [PARITY.md](PARITY.md)).
+environment resource. In Python, the upstream OTLP exporters still read
+`OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED` (see [PARITY.md](PARITY.md)).
 
 Service identity: `service.name` must resolve from option or environment;
 implementations refuse to start production telemetry as `unknown_service`.

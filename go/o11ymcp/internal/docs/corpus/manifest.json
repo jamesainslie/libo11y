@@ -277,8 +277,8 @@
       "path": "docs/DESIGN.md",
       "title": "libo11y design contract",
       "category": "docs",
-      "sha256": "deca7c1fc9738ae98085a6f90bb0b18efa785906c0d40bcfd637ba7f67668732",
-      "bytes": 15165
+      "sha256": "2a9115560383002e6f929dd152ebdd567ae085c6994e0a888dfdabc1e4300de6",
+      "bytes": 15195
     },
     {
       "path": "docs/PARITY.md",
@@ -361,8 +361,8 @@
       "path": "python/README.md",
       "title": "libo11y (Python)",
       "category": "readme",
-      "sha256": "81eb4d00eb934ac938484c6398b7eda40cf07357d40ba3ad5e07a4324ebced21",
-      "bytes": 13531
+      "sha256": "36979c302d4a2a427086d48651b61df16d0566370887fcb88840c2e73d8971ed",
+      "bytes": 13462
     },
     {
       "path": "ruby/README.md",

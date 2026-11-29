@@ -988,7 +988,7 @@ def test_httpx_redirect_strips_cross_mount_undeclared_and_filtered_hop_headers()
             mounts={"http://origin-a.test": t1, "http://origin-b.test": t2},
             follow_redirects=True,
         ) as client:
-            resp = client.get("http://origin-a.test/start")
+            resp = client.get("http://origin-a.test/start", headers={"x-custom-trace": "example"})
             assert resp.status_code == 200
         assert "x-custom-trace" not in seen_cross
         assert "x-undeclared" not in seen_cross
@@ -1136,6 +1136,7 @@ def test_requests_copied_redirect_next_and_uninstrumented_adapter_strip_headers(
 
     import requests.adapters
     from opentelemetry import baggage, context
+    from opentelemetry.propagators.composite import CompositePropagator
 
     seen_hops: list[tuple[str, dict[str, str]]] = []
 
@@ -1164,7 +1165,10 @@ def test_requests_copied_redirect_next_and_uninstrumented_adapter_strip_headers(
     bag_ctx = baggage.set_baggage("tenant", "acme")
     tok = context.attach(bag_ctx)
     try:
-        with start_recorder() as rec:
+        with (
+            start_recorder() as rec,
+            start_recorder(propagators=(CompositePropagator(()),)) as destination,
+        ):
             # 1. Instrumented http:// redirecting to an UNINSTRUMENTED https:// adapter.
             sess1 = requests.Session()
             sess1.mount("http://", o11y_requests.HTTPAdapter(telemetry=rec.telemetry))
@@ -1176,9 +1180,14 @@ def test_requests_copied_redirect_next_and_uninstrumented_adapter_strip_headers(
 
             # 2. Both adapters instrumented; copy response.next before sending and send both.
             sess2 = requests.Session()
-            o11y_requests.mount(sess2, telemetry=rec.telemetry)
+            sess2.mount("http://", o11y_requests.HTTPAdapter(telemetry=rec.telemetry))
+            sess2.mount("https://", o11y_requests.HTTPAdapter(telemetry=destination.telemetry))
             try:
-                r = sess2.get("http://origin.example/start", allow_redirects=False)
+                r = sess2.get(
+                    "http://origin.example/start",
+                    headers={"baggage": "demo=blue"},
+                    allow_redirects=False,
+                )
                 assert r.next is not None
                 next_copy = r.next.copy()
                 assert sess2.send(r.next).status_code == 200
@@ -1303,6 +1312,23 @@ def test_requests_slot_only_raw_proxy_readlines_positive_hint_ends_span_on_eof(
             assert len(_client_spans(rec)) == 1
         finally:
             sess.close()
+
+
+def test_requests_raw_stream_keeps_span_open_after_response_is_collected() -> None:
+    import gc
+    import weakref
+
+    with start_recorder() as rec, _loopback(_Seen()) as url, _session(rec) as session:
+        response = session.get(url, stream=True)
+        raw = response.raw
+        response_ref = weakref.ref(response)
+        del response
+        gc.collect()
+
+        assert response_ref() is None
+        assert _client_spans(rec) == []
+        assert raw.read() == b"ok"
+        assert len(_client_spans(rec)) == 1
 
 
 def test_requests_exact_length_raw_read_ends_span_without_close() -> None:

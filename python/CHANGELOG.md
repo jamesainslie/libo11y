@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Regenerated the Python bindings for libo11y spec 1.3.0.
 - `force_flush()` now returns a truth-testable `ShutdownReport` with per-signal errors and timeouts, matching `shutdown()`.
 - `setup()` now installs delegating global tracer, meter, and logger providers once per process so repeated setups and cached global instruments work without touching private OpenTelemetry `Once` internals, and rejects foreign host providers with `ForeignProvider`.
 - Renamed gRPC duration histograms to `rpc.server.call.duration` and `rpc.client.call.duration`, measured in seconds.
@@ -75,12 +76,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserved sequential `LogRecordProcessor` enrichment while re-enforcing `SensitivityPolicy` after each user processor and snapshotting records at export-processor boundaries only when later processors follow.
 - Bounded direct OTLP `Logger.emit()` composite attributes before SDK normalization while preserving original composite values for `SensitivityPolicy` tokenization and violation accounting so `PIIMode.HASH` tokens correlate across spans, stdlib logs, and direct OTLP logs.
 - Deferred span and log string length truncation past PII hashing (including nested span, event, and link values) so `hmac-sha256:` tokens match across all signals and are never truncated.
-- Replaced `threading.Event.set()` in synchronous `shutdown_on_signals` handlers with lock-free self-pipe notification, used `loop.add_signal_handler` on POSIX in `ashutdown_on_signals` while restoring prior handlers, and set `timed_out=("shutdown",)` on follower shutdown timeouts.
+- Synchronous signal shutdown notifies through a nonblocking pipe. Asynchronous signal shutdown preserves existing event loop signal callbacks.
+- A caller waiting on another shutdown reports `timed_out=("shutdown",)` if its deadline expires.
 - Required exported OTLP logs in `Recorder.assert_triangle()` and sequence-of-mapping checks in `Recorder.assert_conforms()`.
 - Added PEP 440 prerelease version normalization and rejected SemVer prerelease tags that normalize to PEP 440 post-releases in `scripts/python-release-check.sh`.
 - Kept zero `detached.Carrier` semantics consistent in `restore_baggage`/`start_linked` and prevented invalid ambient `OTEL_PROPAGATORS` from failing telemetry-less middleware requests before `setup()`.
 - Preserved real `urllib3.HTTPResponse` objects and full `io.IOBase` semantics on `libo11y.requests` responses, tracking active read depth and buffered decoded data so exact-length `raw.read(n)` finishes spans while `DecodeError` keeps spans open.
-- Injected outbound HTTP headers into isolated per-send copies in `libo11y.httpx` and `libo11y.requests` (keeping caller requests, raw header casing/order, and concurrent sends untouched), added `weakref.finalize` span cleanup for abandoned partial streams, recorded stream `close()`/`release_conn()`/`aclose()` and `iter_raw()`/`aiter_raw()`/`iter_bytes()`/`aiter_bytes()` errors, and replaced `requests` redirect provenance tracking with eviction-free `_TrackedHooks`.
+- Inject outbound HTTP headers into isolated per-send copies in `libo11y.httpx` and `libo11y.requests`, preserving caller header casing and order. Client spans finish when abandoned streams are collected. A `requests` raw stream keeps its span open if it outlives the response.
+- Record exceptions from stream read and close operations on the client span.
+- Instrumented cross-origin redirects clear propagation headers declared at any instrumented hop in the redirect chain, even when the clients use different propagators.
 - Bounded ASGI/WSGI authority port parsing, omitted scheme-default ports (`80`/`443`), and preserved active WSGI body errors when `close()` also raises.
 - Migrated async Connect `ServerInterceptor` to per-step isolated unary/streaming protocols, combined repeated inbound `baggage` headers, hardened async orphan finalization so suspended tasks do not pin event loops, and preserved active server and client handler/stream errors when `close()`/`aclose()` also raises.
 - Guarded `libo11y.grpc` client `propagator.inject()` and metadata preparation inside the shared `ErrorGuard`, preserved single-use iterator metadata even when propagation injects nothing, stripped stale `baggage` metadata when egress filtering removes all keys, and finalized gRPC and DB-API client spans on `BaseException`/`SystemExit`.

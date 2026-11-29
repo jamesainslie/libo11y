@@ -209,7 +209,7 @@ def test_sync_signal_delivery_wakes_without_deadlocking() -> None:
     subprocess.run([sys.executable, "-c", script], check=True, timeout=10)
 
 
-def test_async_signal_delivery_via_loop_signal_handler_restores_prior_handler() -> None:
+def test_async_signal_delivery_restores_prior_handler() -> None:
     import subprocess
     import sys
 
@@ -233,4 +233,40 @@ def test_async_signal_delivery_via_loop_signal_handler_restores_prior_handler() 
         "    assert signal.getsignal(signal.SIGUSR1) is prior\n"
         "asyncio.run(main())\n"
     )
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=10)
+
+
+def test_async_shutdown_preserves_host_loop_signal_registration() -> None:
+    import subprocess
+    import sys
+
+    if not hasattr(signal, "SIGUSR1"):
+        pytest.skip("SIGUSR1 not available")
+
+    script = """\
+import asyncio
+import signal
+
+import libo11y
+
+async def main():
+    telemetry = libo11y.init(
+        env=libo11y.HERMETIC, service_name="sig-test", environment="test",
+        console_enabled=False, runtime_metrics=False,
+    )
+    loop = asyncio.get_running_loop()
+    host_notified = asyncio.Event()
+    loop.add_signal_handler(signal.SIGUSR1, host_notified.set)
+    stopping = asyncio.Event()
+    stopping.set()
+    report = await libo11y.ashutdown_on_signals(
+        telemetry, signals=(signal.SIGUSR1,), stop_event=stopping,
+    )
+    assert report.ok
+
+    signal.raise_signal(signal.SIGUSR1)
+    await asyncio.wait_for(host_notified.wait(), timeout=1)
+
+asyncio.run(main())
+"""
     subprocess.run([sys.executable, "-c", script], check=True, timeout=10)

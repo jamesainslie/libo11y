@@ -11,8 +11,10 @@ import httpx
 from libo11y._internal.http_common import (
     BodySpanGuard,
     ClientExchange,
+    HTTPInstruments,
     InstrumentResolver,
     Origin,
+    RedirectOrigin,
     origin_of,
     protocol_version,
     sanitize_url_full,
@@ -22,6 +24,8 @@ from libo11y._internal.http_common import (
 )
 
 if TYPE_CHECKING:
+    from opentelemetry.propagators.textmap import TextMapPropagator
+
     from libo11y.telemetry import Telemetry
 
 type HTTPXFilter = Callable[[httpx.Request], bool]
@@ -29,13 +33,23 @@ type HTTPXPropagateFn = Callable[[httpx.URL], bool]
 
 _SCOPE_NAME: Final[str] = "libo11y.httpx"
 # httpx copies a request's extensions onto the request it builds to follow a
-# redirect, so this key carries the first hop's origin across hops and across
-# mounted transports.
+# redirect. This key carries the first hop's origin and propagation fields
+# across mounted transports.
 _ORIGIN_EXTENSION: Final[str] = "libo11y.origin"
 
 
 def _url_origin(url: httpx.URL) -> Origin:
     return origin_of(url.scheme, url.host, url.port)
+
+
+def _remember_redirect(
+    request: httpx.Request,
+    response: httpx.Response,
+    redirect: RedirectOrigin,
+    propagator: TextMapPropagator,
+) -> None:
+    if response.has_redirect_location:
+        request.extensions[_ORIGIN_EXTENSION] = redirect.with_propagator(propagator)
 
 
 def _clone_request_for_send(request: httpx.Request) -> httpx.Request:
@@ -79,23 +93,27 @@ class _Instrumentation:
     def admits(self, request: httpx.Request) -> bool:
         return self._filter is None or self._filter(request)
 
-    def hop_policy(self, request: httpx.Request) -> tuple[bool, bool]:
-        """Return (same_origin, allow_prop) and stamp first-hop origin."""
+    def hop_policy(self, request: httpx.Request) -> tuple[bool, bool, RedirectOrigin]:
+        """Decide propagation for this hop using the first instrumented origin."""
         origin = _url_origin(request.url)
         first_origin: object = request.extensions.get(_ORIGIN_EXTENSION)
-        if first_origin is None:
-            request.extensions[_ORIGIN_EXTENSION] = origin
-            same_origin = True
-        else:
-            same_origin = first_origin == origin
+        redirect = (
+            first_origin if isinstance(first_origin, RedirectOrigin) else RedirectOrigin(origin)
+        )
+        same_origin = redirect.origin == origin
         allow_prop = same_origin and should_propagate(self._propagate_fn, request.url)
-        return same_origin, allow_prop
+        return same_origin, allow_prop, redirect
 
-    def start_exchange(self, request: httpx.Request) -> ClientExchange:
+    def instruments(self) -> HTTPInstruments:
+        return self._instruments.resolve()
+
+    def start_exchange(
+        self, request: httpx.Request, instruments: HTTPInstruments
+    ) -> ClientExchange:
         """Start the client span for a hop without mutating headers yet."""
         url = request.url
         return ClientExchange(
-            self._instruments.resolve(),
+            instruments,
             method_raw=request.method,
             url_full=sanitize_url_full(str(url)),
             host=url.host,
@@ -103,12 +121,6 @@ class _Instrumentation:
             peer_service=self._peer_service,
             scheme=url.scheme,
         )
-
-    def strip_outbound(self, headers: httpx.Headers) -> None:
-        strip_headers(self._instruments.resolve().propagator, headers)
-
-    def strip_egress(self, headers: httpx.Headers) -> None:
-        strip_egress_cleared(self._instruments.resolve().propagator, headers)
 
 
 class _ObservedSyncByteStream(httpx.SyncByteStream):
@@ -300,24 +312,30 @@ class SyncTransport(httpx.BaseTransport):
         self._instrumentation = _Instrumentation(telemetry, filter, propagate_fn, peer_service)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        same_origin, allow_prop = self._instrumentation.hop_policy(request)
-        if not self._instrumentation.admits(request):
+        same_origin, allow_prop, redirect = self._instrumentation.hop_policy(request)
+        admitted = self._instrumentation.admits(request)
+        instruments = self._instrumentation.instruments()
+        propagator = instruments.propagator
+        if not admitted:
             outbound = _clone_request_for_send(request)
             if not same_origin:
-                self._instrumentation.strip_outbound(outbound.headers)
+                strip_headers(propagator, outbound.headers, redirect.fields)
             else:
-                self._instrumentation.strip_egress(outbound.headers)
-            return self._inner.handle_request(outbound)
-        exchange = self._instrumentation.start_exchange(request)
+                strip_egress_cleared(propagator, outbound.headers)
+            response = self._inner.handle_request(outbound)
+            _remember_redirect(request, response, redirect, propagator)
+            return response
+        exchange = self._instrumentation.start_exchange(request, instruments)
         with exchange.observe():
             outbound = _clone_request_for_send(request)
             if allow_prop:
                 exchange.inject(outbound.headers)
             elif not same_origin:
-                exchange.strip(outbound.headers)
+                exchange.strip(outbound.headers, redirect.fields)
             else:
                 exchange.strip_egress_cleared(outbound.headers)
             response = self._inner.handle_request(outbound)
+            _remember_redirect(request, response, redirect, propagator)
             _observe_sync_response(exchange, response)
             return response
 
@@ -344,24 +362,30 @@ class AsyncTransport(httpx.AsyncBaseTransport):
         self._instrumentation = _Instrumentation(telemetry, filter, propagate_fn, peer_service)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        same_origin, allow_prop = self._instrumentation.hop_policy(request)
-        if not self._instrumentation.admits(request):
+        same_origin, allow_prop, redirect = self._instrumentation.hop_policy(request)
+        admitted = self._instrumentation.admits(request)
+        instruments = self._instrumentation.instruments()
+        propagator = instruments.propagator
+        if not admitted:
             outbound = _clone_request_for_send(request)
             if not same_origin:
-                self._instrumentation.strip_outbound(outbound.headers)
+                strip_headers(propagator, outbound.headers, redirect.fields)
             else:
-                self._instrumentation.strip_egress(outbound.headers)
-            return await self._inner.handle_async_request(outbound)
-        exchange = self._instrumentation.start_exchange(request)
+                strip_egress_cleared(propagator, outbound.headers)
+            response = await self._inner.handle_async_request(outbound)
+            _remember_redirect(request, response, redirect, propagator)
+            return response
+        exchange = self._instrumentation.start_exchange(request, instruments)
         with exchange.observe():
             outbound = _clone_request_for_send(request)
             if allow_prop:
                 exchange.inject(outbound.headers)
             elif not same_origin:
-                exchange.strip(outbound.headers)
+                exchange.strip(outbound.headers, redirect.fields)
             else:
                 exchange.strip_egress_cleared(outbound.headers)
             response = await self._inner.handle_async_request(outbound)
+            _remember_redirect(request, response, redirect, propagator)
             _observe_async_response(exchange, response)
             return response
 
