@@ -8,6 +8,7 @@ import ing.o11y.libo11y.internal.OrderedFlush;
 import ing.o11y.libo11y.internal.PolicyBridges;
 import ing.o11y.libo11y.internal.ResourceComposer;
 import ing.o11y.libo11y.internal.SensitivityPolicy;
+import ing.o11y.libo11y.internal.SeverityNames;
 import ing.o11y.libo11y.spec.AppRegistryValidator;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.GlobalOpenTelemetry;
@@ -807,22 +808,12 @@ public final class O11y {
         return cfg;
     }
 
-    /** Names a log level as Go's slog does: DEBUG, INFO, WARN, ERROR, and DEBUG-4 below DEBUG. */
-    private static String levelName(Severity level) {
-        int n = level == null ? Severity.INFO.getSeverityNumber() : level.getSeverityNumber();
-        if (n <= Severity.TRACE4.getSeverityNumber()) {
-            return "DEBUG-4";
-        }
-        if (n <= Severity.DEBUG4.getSeverityNumber()) {
-            return "DEBUG";
-        }
-        if (n <= Severity.INFO4.getSeverityNumber()) {
-            return "INFO";
-        }
-        if (n <= Severity.WARN4.getSeverityNumber()) {
-            return "WARN";
-        }
-        return "ERROR";
+    /**
+     * Names a log level as Go's {@code slog.Level.String()} does, the text the console {@code level}
+     * field and the OTLP severity text also carry. No configured level means INFO.
+     */
+    private static String levelName(@Nullable Severity level) {
+        return SeverityNames.slogName(level == null ? Severity.INFO : level);
     }
 
     /**

@@ -5,7 +5,7 @@ Java 21+ implementation of the libo11y telemetry contract ([docs/DESIGN.md](../d
 This README describes the code on `main`, which has changes that are not
 released yet. [CHANGELOG.md](CHANGELOG.md) lists them under `Unreleased`.
 The README for the latest release is at the
-[`java/v0.1.0` tag](https://github.com/libo11y/libo11y/blob/java/v0.1.0/java/README.md).
+[`java/v0.1.0` tag](https://github.com/jamesainslie/libo11y/blob/java/v0.1.0/java/README.md).
 
 ## Modules (`groupId: ing.o11y`)
 
@@ -78,7 +78,7 @@ with its POM, sources and javadoc in Maven repository layout. Download and
 unpack it next to your build:
 
 ```sh
-curl -fsSLO https://github.com/libo11y/libo11y/releases/download/java/v0.1.0/libo11y-java-v0.1.0-maven-repository.tar.gz
+curl -fsSLO https://github.com/jamesainslie/libo11y/releases/download/java/v0.1.0/libo11y-java-v0.1.0-maven-repository.tar.gz
 tar -xzf libo11y-java-v0.1.0-maven-repository.tar.gz
 ```
 
@@ -179,6 +179,9 @@ event per request. `libo11y.http.server-timing=true` adds a
 - libo11y's own JSON console output is off by default when the Logback
   appender is installed, because Boot's console appender already prints each
   line the appender forwards. It is on when the appender is not installed.
+  With `libo11y.console-enabled=true` and the appender installed, the starter
+  detaches the root logger's console appenders, so each line prints once, and
+  restores them when the context closes.
 - The starter contributes its observation handlers and predicates to Boot's
   `ObservationRegistry`. It defines its own registry only when no other bean
   provides one.
@@ -187,7 +190,10 @@ event per request. `libo11y.http.server-timing=true` adds a
   so `/healthz` ignores `/app/healthz` in an application deployed at `/app`.
   A malformed pattern fails startup.
 - An `O11yOptionsCustomizer` bean receives the `O11yOptions.Builder` before the
-  handle is built, for options that have no property.
+  handle is built, for options that have no property. It is also the only way
+  to choose `PiiMode.KEEP`.
+- A malformed `libo11y.pii-hash-key` fails startup with `PII_HASH_KEY`, and the
+  message quotes no part of the key.
 - The starter ships Spring Boot configuration metadata, so an IDE completes
   and documents the `libo11y.*` properties.
 
@@ -200,7 +206,7 @@ event per request. `libo11y.http.server-timing=true` adds a
 | `libo11y.environment` | unset | `deployment.environment.name`, one of the spec's environment names |
 | `libo11y.extra-environments` | empty | environment names accepted besides the spec's own |
 | `libo11y.strict-identity` | `true` | fails startup when the service name or environment is missing or invalid |
-| `libo11y.pii-mode` | `DROP` | `DROP`, `HASH` or `KEEP` for PII-classified attributes |
+| `libo11y.pii-mode` | `DROP` | `DROP` or `HASH` for PII-classified attributes. `KEEP` fails startup with `INVALID_OPTION`. Choose it in code with an `O11yOptionsCustomizer` |
 | `libo11y.pii-hash-key` | unset | the `HASH` key as raw UTF-8 text, or `base64:` or `hex:` followed by the encoded key |
 | `libo11y.exemplar-filter` | unset | the exemplar filter. Unset uses `OTEL_METRICS_EXEMPLAR_FILTER` or trace-based |
 | `libo11y.runtime-metrics` | `true` | records the JVM runtime metrics |
@@ -302,6 +308,10 @@ such as one from an application registry.
   installs a no-op global, so call `setup` before anything reads the global.
 - `O11y.init` returns a handle without touching any global and runs no canary.
   Use it in tests and with dependency injection.
+- The explicit identity options, such as `serviceName` and `environment`, are
+  trimmed before they are validated and exported, as Go trims them. Histogram
+  buckets that are not finite and strictly ascending fail with
+  `INVALID_OPTION`.
 - A configuration error is an `O11yException`, and `code()` names it:
   `ALREADY_SETUP`, `NO_SERVICE_NAME`, `NO_ENVIRONMENT`, `INVALID_ENVIRONMENT`,
   `PII_HASH_KEY`, `INVALID_APP_REGISTRY`, `CANARY_REJECTED`,
@@ -314,13 +324,17 @@ such as one from an application registry.
   ran, the final batch among them. The deadline defaults to
   `O11yOptions.Builder.shutdownTimeout`, 5 seconds. The first call does the
   work, and later or concurrent calls get the same report.
-- For each failed signal, shutdown emits `o11y.telemetry.dropped` to the
-  console and extra sinks, which are still running.
+- Shutdown releases the global and publishes its report first. Then, for each
+  failed signal, it emits `o11y.telemetry.dropped` to the console and extra
+  sinks, never to the OTLP log leg, and waits for those writes until the
+  deadline at most.
 - `Telemetry.forceFlush(Duration)` exports everything buffered without
-  stopping the pipelines and returns a `ShutdownReport` in the same form.
+  stopping the pipelines and returns a `ShutdownReport` in the same form. Each
+  signal flushes on its own thread, so one blocked processor cannot hold the
+  others.
 - `close()` shuts down with the shutdown timeout and never throws. A failed
   shutdown is written to the console sink, or through `java.util.logging` when
-  the console sink is off.
+  the console sink is off. The write waits until the shutdown deadline at most.
 - `Signals.shutdownOnSignals(telemetry, timeout, beforeShutdown)` registers a
   JVM shutdown hook. The hook gives `beforeShutdown` at most half the budget
   and then shuts the telemetry down with what remains.
@@ -343,9 +357,12 @@ initialisation. `serviceName`, `environment` and `resourceAttributes` win over
 - OTLP settings: `OTEL_EXPORTER_OTLP_PROTOCOL` (`http/protobuf`, the default,
   or `grpc`), `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`,
   `OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_EXPORTER_OTLP_COMPRESSION`. Each has a
-  per-signal form, such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which wins
-  over the general one. Any other protocol, `http/json` included, fails with
-  `UNSUPPORTED_PROTOCOL`.
+  per-signal form, such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which replaces
+  the general one whole. A per-signal header list is not merged with the
+  general list, so credentials for one collector never reach another. A blank
+  per-signal variable, or an invalid per-signal timeout or compression, leaves
+  the general one in effect. Any other protocol, `http/json` included, fails
+  with `UNSUPPORTED_PROTOCOL`.
 - TLS: `OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` and
   `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, and their per-signal forms, name PEM
   files. A client key needs its certificate, and an unreadable file fails with
@@ -376,7 +393,8 @@ default, as the OpenTelemetry specification asks.
 Hermetic mode, `O11yOptions.Builder.hermetic()` or `env(O11yEnv.HERMETIC)`,
 reads none of these variables. Only options and library defaults apply, and a
 signal with nothing injected exports nothing. `env(Map)` reads the given map
-instead of the process environment. `-Dotel.*` system properties are not read.
+instead of a copy of the process environment, taken when the options are
+built. `-Dotel.*` system properties are not read.
 
 ## Container ID
 
@@ -408,7 +426,14 @@ does not cover.
 - Every meter from `Telemetry.meter(...)`, `Telemetry.meterProvider()` and the
   global provider applies the policy to data points and exemplars.
   `O11yOptions.Builder.addView` registers a view, and the policy still applies
-  to the stream the view produces.
+  to the stream the view produces. A synchronous instrument reports the SDK's
+  `isEnabled()`, so it reports `false` on a meter the SDK's meter
+  configuration disables.
+- With `opentelemetry-api-incubator` on the classpath, as OpenTelemetry
+  instrumentation brings it, these meters' instrument builders implement the
+  incubator's `Extended*Builder` interfaces and pass attribute advice to the
+  SDK. The policy still classifies the advised attributes. libo11y declares
+  the incubator as an optional dependency.
 - `Telemetry.policy()` returns the handle's `SensitivityClassifier`, which
   answers `sensitivityOf(key)` and `isMetricDisallowed(key)`.
   `SensitivityMeterFilter` takes one to strip Micrometer tags.
@@ -417,6 +442,24 @@ does not cover.
   `X` of the same length, or as nothing. A record's generated `toString()`
   still prints raw component values. Keep such a value in `Secret` or
   `Masked`, or log the record through the structured logger, which scrubs it.
+  `Masked` never weakens what it wraps: a wrapped `Secret` stays `REDACTED`.
+- `Redact.scrub` judges every value by its runtime class. A class renders as a
+  map of its fields when a protected value is reachable from it, or when a
+  field's declared type does not fix what it holds: `Object`, an interface,
+  an abstract class, a type variable, a class that is not final, a
+  `Throwable` type, or a JDK container such as `Map<String, Object>`. So a
+  subclass that adds a protected field is protected wherever it is held.
+  Other classes render as their `toString()`.
+- JDK objects are never printed blindly. Strings, numbers, booleans and enums
+  pass through unchanged. `UUID`, `URI`, `Path`, the `java.time` values and
+  similar text values render as their text. Maps, iterables and arrays are
+  walked element by element. `Optional`, references, atomics, map entries and
+  a completed `Future` render as what they hold. Any other JDK object renders
+  `REDACTED`.
+- A plain map keeps each key's text, so the sensitivity policy judges every
+  entry on its own key. A key that could carry protection renders as
+  `REDACTED`, and the values of keys with the same text are listed under that
+  key.
 - `Redact.scrub` renders a `Throwable` as its `toString()`, masked under a
   mask, when nothing reachable from it could carry protection. That covers
   its fields, its cause chain and its suppressed errors. Otherwise it renders
@@ -465,6 +508,16 @@ it, so the key is not exported with an empty value as it is in Go.
 - Caller attributes named `trace_id` or `span_id` are dropped, so a log line
   cannot claim a trace it does not belong to. The console line also ignores
   caller attributes named `time`, `level`, `msg` or `trace_flags`.
+- The console `level` field, the OTLP severity text and `o11y.config.level`
+  name a level as Go's `slog.Level.String()` does: `DEBUG`, `INFO`, `WARN` or
+  `ERROR`, with an offset between them. TRACE is `DEBUG-4`, INFO2 is `INFO+1`
+  and FATAL is `ERROR+4`.
+- A `byte[]` value is written as a base64 string on the console and as a
+  bytes value on OTLP. A null member of a map or list is written as `null` on
+  the console. On OTLP a list keeps an empty element and a map leaves the
+  member out.
+- Attributes that an injected log processor sets are classified on every
+  record before they are exported.
 - `O11yLogbackAppender.install(telemetry)` returns an `AutoCloseable` that
   removes only its own appender. While libo11y's console output is on, the
   installation detaches the root logger's `ConsoleAppender`s, and the last
@@ -493,7 +546,13 @@ injected, and another sets `peer.service`. The Spring starter adds
 A method outside the semantic-convention set is recorded as `_OTHER`, with
 the raw value in `http.request.method_original` on the span. `error.type` is
 the status code for a 4xx or 5xx response on the client, and for a 5xx
-response on the server. A failure sets it to the exception class.
+response on the server. A failure sets it to the exception class and sets the
+span status to `ERROR` with no description, because an exception message can
+quote the URL or other request values. No exception event is recorded
+either, on the server or on the client, because it would carry the same
+message. Cancelling the future that `sendAsync` returns cancels the
+request and ends the span with `error.type`
+`java.util.concurrent.CancellationException`.
 
 ## JDBC
 
@@ -501,15 +560,22 @@ response on the server. A failure sets it to the exception class.
 It creates a client span only when the caller already has a span, so pool
 maintenance creates no root spans. `db.query.text` has every literal replaced
 by `?` and every comment removed, and is cut to 4096 bytes. It is recorded
-only for `postgresql`, `mysql`, `mariadb` and `sqlite`. Driver error messages
-are never recorded, because they often quote statement values. `error.type`
-carries the exception class name. A batch built with `addBatch` is recorded as
-one `BATCH` operation with `db.operation.batch.size`. Connection pool metrics
-are not recorded.
+only for `postgresql`, `mysql`, `mariadb` and `sqlite`. It is omitted for a
+statement whose literal or comment boundaries depend on server settings, such
+as a backslash before a quote in a plain string or a MySQL versioned comment.
+The span name, `db.operation.name` and `db.collection.name` are still
+recorded for it. Driver error messages are never recorded, because they often
+quote statement values. `error.type` carries the exception class name. A
+batch built with `addBatch` is recorded as one `BATCH` operation with
+`db.operation.batch.size`, and has no `db.query.text` when any statement's
+text is omitted. Connection pool metrics are not recorded.
 
 The Spring starter instruments each `DataSource` bean without changing its
-type. It reads `db.system.name` from the JDBC URL of the first connection the
-application borrows, unless `libo11y.jdbc.db-system` sets it.
+type. On a bean that is already an AOP proxy, the other advisors still run,
+and the connection they return is instrumented through
+`O11yDataSource.wrapConnection`. The starter reads `db.system.name` from the
+JDBC URL of the first connection the application borrows, unless
+`libo11y.jdbc.db-system` sets it.
 
 ## Micrometer
 
@@ -533,15 +599,21 @@ registry, unregisters its callbacks.
 
 An observation that runs inside a request adds its key values to the request
 summary. It never sets `o11y.outcome`, `o11y.duration` or an error on that
-record. The code that started the record sets those.
+record. The code that started the record sets those. With
+`libo11y.emit-observation-events`, an observation outside any record is
+emitted as a standalone event that carries the observation's trace and span
+IDs.
 
 ## Detached work
 
 `Detached.capture` stores the current trace context and baggage in a carrier
 for work that runs later, such as a queued job. `Detached.startLinked` starts
-a new root span linked to the captured one and restores the baggage. Unless
-the caller passes a `Tracer`, the span uses the `libo11y` instrumentation
-scope, as the structured logger does.
+a new root span linked to the captured one and restores the baggage. The
+`startLinked(Telemetry, ...)` overloads use the `libo11y` instrumentation
+scope, as the structured logger does. `startLinked(Tracer, String, Carrier)`
+uses the given tracer's scope. The older
+`startLinked(Telemetry, Tracer, String, Carrier)` is deprecated, because it
+never read its `telemetry` argument.
 `Carrier.marshal()` writes the same text format as the Go implementation, so
 one language can capture a carrier and another can resume from it.
 `Carrier.unmarshal` rejects a malformed carrier with an `O11yException` whose
@@ -596,7 +668,11 @@ class CheckoutTest {
 - a metric data point or exemplar carries an attribute the policy removes from
   metrics,
 - `strictIdentity(false)` let startup skip an identity rule,
-- a registered event record lacks an attribute its contract requires.
+- a registered event record lacks an attribute its contract requires,
+- the trace or log flush before the checks failed or timed out.
+
+The leak checks walk nested log attribute maps and arrays under their dotted
+keys.
 
 `assertCorrelated(traceId)` checks that a span, an OTLP log record and a
 console entry share the trace ID. `assertTriangle(traceId)` also requires a
@@ -608,8 +684,9 @@ protobuf, plain or gzip, into the `opentelemetry-proto` types. `spans()`,
 `logRecords()`, `metrics()` and `metricPoints()` return what arrived.
 `assertNoAttributeKey`, `assertNoAttributeValue` and `assertLogsCorrelated`
 fail on a leaked key, a leaked value or a log record without its span, and
-every assertion fails while a request could not be decoded. There is no
-OTLP/gRPC receiver.
+every assertion fails while a request could not be decoded.
+`assertNoAttributeKey` finds a key inside nested key-value lists and arrays,
+whatever its value holds. There is no OTLP/gRPC receiver.
 
 ```java
 try (OtlpHttpReceiver receiver = OtlpHttpReceiver.start()) {
