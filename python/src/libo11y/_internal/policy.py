@@ -145,9 +145,13 @@ def _propagate_positional_meta(
                         # Entry copied under a new positional key: match by rendered key
                         # when provenance is unambiguous.
                         disp = str(cast(Mapping[object, object], item)["key"])
-                        matches = [e for e in orig_entries.values() if e.rendered_key == disp]
-                        if matches and len({(e.raw_key, e.key_masked) for e in matches}) == 1:
-                            entry = matches[0]
+                        matches = [
+                            (p, e) for p, e in orig_entries.items() if e.rendered_key == disp
+                        ]
+                        if matches and len({(e.raw_key, e.key_masked) for _, e in matches}) == 1:
+                            original_position, entry = matches[0]
+                            if len(matches) == 1:
+                                orig_item = orig_map.get(original_position)
                     if entry is not None:
                         derived[pk] = entry
                         if isinstance(item, dict):

@@ -1114,6 +1114,12 @@ def _protect(
         if isinstance(value, Sequence):
             seq = cast(Sequence[object], value)
             return [_protect(el, floor, depth + 1, active, pos_meta) for el in seq]
+        if isinstance(value, AbstractSet):
+            protected = [
+                _protect(el, floor, depth + 1, active, pos_meta)
+                for el in cast(AbstractSet[object], value)
+            ]
+            return sorted(protected, key=_protected_order_key)
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
             out: dict[str, object] = {}
             for f in dataclasses.fields(value):

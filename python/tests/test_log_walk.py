@@ -422,3 +422,34 @@ def test_outer_replacer_deepcopy_preserves_nested_positional_map_policy() -> Non
         replacer=deep_copy_outer,
     )
     assert out_list == {"demo": [{"labels": {"0": {"key": REDACTED, "value": "ok"}}}]}
+
+
+def test_replacer_reindex_preserves_nested_positional_fields() -> None:
+    import copy
+    from dataclasses import dataclass
+
+    from libo11y.redact import REDACTED, Secret, redacted
+    from libo11y.spec import Sensitivity
+
+    @redacted
+    @dataclass
+    class Worker:
+        labels: dict[object, object]
+
+    def reindex(groups: tuple[str, ...], key: str, value: Any) -> tuple[str, Any]:
+        if not groups and key == "worker":
+            value = copy.deepcopy(value)
+            labels = value["labels"]
+            position = next(index for index, item in labels.items() if item["key"] == "child")
+            labels["10"] = labels.pop(position)
+        return key, value
+
+    policy = SensitivityPolicy(app_classes={"worker.labels.child.device": Sensitivity.PII})
+    worker = Worker(
+        {Secret("first"): "present", "child": {Secret("second"): "present", "device": "example"}}
+    )
+    result = policy.classify_log_attributes({"worker": worker}, replacer=reindex)
+    assert result["worker"]["labels"]["10"] == {
+        "key": "child",
+        "value": {"0": {"key": REDACTED, "value": "present"}},
+    }

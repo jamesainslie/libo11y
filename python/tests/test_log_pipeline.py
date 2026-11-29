@@ -17,8 +17,8 @@ from typing import Any
 
 import pytest
 from opentelemetry._logs import LogRecord
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+from opentelemetry.sdk._logs import LoggerProvider, LogRecordProcessor, ReadWriteLogRecord
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
 import libo11y
 from libo11y._internal.logging_handler import (
@@ -764,8 +764,6 @@ def test_json_console_line_with_non_finite_floats_is_valid_json(
 def test_nested_direct_emit_inside_log_processor_is_still_classified(
     make_pipeline: Callable[..., _Pipeline],
 ) -> None:
-    from opentelemetry.sdk._logs import LogRecordProcessor, ReadWriteLogRecord
-
     p = make_pipeline()
     otel_logger = p.rec.telemetry.logger_provider.get_logger("nested")
     triggered = False
@@ -1064,7 +1062,6 @@ def test_event_attribute_named_get_message_does_not_drop_event(
 
 
 def test_downstream_log_processor_mutation_does_not_poison_siblings_or_export() -> None:
-    from opentelemetry.sdk._logs import LogRecordProcessor, ReadWriteLogRecord
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 
     class _PoisoningProcessor(LogRecordProcessor):
@@ -1307,7 +1304,6 @@ def test_direct_otel_log_composite_pii_correlation_and_violation_accounting() ->
 
 
 def test_log_processors_support_ordered_enrichment_while_blocking_secrets() -> None:
-    from opentelemetry.sdk._logs import LogRecordProcessor, ReadWriteLogRecord
     from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 
     observed_by_p2: list[dict[str, Any]] = []
@@ -1394,3 +1390,173 @@ def test_preconstructed_read_write_log_record_preserves_dropped_attributes() -> 
         assert tel.force_flush()
         [out] = exporter.get_finished_logs()
         assert out.dropped_attributes == 1
+
+
+def test_logger_provider_uses_its_resource_for_preconstructed_records() -> None:
+    from opentelemetry.sdk._logs import ReadWriteLogRecord
+    from opentelemetry.sdk.resources import Resource
+
+    from libo11y.spec import SCHEMA_URL
+
+    with start_recorder(service_name="orders") as rec:
+        source_resource = Resource({"service.name": "upstream"}, "https://example.test/schema")
+        record = ReadWriteLogRecord(
+            log_record=LogRecord(body="order placed"), resource=source_resource
+        )
+        rec.telemetry.logger_provider.get_logger("direct").emit(record)  # type: ignore[arg-type]
+
+        [exported] = rec.otel_logs()
+        assert exported.resource is not None
+        assert exported.resource.attributes["service.name"] == "orders"
+        assert exported.resource.schema_url == SCHEMA_URL
+        assert record.resource is source_resource
+
+
+class _CallbackLogProcessor(LogRecordProcessor):
+    def __init__(self, callback: Callable[[ReadWriteLogRecord], None]) -> None:
+        self._callback = callback
+
+    def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+        self._callback(log_record)
+
+    def shutdown(self) -> None:
+        pass
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return True
+
+
+def test_log_enrichment_preserves_context_correlation() -> None:
+    from opentelemetry.trace import TraceFlags
+
+    def enrich(record: ReadWriteLogRecord) -> None:
+        record.log_record.trace_id = 0
+        record.log_record.span_id = 0
+        record.log_record.trace_flags = TraceFlags(0)
+
+    exporter = InMemoryLogRecordExporter()
+    with start_recorder() as rec:
+        tel = rec.telemetry
+        tel.logger_provider.add_log_record_processor(_CallbackLogProcessor(enrich))
+        tel.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+        with tel.tracer_provider.get_tracer("test").start_as_current_span("place order") as span:
+            expected = span.get_span_context()
+            tel.logger_provider.get_logger("direct").emit(body="order placed")
+
+        assert expected.is_valid
+        [exported] = exporter.get_finished_logs()
+        assert exported.log_record.trace_id == expected.trace_id
+        assert exported.log_record.span_id == expected.span_id
+        assert exported.log_record.trace_flags == expected.trace_flags
+
+
+def test_log_enrichment_hashes_pii_before_applying_length_limits() -> None:
+    from opentelemetry.attributes import BoundedAttributes
+
+    device_id = "device-example-42"
+
+    def enrich(record: ReadWriteLogRecord) -> None:
+        if record.log_record.body == "enriched":
+            attrs = record.log_record.attributes
+            assert isinstance(attrs, BoundedAttributes)
+            attrs[_PII_KEY] = device_id
+            attrs["app.status"] = "ready"
+
+    exporter = InMemoryLogRecordExporter()
+    with libo11y.init(
+        env={
+            "OTEL_TRACES_EXPORTER": "none",
+            "OTEL_METRICS_EXPORTER": "none",
+            "OTEL_LOGS_EXPORTER": "none",
+            "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT": "3",
+        },
+        service_name="orders",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        pii_mode=libo11y.PIIMode.HASH,
+        pii_hash_key=_HASH_KEY,
+    ) as tel:
+        tel.logger_provider.add_log_record_processor(_CallbackLogProcessor(enrich))
+        tel.logger_provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+        logger = tel.logger_provider.get_logger("direct")
+        logger.emit(body="baseline", attributes={_PII_KEY: device_id})
+        logger.emit(body="enriched", attributes={"app.source": "worker"})
+
+        baseline, enriched = exporter.get_finished_logs()
+        baseline_attrs = dict(baseline.log_record.attributes or {})
+        enriched_attrs = dict(enriched.log_record.attributes or {})
+        assert str(baseline_attrs[_PII_KEY]).startswith("hmac-sha256:")
+        assert enriched_attrs[_PII_KEY] == baseline_attrs[_PII_KEY]
+        assert enriched_attrs["app.status"] == "rea"
+
+
+@pytest.mark.parametrize("prebuilt", [False, True])
+def test_direct_log_classifies_fields_inside_protected_dataclasses(prebuilt: bool) -> None:
+    from libo11y.redact import redacted
+
+    @redacted
+    @dataclass
+    class Host:
+        ip: str
+        role: str
+
+    attributes: dict[str, Any] = {"host": Host(ip="192.0.2.42", role="worker")}
+    with start_recorder() as rec:
+        logger = rec.telemetry.logger_provider.get_logger("direct")
+        if prebuilt:
+            logger.emit(LogRecord(body="worker ready", attributes=attributes))
+        else:
+            logger.emit(body="worker ready", attributes=attributes)
+
+        [emitted] = rec.otel_logs()
+        assert dict(emitted.log_record.attributes or {}) == {"host": {"role": "worker"}}
+
+
+def test_direct_log_hash_matches_stdlib_for_composite_with_mixed_key_types() -> None:
+    attributes: dict[str, Any] = {_PII_KEY: {1: "first", "1": "second"}}
+    with start_recorder(pii_mode=libo11y.PIIMode.HASH, pii_hash_key=_HASH_KEY) as rec:
+        rec.logger("worker").info("stdlib", extra=attributes)
+        rec.telemetry.logger_provider.get_logger("direct").emit(body="otel", attributes=attributes)
+
+        stdlib, direct = rec.otel_logs()
+        stdlib_token = dict(stdlib.log_record.attributes or {})[_PII_KEY]
+        assert str(stdlib_token).startswith("hmac-sha256:")
+        assert dict(direct.log_record.attributes or {})[_PII_KEY] == stdlib_token
+
+
+def test_direct_log_exports_protected_bodies_over_otlp() -> None:
+    from libo11y.testing import OTLPHTTPReceiver
+
+    with OTLPHTTPReceiver() as receiver:
+        with libo11y.init(
+            env={
+                "OTEL_TRACES_EXPORTER": "none",
+                "OTEL_METRICS_EXPORTER": "none",
+                "OTEL_LOGS_EXPORTER": "otlp",
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": receiver.endpoint,
+            },
+            service_name="worker",
+            environment="test",
+            console_enabled=False,
+            runtime_metrics=False,
+        ) as tel:
+            logger = tel.logger_provider.get_logger("direct")
+            body: Any = Secret("fixture")
+            logger.emit(body=body)
+            logger.emit(body={"message": body})
+            assert tel.force_flush()
+
+        bodies = [
+            record.body
+            for request in receiver.received().log_requests
+            for resource in request.resource_logs
+            for scope in resource.scope_logs
+            for record in scope.log_records
+        ]
+        direct, nested = bodies
+        assert direct.string_value == "REDACTED"
+        [entry] = nested.kvlist_value.values
+        assert entry.key == "message"
+        assert entry.value.string_value == "REDACTED"
