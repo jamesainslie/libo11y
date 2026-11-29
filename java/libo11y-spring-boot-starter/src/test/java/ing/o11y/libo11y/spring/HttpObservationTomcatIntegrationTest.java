@@ -61,6 +61,7 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Async;
@@ -76,6 +77,7 @@ import org.springframework.web.client.RestTemplate;
 import org.springframework.web.client.support.RestClientAdapter;
 import org.springframework.web.context.request.async.DeferredResult;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.service.annotation.GetExchange;
 import org.springframework.web.service.invoker.HttpServiceProxyFactory;
 
@@ -206,6 +208,11 @@ class HttpObservationTomcatIntegrationTest {
             @GetMapping("/not-found")
             ResponseEntity<String> notFound() {
                 return ResponseEntity.status(404).body("missing");
+            }
+
+            @GetMapping("/bad-request-ex")
+            String badRequestEx() {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "secret-validation-reason");
             }
 
             @GetMapping("/server-error")
@@ -525,6 +532,41 @@ class HttpObservationTomcatIntegrationTest {
                 "java.lang.IllegalStateException", boomSpan.getAttributes().get(AttributeKey.stringKey("error.type")));
         assertEquals("", boomSpan.getStatus().getDescription());
         assertTrue(boomSpan.getEvents().isEmpty());
+
+        // Unmapped 404 (NoResourceFoundException recorded by Spring MVC) -> UNSET, no error.type, outcome=success
+        recorder.reset();
+        HttpResponse<String> unmapped404 = send("GET", "/no-such-route", Map.of());
+        assertEquals(404, unmapped404.statusCode());
+        SpanData unmappedSpan = awaitServerSpan();
+        assertEquals(404L, unmappedSpan.getAttributes().get(AttributeKey.longKey("http.response.status_code")));
+        assertEquals(StatusCode.UNSET, unmappedSpan.getStatus().getStatusCode());
+        assertNull(unmappedSpan.getAttributes().get(AttributeKey.stringKey("error.type")));
+        var unmappedSummary = awaitSummary();
+        assertEquals(Spec.Outcome.SUCCESS.value(), unmappedSummary.attributes().get(Spec.Attributes.OUTCOME.getKey()));
+        assertNull(unmappedSummary.attributes().get("error.type"));
+        assertNull(unmappedSummary.attributes().get("exception.message"));
+
+        // Handled ResponseStatusException(400) -> UNSET, no error.type, outcome=success, no secret reason
+        recorder.reset();
+        HttpResponse<String> badReq = send("GET", "/bad-request-ex", Map.of());
+        assertEquals(400, badReq.statusCode());
+        SpanData badReqSpan = awaitServerSpan();
+        assertEquals(400L, badReqSpan.getAttributes().get(AttributeKey.longKey("http.response.status_code")));
+        assertEquals(StatusCode.UNSET, badReqSpan.getStatus().getStatusCode());
+        assertNull(badReqSpan.getAttributes().get(AttributeKey.stringKey("error.type")));
+        var badReqSummary = awaitSummary();
+        assertEquals(Spec.Outcome.SUCCESS.value(), badReqSummary.attributes().get(Spec.Attributes.OUTCOME.getKey()));
+        assertNull(badReqSummary.attributes().get("error.type"));
+        assertNull(badReqSummary.attributes().get("exception.message"));
+
+        // Matrix/session path parameter stripped from url.path on both span and summary
+        recorder.reset();
+        HttpResponse<String> matrixRes = send("GET", "/orders/42;jsessionid=SECRET_SESSION_ID", Map.of());
+        assertEquals(200, matrixRes.statusCode());
+        SpanData matrixSpan = awaitServerSpan();
+        assertEquals("/orders/42", matrixSpan.getAttributes().get(AttributeKey.stringKey("url.path")));
+        var matrixSummary = awaitSummary();
+        assertEquals("/orders/42", matrixSummary.attributes().get("url.path"));
     }
 
     @Test
