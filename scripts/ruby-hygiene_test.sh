@@ -77,6 +77,10 @@ expect_failure "fails binding.break" 1 "a.rb:1: binding.break in library code" "
 expect_failure "fails binding.b" 1 "a.rb:1: binding.b in library code" "$(tree b 'a.rb=binding.b')"
 expect_failure "fails pp" 1 "a.rb:1: pp in library code" "$(tree pp 'a.rb=pp(value)')"
 expect_failure "fails binding.pry" 1 "a.rb:2: binding.pry in library code" "$(tree pry 'a.rb=def f\n  binding.pry\nend')"
+expect_failure "fails safe-navigation binding&.pry" 1 "a.rb:1: binding.pry in library code" "$(tree safe-pry 'a.rb=binding&.pry')"
+expect_failure "fails safe-navigation binding&.break" 1 "a.rb:1: binding.break in library code" "$(tree safe-break 'a.rb=binding&.break(1)')"
+expect_failure "fails safe-navigation puts" 1 "a.rb:1: puts in library code" "$(tree safe-puts 'a.rb=$stdout&.puts "hi"')"
+expect_failure "fails safe-navigation Kernel&.p" 1 "a.rb:1: p in library code" "$(tree safe-p 'a.rb=Kernel&.p(1)')"
 expect_failure "fails binding.irb" 1 "a.rb:1: binding.irb in library code" "$(tree irb 'a.rb=binding.irb')"
 expect_failure "fails debugger" 1 "a.rb:1: debugger in library code" "$(tree debugger 'a.rb=debugger')"
 expect_failure "fails byebug" 1 "a.rb:1: byebug in library code" "$(tree byebug 'a.rb=byebug')"
@@ -94,6 +98,8 @@ expect_pass "passes rescue of a namespaced Exception class" "$(tree namespaced '
 expect_pass "passes identifiers that only contain a listed name" "$(tree idents 'a.rb=inputs = outputs\nppid = Process.pid\ndebugger_enabled = false')"
 expect_pass "passes p as a local variable, a parameter and a method of another object" "$(tree p-var \
 	'a.rb=def f(list)\n  p = list.first\n  q = p + 1\n  list.each { |p| q += p }\n  point.p\n  q\nend')"
+expect_pass "passes print and puts as local variables or parameters" "$(tree print-var \
+	'a.rb=def f(puts)\n  print = 1\n  pp = print + puts\n  pp\nend')"
 expect_pass "passes a singleton method that is defined with a listed name" "$(tree def-self 'a.rb=class Sink\n  def self.print(value) = value\n  def self.puts(line)\n    line\n  end\nend')"
 expect_pass "skips generated files" "$(tree generated 'spec/generated/tables.rb=puts 1' 'a.rb=x = 1')"
 

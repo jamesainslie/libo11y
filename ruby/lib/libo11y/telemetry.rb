@@ -221,10 +221,17 @@ module Libo11y
       left = -> { [deadline - reserve - monotonic, 0.001].max }
       errors = each_signal("shutdown", secs, deadline - reserve) do |provider, signal|
         steps = []
-        # The SDK's periodic reader makes its last collection only if its
-        # worker is already waiting, so the last collection is made here.
-        steps << -> { provider.force_flush(timeout: budget) } if signal == :metrics
-        steps << -> { provider.shutdown(timeout: left.call) }
+        if signal == :metrics && provider.respond_to?(:flush_and_shutdown)
+          # Flushes and shuts down each metric reader concurrently under one
+          # deadline so a reader blocked in force_flush or shutdown does not
+          # keep healthy periodic readers alive.
+          steps << -> { provider.flush_and_shutdown(timeout: left.call) }
+        else
+          # The SDK's periodic reader makes its last collection only if its
+          # worker is already waiting, so the last collection is made here.
+          steps << -> { provider.force_flush(timeout: budget) } if signal == :metrics
+          steps << -> { provider.shutdown(timeout: left.call) }
+        end
         # What the options injected and no provider took, as under OTEL_SDK_DISABLED.
         steps << -> { @injected.stop_unused(signal, timeout: left.call) }
         begin
@@ -304,7 +311,9 @@ module Libo11y
           status, failed = @failures.fetch(signal).during { yield providers.fetch(signal), signal }
           original = failed.first
           # The SDK's code for a part that ran out of time.
-          original ||= Timeout::Error.new("the provider answered with a timeout") if status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+          if status.is_a?(Integer) && status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+            original ||= Timeout::Error.new("the provider answered with a timeout")
+          end
           cause = original&.message
           cause ||= "the provider answered #{status}" if status.is_a?(Integer) && !status.zero?
           lock.synchronize { errors[signal] = signal_error("o11y: #{action} #{signal}: #{cause}", original) } if cause

@@ -66,7 +66,9 @@ module Libo11y
       def stop_unused(signal, timeout:)
         errors = unclaimed(signal).filter_map do |part|
           status = Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: timeout) : part.shutdown
-          raise Timeout::Error, "the injected #{part.class} timed out" if status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+          if status.is_a?(Integer) && status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+            raise Timeout::Error, "the injected #{part.class} timed out"
+          end
           raise ExporterError, "the injected #{part.class} answered #{status}" if status.is_a?(Integer) && !status.zero?
 
           nil
@@ -98,10 +100,12 @@ module Libo11y
           next [] if @handed[signal]
 
           # One at a time, so a part listed twice is claimed once. Any part
-          # already owned by another active handle or provider is left alone.
+          # already owned by another active handle or provider is left alone;
+          # any unowned part is atomically claimed before its shutdown runs so
+          # no other handle can acquire it while shutdown is in progress.
           @parts.fetch(signal).select do |part|
-            next false if Bridges::Ownership.part_owned_by_other?(part, self, signal: signal)
             next false if @stopped[part]
+            next false unless Bridges::Ownership.try_claim_part!(part, self, signal: signal)
 
             @stopped[part] = true
           end

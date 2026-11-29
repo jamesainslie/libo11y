@@ -928,6 +928,17 @@ RSpec.describe "What reaches the wire and the SDK" do
           end.to raise_error(ArgumentError, /zero_threshold/)
         end
 
+        # Non-Array histogram_buckets entries are rejected instead of being coerced by Array().
+        [nil, 42].each do |bad_bounds|
+          expect do
+            Libo11y.init(
+              service_name: "bad-hb", environment: Libo11y::Spec::Environment::TEST,
+              env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+              histogram_buckets: { "h" => bad_bounds }
+            )
+          end.to raise_error(ArgumentError, /must be an Array/)
+        end
+
         # Mutating caller-owned resource strings/array elements or tracer/meter scope names cannot break OTLP export.
         label = +"release-a"
         tracer_name = +"mutable-tracer"

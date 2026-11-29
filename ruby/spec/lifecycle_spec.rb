@@ -1597,6 +1597,195 @@ RSpec.describe "Telemetry lifecycle" do
       expect(r2_exp.shutdowns).to eq(1)
       expect(r2_periodic.alive?).to be(false)
       block_r1_gate << :unblock
+
+      # 7. Blocked force_flush on reader 1 still lets reader 2 shut down, duplicate setup claims
+      #    unowned parts before discarding, float 2.0 exporter results are not timeouts, and
+      #    StreamGuard handles audit arrays, 260 scalar diagnostics, and >64 custom streams.
+      flush_gate = Queue.new
+      flush_blocker = Class.new(OpenTelemetry::SDK::Metrics::Export::MetricReader) do
+        def initialize(queue)
+          @queue = queue
+          super()
+        end
+
+        def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @queue.pop
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new(flush_gate)
+      float_exp = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(_metrics, timeout: nil) = OpenTelemetry::SDK::Metrics::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+        def force_flush(timeout: nil) = 2.0 # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @shutdowns += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new
+      float_periodic = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(
+        exporter: float_exp, export_interval_millis: 60_000
+      )
+      f_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: float_periodic
+      )
+      expect(f_handle.shutdown(timeout: 2).ok?).to be(true)
+      expect(float_exp.shutdowns).to eq(1)
+
+      r3_exp = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(_metrics, timeout: nil) = OpenTelemetry::SDK::Metrics::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Metrics::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @shutdowns += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new
+      r3_periodic = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(
+        exporter: r3_exp, export_interval_millis: 60_000
+      )
+      fb_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: flush_blocker
+      )
+      fb_handle.meter_provider.add_metric_reader(r3_periodic)
+      fb_report = fb_handle.shutdown(timeout: 0.15)
+      expect(fb_report.ok?).to be(false)
+      expect(r3_periodic.alive?).to be(false)
+      expect(r3_exp.shutdowns).to eq(1)
+      flush_gate << :unblock
+
+      # Duplicate setup claims an unowned exporter before discarding so init cannot acquire it mid-shutdown.
+      dup_entered = Queue.new
+      dup_release = Queue.new
+      dup_exp = Class.new do
+        def initialize(entered, release)
+          @entered = entered
+          @release = release
+        end
+
+        def export(_spans, timeout: nil) = OpenTelemetry::SDK::Trace::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Trace::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @entered << :in
+          @release.pop
+          OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end.new(dup_entered, dup_release)
+      global_handle = Libo11y.setup(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false
+      )
+      begin
+        expect do
+          Libo11y.setup(
+            service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+            console_enabled: false, runtime_metrics: false, span_exporter: dup_exp
+          )
+        end.to raise_error(Libo11y::AlreadySetup)
+        expect(dup_entered.pop).to eq(:in)
+        expect do
+          Libo11y.init(
+            service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+            console_enabled: false, runtime_metrics: false, span_exporter: dup_exp
+          )
+        end.to raise_error(ArgumentError, /already owned/)
+        dup_release << :go
+      ensure
+        global_handle.shutdown(timeout: 2)
+      end
+
+      # StreamGuard: audit list ahead of backing store, 260 scalar diagnostics, and >64 custom streams.
+      audit_store = Class.new do
+        def initialize
+          @attempts = []
+          @inner = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+          @failed = false
+        end
+
+        def add_metric_stream(stream)
+          @attempts << stream
+          if !@failed && stream.name == "hits3"
+            @failed = true
+            raise "audit pre-forward boom"
+          end
+          @inner.add_metric_stream(stream)
+        end
+
+        def collect = @inner.collect
+      end.new
+      scalar_heavy_store = Class.new do
+        def initialize
+          260.times { |i| instance_variable_set(:"@diag_#{i}", i) }
+          @holder = [OpenTelemetry::SDK::Metrics::State::MetricStore.new]
+          @failed = false
+        end
+
+        def add_metric_stream(stream)
+          @holder.first.add_metric_stream(stream)
+          return if @failed || stream.name != "hits3"
+
+          @failed = true
+          raise "scalar heavy boom"
+        end
+
+        def collect = @holder.first.collect
+      end.new
+      many_custom_store = Class.new do
+        attr_reader :streams
+
+        def initialize
+          @streams = []
+          @failed = false
+        end
+
+        def add_metric_stream(stream)
+          @streams << stream
+          return if @failed || stream.name != "hits3"
+
+          @failed = true
+          raise "many custom boom"
+        end
+
+        def collect
+          now = OpenTelemetry::Common::Utilities.time_in_nanoseconds
+          @streams.flat_map { |s| s.collect(now, now) }
+        end
+      end.new
+      sg_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false
+      )
+      begin
+        sg_meter = sg_handle.meter("sg")
+        70.times { |i| sg_meter.create_counter("c_pre_#{i}") }
+        hits3 = sg_meter.create_counter("hits3")
+        [audit_store, scalar_heavy_store, many_custom_store].each do |st|
+          rdr = Class.new do
+            attr_reader :metric_store
+
+            def initialize(store) = @metric_store = store
+            def collect = @metric_store.collect
+            def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+            def shutdown(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          end.new(st)
+          expect { sg_handle.meter_provider.add_metric_reader(rdr) }.to raise_error(RuntimeError)
+          expect { sg_handle.meter_provider.add_metric_reader(rdr) }.not_to raise_error
+        end
+        hits3.add(3)
+        expect(audit_store.collect.select { |m| m.name == "hits3" }.map { |m| m.data_points.first.value }).to eq([3])
+        expect(scalar_heavy_store.collect.count { |m| m.name == "hits3" }).to eq(1)
+        expect(many_custom_store.streams.count { |s| s.name == "hits3" }).to eq(1)
+      ensure
+        sg_handle.shutdown(timeout: 2)
+      end
     end
 
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
