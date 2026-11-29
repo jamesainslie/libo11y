@@ -65,6 +65,7 @@ from opentelemetry.trace import TracerProvider as OTelTracerProvider
 from opentelemetry.util.types import AttributeValue
 
 from libo11y._internal.http_common import HTTP_DURATION_BUCKETS, error_type_for_exception
+from libo11y._internal.logging_handler import default_error_handler
 from libo11y._internal.propagators import get_global_propagator
 
 if TYPE_CHECKING:
@@ -418,7 +419,15 @@ class _ClientStarter:
         """Return metadata carrying the trace context, or None when nothing was injected."""
         ctx = trace.set_span_in_context(rpc.span) if rpc is not None else None
         injected: list[tuple[str, str]] = []
-        self._source.propagator().inject(injected, context=ctx, setter=_META_SETTER)
+        try:
+            self._source.propagator().inject(injected, context=ctx, setter=_META_SETTER)
+        except Exception as exc:
+            default_error_handler(
+                RuntimeError(
+                    f"propagator.inject raised {type(exc).__name__}, "
+                    "trace context may be incomplete"
+                )
+            )
         if not injected:
             return None
         return _merge_metadata(metadata, injected)

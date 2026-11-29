@@ -1199,3 +1199,56 @@ async def test_aio_public_endpoint_links_instead_of_parenting() -> None:
         assert server.parent is None
         assert len(server.links) == 1
         assert server.links[0].context.span_id == _ctx(client).span_id
+
+
+def test_sync_grpc_throwing_propagator_inject_does_not_abort_or_leak_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opentelemetry.context import Context
+    from opentelemetry.propagators.textmap import (
+        CarrierT,
+        Getter,
+        Setter,
+        TextMapPropagator,
+        default_getter,
+        default_setter,
+    )
+
+    from libo11y import grpc as o11y_grpc_mod
+
+    class _ExplodingProp(TextMapPropagator):
+        def extract(
+            self,
+            carrier: CarrierT,
+            context: Context | None = None,
+            getter: Getter[CarrierT] = default_getter,
+        ) -> Context:
+            del carrier, getter
+            return context or Context()
+
+        def inject(
+            self,
+            carrier: CarrierT,
+            context: Context | None = None,
+            setter: Setter[CarrierT] = default_setter,
+        ) -> None:
+            del carrier, context, setter
+            raise RuntimeError("secret-propagator-failure")
+
+        @property
+        def fields(self) -> set[str]:
+            return {"traceparent"}
+
+    reported: list[Exception] = []
+    monkeypatch.setattr(o11y_grpc_mod, "default_error_handler", reported.append)
+    with start_recorder(service_name="grpc-bad-inject", propagators=(_ExplodingProp(),)) as rec:
+        h = _start_sync(rec)
+        try:
+            assert h.unary()(b"ok") == b"echo:ok"
+        finally:
+            h.drain()
+        client = _one(rec, SpanKind.CLIENT, UNARY)
+        assert _attr(client, "rpc.response.status_code") == "OK"
+        assert len(reported) == 1
+        assert "RuntimeError" in str(reported[0])
+        assert "secret-propagator-failure" not in str(reported[0])

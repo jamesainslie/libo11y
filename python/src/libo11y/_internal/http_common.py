@@ -491,6 +491,27 @@ def safe_format_span_name[T](
         return None
 
 
+def parse_port(port_str: str) -> int | None:
+    """Parse a decimal TCP port (1..65535) without triggering CPython int-digit limits."""
+    if not port_str or not port_str.isascii() or not port_str.isdigit():
+        return None
+    trimmed = port_str.lstrip("0")
+    if not trimmed or len(trimmed) > 5:
+        return None
+    port = int(trimmed)
+    return port if 1 <= port <= 65535 else None
+
+
+def required_http_port(scheme: str, port: int | None) -> int | None:
+    """Return port unless it is the scheme default (80 for http, 443 for https)."""
+    if port is None or port <= 0:
+        return None
+    low = scheme.lower()
+    if (low == "http" and port == 80) or (low == "https" and port == 443):
+        return None
+    return port
+
+
 def split_host_port(hostport: str) -> tuple[str | None, int | None]:
     """Split a Host or :authority header value into (host, port).
 
@@ -510,19 +531,16 @@ def split_host_port(hostport: str) -> tuple[str | None, int | None]:
             return host, None
         if not rest.startswith(":"):
             return None, None
-        port_str = rest[1:]
-        if not port_str.isascii() or not port_str.isdigit():
-            return None, None
-        port = int(port_str)
-        return (host, port) if 1 <= port <= 65535 else (None, None)
+        port = parse_port(rest[1:])
+        return (host, port) if port is not None else (None, None)
     if ":" in value:
         if value.count(":") > 1:
             return None, None
         host, _, port_str = value.rpartition(":")
-        if not host or not port_str.isascii() or not port_str.isdigit():
+        if not host:
             return None, None
-        port = int(port_str)
-        return (host, port) if 1 <= port <= 65535 else (None, None)
+        port = parse_port(port_str)
+        return (host, port) if port is not None else (None, None)
     return value, None
 
 

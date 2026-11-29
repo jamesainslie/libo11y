@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import queue
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AbstractContextManager, suppress
@@ -21,7 +23,6 @@ from connectrpc.interceptor import (
     BidiStreamInterceptorSync,
     ClientStreamInterceptor,
     ClientStreamInterceptorSync,
-    MetadataInterceptor,
     ServerStreamInterceptor,
     ServerStreamInterceptorSync,
     UnaryInterceptor,
@@ -53,7 +54,7 @@ from libo11y._internal.http_common import (
 )
 from libo11y._internal.logging_handler import default_error_handler
 from libo11y._internal.propagators import get_global_propagator
-from libo11y.record import Record, start_record
+from libo11y.record import _CURRENT_RECORD, Record, start_record  # pyright: ignore[reportPrivateUsage]
 from libo11y.spec import ATTR_DURATION, ATTR_OUTCOME, EVENT_REQUEST_SUMMARY, Outcome
 
 if TYPE_CHECKING:
@@ -167,11 +168,47 @@ class _ServerToken:
     method: str = ""
     system: str = "connectrpc"
     span: Span | None = None
+    span_ctx: Context | None = None
     parent_tok: Token[Context] | None = None
     span_tok: Token[Context] | None = None
     record_cm: AbstractContextManager[Record] | None = None
     record: Record | None = None
     duration_hist: Histogram | None = None
+    finished: bool = False
+
+
+class _ServerScope:
+    """Attach a server span context and optional wide-event record for one async step."""
+
+    __slots__ = ("_rec_tok", "_record", "_span_ctx", "_span_tok")
+
+    def __init__(self, span_ctx: Context | None, record: Record | None) -> None:
+        self._span_ctx = span_ctx
+        self._record = record
+        self._span_tok: Token[Context] | None = None
+        self._rec_tok: Token[Record | None] | None = None
+
+    def __enter__(self) -> None:
+        if self._span_ctx is not None:
+            self._span_tok = context.attach(self._span_ctx)
+        if self._record is not None:
+            self._rec_tok = _CURRENT_RECORD.set(self._record)
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        if self._rec_tok is not None:
+            with suppress(ValueError):
+                _CURRENT_RECORD.reset(self._rec_tok)
+            self._rec_tok = None
+        if self._span_tok is not None:
+            with suppress(ValueError):
+                context.detach(self._span_tok)
+            self._span_tok = None
 
 
 @dataclass(slots=True)
@@ -243,6 +280,7 @@ def _start_server[RequestT, ResponseT](
     public_endpoint: bool,
     ignore_health_checks: bool,
     canonical_line: bool,
+    attach: bool = True,
 ) -> _ServerToken:
     if ignore_health_checks and _is_health(ctx):
         return _ServerToken(instrumented=False)
@@ -267,7 +305,8 @@ def _start_server[RequestT, ResponseT](
             parent_ctx = trace.set_span_in_context(INVALID_SPAN, extracted)
         else:
             parent_ctx = extracted
-        parent_tok = context.attach(parent_ctx)
+        if attach:
+            parent_tok = context.attach(parent_ctx)
 
     start_ns = time.perf_counter_ns()
     span = tracer.start_span(
@@ -281,13 +320,16 @@ def _start_server[RequestT, ResponseT](
         links=links,
     )
     span_ctx = trace.set_span_in_context(span, parent_ctx)
-    span_tok = context.attach(span_ctx)
+    span_tok = context.attach(span_ctx) if attach else None
 
     record_cm: AbstractContextManager[Record] | None = None
     record: Record | None = None
     if canonical_line:
-        record_cm = start_record()
-        record = record_cm.__enter__()
+        if attach:
+            record_cm = start_record()
+            record = record_cm.__enter__()
+        else:
+            record = Record()
 
     return _ServerToken(
         instrumented=True,
@@ -295,6 +337,7 @@ def _start_server[RequestT, ResponseT](
         method=method,
         system=system,
         span=span,
+        span_ctx=span_ctx,
         parent_tok=parent_tok,
         span_tok=span_tok,
         record_cm=record_cm,
@@ -311,8 +354,9 @@ def _end_server[RequestT, ResponseT](
     telemetry: Telemetry | None,
     detach: bool = True,
 ) -> None:
-    if not tok.instrumented or tok.span is None:
+    if not tok.instrumented or tok.span is None or tok.finished:
         return
+    tok.finished = True
     try:
         elapsed_s = (time.perf_counter_ns() - tok.start_ns) / 1e9
         http_status = 200
@@ -333,6 +377,11 @@ def _end_server[RequestT, ResponseT](
                     http_status = _http_status_for_code(code)
                 if is_server_fault:
                     outcome = Outcome.FAILURE
+            elif isinstance(error, asyncio.CancelledError):
+                rpc_status = Code.CANCELED.value.upper()
+                err_type = rpc_status
+                if ctx.method.stream_type is StreamType.UNARY and tok.system == "connectrpc":
+                    http_status = _http_status_for_code(Code.CANCELED)
             else:
                 http_status = 500
                 rpc_status = "INTERNAL"
@@ -373,14 +422,19 @@ def _end_server[RequestT, ResponseT](
                 },
             )
     finally:
-        if tok.record_cm is not None:
-            tok.record_cm.__exit__(None, None, None)
-        tok.span.end()
-        if detach:
-            if tok.span_tok is not None:
-                context.detach(tok.span_tok)
-            if tok.parent_tok is not None:
-                context.detach(tok.parent_tok)
+        try:
+            if tok.record_cm is not None:
+                with suppress(ValueError):
+                    tok.record_cm.__exit__(None, None, None)
+        finally:
+            tok.span.end()
+            if detach:
+                if tok.span_tok is not None:
+                    with suppress(ValueError):
+                        context.detach(tok.span_tok)
+                if tok.parent_tok is not None:
+                    with suppress(ValueError):
+                        context.detach(tok.parent_tok)
 
     if isinstance(error, Exception) and not isinstance(error, ConnectError):
         # connectrpc's default UNKNOWN response uses str(error) as the wire
@@ -479,8 +533,125 @@ def _end_client(
         tok.span.end()
 
 
-class ServerInterceptor(MetadataInterceptor[_ServerToken]):
-    """Async Connect RPC server interceptor for ConnectASGIApplication."""
+class _AsyncServerCall[RequestT, ResponseT]:
+    """One async Connect server RPC scoping span and record per handler step."""
+
+    __slots__ = ("_finished", "_req_ctx", "_telemetry", "_token", "instrumented")
+
+    def __init__(
+        self,
+        ctx: RequestContext[RequestT, ResponseT],
+        *,
+        source: _InstrumentSource,
+        public_endpoint: bool,
+        ignore_health_checks: bool,
+        canonical_line: bool,
+        telemetry: Telemetry | None,
+    ) -> None:
+        self._req_ctx = ctx
+        self._telemetry = telemetry
+        self._finished = False
+        self._token = _start_server(
+            ctx,
+            source=source,
+            public_endpoint=public_endpoint,
+            ignore_health_checks=ignore_health_checks,
+            canonical_line=canonical_line,
+            attach=False,
+        )
+        self.instrumented = self._token.instrumented
+
+    def scoped(self) -> _ServerScope:
+        return _ServerScope(self._token.span_ctx, self._token.record)
+
+    def finish(self, error: BaseException | None) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        with self.scoped():
+            _end_server(
+                self._token,
+                self._req_ctx,
+                error,
+                telemetry=self._telemetry,
+                detach=False,
+            )
+
+
+class _AsyncServerStream[REQ, RES]:
+    """Async server/bidi response stream scoping request context per step."""
+
+    __slots__ = ("_call", "_call_next", "_ctx", "_done", "_it", "_request", "_responses")
+
+    def __init__(
+        self,
+        call: _AsyncServerCall[Any, Any],
+        call_next: Callable[[REQ, RequestContext[Any, Any]], AsyncIterator[RES]],
+        request: REQ,
+        ctx: RequestContext[Any, Any],
+    ) -> None:
+        self._call = call
+        self._call_next = call_next
+        self._request = request
+        self._ctx = ctx
+        self._responses: AsyncIterator[RES] | None = None
+        self._it: AsyncIterator[RES] | None = None
+        self._done = False
+
+    def __aiter__(self) -> AsyncIterator[RES]:
+        return self
+
+    async def __anext__(self) -> RES:
+        if self._done:
+            raise StopAsyncIteration
+        guard = _ClientCallGuard()
+        try:
+            with guard, self._call.scoped():
+                if self._it is None:
+                    self._responses = self._call_next(self._request, self._ctx)
+                    self._it = aiter(self._responses)
+                return await anext(self._it)
+        except StopAsyncIteration:
+            await self._finish(None)
+            raise
+        finally:
+            if guard.error is not None:
+                await self._finish(guard.error)
+
+    async def aclose(self) -> None:
+        if not self._done:
+            await self._finish(None)
+
+    async def _finish(self, error: BaseException | None) -> None:
+        if self._done:
+            return
+        self._done = True
+        close_guard = _ClientCallGuard()
+        responses = self._responses
+        self._responses = None
+        self._it = None
+        try:
+            if responses is not None:
+                aclose_fn: object = getattr(responses, "aclose", None)
+                if callable(aclose_fn):
+                    with close_guard, self._call.scoped():
+                        await cast(Callable[[], Awaitable[object]], aclose_fn)()
+        finally:
+            self._call.finish(error if error is not None else close_guard.error)
+
+
+class ServerInterceptor(
+    UnaryInterceptor,
+    ClientStreamInterceptor,
+    ServerStreamInterceptor,
+    BidiStreamInterceptor,
+):
+    """Async Connect RPC server interceptor for ConnectASGIApplication.
+
+    Scopes the server span and optional wide-event record around each unary
+    call or streaming step so yielded chunks never leak server context into
+    caller tasks and cross-task ``aclose()`` always finalizes cleanly.
+    """
 
     def __init__(
         self,
@@ -498,24 +669,97 @@ class ServerInterceptor(MetadataInterceptor[_ServerToken]):
         self._ignore_health = ignore_health_checks
         self._canonical_line = canonical_line
 
-    async def on_start[RequestT, ResponseT](
-        self, ctx: RequestContext[RequestT, ResponseT]
-    ) -> _ServerToken:
-        return _start_server(
+    def _start_call(self, ctx: RequestContext[Any, Any]) -> _AsyncServerCall[Any, Any]:
+        return _AsyncServerCall(
             ctx,
             source=self._source,
             public_endpoint=self._public_endpoint,
             ignore_health_checks=self._ignore_health,
             canonical_line=self._canonical_line,
+            telemetry=self._telemetry,
         )
 
-    async def on_end[RequestT, ResponseT](
+    async def intercept_unary[REQ, RES](
         self,
-        token: _ServerToken,
-        ctx: RequestContext[RequestT, ResponseT],
-        error: Exception | None,
-    ) -> None:
-        _end_server(token, ctx, error, telemetry=self._telemetry)
+        call_next: Callable[[REQ, RequestContext[Any, Any]], Awaitable[RES]],
+        request: REQ,
+        ctx: RequestContext[Any, Any],
+    ) -> RES:
+        call = self._start_call(ctx)
+        if not call.instrumented:
+            return await call_next(request, ctx)
+        guard = _ClientCallGuard()
+        try:
+            with guard, call.scoped():
+                return await call_next(request, ctx)
+        finally:
+            call.finish(guard.error)
+
+    async def intercept_client_stream[REQ, RES](
+        self,
+        call_next: Callable[[AsyncIterator[REQ], RequestContext[Any, Any]], Awaitable[RES]],
+        request: AsyncIterator[REQ],
+        ctx: RequestContext[Any, Any],
+    ) -> RES:
+        call = self._start_call(ctx)
+        if not call.instrumented:
+            return await call_next(request, ctx)
+        guard = _ClientCallGuard()
+        try:
+            with guard, call.scoped():
+                return await call_next(request, ctx)
+        finally:
+            call.finish(guard.error)
+
+    def intercept_server_stream[REQ, RES](
+        self,
+        call_next: Callable[[REQ, RequestContext[Any, Any]], AsyncIterator[RES]],
+        request: REQ,
+        ctx: RequestContext[Any, Any],
+    ) -> AsyncIterator[RES]:
+        call = self._start_call(ctx)
+        if not call.instrumented:
+            return call_next(request, ctx)
+        return _AsyncServerStream(call, call_next, request, ctx)
+
+    def intercept_bidi_stream[REQ, RES](
+        self,
+        call_next: Callable[[AsyncIterator[REQ], RequestContext[Any, Any]], AsyncIterator[RES]],
+        request: AsyncIterator[REQ],
+        ctx: RequestContext[Any, Any],
+    ) -> AsyncIterator[RES]:
+        call = self._start_call(ctx)
+        if not call.instrumented:
+            return call_next(request, ctx)
+        return _AsyncServerStream(call, call_next, request, ctx)
+
+
+_ORPHAN_SYNC_CALLS: queue.SimpleQueue[_SyncServerCall[Any, Any]] = queue.SimpleQueue()
+_ORPHAN_WORKER_LOCK = Lock()
+_orphan_worker_started = False
+
+
+def _orphan_worker_loop() -> None:
+    while True:
+        call = _ORPHAN_SYNC_CALLS.get()
+        with suppress(Exception):
+            call.finish(None)
+
+
+def _ensure_orphan_worker() -> None:
+    global _orphan_worker_started
+    if _orphan_worker_started:
+        return
+    with _ORPHAN_WORKER_LOCK:
+        if _orphan_worker_started:
+            return
+        worker = threading.Thread(
+            target=_orphan_worker_loop,
+            name="libo11y-connect-orphan-finalizer",
+            daemon=True,
+        )
+        worker.start()
+        _orphan_worker_started = True
 
 
 class _SyncServerCall[RequestT, ResponseT]:
@@ -589,6 +833,7 @@ class _SyncServerStream[REQ, RES]:
         self._responses: Iterator[RES] | None = None
         self._it: Iterator[RES] | None = None
         self._done = False
+        _ensure_orphan_worker()
 
     def __iter__(self) -> Iterator[RES]:
         return self
@@ -633,8 +878,10 @@ class _SyncServerStream[REQ, RES]:
 
     def __del__(self) -> None:
         if not self._done:
-            with suppress(Exception):
-                self._finish(None)
+            self._done = True
+            self._responses = None
+            self._it = None
+            _ORPHAN_SYNC_CALLS.put_nowait(self._call)
 
 
 class SyncServerInterceptor(

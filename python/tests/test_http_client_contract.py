@@ -859,3 +859,149 @@ def test_requests_span_stays_open_through_body_and_records_read_error(
         assert _exception_events(failed_span) == ["exception"]
         pts = rec.metric_points("http.client.request.duration")
         assert sum(pt["count"] for pt in pts) == 2
+
+
+def test_requests_raw_response_preserves_urllib3_api_and_read_edge_cases() -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import urllib3.response
+
+    class _LinesHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"line1\nline2\nline3\n"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LinesHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with start_recorder() as rec:
+            sess = requests.Session()
+            o11y_requests.mount(sess, telemetry=rec.telemetry)
+            try:
+                # 1. isinstance, decode_content assignment, and list(r.raw) iteration.
+                r1 = sess.get(f"http://127.0.0.1:{port}/iter", stream=True)
+                assert isinstance(r1.raw, urllib3.response.HTTPResponse)
+                r1.raw.decode_content = True
+                assert list(r1.raw) == [b"line1\n", b"line2\n", b"line3\n"]
+                assert len(_client_spans(rec)) == 1
+                r1.close()
+
+                # 2. read(0) leaves the span open; read(-1) reads to EOF and ends it.
+                r2 = sess.get(f"http://127.0.0.1:{port}/reads", stream=True)
+                assert r2.raw.read(0) == b""
+                assert len(_client_spans(rec)) == 1
+                assert r2.raw.read(-1) == b"line1\nline2\nline3\n"
+                assert len(_client_spans(rec)) == 2
+                r2.close()
+
+                # 3. Context manager `with r.raw:` closes and ends span cleanly.
+                r3 = sess.get(f"http://127.0.0.1:{port}/ctx", stream=True)
+                with r3.raw:
+                    assert r3.raw.readline() == b"line1\n"
+                    assert len(_client_spans(rec)) == 2
+                assert len(_client_spans(rec)) == 3
+
+                # 4. readinto() ends span on EOF.
+                r4 = sess.get(f"http://127.0.0.1:{port}/readinto", stream=True)
+                buf = bytearray(64)
+                n1 = r4.raw.readinto(buf)
+                assert n1 == 18
+                n2 = r4.raw.readinto(buf)
+                assert n2 == 0
+                assert len(_client_spans(rec)) == 4
+                r4.close()
+            finally:
+                sess.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_httpx_redirect_strips_cross_mount_undeclared_and_filtered_hop_headers() -> None:
+    from opentelemetry.context import Context
+    from opentelemetry.propagators.textmap import (
+        CarrierT,
+        Getter,
+        Setter,
+        TextMapPropagator,
+        default_getter,
+        default_setter,
+    )
+
+    class _CustomProp(TextMapPropagator):
+        def extract(
+            self,
+            carrier: CarrierT,
+            context: Context | None = None,
+            getter: Getter[CarrierT] = default_getter,
+        ) -> Context:
+            del carrier, getter
+            return context or Context()
+
+        def inject(
+            self,
+            carrier: CarrierT,
+            context: Context | None = None,
+            setter: Setter[CarrierT] = default_setter,
+        ) -> None:
+            del context
+            setter.set(carrier, "x-custom-trace", "secret-trace")
+            setter.set(carrier, "x-undeclared", "secret-undeclared")
+
+        @property
+        def fields(self) -> set[str]:
+            return {"x-custom-trace"}
+
+    seen_cross: dict[str, str] = {}
+    seen_filtered: dict[str, str] = {}
+
+    def _hop1(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://origin-b.test/dest"})
+
+    def _hop2(req: httpx.Request) -> httpx.Response:
+        seen_cross.update({k.lower(): v for k, v in req.headers.items()})
+        return httpx.Response(200, text="ok")
+
+    def _same_origin(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "http://same.test/denied"})
+        seen_filtered.update({k.lower(): v for k, v in req.headers.items()})
+        return httpx.Response(200, text="ok")
+
+    with (
+        start_recorder(service_name="hop1", propagators=(_CustomProp(),)) as rec1,
+        start_recorder(service_name="hop2") as rec2,
+    ):
+        # 1. Cross-mount redirect across transports with different propagators.
+        t1 = o11y_httpx.SyncTransport(httpx.MockTransport(_hop1), telemetry=rec1.telemetry)
+        t2 = o11y_httpx.SyncTransport(httpx.MockTransport(_hop2), telemetry=rec2.telemetry)
+        with httpx.Client(
+            mounts={"http://origin-a.test": t1, "http://origin-b.test": t2},
+            follow_redirects=True,
+        ) as client:
+            resp = client.get("http://origin-a.test/start")
+            assert resp.status_code == 200
+        assert "x-custom-trace" not in seen_cross
+        assert "x-undeclared" not in seen_cross
+
+        # 2. Same-origin redirect where filter skips hop AND propagate_fn denies it.
+        t_same = o11y_httpx.SyncTransport(
+            httpx.MockTransport(_same_origin),
+            telemetry=rec2.telemetry,
+            filter=lambda req: req.url.path != "/denied",
+            propagate_fn=lambda url: url.path != "/denied",
+        )
+        with httpx.Client(transport=t_same, follow_redirects=True) as client:
+            resp2 = client.get("http://same.test/start")
+            assert resp2.status_code == 200
+        assert "traceparent" not in seen_filtered
+        assert "baggage" not in seen_filtered

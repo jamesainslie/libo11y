@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 import httpx
 
@@ -16,6 +16,7 @@ from libo11y._internal.http_common import (
     protocol_version,
     sanitize_url_full,
     should_propagate,
+    strip_header_names,
     strip_headers,
 )
 
@@ -27,12 +28,21 @@ type HTTPXPropagateFn = Callable[[httpx.URL], bool]
 
 _SCOPE_NAME: Final[str] = "libo11y.httpx"
 # httpx copies a request's extensions onto the request it builds to follow a
-# redirect, so this key carries the first hop's origin to every later hop.
+# redirect, so these keys carry the first hop's origin and all previously
+# injected header names across hops and across mounted transports.
 _ORIGIN_EXTENSION: Final[str] = "libo11y.origin"
+_INJECTED_FIELDS_EXTENSION: Final[str] = "libo11y.injected_fields"
 
 
 def _url_origin(url: httpx.URL) -> Origin:
     return origin_of(url.scheme, url.host, url.port)
+
+
+def _recorded_injected_fields(request: httpx.Request) -> frozenset[str]:
+    raw: object = request.extensions.get(_INJECTED_FIELDS_EXTENSION)
+    if isinstance(raw, frozenset):
+        return cast(frozenset[str], raw)
+    return frozenset()
 
 
 class _Instrumentation:
@@ -60,22 +70,32 @@ class _Instrumentation:
     def admits(self, request: httpx.Request) -> bool:
         return self._filter is None or self._filter(request)
 
-    def enforce_origin(self, request: httpx.Request) -> tuple[bool, bool]:
-        """Track the first hop's origin and strip propagated headers on cross-origin hops.
+    def prepare_hop(self, request: httpx.Request) -> tuple[bool, bool, frozenset[str]]:
+        """Track origin/injected header provenance and strip declined redirect hops.
 
-        Runs before ``filter`` so even a filtered cross-origin redirect hop
-        cannot forward trace context or baggage copied by httpx from an earlier
-        hop. Returns ``(redirected, same_origin)``.
+        Runs before ``filter`` so even a filtered redirect hop cannot forward
+        trace context, baggage, or custom headers written by an earlier hop
+        when the redirect crosses origins or ``propagate_fn`` declines its URL.
+        Returns ``(redirected, allow_propagation, previous_fields)``.
         """
         origin = _url_origin(request.url)
         first_origin: object = request.extensions.get(_ORIGIN_EXTENSION)
+        previous_fields = _recorded_injected_fields(request)
         if first_origin is None:
             request.extensions[_ORIGIN_EXTENSION] = origin
-            return False, True
-        same_origin = first_origin == origin
-        if not same_origin:
+            redirected = False
+            same_origin = True
+        else:
+            redirected = True
+            same_origin = first_origin == origin
+
+        allow_prop = same_origin and should_propagate(self._propagate_fn, request.url)
+        if redirected and not allow_prop:
+            strip_header_names(previous_fields, request.headers)
             strip_headers(self._instruments.resolve().propagator, request.headers)
-        return True, same_origin
+            request.extensions[_INJECTED_FIELDS_EXTENSION] = frozenset[str]()
+            previous_fields = frozenset[str]()
+        return redirected, allow_prop, previous_fields
 
     def start_exchange(self, request: httpx.Request) -> ClientExchange:
         """Start the client span for a hop without mutating headers yet."""
@@ -94,20 +114,13 @@ class _Instrumentation:
         exchange: ClientExchange,
         request: httpx.Request,
         *,
-        redirected: bool,
-        same_origin: bool,
+        allow_prop: bool,
+        previous_fields: frozenset[str],
     ) -> None:
-        """Set or strip trace context headers on the hop.
-
-        The first hop of a request gets the trace context unless propagate_fn
-        declines its URL. A redirect hop gets it only when it stays on the
-        first hop's origin; otherwise any propagated headers httpx copied from
-        the previous hop are removed.
-        """
-        if same_origin and should_propagate(self._propagate_fn, request.url):
-            exchange.inject(request.headers)
-        elif redirected:
-            exchange.strip(request.headers)
+        """Inject trace context headers on allowed hops and record written names."""
+        if allow_prop:
+            written = exchange.inject(request.headers)
+            request.extensions[_INJECTED_FIELDS_EXTENSION] = previous_fields | written
 
 
 class _ObservedSyncByteStream(httpx.SyncByteStream):
@@ -132,9 +145,6 @@ class _ObservedSyncByteStream(httpx.SyncByteStream):
         finally:
             self._exchange.end_span()
 
-    def __del__(self) -> None:
-        self._exchange.end_span()
-
 
 class _ObservedAsyncByteStream(httpx.AsyncByteStream):
     """Wrap an httpx AsyncByteStream so the client span lives until EOF, error, or aclose."""
@@ -158,9 +168,6 @@ class _ObservedAsyncByteStream(httpx.AsyncByteStream):
             await self._inner.aclose()
         finally:
             self._exchange.end_span()
-
-    def __del__(self) -> None:
-        self._exchange.end_span()
 
 
 def _record_response_headers(exchange: ClientExchange, response: httpx.Response) -> None:
@@ -215,13 +222,13 @@ class SyncTransport(httpx.BaseTransport):
         self._instrumentation = _Instrumentation(telemetry, filter, propagate_fn, peer_service)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        redirected, same_origin = self._instrumentation.enforce_origin(request)
+        _redirected, allow_prop, previous_fields = self._instrumentation.prepare_hop(request)
         if not self._instrumentation.admits(request):
             return self._inner.handle_request(request)
         exchange = self._instrumentation.start_exchange(request)
         with exchange.observe():
             self._instrumentation.apply_propagation(
-                exchange, request, redirected=redirected, same_origin=same_origin
+                exchange, request, allow_prop=allow_prop, previous_fields=previous_fields
             )
             response = self._inner.handle_request(request)
             _observe_sync_response(exchange, response)
@@ -250,13 +257,13 @@ class AsyncTransport(httpx.AsyncBaseTransport):
         self._instrumentation = _Instrumentation(telemetry, filter, propagate_fn, peer_service)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        redirected, same_origin = self._instrumentation.enforce_origin(request)
+        _redirected, allow_prop, previous_fields = self._instrumentation.prepare_hop(request)
         if not self._instrumentation.admits(request):
             return await self._inner.handle_async_request(request)
         exchange = self._instrumentation.start_exchange(request)
         with exchange.observe():
             self._instrumentation.apply_propagation(
-                exchange, request, redirected=redirected, same_origin=same_origin
+                exchange, request, allow_prop=allow_prop, previous_fields=previous_fields
             )
             response = await self._inner.handle_async_request(request)
             _observe_async_response(exchange, response)
