@@ -1,7 +1,6 @@
 package ing.o11y.libo11y.http;
 
 import ing.o11y.libo11y.Telemetry;
-import ing.o11y.libo11y.internal.EndpointSanitizer;
 import ing.o11y.libo11y.internal.HttpSemconv;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -193,7 +192,7 @@ public final class O11yHttpClient {
         SpanBuilder spanBuilder = tracer.spanBuilder(method.spanName())
                 .setSpanKind(SpanKind.CLIENT)
                 .setAttribute(HTTP_METHOD, method.value())
-                .setAttribute(URL_FULL, EndpointSanitizer.sanitize(uri.toString()));
+                .setAttribute(URL_FULL, HttpSemconv.sanitizeUrlFull(uri));
         if (method.original() != null) {
             spanBuilder.setAttribute(HTTP_METHOD_ORIGINAL, method.original());
         }

@@ -180,7 +180,7 @@ is sampled. libo11y v1 registers:
 
 | Event | Purpose |
 |---|---|
-| `o11y.telemetry.configured` | startup summary and initialization canary (emitted by `Setup` only); carries the resolved configuration as `o11y.config.<key>` attributes |
+| `o11y.telemetry.configured` | startup summary and initialization canary (emitted by `Setup` and attach mode); carries the resolved configuration as `o11y.config.<key>` attributes |
 | `o11y.request.summary` | the per-request wide event (canonical log line) |
 | `o11y.telemetry.dropped` | buffered telemetry that failed to flush at shutdown, emitted best effort to the sinks still running |
 | `o11y.rum.error` | an error RUM captured (spec 1.1.0, see [RUM.md](RUM.md)) |
@@ -564,10 +564,13 @@ implement spec 1.3.0 from `ts/v0.3.0`, `ts/v0.4.0` included, and
    absolute http(s) URL ending in a bare semantic version, with no query
    or fragment, and its version history must follow the rules of
    section 7. Rule IDs are stable.
-3. **Init-time** (`Setup`/`New`): tier-0 identity is validated and
+3. **Init-time** (`Setup`/`New`/`Attach`): tier-0 identity is validated and
    required; `hash` mode without a key fails; a registry passed to
    `WithAppRegistry` is parsed and validated, and an invalid one fails
-   setup.
+   setup. Attach mode additionally verifies that libo11y's single
+   policy-enforcing processor front is installed ahead of every downstream
+   span and log processor on the host-owned providers, failing closed if a
+   host customizer bypasses it.
 4. **Emit-time** (always on): the sensitivity policy of section 5, applied
    at these points in Go:
    - the classifying wrapper on each slog sink (console, extra sinks, and

@@ -82,10 +82,17 @@ applications can assert the triangle in their own suites.
 
 - Initialization is explicit (no import-time side effects) and returns an
   owned handle.
-- Two construction paths: a non-global constructor for tests and dependency
+- Two primary construction paths: a non-global constructor for tests and dependency
   injection, and a setup path that additionally installs process globals so
   third-party instrumentation works untouched. Double global setup is a typed
-  error, not a crash.
+  error, not a crash. Where a host framework already builds and wires the
+  OpenTelemetry SDK providers (such as Spring Boot 4.2+ in Java), an
+  implementation may also offer an **attach** path (`O11y.attach`) that binds a
+  `Telemetry` handle onto those host-owned providers after verifying libo11y's
+  single policy-enforcing processor front sits ahead of every downstream span
+  and log processor. Attached mode never installs process globals and still
+  owns bounded concurrent shutdown across all three signals while delegating
+  host bean destruction to non-blocking `shutdown()`.
 - Initialization fails fast on configuration errors with typed, inspectable
   errors. It never panics, never exits the process, and never blocks on
   collector connectivity (exporters dial lazily).

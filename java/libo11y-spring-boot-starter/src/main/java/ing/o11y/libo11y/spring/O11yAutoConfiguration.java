@@ -1,34 +1,52 @@
 package ing.o11y.libo11y.spring;
 
+import ing.o11y.libo11y.ExportObserver;
 import ing.o11y.libo11y.O11y;
 import ing.o11y.libo11y.O11yException;
 import ing.o11y.libo11y.O11yOptions;
+import ing.o11y.libo11y.O11yPolicy;
 import ing.o11y.libo11y.PiiMode;
 import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
-import ing.o11y.libo11y.logback.O11yLogbackAppender;
+import ing.o11y.libo11y.micrometer.ExemplarPreservingMeterObservationHandler;
 import ing.o11y.libo11y.micrometer.O11yMeterRegistry;
-import ing.o11y.libo11y.micrometer.O11yMicrometerTracing;
 import ing.o11y.libo11y.micrometer.O11yObservationHandler;
 import ing.o11y.libo11y.micrometer.SensitivityMeterFilter;
+import ing.o11y.libo11y.spec.generated.Spec;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.observation.DefaultMeterObservationHandler;
-import io.micrometer.core.instrument.observation.MeterObservationHandler;
-import io.micrometer.observation.Observation;
-import io.micrometer.observation.ObservationHandler;
-import io.micrometer.observation.ObservationPredicate;
-import io.micrometer.observation.ObservationRegistry;
-import io.micrometer.tracing.CurrentTraceContext;
-import io.micrometer.tracing.Span;
-import io.micrometer.tracing.Tracer;
-import io.micrometer.tracing.handler.DefaultTracingObservationHandler;
-import io.micrometer.tracing.handler.PropagatingReceiverTracingObservationHandler;
-import io.micrometer.tracing.handler.PropagatingSenderTracingObservationHandler;
-import io.micrometer.tracing.handler.TracingObservationHandler;
-import io.micrometer.tracing.otel.bridge.OtelSpan;
-import io.micrometer.tracing.propagation.Propagator;
+import io.micrometer.core.instrument.config.MeterFilter;
 import io.opentelemetry.api.OpenTelemetry;
-import io.opentelemetry.context.Scope;
+import io.opentelemetry.api.baggage.propagation.W3CBaggagePropagator;
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.propagation.ContextPropagators;
+import io.opentelemetry.context.propagation.TextMapPropagator;
+import io.opentelemetry.exporter.otlp.http.metrics.OtlpHttpMetricExporter;
+import io.opentelemetry.exporter.otlp.http.metrics.OtlpHttpMetricExporterBuilder;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.logs.LogLimits;
+import io.opentelemetry.sdk.logs.LogRecordProcessor;
+import io.opentelemetry.sdk.logs.SdkLoggerProvider;
+import io.opentelemetry.sdk.logs.SdkLoggerProviderBuilder;
+import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
+import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessorBuilder;
+import io.opentelemetry.sdk.logs.export.LogRecordExporter;
+import io.opentelemetry.sdk.metrics.Aggregation;
+import io.opentelemetry.sdk.metrics.ExemplarFilter;
+import io.opentelemetry.sdk.metrics.InstrumentSelector;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.SdkMeterProviderBuilder;
+import io.opentelemetry.sdk.metrics.View;
+import io.opentelemetry.sdk.metrics.export.AggregationTemporalitySelector;
+import io.opentelemetry.sdk.metrics.export.MetricExporter;
+import io.opentelemetry.sdk.metrics.export.MetricReader;
+import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
+import io.opentelemetry.sdk.metrics.export.PeriodicMetricReaderBuilder;
+import io.opentelemetry.sdk.resources.Resource;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.SdkTracerProviderBuilder;
+import io.opentelemetry.sdk.trace.SpanProcessor;
+import io.opentelemetry.sdk.trace.export.BatchSpanProcessor;
+import io.opentelemetry.sdk.trace.export.SpanExporter;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.Filter;
 import java.io.IOException;
@@ -36,99 +54,113 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import javax.sql.DataSource;
 import org.jspecify.annotations.Nullable;
-import org.springframework.beans.factory.DisposableBean;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
+import org.springframework.beans.factory.config.BeanPostProcessor;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.beans.factory.support.AbstractBeanDefinition;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
-import org.springframework.boot.restclient.RestClientCustomizer;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.micrometer.tracing.autoconfigure.TracingProperties;
+import org.springframework.boot.micrometer.tracing.opentelemetry.autoconfigure.SpanExporters;
+import org.springframework.boot.micrometer.tracing.opentelemetry.autoconfigure.SpanProcessors;
+import org.springframework.boot.opentelemetry.autoconfigure.OpenTelemetryProperties;
+import org.springframework.boot.opentelemetry.autoconfigure.OtlpProperties;
+import org.springframework.boot.opentelemetry.autoconfigure.logging.OpenTelemetryLoggingProperties;
+import org.springframework.boot.opentelemetry.autoconfigure.logging.SdkLoggerProviderBuilderCustomizer;
+import org.springframework.boot.ssl.SslBundle;
+import org.springframework.boot.ssl.SslBundles;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
-import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
-import org.springframework.core.io.Resource;
 import org.springframework.core.io.ResourceLoader;
-import org.springframework.http.client.observation.ClientRequestObservationContext;
-import org.springframework.http.server.observation.ServerRequestObservationContext;
 import org.springframework.util.ResourceUtils;
-import org.springframework.web.client.RestClient;
-import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer;
-import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 /**
- * Spring Boot auto-configuration wiring a single unified libo11y telemetry pipeline
- * across OpenTelemetry, Micrometer Metrics, Micrometer Tracing, Observation API,
- * SLF4J/Logback, Spring MVC, RestClient, and JDBC DataSources.
+ * Spring Boot 4.2+ auto-configuration extending Boot's own OpenTelemetry, Micrometer, and
+ * Observation pipelines with libo11y's sensitivity policy, HTTP semantic conventions, request
+ * summaries, structured logging, and JDBC instrumentation.
  *
- * <p>The {@link Telemetry} is not installed as the process-wide global unless
- * {@code libo11y.install-global=true}, so several application contexts (as in a cached Spring test
- * suite) can run in one JVM. libo11y contributes observation handlers and predicates to the
- * {@link ObservationRegistry} rather than owning it: Boot's registry when its observation
- * auto-configuration is present, or one from {@link O11yObservationAutoConfiguration} otherwise.
- * While libo11y instruments HTTP servers or clients it switches off Spring's own HTTP observations
- * for that side, so each request has one SERVER span and each call one CLIENT span.
+ * <p>Spring Boot owns the OpenTelemetry SDK providers ({@code SdkTracerProvider},
+ * {@code ContextPropagators}, sampler, exporters, {@code OtelTracer}, {@code OtelPropagator}, and
+ * {@code ObservationRegistry}); libo11y installs its single policy-enforcing front ahead of every
+ * span and log processor, attaches via {@link O11y#attach(O11y.Attachment, O11yOptions)}, and
+ * never installs process-wide globals.
  */
 @AutoConfiguration(
         beforeName = {
-            "org.springframework.boot.micrometer.metrics.autoconfigure.CompositeMeterRegistryAutoConfiguration",
-            "org.springframework.boot.micrometer.metrics.autoconfigure.MetricsAutoConfiguration",
+            "org.springframework.boot.opentelemetry.autoconfigure.OpenTelemetrySdkAutoConfiguration",
+            "org.springframework.boot.opentelemetry.autoconfigure.logging.OpenTelemetryLoggingAutoConfiguration",
             "org.springframework.boot.micrometer.tracing.autoconfigure.MicrometerTracingAutoConfiguration",
             "org.springframework.boot.micrometer.tracing.opentelemetry.autoconfigure.OpenTelemetryTracingAutoConfiguration",
-            "org.springframework.boot.opentelemetry.autoconfigure.OpenTelemetryAutoConfiguration"
+            "org.springframework.boot.micrometer.metrics.autoconfigure.CompositeMeterRegistryAutoConfiguration",
+            "org.springframework.boot.micrometer.metrics.autoconfigure.MetricsAutoConfiguration",
+            "org.springframework.boot.micrometer.metrics.autoconfigure.export.otlp.OtlpMetricsExportAutoConfiguration",
+            "org.springframework.boot.webmvc.autoconfigure.WebMvcObservationAutoConfiguration"
         })
 @ConditionalOnProperty(prefix = "libo11y", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(O11yProperties.class)
 public class O11yAutoConfiguration {
-    private static final String BOOT_TRACING_AUTO_CONFIGURATION =
-            "org.springframework.boot.micrometer.tracing.autoconfigure.MicrometerTracingAutoConfiguration";
+    private static final String DEFAULT_OTLP_METRICS_ENDPOINT = "http://localhost:4318/v1/metrics";
+    private static final Set<Class<?>> SDK_SHUTDOWN_TYPES = Set.of(
+            SdkTracerProvider.class,
+            SdkLoggerProvider.class,
+            SdkMeterProvider.class,
+            SpanProcessor.class,
+            LogRecordProcessor.class,
+            SpanExporter.class,
+            LogRecordExporter.class,
+            MetricExporter.class,
+            MetricReader.class,
+            OpenTelemetrySdk.class);
 
     /** Creates the auto-configuration; Spring Boot does this when it applies it. */
     public O11yAutoConfiguration() {}
 
     /**
-     * Builds the context's {@link Telemetry} from the {@code libo11y.*} properties, then lets every
-     * {@link O11yOptionsCustomizer} bean change the options in order. The service name falls back
-     * to {@code spring.application.name}. The handle is installed as the process global only when
-     * {@code libo11y.install-global=true}.
+     * Builds the resolved {@link O11yOptions} from {@code libo11y.*} properties and every
+     * {@link O11yOptionsCustomizer} bean.
      *
      * @param props the bound {@code libo11y.*} properties
-     * @param springEnv the Spring environment, read for {@code spring.application.name}
      * @param resourceLoader loads each {@code libo11y.app-registries} location
-     * @param customizers the option customizers, applied in their order
-     * @return the handle
-     * @throws O11yException when the options or an application registry are invalid or unreadable,
-     *     which fails startup, including when {@code libo11y.pii-mode} asks for {@code keep} or
-     *     {@code libo11y.pii-hash-key} cannot be decoded
+     * @param customizers the option customizers, applied in order
+     * @return the resolved options
      */
     @Bean
     @ConditionalOnMissingBean
-    public Telemetry libo11yTelemetry(
-            O11yProperties props,
-            Environment springEnv,
-            ResourceLoader resourceLoader,
-            ObjectProvider<O11yOptionsCustomizer> customizers) {
+    public O11yOptions libo11yOptions(
+            O11yProperties props, ResourceLoader resourceLoader, ObjectProvider<O11yOptionsCustomizer> customizers) {
         O11yOptions.Builder builder = O11yOptions.builder();
 
-        String serviceName = props.getServiceName();
-        if (serviceName == null || serviceName.isBlank()) {
-            serviceName = springEnv.getProperty("spring.application.name");
-        }
-        if (serviceName != null && !serviceName.isBlank()) {
-            builder.serviceName(serviceName);
+        if (props.getServiceName() != null && !props.getServiceName().isBlank()) {
+            builder.serviceName(props.getServiceName());
         }
         if (props.getServiceVersion() != null && !props.getServiceVersion().isBlank()) {
             builder.serviceVersion(props.getServiceVersion());
@@ -144,8 +176,6 @@ public class O11yAutoConfiguration {
         }
         builder.strictIdentity(props.isStrictIdentity());
         if (props.getPiiMode() == PiiMode.KEEP) {
-            // The specification requires the opt-in to cleartext PII to be made in code, so no
-            // property source (a file, an environment variable, a command line) can select it.
             throw new O11yException(
                     O11yException.ErrorCode.INVALID_OPTION,
                     "libo11y.pii-mode=keep is not accepted from configuration: emitting personal data in "
@@ -156,11 +186,9 @@ public class O11yAutoConfiguration {
         if (props.getPiiHashKey() != null && !props.getPiiHashKey().isEmpty()) {
             builder.piiHashKey(decodeKey(props.getPiiHashKey()));
         }
-        if (props.getExemplarFilter() != null) {
-            builder.exemplarFilter(props.getExemplarFilter());
-        }
-        builder.runtimeMetrics(props.isRuntimeMetrics());
-        // Boot's console appender already prints every SLF4J line the appender forwards.
+        // In Spring Boot, Boot's Micrometer JVM binders export JVM metrics through O11yMeterRegistry
+        // and Actuator/Prometheus; keeping libo11y's built-in JVM gauges off avoids duplicates.
+        builder.runtimeMetrics(false);
         Boolean console = props.getConsoleEnabled();
         builder.consoleEnabled(console != null ? console : !props.isInstallLogbackAppender());
         builder.logLevel(props.getLogLevel());
@@ -176,9 +204,8 @@ public class O11yAutoConfiguration {
             builder.baggageEgressAllow(allowed::contains);
         }
         for (String location : props.getAppRegistries()) {
-            Resource res = resourceLoader.getResource(location);
+            org.springframework.core.io.Resource res = resourceLoader.getResource(location);
             if (res.exists()) {
-                // Raw bytes, so the registry parser decodes them as strictly as the CLI does.
                 try (InputStream in = res.getInputStream()) {
                     builder.addAppRegistryBytes(in.readAllBytes(), location);
                 } catch (IOException ex) {
@@ -204,14 +231,389 @@ public class O11yAutoConfiguration {
         }
 
         customizers.orderedStream().forEach(c -> c.customize(builder));
-
-        O11yOptions opts = builder.build();
-        return props.isInstallGlobal() ? O11y.setup(opts) : O11y.init(opts);
+        return builder.build();
     }
 
     /**
-     * Exposes the handle's {@link OpenTelemetry} view as a bean, for instrumentation that injects
-     * one.
+     * Builds the compiled {@link O11yPolicy} once so resource composition, span/log fronts,
+     * propagators, and {@link Telemetry} all share the exact same policy and schema-violation
+     * accumulator.
+     *
+     * @param options the resolved options
+     * @return the compiled policy
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public O11yPolicy libo11yPolicy(O11yOptions options) {
+        return O11y.createPolicy(options);
+    }
+
+    /**
+     * Composes the shared OpenTelemetry {@link Resource} enforcing libo11y's strict identity rules
+     * while honoring {@code management.opentelemetry.resource-attributes.*}, {@code OTEL_*}, and
+     * {@code spring.application.name}/{@code spring.application.group} fallbacks.
+     *
+     * @param policy the compiled policy
+     * @param options the resolved options
+     * @param env the Spring environment
+     * @return the composed resource
+     */
+    @Bean
+    @ConditionalOnMissingBean(Resource.class)
+    public Resource openTelemetryResource(O11yPolicy policy, O11yOptions options, Environment env) {
+        OpenTelemetryProperties otelProps =
+                bind(env, "management.opentelemetry", OpenTelemetryProperties.class, OpenTelemetryProperties::new);
+        Map<String, String> hostAttrs = new LinkedHashMap<>(otelProps.getResourceAttributes());
+        String springAppName = env.getProperty("spring.application.name");
+        String springAppGroup = env.getProperty("spring.application.group");
+        return policy.composeResource(options, hostAttrs, springAppName, springAppGroup);
+    }
+
+    @Bean
+    ExportObservers libo11yExportObservers() {
+        return new ExportObservers(
+                ExportObserver.create(Spec.Signal.TRACES),
+                ExportObserver.create(Spec.Signal.METRICS),
+                ExportObserver.create(Spec.Signal.LOGS));
+    }
+
+    @Bean
+    PolicyFronts libo11yPolicyFronts() {
+        return new PolicyFronts();
+    }
+
+    /**
+     * Wraps every {@link SpanExporter} bean (plus any customizer-injected exporter) with libo11y's
+     * trace {@link ExportObserver} so Boot's {@code BatchSpanProcessor} reports export failures.
+     */
+    @Bean
+    @ConditionalOnMissingBean(SpanExporters.class)
+    SpanExporters libo11ySpanExporters(
+            ObjectProvider<SpanExporter> exporters, O11yOptions options, ExportObservers observers) {
+        List<SpanExporter> wrapped = new ArrayList<>();
+        exporters.orderedStream().map(observers.traces()::observe).forEach(wrapped::add);
+        SpanExporter extra = options.spanExporter();
+        if (extra != null) {
+            wrapped.add(observers.traces().observe(extra));
+        }
+        return SpanExporters.of(wrapped);
+    }
+
+    /**
+     * Wraps every {@link SpanProcessor} bean (including Boot's {@code BatchSpanProcessor} and any
+     * customizer-injected processors) behind a single policy-enforcing front passed to Boot's
+     * {@code SdkTracerProvider}.
+     */
+    @Bean
+    @ConditionalOnMissingBean(SpanProcessors.class)
+    SpanProcessors libo11ySpanProcessors(
+            ObjectProvider<SpanProcessor> processors, O11yOptions options, O11yPolicy policy, PolicyFronts fronts) {
+        List<SpanProcessor> downstream = new ArrayList<>();
+        processors.orderedStream().forEach(downstream::add);
+        downstream.addAll(options.spanProcessors());
+        SpanProcessor front = policy.wrapSpanProcessors(downstream);
+        fronts.spanFront = front;
+        return SpanProcessors.of(front);
+    }
+
+    /**
+     * Replaces Boot's {@code openTelemetryBatchLogRecordProcessor} so every {@link LogRecordExporter}
+     * bean (plus any customizer-injected exporter) is observed for export failures while preserving
+     * Boot's {@code management.opentelemetry.logging.export.*} tuning.
+     *
+     * @param exporters the registered log record exporters
+     * @param options the resolved options
+     * @param env the Spring environment
+     * @param observers the export failure observers
+     * @return the batch log record processor
+     */
+    @Bean
+    @ConditionalOnMissingBean(BatchLogRecordProcessor.class)
+    BatchLogRecordProcessor openTelemetryBatchLogRecordProcessor(
+            ObjectProvider<LogRecordExporter> exporters,
+            O11yOptions options,
+            Environment env,
+            ExportObservers observers) {
+        List<LogRecordExporter> wrapped = new ArrayList<>();
+        exporters.orderedStream().map(observers.logs()::observe).forEach(wrapped::add);
+        LogRecordExporter extra = options.logRecordExporter();
+        if (extra != null) {
+            wrapped.add(observers.logs().observe(extra));
+        }
+        OpenTelemetryLoggingProperties loggingProps = bind(
+                env,
+                "management.opentelemetry.logging",
+                OpenTelemetryLoggingProperties.class,
+                OpenTelemetryLoggingProperties::new);
+        OpenTelemetryLoggingProperties.Export export = loggingProps.getExport();
+        BatchLogRecordProcessorBuilder builder = BatchLogRecordProcessor.builder(LogRecordExporter.composite(wrapped));
+        if (export.getTimeout() != null) {
+            builder.setExporterTimeout(export.getTimeout());
+        }
+        if (export.getMaxBatchSize() > 0) {
+            builder.setMaxExportBatchSize(export.getMaxBatchSize());
+        }
+        if (export.getMaxQueueSize() > 0) {
+            builder.setMaxQueueSize(export.getMaxQueueSize());
+        }
+        if (export.getScheduleDelay() != null) {
+            builder.setScheduleDelay(export.getScheduleDelay());
+        }
+        return builder.build();
+    }
+
+    /**
+     * Builds the shared {@link SdkLoggerProvider} with a single policy-enforcing front ahead of
+     * every {@link LogRecordProcessor} bean and runs Boot's
+     * {@link SdkLoggerProviderBuilderCustomizer}s.
+     *
+     * @param resource the composed resource
+     * @param processors the registered log record processors
+     * @param customizers Boot's logger provider customizers
+     * @param logLimitsProvider the log limits bean, if any
+     * @param options the resolved options
+     * @param policy the compiled policy
+     * @param fronts records the installed log processor front for attach verification
+     * @return the logger provider
+     */
+    @Bean
+    @ConditionalOnMissingBean(SdkLoggerProvider.class)
+    SdkLoggerProvider openTelemetrySdkLoggerProvider(
+            Resource resource,
+            ObjectProvider<LogRecordProcessor> processors,
+            ObjectProvider<SdkLoggerProviderBuilderCustomizer> customizers,
+            ObjectProvider<LogLimits> logLimitsProvider,
+            O11yOptions options,
+            O11yPolicy policy,
+            PolicyFronts fronts) {
+        LogLimits limits = logLimitsProvider.getIfAvailable(LogLimits::getDefault);
+        List<LogRecordProcessor> downstream = new ArrayList<>();
+        processors.orderedStream().forEach(downstream::add);
+        downstream.addAll(options.logRecordProcessors());
+        LogRecordProcessor front = policy.wrapLogRecordProcessors(downstream, limits);
+        fronts.logFront = front;
+        SdkLoggerProviderBuilder builder = SdkLoggerProvider.builder()
+                .setResource(resource)
+                .setLogLimits(() -> limits)
+                .addLogRecordProcessor(front);
+        customizers.orderedStream().forEach(c -> c.customize(builder));
+        return builder.build();
+    }
+
+    /**
+     * Builds the shared {@link SdkMeterProvider} using Boot's resource, exemplar setting
+     * ({@code management.tracing.exemplars.include}), libo11y's histogram buckets and views,
+     * registered {@link MetricReader} beans, and—under the default {@code libo11y} metrics route—an
+     * OTLP/HTTP periodic reader configured from {@code management.otlp.metrics.export.*} and
+     * {@code management.opentelemetry.otlp.*}.
+     *
+     * @param resource the composed resource
+     * @param readers registered metric readers
+     * @param sslBundlesProvider Spring Boot SSL bundles for OTLP TLS, if any
+     * @param props the bound {@code libo11y.*} properties
+     * @param options the resolved options
+     * @param env the Spring environment
+     * @param observers the export failure observers
+     * @return the meter provider
+     */
+    @Bean
+    @ConditionalOnMissingBean(SdkMeterProvider.class)
+    SdkMeterProvider openTelemetrySdkMeterProvider(
+            Resource resource,
+            ObjectProvider<MetricReader> readers,
+            ObjectProvider<SslBundles> sslBundlesProvider,
+            O11yProperties props,
+            O11yOptions options,
+            Environment env,
+            ExportObservers observers) {
+        SdkMeterProviderBuilder builder = SdkMeterProvider.builder().setResource(resource);
+        builder.setExemplarFilter(resolveExemplarFilter(env));
+
+        readers.orderedStream().forEach(builder::registerMetricReader);
+        if (options.metricReader() != null) {
+            builder.registerMetricReader(options.metricReader());
+        }
+
+        boolean otlpRequested = env.getProperty(
+                O11yMetricsRouteInitializer.OTLP_EXPORT_REQUESTED_PROPERTY, Boolean.class, Boolean.FALSE);
+        if (otlpRequested && props.getMetricsRoute() == O11yProperties.MetricsRoute.LIBO11Y && !props.isHermetic()) {
+            builder.registerMetricReader(buildOtlpMetricReader(env, sslBundlesProvider.getIfAvailable(), observers));
+        }
+
+        for (Map.Entry<String, List<Double>> entry : options.histogramBuckets().entrySet()) {
+            builder.registerView(
+                    InstrumentSelector.builder().setName(entry.getKey()).build(),
+                    View.builder()
+                            .setAggregation(explicitBucketHistogram(entry.getValue()))
+                            .build());
+        }
+        for (O11yOptions.ViewRegistration view : options.views()) {
+            builder.registerView(view.selector(), view.view());
+        }
+        return builder.build();
+    }
+
+    /**
+     * Wraps Spring Boot's {@link ContextPropagators} bean with libo11y's baggage egress filter so
+     * {@code management.tracing.propagation.type} works natively while disallowed baggage never
+     * leaves the process.
+     *
+     * @param policyProvider lazy provider for the compiled policy
+     * @param optionsProvider lazy provider for the resolved options
+     * @return the post-processor
+     */
+    @Bean
+    public static BeanPostProcessor libo11yContextPropagatorsPostProcessor(
+            ObjectProvider<O11yPolicy> policyProvider, ObjectProvider<O11yOptions> optionsProvider) {
+        return new BeanPostProcessor() {
+            @Override
+            public Object postProcessAfterInitialization(Object bean, String beanName) throws BeansException {
+                if (bean instanceof ContextPropagators propagators) {
+                    O11yPolicy policy = policyProvider.getIfAvailable();
+                    O11yOptions options = optionsProvider.getIfAvailable();
+                    if (policy != null && options != null) {
+                        return policy.wrapPropagators(propagators, options.baggageEgressAllow());
+                    }
+                }
+                return bean;
+            }
+        };
+    }
+
+    /**
+     * Replaces Spring's inferred {@code close()} destroy method (which blocks up to 10s per hung
+     * exporter) on OpenTelemetry SDK beans with non-blocking {@code shutdown()}, so context close
+     * stays bounded by {@code libo11y.shutdown-timeout}.
+     *
+     * @return the bean factory post-processor
+     */
+    @Bean
+    public static BeanFactoryPostProcessor libo11ySdkShutdownPostProcessor() {
+        return (ConfigurableListableBeanFactory beanFactory) -> {
+            for (String name : beanFactory.getBeanDefinitionNames()) {
+                Class<?> type = beanFactory.getType(name, false);
+                if (type == null || !isSdkShutdownType(type)) {
+                    continue;
+                }
+                BeanDefinition def = beanFactory.getBeanDefinition(name);
+                String destroyMethod = def.getDestroyMethodName();
+                if (destroyMethod == null
+                        || destroyMethod.isEmpty()
+                        || AbstractBeanDefinition.INFER_METHOD.equals(destroyMethod)) {
+                    def.setDestroyMethodName("shutdown");
+                }
+            }
+        };
+    }
+
+    private static boolean isSdkShutdownType(Class<?> type) {
+        for (Class<?> candidate : SDK_SHUTDOWN_TYPES) {
+            if (candidate.isAssignableFrom(type)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Attaches libo11y to Spring Boot's OpenTelemetry providers and binds shutdown to Spring bean
+     * destruction so destroy-time logs flow before {@link Telemetry#shutdown()} detaches Logback
+     * and flushes all three signals concurrently within {@code libo11y.shutdown-timeout}.
+     *
+     * @param props the bound {@code libo11y.*} properties
+     * @param options the resolved options
+     * @param policy the compiled policy
+     * @param resource the composed resource
+     * @param tracerProviderProvider Boot's {@code SdkTracerProvider}, if present
+     * @param loggerProvider the shared {@code SdkLoggerProvider}
+     * @param meterProvider the shared {@code SdkMeterProvider}
+     * @param propagatorsProvider Boot's {@code ContextPropagators}, if present
+     * @param fronts the installed policy processor fronts
+     * @param observers the export failure observers
+     * @param env the Spring environment
+     * @return the attached telemetry handle
+     */
+    @Bean(destroyMethod = "shutdown")
+    @ConditionalOnMissingBean
+    Telemetry libo11yTelemetry(
+            O11yProperties props,
+            O11yOptions options,
+            O11yPolicy policy,
+            Resource resource,
+            ObjectProvider<SdkTracerProvider> tracerProviderProvider,
+            SdkLoggerProvider loggerProvider,
+            SdkMeterProvider meterProvider,
+            ObjectProvider<ContextPropagators> propagatorsProvider,
+            PolicyFronts fronts,
+            ExportObservers observers,
+            Environment env) {
+        OpenTelemetryProperties otelProps =
+                bind(env, "management.opentelemetry", OpenTelemetryProperties.class, OpenTelemetryProperties::new);
+        boolean disabled = !otelProps.isEnabled();
+
+        SdkTracerProvider tracerProvider = tracerProviderProvider.getIfAvailable();
+        SpanProcessor spanFront = fronts.spanFront;
+        if (tracerProvider == null) {
+            if (disabled) {
+                tracerProvider =
+                        SdkTracerProvider.builder().setResource(resource).build();
+            } else {
+                List<SpanProcessor> fallbackDownstream = new ArrayList<>(options.spanProcessors());
+                if (options.spanExporter() != null) {
+                    fallbackDownstream.add(
+                            BatchSpanProcessor.builder(observers.traces().observe(options.spanExporter()))
+                                    .build());
+                }
+                spanFront = policy.wrapSpanProcessors(fallbackDownstream);
+                SdkTracerProviderBuilder tb =
+                        SdkTracerProvider.builder().setResource(resource).addSpanProcessor(spanFront);
+                if (options.sampler() != null) {
+                    tb.setSampler(options.sampler());
+                }
+                tracerProvider = tb.build();
+            }
+        }
+
+        ContextPropagators propagators = propagatorsProvider.getIfAvailable();
+        if (propagators == null) {
+            List<TextMapPropagator> propList = options.propagators();
+            TextMapPropagator composite = propList != null
+                    ? TextMapPropagator.composite(propList)
+                    : TextMapPropagator.composite(
+                            W3CTraceContextPropagator.getInstance(), W3CBaggagePropagator.getInstance());
+            propagators = policy.wrapPropagators(ContextPropagators.create(composite), options.baggageEgressAllow());
+        }
+
+        org.slf4j.Logger slf4j = LoggerFactory.getLogger(O11yAutoConfiguration.class);
+        O11y.Attachment.Builder attachment = O11y.Attachment.builder()
+                .policy(policy)
+                .resource(resource)
+                .sdkTracerProvider(tracerProvider)
+                .sdkLoggerProvider(loggerProvider)
+                .sdkMeterProvider(meterProvider)
+                .propagators(propagators)
+                .spanFailures(observers.traces())
+                .metricFailures(observers.metrics())
+                .logFailures(observers.logs())
+                .installLogbackAppender(props.isInstallLogbackAppender())
+                .onShutdownReport(report -> {
+                    if (!report.isOk()) {
+                        slf4j.warn("libo11y telemetry shutdown incomplete: {}", report);
+                    }
+                })
+                .disabled(disabled);
+
+        if (!disabled) {
+            attachment.spanFront(spanFront).logFront(fronts.logFront);
+        }
+
+        return O11y.attach(attachment.build(), options);
+    }
+
+    /**
+     * Exposes the policy-enforcing {@link OpenTelemetry} facade as a bean, causing Boot's
+     * {@code OpenTelemetrySdkAutoConfiguration.openTelemetrySdk} to back off while Boot's
+     * {@code OtelTracer} and {@code OtelPropagator} build directly on top of it.
      *
      * @param telemetry the context's handle
      * @return the view
@@ -235,8 +637,8 @@ public class O11yAutoConfiguration {
     }
 
     /**
-     * Strips the tags the handle's policy disallows from every Micrometer meter, in Boot's meter
-     * registries too.
+     * Strips tags disallowed by the sensitivity policy from every Micrometer meter, including
+     * Prometheus and other Boot-managed registries.
      *
      * @param telemetry the context's handle
      * @return the filter
@@ -248,360 +650,142 @@ public class O11yAutoConfiguration {
     }
 
     /**
-     * Exports Micrometer meters through the handle, unless the application defines its own
-     * {@link MeterRegistry}.
+     * Strips Micrometer's default {@code error} tag and applies OpenTelemetry HTTP semantic
+     * convention duration buckets (in seconds) to {@code http.server.request.duration} and
+     * {@code http.client.request.duration} across all registries.
+     *
+     * @return the HTTP meter filter
+     */
+    @Bean
+    @ConditionalOnMissingBean(name = "libo11yHttpMeterFilter")
+    public MeterFilter libo11yHttpMeterFilter() {
+        return O11yMeterRegistry.httpMeterFilter();
+    }
+
+    /**
+     * Exports Micrometer meters through libo11y's {@code SdkMeterProvider} under the default
+     * {@code libo11y} metrics route. Coexists with additional {@link MeterRegistry} beans such as
+     * {@code PrometheusMeterRegistry} inside Boot's {@code CompositeMeterRegistry}.
      *
      * @param telemetry the context's handle
      * @return the registry
      */
     @Bean
-    @ConditionalOnMissingBean(MeterRegistry.class)
+    @ConditionalOnMissingBean(O11yMeterRegistry.class)
+    @ConditionalOnProperty(prefix = "libo11y", name = "metrics-route", havingValue = "libo11y", matchIfMissing = true)
     public O11yMeterRegistry libo11yMeterRegistry(Telemetry telemetry) {
         return new O11yMeterRegistry(telemetry);
     }
 
     /**
-     * Bridges Micrometer Tracing to the handle.
+     * Records observation timers with trace exemplars, ordered ahead of Boot's default meter
+     * observation handler so Boot's handler group selects this one.
      *
-     * @param telemetry the context's handle
-     * @return the bridge
-     */
-    @Bean
-    @ConditionalOnMissingBean
-    public O11yMicrometerTracing libo11yMicrometerTracing(Telemetry telemetry) {
-        return O11yMicrometerTracing.create(telemetry);
-    }
-
-    /**
-     * Exposes the bridge's Micrometer tracer as a bean.
-     *
-     * @param tracing the Micrometer Tracing bridge
-     * @return the tracer
-     */
-    @Bean
-    @ConditionalOnMissingBean
-    public Tracer libo11yMicrometerTracer(O11yMicrometerTracing tracing) {
-        return tracing.tracer();
-    }
-
-    /**
-     * Exposes the bridge's current trace context as a bean.
-     *
-     * @param tracing the Micrometer Tracing bridge
-     * @return the current trace context
-     */
-    @Bean
-    @ConditionalOnMissingBean
-    public CurrentTraceContext libo11yCurrentTraceContext(O11yMicrometerTracing tracing) {
-        return tracing.currentTraceContext();
-    }
-
-    /**
-     * Exposes the bridge's Micrometer propagator as a bean.
-     *
-     * @param tracing the Micrometer Tracing bridge
-     * @return the propagator
-     */
-    @Bean
-    @ConditionalOnMissingBean
-    public Propagator libo11yMicrometerPropagator(O11yMicrometerTracing tracing) {
-        return tracing.propagator();
-    }
-
-    /**
-     * Turns observations into spans through libo11y's tracer, in Micrometer's canonical
-     * sender, receiver, default order. Boot's own tracing auto-configuration, when present,
-     * registers the same handlers from the {@link Tracer} and {@link Propagator} beans instead.
-     *
-     * @param tracer the Micrometer tracer
-     * @param propagator the Micrometer propagator
-     * @return the composite tracing handler
-     */
-    @Bean
-    @Order(Ordered.HIGHEST_PRECEDENCE)
-    @ConditionalOnMissingClass(BOOT_TRACING_AUTO_CONFIGURATION)
-    public ObservationHandler.FirstMatchingCompositeObservationHandler libo11yTracingObservationHandler(
-            Tracer tracer, Propagator propagator) {
-        return new ObservationHandler.FirstMatchingCompositeObservationHandler(
-                new PropagatingSenderTracingObservationHandler<>(tracer, propagator),
-                new PropagatingReceiverTracingObservationHandler<>(tracer, propagator),
-                new DefaultTracingObservationHandler(tracer));
-    }
-
-    /**
-     * Records observation timers with trace exemplars. Ordered ahead of Boot's default meter
-     * handler, which Boot groups with it so only the first one runs. Package-private, like the
-     * type it returns: the declared type lets Spring match the bean and its condition before it
-     * is created.
-     *
-     * @param meterRegistry the registry the timers are recorded in
-     * @return the meter handler
+     * @param meterRegistry the registry receiving observation meters
+     * @return the meter observation handler
      */
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE + 1)
     @ConditionalOnMissingBean(ExemplarPreservingMeterObservationHandler.class)
-    ExemplarPreservingMeterObservationHandler libo11yMeterObservationHandler(MeterRegistry meterRegistry) {
+    public ExemplarPreservingMeterObservationHandler libo11yMeterObservationHandler(MeterRegistry meterRegistry) {
         return new ExemplarPreservingMeterObservationHandler(meterRegistry);
     }
 
     /**
-     * Feeds observations into the active wide record, or into standalone events when {@code
-     * libo11y.emit-observation-events=true}.
+     * Feeds observations into the active wide record, or emits standalone events when
+     * {@code libo11y.emit-observation-events=true}.
      *
      * @param telemetry the context's handle
      * @param props the bound {@code libo11y.*} properties
-     * @return the handler
+     * @return the observation handler
      */
     @Bean
-    @Order(Ordered.HIGHEST_PRECEDENCE + 2)
+    @Order(Ordered.HIGHEST_PRECEDENCE + 3)
     @ConditionalOnMissingBean
     public O11yObservationHandler libo11yObservationHandler(Telemetry telemetry, O11yProperties props) {
         return new O11yObservationHandler(telemetry, props.isEmitObservationEvents());
     }
 
-    /**
-     * Graceful shutdown lifecycle running at low phase so Tomcat/Jetty drains HTTP traffic first,
-     * then libo11y flushes all three signals concurrently within the configured deadline.
-     *
-     * @param telemetry the context's handle
-     * @param props the bound {@code libo11y.*} properties, read for the shutdown timeout
-     * @return the lifecycle
-     */
-    @Bean
-    public SmartLifecycle libo11yShutdownLifecycle(Telemetry telemetry, O11yProperties props) {
-        return new SmartLifecycle() {
-            private final AtomicBoolean running = new AtomicBoolean(false);
-
-            @Override
-            public void start() {
-                running.set(true);
-            }
-
-            @Override
-            public void stop() {
-                if (running.compareAndSet(true, false)) {
-                    telemetry.shutdown(props.getShutdownTimeout());
-                }
-            }
-
-            @Override
-            public boolean isRunning() {
-                return running.get();
-            }
-
-            @Override
-            public int getPhase() {
-                return Integer.MIN_VALUE + 1000;
-            }
-        };
-    }
-
-    /**
-     * Routes SLF4J/Logback logging through this context's {@link Telemetry}. Each context attaches
-     * its own appender to the root logger when the bean is created and detaches exactly that
-     * appender when it stops, before the telemetry shuts down, so contexts sharing a JVM do not
-     * replace or remove each other's appenders.
-     */
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(name = "ch.qos.logback.classic.LoggerContext")
-    @ConditionalOnProperty(
-            prefix = "libo11y",
-            name = "install-logback-appender",
-            havingValue = "true",
-            matchIfMissing = true)
-    static class LogbackConfiguration {
-        @Bean
-        public LogbackAppenderRegistration libo11yLogbackAppenderRegistration(Telemetry telemetry) {
-            return new LogbackAppenderRegistration(telemetry);
-        }
-    }
-
-    /**
-     * One context's {@link O11yLogbackAppender} on the Logback root logger, installed through
-     * {@link O11yLogbackAppender#install(Telemetry)}. While libo11y's console is enabled that
-     * detaches the root logger's console appenders, which would print every SLF4J line a second
-     * time unclassified, and closing the last such installation restores them.
-     */
-    static final class LogbackAppenderRegistration implements SmartLifecycle, DisposableBean {
-        private final @Nullable O11yLogbackAppender appender;
-        private final AtomicBoolean attached;
-
-        LogbackAppenderRegistration(Telemetry telemetry) {
-            this.appender = O11yLogbackAppender.install(telemetry);
-            this.attached = new AtomicBoolean(appender != null);
-        }
-
-        private void detach() {
-            O11yLogbackAppender a = appender;
-            if (a != null && attached.compareAndSet(true, false)) {
-                a.close();
-            }
-        }
-
-        @Override
-        public void start() {
-            // Attached on creation, so startup logging is captured too.
-        }
-
-        @Override
-        public void stop() {
-            detach();
-        }
-
-        @Override
-        public boolean isRunning() {
-            return attached.get();
-        }
-
-        /** Stops just before the telemetry shutdown lifecycle, so no log reaches a closed pipeline. */
-        @Override
-        public int getPhase() {
-            return Integer.MIN_VALUE + 1001;
-        }
-
-        @Override
-        public void destroy() {
-            detach();
-        }
-    }
-
-    /**
-     * Restores the observation's span while Micrometer's default meter handler records the timer
-     * in {@code onStop}, which runs after the observation's scope has closed, so the timer gets a
-     * trace exemplar. Delegates everything else unchanged.
-     */
-    static final class ExemplarPreservingMeterObservationHandler
-            implements MeterObservationHandler<Observation.Context> {
-        private final DefaultMeterObservationHandler delegate;
-
-        ExemplarPreservingMeterObservationHandler(MeterRegistry meterRegistry) {
-            this.delegate =
-                    DefaultMeterObservationHandler.builder(meterRegistry).build();
-        }
-
-        @Override
-        public void onStart(Observation.Context context) {
-            delegate.onStart(context);
-        }
-
-        @Override
-        public void onError(Observation.Context context) {
-            delegate.onError(context);
-        }
-
-        @Override
-        public void onEvent(Observation.Event event, Observation.Context context) {
-            delegate.onEvent(event, context);
-        }
-
-        @Override
-        public void onStop(Observation.Context context) {
-            TracingObservationHandler.TracingContext tc = context.get(TracingObservationHandler.TracingContext.class);
-            Span span = tc != null ? tc.getSpan() : null;
-            io.opentelemetry.api.trace.Span otelSpan = span instanceof OtelSpan ? OtelSpan.toOtel(span) : null;
-            if (otelSpan == null) {
-                delegate.onStop(context);
-                return;
-            }
-            try (Scope ignored = otelSpan.makeCurrent()) {
-                delegate.onStop(context);
-            }
-        }
-
-        @Override
-        public boolean supportsContext(Observation.Context context) {
-            return delegate.supportsContext(context);
-        }
-    }
-
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
-    @ConditionalOnClass({Filter.class, org.springframework.web.servlet.HandlerMapping.class})
+    @ConditionalOnClass({
+        Filter.class,
+        org.springframework.web.servlet.HandlerMapping.class,
+        org.springframework.http.server.observation.ServerRequestObservationContext.class
+    })
     @ConditionalOnProperty(prefix = "libo11y.http", name = "enabled", havingValue = "true", matchIfMissing = true)
     static class ServletWebConfiguration {
-        /**
-         * Registers the filter for request, async and error dispatches: the request dispatch
-         * starts the span, the others only run with its context current.
-         */
         @Bean
-        @ConditionalOnMissingBean(name = "libo11yServletFilterRegistration")
-        public FilterRegistrationBean<O11yServletFilter> libo11yServletFilterRegistration(
-                Telemetry telemetry, O11yProperties props) {
-            FilterRegistrationBean<O11yServletFilter> reg = new FilterRegistrationBean<>();
-            reg.setFilter(new O11yServletFilter(telemetry, props.getHttp()));
-            reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
+        @ConditionalOnMissingBean
+        public O11yServerRequestObservationConvention libo11yServerRequestObservationConvention() {
+            return new O11yServerRequestObservationConvention();
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(O11yIgnorePathsPredicate.class)
+        public O11yIgnorePathsPredicate libo11yIgnorePathsPredicate(O11yProperties props) {
+            return new O11yIgnorePathsPredicate(props.getHttp().getIgnorePaths());
+        }
+
+        @Bean
+        @Order(Ordered.HIGHEST_PRECEDENCE + 2)
+        @ConditionalOnMissingBean(O11yRequestSummaryHandler.class)
+        @ConditionalOnProperty(prefix = "libo11y.http", name = "canonical-line", havingValue = "true")
+        public O11yRequestSummaryHandler libo11yRequestSummaryHandler(Telemetry telemetry) {
+            return new O11yRequestSummaryHandler(telemetry);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(name = "libo11yErrorDispatchFilterRegistration")
+        public FilterRegistrationBean<O11yErrorDispatchFilter> libo11yErrorDispatchFilterRegistration() {
+            FilterRegistrationBean<O11yErrorDispatchFilter> reg = new FilterRegistrationBean<>();
+            reg.setFilter(new O11yErrorDispatchFilter());
+            reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 2);
             reg.addUrlPatterns("/*");
             reg.setDispatcherTypes(DispatcherType.REQUEST, DispatcherType.ASYNC, DispatcherType.ERROR);
             return reg;
         }
 
-        /** Makes the request's span and wide record current while a controller's {@code Callable} runs. */
         @Bean
-        public WebMvcConfigurer libo11yAsyncContextConfigurer() {
-            return new WebMvcConfigurer() {
-                @Override
-                public void configureAsyncSupport(AsyncSupportConfigurer configurer) {
-                    configurer.registerCallableInterceptors(
-                            new O11yServletFilter.ContextPropagatingCallableInterceptor());
-                }
-            };
-        }
-
-        /** libo11y owns HTTP server telemetry, so Spring's server request observations are off. */
-        @Bean
-        @ConditionalOnClass(ServerRequestObservationContext.class)
-        public ObservationPredicate libo11yServerHttpObservationPredicate() {
-            return (name, context) -> !(context instanceof ServerRequestObservationContext);
+        @ConditionalOnMissingBean(name = "libo11yServerTimingFilterRegistration")
+        @ConditionalOnProperty(prefix = "libo11y.http", name = "server-timing", havingValue = "true")
+        public FilterRegistrationBean<O11yServerTimingFilter> libo11yServerTimingFilterRegistration() {
+            FilterRegistrationBean<O11yServerTimingFilter> reg = new FilterRegistrationBean<>();
+            reg.setFilter(new O11yServerTimingFilter());
+            reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 3);
+            reg.addUrlPatterns("/*");
+            reg.setDispatcherTypes(DispatcherType.REQUEST, DispatcherType.ASYNC);
+            return reg;
         }
     }
 
     @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass({RestClient.class, RestClientCustomizer.class})
+    @ConditionalOnClass(name = "org.springframework.http.client.observation.ClientRequestObservationContext")
     @ConditionalOnProperty(
             prefix = "libo11y.http",
             name = "client-enabled",
             havingValue = "true",
             matchIfMissing = true)
-    static class RestClientConfiguration {
+    static class HttpClientObservationConfiguration {
         @Bean
         @ConditionalOnMissingBean
-        public O11yRestClientInterceptor libo11yRestClientInterceptor(Telemetry telemetry) {
-            return new O11yRestClientInterceptor(telemetry);
+        public O11yClientRequestObservationConvention libo11yClientRequestObservationConvention() {
+            return new O11yClientRequestObservationConvention();
         }
+    }
 
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.web.reactive.function.client.ClientRequestObservationContext")
+    @ConditionalOnProperty(
+            prefix = "libo11y.http",
+            name = "client-enabled",
+            havingValue = "true",
+            matchIfMissing = true)
+    static class WebClientObservationConfiguration {
         @Bean
-        public RestClientCustomizer libo11yRestClientCustomizer(O11yRestClientInterceptor interceptor) {
-            return builder -> builder.requestInterceptor(interceptor);
-        }
-
-        /**
-         * libo11y owns HTTP client telemetry, so Spring's client request observations, which
-         * {@code RestClient} and {@code RestTemplate} share, are off.
-         */
-        @Bean
-        @ConditionalOnClass(ClientRequestObservationContext.class)
-        public ObservationPredicate libo11yClientHttpObservationPredicate() {
-            return (name, context) -> !(context instanceof ClientRequestObservationContext);
-        }
-
-        /**
-         * Instruments {@code RestTemplate} too, so switching off Spring's client observations does
-         * not leave it untraced. {@code RestTemplate} is deprecated for removal in Spring Framework
-         * 7.1; this goes when it does.
-         */
-        @Configuration(proxyBeanMethods = false)
-        @ConditionalOnClass(
-                name = {
-                    "org.springframework.web.client.RestTemplate",
-                    "org.springframework.boot.restclient.RestTemplateCustomizer"
-                })
-        @SuppressWarnings("removal")
-        static class RestTemplateConfiguration {
-            @Bean
-            public org.springframework.boot.restclient.RestTemplateCustomizer libo11yRestTemplateCustomizer(
-                    O11yRestClientInterceptor interceptor) {
-                return restTemplate -> restTemplate.getInterceptors().add(interceptor);
-            }
+        @ConditionalOnMissingBean
+        public O11yWebClientRequestObservationConvention libo11yWebClientRequestObservationConvention() {
+            return new O11yWebClientRequestObservationConvention();
         }
     }
 
@@ -614,6 +798,137 @@ public class O11yAutoConfiguration {
                 ObjectProvider<Telemetry> telemetryProvider, ObjectProvider<O11yProperties> properties) {
             return new O11yDataSourceBeanPostProcessor(telemetryProvider, properties);
         }
+    }
+
+    static final class ExportObservers {
+        private final ExportObserver traces;
+        private final ExportObserver metrics;
+        private final ExportObserver logs;
+
+        ExportObservers(ExportObserver traces, ExportObserver metrics, ExportObserver logs) {
+            this.traces = traces;
+            this.metrics = metrics;
+            this.logs = logs;
+        }
+
+        ExportObserver traces() {
+            return traces;
+        }
+
+        ExportObserver metrics() {
+            return metrics;
+        }
+
+        ExportObserver logs() {
+            return logs;
+        }
+    }
+
+    static final class PolicyFronts {
+        volatile @Nullable SpanProcessor spanFront;
+        volatile @Nullable LogRecordProcessor logFront;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Aggregation explicitBucketHistogram(List<Double> boundaries) {
+        return Aggregation.explicitBucketHistogram(boundaries);
+    }
+
+    private static <T> T bind(Environment env, String prefix, Class<T> type, Supplier<T> fallback) {
+        return Binder.get(env).bind(prefix, type).orElseGet(fallback);
+    }
+
+    private static ExemplarFilter resolveExemplarFilter(Environment env) {
+        TracingProperties tracingProps =
+                bind(env, "management.tracing", TracingProperties.class, TracingProperties::new);
+        TracingProperties.Exemplars.Include include =
+                tracingProps.getExemplars().getInclude();
+        if (include == null) {
+            return ExemplarFilter.traceBased();
+        }
+        return switch (include) {
+            case ALL -> ExemplarFilter.alwaysOn();
+            case NONE -> ExemplarFilter.alwaysOff();
+            case SAMPLED_TRACES -> ExemplarFilter.traceBased();
+        };
+    }
+
+    private static PeriodicMetricReader buildOtlpMetricReader(
+            Environment env, @Nullable SslBundles sslBundles, ExportObservers observers) {
+        Binder binder = Binder.get(env);
+        OtlpProperties otlpProps = binder.bind("management.opentelemetry.otlp", OtlpProperties.class)
+                .orElseGet(OtlpProperties::new);
+
+        String metricsUrl = env.getProperty("management.otlp.metrics.export.url");
+        String endpoint = otlpProps.resolveEndpoint(metricsUrl, "/v1/metrics");
+        if (endpoint == null || endpoint.isBlank()) {
+            endpoint = DEFAULT_OTLP_METRICS_ENDPOINT;
+        }
+        OtlpHttpMetricExporterBuilder exporterBuilder =
+                OtlpHttpMetricExporter.builder().setEndpoint(endpoint);
+
+        Map<String, String> metricsHeaders = binder.bind(
+                        "management.otlp.metrics.export.headers", Bindable.mapOf(String.class, String.class))
+                .orElseGet(Map::of);
+        Map<String, String> headers = otlpProps.mergeHeaders(metricsHeaders);
+        headers.forEach(exporterBuilder::addHeader);
+
+        String metricsCompression = env.getProperty("management.otlp.metrics.export.compression-mode");
+        exporterBuilder.setCompression(resolveCompression(metricsCompression, otlpProps.getCompression()));
+
+        Duration readTimeout = binder.bind("management.otlp.metrics.export.read-timeout", Duration.class)
+                .orElse(Duration.ofSeconds(10));
+        exporterBuilder.setTimeout(readTimeout);
+        Duration connectTimeout = binder.bind("management.otlp.metrics.export.connect-timeout", Duration.class)
+                .orElse(null);
+        if (connectTimeout != null) {
+            exporterBuilder.setConnectTimeout(connectTimeout);
+        }
+
+        String temporality = env.getProperty("management.otlp.metrics.export.aggregation-temporality");
+        if (temporality != null && "delta".equalsIgnoreCase(temporality.trim())) {
+            exporterBuilder.setAggregationTemporalitySelector(AggregationTemporalitySelector.deltaPreferred());
+        } else {
+            exporterBuilder.setAggregationTemporalitySelector(AggregationTemporalitySelector.alwaysCumulative());
+        }
+
+        String sslBundleName = env.getProperty("management.otlp.metrics.export.ssl.bundle");
+        if (sslBundleName != null && !sslBundleName.isBlank() && sslBundles != null) {
+            SslBundle bundle = sslBundles.getBundle(sslBundleName);
+            X509TrustManager trustManager = findX509TrustManager(bundle);
+            if (trustManager != null) {
+                exporterBuilder.setSslContext(bundle.createSslContext(), trustManager);
+            }
+        }
+
+        MetricExporter observed = observers.metrics().observe(exporterBuilder.build());
+        PeriodicMetricReaderBuilder readerBuilder = PeriodicMetricReader.builder(observed);
+        Duration step = binder.bind("management.otlp.metrics.export.step", Duration.class)
+                .orElse(Duration.ofMinutes(1));
+        readerBuilder.setInterval(step);
+        readerBuilder.setExporterTimeout(readTimeout);
+        return readerBuilder.build();
+    }
+
+    private static String resolveCompression(
+            @Nullable String metricsCompression, OtlpProperties.@Nullable Compression otlpCompression) {
+        if (metricsCompression != null && !metricsCompression.isBlank()) {
+            return "gzip".equalsIgnoreCase(metricsCompression.trim()) ? "gzip" : "none";
+        }
+        if (otlpCompression != null) {
+            return otlpCompression.name().toLowerCase(Locale.ROOT);
+        }
+        return "none";
+    }
+
+    private static @Nullable X509TrustManager findX509TrustManager(SslBundle bundle) {
+        TrustManager[] managers = bundle.getManagers().getTrustManagers();
+        for (TrustManager tm : managers) {
+            if (tm instanceof X509TrustManager x509) {
+                return x509;
+            }
+        }
+        return null;
     }
 
     /**

@@ -154,6 +154,23 @@ public final class PolicyBridges {
     }
 
     /**
+     * Wraps {@code processors} behind a single {@link PolicySpanProcessor} so every span is
+     * classified once before any processor sees it.
+     */
+    public static PolicySpanProcessor wrapSpanProcessors(List<SpanProcessor> processors, SensitivityPolicy policy) {
+        return new PolicySpanProcessor(SpanProcessor.composite(processors), policy);
+    }
+
+    /**
+     * Wraps {@code processors} behind a single {@link PolicyLogRecordProcessor} so every log record
+     * is classified once before any processor sees it.
+     */
+    public static PolicyLogRecordProcessor wrapLogRecordProcessors(
+            List<LogRecordProcessor> processors, SensitivityPolicy policy, @Nullable LogLimits logLimits) {
+        return new PolicyLogRecordProcessor(policy, LogRecordProcessor.composite(processors), logLimits);
+    }
+
+    /**
      * Wraps the injected span processors, as one composite, so onEnd receives redacted SpanData
      * while onStart sees live spans. libo11y registers one instance in front of all of them, so an
      * ended span is classified, and each violation counted, exactly once.
@@ -196,6 +213,11 @@ public final class PolicyBridges {
         @Override
         public CompletableResultCode forceFlush() {
             return delegate.forceFlush();
+        }
+
+        @Override
+        public String toString() {
+            return "PolicySpanProcessor@" + Integer.toHexString(System.identityHashCode(this));
         }
     }
 
@@ -299,7 +321,8 @@ public final class PolicyBridges {
             this(policy, delegate, LogLimits.getDefault());
         }
 
-        public PolicyLogRecordProcessor(SensitivityPolicy policy, LogRecordProcessor delegate, LogLimits logLimits) {
+        public PolicyLogRecordProcessor(
+                SensitivityPolicy policy, LogRecordProcessor delegate, @Nullable LogLimits logLimits) {
             this.policy = policy;
             this.delegate = delegate;
             this.logLimits = logLimits != null ? logLimits : LogLimits.getDefault();
@@ -446,6 +469,11 @@ public final class PolicyBridges {
         @Override
         public CompletableResultCode forceFlush() {
             return delegate != null ? delegate.forceFlush() : CompletableResultCode.ofSuccess();
+        }
+
+        @Override
+        public String toString() {
+            return "PolicyLogRecordProcessor@" + Integer.toHexString(System.identityHashCode(this));
         }
     }
 

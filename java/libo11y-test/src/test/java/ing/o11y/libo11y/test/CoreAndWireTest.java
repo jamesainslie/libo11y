@@ -528,8 +528,9 @@ class CoreAndWireTest {
         echo.start();
         try {
             O11yHttpClient client = new O11yHttpClient(HttpClient.newHttpClient(), t, uri -> true, "echo-svc");
-            URI target =
-                    URI.create("http://user:pass@127.0.0.1:" + echo.getAddress().getPort() + "/ping?token=xyz");
+            URI target = URI.create("http://user:pass@127.0.0.1:"
+                    + echo.getAddress().getPort()
+                    + "/ping?q=alice@example.com&AWSAccessKeyId=AKIA123&Signature=s3cr3t&sig=abc&X-Goog-Signature=xyz");
             HttpResponse<String> resp =
                     client.send(HttpRequest.newBuilder(target).GET().build(), HttpResponse.BodyHandlers.ofString());
             assertEquals(200, resp.statusCode());
@@ -540,7 +541,14 @@ class CoreAndWireTest {
                     .orElseThrow();
             String urlFull = httpSpan.getAttributes().get(AttributeKey.stringKey("url.full"));
             assertFalse(urlFull.contains("pass"));
-            assertFalse(urlFull.contains("token=xyz"));
+            assertFalse(urlFull.contains("user"));
+            assertFalse(urlFull.contains("AKIA123"));
+            assertFalse(urlFull.contains("s3cr3t"));
+            assertEquals(
+                    "http://127.0.0.1:"
+                            + echo.getAddress().getPort()
+                            + "/ping?q=alice@example.com&AWSAccessKeyId=REDACTED&Signature=REDACTED&sig=REDACTED&X-Goog-Signature=REDACTED",
+                    urlFull);
             assertEquals("echo-svc", httpSpan.getAttributes().get(AttributeKey.stringKey("peer.service")));
         } finally {
             echo.stop(0);

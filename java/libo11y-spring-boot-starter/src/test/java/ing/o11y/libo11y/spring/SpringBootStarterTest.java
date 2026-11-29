@@ -54,16 +54,20 @@ import org.springframework.web.bind.annotation.RestController;
             "spring.application.name=orders-api",
             "libo11y.environment=staging",
             "libo11y.hermetic=true",
-            "libo11y.install-global=false",
             "libo11y.install-logback-appender=false",
-            "libo11y.runtime-metrics=false",
             "libo11y.http.server-timing=true",
             "libo11y.http.canonical-line=true"
         })
 @AutoConfigureMockMvc
 class SpringBootStarterTest {
 
-    @SpringBootApplication
+    @SpringBootApplication(
+            excludeName = {
+                "org.springframework.boot.security.autoconfigure.SecurityAutoConfiguration",
+                "org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration",
+                "org.springframework.boot.security.autoconfigure.web.servlet.ServletWebSecurityAutoConfiguration",
+                "org.springframework.boot.security.autoconfigure.actuate.web.servlet.ManagementWebSecurityAutoConfiguration"
+            })
     static class TestApp {
         @RestController
         static class OrdersController {
@@ -128,7 +132,10 @@ class SpringBootStarterTest {
     private Telemetry telemetry;
 
     @Autowired
-    private MeterRegistry meterRegistry;
+    private O11yMeterRegistry o11yMeterRegistry;
+
+    @Autowired
+    private ObservationRegistry observationRegistry;
 
     @Autowired
     private O11yRecorder recorder;
@@ -145,7 +152,7 @@ class SpringBootStarterTest {
 
     @Test
     void springBootAutoConfigurationClosesThreeSignalTriangleEndToEnd() throws Exception {
-        assertTrue(meterRegistry instanceof O11yMeterRegistry);
+        assertNotNull(o11yMeterRegistry);
         assertEquals("orders-api", telemetry.resource().getAttribute(AttributeKey.stringKey("service.name")));
         assertEquals(
                 "staging", telemetry.resource().getAttribute(AttributeKey.stringKey("deployment.environment.name")));
@@ -222,7 +229,7 @@ class SpringBootStarterTest {
     }
 
     @Test
-    void restClientInterceptorInjectsTraceparentAndStripsCredentials() throws Exception {
+    void restClientObservationInjectsTraceparentAndSanitizesUrlFull() throws Exception {
         java.util.concurrent.atomic.AtomicReference<String> seenHeader =
                 new java.util.concurrent.atomic.AtomicReference<>();
         // An IPv4 literal needs no lookup, and the request URL names the same address.
@@ -240,9 +247,11 @@ class SpringBootStarterTest {
         server.start();
         try {
             org.springframework.web.client.RestClient client = org.springframework.web.client.RestClient.builder()
-                    .requestInterceptor(new O11yRestClientInterceptor(telemetry, uri -> true, "downstream-svc"))
+                    .observationRegistry(observationRegistry)
                     .build();
-            String url = "http://user:secret@127.0.0.1:" + server.getAddress().getPort() + "/downstream?key=1";
+            String url = "http://user:secret@127.0.0.1:"
+                    + server.getAddress().getPort()
+                    + "/downstream?page=1&Signature=topsecret";
             String resp = client.get().uri(url).retrieve().body(String.class);
             assertEquals("pong", resp);
             assertNotNull(seenHeader.get());
@@ -252,31 +261,10 @@ class SpringBootStarterTest {
                     .orElseThrow();
             String fullUrl = clientSpan.getAttributes().get(AttributeKey.stringKey("url.full"));
             assertFalse(fullUrl.contains("secret"));
-            assertFalse(fullUrl.contains("key=1"));
-            assertEquals("downstream-svc", clientSpan.getAttributes().get(AttributeKey.stringKey("peer.service")));
+            assertTrue(fullUrl.contains("page=1"), fullUrl);
+            assertTrue(fullUrl.contains("Signature=REDACTED"), fullUrl);
         } finally {
             server.stop(0);
         }
-    }
-
-    @Test
-    void publicEndpointLinksInsteadOfParenting() throws Exception {
-        O11yProperties.Http pubCfg = new O11yProperties.Http();
-        pubCfg.setPublicEndpoint(true);
-        pubCfg.setCanonicalLine(false);
-        O11yServletFilter pubFilter = new O11yServletFilter(telemetry, pubCfg);
-
-        org.springframework.mock.web.MockHttpServletRequest req =
-                new org.springframework.mock.web.MockHttpServletRequest("GET", "/public");
-        String inboundTraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
-        req.addHeader("traceparent", "00-" + inboundTraceId + "-00f067aa0ba902b7-01");
-        org.springframework.mock.web.MockHttpServletResponse res =
-                new org.springframework.mock.web.MockHttpServletResponse();
-        pubFilter.doFilter(req, res, (r, s) -> {});
-
-        SpanData span = recorder.spans().stream().findFirst().orElseThrow();
-        assertNotEquals(inboundTraceId, span.getTraceId());
-        assertEquals(1, span.getLinks().size());
-        assertEquals(inboundTraceId, span.getLinks().get(0).getSpanContext().getTraceId());
     }
 }
