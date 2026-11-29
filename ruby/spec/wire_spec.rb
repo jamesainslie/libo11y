@@ -633,7 +633,7 @@ RSpec.describe "What reaches the wire and the SDK" do
 
           def on_emit(log_record, _context)
             @count += 1
-            log_record.instrumentation_scope.name.replace("bad\xff".b) if @count == 2 && log_record.instrumentation_scope
+            log_record.instrumentation_scope.name = "bad\xff".b if @count == 2 && log_record.instrumentation_scope
           end
 
           def force_flush(**) = OpenTelemetry::SDK::Logs::Export::SUCCESS
@@ -905,13 +905,60 @@ RSpec.describe "What reaches the wire and the SDK" do
         expect(mix_metric_scopes.length).to eq(2)
         expect(mix_metric_scopes.map { |sm| sm.metrics.first.sum.data_points.first.as_int }).to contain_exactly(1, 2)
 
-        # Collapsed float bounds fold the collapsed interval into the inclusive lower bucket.
-        collapsed_dp = OpenTelemetry::SDK::Metrics::Aggregation::HistogramDataPoint.new(
-          {}, 0, 1, 6, 30, [1, 2, 3], [2**63, (2**63) + 1], 0, [], 1, 10
+        # Collapsed float bounds fold the collapsed interval into the inclusive lower bucket,
+        # including int64 integers that lose precision in IEEE 754 double (2**53 vs 2**53 + 1).
+        [[2**63, (2**63) + 1], [2**53, (2**53) + 1]].each do |pair|
+          collapsed_dp = OpenTelemetry::SDK::Metrics::Aggregation::HistogramDataPoint.new(
+            {}, 0, 1, 6, 30, [1, 2, 3], pair, 0, [], 1, 10
+          )
+          sanitized_dp = Libo11y::Internal::Bridges::Sanitize.sanitize_data_point(collapsed_dp)
+          expect(sanitized_dp.explicit_bounds).to eq([pair.first.to_f])
+          expect(sanitized_dp.bucket_counts).to eq([3, 3])
+        end
+
+        # Invalid ExponentialBucketHistogram zero_threshold values are rejected across Float and non-Numeric inputs.
+        [-1.0, Float::NAN, Float::INFINITY, nil, "bad"].each do |bad_zt|
+          bad_agg = OpenTelemetry::SDK::Metrics::Aggregation::ExponentialBucketHistogram.new(zero_threshold: bad_zt)
+          expect do
+            Libo11y.init(
+              service_name: "bad-zt", environment: Libo11y::Spec::Environment::TEST,
+              env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false,
+              views: [{ name: "h", aggregation: bad_agg }]
+            )
+          end.to raise_error(ArgumentError, /zero_threshold/)
+        end
+
+        # Mutating caller-owned resource strings/array elements or tracer/meter scope names cannot break OTLP export.
+        label = +"release-a"
+        tracer_name = +"mutable-tracer"
+        meter_name = +"mutable-meter"
+        mut_tel = Libo11y.init(
+          service_name: "wire-mut", version: "1.0.0", environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false, runtime_metrics: false,
+          resource_attributes: { "release.labels" => [label] },
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_METRIC_EXPORT_INTERVAL" => "60000"
+          }
         )
-        sanitized_dp = Libo11y::Internal::Bridges::Sanitize.sanitize_data_point(collapsed_dp)
-        expect(sanitized_dp.explicit_bounds).to eq([(2**63).to_f])
-        expect(sanitized_dp.bucket_counts).to eq([3, 3])
+        begin
+          mut_tr = mut_tel.tracer(tracer_name)
+          mut_cnt = mut_tel.meter(meter_name).create_counter("c_mut")
+          mut_tr.in_span("before") { mut_tel.logger.info("before") }
+          mut_cnt.add(1)
+          expect(mut_tel.force_flush(timeout: 5)).to be(true)
+
+          label.setbyte(0, 0xff)
+          tracer_name.setbyte(0, 0xff)
+          meter_name.setbyte(0, 0xff)
+
+          mut_tr.in_span("after") { mut_tel.logger.info("after") }
+          mut_cnt.add(2)
+          expect(mut_tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          mut_tel.shutdown(timeout: 5)
+        end
       ensure
         OpenTelemetry.error_handler = previous_handler
         receiver.stop

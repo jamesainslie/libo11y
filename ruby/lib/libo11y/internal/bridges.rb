@@ -685,7 +685,8 @@ module Libo11y
       class StreamGuard
         MAX_SCAN_DEPTH = 4
         MAX_SCAN_NODES = 64
-        private_constant :MAX_SCAN_DEPTH, :MAX_SCAN_NODES
+        MAX_SCAN_ENQUEUE = 256
+        private_constant :MAX_SCAN_DEPTH, :MAX_SCAN_NODES, :MAX_SCAN_ENQUEUE
 
         def initialize(inner, attached, rejected, lock)
           @inner = inner
@@ -739,7 +740,7 @@ module Libo11y
         # Detects whether store (an SDK MetricStore, a subclass, or a duck-typed
         # delegator) already retained the freshly constructed stream before
         # raising. Direct MetricStore instances check only @metric_streams;
-        # duck-typed wrappers run a bounded BFS checking wrapped MetricStores
+        # duck-typed wrappers run a bounded BFS checking all wrapped MetricStores
         # and collection entries (Array, Hash keys/values, Set) while ignoring
         # scalar diagnostic ivars such as @last_attempt.
         def stream_accepted?(store, stream)
@@ -748,18 +749,29 @@ module Libo11y
           queue = [[store, 0, false]]
           seen = {}.compare_by_identity
           visited = 0
+          enqueue_budget = [MAX_SCAN_ENQUEUE]
           while (entry = queue.shift)
             node, depth, in_collection = entry
+            if node.equal?(stream)
+              return true if in_collection
+
+              next
+            end
             next if scalar_leaf?(node) || seen.key?(node)
-            return true if in_collection && node.equal?(stream)
-            return metric_store_has_stream?(node, stream) if node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
+
+            if node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
+              return true if metric_store_has_stream?(node, stream)
+
+              seen[node] = true
+              next
+            end
 
             seen[node] = true
             visited += 1
             break if visited >= MAX_SCAN_NODES
             next if depth >= MAX_SCAN_DEPTH
 
-            enqueue_children(queue, node, depth + 1)
+            enqueue_children(queue, node, depth + 1, enqueue_budget)
           end
           false
         end
@@ -773,19 +785,29 @@ module Libo11y
           node.nil? || node.equal?(true) || node.equal?(false) || node.is_a?(Numeric) || node.is_a?(Symbol) || node.is_a?(String)
         end
 
-        def enqueue_children(queue, node, next_depth)
+        def push_candidate?(queue, node, next_depth, in_collection, budget)
+          return false if budget[0] <= 0
+
+          budget[0] -= 1
+          queue << [node, next_depth, in_collection] unless scalar_leaf?(node)
+          true
+        end
+
+        def enqueue_children(queue, node, next_depth, budget)
           case node
           when Array, Set
-            node.each { |el| queue << [el, next_depth, true] }
+            node.each { |el| break unless push_candidate?(queue, el, next_depth, true, budget) }
           when Hash
             node.each do |k, v|
-              queue << [k, next_depth, true]
-              queue << [v, next_depth, true]
+              break unless push_candidate?(queue, k, next_depth, true, budget)
+              break unless push_candidate?(queue, v, next_depth, true, budget)
             end
           when Struct
-            node.each { |val| queue << [val, next_depth, false] }
+            node.each { |val| break unless push_candidate?(queue, val, next_depth, false, budget) }
           else
-            node.instance_variables.each { |ivar| queue << [node.instance_variable_get(ivar), next_depth, false] }
+            node.instance_variables.each do |ivar|
+              break unless push_candidate?(queue, node.instance_variable_get(ivar), next_depth, false, budget)
+            end
           end
         end
       end
@@ -796,6 +818,59 @@ module Libo11y
       module SanitizedCollect
         def collect(...)
           Sanitize.sanitize_metrics(super)
+        end
+      end
+
+      # Wraps a PeriodicMetricReader's @exporter during shutdown so an error
+      # in exporter#force_flush never prevents exporter#shutdown from running
+      # on either base PeriodicMetricReader or subclasses calling super.
+      class SafeShutdownExporter
+        attr_reader :inner, :first_error, :first_status
+
+        def initialize(inner)
+          @inner = inner
+          @first_error = nil
+          @first_status = nil
+        end
+
+        def force_flush(...)
+          run_step(:force_flush, ...)
+        end
+
+        def shutdown(...)
+          run_step(:shutdown, ...)
+        end
+
+        def respond_to_missing?(name, include_private = false)
+          @inner.respond_to?(name, include_private)
+        end
+
+        def method_missing(name, ...)
+          @inner.public_send(name, ...)
+        end
+
+        private
+
+        def run_step(step, ...)
+          return OpenTelemetry::SDK::Metrics::Export::SUCCESS unless @inner.respond_to?(step)
+
+          result = @inner.public_send(step, ...)
+          if result == OpenTelemetry::SDK::Metrics::Export::TIMEOUT
+            record_failure(Timeout::Error.new("the metrics #{step} timed out"), OpenTelemetry::SDK::Metrics::Export::TIMEOUT)
+          elsif result.is_a?(Integer) && !result.zero?
+            record_failure(ExporterError.new("the metrics #{step} failed"), OpenTelemetry::SDK::Metrics::Export::FAILURE)
+          end
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        rescue StandardError => e
+          record_failure(e, OpenTelemetry::SDK::Metrics::Export::FAILURE)
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+
+        def record_failure(error, status)
+          return if @first_error
+
+          @first_error = error
+          @first_status = status
         end
       end
 
@@ -828,46 +903,43 @@ module Libo11y
 
         def shutdown(*args, **kwargs, &)
           super_meth = ObservedPeriodicReader.instance_method(:shutdown).bind(self).super_method
-          unless super_meth&.owner == OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader
-            return drop_timeout_kwarg?(args, kwargs, super_meth) ? super(&) : super
+          wrapper = acquire_shutdown_wrapper
+          begin
+            status = drop_timeout_kwarg?(args, kwargs, super_meth) ? super(&) : super
+          ensure
+            release_shutdown_wrapper(wrapper) if wrapper
           end
+          first_error = wrapper&.first_error
+          return status unless first_error
 
-          stop_periodic_worker
-          flush_error = run_exporter_step(:force_flush)
-          shutdown_error = run_exporter_step(:shutdown)
-          first_error = flush_error || shutdown_error
-          return OpenTelemetry::SDK::Metrics::Export::SUCCESS unless first_error
-
-          @libo11y_export_failures&.record(first_error) unless @exporter.is_a?(ObservedExporter)
+          @libo11y_export_failures&.record(first_error)
           OpenTelemetry.handle_error(exception: first_error, message: "Fail to shutdown PeriodicMetricReader.")
-          OpenTelemetry::SDK::Metrics::Export::FAILURE
+          wrapper.first_status || OpenTelemetry::SDK::Metrics::Export::FAILURE
         end
 
         private
 
+        def acquire_shutdown_wrapper
+          @libo11y_shutdown_lock.synchronize do
+            exporter = @exporter
+            return nil unless exporter
+
+            wrapper = exporter.is_a?(SafeShutdownExporter) ? exporter : SafeShutdownExporter.new(exporter)
+            @exporter = wrapper
+            @libo11y_shutdown_depth += 1
+            wrapper
+          end
+        end
+
+        def release_shutdown_wrapper(wrapper)
+          @libo11y_shutdown_lock.synchronize do
+            @libo11y_shutdown_depth -= 1
+            @exporter = wrapper.inner if @libo11y_shutdown_depth.zero? && @exporter.equal?(wrapper)
+          end
+        end
+
         def drop_timeout_kwarg?(args, kwargs, super_meth)
           args.empty? && kwargs.size == 1 && kwargs.key?(:timeout) && !Bridges.method_takes_timeout?(super_meth)
-        end
-
-        def stop_periodic_worker
-          thread = lock do
-            @continue = false
-            @condition.signal
-            @thread
-          end
-          thread&.join(@export_interval)
-        end
-
-        def run_exporter_step(step)
-          return nil unless @exporter.respond_to?(step)
-
-          result = @exporter.public_send(step)
-          return nil if result.nil? || result == OpenTelemetry::SDK::Metrics::Export::SUCCESS
-          return Timeout::Error.new("the metrics #{step} timed out") if result == OpenTelemetry::SDK::Metrics::Export::TIMEOUT
-
-          ExporterError.new("the metrics #{step} failed")
-        rescue StandardError => e
-          e
         end
 
         def export(timeout: nil)
@@ -876,8 +948,9 @@ module Libo11y
           record_observed_export_result(result)
           result
         rescue StandardError => e
-          @libo11y_export_failures&.record(e) unless @exporter.is_a?(ObservedExporter)
-          OpenTelemetry.handle_error(exception: e, message: "libo11y: #{@exporter.class} raised in export")
+          raw_exporter = @exporter.is_a?(SafeShutdownExporter) ? @exporter.inner : @exporter
+          @libo11y_export_failures&.record(e) unless raw_exporter.is_a?(ObservedExporter)
+          OpenTelemetry.handle_error(exception: e, message: "libo11y: #{raw_exporter.class} raised in export")
           Thread.current[FLUSH_RESULT_KEY]&.push(OpenTelemetry::SDK::Metrics::Export::FAILURE)
           OpenTelemetry::SDK::Metrics::Export::FAILURE
         end
@@ -991,10 +1064,10 @@ module Libo11y
         def tracer(deprecated_name = nil, deprecated_version = nil, name: nil, version: nil, attributes: nil)
           snap_attrs = attributes.nil? ? nil : LogCapture.otel_safe_attr_map(attributes, snapshot: true)
           super(
-            Bridges.scrub_utf8(deprecated_name),
-            Bridges.scrub_utf8(deprecated_version),
-            name: Bridges.scrub_utf8(name),
-            version: Bridges.scrub_utf8(version),
+            Bridges.snapshot_utf8(deprecated_name),
+            Bridges.snapshot_utf8(deprecated_version),
+            name: Bridges.snapshot_utf8(name),
+            version: Bridges.snapshot_utf8(version),
             attributes: snap_attrs
           )
         end
@@ -1060,7 +1133,7 @@ module Libo11y
         end
 
         def logger(name:, version: nil)
-          super(name: Bridges.scrub_utf8(name), version: Bridges.scrub_utf8(version))
+          super(name: Bridges.snapshot_utf8(name), version: Bridges.snapshot_utf8(version))
         end
 
         # Registers a processor of libo11y's own, outside the group.
@@ -1157,8 +1230,8 @@ module Libo11y
         private_constant :EMPTY_SCOPE_ATTRIBUTES
 
         def meter(name, version: nil, attributes: nil)
-          safe_name = Bridges.scrub_utf8(name)
-          safe_version = Bridges.scrub_utf8(version) || ""
+          safe_name = Bridges.snapshot_utf8(name)
+          safe_version = Bridges.snapshot_utf8(version) || ""
           norm_attributes = if attributes.nil?
                               EMPTY_SCOPE_ATTRIBUTES
                             else
@@ -1257,7 +1330,11 @@ module Libo11y
           return unless raw.is_a?(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) && !raw.frozen?
 
           raw.instance_variable_set(:@libo11y_export_failures, @failures)
-          raw.singleton_class.prepend(ObservedPeriodicReader) unless raw.is_a?(ObservedPeriodicReader)
+          return if raw.is_a?(ObservedPeriodicReader)
+
+          raw.instance_variable_set(:@libo11y_shutdown_lock, Mutex.new)
+          raw.instance_variable_set(:@libo11y_shutdown_depth, 0)
+          raw.singleton_class.prepend(ObservedPeriodicReader)
         end
 
         def clear_observed_periodic_reader(raw)
@@ -1325,12 +1402,66 @@ module Libo11y
         end
 
         def shutdown(timeout: nil)
-          @mutex.synchronize { @closed = true }
-          @inner.shutdown(timeout: timeout)
+          already_closed = @mutex.synchronize do
+            prev = @closed
+            @closed = true
+            prev
+          end
+          return @inner.shutdown(timeout: timeout) if already_closed
+
+          readers = claim_readers_for_concurrent_shutdown
+          return @inner.shutdown(timeout: timeout) if readers.nil?
+
+          shutdown_readers_concurrently(readers, timeout)
         end
 
         def force_flush(timeout: nil)
           @inner.force_flush(timeout: timeout)
+        end
+
+        private
+
+        def claim_readers_for_concurrent_shutdown
+          inner_mutex = @inner.instance_variable_get(:@mutex)
+          inner_mutex.synchronize do
+            return nil if @inner.instance_variable_get(:@stopped)
+
+            readers = @inner.metric_readers.dup
+            return nil if readers.size <= 1
+
+            @inner.instance_variable_set(:@stopped, true)
+            readers
+          end
+        end
+
+        # Shuts down every registered reader concurrently under one deadline so
+        # one blocked reader cannot keep later periodic readers alive forever.
+        def shutdown_readers_concurrently(readers, timeout)
+          results = Array.new(readers.length)
+          threads = readers.each_with_index.map do |reader, idx|
+            Thread.new { results[idx] = shutdown_one_reader(reader, timeout) }
+          end
+          deadline = timeout ? Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout : nil
+          timed_out = false
+          threads.each do |thread|
+            remaining = deadline ? [deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max : nil
+            timed_out = true unless remaining ? thread.join(remaining) : thread.join
+          end
+          return OpenTelemetry::SDK::Metrics::Export::TIMEOUT if timed_out
+
+          results.grep(Integer).max || OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+
+        def shutdown_one_reader(reader, timeout)
+          if Bridges.takes_timeout?(reader, :shutdown)
+            reader.shutdown(timeout: timeout)
+          else
+            reader.shutdown
+          end
+        rescue StandardError => e
+          @failures&.record(e)
+          OpenTelemetry.handle_error(exception: e, message: "Fail to shutdown MetricReader.")
+          OpenTelemetry::SDK::Metrics::Export::FAILURE
         end
       end
 
@@ -1359,7 +1490,7 @@ module Libo11y
         # exemplar_reservoir and advisory.
         %i[create_counter create_up_down_counter create_gauge].each do |factory|
           define_method(factory) do |name, **options|
-            safe_name = Bridges.scrub_utf8(name)
+            safe_name = Bridges.snapshot_utf8(name)
             safe_options = scrub_instrument_options(options)
             instrument = @inner.public_send(factory, safe_name, **safe_options)
             track_instrument(instrument, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
@@ -1367,21 +1498,28 @@ module Libo11y
           end
         end
 
-        # explicit_bucket_boundaries is shorthand for the advisory of that name.
-        # Public on the SDK's meter, though not part of the OpenTelemetry
-        # API. What it returns is wrapped as a factory's result is.
+        # Public on the SDK's meter, though not part of the OpenTelemetry API.
+        # What it returns is wrapped as a factory's result is.
         def create_instrument(kind, name, unit, description, *rest)
-          safe_name = Bridges.scrub_utf8(name)
-          safe_unit = Bridges.scrub_utf8(unit)
-          safe_desc = Bridges.scrub_utf8(description)
+          safe_name = Bridges.snapshot_utf8(name)
+          safe_unit = Bridges.snapshot_utf8(unit)
+          safe_desc = Bridges.snapshot_utf8(description)
+          if kind == :histogram && rest.length >= 4 && rest[3].is_a?(Hash) && rest[3].key?(:explicit_bucket_boundaries)
+            rest = rest.dup
+            rest[3] = normalize_histogram_advisory({ advisory: rest[3] }, nil)[:advisory]
+          end
           instrument = @inner.create_instrument(kind, safe_name, safe_unit, safe_desc, *rest)
           track_instrument(instrument, name: safe_name, unit: safe_unit, description: safe_desc)
           wrapper = kind.to_s.start_with?("observable") ? PolicyAsyncInstrument : PolicySyncInstrument
           wrapper.new(instrument, @policy)
         end
 
+        # explicit_bucket_boundaries is shorthand for the advisory of that name.
+        # Note: opentelemetry-metrics-sdk 0.22 accepts advisory parameters but
+        # does not apply them to histogram streams; configure views or
+        # histogram_buckets to set custom boundaries.
         def create_histogram(name, explicit_bucket_boundaries: nil, **options)
-          safe_name = Bridges.scrub_utf8(name)
+          safe_name = Bridges.snapshot_utf8(name)
           options = scrub_instrument_options(options)
           options = normalize_histogram_advisory(options, explicit_bucket_boundaries)
           instrument = @inner.create_histogram(safe_name, **options)
@@ -1394,7 +1532,7 @@ module Libo11y
         # observe, which the wrapper classifies.
         %i[create_observable_counter create_observable_up_down_counter create_observable_gauge].each do |factory|
           define_method(factory) do |name, **options|
-            safe_name = Bridges.scrub_utf8(name)
+            safe_name = Bridges.snapshot_utf8(name)
             safe_options = scrub_instrument_options(options)
             instrument = @inner.public_send(factory, safe_name, **safe_options)
             track_instrument(instrument, name: safe_name, unit: safe_options[:unit], description: safe_options[:description])
@@ -1426,13 +1564,13 @@ module Libo11y
           return options unless options.key?(:unit) || options.key?(:description)
 
           out = options.dup
-          out[:unit] = Bridges.scrub_utf8(out[:unit]) if out.key?(:unit)
-          out[:description] = Bridges.scrub_utf8(out[:description]) if out.key?(:description)
+          out[:unit] = Bridges.snapshot_utf8(out[:unit]) if out.key?(:unit)
+          out[:description] = Bridges.snapshot_utf8(out[:description]) if out.key?(:description)
           out
         end
 
         def normalize_histogram_advisory(options, explicit_bucket_boundaries)
-          if explicit_bucket_boundaries
+          if !explicit_bucket_boundaries.nil?
             raw_bounds = explicit_bucket_boundaries
             source = "explicit_bucket_boundaries"
           elsif options[:advisory].is_a?(Hash) && options[:advisory].key?(:explicit_bucket_boundaries)
@@ -1676,8 +1814,14 @@ module Libo11y
           return true if %i[sum min max].any? { |field| coerce_number?(data_point.public_send(field)) }
           return true if data_point.respond_to?(:zero_threshold=) && coerce_number?(data_point.zero_threshold)
 
-          data_point.respond_to?(:explicit_bounds=) && data_point.explicit_bounds.is_a?(Array) &&
-            data_point.explicit_bounds.any? { |bound| coerce_number?(bound) }
+          explicit_bounds_need_coercion?(data_point)
+        end
+
+        def explicit_bounds_need_coercion?(data_point)
+          return false unless data_point.respond_to?(:explicit_bounds=) && data_point.explicit_bounds.is_a?(Array)
+
+          bounds = data_point.explicit_bounds
+          bounds.any? { |bound| coerce_number?(bound) } || bounds.each_cons(2).any? { |prev, curr| prev.to_f >= curr.to_f }
         end
 
         def coerce_histogram_fields!(copy)
@@ -1690,10 +1834,9 @@ module Libo11y
         end
 
         def coerce_explicit_bounds!(copy)
-          return unless copy.respond_to?(:explicit_bounds=) && copy.explicit_bounds.is_a?(Array)
-          return unless copy.explicit_bounds.any? { |bound| coerce_number?(bound) }
+          return unless explicit_bounds_need_coercion?(copy)
 
-          coerced = copy.explicit_bounds.map { |bound| coerce_number?(bound) ? bound.to_f : bound }
+          coerced = copy.explicit_bounds.map(&:to_f)
           counts = copy.respond_to?(:bucket_counts=) && copy.bucket_counts.is_a?(Array) ? copy.bucket_counts : nil
           unless counts && counts.length == coerced.length + 1
             copy.explicit_bounds = coerced
@@ -1722,6 +1865,11 @@ module Libo11y
 
       def scrub_utf8(value)
         value.is_a?(String) ? SensitivityPolicy.utf8_safe(value) : Sanitize.scrub_otel_value(value)
+      end
+
+      def snapshot_utf8(value)
+        safe = scrub_utf8(value)
+        safe.is_a?(String) && !safe.frozen? ? safe.dup.freeze : safe
       end
 
       def scrub_otel_value(value, homogeneous_arrays: false)
@@ -1769,14 +1917,12 @@ module Libo11y
           end
         elsif aggregation.is_a?(OpenTelemetry::SDK::Metrics::Aggregation::ExponentialBucketHistogram)
           zt = aggregation.instance_variable_get(:@zero_threshold)
-          return unless zt.is_a?(Numeric) && !zt.is_a?(Float)
-
-          f = zt.real? ? zt.to_f : Float::NAN
+          f = zt.is_a?(Numeric) && zt.real? ? zt.to_f : Float::NAN
           unless f.finite? && f >= 0
             raise ArgumentError, "libo11y: view aggregation zero_threshold must be a finite non-negative number, got #{zt.inspect}"
           end
 
-          aggregation.instance_variable_set(:@zero_threshold, f)
+          aggregation.instance_variable_set(:@zero_threshold, f) unless zt.is_a?(Float)
         end
       end
 

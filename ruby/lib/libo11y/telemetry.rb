@@ -406,20 +406,18 @@ module Libo11y
           end
         end
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + FAILED_START_CLEANUP
-        all_done = threads.all? { |thread| thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }
+        all_done = threads.map { |thread| thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) }.all?
         injected.release_all! if all_done
         reset_global! if is_global
       end
 
       def release_provider_signal(provider, injected)
-        case provider
-        when Internal::Bridges::PolicyTracerProvider, Internal::Bridges::NoopTracerProvider
-          injected.release_signal(:traces)
-        when OpenTelemetry::SDK::Metrics::MeterProvider
-          injected.release_signal(:metrics)
-        when Internal::Bridges::QuietLoggerProvider
-          injected.release_signal(:logs)
-        end
+        signal = case provider
+                 when Internal::Bridges::PolicyTracerProvider, Internal::Bridges::NoopTracerProvider then :traces
+                 when OpenTelemetry::SDK::Metrics::MeterProvider then :metrics
+                 when Internal::Bridges::QuietLoggerProvider then :logs
+                 end
+        injected.release_signal(signal) if signal && injected.handed?(signal)
       end
 
       def reset_global!

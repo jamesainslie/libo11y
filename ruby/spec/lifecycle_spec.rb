@@ -1444,6 +1444,159 @@ RSpec.describe "Telemetry lifecycle" do
       expect(reused).not_to be_nil
       gate << :unblock
       expect(reused.shutdown(timeout: 5).ok?).to be(true)
+
+      # 5. Failed start with blocked discard keeps metric_reader claimed until discard finishes.
+      abandon_gate = Queue.new
+      blocked_reader = Class.new(OpenTelemetry::SDK::Metrics::Export::MetricReader) do
+        def initialize(queue)
+          @queue = queue
+          super()
+        end
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @queue.pop
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new(abandon_gate)
+      expect do
+        Libo11y.init(
+          service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+          console_enabled: false, runtime_metrics: false,
+          metric_reader: blocked_reader, views: [{ name: "bad", aggregation: :invalid }]
+        )
+      end.to raise_error(ArgumentError)
+      expect do
+        Libo11y.init(
+          service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+          console_enabled: false, runtime_metrics: false, metric_reader: blocked_reader
+        )
+      end.to raise_error(ArgumentError, /more than one MeterProvider|already owned/)
+      abandon_gate << :unblock
+
+      # 6. Multi-store wrapper, diagnostic+collection store, periodic shutdown subclass, and concurrent multi-reader shutdown.
+      dual_store = Class.new do
+        def initialize
+          @shadow = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+          @active = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+          @failed = false
+        end
+
+        def add_metric_stream(stream)
+          @active.add_metric_stream(stream)
+          return if @failed
+
+          @failed = true
+          raise "dual boom"
+        end
+
+        def collect = @active.collect
+      end.new
+      diag_coll_store = Class.new do
+        def initialize
+          @last_attempt = nil
+          @streams = []
+          @failed = false
+        end
+
+        def add_metric_stream(stream)
+          @last_attempt = stream
+          @streams << stream
+          return if @failed
+
+          @failed = true
+          raise "diag+coll boom"
+        end
+
+        def collect
+          now = OpenTelemetry::Common::Utilities.time_in_nanoseconds
+          @streams.flat_map { |s| s.collect(now, now) }
+        end
+      end.new
+      r_dual = Class.new do
+        attr_reader :metric_store
+
+        def initialize(store) = @metric_store = store
+        def collect = @metric_store.collect
+        def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        def shutdown(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+      end.new(dual_store)
+      r_diag = Class.new do
+        attr_reader :metric_store
+
+        def initialize(store) = @metric_store = store
+        def collect = @metric_store.collect
+        def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        def shutdown(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+      end.new(diag_coll_store)
+
+      sub_exp = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(_metrics, timeout: nil) = OpenTelemetry::SDK::Metrics::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+        def force_flush(timeout: nil) = raise("sub flush boom") # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument, Naming/PredicateMethod
+          @shutdowns += 1
+          true
+        end
+      end.new
+      sub_periodic = Class.new(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) do
+        def shutdown
+          @sub_called = true
+          super
+        end
+      end.new(exporter: sub_exp, export_interval_millis: 60_000)
+
+      block_r1_gate = Queue.new
+      block_r1 = Class.new(OpenTelemetry::SDK::Metrics::Export::MetricReader) do
+        def initialize(queue)
+          @queue = queue
+          super()
+        end
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @queue.pop
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new(block_r1_gate)
+      r2_exp = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(_metrics, timeout: nil) = OpenTelemetry::SDK::Metrics::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Metrics::Export::SUCCESS # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument, Naming/PredicateMethod
+          @shutdowns += 1
+          true
+        end
+      end.new
+      r2_periodic = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(
+        exporter: r2_exp, export_interval_millis: 60_000
+      )
+
+      m_handle = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, metric_reader: block_r1
+      )
+      hits2 = m_handle.meter("m").create_counter("hits2")
+      [r_dual, r_diag].each do |r|
+        expect { m_handle.meter_provider.add_metric_reader(r) }.to raise_error(RuntimeError)
+        expect { m_handle.meter_provider.add_metric_reader(r) }.not_to raise_error
+      end
+      m_handle.meter_provider.add_metric_reader(sub_periodic)
+      m_handle.meter_provider.add_metric_reader(r2_periodic)
+      hits2.add(4)
+      expect(r_dual.collect.count { |m| m.name == "hits2" }).to eq(1)
+      expect(r_diag.collect.count { |m| m.name == "hits2" }).to eq(1)
+
+      m_report = m_handle.shutdown(timeout: 0.05)
+      expect(m_report.ok?).to be(false)
+      expect(sub_exp.shutdowns).to eq(1)
+      expect(r2_exp.shutdowns).to eq(1)
+      expect(r2_periodic.alive?).to be(false)
+      block_r1_gate << :unblock
     end
 
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do

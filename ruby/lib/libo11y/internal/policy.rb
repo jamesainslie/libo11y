@@ -590,6 +590,7 @@ module Libo11y
         return attrs unless attrs.is_a?(Hash)
 
         budget = attrs.size > 16 ? [PII::MAX_COMPOSITE_NODES] : nil
+        prefix_nodes = 0
         out = nil
         attrs.each do |k, v|
           if budget && !spend_budget?(budget)
@@ -600,10 +601,11 @@ module Libo11y
             out ||= copy_hash_prefix(attrs, k)
             next
           end
-          budget ||= [PII::MAX_COMPOSITE_NODES] if needs_budget?(v)
+          budget = start_budget(prefix_nodes) if budget.nil? && needs_budget?(v)
           nk = k.is_a?(String) ? safe_string(k, snapshot: snapshot) : k
           nv = flat_value(v, nil, attrs, top_level: true, snapshot: snapshot, depth: 0, budget: budget)
           out = update_hash(out, attrs, k, nk, nv) if out || !nk.equal?(k) || !nv.equal?(v)
+          prefix_nodes += shallow_weight(v) if budget.nil?
         end
         finalize(out, attrs, snapshot)
       end
@@ -657,6 +659,20 @@ module Libo11y
           child.each_value { |item| return true if item.is_a?(Hash) || item.is_a?(Array) }
         end
         false
+      end
+
+      def start_budget(prefix_nodes)
+        [PII::MAX_COMPOSITE_NODES - prefix_nodes]
+      end
+
+      def shallow_weight(value)
+        if value.is_a?(Array)
+          1 + value.length
+        elsif value.is_a?(Hash)
+          1 + value.size
+        else
+          1
+        end
       end
 
       def spend_budget?(budget)
@@ -718,6 +734,7 @@ module Libo11y
         budget ||= [PII::MAX_COMPOSITE_NODES] if depth >= 2 || hash.size > 16
         return snapshot ? {}.freeze : {} unless spend_budget?(budget)
 
+        prefix_nodes = 1
         out = nil
         hash.each do |k, v|
           unless spend_budget?(budget)
@@ -728,10 +745,11 @@ module Libo11y
             out ||= copy_hash_prefix(hash, k)
             next
           end
-          budget ||= [PII::MAX_COMPOSITE_NODES] if needs_budget?(v)
+          budget = start_budget(prefix_nodes) if budget.nil? && needs_budget?(v)
           nk = k.is_a?(String) ? safe_string(k, snapshot: snapshot) : k
           nv = scrub_child(v, hash, active, root, snapshot: snapshot, depth: depth, budget: budget)
           out = update_hash(out, hash, k, nk, nv) if out || !nk.equal?(k) || !nv.equal?(v)
+          prefix_nodes += shallow_weight(v) if budget.nil?
         end
         finalize(out, hash, snapshot)
       end
@@ -749,6 +767,7 @@ module Libo11y
       def scan_array(list, active, root, top_level:, snapshot:, depth:, budget:)
         mapped = nil
         int_coerced = false
+        prefix_nodes = 1
         idx = 0
         len = list.length
         while idx < len
@@ -760,10 +779,11 @@ module Libo11y
           if cycle?(elem, list, active, root)
             mapped ||= list[0, idx]
           else
-            budget ||= [PII::MAX_COMPOSITE_NODES] if needs_budget?(elem)
+            budget = start_budget(prefix_nodes) if budget.nil? && needs_budget?(elem)
             next_elem = scrub_child(elem, list, active, root, snapshot: snapshot, depth: depth, budget: budget)
             int_coerced = true if elem.is_a?(Integer) && next_elem.is_a?(String)
             mapped = append_item(mapped, list, idx, next_elem) if mapped || !next_elem.equal?(elem)
+            prefix_nodes += shallow_weight(elem) if budget.nil?
           end
           idx += 1
         end

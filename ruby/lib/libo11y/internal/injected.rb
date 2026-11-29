@@ -37,6 +37,11 @@ module Libo11y
         @mutex.synchronize { @handed[signal] = true }
       end
 
+      # Whether signal's injected parts were handed over to its provider.
+      def handed?(signal)
+        @mutex.synchronize { @handed[signal] == true }
+      end
+
       # Releases ownership entries held by this handle for one signal once its
       # shutdown thread has finished.
       def release_signal(signal)

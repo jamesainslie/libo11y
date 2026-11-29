@@ -965,6 +965,15 @@ RSpec.describe "Sensitivity classification on every signal" do
       cyclic_map = { "x" => 1 }
       cyclic_map["self"] = cyclic_map
       expect(Libo11y::Internal::OtelSafe.attr_map(cyclic_map)).to eq("x" => 1)
+
+      # Prefix nodes visited before switching to budgeted path count toward the 2048-node cap.
+      prefixed = (0...15).to_h { |i| ["p#{i}", Array.new(16, "a")] }
+      prefixed["big"] = Array.new(2_048, "b")
+      scrubbed_prefixed = Libo11y::Internal::OtelSafe.attr_map(prefixed)
+      expect(scrubbed_prefixed.values.sum(&:length)).to be <= Libo11y::Internal::PII::MAX_COMPOSITE_NODES
+
+      # Endpoint.sanitize handles ASCII-8BIT strings with high bytes without raising EncodingError.
+      expect(Libo11y::Internal::Endpoint.sanitize("http://user:pass@host/\xFF".b)).to eq("http://host/%FF")
     end
   end
 end

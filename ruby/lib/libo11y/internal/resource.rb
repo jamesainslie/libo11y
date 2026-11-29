@@ -260,18 +260,24 @@ module Libo11y
 
       # An attribute value OpenTelemetry accepts. A list of strings, of
       # booleans or of numbers keeps its type, and any other list becomes
-      # strings.
+      # strings. Mutable strings and arrays are snapshotted and frozen so
+      # later caller edits cannot corrupt exported resources.
       def normalize_otel_value(v)
         case v
-        when String then SensitivityPolicy.utf8_safe(v)
-        when Integer then v.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? v : v.to_s
+        when String then snapshot_string(v)
+        when Integer then v.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? v : v.to_s.freeze
         when Float, TrueClass, FalseClass then v
         when Array
           items = v.map { |el| el.is_a?(Integer) && !el.between?(SensitivityPolicy::INT64_MIN, SensitivityPolicy::INT64_MAX) ? el.to_s : el }
           items = items.map(&:to_s) unless typed_list?(items)
-          items.map { |el| el.is_a?(String) ? SensitivityPolicy.utf8_safe(el) : el }
-        else SensitivityPolicy.utf8_safe(v.to_s)
+          items.map { |el| el.is_a?(String) ? snapshot_string(el) : el }.freeze
+        else snapshot_string(v.to_s)
         end
+      end
+
+      def snapshot_string(str)
+        safe = SensitivityPolicy.utf8_safe(str)
+        safe.frozen? ? safe : safe.dup.freeze
       end
 
       def typed_list?(list)
