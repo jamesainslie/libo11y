@@ -1002,10 +1002,12 @@ fn retry_info_delay(details: &[u8]) -> Option<Duration> {
 /// Decides whether and when to retry a failed gRPC export, as Go's
 /// `otlpmetricgrpc` does: the always-retryable codes retry, and
 /// `RESOURCE_EXHAUSTED` retries only when the status carries a
-/// `google.rpc.RetryInfo` detail saying recovery is possible. A negative or
-/// unparseable `grpc-retry-pushback-ms` forbids the retry whatever else the
-/// status says. A positive `RetryInfo` delay comes first, then the metadata
-/// hints, then the default backoff.
+/// `google.rpc.RetryInfo` detail saying recovery is possible. A negative,
+/// unparseable, or out-of-range `grpc-retry-pushback-ms` forbids the retry
+/// whatever else the status says. When both `RetryInfo` and a metadata hint
+/// supply a positive delay, the longer delay wins so neither server hint is
+/// shortened; otherwise whichever delay is present is used, else default
+/// backoff.
 #[cfg(feature = "otlp-grpc")]
 fn grpc_retry(status: &tonic::Status) -> GrpcRetryHint {
     let retry_info = retry_info_delay(status.details());
@@ -1018,9 +1020,15 @@ fn grpc_retry(status: &tonic::Status) -> GrpcRetryHint {
     }
     match grpc_retry_hint(status.metadata()) {
         GrpcRetryHint::NoRetry => GrpcRetryHint::NoRetry,
-        hint => match retry_info {
-            Some(delay) if !delay.is_zero() => GrpcRetryHint::Delay(delay),
-            _ => hint,
+        GrpcRetryHint::Delay(meta_delay) => match retry_info {
+            Some(info_delay) if !info_delay.is_zero() => {
+                GrpcRetryHint::Delay(info_delay.max(meta_delay))
+            }
+            _ => GrpcRetryHint::Delay(meta_delay),
+        },
+        GrpcRetryHint::Default => match retry_info {
+            Some(info_delay) if !info_delay.is_zero() => GrpcRetryHint::Delay(info_delay),
+            _ => GrpcRetryHint::Default,
         },
     }
 }
@@ -1043,10 +1051,14 @@ enum GrpcRetryHint {
 /// an HTTP-date).
 #[cfg(feature = "otlp-grpc")]
 fn grpc_retry_hint(metadata: &tonic::metadata::MetadataMap) -> GrpcRetryHint {
-    if let Some(val) = metadata.get("grpc-retry-pushback-ms") {
-        // gRFC A6 defines grpc-retry-pushback-ms as a non-negative base-10
-        // signed 32-bit integer (0..=i32::MAX); negative, unparseable, or
-        // out-of-range values forbid retries.
+    let mut pushbacks = metadata.get_all("grpc-retry-pushback-ms").iter();
+    if let Some(val) = pushbacks.next() {
+        // Per gRFC A6 and grpc-go, multiple grpc-retry-pushback-ms values are
+        // invalid and forbid retries, as do negative, unparseable, or > i32::MAX
+        // values.
+        if pushbacks.next().is_some() {
+            return GrpcRetryHint::NoRetry;
+        }
         return match val.to_str().ok().map(str::trim) {
             Some(raw) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
                 raw.parse::<i32>().map_or(GrpcRetryHint::NoRetry, |ms| {
@@ -1518,7 +1530,7 @@ fn handle_http_partial_success(
         return Ok(());
     }
     let resp: ExportMetricsServiceResponse = if protocol == crate::export::Protocol::HttpJson {
-        serde_json::from_slice(&body).map_err(|err| {
+        decode_http_json_response(&body).map_err(|err| {
             OTelSdkError::InternalFailure(format!("decoding OTLP/HTTP JSON metric response: {err}"))
         })?
     } else {
@@ -1532,6 +1544,261 @@ fn handle_http_partial_success(
         report_partial_success(error_handler, "HttpMetricsClient.PartialSuccess", &partial);
     }
     Ok(())
+}
+
+/// Decodes an OTLP/HTTP JSON `ExportMetricsServiceResponse` following the
+/// proto3 JSON mapping: `int64` (`rejectedDataPoints`) may be encoded as a
+/// decimal or exponent string (as OTLP collectors emit) or an exact JSON
+/// integer, `null` maps to the field's default value, and both camelCase and
+/// `snake_case` field names are accepted.
+///
+/// Errors are sanitized at this boundary to report only the JSON error
+/// category, line, and column so malformed collector response payloads cannot
+/// leak into diagnostics.
+#[cfg(feature = "otlp-http")]
+fn decode_http_json_response(
+    body: &[u8],
+) -> Result<opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceResponse, String>
+{
+    serde_json::from_slice::<JsonMetricsResponse>(body)
+        .map(|parsed| parsed.0)
+        .map_err(|err| {
+            format!(
+                "invalid proto3 JSON ({:?} at line {}, column {})",
+                err.classify(),
+                err.line(),
+                err.column()
+            )
+        })
+}
+
+/// Parses a raw proto3 JSON `int64` token (`null`, a quoted decimal/exponent
+/// string, or an unquoted JSON number) without `f64` rounding loss. Error
+/// messages name the field and failure without copying collector payload data
+/// into diagnostics.
+#[cfg(feature = "otlp-http")]
+fn parse_proto_i64_raw<E: serde::de::Error>(raw: &str) -> Result<i64, E> {
+    if raw == "null" {
+        return Ok(0);
+    }
+    if raw.starts_with('"') {
+        let s: String = serde_json::from_str(raw)
+            .map_err(|_| E::custom("invalid proto3 int64 string for rejectedDataPoints"))?;
+        return parse_proto_i64_str(&s)
+            .ok_or_else(|| E::custom("invalid proto3 int64 string for rejectedDataPoints"));
+    }
+    if raw
+        .as_bytes()
+        .first()
+        .is_some_and(|b| *b == b'-' || b.is_ascii_digit())
+    {
+        return parse_proto_i64_str(raw)
+            .ok_or_else(|| E::custom("invalid proto3 int64 number for rejectedDataPoints"));
+    }
+    Err(E::custom(
+        "expected proto3 int64 string, number, or null for rejectedDataPoints",
+    ))
+}
+
+/// Parses a proto3 JSON `int64` value in decimal or exponent notation
+/// (e.g. `"3"`, `"-1"`, `"1e2"`, `"1.5e2"`, `"3.0"`, `"9223372036854775807"`)
+/// with exact integer arithmetic and no `f64` rounding loss.
+#[cfg(feature = "otlp-http")]
+fn parse_proto_i64_str(raw: &str) -> Option<i64> {
+    let (neg, rest) = raw
+        .strip_prefix('-')
+        .map_or((false, raw), |stripped| (true, stripped));
+    let (mantissa, exp) = if let Some(pos) = rest.find(['e', 'E']) {
+        let (m, e) = rest.split_at(pos);
+        let e = &e[1..];
+        let (exp_neg, exp_digits) = if let Some(s) = e.strip_prefix('-') {
+            (true, s)
+        } else if let Some(s) = e.strip_prefix('+') {
+            (false, s)
+        } else {
+            (false, e)
+        };
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut mag: i64 = 0;
+        for b in exp_digits.bytes() {
+            mag = mag.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+        }
+        let signed_exp = if exp_neg { mag.saturating_neg() } else { mag };
+        (m, signed_exp)
+    } else {
+        (rest, 0)
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (i, f)
+        }
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || (int_part.len() > 1 && int_part.starts_with('0'))
+    {
+        return None;
+    }
+
+    let mut digits: Vec<u8> = int_part
+        .bytes()
+        .chain(frac_part.bytes())
+        .skip_while(|&b| b == b'0')
+        .collect();
+    if digits.is_empty() {
+        return Some(0);
+    }
+    let frac_len = i64::try_from(frac_part.len()).ok()?;
+    let mut shift = exp.saturating_sub(frac_len);
+    while digits.last() == Some(&b'0') {
+        digits.pop();
+        shift = shift.saturating_add(1);
+    }
+    if shift < 0 {
+        return None;
+    }
+    let max_mag: u128 = if neg {
+        u128::from(i64::MIN.unsigned_abs())
+    } else {
+        u128::from(i64::MAX.unsigned_abs())
+    };
+    let mut mag: u128 = 0;
+    for b in digits {
+        mag = mag.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+        if mag > max_mag {
+            return None;
+        }
+    }
+    for _ in 0..shift {
+        mag = mag.checked_mul(10)?;
+        if mag > max_mag {
+            return None;
+        }
+    }
+    if neg {
+        if mag == u128::from(i64::MIN.unsigned_abs()) {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(mag).ok().map(i64::wrapping_neg)
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
+}
+
+#[cfg(feature = "otlp-http")]
+struct JsonPartialSuccess(
+    opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsPartialSuccess,
+);
+
+#[cfg(feature = "otlp-http")]
+impl<'de> serde::Deserialize<'de> for JsonPartialSuccess {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PartialVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PartialVisitor {
+            type Value = JsonPartialSuccess;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an ExportMetricsPartialSuccess JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<JsonPartialSuccess, A::Error> {
+                let mut rejected_data_points: Option<i64> = None;
+                let mut error_message: Option<String> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "rejectedDataPoints" | "rejected_data_points" => {
+                            if rejected_data_points.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "rejectedDataPoints",
+                                ));
+                            }
+                            let raw: &'de serde_json::value::RawValue = map.next_value()?;
+                            rejected_data_points = Some(parse_proto_i64_raw(raw.get())?);
+                        }
+                        "errorMessage" | "error_message" => {
+                            if error_message.is_some() {
+                                return Err(serde::de::Error::duplicate_field("errorMessage"));
+                            }
+                            let value: Option<String> = map.next_value()?;
+                            error_message = Some(value.unwrap_or_default());
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(JsonPartialSuccess(
+                    opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsPartialSuccess {
+                        rejected_data_points: rejected_data_points.unwrap_or(0),
+                        error_message: error_message.unwrap_or_default(),
+                    },
+                ))
+            }
+        }
+
+        deserializer.deserialize_map(PartialVisitor)
+    }
+}
+
+#[cfg(feature = "otlp-http")]
+struct JsonMetricsResponse(
+    opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceResponse,
+);
+
+#[cfg(feature = "otlp-http")]
+impl<'de> serde::Deserialize<'de> for JsonMetricsResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ResponseVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ResponseVisitor {
+            type Value = JsonMetricsResponse;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an ExportMetricsServiceResponse JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<JsonMetricsResponse, A::Error> {
+                let mut seen_partial = false;
+                let mut partial_success = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "partialSuccess" | "partial_success" => {
+                            if seen_partial {
+                                return Err(serde::de::Error::duplicate_field("partialSuccess"));
+                            }
+                            seen_partial = true;
+                            let value: Option<JsonPartialSuccess> = map.next_value()?;
+                            partial_success = value.map(|p| p.0);
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(JsonMetricsResponse(
+                    opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceResponse {
+                        partial_success,
+                    },
+                ))
+            }
+        }
+
+        deserializer.deserialize_map(ResponseVisitor)
+    }
 }
 
 /// Reports a non-empty collector partial-success response directly to the SDK's
@@ -1815,7 +2082,20 @@ mod tests {
             (
                 crate::export::Protocol::HttpJson,
                 "application/json",
+                // Proto3 JSON encodes int64 (`rejectedDataPoints`) as a decimal string.
+                br#"{"partialSuccess":{"rejectedDataPoints":"3","errorMessage":"bad label"}}"#
+                    .to_vec(),
+            ),
+            (
+                crate::export::Protocol::HttpJson,
+                "application/json",
                 serde_json::to_vec(&response_proto).expect("json"),
+            ),
+            (
+                crate::export::Protocol::HttpJson,
+                "application/json",
+                br#"{"partial_success":{"rejected_data_points":"3","error_message":"bad label"}}"#
+                    .to_vec(),
             ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2506,7 +2786,7 @@ mod tests {
         );
         assert_eq!(grpc_retry(&other), GrpcRetryHint::NoRetry);
 
-        // UNAVAILABLE honors the RetryInfo delay over metadata hints.
+        // UNAVAILABLE keeps the longer of the RetryInfo and metadata delays.
         let mut unavailable = retry_info_status(
             tonic::Code::Unavailable,
             FULL,
@@ -2576,6 +2856,162 @@ mod tests {
                     "{code:?} {veto}"
                 );
             }
+        }
+
+        // Combined RetryInfo and grpc-retry-pushback-ms keeps the longer delay
+        // so neither explicit server hint is shortened.
+        let mut longer_pushback = retry_info_status(tonic::Code::Unavailable, FULL, quarter);
+        longer_pushback
+            .metadata_mut()
+            .insert("grpc-retry-pushback-ms", "500".parse().expect("meta"));
+        assert_eq!(
+            grpc_retry(&longer_pushback),
+            GrpcRetryHint::Delay(Duration::from_millis(500))
+        );
+
+        // Repeated grpc-retry-pushback-ms metadata values forbid retries per
+        // gRFC A6 / grpc-go even when the first value is positive.
+        for second in ["-1", "200"] {
+            let mut repeated = retry_info_status(tonic::Code::Unavailable, FULL, quarter);
+            repeated
+                .metadata_mut()
+                .append("grpc-retry-pushback-ms", "100".parse().expect("meta"));
+            repeated
+                .metadata_mut()
+                .append("grpc-retry-pushback-ms", second.parse().expect("meta"));
+            assert_eq!(
+                grpc_retry(&repeated),
+                GrpcRetryHint::NoRetry,
+                "repeated pushback 100 + {second}"
+            );
+        }
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn http_json_response_decoder_handles_proto3_int64_strings_nulls_and_errors() {
+        let empty = decode_http_json_response(b"{}").expect("empty object");
+        assert!(empty.partial_success.is_none());
+
+        let null_partial =
+            decode_http_json_response(br#"{"partialSuccess":null}"#).expect("null partial");
+        assert!(null_partial.partial_success.is_none());
+
+        let null_fields = decode_http_json_response(
+            br#"{"partialSuccess":{"rejectedDataPoints":null,"errorMessage":null}}"#,
+        )
+        .expect("null fields");
+        let partial = null_fields.partial_success.expect("some");
+        assert_eq!(partial.rejected_data_points, 0);
+        assert!(partial.error_message.is_empty());
+
+        for (raw, want) in [
+            (
+                br#"{"partialSuccess":{"rejectedDataPoints":"9223372036854775807","errorMessage":"x"}}"#
+                    .as_slice(),
+                i64::MAX,
+            ),
+            (
+                br#"{"partialSuccess":{"rejectedDataPoints":"-9223372036854775808"}}"#,
+                i64::MIN,
+            ),
+            (br#"{"partialSuccess":{"rejectedDataPoints":"-1"}}"#, -1),
+            (br#"{"partialSuccess":{"rejectedDataPoints":3}}"#, 3),
+            (br#"{"partialSuccess":{"rejectedDataPoints":3.0}}"#, 3),
+            (br#"{"partialSuccess":{"rejectedDataPoints":1e2}}"#, 100),
+            (br#"{"partialSuccess":{"rejectedDataPoints":1.5e2}}"#, 150),
+            (br#"{"partialSuccess":{"rejectedDataPoints":9007199254740993.0}}"#, 9_007_199_254_740_993),
+            (
+                br#"{"partialSuccess":{"rejectedDataPoints":9223372036854775807.0}}"#,
+                i64::MAX,
+            ),
+            (
+                br#"{"partialSuccess":{"rejectedDataPoints":-9223372036854775808.0}}"#,
+                i64::MIN,
+            ),
+            (br#"{"partialSuccess":{"rejectedDataPoints":-0.0}}"#, 0),
+            (br#"{"partialSuccess":{"rejectedDataPoints":"-0"}}"#, 0),
+            (br#"{"partialSuccess":{"rejectedDataPoints":"0.000"}}"#, 0),
+            (br#"{"partialSuccess":{"rejectedDataPoints":"\u0033"}}"#, 3),
+            (br#"{"partialSuccess":{"rejectedDataPoints":"1e2"}}"#, 100),
+            (br#"{"partialSuccess":{"rejectedDataPoints":"1.5e2"}}"#, 150),
+            (br#"{"partialSuccess":{"rejectedDataPoints":"1000e-2"}}"#, 10),
+            (br#"{"partialSuccess":{"rejectedDataPoints":"3.0"}}"#, 3),
+            (br#"{"partialSuccess":{"rejectedDataPoints":"-2e3"}}"#, -2000),
+            (
+                br#"{"partialSuccess":{"rejectedDataPoints":"0e999999999999999999999"}}"#,
+                0,
+            ),
+        ] {
+            let parsed = decode_http_json_response(raw)
+                .unwrap_or_else(|e| panic!("failed on {}: {e}", String::from_utf8_lossy(raw)));
+            assert_eq!(
+                parsed.partial_success.expect("some").rejected_data_points,
+                want,
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        for bad in [
+            &b"null"[..],
+            b"[]",
+            b"[null]",
+            b"123",
+            br#"{"partialSuccess":[]}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":true}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":[]}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":{}}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"abc"}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"+1"}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"01"}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"1."}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"1.5e0"}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"3.5"}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":3.5}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":9007199254740992.5}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":1e-400}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":1e20}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"1e20"}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"9223372036854775808"}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"-9223372036854775809"}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":9223372036854775808}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":-9223372036854775809}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"1","rejected_data_points":"2"}}"#,
+            br#"{"partialSuccess":null,"partial_success":null}"#,
+        ] {
+            assert!(
+                decode_http_json_response(bad).is_err(),
+                "expected error for {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[cfg(feature = "otlp-http")]
+    #[test]
+    fn http_json_response_decoder_omits_raw_payload_from_errors() {
+        // Malformed outer or nested response payloads must never echo
+        // collector data into diagnostic error messages.
+        for bad in [
+            br#""DO_NOT_LEAK""#.as_slice(),
+            br#"{"partialSuccess":"DO_NOT_LEAK"}"#,
+            br#"{"partialSuccess":{"errorMessage":123456789}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":{"secret":"DO_NOT_LEAK"}}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":["DO_NOT_LEAK"]}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":"DO_NOT_LEAK"}}"#,
+            br#"{"partialSuccess":{"rejectedDataPoints":9223372036854775808}}"#,
+            br#"{"partialSuccess":{"errorMessage":"DO_NOT_LEAK"#,
+        ] {
+            let err = decode_http_json_response(bad)
+                .expect_err("malformed OTLP/HTTP JSON response must fail");
+            assert!(!err.contains("DO_NOT_LEAK"), "leaked payload in {err}");
+            assert!(!err.contains("123456789"), "leaked scalar in {err}");
+            assert!(
+                !err.contains("9223372036854775808"),
+                "leaked raw number in {err}"
+            );
+            assert!(err.contains("at line "), "{err}");
         }
     }
 
