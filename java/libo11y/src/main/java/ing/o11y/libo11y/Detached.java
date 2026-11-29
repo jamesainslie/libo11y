@@ -253,17 +253,36 @@ public final class Detached {
 
     /**
      * {@link #startLinked(Telemetry, Context, String, Carrier)} under {@link Context#current()}
-     * with a caller-chosen tracer.
+     * with a caller-chosen tracer: the span carries that tracer's instrumentation scope.
      *
-     * @param telemetry unused, kept for symmetry with the other overloads
      * @param tracer the tracer that starts the span
      * @param spanName the span name
      * @param carrier the captured operation, or null
      * @return the started span and the scope that made it current
      */
+    public static LinkedSpan startLinked(Tracer tracer, String spanName, @Nullable Carrier carrier) {
+        return startLinked(Context.current(), tracer, spanName, carrier);
+    }
+
+    /**
+     * {@link #startLinked(Tracer, String, Carrier)} with a {@code telemetry} argument it never
+     * reads.
+     *
+     * @param telemetry unused
+     * @param tracer the tracer that starts the span
+     * @param spanName the span name
+     * @param carrier the captured operation, or null
+     * @return the started span and the scope that made it current
+     * @deprecated {@code telemetry} is never read. Use {@link #startLinked(Tracer, String,
+     *     Carrier)}, which does the same.
+     */
+    @Deprecated
+    // @InlineMe would need Error Prone's annotations at run time, a dependency libo11y does not take
+    // for one deprecated overload.
+    @SuppressWarnings("InlineMeSuggester")
     public static LinkedSpan startLinked(
             Telemetry telemetry, Tracer tracer, String spanName, @Nullable Carrier carrier) {
-        return startLinked(Context.current(), tracer, spanName, carrier);
+        return startLinked(tracer, spanName, carrier);
     }
 
     private static LinkedSpan startLinked(
