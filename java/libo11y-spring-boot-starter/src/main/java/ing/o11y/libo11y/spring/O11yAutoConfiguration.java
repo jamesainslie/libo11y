@@ -50,6 +50,7 @@ import io.opentelemetry.sdk.trace.SdkTracerProviderBuilder;
 import io.opentelemetry.sdk.trace.SpanProcessor;
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessor;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
+import io.opentelemetry.sdk.trace.samplers.Sampler;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.Filter;
 import java.io.IOException;
@@ -413,6 +414,7 @@ public class O11yAutoConfiguration {
             builder.setScheduleDelay(export.getScheduleDelay());
         }
         BatchLogRecordProcessor built = builder.build();
+        fronts.defaultLogBatchProcessor = built;
         rawExporters.forEach(shutdownCoordinator::markOwnedByParent);
         return built;
     }
@@ -434,6 +436,7 @@ public class O11yAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(SdkLoggerProvider.class)
+    @SuppressWarnings("ReferenceEquality")
     SdkLoggerProvider openTelemetrySdkLoggerProvider(
             Resource resource,
             ObjectProvider<LogRecordProcessor> processors,
@@ -452,7 +455,8 @@ public class O11yAutoConfiguration {
         List<LogRecordProcessor> downstream = new ArrayList<>();
         processors.orderedStream().forEach(downstream::add);
         downstream.addAll(options.logRecordProcessors());
-        boolean hasExtraProcessor = downstream.stream().anyMatch(p -> !(p instanceof BatchLogRecordProcessor));
+        // Only the batch processor constructed by this starter is an internal component.
+        boolean hasExtraProcessor = downstream.stream().anyMatch(p -> p != fronts.defaultLogBatchProcessor);
         fronts.hasInjectedLogs = fronts.hasLogExporters || hasExtraProcessor;
         LogRecordProcessor front = policy.wrapLogRecordProcessors(downstream, limits);
         fronts.logFront = front;
@@ -714,8 +718,8 @@ public class O11yAutoConfiguration {
             propagators = policy.wrapPropagators(ContextPropagators.create(composite), options.baggageEgressAllow());
         }
 
-        Map<String, Object> effectiveConfig =
-                buildEffectiveConfig(resource, props, options, propagators, fronts, env, disabled);
+        Map<String, Object> effectiveConfig = buildEffectiveConfig(
+                resource, props, options, propagators, tracerProvider.getSampler(), fronts, env, disabled);
 
         org.slf4j.Logger slf4j = LoggerFactory.getLogger(O11yAutoConfiguration.class);
         O11y.Attachment.Builder attachment = O11y.Attachment.builder()
@@ -970,6 +974,7 @@ public class O11yAutoConfiguration {
     static final class PolicyFronts {
         volatile @Nullable SpanProcessor spanFront;
         volatile @Nullable LogRecordProcessor logFront;
+        volatile @Nullable BatchLogRecordProcessor defaultLogBatchProcessor;
         volatile boolean hasSpanExporters;
         volatile boolean hasInjectedTraces;
         volatile boolean hasLogExporters;
@@ -1182,6 +1187,7 @@ public class O11yAutoConfiguration {
             O11yProperties props,
             O11yOptions options,
             ContextPropagators propagators,
+            Sampler sampler,
             PolicyFronts fronts,
             Environment env,
             boolean disabled) {
@@ -1239,7 +1245,7 @@ public class O11yAutoConfiguration {
         cfg.put(prefix + "console", options.consoleEnabled() ? "json" : "off");
         cfg.put(prefix + "level", SeverityNames.slogName(options.logLevel()));
         cfg.put(prefix + "pii_mode", options.piiMode().name().toLowerCase(Locale.ROOT));
-        cfg.put(prefix + "sampler", resolveSamplerName(env, disabled));
+        cfg.put(prefix + "sampler", resolveSamplerName(sampler, env, disabled));
         cfg.put(prefix + "propagators", resolvePropagatorFields(propagators));
         cfg.put(prefix + "runtime_metrics", "false");
 
@@ -1269,20 +1275,44 @@ public class O11yAutoConfiguration {
         return hasInjected ? "injected" : "none";
     }
 
-    private static String resolveSamplerName(Environment env, boolean disabled) {
+    private static String resolveSamplerName(Sampler sampler, Environment env, boolean disabled) {
         if (disabled) {
             return "always_off";
+        }
+        Sampler alwaysOn = Sampler.alwaysOn();
+        Sampler alwaysOff = Sampler.alwaysOff();
+        if (alwaysOn.equals(sampler)) {
+            return "always_on";
+        }
+        if (alwaysOff.equals(sampler)) {
+            return "always_off";
+        }
+        if (Sampler.parentBased(alwaysOn).equals(sampler)) {
+            return "parentbased_always_on";
+        }
+        if (Sampler.parentBased(alwaysOff).equals(sampler)) {
+            return "parentbased_always_off";
         }
         TracingProperties tracingProps =
                 bind(env, "management.tracing", TracingProperties.class, TracingProperties::new);
         float probability = tracingProps.getSampling().getProbability();
-        if (probability <= 0.0f) {
-            return "parentbased_always_off";
+        if (!(probability >= 0.0f && probability <= 1.0f)) {
+            return "custom";
         }
-        if (probability >= 1.0f) {
-            return "parentbased_always_on";
+        Sampler ratio = Sampler.traceIdRatioBased(probability);
+        if (ratio.equals(sampler)) {
+            return "traceidratio(" + probability + ")";
         }
-        return "parentbased_traceidratio(" + probability + ")";
+        if (Sampler.parentBased(ratio).equals(sampler)) {
+            if (probability == 0.0f) {
+                return "parentbased_always_off";
+            }
+            if (probability == 1.0f) {
+                return "parentbased_always_on";
+            }
+            return "parentbased_traceidratio(" + probability + ")";
+        }
+        return "custom";
     }
 
     private static String resolvePropagatorFields(ContextPropagators propagators) {

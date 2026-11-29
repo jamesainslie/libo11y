@@ -38,6 +38,7 @@ import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.logs.LogRecordProcessor;
 import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
+import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
 import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.metrics.data.MetricData;
@@ -148,6 +149,27 @@ class BootPipelineIntegrationTest {
                     ObservationRegistry obs = ctx.getBean(ObservationRegistry.class);
                     Observation.createNotStarted("sampled.in", obs).observe(() -> {});
                     assertEquals(1, sampledIn.getFinishedSpanItems().size(), "libo11y default probability=1.0");
+                });
+    }
+
+    @Test
+    void startupCanaryReportsTheSamplerInstalledByBoot() {
+        bootRunner()
+                .withPropertyValues("management.opentelemetry.tracing.sampler=always-off")
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    Telemetry telemetry = ctx.getBean(Telemetry.class);
+                    Span span = telemetry
+                            .tracer("test")
+                            .spanBuilder("sampled.out")
+                            .setNoParent()
+                            .startSpan();
+                    try {
+                        assertFalse(span.isRecording());
+                        assertEquals("always_off", telemetry.effectiveConfig().get("o11y.config.sampler"));
+                    } finally {
+                        span.end();
+                    }
                 });
     }
 
@@ -1059,6 +1081,31 @@ class BootPipelineIntegrationTest {
                     assertEquals("injected", telemetry.effectiveConfig().get("o11y.config.traces"));
                     assertEquals("injected", telemetry.effectiveConfig().get("o11y.config.logs"));
                     assertEquals("injected", telemetry.effectiveConfig().get("o11y.config.metrics"));
+                });
+    }
+
+    @Test
+    void startupCanaryReportsAnApplicationBatchLogProcessorAsInjected() {
+        InMemoryLogRecordExporter logs = InMemoryLogRecordExporter.create();
+        bootRunner()
+                .withPropertyValues("management.logging.export.enabled=false")
+                .withBean(
+                        BatchLogRecordProcessor.class,
+                        () -> BatchLogRecordProcessor.builder(logs).build())
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    Telemetry telemetry = ctx.getBean(Telemetry.class);
+                    telemetry
+                            .loggerProvider()
+                            .get("test")
+                            .logRecordBuilder()
+                            .setBody("batch canary probe")
+                            .emit();
+                    assertNull(telemetry.forceFlush(Duration.ofSeconds(2)).toException());
+                    assertTrue(logs.getFinishedLogRecordItems().stream()
+                            .anyMatch(item -> "batch canary probe"
+                                    .equals(item.getBodyValue().asString())));
+                    assertEquals("injected", telemetry.effectiveConfig().get("o11y.config.logs"));
                 });
     }
 
