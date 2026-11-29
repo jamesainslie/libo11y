@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using OpenTelemetry;
+using OpenTelemetry.Context;
 using OpenTelemetry.Context.Propagation;
 
 namespace Libo11y.AspNetCore;
@@ -14,6 +15,7 @@ public sealed class O11yHttpMiddlewareOptions
 {
     public Telemetry? Telemetry { get; set; }
     public Func<HttpContext, string?>? RouteResolver { get; set; }
+    /// <summary>Starts a new trace and links any incoming trace context. Incoming baggage is discarded.</summary>
     public bool PublicEndpoint { get; set; }
     public IReadOnlyList<string> IgnorePaths { get; set; } = [];
     public Func<HttpContext, bool>? Filter { get; set; }
@@ -30,6 +32,7 @@ public sealed class O11yHttpMiddleware
 
     private static readonly ActivitySource Source = new("libo11y.aspnetcore", O11y.Version);
     private static readonly AsyncLocal<RouteBox?> RouteOverride = new();
+    private const string BaggageSlot = "otel.baggage";
 
     private readonly RequestDelegate _next;
     private readonly O11yHttpMiddlewareOptions _options;
@@ -74,27 +77,43 @@ public sealed class O11yHttpMiddleware
             return;
         }
 
-        string method = context.Request.Method.ToUpperInvariant();
-        string scheme = string.IsNullOrEmpty(context.Request.Scheme) ? "http" : context.Request.Scheme;
-
         var prop = _options.Telemetry?.Propagator ?? Propagators.DefaultTextMapPropagator;
         var extracted = prop.Extract(default, context.Request.Headers, static (headers, key) =>
             headers.TryGetValue(key, out var vals) ? vals.Where(static v => v is not null).Cast<string>() : []);
 
-        ActivityContext parentCtx = extracted.ActivityContext;
-        ActivityLink[]? links = null;
-        if (_options.PublicEndpoint)
+        bool publicEndpoint = _options.PublicEndpoint;
+        var parent = publicEndpoint ? default : extracted.ActivityContext;
+        ActivityLink[]? links = publicEndpoint && extracted.ActivityContext.TraceId != default
+            ? [new ActivityLink(extracted.ActivityContext)]
+            : null;
+        var previousActivity = Activity.Current;
+
+        // Initialize OpenTelemetry's slot, then replace its mutable holder for this request.
+        // Assigning Baggage.Current alone also writes into any caller flow sharing the holder.
+        _ = Baggage.Current;
+        var previousBaggageHolder = RuntimeContext.GetValue(BaggageSlot);
+        try
         {
-            if (extracted.ActivityContext.TraceId != default)
+            RuntimeContext.SetValue(BaggageSlot, null);
+            Baggage.Current = publicEndpoint ? default : extracted.Baggage;
+            if (publicEndpoint)
             {
-                links = [new ActivityLink(extracted.ActivityContext)];
+                Activity.Current = null;
             }
-            parentCtx = default;
+            await InvokeRequestAsync(context, rawPath, parent, links).ConfigureAwait(false);
         }
+        finally
+        {
+            RuntimeContext.SetValue(BaggageSlot, previousBaggageHolder);
+            if (publicEndpoint) Activity.Current = previousActivity;
+        }
+    }
 
-        var prevBaggage = Baggage.Current;
-        Baggage.Current = extracted.Baggage;
-
+    private async Task InvokeRequestAsync(
+        HttpContext context, string rawPath, ActivityContext parent, ActivityLink[]? links)
+    {
+        string method = context.Request.Method.ToUpperInvariant();
+        string scheme = string.IsNullOrEmpty(context.Request.Scheme) ? "http" : context.Request.Scheme;
         string? initialRoute = ResolveRoute(context);
         string spanName = string.IsNullOrEmpty(initialRoute) ? method : $"{method} {initialRoute}";
 
@@ -106,7 +125,7 @@ public sealed class O11yHttpMiddleware
         Exception? error = null;
         int statusCode = 500;
 
-        using var activity = Source.StartActivity(spanName, ActivityKind.Server, parentCtx, links: links);
+        using var activity = Source.StartActivity(spanName, ActivityKind.Server, parent, links: links);
         activity?.SetTag("http.request.method", method);
         activity?.SetTag("url.path", rawPath);
         activity?.SetTag("url.scheme", scheme);
@@ -149,7 +168,7 @@ public sealed class O11yHttpMiddleware
         catch (Exception ex)
         {
             error = ex;
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            activity?.SetStatus(ActivityStatusCode.Error);
             activity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
             throw;
         }
@@ -203,7 +222,6 @@ public sealed class O11yHttpMiddleware
             }
 
             RouteOverride.Value = prevRoute;
-            Baggage.Current = prevBaggage;
         }
     }
 

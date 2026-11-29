@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Apply log attribute policy once before fan-out and reserve `trace_id` and `span_id` for correlation.
 - Classify span attributes, events and links before export, and preserve the provider resource for injected exporters.
 - Sanitize SQL for PostgreSQL, SQLite, MySQL and MariaDB. Omit query text for ambiguous statements and unsupported systems, bound it to 4096 UTF-8 bytes, and keep driver messages out of span status.
+- Redact presigned URL credentials and omit exception messages from HTTP spans. Public ASP.NET Core endpoints start a new trace, link the incoming trace, and discard inbound baggage. Request baggage stays local to the request.
+- Honor HTTP client propagation filters on the default transport. With a filter, the client returns redirects to the caller so the destination can be checked on a separate request.
 
 ## [0.1.0] - 2026-11-28
 
