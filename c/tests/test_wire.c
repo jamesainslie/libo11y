@@ -896,7 +896,8 @@ static void extract_all_json_attr_values(
 
 static void *pii_wire_server_main(void *arg) {
     pii_wire_server_t *srv = (pii_wire_server_t *)arg;
-    char *buf = (char *)malloc(65536);
+    const size_t cap_bytes = 262144;
+    char *buf = (char *)malloc(cap_bytes);
     if (!buf) return NULL;
     for (;;) {
         pthread_mutex_lock(&srv->mu);
@@ -917,8 +918,8 @@ static void *pii_wire_server_main(void *arg) {
         size_t content_len = 0;
         const char *body = NULL;
         buf[0] = '\0';
-        while (total + 1 < 65536) {
-            ssize_t r = read(cfd, buf + total, 65535 - total);
+        while (total + 1 < cap_bytes) {
+            ssize_t r = read(cfd, buf + total, cap_bytes - 1 - total);
             if (r <= 0) break;
             total += (size_t)r;
             buf[total] = '\0';
@@ -952,13 +953,14 @@ static void *pii_wire_server_main(void *arg) {
 }
 
 typedef struct {
-    char buf[8192];
+    char *buf;
+    size_t cap;
     size_t len;
 } pii_console_capture_t;
 
 static o11y_err_t pii_console_write_cb(void *userdata, const uint8_t *bytes, size_t len) {
     pii_console_capture_t *cap = (pii_console_capture_t *)userdata;
-    size_t avail = sizeof(cap->buf) - 1 - cap->len;
+    size_t avail = cap->cap - 1 - cap->len;
     size_t to_copy = len < avail ? len : avail;
     if (to_copy > 0) {
         memcpy(cap->buf + cap->len, bytes, to_copy);
@@ -1058,6 +1060,9 @@ static void test_otlp_log_and_span_wide_pii_hash_parity(void) {
 
     pii_console_capture_t con_cap;
     memset(&con_cap, 0, sizeof(con_cap));
+    con_cap.cap = 65536;
+    con_cap.buf = (char *)calloc(1, con_cap.cap);
+    ASSERT_NOT_NULL(con_cap.buf);
     pii_sink_capture_t sink_cap;
     memset(&sink_cap, 0, sizeof(sink_cap));
     o11y_log_sink_t extra_sinks[] = {
@@ -1097,9 +1102,12 @@ static void test_otlp_log_and_span_wide_pii_hash_parity(void) {
     ASSERT_EQ_ERR(O11Y_OK, o11y_init(&opts, &sdk, NULL));
     ASSERT_NOT_NULL(sdk);
 
-    /* 1. Direct C log */
-    o11y_log_attr_t log_attrs[] = { { .key = "host.ip", .value = arr_2050 } };
-    o11y_log_info(sdk, NULL, "wire-pii-log", log_attrs, 1);
+    /* 1. Direct C log with a preceding wide unclassified scalar array before host.ip */
+    o11y_log_attr_t log_attrs[] = {
+        { .key = "wide.unclassified", .value = arr_2050 },
+        { .key = "host.ip", .value = arr_2050 },
+    };
+    o11y_log_info(sdk, NULL, "wire-pii-log", log_attrs, 2);
 
     /* 2. Record-emitted event */
     o11y_record_t *rec = o11y_record_create();
@@ -1126,9 +1134,27 @@ static void test_otlp_log_and_span_wide_pii_hash_parity(void) {
     pthread_mutex_destroy(&srv.mu);
     close(listen_fd);
 
-    /* Console, extra sink, OTLP /v1/logs, OTLP /v1/traces, and o11y_pii_hash_value must all agree. */
-    ASSERT_STR_CONTAINS(con_cap.buf, tok_2050);
-    ASSERT_TRUE(strstr(con_cap.buf, tok_2047) == NULL);
+    /* Console must carry tok_2050 on each individual JSON record (direct log AND Record event). */
+    bool saw_console_log = false;
+    bool saw_console_event = false;
+    char *line = con_cap.buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        ASSERT_TRUE(strstr(line, tok_2047) == NULL);
+        if (strstr(line, "\"wire-pii-log\"") != NULL) {
+            ASSERT_STR_CONTAINS(line, tok_2050);
+            saw_console_log = true;
+        }
+        if (strstr(line, "\"wire.pii.event\"") != NULL) {
+            ASSERT_STR_CONTAINS(line, tok_2050);
+            saw_console_event = true;
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    ASSERT_TRUE(saw_console_log);
+    ASSERT_TRUE(saw_console_event);
+    free(con_cap.buf);
 
     ASSERT_EQ_SIZE(2, sink_cap.count);
     ASSERT_EQ_STR(tok_2050, sink_cap.tokens[0]);

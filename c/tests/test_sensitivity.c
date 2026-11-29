@@ -601,11 +601,327 @@ static void test_out_params_zeroed_nested_bounds_and_violations_signal(void) {
     free(fwd);
 }
 
+static bool rename_alias_to_pii_cb(
+    void *userdata,
+    const char *const *groups,
+    size_t groups_len,
+    const char *key,
+    const o11y_log_value_t *value,
+    o11y_attr_replacement_t *out_replacement) {
+    (void)userdata;
+    (void)value;
+    if (groups_len == 0 && key && strcmp(key, "alias") == 0) {
+        (void)o11y_attr_replacement_set_key(out_replacement, "host.ip");
+    } else if (groups_len == 1 && groups && groups[0] && strcmp(groups[0], "host") == 0 &&
+               key && strcmp(key, "alias") == 0) {
+        (void)o11y_attr_replacement_set_key(out_replacement, "ip");
+    }
+    return true;
+}
+
+static void test_record_sibling_budget_invalid_kind_and_key_only_replacer(void) {
+    const uint8_t key32[32] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    };
+    o11y_app_registry_source_t regs[] = {
+        { .file_path = "acme.yaml", .content = APP_REGISTRY_YAML, .content_len = strlen(APP_REGISTRY_YAML) },
+    };
+
+    const size_t big_n = 5000;
+    o11y_log_attr_t *big_kv = (o11y_log_attr_t *)calloc(big_n, sizeof(o11y_log_attr_t));
+    o11y_log_value_t *big_arr = (o11y_log_value_t *)calloc(big_n, sizeof(o11y_log_value_t));
+    ASSERT_NOT_NULL(big_kv);
+    ASSERT_NOT_NULL(big_arr);
+    for (size_t i = 0; i < big_n; i++) {
+        big_kv[i] = o11y_log_kv_str("k", "v");
+        big_arr[i] = o11y_log_val_map(&big_kv[i], 1);
+    }
+
+    /* 1. Nested PII beside oversized sibling (both orders + intermediate non-PII composite). */
+    o11y_log_value_t ip_one[1] = { o11y_log_val_str("192.0.2.1") };
+    o11y_log_value_t ip_one_arr = o11y_log_val_array(ip_one, 1);
+    char tok_ip_one[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&ip_one_arr, key32, sizeof(key32), NULL, tok_ip_one));
+
+    o11y_log_attr_t email_kv[1] = { o11y_log_kv_str("k", "v") };
+    o11y_log_value_t email_map = o11y_log_val_map(email_kv, 1);
+    char tok_email_map[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&email_map, key32, sizeof(key32), NULL, tok_email_map));
+
+    o11y_log_attr_t host_members[2] = {
+        { .key = "ip", .value = ip_one_arr },
+        { .key = "aaa", .value = o11y_log_val_array(big_arr, 4200) },
+    };
+    o11y_log_attr_t user_members[2] = {
+        { .key = "email", .value = email_map },
+        { .key = "a", .value = o11y_log_val_array(big_arr, big_n) },
+    };
+    o11y_log_attr_t keep_kv[1] = { o11y_log_kv_str("keep", "me") };
+    o11y_log_value_t keep_arr[1] = { o11y_log_val_map(keep_kv, 1) };
+    o11y_log_attr_t nonpii_members[2] = {
+        { .key = "b", .value = o11y_log_val_array(keep_arr, 1) },
+        { .key = "a", .value = o11y_log_val_array(big_arr, big_n) },
+    };
+
+    /* Unknown value kind inside composite: dropped on non-PII, .empty on hashed PII. */
+    o11y_log_value_t invalid_val;
+    memset(&invalid_val, 0, sizeof(invalid_val));
+    invalid_val.kind = (o11y_log_value_kind_t)99;
+    o11y_log_value_t invalid_arr_items[3] = {
+        o11y_log_val_int(1),
+        invalid_val,
+        o11y_log_val_int(3),
+    };
+    o11y_log_value_t invalid_arr = o11y_log_val_array(invalid_arr_items, 3);
+    o11y_log_value_t empty_mid_items[3] = {
+        o11y_log_val_int(1),
+        o11y_log_val_empty(),
+        o11y_log_val_int(3),
+    };
+    o11y_log_value_t empty_mid_arr = o11y_log_val_array(empty_mid_items, 3);
+    char tok_invalid_arr[45] = {0};
+    ASSERT_EQ_ERR(O11Y_ERR_INVALID_ARGUMENT, o11y_pii_hash_value(&invalid_arr, key32, sizeof(key32), NULL, tok_invalid_arr));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&empty_mid_arr, key32, sizeof(key32), NULL, tok_invalid_arr));
+
+    /* Empty maps inside hashed composites (upstream Zig PR #304 regression). */
+    o11y_log_value_t empty_map = o11y_log_val_map(NULL, 0);
+    o11y_log_value_t arr_with_empty_map_items[2] = { empty_map, o11y_log_val_int(42) };
+    o11y_log_value_t arr_with_empty_map = o11y_log_val_array(arr_with_empty_map_items, 2);
+    o11y_log_value_t arr_only_42_items[1] = { o11y_log_val_int(42) };
+    o11y_log_value_t arr_only_42 = o11y_log_val_array(arr_only_42_items, 1);
+    char tok_empty_map[45] = {0}, tok_arr_empty_map[45] = {0}, tok_only_42[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&empty_map, key32, sizeof(key32), NULL, tok_empty_map));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&arr_with_empty_map, key32, sizeof(key32), NULL, tok_arr_empty_map));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&arr_only_42, key32, sizeof(key32), NULL, tok_only_42));
+    ASSERT_TRUE(strcmp(tok_arr_empty_map, tok_only_42) != 0);
+
+    /* Without replacer: test Record sibling budgets, non-PII insertion order, invalid kind, empty maps. */
+    o11y_test_options_t topts = o11y_test_options_default();
+    topts.app_registries = regs;
+    topts.app_registries_len = 1;
+    topts.pii_mode = O11Y_PII_HASH;
+    topts.pii_hash_key = key32;
+    topts.pii_hash_key_len = sizeof(key32);
+
+    o11y_test_recorder_t *rec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&topts, &rec, NULL));
+    o11y_sdk_t *sdk = o11y_test_sdk(rec);
+
+    o11y_log_attr_t direct_host[] = { o11y_log_kv_map("host", host_members, 2) };
+    o11y_event(sdk, NULL, "direct.host.sibling", direct_host, 1);
+    o11y_log_attr_t direct_user[] = { o11y_log_kv_map("acme.user", user_members, 2) };
+    o11y_event(sdk, NULL, "direct.user.sibling", direct_user, 1);
+    o11y_log_attr_t direct_nonpii[] = { o11y_log_kv_map("data", nonpii_members, 2) };
+    o11y_event(sdk, NULL, "direct.nonpii.order", direct_nonpii, 1);
+    o11y_log_attr_t direct_inv[] = {
+        { .key = "cdata", .value = invalid_arr },
+        { .key = "host.ip", .value = invalid_arr },
+    };
+    o11y_event(sdk, NULL, "direct.invalid.kind", direct_inv, 2);
+    o11y_log_attr_t direct_em1[] = { { .key = "host.ip", .value = empty_map } };
+    o11y_event(sdk, NULL, "direct.empty.map", direct_em1, 1);
+    o11y_log_attr_t direct_em2[] = { { .key = "host.ip", .value = arr_with_empty_map } };
+    o11y_event(sdk, NULL, "direct.arr.empty.map", direct_em2, 1);
+
+    o11y_record_t *wrec = o11y_record_create();
+    ASSERT_NOT_NULL(wrec);
+    o11y_record_set(wrec, o11y_log_kv_map("host", host_members, 2));
+    o11y_record_emit_event(wrec, NULL, sdk, "record.host.sibling", NULL, 0);
+    o11y_record_destroy(wrec);
+
+    wrec = o11y_record_create();
+    ASSERT_NOT_NULL(wrec);
+    o11y_record_set(wrec, o11y_log_kv_map("acme.user", user_members, 2));
+    o11y_record_emit_event(wrec, NULL, sdk, "record.user.sibling", NULL, 0);
+    o11y_record_destroy(wrec);
+
+    wrec = o11y_record_create();
+    ASSERT_NOT_NULL(wrec);
+    o11y_record_set(wrec, o11y_log_kv_map("data", nonpii_members, 2));
+    o11y_record_emit_event(wrec, NULL, sdk, "record.nonpii.order", NULL, 0);
+    o11y_record_destroy(wrec);
+
+    wrec = o11y_record_create();
+    ASSERT_NOT_NULL(wrec);
+    o11y_record_set(wrec, (o11y_log_attr_t){ .key = "cdata", .value = invalid_arr });
+    o11y_record_set(wrec, (o11y_log_attr_t){ .key = "host.ip", .value = invalid_arr });
+    o11y_record_emit_event(wrec, NULL, sdk, "record.invalid.kind", NULL, 0);
+    o11y_record_destroy(wrec);
+
+    const char *console = o11y_test_console_output(rec, NULL);
+    ASSERT_NOT_NULL(console);
+    /* Verify every individual console line for both direct and record paths. */
+    char *copy = (char *)malloc(strlen(console) + 1);
+    ASSERT_NOT_NULL(copy);
+    strcpy(copy, console);
+    bool saw_dh = false, saw_rh = false, saw_du = false, saw_ru = false;
+    bool saw_dn = false, saw_rn = false, saw_di = false, saw_ri = false;
+    char *line = copy;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strstr(line, "\"direct.host.sibling\"")) {
+            ASSERT_STR_CONTAINS(line, tok_ip_one);
+            saw_dh = true;
+        } else if (strstr(line, "\"record.host.sibling\"")) {
+            ASSERT_STR_CONTAINS(line, tok_ip_one);
+            saw_rh = true;
+        } else if (strstr(line, "\"direct.user.sibling\"")) {
+            ASSERT_STR_CONTAINS(line, tok_email_map);
+            saw_du = true;
+        } else if (strstr(line, "\"record.user.sibling\"")) {
+            ASSERT_STR_CONTAINS(line, tok_email_map);
+            saw_ru = true;
+        } else if (strstr(line, "\"direct.nonpii.order\"")) {
+            ASSERT_STR_CONTAINS(line, "\"b\":[{\"keep\":\"me\"}]");
+            saw_dn = true;
+        } else if (strstr(line, "\"record.nonpii.order\"")) {
+            ASSERT_STR_CONTAINS(line, "\"b\":[{\"keep\":\"me\"}]");
+            saw_rn = true;
+        } else if (strstr(line, "\"direct.invalid.kind\"")) {
+            ASSERT_STR_CONTAINS(line, "\"cdata\":[1,3]");
+            ASSERT_STR_CONTAINS(line, tok_invalid_arr);
+            saw_di = true;
+        } else if (strstr(line, "\"record.invalid.kind\"")) {
+            ASSERT_STR_CONTAINS(line, "\"cdata\":[1,3]");
+            ASSERT_TRUE(strstr(line, "null") == NULL);
+            ASSERT_STR_CONTAINS(line, tok_invalid_arr);
+            saw_ri = true;
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    free(copy);
+    ASSERT_TRUE(saw_dh && saw_rh && saw_du && saw_ru && saw_dn && saw_rn && saw_di && saw_ri);
+
+    const o11y_test_log_t *ev_em1 = o11y_test_find_event(rec, "direct.empty.map");
+    const o11y_test_log_t *ev_em2 = o11y_test_find_event(rec, "direct.arr.empty.map");
+    ASSERT_NOT_NULL(ev_em1);
+    ASSERT_NOT_NULL(ev_em2);
+    ASSERT_EQ_STR(tok_empty_map, o11y_test_log_attr_str(ev_em1, "host.ip"));
+    ASSERT_EQ_STR(tok_arr_empty_map, o11y_test_log_attr_str(ev_em2, "host.ip"));
+    o11y_test_destroy(rec);
+
+    /* 2. Key-only attr_replacer renaming cyclic and wide arrays to PII keys. */
+    o11y_log_value_t cyc_42[2];
+    cyc_42[0] = o11y_log_val_int(42);
+    cyc_42[1] = o11y_log_val_array(cyc_42, 2);
+    o11y_log_value_t cyc_42_val = o11y_log_val_array(cyc_42, 2);
+    char tok_cyc_42[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&cyc_42_val, key32, sizeof(key32), NULL, tok_cyc_42));
+    ASSERT_TRUE(strcmp(tok_cyc_42, tok_only_42) != 0);
+
+    o11y_log_value_t pure_cyc[1];
+    pure_cyc[0] = o11y_log_val_array(pure_cyc, 1);
+    o11y_log_value_t pure_cyc_val = o11y_log_val_array(pure_cyc, 1);
+    char tok_pure_cyc[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&pure_cyc_val, key32, sizeof(key32), NULL, tok_pure_cyc));
+
+    o11y_log_value_t *wide_strs = (o11y_log_value_t *)calloc(2050, sizeof(o11y_log_value_t));
+    ASSERT_NOT_NULL(wide_strs);
+    for (size_t i = 0; i < 2050; i++) wide_strs[i] = o11y_log_val_str("x");
+    o11y_log_value_t w2047 = o11y_log_val_array(wide_strs, 2047);
+    o11y_log_value_t w2050 = o11y_log_val_array(wide_strs, 2050);
+    char tok_w2047[45] = {0}, tok_w2050[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&w2047, key32, sizeof(key32), NULL, tok_w2047));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&w2050, key32, sizeof(key32), NULL, tok_w2050));
+    ASSERT_TRUE(strcmp(tok_w2047, tok_w2050) != 0);
+
+    o11y_test_options_t ropts = o11y_test_options_default();
+    ropts.app_registries = regs;
+    ropts.app_registries_len = 1;
+    ropts.pii_mode = O11Y_PII_HASH;
+    ropts.pii_hash_key = key32;
+    ropts.pii_hash_key_len = sizeof(key32);
+    ropts.attr_replacer_fn = rename_alias_to_pii_cb;
+
+    o11y_test_recorder_t *rrec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&ropts, &rrec, NULL));
+    o11y_sdk_t *rsdk = o11y_test_sdk(rrec);
+
+    o11y_log_attr_t alias_cyc[] = { { .key = "alias", .value = cyc_42_val } };
+    o11y_log_info(rsdk, NULL, "repl-log-cyc", alias_cyc, 1);
+    o11y_event(rsdk, NULL, "repl.event.cyc", alias_cyc, 1);
+
+    o11y_log_attr_t alias_pure[] = {
+        { .key = "alias", .value = pure_cyc_val },
+        { .key = "keep_cyc", .value = pure_cyc_val },
+    };
+    o11y_log_info(rsdk, NULL, "repl-log-pure", alias_pure, 2);
+
+    o11y_log_attr_t alias_wide[] = { { .key = "alias", .value = w2050 } };
+    o11y_log_info(rsdk, NULL, "repl-log-wide", alias_wide, 1);
+
+    o11y_log_attr_t nested_alias_members[1] = { { .key = "alias", .value = cyc_42_val } };
+    o11y_log_attr_t nested_alias[] = { o11y_log_kv_map("host", nested_alias_members, 1) };
+    o11y_log_info(rsdk, NULL, "repl-log-nested", nested_alias, 1);
+
+    wrec = o11y_record_create();
+    ASSERT_NOT_NULL(wrec);
+    o11y_record_set(wrec, (o11y_log_attr_t){ .key = "alias", .value = cyc_42_val });
+    o11y_record_emit_event(wrec, NULL, rsdk, "repl.record.cyc", NULL, 0);
+    o11y_record_destroy(wrec);
+
+    /* Empty maps under PII key must also survive when attr_replacer is set. */
+    o11y_event(rsdk, NULL, "repl.empty.map", direct_em1, 1);
+    o11y_event(rsdk, NULL, "repl.arr.empty.map", direct_em2, 1);
+
+    const o11y_test_log_t *rl_cyc = o11y_test_find_log(rrec, "repl-log-cyc");
+    const o11y_test_log_t *re_cyc = o11y_test_find_event(rrec, "repl.event.cyc");
+    const o11y_test_log_t *rr_cyc = o11y_test_find_event(rrec, "repl.record.cyc");
+    const o11y_test_log_t *rl_pure = o11y_test_find_log(rrec, "repl-log-pure");
+    const o11y_test_log_t *rl_wide = o11y_test_find_log(rrec, "repl-log-wide");
+    const o11y_test_log_t *re_em1 = o11y_test_find_event(rrec, "repl.empty.map");
+    const o11y_test_log_t *re_em2 = o11y_test_find_event(rrec, "repl.arr.empty.map");
+    ASSERT_NOT_NULL(rl_cyc);
+    ASSERT_NOT_NULL(re_cyc);
+    ASSERT_NOT_NULL(rr_cyc);
+    ASSERT_NOT_NULL(rl_pure);
+    ASSERT_NOT_NULL(rl_wide);
+    ASSERT_NOT_NULL(re_em1);
+    ASSERT_NOT_NULL(re_em2);
+    ASSERT_EQ_STR(tok_cyc_42, o11y_test_log_attr_str(rl_cyc, "host.ip"));
+    ASSERT_EQ_STR(tok_cyc_42, o11y_test_log_attr_str(re_cyc, "host.ip"));
+    ASSERT_EQ_STR(tok_cyc_42, o11y_test_log_attr_str(rr_cyc, "host.ip"));
+    ASSERT_EQ_STR(tok_pure_cyc, o11y_test_log_attr_str(rl_pure, "host.ip"));
+    ASSERT_FALSE(o11y_test_log_has_attr(rl_pure, "keep_cyc"));
+    ASSERT_EQ_STR(tok_w2050, o11y_test_log_attr_str(rl_wide, "host.ip"));
+    ASSERT_EQ_STR(tok_empty_map, o11y_test_log_attr_str(re_em1, "host.ip"));
+    ASSERT_EQ_STR(tok_arr_empty_map, o11y_test_log_attr_str(re_em2, "host.ip"));
+
+    const char *rcon = o11y_test_console_output(rrec, NULL);
+    ASSERT_NOT_NULL(rcon);
+    char *rcopy = (char *)malloc(strlen(rcon) + 1);
+    ASSERT_NOT_NULL(rcopy);
+    strcpy(rcopy, rcon);
+    bool saw_nested = false;
+    char *rline = rcopy;
+    while (rline && *rline) {
+        char *nl = strchr(rline, '\n');
+        if (nl) *nl = '\0';
+        if (strstr(rline, "\"repl-log-nested\"")) {
+            ASSERT_STR_CONTAINS(rline, tok_cyc_42);
+            saw_nested = true;
+        }
+        rline = nl ? (nl + 1) : NULL;
+    }
+    free(rcopy);
+    ASSERT_TRUE(saw_nested);
+
+    o11y_test_destroy(rrec);
+    free(wide_strs);
+    free(big_arr);
+    free(big_kv);
+}
+
 int main(void) {
     RUN_TEST(test_spec_lookup_tables);
     RUN_TEST(test_secret_and_pii_drop_across_signals);
     RUN_TEST(test_pii_hash_and_allow_modes);
     RUN_TEST(test_invalid_app_registry_fails_init);
     RUN_TEST(test_out_params_zeroed_nested_bounds_and_violations_signal);
+    RUN_TEST(test_record_sibling_budget_invalid_kind_and_key_only_replacer);
     TEST_SUMMARY("test_sensitivity");
 }

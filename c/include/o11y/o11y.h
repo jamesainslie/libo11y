@@ -1143,12 +1143,25 @@ void o11y_event(
 /** Wide-event accumulator (thread-safe; all methods are NULL-safe no-ops). */
 o11y_record_t *o11y_record_create(void);
 void o11y_record_destroy(o11y_record_t *rec);
+/**
+ * Records attr on rec, deep-copying its key and value synchronously at call
+ * time so the caller may free or reuse input buffers immediately after return.
+ */
 void o11y_record_set(o11y_record_t *rec, o11y_log_attr_t attr);
+/**
+ * Records attrs on rec in order, deep-copying keys and values synchronously at
+ * call time so the caller may free or reuse input buffers immediately after return.
+ */
 void o11y_record_set_attrs(o11y_record_t *rec, const o11y_log_attr_t *attrs, size_t attrs_len);
 void o11y_record_add(o11y_record_t *rec, const char *key, int64_t delta);
 /** Records the larger of the existing and new double value for key; ignores NaN. */
 void o11y_record_max(o11y_record_t *rec, const char *key, double value);
 void o11y_record_set_error(o11y_record_t *rec, const char *error_type);
+/**
+ * Emits a wide event containing rec's accumulated attributes merged with
+ * extra_attrs. Any key in extra_attrs replaces the matching accumulated key on
+ * the emitted event without mutating rec, matching Go's Record.EmitEvent.
+ */
 void o11y_record_emit_event(
     o11y_record_t *rec,
     const o11y_ctx_t *ctx,
