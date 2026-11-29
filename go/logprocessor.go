@@ -2,8 +2,10 @@ package o11y
 
 import (
 	"context"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 
 	"github.com/jamesainslie/libo11y/go/spec"
@@ -38,15 +40,18 @@ type redactingLogProcessor struct {
 // Logger.Enabled result.
 func (redactingLogProcessor) Enabled(context.Context, sdklog.EnabledParameters) bool { return true }
 
-// OnEmit drops or tokenizes classified attributes in place. A first pass
-// decides without recording whether anything is classified, so a record with
-// nothing to change is left untouched; it allocates only when it walks map
-// or slice values (their member copies and nested effective keys).
+// OnEmit fills any missing spec-required record fields (ObservedTimestamp,
+// Timestamp, Severity, and SeverityText) and drops or tokenizes classified
+// attributes in place. A first pass decides without recording whether
+// anything is classified, so a record with nothing classified leaves its
+// attributes untouched; it allocates only when it walks map or slice values
+// (their member copies and nested effective keys).
 //
 // Rewriting the attributes resets the record's dropped-attribute count, which
 // sdk/log offers no way to preserve; it changes only when a classified
 // attribute is present.
 func (p redactingLogProcessor) OnEmit(ctx context.Context, r *sdklog.Record) error {
+	fillRequiredFields(r)
 	if pipelineClassified(ctx) {
 		return nil
 	}
@@ -67,6 +72,24 @@ func (p redactingLogProcessor) OnEmit(ctx context.Context, r *sdklog.Record) err
 	})
 	r.SetAttributes(kept...)
 	return nil
+}
+
+// fillRequiredFields supplies defaults for required log record fields
+// (docs/SPEC.md section 4) when a caller emits directly through
+// SDK.LoggerProvider() without setting them.
+func fillRequiredFields(r *sdklog.Record) {
+	if r.ObservedTimestamp().IsZero() {
+		r.SetObservedTimestamp(time.Now())
+	}
+	if r.Timestamp().IsZero() {
+		r.SetTimestamp(r.ObservedTimestamp())
+	}
+	if r.Severity() == log.SeverityUndefined {
+		r.SetSeverity(log.SeverityInfo)
+	}
+	if r.SeverityText() == "" {
+		r.SetSeverityText(r.Severity().String())
+	}
 }
 
 // nestedKey returns the effective dotted key of key under prefix, the

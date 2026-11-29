@@ -76,10 +76,16 @@ def read_build_info(path: str | Path) -> BuildInfo:
     rev = data.get("vcs.ref.head.revision", "")
     bt = data.get("o11y.build.time", "")
     mod = data.get("o11y.build.modified", False)
+    if rev is not None and not isinstance(rev, str):
+        raise ValueError("vcs.ref.head.revision must be a string")
+    if bt is not None and not isinstance(bt, str):
+        raise ValueError("o11y.build.time must be a string")
+    if not isinstance(mod, bool):
+        raise ValueError("o11y.build.modified must be a boolean")
     return BuildInfo(
-        revision=str(rev) if rev is not None else "",
-        build_time=str(bt) if bt is not None else "",
-        modified=bool(mod),
+        revision=rev if rev is not None else "",
+        build_time=bt if bt is not None else "",
+        modified=mod,
     )
 
 

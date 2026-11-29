@@ -74,6 +74,7 @@ class AttachedRecord implements WideRecord {
 
   max(key: string, value: number): void {
     try {
+      if (Number.isNaN(value)) return;
       const current = this.attrs[key];
       if (typeof current === "number" && current >= value) return;
       this.attrs[key] = value;

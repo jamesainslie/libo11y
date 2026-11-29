@@ -243,20 +243,24 @@ async def test_connect_async_and_sync_interceptors_with_canonical_line() -> None
         # 1. End-to-end async client -> server call with propagation + canonical line
         headers = Headers({"content-type": "application/json"})
         cli_ctx = RequestContext(method=method_info, http_method="POST", request_headers=headers)
-        cli_tok = await cli_ic.on_start(cli_ctx)
-        assert "traceparent" in cli_ctx.request_headers
 
-        srv_ctx = RequestContext(
-            method=method_info,
-            http_method="POST",
-            request_headers=Headers(dict(cli_ctx.request_headers.items())),
-        )
-        srv_tok = await srv_ic.on_start(srv_ctx)
-        cur = libo11y.current_record()
-        assert cur is not None
-        cur.set("greet.target", "world")
-        await srv_ic.on_end(srv_tok, srv_ctx, None)
-        await cli_ic.on_end(cli_tok, cli_ctx, None)
+        async def _async_call(
+            req: StringValue, ctx: RequestContext[StringValue, StringValue]
+        ) -> StringValue:
+            assert "traceparent" in ctx.request_headers
+            srv_ctx = RequestContext(
+                method=method_info,
+                http_method="POST",
+                request_headers=Headers(dict(ctx.request_headers.items())),
+            )
+            srv_tok = await srv_ic.on_start(srv_ctx)
+            cur = libo11y.current_record()
+            assert cur is not None
+            cur.set("greet.target", "world")
+            await srv_ic.on_end(srv_tok, srv_ctx, None)
+            return req
+
+        await cli_ic.intercept_unary(_async_call, StringValue(value="hi"), cli_ctx)
 
         # 2. ConnectError(NOT_FOUND) -> 404, outcome=success, server span not ERROR
         nf_ctx = RequestContext(
@@ -290,15 +294,20 @@ async def test_connect_async_and_sync_interceptors_with_canonical_line() -> None
         s_srv = o11y_connect.sync_server_interceptor(telemetry=rec.telemetry, canonical_line=True)
         s_hdrs = Headers({"content-type": "application/grpc"})
         s_cli_ctx = RequestContext(method=method_info, http_method="POST", request_headers=s_hdrs)
-        s_cli_tok = s_cli.on_start_sync(s_cli_ctx)
-        s_srv_ctx = RequestContext(
-            method=method_info,
-            http_method="POST",
-            request_headers=Headers(dict(s_cli_ctx.request_headers.items())),
-        )
-        s_srv_tok = s_srv.on_start_sync(s_srv_ctx)
-        s_srv.on_end_sync(s_srv_tok, s_srv_ctx, None)
-        s_cli.on_end_sync(s_cli_tok, s_cli_ctx, None)
+
+        def _sync_call(
+            req: StringValue, ctx: RequestContext[StringValue, StringValue]
+        ) -> StringValue:
+            s_srv_ctx = RequestContext(
+                method=method_info,
+                http_method="POST",
+                request_headers=Headers(dict(ctx.request_headers.items())),
+            )
+            s_srv_tok = s_srv.on_start_sync(s_srv_ctx)
+            s_srv.on_end_sync(s_srv_tok, s_srv_ctx, None)
+            return req
+
+        s_cli.intercept_unary_sync(_sync_call, StringValue(value="hi"), s_cli_ctx)
 
         rec.assert_conforms()
         spans = rec.spans()

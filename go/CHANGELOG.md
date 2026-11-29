@@ -47,16 +47,27 @@ adhere to [Semantic Versioning](https://semver.org/).
 - `o11ysql`: `Wrap(nil)` panics immediately with an explicit message and
   its doc comment now says so.
 - `Shutdown` no longer waits past its deadline for a part that ignores its
-  context. An injected span processor, metric reader, or exporter whose
-  own shutdown blocked held the first caller until it returned, and
-  `Shutdown` could then report success. A signal that is still running
-  when the context ends is now reported as `did not finish`, wrapping the
-  context's error, and every later call returns that result. The signals
-  stop under a deadline a little ahead of the caller's (a tenth of the
-  time left, at most 100 ms), so a signal that only runs out of time still
-  reports its own error. The result is published before the
-  `o11y.telemetry.dropped` events are written, so a slow log sink no
-  longer holds other callers.
+  context or for a blocking dropped-event log sink. An injected span
+  processor, metric reader, or exporter whose own shutdown blocked held
+  the first caller until it returned, and `Shutdown` could then report
+  success. A signal that is still running when the context ends is now
+  reported as `did not finish`, wrapping the context's error, and every
+  later call returns that result. The signals stop under a deadline a
+  little ahead of the caller's (a tenth of the time left, at most 100 ms),
+  so a signal that only runs out of time still reports its own error. The
+  result is published before the `o11y.telemetry.dropped` events are
+  written, and the initiating caller waits for those best-effort writes
+  at most until its own context ends.
+- Records emitted directly through `SDK.LoggerProvider()` now receive
+  default `ObservedTimestamp`, `Timestamp`, `Severity` (`INFO`), and
+  `SeverityText` values when unset, matching `docs/SPEC.md` section 4.
+- PII hashing now canonicalizes `time.Duration` as nanoseconds and
+  `time.Time` as Unix nanoseconds on the slog path, so slog groups and
+  maps containing durations or timestamps hash identically to the
+  `otelslog` bridge.
+- Opening a top-level slog group with `WithGroup("trace_id")` or
+  `WithGroup("span_id")` no longer emits a second top-level correlation
+  key.
 - The `o11y.telemetry.dropped` event is written on a context that cannot
   end. It was written on the shutdown context, which has usually ended
   when a signal misses the deadline, so a log sink that refuses a record
@@ -96,6 +107,13 @@ adhere to [Semantic Versioning](https://semver.org/).
   `"1s"`), matching direct `time.Duration` fields and the text surface.
 - Updated `PIIAllow` godoc and stale `go/README.md` entries for
   `WithLogExporter`, `WithErrorHandler`, and `o11y.rum.element.text`.
+- `o11yhttp`: when a route matches, the default span name formatter now
+  combines the normalized request method (or `HTTP` for unknown methods)
+  with `http.route`, so `HEAD` requests on a `GET` route and host-qualified
+  ServeMux patterns do not carry the registered method or host in the
+  span name.
+- `o11ysql`: SQLite collection inference now skips `INDEXED BY <index>`
+  and `NOT INDEXED` hints before checking for a table-list comma.
 
 ## [0.4.0] - 2026-11-27
 

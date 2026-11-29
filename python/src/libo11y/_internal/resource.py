@@ -212,7 +212,7 @@ def build_resource(
 
         try:
             bi = read_build_info(opts.build_info)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             raise InvalidOption("build_info", f"cannot read {opts.build_info}: {exc}") from exc
         if bi.revision:
             attrs[ATTR_VCS_REF_HEAD_REVISION] = bi.revision
@@ -236,7 +236,7 @@ def build_resource(
         if option is not None and (value := option.strip()):
             attrs[key] = value
 
-    if not _text(attrs, "service.version") and (
+    if not _text(attrs, "service.version").strip() and (
         dist_version := _detect_distribution_version(opts.distribution)
     ):
         attrs["service.version"] = dist_version
@@ -248,7 +248,7 @@ def build_resource(
     if not _text(attrs, "service.name").strip():
         attrs["service.name"] = f"{_UNKNOWN_SERVICE}:python"
 
-    version_fallback = not _text(attrs, "service.version")
+    version_fallback = not _text(attrs, "service.version").strip()
     if version_fallback:
         attrs["service.version"] = SERVICE_VERSION_FALLBACK
 

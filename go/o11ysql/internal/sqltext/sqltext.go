@@ -268,10 +268,11 @@ func Summarize(sanitized string, dialect Dialect) (operation, collection string)
 }
 
 // checkTableFollower inspects the tokens after the table name at toks[j]
-// for a table-list comma (directly or after an optional alias and column
-// alias list) or a table-function call. It returns the index past any
-// skipped alias tokens (so Summarize stays linear) and whether the table
-// belongs to a multi-table list or table function.
+// for a table-list comma (directly or after an optional alias, column alias
+// list, and, under SQLite, INDEXED BY or NOT INDEXED hint) or a
+// table-function call. It returns the index past any skipped tokens (so
+// Summarize stays linear) and whether the table belongs to a multi-table
+// list or table function.
 func checkTableFollower(keyword string, toks []string, j int, sqlite bool) (int, bool) {
 	nextIdx := j + 1
 	if nextIdx >= len(toks) {
@@ -285,6 +286,11 @@ func checkTableFollower(keyword string, toks []string, j int, sqlite bool) (int,
 	}
 	if keyword != "FROM" && keyword != "JOIN" && keyword != "UPDATE" {
 		return nextIdx, false
+	}
+	if sqlite {
+		if after := skipSQLiteIndexHint(toks, nextIdx); after != nextIdx {
+			return after, after < len(toks) && toks[after] == ","
+		}
 	}
 	switch {
 	case strings.EqualFold(toks[nextIdx], "AS"):
@@ -307,7 +313,24 @@ func checkTableFollower(keyword string, toks []string, j int, sqlite bool) (int,
 			nextIdx = closeIdx + 1
 		}
 	}
+	if sqlite {
+		nextIdx = skipSQLiteIndexHint(toks, nextIdx)
+	}
 	return nextIdx, nextIdx < len(toks) && toks[nextIdx] == ","
+}
+
+// skipSQLiteIndexHint advances past a SQLite INDEXED BY <name> or
+// NOT INDEXED clause at toks[i], returning i unchanged when neither is
+// present. Under DialectSQLite, Sanitize replaces double-quoted tokens
+// with ?, so a sanitized double-quoted index name arrives as ?.
+func skipSQLiteIndexHint(toks []string, i int) int {
+	if i+2 < len(toks) && strings.EqualFold(toks[i], "INDEXED") && strings.EqualFold(toks[i+1], "BY") && (isName(toks[i+2], true) || toks[i+2] == "?") {
+		return i + 3
+	}
+	if i+1 < len(toks) && strings.EqualFold(toks[i], "NOT") && strings.EqualFold(toks[i+1], "INDEXED") {
+		return i + 2
+	}
+	return i
 }
 
 // namesTable reports whether keyword, the upper-cased toks[k], is followed

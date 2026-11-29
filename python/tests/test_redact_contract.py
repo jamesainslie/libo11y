@@ -251,3 +251,33 @@ def test_copies_keep_the_value_and_stay_protected(copier: Callable[[object], obj
     account = copier(_account())
     assert isinstance(account, _Account)
     _assert_no_raw(repr(account))
+
+
+def test_quoted_postponed_annotations_still_redact_and_validate() -> None:
+    import dataclasses
+
+    from libo11y.redact import REDACTED, to_redacted_dict
+
+    @redacted
+    @dataclasses.dataclass
+    class _QuotedSecret:
+        token: "Annotated[str, 'secret']"  # noqa: UP037
+        note: "str"  # noqa: UP037
+
+    obj = _QuotedSecret(token="top-secret-token", note="ok")
+    assert to_redacted_dict(obj) == {"token": REDACTED, "note": "ok"}
+    assert "top-secret-token" not in str(obj)
+
+    with pytest.raises(TypeError, match="unknown redaction tag"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _QuotedUnknown:
+            token: "Annotated[str, 'not-a-tag']"  # noqa: UP037
+
+    with pytest.raises(TypeError, match="not defined"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _QuotedUnresolved:
+            token: "Annotated[str, UNDEFINED_TAG_NAME]"  # type: ignore[name-defined]  # noqa: F821, UP037

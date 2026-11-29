@@ -759,3 +759,158 @@ def test_json_console_line_with_non_finite_floats_is_valid_json(
     line = p.console.getvalue()
     rec = json.loads(line, parse_constant=_reject_constant)
     assert (rec["app.nan"], rec["app.inf"]) == ("nan", ["inf", {"neg": "-inf"}])
+
+
+def test_nested_direct_emit_inside_log_processor_is_still_classified(
+    make_pipeline: Callable[..., _Pipeline],
+) -> None:
+    from opentelemetry.sdk._logs import LogRecordProcessor, ReadWriteLogRecord
+
+    p = make_pipeline()
+    otel_logger = p.rec.telemetry.logger_provider.get_logger("nested")
+    triggered = False
+
+    class _NestedEmitter(LogRecordProcessor):
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            nonlocal triggered
+            if not triggered and log_record.log_record.body == "outer":
+                triggered = True
+                otel_logger.emit(
+                    body="nested",
+                    attributes={
+                        "http.request.header.authorization": "Bearer leaked",
+                        "safe.key": "ok",
+                    },
+                )
+
+        def shutdown(self) -> None:
+            return None
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            return True
+
+    # Register a processor alongside the batch processor via the provider.
+    # Because add_log_record_processor runs synchronously during emit_otel_log(),
+    # any nested emit happens while emit_otel_log() is on the stack.
+    p.rec.telemetry.logger_provider.add_log_record_processor(_NestedEmitter())
+    p.logger().info("outer", extra={"app.k": 1})
+
+    nested_recs = [r.log_record for r in p.rec.otel_logs() if r.log_record.body == "nested"]
+    assert len(nested_recs) == 1
+    attrs = dict(nested_recs[0].attributes or {})
+    assert "http.request.header.authorization" not in attrs
+    assert attrs["safe.key"] == "ok"
+
+
+def test_extra_handlers_do_not_share_nested_mutable_containers(
+    make_pipeline: Callable[..., _Pipeline],
+) -> None:
+    seen_second: list[dict[str, Any]] = []
+
+    class _MutatingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            nested = record.__dict__["nested"]
+            nested["k"] = "mutated"
+            nested["items"].append("injected")
+
+    class _CapturingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen_second.append(dict(record.__dict__["nested"]))
+
+    p = make_pipeline(extra_log_handlers=(_MutatingHandler(), _CapturingHandler()))
+    p.logger().info("msg", extra={"nested": {"k": "orig", "items": ["a"]}})
+    assert seen_second == [{"k": "orig", "items": ["a"]}]
+    assert p.otlp_attrs()[0]["nested"] == {"k": "orig", "items": ("a",)}
+
+
+def test_direct_otel_log_derives_wire_ids_from_context_and_strips_forged_attrs(
+    make_pipeline: Callable[..., _Pipeline],
+) -> None:
+    from opentelemetry import trace
+
+    p = make_pipeline()
+    tracer = p.rec.telemetry.tracer_provider.get_tracer("test")
+    otel_logger = p.rec.telemetry.logger_provider.get_logger("direct")
+
+    with tracer.start_as_current_span("active-span") as active_sp:
+        active_sc = active_sp.get_span_context()
+        # Forged trace_id/span_id both on wire and in attributes must be ignored.
+        rec_active = LogRecord(
+            body="forged-active",
+            attributes={"trace_id": "forged", "span_id": "forged", "app.ok": 1},
+        )
+        rec_active.trace_id = 0xDEADBEEF
+        rec_active.span_id = 0xCAFEBABE
+        otel_logger.emit(rec_active)
+
+    # Explicit context passed to emit() must be honored over forged IDs and current context.
+    with tracer.start_as_current_span("explicit-span") as exp_sp:
+        exp_sc = exp_sp.get_span_context()
+        exp_ctx = trace.set_span_in_context(exp_sp)
+    with tracer.start_as_current_span("other-span"):
+        rec_with_ctx = LogRecord(
+            body="forged-explicit",
+            context=exp_ctx,
+            attributes={"trace_id": "forged", "app.ok": 2},
+        )
+        rec_with_ctx.trace_id = 0x1234
+        rec_with_ctx.span_id = 0x5678
+        otel_logger.emit(rec_with_ctx)
+
+    # Outside any span: wire IDs must be zeroed.
+    rec_none = LogRecord(
+        body="forged-none",
+        attributes={"trace_id": "forged"},
+    )
+    rec_none.trace_id = 0xAAAA
+    rec_none.span_id = 0xBBBB
+    otel_logger.emit(rec_none)
+
+    by_body = {r.log_record.body: r.log_record for r in p.rec.otel_logs()}
+
+    r_active = by_body["forged-active"]
+    assert r_active.trace_id == active_sc.trace_id
+    assert r_active.span_id == active_sc.span_id
+    assert "trace_id" not in (r_active.attributes or {})
+    assert "span_id" not in (r_active.attributes or {})
+
+    r_explicit = by_body["forged-explicit"]
+    assert r_explicit.trace_id == exp_sc.trace_id
+    assert r_explicit.span_id == exp_sc.span_id
+    assert "trace_id" not in (r_explicit.attributes or {})
+
+    r_none = by_body["forged-none"]
+    assert r_none.trace_id == 0
+    assert r_none.span_id == 0
+    assert "trace_id" not in (r_none.attributes or {})
+
+
+def test_direct_otel_log_policy_preserves_bounded_attributes_and_drop_count() -> None:
+    from opentelemetry.attributes import BoundedAttributes
+
+    exp = InMemoryLogRecordExporter()
+    with libo11y.init(
+        env={
+            "OTEL_TRACES_EXPORTER": "none",
+            "OTEL_METRICS_EXPORTER": "none",
+            "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT": "2",
+        },
+        service_name="log-drops",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        log_exporter=exp,
+    ) as tel:
+        lg = tel.logger_provider.get_logger("direct")
+        lg.emit(body="control", attributes={"a": 1, "b": 2, "c": 3})
+        lg.emit(
+            body="redacted",
+            attributes={"a": 1, "http.request.header.authorization": "Bearer secret", "c": 3},
+        )
+        assert tel.force_flush()
+        ctrl, red = exp.get_finished_logs()
+        assert ctrl.dropped_attributes == 1
+        assert red.dropped_attributes == 1
+        assert isinstance(red.log_record.attributes, BoundedAttributes)
+        assert "http.request.header.authorization" not in red.log_record.attributes

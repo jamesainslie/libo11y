@@ -147,6 +147,8 @@ export async function setupWithDeps(
   deps: SetupDeps,
   install: boolean,
 ): Promise<WebTelemetry> {
+  const hermetic = options.hermetic === true;
+  const sdkDisabled = !hermetic && (options.env?.OTEL_SDK_DISABLED ?? "").trim().toLowerCase() === "true";
   const controller = deps.createConsentController(options.consent ?? {});
   const queue =
     options.transport?.offlineQueue === false ? undefined : await deps.openQueue(queueOptions(options));
@@ -166,7 +168,7 @@ export async function setupWithDeps(
   let telemetry: Telemetry;
   let built: Telemetry | undefined;
   try {
-    endpoints = deps.resolveEndpoints(options, options.hermetic === true);
+    endpoints = deps.resolveEndpoints(options, hermetic);
     const transport = deps.createHttpTransport(transportOptions(options, endpoints));
 
     // The send mode follows visibility. pagehide also counts as hidden until
@@ -195,6 +197,7 @@ export async function setupWithDeps(
       transport,
       ...(queue === undefined ? {} : { queue }),
       gate: controller,
+      disabled: sdkDisabled,
       mode,
       ...(t.initialBackoffMillis === undefined ? {} : { initialBackoffMillis: t.initialBackoffMillis }),
       ...(t.maxBackoffMillis === undefined ? {} : { maxBackoffMillis: t.maxBackoffMillis }),

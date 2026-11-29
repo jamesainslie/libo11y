@@ -8,6 +8,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Symbolicator.Symbolicate` now validates `Namespace` with the same
+  single-segment rule as `Version`, `UpdateID`, and gateway configuration.
+- `Symbolicator.Symbolicate` and the map cache now stop starting store
+  reads once `ctx` is canceled, and callers stop waiting on an in-flight
+  shared load when their own `ctx` ends.
+- `NewDirSymbolicator` now resolves a symlinked root directory before
+  indexing `.map` files while continuing to ignore symlinks inside the
+  directory tree.
+- Shared the per-frame resolve and caller-name pass between the gateway
+  and `Symbolicator`, removed a dead `sourcemap.Parse` reference, and
+  updated `README.md` for `v0.3.0` and the exported `Symbolicator` API.
+
 ## [0.3.0] - 2026-11-28
 
 Exported stack trace symbolication so local tools such as `libo11y-mcp`

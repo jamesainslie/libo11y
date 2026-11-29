@@ -13,12 +13,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast, overload
 from urllib.parse import parse_qsl, urlencode
 
-from opentelemetry import baggage, context, propagate, trace
+from opentelemetry import baggage, context, trace
 from opentelemetry.context import Context
 from opentelemetry.trace import INVALID_SPAN, Link, Span, SpanContext, SpanKind
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from opentelemetry.util.types import Attributes
 
+from libo11y._internal.propagators import get_global_propagator
 from libo11y.errors import InvalidCarrier
 
 if TYPE_CHECKING:
@@ -267,7 +268,7 @@ def capture(
     sc = trace.get_current_span(active).get_span_context()
     if not sc.is_valid:
         return Carrier()
-    prop = telemetry.propagator if telemetry is not None else propagate.get_global_textmap()
+    prop = telemetry.propagator if telemetry is not None else get_global_propagator()
     out: dict[str, Any] = {}
     prop.inject(out, context=active)
     bag = out.get(_CARRIER_BAGGAGE, "")
@@ -277,6 +278,8 @@ def capture(
 def restore_baggage(carrier: Carrier, ctx: Context | None = None) -> Context:
     """Return ctx with carrier's valid baggage members merged in."""
     base = context.get_current() if ctx is None else ctx
+    if carrier.is_zero():
+        return base
     return _restore_baggage(base, carrier.baggage)
 
 
@@ -298,7 +301,7 @@ def start_linked(
     of the context manager block.
     """
     base = context.get_current() if ctx is None else ctx
-    merged = _restore_baggage(base, carrier.baggage)
+    merged = base if carrier.is_zero() else _restore_baggage(base, carrier.baggage)
     root_ctx = trace.set_span_in_context(INVALID_SPAN, merged)
 
     all_links: list[Link] = []

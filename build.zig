@@ -36,6 +36,13 @@ pub fn build(b: *std.Build) !void {
         "sqlite",
         "Enable the o11ysqlite module (fetches zig-sqlite)",
     ) orelse false;
+    // Forwarded to the package: `zig build test -Dtest-filter=<text>` works
+    // from the repository root as it does in zig/.
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only the tests whose name contains this text",
+    ) orelse &.{};
     const libo11y = b.dependency("libo11y", .{
         .target = b.standardTargetOptions(.{}),
         .optimize = b.standardOptimizeOption(.{}),
@@ -43,6 +50,7 @@ pub fn build(b: *std.Build) !void {
         .httpz = httpz_enabled,
         .pg = pg_enabled,
         .sqlite = sqlite_enabled,
+        .@"test-filter" = test_filters,
     });
 
     var modules = libo11y.builder.modules.iterator();

@@ -11,8 +11,8 @@
 //!   (initial 5s, multiplier 1.5, +-50% jitter, max 30s, max elapsed 60s),
 //!   honouring any server-supplied throttle delay.
 //! - RESOURCE_EXHAUSTED (8) is retried only when the server provides a
-//!   throttle delay (`RetryInfo`, `grpc-retry-pushback-ms` >= 0 or
-//!   `retry-after`).
+//!   throttle delay as `google.rpc.RetryInfo`. As in Go, that is the only
+//!   throttle read: `grpc-retry-pushback-ms` and `retry-after` are not.
 //! - All other gRPC status codes fail immediately with `error.Rejected`.
 //! - Each attempt is raced against the deadline via `io.concurrent` and
 //!   canceled on timeout or `close`, matching `transport.zig`.
@@ -795,7 +795,6 @@ pub const Transport = struct {
     }
 
     fn interpretResponse(t: *Transport, resp: *const h2.Response) Outcome {
-        const now_seconds = Io.Clock.real.now(t.io).toSeconds();
 
         // Determine gRPC status code.
         const grpc_status: StatusCode = blk: {
@@ -856,33 +855,14 @@ pub const Transport = struct {
             });
         }
 
-        var pushback_forbids_retry = false;
+        // The one throttle Go's otlptracegrpc reads is RetryInfo in the
+        // status details.
         var throttle: ?Io.Duration = null;
-
         if (resp.trailer("grpc-status-details-bin")) |details_b64| {
             if (parseRetryInfo(t.gpa, details_b64)) |d| throttle = d;
         }
-        if (resp.trailer("grpc-retry-pushback-ms")) |pb| {
-            const trimmed = std.mem.trim(u8, pb, " \t");
-            if (std.fmt.parseInt(i64, trimmed, 10)) |ms| {
-                if (ms < 0) {
-                    pushback_forbids_retry = true;
-                } else {
-                    const pb_dur = clamp(.fromMilliseconds(ms));
-                    throttle = if (throttle) |cur|
-                        .fromNanoseconds(@max(cur.nanoseconds, pb_dur.nanoseconds))
-                    else
-                        pb_dur;
-                }
-            } else |_| {}
-        }
-        if (throttle == null) {
-            if (resp.trailer("retry-after") orelse resp.header("retry-after")) |ra| {
-                throttle = http.parseRetryAfter(ra, now_seconds);
-            }
-        }
 
-        const retryable = !pushback_forbids_retry and grpc_status.isRetryable(throttle != null);
+        const retryable = grpc_status.isRetryable(throttle != null);
         return .{ .status = .{
             .retryable = retryable,
             .throttle = clamp(throttle orelse .zero),

@@ -74,13 +74,15 @@ instrumentTanStackRouter(router, telemetry.rum);
 
 A soft view starts under RUM's default name, the path with ID-like
 segments as `$id`, and takes its route template when the navigation
-resolved. A breadcrumb recorded at the view's start keeps the default
-name.
+resolved. RUM renames the view's breadcrumb once the route template is
+known.
 
 Nothing is recorded while consent is not granted. When consent is granted
-after the router rendered, the view RUM starts then keeps its default name
-and its view span ends at its 10 second cap. The next navigation is named
-and timed as usual.
+after the router rendered and the browser is still on that path, RUM
+applies the router's saved route name and render time to the view it
+starts then. If the path changed before consent was granted, that view
+keeps its default name and ends at its 10 second cap, and the next
+navigation is named and timed as usual.
 
 ## View names
 
