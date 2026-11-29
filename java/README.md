@@ -332,13 +332,16 @@ such as one from an application registry.
   `PII_HASH_KEY`, `INVALID_APP_REGISTRY`, `CANARY_REJECTED`,
   `UNSUPPORTED_PROTOCOL`, `EXPORTER`, `INVALID_OPTION` or `INVALID_CARRIER`. A
   failed `setup` or `init` stops everything it built, and the exporters,
-  readers and processors the options injected, so no thread is left running.
+  readers and processors the options injected, concurrently on daemon threads up
+  to the shutdown timeout (any part blocking past the deadline remains on its
+  daemon thread).
 - `Telemetry.shutdown(Duration)` shuts traces, metrics and logs down on their
   own threads under one deadline and returns a `ShutdownReport` with one error
   per signal. The report includes every export that failed while the shutdown
   ran, the final batch among them. The deadline defaults to
   `O11yOptions.Builder.shutdownTimeout`, 5 seconds. The first call does the
-  work, and later or concurrent calls get the same report.
+  work, and later or concurrent calls get the same report, except that a caller
+  still waiting when its own deadline expires receives timeouts.
 - Shutdown releases the global and publishes its report first. Then, for each
   failed signal, it emits `o11y.telemetry.dropped` to the console and extra
   sinks, never to the OTLP log leg, and waits for those writes until the

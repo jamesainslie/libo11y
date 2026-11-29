@@ -72,6 +72,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -240,7 +241,7 @@ public final class Redact {
         /** Returns the masked text: empty for a null value. */
         @Override
         public String toString() {
-            return value == null ? "" : String.valueOf(new Walk().protect(value, Level.MASK, 0));
+            return value == null ? "" : String.valueOf(new Walk(null, false, null).protect(value, Level.MASK, 0, null));
         }
     }
 
@@ -315,7 +316,7 @@ public final class Redact {
      * @return the protected form, or {@code null} for a {@code null} value
      */
     public static @Nullable Object scrub(@Nullable Object value) {
-        return new Walk(null).protect(value, Level.PASSTHROUGH, 0);
+        return new Walk(null, false, null).protect(value, Level.PASSTHROUGH, 0, null);
     }
 
     /** Shared node budget for bounded capture-time scrubbing on the structured logging path. */
@@ -349,7 +350,24 @@ public final class Redact {
      * before {@code SensitivityPolicy.classifyLogMap} runs.
      */
     static @Nullable Object scrubBounded(@Nullable Object value, Budget budget) {
-        return new Walk(budget).protect(value, Level.PASSTHROUGH, 0);
+        return new Walk(budget, false, null).protect(value, Level.PASSTHROUGH, 0, null);
+    }
+
+    /**
+     * Scrubs {@code value} under {@code budget} for a top-level structured log attribute named
+     * {@code rootKey}. When {@code isHashedPiiKey} matches the current dotted key, composite
+     * traversal preserves canonical {@code "truncated"} tail markers past the node and depth limits
+     * so downstream {@link PiiTokenizer#token(byte[], Object)} produces the exact same token as
+     * direct tokenization.
+     */
+    static @Nullable Object scrubBounded(
+            @Nullable Object value,
+            Budget budget,
+            @Nullable String rootKey,
+            @Nullable Predicate<String> isHashedPiiKey) {
+        boolean preserveTail = rootKey != null && isHashedPiiKey != null && isHashedPiiKey.test(rootKey);
+        return new Walk(budget, preserveTail, preserveTail ? null : isHashedPiiKey)
+                .protect(value, Level.PASSTHROUGH, 0, rootKey);
     }
 
     /** Protection levels, ordered so the stricter level compares greater and wins through nesting. */
@@ -376,15 +394,24 @@ public final class Redact {
     }
 
     private static final class Walk {
-        private final Set<Object> active = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Set<Object> active;
         private final @Nullable Budget budget;
+        private final boolean preservePiiTail;
+        private final @Nullable Predicate<String> isHashedPiiKey;
 
-        Walk() {
-            this(null);
+        Walk(@Nullable Budget budget, boolean preservePiiTail, @Nullable Predicate<String> isHashedPiiKey) {
+            this(Collections.newSetFromMap(new IdentityHashMap<>()), budget, preservePiiTail, isHashedPiiKey);
         }
 
-        Walk(@Nullable Budget budget) {
+        private Walk(
+                Set<Object> active,
+                @Nullable Budget budget,
+                boolean preservePiiTail,
+                @Nullable Predicate<String> isHashedPiiKey) {
+            this.active = active;
             this.budget = budget;
+            this.preservePiiTail = preservePiiTail;
+            this.isHashedPiiKey = isHashedPiiKey;
         }
 
         private boolean spend() {
@@ -396,15 +423,24 @@ public final class Redact {
         }
 
         @Nullable
-        Object protect(@Nullable Object value, Level floor, int depth) {
-            if (!spend() || floor.compareTo(Level.REDACT) >= 0 || depth > MAX_DEPTH) {
+        Object protect(@Nullable Object value, Level floor, int depth, @Nullable String dottedKey) {
+            if (floor.compareTo(Level.REDACT) >= 0) {
+                spend();
+                return REDACTED;
+            }
+            if (preservePiiTail) {
+                // Match PiiTokenizer.buildNode: depth before budget, rendering "truncated" on overflow.
+                if (depth > PiiTokenizer.MAX_COMPOSITE_DEPTH || !spend()) {
+                    return PiiTokenizer.CANONICAL_TRUNCATED;
+                }
+            } else if (!spend() || depth > MAX_DEPTH) {
                 return REDACTED;
             }
             if (value == null) {
                 return null;
             }
             try {
-                return protectNonNull(value, floor, depth);
+                return protectNonNull(value, floor, depth, dottedKey);
             } catch (RuntimeException | LinkageError e) {
                 // A user method (toString, an accessor, an iterator) threw, or reflective
                 // inspection hit an absent optional class (NoClassDefFoundError from
@@ -414,7 +450,19 @@ public final class Redact {
             }
         }
 
-        private @Nullable Object protectNonNull(Object value, Level floor, int depth) {
+        private @Nullable Object protectChild(
+                @Nullable Object value, Level floor, int depth, @Nullable String childDottedKey) {
+            if (!preservePiiTail
+                    && childDottedKey != null
+                    && isHashedPiiKey != null
+                    && isHashedPiiKey.test(childDottedKey)) {
+                return new Walk(active, new Budget(PiiTokenizer.MAX_COMPOSITE_NODES), true, null)
+                        .protect(value, floor, 0, childDottedKey);
+            }
+            return protect(value, floor, depth, childDottedKey);
+        }
+
+        private @Nullable Object protectNonNull(Object value, Level floor, int depth, @Nullable String dottedKey) {
             if (value instanceof Secret<?>) {
                 return REDACTED;
             }
@@ -422,7 +470,7 @@ public final class Redact {
                 Object inner = m.expose();
                 // Strictest wins: the mask is a floor, so a Secret or a redacted field inside stays so.
                 // Recurse through protect so nested wrappers still consume depth and node budget.
-                return inner == null ? "" : protect(inner, floor.max(Level.MASK), depth + 1);
+                return inner == null ? "" : protect(inner, floor.max(Level.MASK), depth + 1, dottedKey);
             }
             if (isScalar(value)) {
                 return floor == Level.MASK ? maskValue(value) : value;
@@ -453,22 +501,26 @@ public final class Redact {
                 return value;
             }
             if (!active.add(value)) {
-                return REDACTED; // a cycle
+                return preservePiiTail ? PiiTokenizer.CANONICAL_TRUNCATED : REDACTED; // a cycle
             }
             try {
                 if (value instanceof Value<?> otelValue) {
-                    return protectOtelValue(otelValue, floor, depth);
+                    return protectOtelValue(otelValue, floor, depth, dottedKey);
                 }
                 if (value instanceof Map<?, ?> map) {
-                    return protectMap(map, floor, depth);
+                    return protectMap(map, floor, depth, dottedKey);
                 }
                 if (value instanceof Iterable<?> iter) {
                     List<Object> out = new ArrayList<>();
                     for (Object el : iter) {
                         if (!hasBudget()) {
+                            if (preservePiiTail) {
+                                out.add(PiiTokenizer.CANONICAL_TRUNCATED);
+                                continue;
+                            }
                             break;
                         }
-                        out.add(protect(el, floor, depth + 1));
+                        out.add(protect(el, floor, depth + 1, dottedKey));
                     }
                     return out;
                 }
@@ -477,9 +529,13 @@ public final class Redact {
                     List<Object> out = new ArrayList<>(Math.min(n, 64));
                     for (int i = 0; i < n; i++) {
                         if (!hasBudget()) {
+                            if (preservePiiTail) {
+                                out.add(PiiTokenizer.CANONICAL_TRUNCATED);
+                                continue;
+                            }
                             break;
                         }
-                        out.add(protect(Array.get(value, i), floor, depth + 1));
+                        out.add(protect(Array.get(value, i), floor, depth + 1, dottedKey));
                     }
                     return out;
                 }
@@ -487,13 +543,13 @@ public final class Redact {
                     return protectRecord(value, cls, floor, depth);
                 }
                 if (isPlatformClass(cls)) {
-                    return protectPlatform(value, floor, depth);
+                    return protectPlatform(value, floor, depth, dottedKey);
                 }
                 if (hasOpaquePlatformSuperclass(cls)) {
                     // Inherited JDK state cannot be walked safely across module boundaries; fail closed.
                     return REDACTED;
                 }
-                if (mayCarryProtection(cls)) {
+                if (mayCarryProtection(cls) || !isClean(value)) {
                     return protectFields(value, cls, floor, depth);
                 }
             } finally {
@@ -504,7 +560,7 @@ public final class Redact {
         }
 
         @SuppressWarnings("unchecked")
-        private @Nullable Object protectOtelValue(Value<?> v, Level floor, int depth) {
+        private @Nullable Object protectOtelValue(Value<?> v, Level floor, int depth, @Nullable String dottedKey) {
             return switch (v.getType()) {
                 case EMPTY -> null;
                 case STRING -> {
@@ -535,7 +591,7 @@ public final class Redact {
                         if (!hasBudget()) {
                             break;
                         }
-                        out.add(protect(b, floor, depth + 1));
+                        out.add(protect(b, floor, depth + 1, dottedKey));
                     }
                     yield out;
                 }
@@ -544,15 +600,38 @@ public final class Redact {
                     List<@Nullable Object> out = new ArrayList<>(Math.min(elements.size(), 64));
                     for (Value<?> el : elements) {
                         if (!hasBudget()) {
+                            if (preservePiiTail) {
+                                out.add(PiiTokenizer.CANONICAL_TRUNCATED);
+                                continue;
+                            }
                             break;
                         }
-                        out.add(protect(el, floor, depth + 1));
+                        out.add(protect(el, floor, depth + 1, dottedKey));
                     }
                     yield out;
                 }
                 case KEY_VALUE_LIST -> {
                     List<KeyValue> members = (List<KeyValue>) v.getValue();
                     if (floor != Level.MASK) {
+                        if (preservePiiTail) {
+                            Map<String, Value<?>> collapsed = new LinkedHashMap<>();
+                            for (KeyValue kv : members) {
+                                if (kv != null && kv.getKey() != null) {
+                                    collapsed.put(kv.getKey(), kv.getValue());
+                                }
+                            }
+                            List<Map.Entry<String, Value<?>>> sorted = new ArrayList<>(collapsed.entrySet());
+                            sorted.sort((a, b) -> compareUtf8(a.getKey(), b.getKey()));
+                            Map<String, @Nullable Object> out = new LinkedHashMap<>(sorted.size());
+                            for (Map.Entry<String, Value<?>> e : sorted) {
+                                out.put(
+                                        e.getKey(),
+                                        hasBudget()
+                                                ? protect(e.getValue(), floor, depth + 1, null)
+                                                : PiiTokenizer.CANONICAL_TRUNCATED);
+                            }
+                            yield out;
+                        }
                         Map<String, @Nullable Object> out = new LinkedHashMap<>(Math.min(members.size(), 64));
                         for (KeyValue kv : members) {
                             if (!hasBudget()) {
@@ -561,7 +640,8 @@ public final class Redact {
                             if (kv == null || kv.getKey() == null) {
                                 continue;
                             }
-                            out.put(kv.getKey(), protect(kv.getValue(), floor, depth + 1));
+                            String childKey = dottedKey == null ? kv.getKey() : dottedKey + "." + kv.getKey();
+                            out.put(kv.getKey(), protectChild(kv.getValue(), floor, depth + 1, childKey));
                         }
                         yield out;
                     }
@@ -585,7 +665,7 @@ public final class Redact {
                         KeyedValue e = entries.get(i);
                         Map<String, Object> entry = new LinkedHashMap<>();
                         entry.put("key", mask(e.text()));
-                        entry.put("value", protect(e.value(), floor, depth + 1));
+                        entry.put("value", protect(e.value(), floor, depth + 1, null));
                         out.put(Integer.toString(i), entry);
                     }
                     yield out;
@@ -601,17 +681,51 @@ public final class Redact {
          * Under a mask, as in Go's redact.Struct, entries are keyed by sorted position and each
          * holds the masked key and the protected value, so masked keys cannot collide.
          */
-        private Map<String, Object> protectMap(Map<?, ?> map, Level floor, int depth) {
+        private Map<String, Object> protectMap(Map<?, ?> map, Level floor, int depth, @Nullable String dottedKey) {
             if (floor != Level.MASK) {
+                if (preservePiiTail) {
+                    Map<String, List<@Nullable Object>> rawByText = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> e : map.entrySet()) {
+                        Object key = e.getKey();
+                        boolean redacted = key != null && !isPureScalar(key) && !isClean(key);
+                        String text = redacted ? REDACTED : String.valueOf(key);
+                        rawByText.computeIfAbsent(text, k -> new ArrayList<>(1)).add(e.getValue());
+                    }
+                    List<Map.Entry<String, List<@Nullable Object>>> sorted = new ArrayList<>(rawByText.entrySet());
+                    sorted.sort((a, b) -> compareUtf8(a.getKey(), b.getKey()));
+                    Map<String, Object> out = new LinkedHashMap<>(sorted.size());
+                    for (Map.Entry<String, List<@Nullable Object>> e : sorted) {
+                        List<@Nullable Object> rawVals = e.getValue();
+                        if (rawVals.size() == 1) {
+                            out.put(
+                                    e.getKey(),
+                                    hasBudget()
+                                            ? protect(rawVals.get(0), floor, depth + 1, null)
+                                            : PiiTokenizer.CANONICAL_TRUNCATED);
+                        } else {
+                            List<@Nullable Object> vals = new ArrayList<>(rawVals.size());
+                            for (Object rv : rawVals) {
+                                vals.add(
+                                        hasBudget()
+                                                ? protect(rv, floor, depth + 1, null)
+                                                : PiiTokenizer.CANONICAL_TRUNCATED);
+                            }
+                            out.put(e.getKey(), vals);
+                        }
+                    }
+                    return out;
+                }
                 Map<String, List<@Nullable Object>> byText = new LinkedHashMap<>();
                 for (Map.Entry<?, ?> e : map.entrySet()) {
                     if (!hasBudget()) {
                         break;
                     }
                     Object key = e.getKey();
-                    boolean redacted = key != null && !isScalar(key) && !isClean(key);
+                    boolean redacted = key != null && !isPureScalar(key) && !isClean(key);
                     String text = redacted ? REDACTED : String.valueOf(key);
-                    byText.computeIfAbsent(text, k -> new ArrayList<>(1)).add(protect(e.getValue(), floor, depth + 1));
+                    String childKey = dottedKey == null ? text : dottedKey + "." + text;
+                    byText.computeIfAbsent(text, k -> new ArrayList<>(1))
+                            .add(protectChild(e.getValue(), floor, depth + 1, childKey));
                 }
                 Map<String, Object> out = new LinkedHashMap<>(byText.size());
                 byText.forEach((text, values) -> out.put(text, values.size() == 1 ? values.get(0) : values));
@@ -624,7 +738,7 @@ public final class Redact {
                     break;
                 }
                 Object key = e.getKey();
-                boolean redacted = key != null && !isScalar(key) && !isClean(key);
+                boolean redacted = key != null && !isPureScalar(key) && !isClean(key);
                 String text = redacted ? REDACTED : String.valueOf(key);
                 entries.add(new KeyedValue(text, redacted, e.getValue()));
             }
@@ -637,7 +751,7 @@ public final class Redact {
                 KeyedValue e = entries.get(i);
                 Map<String, Object> entry = new LinkedHashMap<>();
                 entry.put("key", e.redacted() ? e.text() : mask(e.text()));
-                entry.put("value", protect(e.value(), floor, depth + 1));
+                entry.put("value", protect(e.value(), floor, depth + 1, null));
                 out.put(Integer.toString(i), entry);
             }
             return out;
@@ -647,20 +761,24 @@ public final class Redact {
          * Renders a JDK object that is not a scalar, a text value or a container: a holder renders
          * as what it holds, and any other JDK object fails closed.
          */
-        private @Nullable Object protectPlatform(Object value, Level floor, int depth) {
+        private @Nullable Object protectPlatform(Object value, Level floor, int depth, @Nullable String dottedKey) {
             if (value instanceof Map.Entry<?, ?> e) {
                 Map<@Nullable Object, @Nullable Object> one = new LinkedHashMap<>(2);
                 one.put(e.getKey(), e.getValue());
-                return protectMap(one, floor, depth);
+                return protectMap(one, floor, depth, dottedKey);
             }
             if (value instanceof AtomicReferenceArray<?> a) {
                 int n = a.length();
                 List<@Nullable Object> out = new ArrayList<>(Math.min(n, 64));
                 for (int i = 0; i < n; i++) {
                     if (!hasBudget()) {
+                        if (preservePiiTail) {
+                            out.add(PiiTokenizer.CANONICAL_TRUNCATED);
+                            continue;
+                        }
                         break;
                     }
-                    out.add(protect(a.get(i), floor, depth + 1));
+                    out.add(protect(a.get(i), floor, depth + 1, dottedKey));
                 }
                 return out;
             }
@@ -669,9 +787,13 @@ public final class Redact {
                 List<@Nullable Object> out = new ArrayList<>(Math.min(n, 64));
                 for (int i = 0; i < n; i++) {
                     if (!hasBudget()) {
+                        if (preservePiiTail) {
+                            out.add(PiiTokenizer.CANONICAL_TRUNCATED);
+                            continue;
+                        }
                         break;
                     }
-                    out.add(protect(a.get(i), floor, depth + 1));
+                    out.add(protect(a.get(i), floor, depth + 1, dottedKey));
                 }
                 return out;
             }
@@ -680,14 +802,18 @@ public final class Redact {
                 List<@Nullable Object> out = new ArrayList<>(Math.min(n, 64));
                 for (int i = 0; i < n; i++) {
                     if (!hasBudget()) {
+                        if (preservePiiTail) {
+                            out.add(PiiTokenizer.CANONICAL_TRUNCATED);
+                            continue;
+                        }
                         break;
                     }
-                    out.add(protect(a.get(i), floor, depth + 1));
+                    out.add(protect(a.get(i), floor, depth + 1, dottedKey));
                 }
                 return out;
             }
             Object held = heldValue(value);
-            return held == NOT_A_HOLDER ? REDACTED : protect(held, floor, depth + 1);
+            return held == NOT_A_HOLDER ? REDACTED : protect(held, floor, depth + 1, dottedKey);
         }
 
         private Map<String, Object> protectRecord(Object value, Class<?> cls, Level floor, int depth) {
@@ -704,7 +830,7 @@ public final class Redact {
 
         private Map<String, Object> protectFields(Object value, Class<?> cls, Level floor, int depth) {
             Map<String, Object> out = new LinkedHashMap<>();
-            for (Field f : instanceFields(cls)) {
+            for (Field f : allInstanceFields(cls)) {
                 Level effective = floor.max(Level.of(f.getAnnotation(O11yRedact.class)));
                 if (effective == Level.OMIT || out.containsKey(f.getName())) {
                     // A shadowed superclass field keeps the subclass field's name and is left out.
@@ -730,7 +856,7 @@ public final class Redact {
                 // threw: fail closed.
                 return REDACTED;
             }
-            return protect(v, effective, depth + 1);
+            return protect(v, effective, depth + 1, null);
         }
     }
 
@@ -754,8 +880,9 @@ public final class Redact {
      */
     private static boolean isClean(Object value) {
         int[] budget = {MAX_ERROR_NODES};
+        Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         try {
-            return isClean(value, budget, 0);
+            return isClean(value, budget, 0, visited);
         } catch (RuntimeException | LinkageError e) {
             return false;
         }
@@ -763,16 +890,17 @@ public final class Redact {
 
     /**
      * Reports whether nothing reachable from {@code value} could carry protection. An error is
-     * visited through its own fields (above the platform classes), its cause and its suppressed
-     * errors, so a cause that is not exposed through {@link Throwable#getCause()} is still
-     * checked. Maps, iterables, arrays and JDK holders are visited element by element. Scalars and
-     * JDK text values are clean, and any other JDK object is not. Any other value is clean when
-     * {@link #mayCarryProtection} says its class is. Running out of budget or depth, a field that
-     * cannot be read, and a method that throws all fail closed.
+     * visited through its own fields (above the platform classes, synthetic captures included), its
+     * cause and its suppressed errors, so a cause that is not exposed through {@link
+     * Throwable#getCause()} is still checked. Maps, iterables, arrays and JDK holders are visited
+     * element by element, and application objects are checked by the values their non-static fields
+     * actually hold at runtime. Scalars and JDK text values are clean, and any other JDK object is
+     * not. Running out of budget or depth, a field that cannot be read, and a method that throws
+     * all fail closed.
      */
     // Identity on purpose: a throwable that is its own cause would recurse.
     @SuppressWarnings("ReferenceEquality")
-    private static boolean isClean(@Nullable Object value, int[] budget, int depth) {
+    private static boolean isClean(@Nullable Object value, int[] budget, int depth, Set<Object> visited) {
         if (--budget[0] < 0 || depth > MAX_DEPTH) {
             return false;
         }
@@ -788,20 +916,23 @@ public final class Redact {
         if (value instanceof URL url) {
             return url.getUserInfo() == null;
         }
-        if (isScalar(value) || isTextValue(value)) {
+        if (isPureScalar(value) || isTextValue(value)) {
+            return true;
+        }
+        if (!visited.add(value)) {
             return true;
         }
         Class<?> cls = value.getClass();
         if (value instanceof Throwable error) {
-            if (!areApplicationFieldsClean(error, cls, budget, depth)) {
+            if (!areApplicationFieldsClean(error, cls, budget, depth, visited)) {
                 return false;
             }
             Throwable cause = error.getCause();
-            if (cause != error && !isClean(cause, budget, depth + 1)) {
+            if (cause != error && !isClean(cause, budget, depth + 1, visited)) {
                 return false;
             }
             for (Throwable s : error.getSuppressed()) {
-                if (!isClean(s, budget, depth + 1)) {
+                if (!isClean(s, budget, depth + 1, visited)) {
                     return false;
                 }
             }
@@ -810,11 +941,12 @@ public final class Redact {
         if (value instanceof Map<?, ?> map) {
             if (!isPlatformClass(cls)
                     && (hasNonContainerPlatformSuperclass(cls)
-                            || !areApplicationFieldsClean(map, cls, budget, depth))) {
+                            || !areApplicationFieldsClean(map, cls, budget, depth, visited))) {
                 return false;
             }
             for (Map.Entry<?, ?> e : map.entrySet()) {
-                if (!isClean(e.getKey(), budget, depth + 1) || !isClean(e.getValue(), budget, depth + 1)) {
+                if (!isClean(e.getKey(), budget, depth + 1, visited)
+                        || !isClean(e.getValue(), budget, depth + 1, visited)) {
                     return false;
                 }
             }
@@ -823,11 +955,11 @@ public final class Redact {
         if (value instanceof Iterable<?> iter) {
             if (!isPlatformClass(cls)
                     && (hasNonContainerPlatformSuperclass(cls)
-                            || !areApplicationFieldsClean(iter, cls, budget, depth))) {
+                            || !areApplicationFieldsClean(iter, cls, budget, depth, visited))) {
                 return false;
             }
             for (Object el : iter) {
-                if (!isClean(el, budget, depth + 1)) {
+                if (!isClean(el, budget, depth + 1, visited)) {
                     return false;
                 }
             }
@@ -835,7 +967,7 @@ public final class Redact {
         }
         if (cls.isArray() && !cls.getComponentType().isPrimitive()) {
             for (int i = 0, n = Array.getLength(value); i < n; i++) {
-                if (!isClean(Array.get(value, i), budget, depth + 1)) {
+                if (!isClean(Array.get(value, i), budget, depth + 1, visited)) {
                     return false;
                 }
             }
@@ -846,11 +978,12 @@ public final class Redact {
         }
         if (isPlatformClass(cls)) {
             if (value instanceof Map.Entry<?, ?> e) {
-                return isClean(e.getKey(), budget, depth + 1) && isClean(e.getValue(), budget, depth + 1);
+                return isClean(e.getKey(), budget, depth + 1, visited)
+                        && isClean(e.getValue(), budget, depth + 1, visited);
             }
             if (value instanceof AtomicReferenceArray<?> a) {
                 for (int i = 0, n = a.length(); i < n; i++) {
-                    if (!isClean(a.get(i), budget, depth + 1)) {
+                    if (!isClean(a.get(i), budget, depth + 1, visited)) {
                         return false;
                     }
                 }
@@ -860,20 +993,25 @@ public final class Redact {
                 return true;
             }
             Object held = heldValue(value);
-            return held != NOT_A_HOLDER && isClean(held, budget, depth + 1);
+            return held != NOT_A_HOLDER && isClean(held, budget, depth + 1, visited);
         }
-        return !mayCarryProtection(cls);
+        if (hasOpaquePlatformSuperclass(cls)) {
+            return false;
+        }
+        return areApplicationFieldsClean(value, cls, budget, depth, visited);
     }
 
     /**
-     * Checks non-platform instance fields of {@code obj}, failing closed on {@link O11yRedact}
-     * annotations, inaccessible fields, or any field value that is not clean.
+     * Checks non-platform instance fields of {@code obj} (including compiler-generated non-static
+     * synthetic fields such as {@code this$0} and captured locals {@code val$...}), failing closed
+     * on {@link O11yRedact} annotations, inaccessible fields, or any field value that is not clean.
      */
-    private static boolean areApplicationFieldsClean(Object obj, Class<?> cls, int[] budget, int depth) {
+    private static boolean areApplicationFieldsClean(
+            Object obj, Class<?> cls, int[] budget, int depth, Set<Object> visited) {
         if (isPlatformClass(cls)) {
             return true;
         }
-        for (Field f : instanceFields(cls)) {
+        for (Field f : allInstanceFields(cls)) {
             if (f.isAnnotationPresent(O11yRedact.class)) {
                 return false;
             }
@@ -884,7 +1022,7 @@ public final class Redact {
             } catch (IllegalAccessException | RuntimeException | LinkageError e) {
                 return false;
             }
-            if (!isClean(fieldValue, budget, depth + 1)) {
+            if (!isClean(fieldValue, budget, depth + 1, visited)) {
                 return false;
             }
         }
@@ -1014,7 +1152,7 @@ public final class Redact {
             AtomicIntegerArray.class,
             AtomicLongArray.class);
 
-    private static boolean isScalar(Object value) {
+    private static boolean isPureScalar(Object value) {
         Class<?> cls = value.getClass();
         if (cls == String.class
                 || cls == Boolean.class
@@ -1029,8 +1167,16 @@ public final class Redact {
                 || cls == BigDecimal.class) {
             return true;
         }
+        return value instanceof Enum<?> && isPlatformClass(cls);
+    }
+
+    private static boolean isScalar(Object value) {
+        if (isPureScalar(value)) {
+            return true;
+        }
         if (value instanceof Enum<?>) {
-            return isPlatformClass(cls) || !mayCarryProtection(cls);
+            Class<?> cls = value.getClass();
+            return !mayCarryProtection(cls) && isClean(value);
         }
         return false;
     }
@@ -1107,6 +1253,26 @@ public final class Redact {
             }
             for (Field f : c.getDeclaredFields()) {
                 if (!Modifier.isStatic(f.getModifiers()) && !f.isSynthetic()) {
+                    out.add(f);
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * All non-static fields of {@code cls} and its superclasses, subclass first, including
+     * compiler-generated synthetic fields ({@code this$0}, {@code val$...}) that capture enclosing
+     * instances or local variables.
+     */
+    private static List<Field> allInstanceFields(Class<?> cls) {
+        List<Field> out = new ArrayList<>();
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            if (isPlatformClass(c)) {
+                break; // platform classes carry no annotations; their private state is not walked
+            }
+            for (Field f : c.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers())) {
                     out.add(f);
                 }
             }

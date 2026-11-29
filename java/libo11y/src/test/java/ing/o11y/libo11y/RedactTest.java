@@ -513,8 +513,13 @@ class RedactTest {
     void anErrorHoldingALooselyTypedValueRendersRedacted() {
         HoldingException err = new HoldingException(new LooseValue(Secret.of("raw-loose-tok-6")));
         assertEquals(Redact.REDACTED, Redact.scrub(err));
+        HoldingException opaque = new HoldingException(new LooseValue(new Object()));
+        assertEquals(Redact.REDACTED, Redact.scrub(opaque), "an opaque JDK value fails closed");
         HoldingException clean = new HoldingException(new LooseValue("ok"));
-        assertEquals(Redact.REDACTED, Redact.scrub(clean), "a field of unknown content fails closed");
+        assertEquals(
+                "ing.o11y.libo11y.RedactTest$HoldingException: failed: LooseValue ok",
+                Redact.scrub(clean),
+                "clean runtime values inside a loosely typed holder render cleanly");
     }
 
     @Test
@@ -1089,6 +1094,143 @@ class RedactTest {
 
         // Throwable holding an empty custom ArrayList subclass with @O11yRedact field must fail closed.
         assertEquals(Redact.REDACTED, Redact.scrub(new ContainerHolderException("raw-list-field-secret")));
+    }
+
+    record TagBox(List<String> values) {}
+
+    @SuppressWarnings("serial")
+    static final class OneHopContainerException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        final TagBox tags;
+
+        OneHopContainerException(String token) {
+            super("tag leak " + token);
+            this.tags = new TagBox(new SecretTagList(token));
+        }
+    }
+
+    static final class CleanThirdPartyMap<K, V> extends AbstractMap<K, V> {
+        static final class Node<K, V> {
+            final K key;
+            final V value;
+
+            Node(K key, V value) {
+                this.key = key;
+                this.value = value;
+            }
+        }
+
+        private final List<Node<K, V>> nodes;
+
+        CleanThirdPartyMap(K key, V value) {
+            this.nodes = List.of(new Node<>(key, value));
+        }
+
+        @Override
+        public java.util.Set<Entry<K, V>> entrySet() {
+            return java.util.Set.of(Map.entry(nodes.get(0).key, nodes.get(0).value));
+        }
+    }
+
+    @SuppressWarnings("serial")
+    static final class ThirdPartyMapException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        final Map<String, String> attrs;
+
+        ThirdPartyMapException(Map<String, String> attrs) {
+            super("clean third-party map");
+            this.attrs = attrs;
+        }
+    }
+
+    static final class EnclosingSecret {
+        @O11yRedact
+        final String secret;
+
+        EnclosingSecret(String secret) {
+            this.secret = secret;
+        }
+
+        RuntimeException anonymousError() {
+            return new RuntimeException("leaked: " + secret) {
+                private static final long serialVersionUID = 1L;
+            };
+        }
+
+        Object anonymousObject() {
+            return new Object() {
+                @Override
+                public String toString() {
+                    return "anon:" + secret;
+                }
+            };
+        }
+
+        final class InnerObject {
+            @Override
+            public String toString() {
+                return "inner:" + secret;
+            }
+        }
+
+        InnerObject innerObject() {
+            return new InnerObject();
+        }
+    }
+
+    static final class CleanEnclosing {
+        final String label = "safe";
+        final CleanInner child = new CleanInner();
+
+        final class CleanInner {
+            RuntimeException anonymousError() {
+                return new RuntimeException("clean: " + label) {
+                    private static final long serialVersionUID = 1L;
+                };
+            }
+        }
+    }
+
+    @Test
+    void oneHopCustomContainersThirdPartyMapsAndSyntheticCapturesAreHandledCorrectly() {
+        // Opus H1: protected custom container one hop behind a record/final class fails closed.
+        assertEquals(Redact.REDACTED, Redact.scrub(new OneHopContainerException("tok-onehop")));
+
+        // Opus L1: third-party map subclass with generic internal Node<K,V> holding clean strings stays clean.
+        ThirdPartyMapException cleanMapEx = new ThirdPartyMapException(new CleanThirdPartyMap<>("env", "prod"));
+        assertEquals(ThirdPartyMapException.class.getName() + ": clean third-party map", Redact.scrub(cleanMapEx));
+
+        // Gemini #1: anonymous Throwable, anonymous object, and non-static inner class capturing
+        // enclosing @O11yRedact or local Secret never leak cleartext.
+        String secretText = "TOP_SECRET_ENCLOSING_KEY";
+        EnclosingSecret enclosing = new EnclosingSecret(secretText);
+        assertEquals(Redact.REDACTED, Redact.scrub(enclosing.anonymousError()));
+        assertFalse(String.valueOf(Redact.scrub(enclosing.anonymousObject())).contains(secretText));
+        assertFalse(String.valueOf(Redact.scrub(enclosing.innerObject())).contains(secretText));
+
+        Secret<String> captured = Secret.of("TOP_SECRET_CAPTURED_LOCAL");
+        RuntimeException capturedErr = new RuntimeException("captured: " + captured.expose()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String getMessage() {
+                return "capturedErr:" + captured.expose();
+            }
+        };
+        Object capturedObj = new Object() {
+            @Override
+            public String toString() {
+                return "capturedObj:" + captured.expose();
+            }
+        };
+        assertEquals(Redact.REDACTED, Redact.scrub(capturedErr));
+        assertFalse(String.valueOf(Redact.scrub(capturedObj)).contains("TOP_SECRET_CAPTURED_LOCAL"));
+
+        // Clean enclosing/inner cycle with anonymous Throwable renders cleanly.
+        RuntimeException cleanAnonErr = new CleanEnclosing().child.anonymousError();
+        assertTrue(String.valueOf(Redact.scrub(cleanAnonErr)).contains("clean: safe"));
     }
 
     @SuppressWarnings("unchecked")

@@ -50,8 +50,27 @@ public record ShutdownReport(
     }
 
     /**
+     * Returns a scrubbed, never-throwing single-line summary of {@code err}: when {@code err}
+     * carries protected state or its message getter throws, returns {@code <class>: REDACTED};
+     * otherwise returns its message (or class name when the message is {@code null}).
+     */
+    static String safeSummary(Throwable err) {
+        Object scrubbed = Redact.scrub(err);
+        if (Redact.REDACTED.equals(scrubbed)) {
+            return err.getClass().getName() + ": " + Redact.REDACTED;
+        }
+        try {
+            String message = err.getMessage();
+            return message == null ? err.getClass().getName() : message;
+        } catch (RuntimeException | LinkageError ignored) {
+            return err.getClass().getName() + ": " + Redact.REDACTED;
+        }
+    }
+
+    /**
      * Returns one exception that describes every failed signal, with each error suppressed onto
-     * it, for a caller that wants to throw.
+     * it, for a caller that wants to throw. Signal error messages are scrubbed through
+     * {@link Redact#scrub(Object)} so protected exception text is not disclosed.
      *
      * @return an {@link O11yException.ErrorCode#EXPORTER} exception, or {@code null} when {@link
      *     #isOk()}
@@ -62,13 +81,13 @@ public record ShutdownReport(
         }
         StringBuilder sb = new StringBuilder("telemetry shutdown failed:");
         if (traceError != null) {
-            sb.append(" traces=").append(traceError.getMessage());
+            sb.append(" traces=").append(safeSummary(traceError));
         }
         if (metricError != null) {
-            sb.append(" metrics=").append(metricError.getMessage());
+            sb.append(" metrics=").append(safeSummary(metricError));
         }
         if (logError != null) {
-            sb.append(" logs=").append(logError.getMessage());
+            sb.append(" logs=").append(safeSummary(logError));
         }
         O11yException ex = new O11yException(O11yException.ErrorCode.EXPORTER, sb.toString());
         for (Throwable t : errors()) {

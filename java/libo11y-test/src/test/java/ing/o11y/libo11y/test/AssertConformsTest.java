@@ -655,4 +655,44 @@ class AssertConformsTest {
                 err.getMessage().contains("emitted secret-classified attributes on logs (1 redaction(s) counted)"),
                 err.getMessage());
     }
+
+    @Test
+    void attachedDeltaMetricReaderCatchesViolationsRecordedDuringTraceFlush() {
+        // PolicySpanExporter classifies buffered spans when BatchSpanProcessor flushes during
+        // assertConforms(). The recorder must collect those delta violations before metricReader
+        // forceFlush() discards uncollected deltas.
+        var spanExporter = io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter.create();
+        var deltaReader = io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader.createDelta();
+        var logExporter = io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter.create();
+        var console = new java.io.ByteArrayOutputStream();
+        List<StructuredLogger.LogEntry> entries = new java.util.concurrent.CopyOnWriteArrayList<>();
+        Telemetry telemetry = ing.o11y.libo11y.O11y.init(ing.o11y.libo11y.O11yOptions.builder()
+                .serviceName("delta-flush-service")
+                .environment(Spec.DeploymentEnvironment.TEST)
+                .env(Map.of("OTEL_BSP_SCHEDULE_DELAY", "60000"))
+                .runtimeMetrics(false)
+                .consoleOutput(console)
+                .spanExporter(spanExporter)
+                .metricReader(deltaReader)
+                .addLogRecordProcessor(io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor.create(logExporter))
+                .addExtraLogSink(entries::add)
+                .build());
+        try (O11yRecorder rec =
+                O11yRecorder.attach(spanExporter, deltaReader, logExporter, console, entries, telemetry)) {
+            telemetry
+                    .tracer("app")
+                    .spanBuilder("buffered-secret-span")
+                    .setAttribute(SECRET_KEY, "Bearer flush-time-secret")
+                    .startSpan()
+                    .end();
+            // Batch schedule delay is 60s, so the span has not exported or recorded a violation yet.
+            assertEquals(0, spanExporter.getFinishedSpanItems().size());
+            AssertionError err = conformanceFailure(rec);
+            assertEquals(1, spanExporter.getFinishedSpanItems().size());
+            assertTrue(
+                    err.getMessage()
+                            .contains("emitted secret-classified attributes on traces (1 redaction(s) counted)"),
+                    err.getMessage());
+        }
+    }
 }

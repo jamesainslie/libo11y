@@ -3,6 +3,7 @@ package ing.o11y.libo11y;
 import ing.o11y.libo11y.internal.ExportFailures;
 import ing.o11y.libo11y.internal.PolicyBridges;
 import ing.o11y.libo11y.internal.SensitivityPolicy;
+import ing.o11y.libo11y.internal.TelemetryFlushBridge;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.logs.LoggerProvider;
@@ -46,6 +47,20 @@ public final class Telemetry implements AutoCloseable {
     private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(5);
     private static final Logger INTERNAL = Logger.getLogger(Telemetry.class.getName());
 
+    static {
+        TelemetryFlushBridge.register(new TelemetryFlushBridge.Operations() {
+            @Override
+            public ShutdownReport forceFlushTracesAndLogs(Telemetry telemetry, @Nullable Duration timeout) {
+                return telemetry.forceFlushTracesAndLogs(timeout);
+            }
+
+            @Override
+            public ShutdownReport forceFlushMetrics(Telemetry telemetry, @Nullable Duration timeout) {
+                return telemetry.forceFlushMetrics(timeout);
+            }
+        });
+    }
+
     /** Everything {@link O11y} built for one handle. */
     record Parts(
             SdkTracerProvider sdkTracerProvider,
@@ -64,6 +79,7 @@ public final class Telemetry implements AutoCloseable {
             ExportFailures metricFailures,
             ExportFailures logFailures,
             Map<Spec.Signal, List<Supplier<CompletableResultCode>>> unownedParts,
+            Map<Spec.Signal, List<PolicyBridges.GuardedStop>> guardedProcessors,
             @Nullable Consumer<Telemetry> onShutdownComplete,
             @Nullable Consumer<ShutdownReport> onShutdownReport) {}
 
@@ -84,6 +100,7 @@ public final class Telemetry implements AutoCloseable {
     private final ExportFailures metricFailures;
     private final ExportFailures logFailures;
     private final Map<Spec.Signal, List<Supplier<CompletableResultCode>>> unownedParts;
+    private final Map<Spec.Signal, List<PolicyBridges.GuardedStop>> guardedProcessors;
     private final @Nullable Consumer<Telemetry> onShutdownComplete;
     private final @Nullable Consumer<ShutdownReport> onShutdownReport;
     private final AtomicReference<@Nullable Runnable> beforeShutdown = new AtomicReference<>();
@@ -111,6 +128,7 @@ public final class Telemetry implements AutoCloseable {
         this.metricFailures = parts.metricFailures();
         this.logFailures = parts.logFailures();
         this.unownedParts = parts.unownedParts();
+        this.guardedProcessors = parts.guardedProcessors();
         this.onShutdownComplete = parts.onShutdownComplete();
         this.onShutdownReport = parts.onShutdownReport();
 
@@ -313,6 +331,27 @@ public final class Telemetry implements AutoCloseable {
         return new ShutdownReport(traceErr, metricErr, logErr);
     }
 
+    /** Flushes traces and logs concurrently within {@code timeout}, leaving metric collection to the caller. */
+    ShutdownReport forceFlushTracesAndLogs(@Nullable Duration timeout) {
+        long deadlineNanos = System.nanoTime() + budget(timeout).toNanos();
+        ExportFailures.Window traces = spanFailures.open();
+        ExportFailures.Window logs = logFailures.open();
+        CompletableFuture<Throwable> t = startFlush(Spec.Signal.TRACES, sdkTracerProvider::forceFlush, traces);
+        CompletableFuture<Throwable> l = startFlush(Spec.Signal.LOGS, sdkLoggerProvider::forceFlush, logs);
+        Throwable traceErr = combine(await(Spec.Signal.TRACES, "flush", t, deadlineNanos), traces.close());
+        Throwable logErr = combine(await(Spec.Signal.LOGS, "flush", l, deadlineNanos), logs.close());
+        return new ShutdownReport(traceErr, null, logErr);
+    }
+
+    /** Flushes metrics within {@code timeout}. */
+    ShutdownReport forceFlushMetrics(@Nullable Duration timeout) {
+        long deadlineNanos = System.nanoTime() + budget(timeout).toNanos();
+        ExportFailures.Window metrics = metricFailures.open();
+        CompletableFuture<Throwable> m = startFlush(Spec.Signal.METRICS, sdkMeterProvider::forceFlush, metrics);
+        Throwable metricErr = combine(await(Spec.Signal.METRICS, "flush", m, deadlineNanos), metrics.close());
+        return new ShutdownReport(null, metricErr, null);
+    }
+
     /**
      * Starts one signal's flush on its own daemon thread. The future completes with the signal's
      * error, or {@code null}, once the flush has finished, however long that takes.
@@ -472,15 +511,25 @@ public final class Telemetry implements AutoCloseable {
                 startShutdown(Spec.Signal.LOGS, sdkLoggerProvider::shutdown, logWindow, logFailures);
 
         try {
-            Throwable traceErr =
-                    combine(await(Spec.Signal.TRACES, "shutdown", traces, deadlineNanos), traceWindow.close());
+            Throwable traceWaitErr = await(Spec.Signal.TRACES, "shutdown", traces, deadlineNanos);
+            if (!traces.isDone()) {
+                dispatchUnstartedSiblings(Spec.Signal.TRACES, null);
+            }
+            Throwable traceErr = combine(traceWaitErr, traceWindow.close());
             spanFailures.close();
-            Throwable metricErr = combine(
-                    runtimeErr,
-                    combine(await(Spec.Signal.METRICS, "shutdown", metrics, deadlineNanos), metricWindow.close()));
+
+            Throwable metricWaitErr = await(Spec.Signal.METRICS, "shutdown", metrics, deadlineNanos);
+            if (!metrics.isDone()) {
+                dispatchUnstartedSiblings(Spec.Signal.METRICS, null);
+            }
+            Throwable metricErr = combine(runtimeErr, combine(metricWaitErr, metricWindow.close()));
             metricFailures.close();
-            Throwable logErr = combine(
-                    beforeErr, combine(await(Spec.Signal.LOGS, "shutdown", logs, deadlineNanos), logWindow.close()));
+
+            Throwable logWaitErr = await(Spec.Signal.LOGS, "shutdown", logs, deadlineNanos);
+            if (!logs.isDone()) {
+                dispatchUnstartedSiblings(Spec.Signal.LOGS, null);
+            }
+            Throwable logErr = combine(beforeErr, combine(logWaitErr, logWindow.close()));
             logFailures.close();
             return new ShutdownReport(traceErr, metricErr, logErr);
         } finally {
@@ -494,9 +543,10 @@ public final class Telemetry implements AutoCloseable {
     }
 
     /**
-     * Starts one signal's shutdown on its own daemon thread: the provider, then the injected parts
-     * of that signal no provider owns. The future completes with the signal's error, or
-     * {@code null}, once every part has finished, however long that takes.
+     * Starts one signal's shutdown on its own daemon thread: the provider, then any sibling
+     * processors the SDK composite did not reach (for example after a synchronous throw), then the
+     * injected parts of that signal no provider owns. The future completes with the signal's error,
+     * or {@code null}, once every part has finished, however long that takes.
      */
     private CompletableFuture<Throwable> startShutdown(
             Spec.Signal signal,
@@ -517,6 +567,7 @@ public final class Telemetry implements AutoCloseable {
                     thrown = combine(thrown, ex);
                 }
             }
+            results.addAll(dispatchUnstartedSiblings(signal, null));
             Throwable syncErr = thrown;
             CompletableResultCode all = CompletableResultCode.ofAll(results);
             all.whenComplete(() -> {
@@ -532,6 +583,57 @@ public final class Telemetry implements AutoCloseable {
             });
         });
         return done;
+    }
+
+    /**
+     * Dispatches shutdown concurrently on daemon threads for any guarded sibling processor on
+     * {@code signal} that the SDK composite has not started yet. Each guarded processor runs at
+     * most once, so a later composite arrival or concurrent fallback is a no-op.
+     */
+    private List<CompletableResultCode> dispatchUnstartedSiblings(
+            Spec.Signal signal, @Nullable Throwable suppressOnto) {
+        List<PolicyBridges.GuardedStop> siblings = guardedProcessors.getOrDefault(signal, List.of());
+        if (siblings.isEmpty()) {
+            return List.of();
+        }
+        List<CompletableResultCode> startedResults = new ArrayList<>();
+        int idx = 0;
+        for (PolicyBridges.GuardedStop sibling : siblings) {
+            if (sibling.started().getAsBoolean()) {
+                continue;
+            }
+            int n = ++idx;
+            CompletableResultCode bridge = new CompletableResultCode();
+            startedResults.add(bridge);
+            Thread.ofPlatform()
+                    .daemon()
+                    .name("libo11y-shutdown-sibling-" + signal + "-" + n)
+                    .start(() -> {
+                        try {
+                            CompletableResultCode res = sibling.stop().get();
+                            res.whenComplete(() -> {
+                                if (res.isSuccess()) {
+                                    bridge.succeed();
+                                } else {
+                                    Throwable err = res.getFailureThrowable();
+                                    if (err != null) {
+                                        bridge.failExceptionally(err);
+                                    } else {
+                                        bridge.fail();
+                                    }
+                                }
+                            });
+                        } catch (RuntimeException ex) {
+                            if (suppressOnto != null) {
+                                synchronized (suppressOnto) {
+                                    suppressOnto.addSuppressed(ex);
+                                }
+                            }
+                            bridge.failExceptionally(ex);
+                        }
+                    });
+        }
+        return startedResults;
     }
 
     /** Waits for one signal's step, {@code what} ({@code flush} or {@code shutdown}), until the deadline. */
@@ -624,10 +726,17 @@ public final class Telemetry implements AutoCloseable {
 
     /** Writes a failed shutdown where an operator will see it, waiting until {@code deadlineNanos} at most. */
     void reportFailure(ShutdownReport report, long deadlineNanos) {
-        O11yException failure = report.toException();
-        if (failure != null) {
-            reportProblem(Objects.requireNonNullElse(failure.getMessage(), "telemetry shutdown failed"), deadlineNanos);
+        if (report.isOk()) {
+            return;
         }
+        reportProblem(
+                () -> {
+                    O11yException failure = report.toException();
+                    return failure != null
+                            ? Objects.requireNonNullElse(failure.getMessage(), "telemetry shutdown failed")
+                            : "telemetry shutdown failed";
+                },
+                deadlineNanos);
     }
 
     /**
@@ -638,17 +747,32 @@ public final class Telemetry implements AutoCloseable {
      * waits for the write until {@code deadlineNanos} at most.
      */
     void reportProblem(String message, long deadlineNanos) {
-        String line = "libo11y " + message;
-        Runnable write = logger.consoleEnabled()
-                ? () -> logger.emitLocalForced(Context.root(), Severity.ERROR, line, null, Map.of())
-                : () -> INTERNAL.log(Level.WARNING, line);
+        reportProblem(() -> message, deadlineNanos);
+    }
+
+    /**
+     * Evaluates {@code messageSupplier} and writes the diagnostic inside the deadline-bounded
+     * daemon writer so a blocking or throwing error formatter cannot stall or break {@link
+     * #close()} or the JVM shutdown hook.
+     */
+    void reportProblem(Supplier<String> messageSupplier, long deadlineNanos) {
+        Runnable write = () -> {
+            String line = "libo11y " + Objects.requireNonNullElse(messageSupplier.get(), "telemetry shutdown failed");
+            if (logger.consoleEnabled()) {
+                logger.emitLocalForced(Context.root(), Severity.ERROR, line, null, Map.of());
+            } else {
+                INTERNAL.log(Level.WARNING, line);
+            }
+        };
         writeDiagnostics(write, deadlineNanos);
     }
 
     /**
      * Stops a handle that {@link O11y#setup} is discarding because a later step failed, without
-     * flushing and without waiting: every provider and unowned injected part is told to stop, and
-     * a part that throws is suppressed onto {@code primary}. It claims the one shutdown, so a later
+     * flushing, waiting up to the shutdown timeout: every provider and unowned injected part is
+     * told to stop concurrently on daemon threads, and a part that throws is suppressed onto
+     * {@code primary}. Any guarded sibling processor not reached because an earlier processor on
+     * the same signal threw or blocked is also dispatched. It claims the one shutdown, so a later
      * {@link #shutdown} reports a clean, finished shutdown, as Go's abandon does.
      */
     void abandon(Throwable primary) {
@@ -665,31 +789,36 @@ public final class Telemetry implements AutoCloseable {
         spanFailures.close();
         metricFailures.close();
         logFailures.close();
-        List<Supplier<CompletableResultCode>> stops = new ArrayList<>();
+        record AbandonStep(Spec.@Nullable Signal signal, Supplier<CompletableResultCode> stop) {}
+        List<AbandonStep> stops = new ArrayList<>();
         if (runtimeMetrics != null) {
-            stops.add(() -> {
+            stops.add(new AbandonStep(null, () -> {
                 runtimeMetrics.close();
                 return CompletableResultCode.ofSuccess();
-            });
+            }));
         }
-        stops.add(sdkLoggerProvider::shutdown);
-        stops.add(sdkTracerProvider::shutdown);
-        stops.add(sdkMeterProvider::shutdown);
-        unownedParts.values().forEach(stops::addAll);
+        stops.add(new AbandonStep(Spec.Signal.LOGS, sdkLoggerProvider::shutdown));
+        stops.add(new AbandonStep(Spec.Signal.TRACES, sdkTracerProvider::shutdown));
+        stops.add(new AbandonStep(Spec.Signal.METRICS, sdkMeterProvider::shutdown));
+        unownedParts.forEach((sig, list) -> list.forEach(s -> stops.add(new AbandonStep(null, s))));
         long deadlineNanos = System.nanoTime() + defaultShutdownTimeout.toNanos();
         List<Thread> workers = new ArrayList<>(stops.size());
         int idx = 0;
-        for (Supplier<CompletableResultCode> stop : stops) {
+        for (AbandonStep step : stops) {
             int n = ++idx;
             workers.add(Thread.ofPlatform()
                     .daemon()
                     .name("libo11y-abandon-telemetry-" + n)
                     .start(() -> {
                         try {
-                            CompletableResultCode unused = stop.get();
+                            CompletableResultCode unused = step.stop().get();
                         } catch (RuntimeException ex) {
                             synchronized (primary) {
                                 primary.addSuppressed(ex);
+                            }
+                        } finally {
+                            if (step.signal() != null) {
+                                dispatchUnstartedSiblings(step.signal(), primary);
                             }
                         }
                     }));
@@ -706,5 +835,10 @@ public final class Telemetry implements AutoCloseable {
                 break;
             }
         }
+        // If any provider blocked past the deadline on an earlier processor, still dispatch
+        // shutdown to its unstarted sibling processors on daemon threads.
+        dispatchUnstartedSiblings(Spec.Signal.TRACES, primary);
+        dispatchUnstartedSiblings(Spec.Signal.METRICS, primary);
+        dispatchUnstartedSiblings(Spec.Signal.LOGS, primary);
     }
 }

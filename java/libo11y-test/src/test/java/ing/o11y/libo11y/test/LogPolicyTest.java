@@ -1197,6 +1197,69 @@ class LogPolicyTest {
     }
 
     @Test
+    void oversizedPiiArraysAndNestedPiiListsMatchStandalonePiiTokenizerThroughStructuredLogger() {
+        List<String> bigList = new ArrayList<>(2_100);
+        String[] bigArray = new String[2_100];
+        int[] bigInts = new int[2_100];
+        List<Value<?>> bigOtelValues = new ArrayList<>(2_100);
+        for (int i = 0; i < 2_100; i++) {
+            String s = "e" + i;
+            bigList.add(s);
+            bigArray[i] = s;
+            bigInts[i] = i;
+            bigOtelValues.add(Value.of(s));
+        }
+        Value<?> bigValueArray = Value.of(bigOtelValues);
+
+        String expectedListToken = ing.o11y.libo11y.internal.PiiTokenizer.token(VECTOR_KEY, bigList);
+        String expectedArrayToken = ing.o11y.libo11y.internal.PiiTokenizer.token(VECTOR_KEY, bigArray);
+        String expectedIntsToken = ing.o11y.libo11y.internal.PiiTokenizer.token(VECTOR_KEY, bigInts);
+        String expectedValueToken = ing.o11y.libo11y.internal.PiiTokenizer.token(VECTOR_KEY, bigValueArray);
+        assertEquals(expectedListToken, expectedArrayToken);
+        assertEquals(expectedListToken, expectedValueToken);
+
+        List<StructuredLogger.LogEntry> entries = new CopyOnWriteArrayList<>();
+        List<LogRecordData> otlp = new CopyOnWriteArrayList<>();
+        Telemetry t = ing.o11y.libo11y.O11y.init(ing.o11y.libo11y.O11yOptions.builder()
+                .hermetic()
+                .serviceName("pii-oversized-array")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleEnabled(false)
+                .runtimeMetrics(false)
+                .piiMode(PiiMode.HASH)
+                .piiHashKey(VECTOR_KEY)
+                .addAppRegistryYaml(REGISTRY, "inline.yaml")
+                .addExtraLogSink(entries::add)
+                .addLogRecordProcessor((ctx, r) -> otlp.add(r.toLogRecordData()))
+                .build());
+        try {
+            t.logger().info("big-list", Map.of("acme.customer_email", bigList));
+            t.logger().info("big-array", Map.of("acme.customer_email", bigArray));
+            t.logger().info("big-ints", Map.of("acme.customer_email", bigInts));
+            t.logger().info("big-value", Map.of("acme.customer_email", bigValueArray));
+            t.logger().info("big-nested", Map.of("acme", Map.of("customer_email", bigList)));
+
+            assertEquals(5, entries.size());
+            assertEquals(expectedListToken, entries.get(0).attributes().get("acme.customer_email"));
+            assertEquals(expectedArrayToken, entries.get(1).attributes().get("acme.customer_email"));
+            assertEquals(expectedIntsToken, entries.get(2).attributes().get("acme.customer_email"));
+            assertEquals(expectedValueToken, entries.get(3).attributes().get("acme.customer_email"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> nestedAcme =
+                    (Map<String, Object>) entries.get(4).attributes().get("acme");
+            assertEquals(expectedListToken, nestedAcme.get("customer_email"));
+
+            assertEquals(expectedListToken, otlp.get(0).getAttributes().get(EMAIL_KEY));
+            assertEquals(expectedArrayToken, otlp.get(1).getAttributes().get(EMAIL_KEY));
+            assertEquals(expectedIntsToken, otlp.get(2).getAttributes().get(EMAIL_KEY));
+            assertEquals(expectedValueToken, otlp.get(3).getAttributes().get(EMAIL_KEY));
+        } finally {
+            t.shutdown();
+        }
+    }
+
+    @Test
     void consoleJsonStringEscapingMatchesGoSlog() {
         Map<String, Object> attrs = new LinkedHashMap<>();
         attrs.put("s", "val \b\f\u2028\u2029<>&");

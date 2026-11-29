@@ -382,9 +382,9 @@ public final class PiiTokenizer {
                 }
                 try {
                     List<Value<?>> elements = (List<Value<?>>) v.getValue();
-                    List<Object> list = new ArrayList<>(elements.size());
+                    List<Object> list = new ArrayList<>(Math.min(elements.size(), 64));
                     for (Value<?> el : elements) {
-                        list.add(buildNode(el, depth + 1, walk));
+                        list.add(walk.hasRemaining() ? buildNode(el, depth + 1, walk) : CANONICAL_TRUNCATED);
                     }
                     yield list;
                 } finally {
@@ -412,7 +412,9 @@ public final class PiiTokenizer {
                     pairs.sort((a, b) -> Arrays.compareUnsigned(a.utf8Key(), b.utf8Key()));
                     List<ObjPair> out = new ArrayList<>(pairs.size());
                     for (Entry e : pairs) {
-                        out.add(new ObjPair(e.key(), buildNode(e.val(), depth + 1, walk)));
+                        out.add(new ObjPair(
+                                e.key(),
+                                walk.hasRemaining() ? buildNode(e.val(), depth + 1, walk) : CANONICAL_TRUNCATED));
                     }
                     yield out;
                 } finally {

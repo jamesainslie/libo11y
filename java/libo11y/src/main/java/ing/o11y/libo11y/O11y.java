@@ -604,6 +604,16 @@ public final class O11y {
             effectiveConfig.put("service.name", svc == null ? "" : svc);
         }
 
+        Map<Spec.Signal, List<PolicyBridges.GuardedStop>> attachedGuarded = new LinkedHashMap<>();
+        if (attachment.spanFront instanceof PolicyBridges.PolicySpanProcessor sp
+                && !sp.guardedStops().isEmpty()) {
+            attachedGuarded.put(Spec.Signal.TRACES, sp.guardedStops());
+        }
+        if (attachment.logFront instanceof PolicyBridges.PolicyLogRecordProcessor lp
+                && !lp.guardedStops().isEmpty()) {
+            attachedGuarded.put(Spec.Signal.LOGS, lp.guardedStops());
+        }
+
         Telemetry telemetry = new Telemetry(new Telemetry.Parts(
                 attachment.sdkTracerProvider,
                 attachment.sdkMeterProvider,
@@ -621,6 +631,7 @@ public final class O11y {
                 metricFailures,
                 logFailures,
                 Map.of(),
+                Map.copyOf(attachedGuarded),
                 null,
                 attachment.onShutdownReport));
 
@@ -787,10 +798,11 @@ public final class O11y {
     }
 
     /**
-     * What construction owns so far, by signal. Each part is stopped, without waiting, if a later
-     * step fails; a part handed to an owner (a processor, a reader or a provider) leaves the list.
-     * What is left when construction succeeds is an injected part no provider took, because
-     * {@code OTEL_SDK_DISABLED} switched the SDK off, and the handle stops it at shutdown.
+     * What construction owns so far, by signal. Each part is stopped concurrently on daemon
+     * threads, waiting up to the shutdown timeout, if a later step fails; a part handed to an
+     * owner (a processor, a reader or a provider) leaves the list. What is left when construction
+     * succeeds is an injected part no provider took, because {@code OTEL_SDK_DISABLED} switched
+     * the SDK off, and the handle stops it at shutdown.
      */
     private static final class Owned {
         private record Part(Spec.Signal signal, Object part, Supplier<CompletableResultCode> stop) {}
@@ -1019,6 +1031,7 @@ public final class O11y {
         SdkTracerProviderBuilder tracerBuilder =
                 SdkTracerProvider.builder().setResource(composed.resource()).setSampler(sampler);
         List<Object> tracePartsHanded = new ArrayList<>();
+        List<PolicyBridges.GuardedStop> guardedTraces = new ArrayList<>();
         if (!disabled) {
             tracerBuilder.setSpanLimits(env.spanLimits());
             SpanExporter spanExporter = options.spanExporter() != null ? options.spanExporter() : envSpanExporter;
@@ -1030,8 +1043,12 @@ public final class O11y {
                         .build();
                 owned.own(Spec.Signal.TRACES, batch, batch::shutdown);
                 owned.handOver(spanExporter);
-                // The wrapper makes a flush cover every span ended before it (see OrderedFlush).
-                tracerBuilder.addSpanProcessor(new OrderedFlush.Spans(batch));
+                // The wrapper makes a flush cover every span ended before it (see OrderedFlush),
+                // and the shutdown guard lets libo11y stop it if a sibling processor fails or blocks.
+                PolicyBridges.GuardedSpanProcessor guardedBatch =
+                        new PolicyBridges.GuardedSpanProcessor(new OrderedFlush.Spans(batch));
+                tracerBuilder.addSpanProcessor(guardedBatch);
+                guardedTraces.add(guardedBatch.guardedStop());
                 tracePartsHanded.add(batch);
             }
             // When an exporter path already counts a span's violations, the injected processors'
@@ -1041,8 +1058,10 @@ public final class O11y {
             // composite keeps each processor's own start and end requirements.
             SensitivityPolicy processorPolicy = spanExporter != null ? policy.silent() : policy;
             if (!options.spanProcessors().isEmpty()) {
-                tracerBuilder.addSpanProcessor(new PolicyBridges.PolicySpanProcessor(
-                        SpanProcessor.composite(options.spanProcessors()), processorPolicy));
+                PolicyBridges.PolicySpanProcessor policySpanProcessor =
+                        PolicyBridges.wrapSpanProcessors(options.spanProcessors(), processorPolicy);
+                tracerBuilder.addSpanProcessor(policySpanProcessor);
+                guardedTraces.addAll(policySpanProcessor.guardedStops());
                 tracePartsHanded.addAll(options.spanProcessors());
             }
         }
@@ -1127,6 +1146,7 @@ public final class O11y {
                 new ExportFailures(Spec.Signal.LOGS, env.logBatch().exportTimeout());
         SdkLoggerProviderBuilder loggerBuilder = SdkLoggerProvider.builder().setResource(composed.resource());
         List<Object> logPartsHanded = new ArrayList<>();
+        List<PolicyBridges.GuardedStop> guardedLogs = new ArrayList<>();
         java.util.function.BiFunction<Context, io.opentelemetry.api.common.Attributes, Context> classifiedMark =
                 (ctx, attrs) -> ctx;
         if (!disabled) {
@@ -1148,12 +1168,13 @@ public final class O11y {
             }
             logProcessors.addAll(options.logRecordProcessors());
             if (!logProcessors.isEmpty()) {
-                PolicyBridges.PolicyLogRecordProcessor policyProcessor = new PolicyBridges.PolicyLogRecordProcessor(
-                        policy, LogRecordProcessor.composite(logProcessors), limits);
+                PolicyBridges.PolicyLogRecordProcessor policyProcessor =
+                        PolicyBridges.wrapLogRecordProcessors(logProcessors, policy, limits);
+                guardedLogs.addAll(policyProcessor.guardedStops());
                 classifiedMark = policyProcessor.classifiedMarkWithAttrs();
                 loggerBuilder.addLogRecordProcessor(policyProcessor);
             }
-            logPartsHanded.addAll(logProcessors);
+            logPartsHanded.addAll(options.logRecordProcessors());
         }
         SdkLoggerProvider sdkLoggerProvider = loggerBuilder.build();
         owned.own(Spec.Signal.LOGS, sdkLoggerProvider, sdkLoggerProvider::shutdown);
@@ -1175,6 +1196,14 @@ public final class O11y {
         Map<String, Object> effectiveConfig =
                 effectiveConfig(options, env, composed, baseProps, traces, metrics, logs, samplerName, disabled);
 
+        Map<Spec.Signal, List<PolicyBridges.GuardedStop>> guardedProcessors = new LinkedHashMap<>();
+        if (!guardedTraces.isEmpty()) {
+            guardedProcessors.put(Spec.Signal.TRACES, List.copyOf(guardedTraces));
+        }
+        if (!guardedLogs.isEmpty()) {
+            guardedProcessors.put(Spec.Signal.LOGS, List.copyOf(guardedLogs));
+        }
+
         // The handle owns the providers and the runtime metrics from here on.
         owned.handOverAll(Arrays.asList(tracerProvider, sdkMeterProvider, sdkLoggerProvider, jvmMetrics));
         return new Telemetry(new Telemetry.Parts(
@@ -1194,6 +1223,7 @@ public final class O11y {
                 metricFailures,
                 logFailures,
                 owned.unowned(),
+                Map.copyOf(guardedProcessors),
                 onShutdownComplete,
                 null));
     }

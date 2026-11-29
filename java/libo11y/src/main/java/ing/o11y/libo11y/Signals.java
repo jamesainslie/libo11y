@@ -72,7 +72,8 @@ public final class Signals {
                     }
                     Throwable failure = callbackFailure.get();
                     if (failure != null) {
-                        telemetry.reportProblem("shutdown callback failed: " + Redact.scrub(failure), deadlineNanos);
+                        telemetry.reportProblem(
+                                () -> "shutdown callback failed: " + Redact.scrub(failure), deadlineNanos);
                         if (failure instanceof Error error) {
                             throw error;
                         }

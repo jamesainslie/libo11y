@@ -331,6 +331,7 @@ public final class SqlSanitizer {
         }
         BitSet subquery = new BitSet(); // per open parenthesis: whether it holds a subquery
         int depth = 0;
+        boolean seenJoin = false; // top-level JOIN seen, so a later USING (col, ...) can be a join column list
         String collection = "";
         for (int k = 0; k < len - 1; k++) {
             String tok = toks.get(k);
@@ -349,8 +350,11 @@ public final class SqlSanitizer {
                 continue; // inside a call or a column list
             }
             String keyword = upper(tok);
-            if (!namesTable(operation, keyword, toks, k, depth > 0)) {
+            if (!namesTable(operation, keyword, toks, k, depth > 0, seenJoin, sqlite)) {
                 continue;
+            }
+            if (keyword.equals("JOIN") && depth == 0) {
+                seenJoin = true;
             }
             int j = k + 1;
             if (keyword.equals("TABLE")) {
@@ -603,15 +607,66 @@ public final class SqlSanitizer {
      * Reports whether {@code keyword}, the upper-cased {@code toks[k]}, is followed by a table name
      * (or derived source such as {@code MERGE/DELETE ... USING (...)}).
      */
-    private static boolean namesTable(String operation, String keyword, List<String> toks, int k, boolean inSubquery) {
+    private static boolean namesTable(
+            String operation,
+            String keyword,
+            List<String> toks,
+            int k,
+            boolean inSubquery,
+            boolean seenJoin,
+            boolean sqlite) {
         String prev = k > 0 ? upper(toks.get(k - 1)) : "";
         return switch (keyword) {
             case "JOIN", "INTO", "TABLE" -> true;
             case "FROM" -> !prev.equals("DISTINCT"); // a IS DISTINCT FROM b compares values
             case "UPDATE" -> !UPDATE_CLAUSE.contains(prev);
-            case "USING" -> (operation.equals("DELETE") || operation.equals("MERGE")) && !inSubquery;
+            case "USING" -> {
+                if (!(operation.equals("DELETE") || operation.equals("MERGE")) || inSubquery) {
+                    yield false;
+                }
+                if (k + 1 < toks.size() && toks.get(k + 1).equals("(")) {
+                    // A top-level USING (...) in DELETE or MERGE can only be a JOIN ... USING (col, ...)
+                    // column list after a top-level JOIN and when the parenthesized group is a closed
+                    // flat identifier list. Any other parenthesized USING source names a table source
+                    // so summarize fails closed.
+                    yield !seenJoin || !isFlatColumnList(toks, k + 1, sqlite);
+                }
+                yield true;
+            }
             default -> false;
         };
+    }
+
+    /**
+     * Reports whether {@code toks[openIdx..]} starts with a closed, non-empty flat identifier list
+     * of the form {@code "(" name ("," name)* ")"}.
+     */
+    private static boolean isFlatColumnList(List<String> toks, int openIdx, boolean sqlite) {
+        int len = toks.size();
+        if (openIdx >= len || !toks.get(openIdx).equals("(")) {
+            return false;
+        }
+        int i = openIdx + 1;
+        while (true) {
+            if (i >= len || !isName(toks.get(i), sqlite)) {
+                return false;
+            }
+            String up = upper(toks.get(i));
+            if (up.equals("SELECT") || up.equals("WITH") || up.equals("VALUES") || up.equals("TABLE")) {
+                return false;
+            }
+            i++;
+            if (i >= len) {
+                return false;
+            }
+            if (toks.get(i).equals(")")) {
+                return true;
+            }
+            if (!toks.get(i).equals(",")) {
+                return false;
+            }
+            i++;
+        }
     }
 
     /**
