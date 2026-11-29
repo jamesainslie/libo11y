@@ -16,13 +16,13 @@ are in [`CHANGELOG.md`](CHANGELOG.md).
 Install the command:
 
 ```sh
-go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.5.1
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.5.2
 ```
 
 Or run the container image, built for `linux/amd64` and `linux/arm64`:
 
 ```sh
-docker pull ghcr.io/libo11y/o11yrum-gateway:0.5.1
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.5.2
 ```
 
 Each release tags the image `X.Y.Z`. A release without a `-prerelease`
@@ -32,11 +32,11 @@ digest. Every
 image carries build provenance, which you can check before you mirror it:
 
 ```sh
-gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:0.5.1 --repo libo11y/libo11y
+gh attestation verify oci://ghcr.io/libo11y/o11yrum-gateway:0.5.2 --repo libo11y/libo11y
 ```
 
 Use the module as a library with `go get
-github.com/libo11y/libo11y/go/o11yrum@v0.5.1`. It requires
+github.com/libo11y/libo11y/go/o11yrum@v0.5.2`. It requires
 `github.com/libo11y/libo11y/go` v0.5.0 or later.
 
 ## Running the gateway
@@ -174,7 +174,10 @@ becomes its own series. A point may carry at most 16 labels, a key may be
 at most 256 bytes, and longer values are cut to 256 bytes. Keys the
 specification classifies PII, secret or unbounded, such as `session.id`,
 are always dropped, whatever the app's `pii` mode, and a configuration
-that lists one fails to load.
+that lists one fails to load. One app metric must also keep a single
+definition and point value type (integer or floating-point for sums);
+points with a conflicting definition or the other value type are rejected
+with reason `conflict`.
 
 ## Source maps and symbolication
 

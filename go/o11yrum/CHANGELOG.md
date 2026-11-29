@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-11-29
+
 ### Fixed
 
 - Cumulative sums and histograms in `internal/aggregate` now establish a known
@@ -15,7 +17,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   the first nonzero cumulative point is never treated as an unknown-start
   reset, and integer app sum deltas now accumulate and export as exact
   `int64` (`metricdata.Sum[int64]`) with overflow checking instead of rounding
-  through `float64`.
+  through `float64`. Each app sum metric must keep a single point value type
+  (integer or floating-point); points of the other type are rejected with
+  reason `conflict`.
 - App metric admission, aggregation, and export now preserve the full
   sanitized instrumentation scope tuple (`Name`, `Version`, `SchemaURL`, and
   sanitized `Attributes`) capped in canonical key order so scope identity
@@ -314,7 +318,8 @@ v0.4.0 or later.
   store is configured, published by the release
   workflow with attested build provenance.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.1...HEAD
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.2...HEAD
+[0.5.2]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.1...go/o11yrum/v0.5.2
 [0.5.1]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.5.0...go/o11yrum/v0.5.1
 [0.5.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.4.0...go/o11yrum/v0.5.0
 [0.4.0]: https://github.com/libo11y/libo11y/compare/go/o11yrum/v0.3.0...go/o11yrum/v0.4.0
