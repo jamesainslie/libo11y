@@ -215,6 +215,7 @@ async function uploadOne(
   const timeoutMillis = deps.timeoutMillis ?? DEFAULT_TIMEOUT_MILLIS;
   for (let attempt = 1; ; attempt++) {
     let res: Response;
+    let body201: string | undefined;
     try {
       res = await doFetch(url, {
         method: "POST",
@@ -226,6 +227,7 @@ async function uploadOne(
         body,
         signal: AbortSignal.timeout(timeoutMillis),
       });
+      if (res.status === 201) body201 = await res.text();
     } catch (err) {
       if (attempt < MAX_ATTEMPTS) {
         await deps.sleep(retryDelay(attempt, null));
@@ -245,8 +247,8 @@ async function uploadOne(
         },
       );
     }
-    const text = await res.text().catch(() => "");
     if (res.status === 201) {
+      const text = body201 ?? "";
       const key = keyOf(text);
       if (key !== "") return { script: file.script, url: file.url, key };
       const detail = redact(text, options.token).trim().slice(0, 200);
@@ -257,9 +259,11 @@ async function uploadOne(
       );
     }
     if ((res.status === 429 || res.status >= 500) && attempt < MAX_ATTEMPTS) {
+      await res.body?.cancel().catch(() => {});
       await deps.sleep(retryDelay(attempt, res.headers.get("retry-after")));
       continue;
     }
+    const text = await res.text().catch(() => "");
     const detail = redact(text, options.token).trim().slice(0, 200);
     throw new UploadError(
       `upload of ${file.url} failed with ${res.status}${detail === "" ? "" : `: ${detail}`}`,
