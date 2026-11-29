@@ -474,3 +474,124 @@ for (const failed of ["/alias.js", "/direct.js", undefined]) {
     );
   });
 }
+
+test("deleteAfterUpload fails and keeps local files on a 200 HTML proxy response", async () => {
+  const dir = buildDir(1);
+  const script = join(dir, "assets/app-0.js");
+  const map = join(dir, "assets/app-0.js.map");
+  const fake = async (): Promise<Response> =>
+    new Response("<html><body>Sign in</body></html>", {
+      status: 200,
+      headers: { "content-type": "text/html" },
+    });
+  await assert.rejects(
+    uploadSourceMapsWith(
+      {
+        endpoint: "https://gw.example",
+        token: "tok-proxy-secret",
+        service: "s",
+        version: "1",
+        urlPrefix: "/",
+        directory: dir,
+        deleteAfterUpload: true,
+        fetch: fake as typeof fetch,
+      },
+      noSleep,
+    ),
+    (err: unknown) => err instanceof UploadError && err.status === 200 && err.uploaded.length === 0,
+  );
+  assert.equal(existsSync(map), true);
+  assert.match(readFileSync(script, "utf8"), /sourceMappingURL=app-0\.js\.map/);
+});
+
+test("deleteAfterUpload fails and keeps local files on a 201 without a non-empty key", async () => {
+  for (const body of ["", "not-json", "{}", JSON.stringify({ key: "" }), JSON.stringify({ key: "   " })]) {
+    const dir = buildDir(1);
+    const script = join(dir, "assets/app-0.js");
+    const map = join(dir, "assets/app-0.js.map");
+    const fake = async (): Promise<Response> => new Response(body, { status: 201 });
+    await assert.rejects(
+      uploadSourceMapsWith(
+        {
+          endpoint: "https://gw.example",
+          token: "tok-key-secret",
+          service: "s",
+          version: "1",
+          urlPrefix: "/",
+          directory: dir,
+          deleteAfterUpload: true,
+          fetch: fake as typeof fetch,
+        },
+        noSleep,
+      ),
+      (err: unknown) => err instanceof UploadError && err.status === 201 && err.uploaded.length === 0,
+    );
+    assert.equal(existsSync(map), true);
+    assert.match(readFileSync(script, "utf8"), /sourceMappingURL=app-0\.js\.map/);
+  }
+});
+
+test("redacts a token that crosses the 200-character error body truncation boundary", async () => {
+  const token = "secret-token-1234567890";
+  const prefix = "x".repeat(192);
+  const fake = async (): Promise<Response> => new Response(`${prefix}${token} trailing`, { status: 401 });
+  await assert.rejects(
+    uploadSourceMapsWith(
+      {
+        endpoint: "https://gw.example",
+        token,
+        service: "s",
+        version: "1",
+        urlPrefix: "/",
+        directory: buildDir(1),
+        fetch: fake as typeof fetch,
+      },
+      noSleep,
+    ),
+    (err: unknown) =>
+      err instanceof UploadError &&
+      err.status === 401 &&
+      !err.message.includes("secret-t") &&
+      !err.message.includes(token),
+  );
+});
+
+test("sanitizes transport error causes so the token never leaks through UploadError.cause", async () => {
+  const token = "secret-cause-token-9876";
+  const fake = async (): Promise<Response> => {
+    const inner = new Error(`inner rejected Authorization: Bearer ${token}`);
+    throw new TypeError(`fetch failed with ${token}`, { cause: inner });
+  };
+  await assert.rejects(
+    uploadSourceMapsWith(
+      {
+        endpoint: "https://gw.example",
+        token,
+        service: "s",
+        version: "1",
+        urlPrefix: "/",
+        directory: buildDir(1),
+        fetch: fake as typeof fetch,
+      },
+      noSleep,
+    ),
+    (err: unknown) => {
+      if (!(err instanceof UploadError) || err.status !== 0) return false;
+      if (err.message.includes(token)) return false;
+      const cause = err.cause;
+      if (cause instanceof Error) {
+        if (cause.message.includes(token) || (cause.stack ?? "").includes(token)) return false;
+        const inner = cause.cause;
+        if (
+          inner instanceof Error &&
+          (inner.message.includes(token) || (inner.stack ?? "").includes(token))
+        ) {
+          return false;
+        }
+      } else if (cause !== undefined && String(cause).includes(token)) {
+        return false;
+      }
+      return true;
+    },
+  );
+});
