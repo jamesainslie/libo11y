@@ -205,6 +205,8 @@ class O11yServletFilterTest {
                 }));
         SpanData span = onlyServerSpan();
         assertEquals(StatusCode.ERROR, span.getStatus().getStatusCode());
+        // Status descriptions are not classified, and an exception message can quote request data.
+        assertEquals("", span.getStatus().getDescription());
         assertEquals(IllegalStateException.class.getName(), span.getAttributes().get(ERROR_TYPE));
         assertEquals(
                 IllegalStateException.class.getName(),

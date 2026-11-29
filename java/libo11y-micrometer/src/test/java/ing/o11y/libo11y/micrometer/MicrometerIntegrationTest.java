@@ -151,4 +151,40 @@ class MicrometerIntegrationTest {
             }
         }
     }
+
+    @Test
+    void standaloneObservationEventCarriesTheObservationSpan() {
+        try (O11yRecorder rec = O11yRecorder.start()) {
+            Telemetry t = rec.telemetry();
+            try (O11yMeterRegistry meterRegistry = new O11yMeterRegistry(t)) {
+                O11yMicrometerTracing tracing = O11yMicrometerTracing.create(t);
+                ObservationRegistry obsRegistry = ObservationRegistry.create();
+                tracing.configureObservationRegistry(obsRegistry, t, meterRegistry, true);
+
+                // Without a parent the event would carry no trace at all; under one it would carry
+                // the parent's span rather than the observation's.
+                Observation.createNotStarted("inventory.reserve", obsRegistry).observe(() -> {});
+                Span parent = t.tracer("test").spanBuilder("parent").startSpan();
+                try (Scope ignored = parent.makeCurrent()) {
+                    Observation.createNotStarted("inventory.release", obsRegistry)
+                            .observe(() -> {});
+                } finally {
+                    parent.end();
+                }
+
+                for (String name : List.of("inventory.reserve", "inventory.release")) {
+                    SpanData span = rec.spans().stream()
+                            .filter(s -> name.equals(s.getName()))
+                            .findFirst()
+                            .orElseThrow();
+                    var event = rec.entries().stream()
+                            .filter(e -> name.equals(e.eventName()))
+                            .findFirst()
+                            .orElseThrow();
+                    assertEquals(span.getTraceId(), event.traceId(), name);
+                    assertEquals(span.getSpanId(), event.spanId(), name);
+                }
+            }
+        }
+    }
 }

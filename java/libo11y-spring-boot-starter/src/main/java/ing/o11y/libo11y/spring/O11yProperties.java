@@ -37,7 +37,11 @@ public class O11yProperties {
     /** Whether startup fails when the service name or environment is missing or invalid. */
     private boolean strictIdentity = true;
 
-    /** How attributes classified as personal data are handled. */
+    /**
+     * How attributes classified as personal data are handled: drop (the default) or hash. Keep,
+     * which emits them in the clear, fails startup when set here: choose it in application code
+     * with an O11yOptionsCustomizer bean.
+     */
     private PiiMode piiMode = PiiMode.DROP;
 
     /**
@@ -237,7 +241,10 @@ public class O11yProperties {
     }
 
     /**
-     * Sets {@code libo11y.pii-mode}: how attributes classified as personal data are handled.
+     * Sets {@code libo11y.pii-mode}: how attributes classified as personal data are handled. The
+     * starter fails startup when this is {@link PiiMode#KEEP}, because the specification requires
+     * the opt-in to cleartext personal data to be made in application code; set it with an {@link
+     * O11yOptionsCustomizer} bean instead.
      *
      * @param piiMode the mode, or {@code null} for {@code drop}
      */

@@ -333,7 +333,7 @@ public final class O11yServletFilter extends OncePerRequestFilter {
                 if (failure != null) {
                     errorType = failure.getClass().getName();
                     span.recordException(failure);
-                    span.setStatus(StatusCode.ERROR, failure.getMessage() == null ? "" : failure.getMessage());
+                    span.setStatus(StatusCode.ERROR); // no message: it may quote request data
                 } else {
                     errorType = HttpSemconv.serverErrorType(status);
                     if (errorType != null) {

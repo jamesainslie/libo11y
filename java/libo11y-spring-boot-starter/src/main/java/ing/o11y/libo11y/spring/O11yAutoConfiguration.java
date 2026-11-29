@@ -1,7 +1,9 @@
 package ing.o11y.libo11y.spring;
 
 import ing.o11y.libo11y.O11y;
+import ing.o11y.libo11y.O11yException;
 import ing.o11y.libo11y.O11yOptions;
+import ing.o11y.libo11y.PiiMode;
 import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.logback.O11yLogbackAppender;
@@ -107,7 +109,9 @@ public class O11yAutoConfiguration {
      * @param customizers the option customizers, applied in their order
      * @return the handle
      * @throws IOException when an application registry resource cannot be read
-     * @throws ing.o11y.libo11y.O11yException when the options are invalid, which fails startup
+     * @throws O11yException when the options are invalid, which fails startup, including when
+     *     {@code libo11y.pii-mode} asks for {@code keep} or {@code libo11y.pii-hash-key} cannot be
+     *     decoded
      */
     @Bean
     @ConditionalOnMissingBean
@@ -139,6 +143,15 @@ public class O11yAutoConfiguration {
             builder.extraEnvironments(props.getExtraEnvironments());
         }
         builder.strictIdentity(props.isStrictIdentity());
+        if (props.getPiiMode() == PiiMode.KEEP) {
+            // The specification requires the opt-in to cleartext PII to be made in code, so no
+            // property source (a file, an environment variable, a command line) can select it.
+            throw new O11yException(
+                    O11yException.ErrorCode.INVALID_OPTION,
+                    "libo11y.pii-mode=keep is not accepted from configuration: emitting personal data in "
+                            + "the clear must be chosen in application code. Call piiMode(PiiMode.KEEP) in an "
+                            + "O11yOptionsCustomizer bean and record the data-handling reason there.");
+        }
         builder.piiMode(props.getPiiMode());
         if (props.getPiiHashKey() != null && !props.getPiiHashKey().isEmpty()) {
             builder.piiHashKey(decodeKey(props.getPiiHashKey()));
@@ -387,32 +400,25 @@ public class O11yAutoConfiguration {
         }
     }
 
-    /** One context's {@link O11yLogbackAppender} on the Logback root logger. */
+    /**
+     * One context's {@link O11yLogbackAppender} on the Logback root logger, installed through
+     * {@link O11yLogbackAppender#install(Telemetry)}. While libo11y's console is enabled that
+     * detaches the root logger's console appenders, which would print every SLF4J line a second
+     * time unclassified, and closing the last such installation restores them.
+     */
     static final class LogbackAppenderRegistration implements SmartLifecycle, DisposableBean {
-        private final ch.qos.logback.classic.@Nullable Logger root;
         private final @Nullable O11yLogbackAppender appender;
-        private final AtomicBoolean attached = new AtomicBoolean(false);
+        private final AtomicBoolean attached;
 
         LogbackAppenderRegistration(Telemetry telemetry) {
-            if (org.slf4j.LoggerFactory.getILoggerFactory() instanceof ch.qos.logback.classic.LoggerContext lc) {
-                this.root = lc.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
-                this.appender = new O11yLogbackAppender(telemetry);
-                this.appender.setContext(lc);
-                this.appender.start();
-                this.root.addAppender(this.appender);
-                this.attached.set(true);
-            } else {
-                this.root = null;
-                this.appender = null;
-            }
+            this.appender = O11yLogbackAppender.install(telemetry);
+            this.attached = new AtomicBoolean(appender != null);
         }
 
         private void detach() {
-            ch.qos.logback.classic.Logger r = root;
             O11yLogbackAppender a = appender;
-            if (r != null && a != null && attached.compareAndSet(true, false)) {
-                r.detachAppender(a);
-                a.stop();
+            if (a != null && attached.compareAndSet(true, false)) {
+                a.close();
             }
         }
 
@@ -594,12 +600,25 @@ public class O11yAutoConfiguration {
         }
     }
 
+    /**
+     * Decodes {@code libo11y.pii-hash-key}. A decoding failure is reported without the decoder's
+     * exception, whose message can quote characters of the key.
+     */
     private static byte[] decodeKey(String raw) {
         if (raw.startsWith("base64:")) {
-            return Base64.getDecoder().decode(raw.substring("base64:".length()));
+            try {
+                return Base64.getDecoder().decode(raw.substring("base64:".length()));
+            } catch (IllegalArgumentException ex) {
+                throw new O11yException(
+                        O11yException.ErrorCode.PII_HASH_KEY, "libo11y.pii-hash-key is not valid base64");
+            }
         }
         if (raw.startsWith("hex:")) {
-            return HexFormat.of().parseHex(raw.substring("hex:".length()));
+            try {
+                return HexFormat.of().parseHex(raw.substring("hex:".length()));
+            } catch (IllegalArgumentException ex) {
+                throw new O11yException(O11yException.ErrorCode.PII_HASH_KEY, "libo11y.pii-hash-key is not valid hex");
+            }
         }
         return raw.getBytes(StandardCharsets.UTF_8);
     }
