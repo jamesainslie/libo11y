@@ -37,7 +37,7 @@ export interface RetentionBufferOptions {
   /** Epoch milliseconds. Default Date.now. */
   readonly now?: () => number;
   /** The longest one send can take, the transport timeout. Default 10000. Sets the claim lease. */
-  readonly sendTimeoutMillis?: number;
+  readonly sendTimeoutMillis?: number | undefined;
 }
 
 export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBuffer {
@@ -69,6 +69,8 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
       const e = epoch;
       const ok = (): boolean => !closed && e === epoch && (allowed === undefined || allowed());
       let sent = 0;
+      // A flush after close or before consent opens nothing.
+      if (!ok()) return sent;
       try {
         const q = await queue();
         for (;;) {
@@ -81,10 +83,10 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
             if (!ok()) return sent;
             // A queue that ignores match leaves a refused batch leased until its lease runs out, unsent.
             if (keep !== undefined && !keep(b)) continue;
-            // The delivery keeps a retryable failure in its own retry queue, so the entry is done here.
+            // The delivery keeps a retryable failure in its own retry queue, so the entry is done here,
+            // and a batch handed over is removed even when the flush ends meanwhile.
             await delivery.deliver({ signal: b.signal, body: b.body });
             sent++;
-            if (!ok()) return sent;
             await q.remove([b.id]);
           }
         }

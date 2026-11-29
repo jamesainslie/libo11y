@@ -336,3 +336,59 @@ test("two flushes for different sessions at once each send their own session's b
   assert.equal((await buffer.size()).entries, 0);
   buffer.close();
 });
+
+test("a flush after close or while not allowed opens nothing", async () => {
+  let opened = 0;
+  const open = () => {
+    opened++;
+    return openQueue({ ...RETENTION_QUEUE_DEFAULTS, indexedDB: new IDBFactory() });
+  };
+  const d = recordingDelivery();
+  const denied = createRetentionBuffer({ open });
+  assert.equal(await denied.flush(d, undefined, () => false), 0);
+  assert.equal(opened, 0, "a flush not allowed creates no database");
+  denied.close();
+  const closed = createRetentionBuffer({ open });
+  closed.close();
+  assert.equal(await closed.flush(d), 0);
+  assert.equal(opened, 0, "a flush after close opens no handle");
+  assert.deepEqual(d.sent, []);
+});
+
+test("a batch handed over before allowed turns false is removed and never sent again", async () => {
+  const idb = new IDBFactory();
+  const open = () => openQueue({ ...RETENTION_QUEUE_DEFAULTS, indexedDB: idb });
+  const buffer = createRetentionBuffer({ open });
+  await buffer.put({ signal: "logs", body: "a" });
+  await buffer.put({ signal: "logs", body: "b" });
+  let allowed = true;
+  const d = recordingDelivery();
+  const flushed = await buffer.flush(
+    {
+      ...d,
+      async deliver(b) {
+        allowed = false;
+        return d.deliver(b);
+      },
+    },
+    undefined,
+    () => allowed,
+  );
+  assert.equal(flushed, 1);
+  assert.deepEqual(
+    d.sent.map((s) => s.body),
+    ["a"],
+  );
+  assert.equal((await buffer.size()).entries, 1, "only b remains");
+  buffer.close();
+  // The next page flushes once the first flush's lease on b has run out.
+  const next = createRetentionBuffer({ open, now: () => Date.now() + 120_000 });
+  const nd = recordingDelivery();
+  assert.equal(await next.flush(nd), 1);
+  assert.deepEqual(
+    nd.sent.map((s) => s.body),
+    ["b"],
+    "a is never delivered a second time",
+  );
+  next.close();
+});

@@ -71,7 +71,12 @@ import { recordInstantAction } from "./actions/record.ts";
 import { ATTR_SESSION_ID, ATTR_USER_ID } from "./attrs.ts";
 import { createBus } from "./bus.ts";
 import type { RemoteConfigDocument } from "./config/clamp.ts";
-import { CONFIG_STORAGE_KEY, type RemoteConfigConnection } from "./config/remote.ts";
+import {
+  CONFIG_PINNED_STORAGE_KEY,
+  CONFIG_STORAGE_KEY,
+  type RemoteConfigConnection,
+  type RemoteConfigStorage,
+} from "./config/remote.ts";
 import { rumContextManager } from "./context-manager.ts";
 import type { RumBind, RumLifecycle, RumPlatformOptions, RumWrappers } from "./contracts/binding.ts";
 import type { RetentionRouting } from "./contracts/retention.ts";
@@ -170,7 +175,7 @@ export interface RumCoreDeps<O extends RumPlatformOptions, T extends Telemetry> 
  * chrome.storage.local does, has flush, which resolves once every earlier write reached storage and
  * never rejects.
  */
-export type ConfigCacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem"> & {
+export type ConfigCacheStorage = RemoteConfigStorage & {
   flush?(): Promise<void>;
 };
 
@@ -412,15 +417,11 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     open: () =>
       deps.openRetentionQueue({
         ...RETENTION_QUEUE_DEFAULTS,
-        ...(rumOptions?.retention?.maxBytes === undefined ? {} : { maxBytes: rumOptions.retention.maxBytes }),
-        ...(rumOptions?.retention?.maxAgeMillis === undefined
-          ? {}
-          : { maxAgeMillis: rumOptions.retention.maxAgeMillis }),
+        maxBytes: rumOptions?.retention?.maxBytes ?? RETENTION_QUEUE_DEFAULTS.maxBytes,
+        maxAgeMillis: rumOptions?.retention?.maxAgeMillis ?? RETENTION_QUEUE_DEFAULTS.maxAgeMillis,
       }),
     now: deps.now,
-    ...(options.transport?.timeoutMillis === undefined
-      ? {}
-      : { sendTimeoutMillis: options.transport.timeoutMillis }),
+    sendTimeoutMillis: options.transport?.timeoutMillis,
   });
   const sessionStore = deps.sessionStore();
   const session = createSessionManager({
@@ -480,13 +481,9 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     location: deps.location,
     now: deps.perfNow,
     prerendered: deps.prerendered,
-    ...(deps.window === undefined ? {} : { window: deps.window }),
-    ...(deps.scope?.fixedView === true
-      ? { initialStart: deps.perfNow }
-      : deps.initialViewStart === undefined
-        ? {}
-        : { initialStart: deps.initialViewStart }),
-    ...(deps.viewKind === undefined ? {} : { viewKind: deps.viewKind }),
+    window: deps.window,
+    initialStart: deps.scope?.fixedView === true ? deps.perfNow : deps.initialViewStart,
+    viewKind: deps.viewKind,
   });
   views.subscribe((e) => {
     if (e.type === "start") {
@@ -530,7 +527,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     userId: () => userId,
     bus,
     now: deps.perfNow,
-    ...(deps.timeOrigin === undefined ? {} : { timeOrigin: deps.timeOrigin }),
+    timeOrigin: deps.timeOrigin,
   });
   const onStart: RequestStartHook = (span, request) => {
     for (const h of hooks) {
@@ -881,6 +878,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
       // tab started the session under a document this tab had not fetched yet.
       settings = forSession(session.current());
       reconcile();
+      bus.publish({ type: "config" });
     }
   };
   const openRemote = (): RemoteConfigConnection | undefined | Promise<RemoteConfigConnection | undefined> => {
@@ -902,7 +900,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
       return rc.open({
         url,
         fetch: f,
-        ...(storage === undefined ? {} : { storage }),
+        storage,
         timers: {
           setTimeout: (cb, ms) => setTimeout(cb, ms),
           clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
@@ -914,7 +912,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     try {
       storage = deps.storage?.();
     } catch {
-      storage = undefined;
+      // No storage: remote configuration caches nothing.
     }
     return storage instanceof Promise ? storage.then(connect, () => connect(undefined)) : connect(storage);
   };
@@ -1080,6 +1078,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     try {
       storage = await deps.storage?.();
       storage?.removeItem(CONFIG_STORAGE_KEY);
+      storage?.removeItem(CONFIG_PINNED_STORAGE_KEY);
     } catch (err) {
       diag.debug("o11y: rum: removing the remote configuration cache failed", err);
     }

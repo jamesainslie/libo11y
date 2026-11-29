@@ -342,6 +342,11 @@ export function replayWith(deps: ReplayDeps | (() => ReplayDeps), options: Repla
         rt.views.subscribe((e) => {
           if (e.type !== "end") recording?.segmenter.view(viewOf(rt, rt.views.current() ?? e.view));
         }),
+        // The document a resumed session started under may arrive after it, and replay then starts
+        // under it. A recording already running keeps the settings it started with.
+        rt.bus.subscribe((s) => {
+          if (s.type === "config" && recording === undefined) begin(rt.session.current());
+        }),
         rt.onRequestStart((span) => {
           const sc = span.spanContext();
           recording?.segmenter.request({ trace_id: sc.traceId, span_id: sc.spanId, at: d.now() });

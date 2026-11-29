@@ -11,6 +11,7 @@ export {
   type RemoteConfigConnection,
   type RemoteConfigOpenOptions,
   type RemoteConfigOptions,
+  type RemoteConfigStorage,
   type RemoteConfigTimers,
   remoteConfig,
 } from "./config/remote.ts";
