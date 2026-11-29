@@ -266,8 +266,11 @@ fn visible_ascii(raw: &[u8]) -> Option<&str> {
 fn parse_trailer_block(payload: &[u8]) -> Option<GrpcStatus> {
     let mut status: Option<&[u8]> = None;
     let mut message: Option<&[u8]> = None;
-    for line in payload.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+    for line in payload.split_inclusive(|&b| b == b'\n') {
+        let line = match line.strip_suffix(b"\n") {
+            Some(rest) => rest.strip_suffix(b"\r").unwrap_or(rest),
+            None => line,
+        };
         let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
@@ -575,6 +578,8 @@ mod tests {
         for bad_status in [
             b"grpc-status: \x0c0\r\n".as_slice(),
             b"grpc-status: 0\x0c\r\n",
+            b"grpc-status: 0\r",
+            b"grpc-status: 0\r\r\n",
         ] {
             let wire = frame(TRAILER_FLAG, bad_status);
             assert_eq!(
@@ -588,6 +593,7 @@ mod tests {
         for bad_msg in [
             b"grpc-status: 13\r\ngrpc-message: \x0cboom\r\n".as_slice(),
             b"grpc-status: 13\r\ngrpc-message: boom\x0c\r\n",
+            b"grpc-status: 13\r\ngrpc-message: boom\r",
         ] {
             let wire = frame(TRAILER_FLAG, bad_msg);
             assert_eq!(
