@@ -603,15 +603,16 @@ def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_
         yield StringValue(value="second")
 
     with start_recorder(service_name="connect-contract") as rec:
+        interceptor = instrument.sync_server_interceptor(
+            telemetry=rec.telemetry, canonical_line=True
+        )
         app = _WSGIApp(
             endpoints={
                 _path(STREAM): EndpointSync.server_stream(
                     method=STREAM, function=_stream_with_crash
                 ),
             },
-            interceptors=[
-                instrument.sync_server_interceptor(telemetry=rec.telemetry, canonical_line=True)
-            ],
+            interceptors=[interceptor],
         )
         caller_tracer = rec.telemetry.tracer_provider.get_tracer("caller")
         with (
@@ -620,7 +621,28 @@ def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_
         ):
             caller_sc = caller_span.get_span_context()
 
-            # 1. Close response BEFORE iterating it: caller context stays clean and span exports.
+            # 0. Direct SyncServerInterceptor close BEFORE first next(): finalizes synchronously
+            # on all Python versions (including 3.12) while leaving caller context clean.
+            from connectrpc.request import Headers as ConnectHeaders
+
+            direct_ctx: RPCContext = RequestContext(
+                method=STREAM,
+                http_method="POST",
+                request_headers=ConnectHeaders(),
+            )
+            direct_stream = interceptor.intercept_server_stream_sync(
+                _stream_with_crash, StringValue(value="success"), direct_ctx
+            )
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert current_record() is caller_rec
+            getattr(direct_stream, "close")()  # noqa: B009
+            assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
+            assert current_record() is caller_rec
+            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 1
+
+            # 1. Close WSGI response BEFORE iterating it and release the iterable (as a WSGI
+            # server does on request exit): CPython 3.12 clears an unstarted generator's frame
+            # only when the generator reference drops, finalizing the stream on close/release.
             statuses: list[str] = []
             resp1 = app(
                 _wsgi_stream_env("success"),
@@ -628,12 +650,11 @@ def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_
             )
             assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
             assert current_record() is caller_rec
-            close1 = getattr(resp1, "close", None)
-            assert callable(close1)
-            close1()
+            getattr(resp1, "close")()  # noqa: B009
+            del resp1
             assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
             assert current_record() is caller_rec
-            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 1
+            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 2
 
             # 2. Early close after consuming one chunk: finalizes once, caller context stays clean.
             resp2 = app(
@@ -644,8 +665,9 @@ def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_
             _first_chunk = next(it2)
             assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
             getattr(resp2, "close")()  # noqa: B009
+            del it2, resp2
             assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
-            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 2
+            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 3
 
             # 3. Full exhaustion: finalizes once.
             resp3 = app(
@@ -655,7 +677,7 @@ def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_
             chunks = list(resp3)
             assert len(chunks) >= 2
             assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
-            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 3
+            assert len([s for s in rec.spans() if s.kind is SpanKind.SERVER]) == 4
 
             # 4. Stream raises non-ConnectError: recorded as INTERNAL with empty wire message.
             resp4 = app(
@@ -667,7 +689,7 @@ def test_connect_wsgi_server_stream_isolates_context_and_finalizes_on_all_close_
             assert trace.get_current_span().get_span_context().span_id == caller_sc.span_id
 
         server_spans = [s for s in rec.spans() if s.kind is SpanKind.SERVER]
-        assert len(server_spans) == 4
-        assert (server_spans[3].attributes or {})["rpc.response.status_code"] == "INTERNAL"
+        assert len(server_spans) == 5
+        assert (server_spans[4].attributes or {})["rpc.response.status_code"] == "INTERNAL"
         pts = rec.metric_points("rpc.server.call.duration")
-        assert sum(p["count"] for p in pts) == 4
+        assert sum(p["count"] for p in pts) == 5
