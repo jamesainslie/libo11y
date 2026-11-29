@@ -227,7 +227,7 @@ event per request. `libo11y.http.server-timing=true` adds a
 | `libo11y.http.canonical-line` | `false` | emits one `o11y.request.summary` per request |
 | `libo11y.http.ignore-paths` | `/actuator/health`, `/actuator/health/*`, `/healthz`, `/readyz` | paths that are not traced, measured or summarised |
 | `libo11y.jdbc.enabled` | `true` | wraps `DataSource` beans with `O11yDataSource` |
-| `libo11y.jdbc.db-system` | detected | `db.system.name`. Unset reads it from the first connection's JDBC URL |
+| `libo11y.jdbc.db-system` | detected | `db.system.name`. Unset reads it from each borrowed connection's JDBC URL |
 | `libo11y.jdbc.db-namespace` | unset | `db.namespace` |
 
 ## Quick start (Core Java 21+)
@@ -574,7 +574,7 @@ The Spring starter instruments each `DataSource` bean without changing its
 type. On a bean that is already an AOP proxy, the other advisors still run,
 and the connection they return is instrumented through
 `O11yDataSource.wrapConnection`. The starter reads `db.system.name` from the
-JDBC URL of the first connection the application borrows, unless
+JDBC URL of each connection the application borrows, unless
 `libo11y.jdbc.db-system` sets it.
 
 ## Micrometer
@@ -674,9 +674,10 @@ class CheckoutTest {
 The leak checks walk nested log attribute maps and arrays under their dotted
 keys.
 
-`assertCorrelated(traceId)` checks that a span, an OTLP log record and a
-console entry share the trace ID. `assertTriangle(traceId)` also requires a
-metric exemplar with it.
+`assertCorrelated(traceId)` checks that a recorded span shares its
+`(traceId, spanId)` pair with an OTLP log record, a structured log entry and a
+console JSON line. `assertTriangle(traceId)` also requires a metric exemplar
+matching that `(traceId, spanId)`.
 
 `OtlpHttpReceiver` checks what reaches the wire. It serves `/v1/traces`,
 `/v1/metrics` and `/v1/logs` on a loopback port and decodes OTLP/HTTP
@@ -724,12 +725,13 @@ before the test suites. `make java-format` fixes what the format check
 reports.
 
 To build one module, include the modules it depends on with `-am`, as in
-`mvn -pl libo11y-cli -am test` from `java/`. Without `-am`, a libo11y module
+`./mvnw -pl libo11y-cli -am test` from `java/`. Without `-am`, a libo11y module
 it depends on can resolve to a published jar in the local Maven repository,
 and the enforcer fails the build when that happens.
 `java/mvnw` downloads and runs the pinned Maven, 3.10.2, after checking its
-SHA-256.
+SHA-256. `make java-check`, `make java-format` and `make java-release-check`
+all run through `java/mvnw` by default.
 
-The builds need JDK 21 and Maven 3.9 or later.
+The builds need JDK 21.
 [docs/CONVENTIONS.md](../docs/CONVENTIONS.md) describes the toolchain and the
 release steps.

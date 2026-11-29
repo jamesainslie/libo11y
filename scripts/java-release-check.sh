@@ -22,13 +22,14 @@
 #                         artifact in the repository layout gets a detached
 #                         .asc signature, and each signature is verified.
 #   MAVEN_GPG_PASSPHRASE   that key's passphrase (may be empty).
-#   JAVA_RELEASE_MVN      the Maven command (default: mvn).
+#   JAVA_RELEASE_MVN      the Maven command (default: java/mvnw).
 #   JAVA_RELEASE_REPO_TAIL the local repositories the Maven runs read third-party
 #                         dependencies from, read-only, comma-separated
 #                         (default: ~/.m2/repository).
 #
-# Needs a JDK 21 or later, Maven 3.9 or later and network access to Maven
-# Central for the dependencies. It never installs into the local Maven
+# Needs a JDK 21 or later and network access to Maven Central for the
+# dependencies (java/mvnw downloads the pinned Maven 3.10.2 after verifying
+# its SHA-256). It never installs into the local Maven
 # repository, and the consumer resolves the libo11y artifacts only from the
 # layout it just built: it fails when any libo11y jar or POM the consumer
 # used is not byte for byte the staged file.
@@ -43,6 +44,35 @@ usage() {
 	echo "usage: java-release-check.sh [VERSION] [--dist DIR [--central-bundle FILE]]" >&2
 	exit 2
 }
+
+verify_staged_artifacts() {
+	local consumer_repo="$1"
+	local stage="$2"
+	local verified=0
+	local file rel
+	while IFS= read -r -d '' file; do
+		rel="${file#"$consumer_repo"/}"
+		[[ -f "$stage/$rel" ]] || fail "the consumer resolved $rel, which the layout does not hold"
+		cmp -s "$file" "$stage/$rel" ||
+			fail "the consumer's $rel is not the staged file"
+		# Maven 3.9 records "<file>>libo11y-stage="; Maven 3.10 adds a URL hash ("<file>>libo11y-stage-<hex>=").
+		awk -v name="${file##*/}" '
+			$0 == name ">libo11y-stage=" { found = 1; exit }
+			index($0, name ">libo11y-stage-") == 1 && substr($0, length(name ">libo11y-stage-") + 1) ~ /^[0-9a-f]+=$/ { found = 1; exit }
+			END { exit !found }
+		' "${file%/*}/_remote.repositories" 2>/dev/null ||
+			fail "the consumer did not take $rel from the libo11y-stage repository"
+		verified=$((verified + 1))
+	done < <(find "$consumer_repo/ing/o11y" -type f \( -name '*.jar' -o -name '*.pom' \) -print0)
+	[[ "$verified" -gt 0 ]] || fail "the consumer resolved no libo11y jars or POMs"
+	echo "java-release-check: the consumer's $verified libo11y jars and POMs are the staged files"
+}
+
+if [[ "${1:-}" == "--verify-staged-only" ]]; then
+	[[ $# -eq 3 && -n "$2" && -n "$3" ]] || usage
+	verify_staged_artifacts "$2" "$3"
+	exit 0
+fi
 
 version="v0.1.0"
 dist=""
@@ -80,13 +110,14 @@ if [[ -n "$central_bundle" && -z "${MAVEN_GPG_PRIVATE_KEY:-}" ]]; then
 	fail "--central-bundle needs MAVEN_GPG_PRIVATE_KEY, because Maven Central only accepts signed files"
 fi
 
-mvn_cmd="${JAVA_RELEASE_MVN:-mvn}"
-for tool in "$mvn_cmd" java jar; do
-	command -v "$tool" >/dev/null || fail "$tool is not on PATH"
-done
-
 repo_root="$(git rev-parse --show-toplevel)"
 java_dir="$repo_root/java"
+
+mvn_cmd="${JAVA_RELEASE_MVN:-$java_dir/mvnw}"
+[[ -x "$mvn_cmd" ]] || command -v "$mvn_cmd" >/dev/null || fail "$mvn_cmd is not executable or on PATH"
+for tool in java jar; do
+	command -v "$tool" >/dev/null || fail "$tool is not on PATH"
+done
 
 # first_version FILE: the first <version> element, which is the project's own
 # version in the parent and BOM POMs and the parent reference in a module POM.
@@ -382,21 +413,7 @@ while IFS= read -r entry; do
 		;;
 	esac
 done < <(tr ':' '\n' <"$consumer/classpath.txt")
-sha256_of() {
-	sha256sum <"$1" | cut -d ' ' -f 1
-}
-verified=0
-while IFS= read -r -d '' file; do
-	rel="${file#"$consumer_repo"/}"
-	[[ -f "$stage/$rel" ]] || fail "the consumer resolved $rel, which the layout does not hold"
-	[[ "$(sha256_of "$file")" == "$(sha256_of "$stage/$rel")" ]] ||
-		fail "the consumer's $rel is not the staged file"
-	grep -qxF "${file##*/}>libo11y-stage=" "${file%/*}/_remote.repositories" 2>/dev/null ||
-		fail "the consumer did not take $rel from the libo11y-stage repository"
-	verified=$((verified + 1))
-done < <(find "$consumer_repo/ing/o11y" -type f \( -name '*.jar' -o -name '*.pom' \) -print0)
-[[ "$verified" -gt 0 ]] || fail "the consumer resolved no libo11y jars or POMs"
-echo "java-release-check: the consumer's $verified libo11y jars and POMs are the staged files"
+verify_staged_artifacts "$consumer_repo" "$stage"
 
 (cd "$tmp" && java -cp "$classpath" Consumer "$plain")
 echo "java-release-check: a consumer exported traces, metrics and logs over OTLP/HTTP"
