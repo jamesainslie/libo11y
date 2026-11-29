@@ -114,22 +114,15 @@ public final class ResourceComposer {
             }
         }
 
-        // 4. Explicit resourceAttributes and code-level options (highest precedence)
+        // 4. Explicit resourceAttributes and code-level options (highest precedence). The identity
+        // options are trimmed, as Go trims them, so the value validated is the value exported.
         if (options.resourceAttributes() != null) {
             attrs.putAll(options.resourceAttributes());
         }
-        if (options.serviceName() != null && !options.serviceName().isEmpty()) {
-            attrs.put("service.name", options.serviceName());
-        }
-        if (options.serviceVersion() != null && !options.serviceVersion().isEmpty()) {
-            attrs.put("service.version", options.serviceVersion());
-        }
-        if (options.serviceNamespace() != null && !options.serviceNamespace().isEmpty()) {
-            attrs.put("service.namespace", options.serviceNamespace());
-        }
-        if (options.environment() != null && !options.environment().isEmpty()) {
-            attrs.put("deployment.environment.name", options.environment());
-        }
+        putIdentity(attrs, "service.name", options.serviceName());
+        putIdentity(attrs, "service.version", options.serviceVersion());
+        putIdentity(attrs, "service.namespace", options.serviceNamespace());
+        putIdentity(attrs, "deployment.environment.name", options.environment());
 
         // 5. Tier-0 required identity validation
         List<String> missing = new java.util.ArrayList<>();
@@ -145,12 +138,18 @@ public final class ResourceComposer {
             missing.add(RULE_IDENTITY_SERVICE_NAME);
         }
 
-        String deployEnv = attrs.getOrDefault("deployment.environment.name", "").trim();
+        // Validated as it will be exported: an explicit environment is trimmed above, and a value
+        // from the resource attributes is checked as given, as Go checks it.
+        String deployEnv = attrs.getOrDefault("deployment.environment.name", "");
         Set<String> allowedEnvs = new HashSet<>(SpecTables.ENVIRONMENT_VALUES);
         if (options.extraEnvironments() != null) {
-            allowedEnvs.addAll(options.extraEnvironments());
+            for (String extra : options.extraEnvironments()) {
+                if (extra != null && !extra.isBlank()) {
+                    allowedEnvs.add(extra.trim());
+                }
+            }
         }
-        if (deployEnv.isEmpty()) {
+        if (deployEnv.isBlank()) {
             if (options.strictIdentity()) {
                 throw new O11yException(
                         O11yException.ErrorCode.NO_ENVIRONMENT, "deployment.environment.name is required");
@@ -212,6 +211,13 @@ public final class ResourceComposer {
 
         Resource resource = Resource.create(builder.build(), Spec.SCHEMA_URL);
         return new ComposedResource(resource, List.copyOf(missing), Map.copyOf(counts), versionFallback);
+    }
+
+    /** Puts an explicit identity option, trimmed, unless it is null or blank. */
+    private static void putIdentity(Map<String, String> attrs, String key, @Nullable String value) {
+        if (value != null && !value.isBlank()) {
+            attrs.put(key, value.trim());
+        }
     }
 
     private static String detectHostName() {

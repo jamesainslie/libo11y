@@ -177,7 +177,11 @@ public final class O11yOptions {
         this.piiMode = b.piiMode;
         this.piiHashKey = b.piiHashKey == null ? null : b.piiHashKey.clone();
         this.appRegistries = List.copyOf(b.appRegistries);
-        this.env = b.env;
+        // A copy, so a caller changing its map after build changes nothing; the sentinel stays
+        // itself, since hermetic mode is recognised by identity.
+        this.env = b.env == null || O11yEnv.isHermetic(b.env)
+                ? b.env
+                : Collections.unmodifiableMap(new LinkedHashMap<>(b.env));
         this.sampler = b.sampler;
         this.exemplarFilter = b.exemplarFilter;
         Map<String, List<Double>> bucketsCopy = new LinkedHashMap<>();
@@ -304,7 +308,8 @@ public final class O11yOptions {
     /**
      * Returns the environment map read instead of the process environment.
      *
-     * @return the map, the {@link O11yEnv#HERMETIC} sentinel, or {@code null} for the process environment
+     * @return an unmodifiable copy of the map, the {@link O11yEnv#HERMETIC} sentinel, or {@code null}
+     *     for the process environment
      */
     public @Nullable Map<String, String> env() {
         return env;
