@@ -153,7 +153,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
             var disposables = _ownedDisposables.ToArray();
             _ownedDisposables.Clear();
             _shutdown = StartShutdown(budget, started, disposables);
-            return _shutdown.Completion;
+            return ReportDroppedAsync(_shutdown.Completion, budget, started);
         }
     }
 
@@ -195,6 +195,41 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         catch (TimeoutException)
         {
             return shutdown.Snapshot(timeout);
+        }
+    }
+
+    private async Task<ShutdownReport> ReportDroppedAsync(
+        Task<ShutdownReport> completion, TimeSpan timeout, long started)
+    {
+        var report = await completion.ConfigureAwait(false);
+        if (report.IsOk) return report;
+
+        // Publish the shared report before writing to sinks. A slow sink may outlive the caller's deadline.
+        var reporting = Task.Run(() =>
+        {
+            Emit("traces", report.TracesError);
+            Emit("metrics", report.MetricsError);
+            Emit("logs", report.LogsError);
+        });
+        try { await reporting.WaitAsync(RemainingShutdownBudget(timeout, started)).ConfigureAwait(false); }
+        catch (TimeoutException) { }
+        return report;
+
+        void Emit(string signal, Exception? failure)
+        {
+            if (failure is null) return;
+            try
+            {
+                var type = failure.GetType();
+                _logRouter.Emit(
+                    LogLevel.Information,
+                    SpecEvents.TelemetryDropped,
+                    [new(SpecAttributes.Signal, signal), new("error.type", type.FullName ?? type.Name)],
+                    eventName: SpecEvents.TelemetryDropped,
+                    forceOverride: true,
+                    includeSdkExporter: false);
+            }
+            catch { /* best effort */ }
         }
     }
 

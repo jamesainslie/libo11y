@@ -106,7 +106,8 @@ internal sealed class O11yLogRouter(
         IEnumerable<KeyValuePair<string, object?>>? attributes,
         string? eventName = null,
         bool? forceOverride = null,
-        bool throwOnSinkError = false)
+        bool throwOnSinkError = false,
+        bool includeSdkExporter = true)
     {
         if (ReentryFlag.Value) return;
         bool forced = forceOverride ?? ForceEmitFlag.Value;
@@ -172,7 +173,7 @@ internal sealed class O11yLogRouter(
                 }
             }
 
-            if (otelLogger is not null && (forced || level >= consoleLevel))
+            if (includeSdkExporter && otelLogger is not null && (forced || level >= consoleLevel))
             {
                 try
                 {
