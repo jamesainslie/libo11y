@@ -306,9 +306,11 @@ public final class O11yEnvParser {
             } else {
                 joinedPath = rawPath + "/" + suffix;
             }
-            // Drop query and fragment from the base OTLP/HTTP endpoint, matching Go otlptracehttp
-            // and OpenTelemetry Java autoconfigure.
-            return uri.getScheme() + "://" + uri.getRawAuthority() + joinedPath;
+            // Drop userinfo, query, and fragment from the base OTLP/HTTP endpoint, matching Go
+            // otlptracehttp (which keeps only u.Host and path.Join(u.Path, suffix)).
+            String host = uri.getHost() == null ? "" : uri.getHost();
+            String hostPort = uri.getPort() >= 0 ? host + ":" + uri.getPort() : host;
+            return uri.getScheme() + "://" + hostPort + joinedPath;
         }
 
         private static String validEndpoint(String key, String value) {
@@ -611,6 +613,9 @@ public final class O11yEnvParser {
         return bytes.toString(StandardCharsets.UTF_8);
     }
 
+    private static final java.util.logging.Logger LOG =
+            java.util.logging.Logger.getLogger(O11yEnvParser.class.getName());
+
     private static double parseRatio(String arg) {
         if (arg == null || arg.isEmpty()) {
             return 1.0;
@@ -618,14 +623,14 @@ public final class O11yEnvParser {
         try {
             double r = Double.parseDouble(arg);
             if (r < 0.0 || r > 1.0 || Double.isNaN(r)) {
-                throw new O11yException(
-                        O11yException.ErrorCode.INVALID_OPTION,
-                        "OTEL_TRACES_SAMPLER_ARG must be between 0.0 and 1.0, got: " + arg);
+                LOG.warning(
+                        "OTEL_TRACES_SAMPLER_ARG must be between 0.0 and 1.0, got: " + arg + "; falling back to 1.0");
+                return 1.0;
             }
             return r;
         } catch (NumberFormatException ex) {
-            throw new O11yException(
-                    O11yException.ErrorCode.INVALID_OPTION, "invalid OTEL_TRACES_SAMPLER_ARG: " + arg, ex);
+            LOG.warning("invalid OTEL_TRACES_SAMPLER_ARG: " + arg + "; falling back to 1.0");
+            return 1.0;
         }
     }
 

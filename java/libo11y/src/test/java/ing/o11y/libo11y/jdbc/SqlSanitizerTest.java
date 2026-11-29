@@ -20,7 +20,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 /**
  * Mirrors the table tests of the Go reference lexer, {@code go/o11ysql/internal/sqltext/sqltext_test.go}.
  * The four tables are extracted from the Go source mechanically, case for case, so the two
- * implementations agree on every input Go tests. Go has 22, 44, 39 and 25 cases in them.
+ * implementations agree on every input Go tests. Go has 22, 44, 60 and 25 cases in them.
  */
 class SqlSanitizerTest {
 
@@ -791,6 +791,56 @@ class SqlSanitizerTest {
                         fail(d + ": sanitize(" + prefix + ") = " + pout + " leaks a marker");
                     }
                 }
+            }
+        }
+    }
+
+    @Test
+    void unicodeCaseFoldingMatchesGoOnNonAsciiIdentifiers() {
+        SqlSanitizer.Summary dotlessI = SqlSanitizer.summarize("DROP TABLE \u0131f", Dialect.STANDARD);
+        assertEquals("DROP", dotlessI.operation());
+        assertEquals("\u0131f", dotlessI.collection());
+
+        SqlSanitizer.Summary sharpS = SqlSanitizer.summarize("SELECT * FROM t cro\u00df, u", Dialect.STANDARD);
+        assertEquals("SELECT", sharpS.operation());
+        assertEquals("", sharpS.collection());
+    }
+
+    /** Mirrors Go {@code FuzzSanitize} seeds, bounds, and idempotence assertions. */
+    @Test
+    void fuzzSeedsRespectBoundsAndIdempotence() {
+        List<String> seeds = List.of(
+                "SELECT * FROM users WHERE email = 'a@example.com' AND age > 30",
+                "INSERT INTO t (a, b) VALUES ('it''s', 3.5e-2)",
+                "SELECT \"Name\" FROM \"Users\" WHERE id = $1 AND x = ?",
+                "SELECT * FROM t WHERE a = \"secret\" AND b = 'x\\'y'",
+                "SELECT `order` FROM `t`",
+                "SELECT 1 -- token=abc\nFROM t /* pw */",
+                "SELECT 1 # pw\nFROM t",
+                "SELECT $tag$ secret $tag$, $$x$$, $2",
+                "SELECT 0xFF, .5, t1.c2 FROM t1, 1_000, 0b1, 1e+5x",
+                "SELECT E'it\\'s', e'\\\\'",
+                "SELECT a /* x /* y */ secret */ FROM t",
+                "SELECT \"abc 'secret'",
+                "INSERT INTO t (a) VALUES (?) ON CONFLICT (a) DO UPDATE SET a = ?",
+                "$a$'x'$/**/$-/**/-:/**/1.'x'5E'",
+                "SELECT a--'x\nSECRET', /*!50000 'a*/b' */ 1, /*M!1 2 */",
+                "SELECT [O'Brien], $p$, ?1, #c, $d::e, $f(x), \"s\"",
+                "SELECT 1E'\\'x', 1$t$ y $t$, a$t$");
+        for (String q : seeds) {
+            for (Dialect d : Dialect.values()) {
+                String out = SqlSanitizer.sanitizeText(q, d).text();
+                assertTrue(out.length() <= q.length(), d + ": grew text for " + q);
+                SqlSanitizer.Summary summary = SqlSanitizer.summarize(out, d);
+                assertTrue(
+                        summary.collection().getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 128,
+                        d + ": collection exceeded 128 bytes for " + q);
+                String again = SqlSanitizer.sanitizeText(out, d).text();
+                if (d == Dialect.MYSQL && out.contains("--")) {
+                    assertTrue(again.length() <= out.length(), d + ": second pass grew text for " + q);
+                    continue;
+                }
+                assertEquals(out, again, d + ": not idempotent for " + q);
             }
         }
     }
