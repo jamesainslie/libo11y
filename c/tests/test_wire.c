@@ -822,8 +822,8 @@ static void test_shared_process_instance_id_across_core_and_recorder(void) {
     ASSERT_EQ_STR("explicit-instance-42", o11y_test_span_resource_attr_str(ecap, "service.instance.id"));
     o11y_test_destroy(erec);
 
-    /* Whitespace-only service.instance.id falls back to the shared process UUIDv4. */
-    o11y_attr_t blank_res[] = { o11y_kv_str("service.instance.id", " \t \n") };
+    /* Whitespace-only (including Unicode U+00A0 and vertical tab) service.instance.id falls back to the shared process UUIDv4. */
+    o11y_attr_t blank_res[] = { o11y_kv_str("service.instance.id", " \t \x0b\xc2\xa0\n") };
     o11y_test_options_t bopts = o11y_test_options_default();
     bopts.resource_attributes = blank_res;
     bopts.resource_attributes_len = 1;
