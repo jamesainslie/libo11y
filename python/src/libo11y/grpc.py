@@ -433,10 +433,11 @@ class _ClientStarter:
                     "trace context may be incomplete"
                 )
             )
-        has_stale = bool(cleared and metadata and any(k.lower() in cleared for k, _ in metadata))
+        existing = tuple(metadata) if metadata is not None else ()
+        has_stale = bool(cleared and any(k.lower() in cleared for k, _ in existing))
         if not injected and not has_stale:
             return None
-        return _merge_metadata(metadata, injected, cleared=cleared)
+        return _merge_metadata(existing, injected, cleared=cleared)
 
 
 class _SyncClientCallDetails(grpc.ClientCallDetails):
@@ -593,6 +594,34 @@ class _SyncStreamCall[ResponseT](_SyncCall[ResponseT]):
             raise
 
 
+class _ClientFinishGuard:
+    """Finalize a client RPC span on any Exception or BaseException (e.g. SystemExit)."""
+
+    __slots__ = ("_rpc",)
+
+    def __init__(self, rpc: _Rpc) -> None:
+        self._rpc = rpc
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, tb
+        if exc is None:
+            return
+        if isinstance(exc, asyncio.CancelledError):
+            self._rpc.finish(_CANCELLED)
+        elif isinstance(exc, grpc.aio.AioRpcError):
+            self._rpc.finish(_outcome_of_aio_error(exc))
+        else:
+            self._rpc.finish(_Outcome(grpc.StatusCode.UNKNOWN, None, exc))
+
+
 class ClientInterceptor(
     grpc.UnaryUnaryClientInterceptor,
     grpc.UnaryStreamClientInterceptor,
@@ -629,12 +658,8 @@ class ClientInterceptor(
         new_details = _sync_details(self._starter, details, rpc)
         if rpc is None:
             return continuation(new_details, request)
-        try:
-            with rpc.activated():
-                call = continuation(new_details, request)
-        except Exception as exc:
-            rpc.finish(_Outcome(grpc.StatusCode.UNKNOWN, None, exc))
-            raise
+        with _ClientFinishGuard(rpc), rpc.activated():
+            call = continuation(new_details, request)
         if call.done():
             # A blocking call (__call__ or with_call) returns a finished outcome.
             rpc.finish(_outcome_of_sync_call(call))
@@ -651,12 +676,8 @@ class ClientInterceptor(
         new_details = _sync_details(self._starter, details, rpc)
         if rpc is None:
             return continuation(new_details, request)
-        try:
-            with rpc.activated():
-                call = continuation(new_details, request)
-        except Exception as exc:
-            rpc.finish(_Outcome(grpc.StatusCode.UNKNOWN, None, exc))
-            raise
+        with _ClientFinishGuard(rpc), rpc.activated():
+            call = continuation(new_details, request)
         return cast("_CallIterator[ResponseT]", _SyncStreamCall(call, rpc))
 
     def intercept_unary_unary[RequestT, ResponseT](
@@ -913,18 +934,8 @@ class _AioClientBase:
         new_details = _aio_details(self._starter, details, rpc)
         if rpc is None:
             return await continuation(new_details, request), None
-        try:
-            with rpc.activated():
-                call = await continuation(new_details, request)
-        except asyncio.CancelledError:
-            rpc.finish(_CANCELLED)
-            raise
-        except grpc.aio.AioRpcError as err:
-            rpc.finish(_outcome_of_aio_error(err))
-            raise
-        except Exception as exc:
-            rpc.finish(_Outcome(grpc.StatusCode.UNKNOWN, None, exc))
-            raise
+        with _ClientFinishGuard(rpc), rpc.activated():
+            call = await continuation(new_details, request)
         return call, rpc
 
 

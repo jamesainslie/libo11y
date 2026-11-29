@@ -97,6 +97,28 @@ def _db_error_type(exc: BaseException) -> str:
     return error_type_for_exception(exc)
 
 
+class _CaptureBaseError:
+    """Capture any Exception or BaseException without using except BaseException."""
+
+    __slots__ = ("error",)
+
+    def __init__(self) -> None:
+        self.error: BaseException | None = None
+
+    def __enter__(self) -> _CaptureBaseError:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, tb
+        if exc is not None:
+            self.error = exc
+
+
 class _Instrumenter:
     def __init__(
         self,
@@ -165,18 +187,16 @@ class _Instrumenter:
     ) -> Any:
         has_parent = trace.get_current_span().get_span_context().is_valid
         start_ns = time.perf_counter_ns()
-        raised: BaseException | None = None
+        guard = _CaptureBaseError()
         if not has_parent:
             try:
-                return fn()
-            except Exception as exc:
-                raised = exc
-                raise
+                with guard:
+                    return fn()
             finally:
                 elapsed_s = (time.perf_counter_ns() - start_ns) / 1e9
                 m_attrs = dict(base_attrs)
-                if raised is not None:
-                    m_attrs["error.type"] = _db_error_type(raised)
+                if guard.error is not None:
+                    m_attrs["error.type"] = _db_error_type(guard.error)
                 self.duration.record(elapsed_s, m_attrs)
 
         span_attrs = dict(base_attrs)
@@ -190,15 +210,13 @@ class _Instrumenter:
             set_status_on_exception=False,
         ) as span:
             try:
-                return fn()
-            except Exception as exc:
-                raised = exc
-                raise
+                with guard:
+                    return fn()
             finally:
                 elapsed_s = (time.perf_counter_ns() - start_ns) / 1e9
                 m_attrs = dict(base_attrs)
-                if raised is not None:
-                    err_type = _db_error_type(raised)
+                if guard.error is not None:
+                    err_type = _db_error_type(guard.error)
                     span.set_attribute("error.type", err_type)
                     # Leave status description empty: DB error messages often quote query values.
                     span.set_status(StatusCode.ERROR)

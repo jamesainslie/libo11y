@@ -29,7 +29,7 @@ from opentelemetry.trace import (
 from opentelemetry.util.types import AttributeValue
 
 from libo11y._internal.logging_handler import default_error_handler
-from libo11y._internal.propagators import get_global_propagator
+from libo11y._internal.propagators import egress_cleared_fields, get_global_propagator
 from libo11y.record import Record
 from libo11y.spec import ATTR_DURATION, ATTR_OUTCOME, EVENT_REQUEST_SUMMARY, Outcome
 
@@ -558,8 +558,23 @@ def strip_header_names(names: Iterable[str], headers: MutableMapping[str, str]) 
 
 
 def strip_headers(propagator: TextMapPropagator, headers: MutableMapping[str, str]) -> None:
-    """Remove every header propagator injects, such as traceparent and baggage."""
-    strip_header_names(propagator.fields, headers)
+    """Remove every header propagator injects or clears, such as traceparent and baggage."""
+    strip_header_names(set(propagator.fields) | egress_cleared_fields(propagator), headers)
+
+
+def redirect_strip_fields(
+    propagator: TextMapPropagator,
+    *,
+    cross_origin: bool,
+    allow_prop: bool,
+) -> frozenset[str]:
+    """Return lowercased propagation header names that must be stripped on a redirect copy."""
+    cleared = egress_cleared_fields(propagator)
+    if cross_origin:
+        return frozenset({f.lower() for f in propagator.fields} | cleared)
+    if allow_prop and cleared:
+        return cleared
+    return frozenset()
 
 
 # ---------------------------------------------------------------- server requests

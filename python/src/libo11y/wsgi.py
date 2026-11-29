@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextvars
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol, cast
 from wsgiref.types import StartResponse, WSGIApplication, WSGIEnvironment
@@ -273,8 +273,12 @@ class _ResponseBody:
         close = getattr(self._body, "close", None)
         try:
             if callable(close):
-                with _FinishOnError(_record_close_error):
-                    self._request.run(cast(Callable[[], object], close))
+                if error is not None:
+                    with suppress(Exception):
+                        self._request.run(cast(Callable[[], object], close))
+                else:
+                    with _FinishOnError(_record_close_error):
+                        self._request.run(cast(Callable[[], object], close))
         finally:
             self._request.finish(error if error is not None else close_error)
 
