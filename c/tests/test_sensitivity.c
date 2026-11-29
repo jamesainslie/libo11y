@@ -916,6 +916,271 @@ static void test_record_sibling_budget_invalid_kind_and_key_only_replacer(void) 
     free(big_kv);
 }
 
+typedef struct {
+    o11y_sdk_t *sdk2;
+    bool triggered;
+} nested_sdk_ctx_t;
+
+static bool sdk1_nested_replacer_cb(
+    void *userdata,
+    const char *const *groups,
+    size_t groups_len,
+    const char *key,
+    const o11y_log_value_t *value,
+    o11y_attr_replacement_t *out_replacement) {
+    (void)groups;
+    (void)groups_len;
+    (void)value;
+    (void)out_replacement;
+    nested_sdk_ctx_t *nc = (nested_sdk_ctx_t *)userdata;
+    if (key && strcmp(key, "trigger") == 0 && !nc->triggered) {
+        nc->triggered = true;
+        o11y_log_value_t items[1] = { o11y_log_val_str("sdk2-valid") };
+        o11y_log_attr_t inner[] = { { .key = "keep_cyc", .value = o11y_log_val_array(items, 1) } };
+        o11y_log_info(nc->sdk2, NULL, "nested-from-replacer", inner, 1);
+    }
+    return true;
+}
+
+static bool identity_replacer_cb(
+    void *userdata,
+    const char *const *groups,
+    size_t groups_len,
+    const char *key,
+    const o11y_log_value_t *value,
+    o11y_attr_replacement_t *out_replacement) {
+    (void)userdata;
+    (void)groups;
+    (void)groups_len;
+    (void)key;
+    (void)value;
+    (void)out_replacement;
+    return true;
+}
+
+static bool nested_sink_enabled_cb(void *userdata, o11y_level_t level, bool force_emit) {
+    (void)userdata;
+    (void)level;
+    (void)force_emit;
+    return true;
+}
+
+static o11y_err_t nested_sink_emit_cb(
+    void *userdata,
+    uint64_t time_unix_nano,
+    o11y_level_t level,
+    const char *message,
+    o11y_span_context_t span_context,
+    const o11y_log_attr_t *attrs,
+    size_t attrs_len) {
+    (void)time_unix_nano;
+    (void)level;
+    (void)message;
+    (void)span_context;
+    (void)attrs;
+    (void)attrs_len;
+    nested_sdk_ctx_t *nc = (nested_sdk_ctx_t *)userdata;
+    if (!nc->triggered) {
+        nc->triggered = true;
+        o11y_log_value_t items[1] = { o11y_log_val_str("10.0.0.2") };
+        o11y_log_attr_t inner[] = { { .key = "alias", .value = o11y_log_val_array(items, 1) } };
+        o11y_log_info(nc->sdk2, NULL, "from-sink-to-sdk2", inner, 1);
+    }
+    return O11Y_OK;
+}
+
+static void test_replacer_key_ptr_isolation_and_edge_cases(void) {
+    const uint8_t key32[32] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    };
+
+    o11y_log_value_t empty_map = o11y_log_val_map(NULL, 0);
+    o11y_log_value_t arr_empty_map_items[1] = { empty_map };
+    o11y_log_value_t arr_empty_map = o11y_log_val_array(arr_empty_map_items, 1);
+    o11y_log_value_t arr_42_items[1] = { o11y_log_val_int(42) };
+    o11y_log_value_t arr_42 = o11y_log_val_array(arr_42_items, 1);
+    o11y_log_value_t cyc_42[2];
+    cyc_42[0] = o11y_log_val_int(42);
+    cyc_42[1] = o11y_log_val_array(cyc_42, 2);
+    o11y_log_value_t cyc_42_val = o11y_log_val_array(cyc_42, 2);
+    o11y_log_value_t pure_cyc[1];
+    pure_cyc[0] = o11y_log_val_array(pure_cyc, 1);
+    o11y_log_value_t pure_cyc_val = o11y_log_val_array(pure_cyc, 1);
+
+    char tok_arr_empty[45] = {0}, tok_arr_42[45] = {0}, tok_cyc_42[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&arr_empty_map, key32, sizeof(key32), NULL, tok_arr_empty));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&arr_42, key32, sizeof(key32), NULL, tok_arr_42));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&cyc_42_val, key32, sizeof(key32), NULL, tok_cyc_42));
+    ASSERT_TRUE(strcmp(tok_arr_empty, tok_arr_42) != 0);
+    ASSERT_TRUE(strcmp(tok_cyc_42, tok_arr_42) != 0);
+
+    o11y_test_options_t ropts = o11y_test_options_default();
+    ropts.pii_mode = O11Y_PII_HASH;
+    ropts.pii_hash_key = key32;
+    ropts.pii_hash_key_len = sizeof(key32);
+    ropts.attr_replacer_fn = rename_alias_to_pii_cb;
+
+    o11y_test_recorder_t *rec = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&ropts, &rec, NULL));
+    o11y_sdk_t *sdk = o11y_test_sdk(rec);
+
+    /* 1. Single [{}] renamed to host.ip must hash [{}] canonically. */
+    o11y_log_attr_t single_empty[] = { { .key = "alias", .value = arr_empty_map } };
+    o11y_log_info(sdk, NULL, "single-empty-map-arr", single_empty, 1);
+    const o11y_test_log_t *l_single = o11y_test_find_log(rec, "single-empty-map-arr");
+    ASSERT_NOT_NULL(l_single);
+    ASSERT_EQ_STR(tok_arr_empty, o11y_test_log_attr_str(l_single, "host.ip"));
+
+    /* 2. Duplicate top-level key [alias:[{}], alias:[42]] in o11y_log must hash [42] on the second attr. */
+    o11y_log_attr_t dup_attrs[] = {
+        { .key = "alias", .value = arr_empty_map },
+        { .key = "alias", .value = arr_42 },
+    };
+    o11y_log_info(sdk, NULL, "dup-alias-log", dup_attrs, 2);
+    const o11y_test_log_t *l_dup = o11y_test_find_log(rec, "dup-alias-log");
+    ASSERT_NOT_NULL(l_dup);
+    ASSERT_EQ_STR(tok_arr_42, o11y_test_log_attr_str(l_dup, "host.ip"));
+
+    /* 3. Dotted-key vs group-path collision [host.alias:[{}], host:{alias:[42]}] in o11y_event. */
+    o11y_log_attr_t nested_42[1] = { { .key = "alias", .value = arr_42 } };
+    o11y_log_attr_t dotted_vs_group[] = {
+        { .key = "host.alias", .value = arr_empty_map },
+        o11y_log_kv_map("host", nested_42, 1),
+    };
+    o11y_event(sdk, NULL, "dotted.vs.group", dotted_vs_group, 2);
+
+    /* 4. Per-attribute budget exhaustion inside m1 must not poison m2.keep. */
+    o11y_log_value_t *big_ints = (o11y_log_value_t *)calloc(2050, sizeof(o11y_log_value_t));
+    ASSERT_NOT_NULL(big_ints);
+    for (size_t i = 0; i < 2050; i++) big_ints[i] = o11y_log_val_int((int64_t)i);
+    o11y_log_value_t survive_items[1] = { o11y_log_val_str("must-survive") };
+    o11y_log_attr_t m1_members[2] = {
+        { .key = "big", .value = o11y_log_val_array(big_ints, 2050) },
+        { .key = "keep", .value = pure_cyc_val },
+    };
+    o11y_log_attr_t m2_members[1] = {
+        { .key = "keep", .value = o11y_log_val_array(survive_items, 1) },
+    };
+    o11y_log_attr_t two_maps[] = {
+        o11y_log_kv_map("m", m1_members, 2),
+        o11y_log_kv_map("m", m2_members, 1),
+    };
+    o11y_log_info(sdk, NULL, "two-m-maps", two_maps, 2);
+    free(big_ints);
+
+    /* 5. Empty-key inline groups in o11y_event must not invalidate earlier inline groups. */
+    o11y_log_attr_t inline1[1] = { { .key = "alias", .value = cyc_42_val } };
+    o11y_log_attr_t inline2[1] = { o11y_log_kv_int("other", 1) };
+    o11y_log_attr_t inline_groups[] = {
+        o11y_log_kv_map("", inline1, 1),
+        o11y_log_kv_map("", inline2, 1),
+    };
+    o11y_event(sdk, NULL, "inline.groups.event", inline_groups, 2);
+    const o11y_test_log_t *e_inline = o11y_test_find_event(rec, "inline.groups.event");
+    ASSERT_NOT_NULL(e_inline);
+    ASSERT_EQ_STR(tok_cyc_42, o11y_test_log_attr_str(e_inline, "host.ip"));
+
+    /* 6. Dropped invalid-kind override in o11y_event must not invalidate earlier surviving alias. */
+    o11y_log_value_t invalid_val;
+    memset(&invalid_val, 0, sizeof(invalid_val));
+    invalid_val.kind = (o11y_log_value_kind_t)99;
+    o11y_log_attr_t invalid_override[] = {
+        { .key = "alias", .value = cyc_42_val },
+        { .key = "alias", .value = invalid_val },
+    };
+    o11y_event(sdk, NULL, "invalid.override.event", invalid_override, 2);
+    const o11y_test_log_t *e_inv = o11y_test_find_event(rec, "invalid.override.event");
+    ASSERT_NOT_NULL(e_inv);
+    ASSERT_EQ_STR(tok_cyc_42, o11y_test_log_attr_str(e_inv, "host.ip"));
+
+    /* Check console lines for cases 3 and 4 independently. */
+    const char *con = o11y_test_console_output(rec, NULL);
+    ASSERT_NOT_NULL(con);
+    char *copy = (char *)malloc(strlen(con) + 1);
+    ASSERT_NOT_NULL(copy);
+    strcpy(copy, con);
+    bool saw_dg = false, saw_two_m = false;
+    char *line = copy;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strstr(line, "\"dotted.vs.group\"")) {
+            ASSERT_STR_CONTAINS(line, tok_arr_42);
+            ASSERT_TRUE(strstr(line, tok_arr_empty) == NULL);
+            saw_dg = true;
+        } else if (strstr(line, "\"two-m-maps\"")) {
+            ASSERT_STR_CONTAINS(line, "must-survive");
+            saw_two_m = true;
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    free(copy);
+    ASSERT_TRUE(saw_dg && saw_two_m);
+    o11y_test_destroy(rec);
+
+    /* 7. Cross-SDK nested logging inside attr_replacer_fn must not leak SDK1's ReplacerContext into SDK2. */
+    o11y_test_options_t sdk2_drop_opts = o11y_test_options_default();
+    sdk2_drop_opts.pii_mode = O11Y_PII_DROP;
+    sdk2_drop_opts.attr_replacer_fn = identity_replacer_cb;
+    o11y_test_recorder_t *rec2_drop = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&sdk2_drop_opts, &rec2_drop, NULL));
+
+    nested_sdk_ctx_t nc_rep = { .sdk2 = o11y_test_sdk(rec2_drop), .triggered = false };
+    o11y_test_options_t sdk1_rep_opts = o11y_test_options_default();
+    sdk1_rep_opts.pii_mode = O11Y_PII_HASH;
+    sdk1_rep_opts.pii_hash_key = key32;
+    sdk1_rep_opts.pii_hash_key_len = sizeof(key32);
+    sdk1_rep_opts.attr_replacer_fn = sdk1_nested_replacer_cb;
+    sdk1_rep_opts.attr_replacer_userdata = &nc_rep;
+    o11y_test_recorder_t *rec1_rep = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&sdk1_rep_opts, &rec1_rep, NULL));
+
+    o11y_log_attr_t trigger_attrs[] = {
+        o11y_log_kv_str("trigger", "go"),
+        { .key = "keep_cyc", .value = pure_cyc_val },
+    };
+    o11y_log_info(o11y_test_sdk(rec1_rep), NULL, "outer-trigger", trigger_attrs, 2);
+    ASSERT_TRUE(nc_rep.triggered);
+    const char *sdk2_drop_con = o11y_test_console_output(rec2_drop, NULL);
+    ASSERT_NOT_NULL(sdk2_drop_con);
+    ASSERT_STR_CONTAINS(sdk2_drop_con, "sdk2-valid");
+    o11y_test_destroy(rec1_rep);
+    o11y_test_destroy(rec2_drop);
+
+    /* 8. Cross-SDK nested logging inside extra_log_sinks must not overwrite SDK2's value with SDK1's value. */
+    o11y_test_options_t sdk2_allow_opts = o11y_test_options_default();
+    sdk2_allow_opts.pii_mode = O11Y_PII_ALLOW;
+    sdk2_allow_opts.attr_replacer_fn = rename_alias_to_pii_cb;
+    o11y_test_recorder_t *rec2_allow = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&sdk2_allow_opts, &rec2_allow, NULL));
+
+    nested_sdk_ctx_t nc_sink = { .sdk2 = o11y_test_sdk(rec2_allow), .triggered = false };
+    o11y_log_sink_t sink_list[1] = {
+        { .userdata = &nc_sink, .enabled = nested_sink_enabled_cb, .emit = nested_sink_emit_cb },
+    };
+    o11y_test_options_t sdk1_sink_opts = o11y_test_options_default();
+    sdk1_sink_opts.pii_mode = O11Y_PII_HASH;
+    sdk1_sink_opts.pii_hash_key = key32;
+    sdk1_sink_opts.pii_hash_key_len = sizeof(key32);
+    sdk1_sink_opts.attr_replacer_fn = identity_replacer_cb;
+    sdk1_sink_opts.extra_log_sinks = sink_list;
+    sdk1_sink_opts.extra_log_sinks_len = 1;
+    o11y_test_recorder_t *rec1_sink = NULL;
+    ASSERT_EQ_ERR(O11Y_OK, o11y_test_start(&sdk1_sink_opts, &rec1_sink, NULL));
+
+    o11y_log_info(o11y_test_sdk(rec1_sink), NULL, "outer-sink-log", single_empty, 1);
+    ASSERT_TRUE(nc_sink.triggered);
+    const char *sdk2_allow_con = o11y_test_console_output(rec2_allow, NULL);
+    ASSERT_NOT_NULL(sdk2_allow_con);
+    ASSERT_STR_CONTAINS(sdk2_allow_con, "10.0.0.2");
+    ASSERT_TRUE(strstr(sdk2_allow_con, "[{}]") == NULL);
+    o11y_test_destroy(rec1_sink);
+    o11y_test_destroy(rec2_allow);
+}
+
 int main(void) {
     RUN_TEST(test_spec_lookup_tables);
     RUN_TEST(test_secret_and_pii_drop_across_signals);
@@ -923,5 +1188,6 @@ int main(void) {
     RUN_TEST(test_invalid_app_registry_fails_init);
     RUN_TEST(test_out_params_zeroed_nested_bounds_and_violations_signal);
     RUN_TEST(test_record_sibling_budget_invalid_kind_and_key_only_replacer);
+    RUN_TEST(test_replacer_key_ptr_isolation_and_edge_cases);
     TEST_SUMMARY("test_sensitivity");
 }

@@ -53,8 +53,8 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 		target_triple="${C_RELEASE_TARGET:-${arch}-linux-gnu.2.28}"
 		target_cpu="${C_RELEASE_CPU:-baseline}"
 		build_target_args+=("-Dtarget=$target_triple" "-Dcpu=$target_cpu")
-		if [[ "$target_triple" == *.gnu.* ]]; then
-			max_glibc="${target_triple##*.gnu.}"
+		if [[ "$target_triple" == *-gnu.* ]]; then
+			max_glibc="${target_triple##*-gnu.}"
 		fi
 		if [[ "$arch" == "x86_64" && "$target_cpu" == "baseline" ]]; then
 			check_no_avx=1
@@ -112,17 +112,21 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 	nm -g --defined-only "$prefix/lib/libo11ytest.a" | awk 'NF == 3 && $2 ~ /[TWDBRS]/ && $3 == "o11y_test_start" {found=1} END {exit !found}' ||
 		fail "libo11ytest.a missing o11y_test_start"
 	if [[ -n "$max_glibc" ]]; then
+		ver_info="$(readelf --version-info "$prefix/lib/libo11y.so")"
+		glibc_vers="$(printf '%s\n' "$ver_info" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -Vu || true)"
+		[[ -n "$glibc_vers" ]] || fail "libo11y.so had no GLIBC version references to verify against GLIBC_$max_glibc"
 		while IFS= read -r ver; do
 			[[ -z "$ver" ]] && continue
 			if [[ "$(printf '%s\n%s\n' "$ver" "$max_glibc" | sort -V | tail -n 1)" != "$max_glibc" ]]; then
 				fail "libo11y.so requires GLIBC_$ver, exceeding baseline GLIBC_$max_glibc"
 			fi
-		done < <(readelf --version-info "$prefix/lib/libo11y.so" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -Vu)
+		done <<<"$glibc_vers"
 	fi
 	if [[ "$check_no_avx" -eq 1 ]]; then
-		if objdump -d "$prefix/lib/libo11y.so" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" "$prefix/bin/libo11y" | grep -qE '%[yz]mm[0-9]|vzeroupper'; then
-			fail "baseline x86_64 artifact contains AVX/AVX-512 instructions"
+		if objdump -d "$prefix/lib/libo11y.so" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" "$prefix/bin/libo11y" | grep -qE '%[yz]mm[0-9]|vzeroupper|[[:space:]]v[a-z0-9]+[[:space:]].*%xmm'; then
+			fail "baseline x86_64 artifact contains AVX/VEX/AVX-512 instructions"
 		fi
+		echo "c-release-check: verified Linux baseline (GLIBC <= ${max_glibc:-unset}, no AVX/VEX instructions)"
 	fi
 elif [[ "$(uname -s)" == "Darwin" ]]; then
 	otool -D "$prefix/lib/libo11y.dylib" | tail -n 1 | grep -qxF "@rpath/libo11y.$abi_ver.dylib" ||

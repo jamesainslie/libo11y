@@ -1721,15 +1721,21 @@ jobs:
           mkdir -p "$prefix" "$dist"
           (cd c && zig build -j4 -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu.2.28 -Dcpu=baseline --prefix "$prefix")
           max_glibc="2.28"
+          ver_info="$(readelf --version-info "$prefix/lib/libo11y.so")"
+          glibc_vers="$(printf '%s\n' "$ver_info" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -Vu || true)"
+          if [[ -z "$glibc_vers" ]]; then
+            echo "libo11y.so had no GLIBC version references to verify against GLIBC_$max_glibc" >&2
+            exit 1
+          fi
           while IFS= read -r ver; do
             [[ -z "$ver" ]] && continue
             if [[ "$(printf '%s\n%s\n' "$ver" "$max_glibc" | sort -V | tail -n 1)" != "$max_glibc" ]]; then
               echo "libo11y.so requires GLIBC_$ver, exceeding baseline GLIBC_$max_glibc" >&2
               exit 1
             fi
-          done < <(readelf --version-info "$prefix/lib/libo11y.so" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -Vu)
-          if objdump -d "$prefix/lib/libo11y.so" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" "$prefix/bin/libo11y" | grep -qE '%[yz]mm[0-9]|vzeroupper'; then
-            echo "baseline x86_64 artifact contains AVX/AVX-512 instructions" >&2
+          done <<<"$glibc_vers"
+          if objdump -d "$prefix/lib/libo11y.so" "$prefix/lib/libo11y.a" "$prefix/lib/libo11ytest.a" "$prefix/bin/libo11y" | grep -qE '%[yz]mm[0-9]|vzeroupper|[[:space:]]v[a-z0-9]+[[:space:]].*%xmm'; then
+            echo "baseline x86_64 artifact contains AVX/VEX/AVX-512 instructions" >&2
             exit 1
           fi
           cp LICENSE c/README.md c/CHANGELOG.md "$prefix/"
