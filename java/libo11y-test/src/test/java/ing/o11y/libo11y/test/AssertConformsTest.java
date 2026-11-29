@@ -47,6 +47,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -495,7 +497,34 @@ class AssertConformsTest {
                 O11yRecorder.start(b -> b.addSpanProcessor(spanProcessorFlushing(CompletableResultCode::ofFailure)))) {
             AssertionError err = conformanceFailure(rec);
             assertTrue(
-                    err.getMessage().contains("flushing the trace and log pipelines before the checks failed"),
+                    err.getMessage().contains("flushing the traces pipeline before the checks failed"),
+                    err.getMessage());
+        }
+    }
+
+    @Test
+    void failedBatchSpanExportFailsTheChecks() {
+        io.opentelemetry.sdk.trace.export.SpanExporter failing = new io.opentelemetry.sdk.trace.export.SpanExporter() {
+            @Override
+            public CompletableResultCode export(java.util.Collection<SpanData> spans) {
+                return CompletableResultCode.ofFailure();
+            }
+
+            @Override
+            public CompletableResultCode flush() {
+                return CompletableResultCode.ofSuccess();
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        try (O11yRecorder rec = O11yRecorder.start(b -> b.spanExporter(failing))) {
+            rec.telemetry().tracer("app").spanBuilder("op").startSpan().end();
+            AssertionError err = conformanceFailure(rec);
+            assertTrue(
+                    err.getMessage().contains("flushing the traces pipeline before the checks failed"),
                     err.getMessage());
         }
     }
@@ -518,10 +547,46 @@ class AssertConformsTest {
             AssertionError err = conformanceFailure(rec);
             pending.succeed();
             assertTrue(
-                    err.getMessage().contains("flushing the trace and log pipelines before the checks timed out"),
+                    err.getMessage().contains("flushing the logs pipeline before the checks timed out"),
                     err.getMessage());
             // The checks still run after a failed flush, so every problem is reported at once.
             assertTrue(err.getMessage().contains("missing required attribute"), err.getMessage());
+        }
+    }
+
+    @Test
+    void synchronouslyBlockedTraceFlushStillHonorsDeadlineAndFlushesLogs() {
+        CountDownLatch release = new CountDownLatch(1);
+        io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter batchedLogs =
+                io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter.create();
+        SpanProcessor blocking = spanProcessorFlushing(() -> {
+            try {
+                release.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            return CompletableResultCode.ofSuccess();
+        });
+        try (O11yRecorder rec = O11yRecorder.start(b -> b.addSpanProcessor(blocking)
+                .addLogRecordProcessor(io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor.builder(batchedLogs)
+                        .setScheduleDelay(java.time.Duration.ofHours(1))
+                        .build()))) {
+            rec.telemetry().logger().info("buffered-log");
+            assertEquals(0, batchedLogs.getFinishedLogRecordItems().size());
+            long start = System.nanoTime();
+            AssertionError err = conformanceFailure(rec);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(
+                    err.getMessage().contains("flushing the traces pipeline before the checks timed out"),
+                    err.getMessage());
+            assertTrue(elapsedMs < 8_000, "assertConforms blocked past flush deadline: " + elapsedMs + " ms");
+            assertEquals(
+                    1,
+                    batchedLogs.getFinishedLogRecordItems().size(),
+                    "log pipeline must still flush while trace forceFlush blocks synchronously");
+            release.countDown();
+        } finally {
+            release.countDown();
         }
     }
 
