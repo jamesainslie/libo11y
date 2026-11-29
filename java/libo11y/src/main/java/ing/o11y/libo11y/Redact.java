@@ -146,6 +146,12 @@ public final class Redact {
      * text, keeping only its length. Like {@link Secret} it is protected through {@code
      * toString()} and is not {@link java.io.Serializable}. Read the value with {@link #expose()}.
      *
+     * <p>A mask never weakens a stricter protection the wrapped value carries. A wrapped {@link
+     * Secret} renders {@value Redact#REDACTED}, and any other value that is not a scalar renders as
+     * {@link Redact#scrub(Object)} renders it under a mask: fields marked to redact or omit keep
+     * that protection, and every other leaf is masked. {@code toString()} then returns the text of
+     * that protected form, such as {@code {number=XXXX, cvv=REDACTED}} for a record.
+     *
      * @param <T> the wrapped type
      */
     public static final class Masked<T extends @Nullable Object> {
@@ -183,7 +189,7 @@ public final class Redact {
         /** Returns the masked text: empty for a null value. */
         @Override
         public String toString() {
-            return value == null ? "" : maskValue(value);
+            return value == null ? "" : String.valueOf(new Walk().protect(value, Level.MASK, 0));
         }
     }
 
@@ -213,9 +219,12 @@ public final class Redact {
      *
      * <p>Under no protection, strings, numbers, booleans, characters, enums, byte arrays and other
      * primitive arrays are returned unchanged, so every input the sensitivity policy tokenizes
-     * keeps its token. Maps become maps with string keys, and iterables and object arrays become
-     * lists. Under a mask, a map becomes a map keyed by sorted position, each entry holding the
-     * masked key and the protected value, so masked keys cannot collide. A {@link Throwable}
+     * keeps its token. Maps become maps keyed by each key's text, in the map's own order, so the
+     * sensitivity policy still judges every entry on its own dotted key. A key whose type could
+     * carry protection renders as {@value #REDACTED}, and the values of keys that render the same
+     * text are listed, in map order, under that one key. Iterables and object arrays become lists.
+     * Under a mask, a map becomes a map keyed by sorted position, each entry holding the masked key
+     * and the protected value, so masked keys cannot collide. A {@link Throwable}
      * renders as its {@code toString()}, masked under a mask, when nothing reachable from it (its
      * fields, its cause chain and its suppressed errors) could carry protection, and as {@value
      * #REDACTED} otherwise, because its message may fold that content into its text, as Go renders
@@ -280,7 +289,9 @@ public final class Redact {
                 return REDACTED;
             }
             if (value instanceof Masked<?> m) {
-                return m.toString();
+                Object inner = m.expose();
+                // Strictest wins: the mask is a floor, so a Secret or a redacted field inside stays so.
+                return inner == null ? "" : protectNonNull(inner, floor.max(Level.MASK), depth);
             }
             if (isScalar(value)) {
                 return floor == Level.MASK ? maskValue(value) : value;
@@ -329,34 +340,35 @@ public final class Redact {
         }
 
         /**
-         * Renders a map as Go does. Entries are keyed by their key text, in the map's own order.
-         * Under a mask, or when a key renders REDACTED or two keys render the same text, entries
-         * are instead keyed by sorted position and each holds the protected key and value, so
-         * protected keys cannot collide.
+         * Renders a map. Under no protection, entries are keyed by their key text, in the map's
+         * own order, as Go's log classifier walks a map: the key text is what the sensitivity
+         * policy judges the entry on, so it must survive. A key that could carry protection
+         * renders REDACTED, and the values of keys with the same text are listed under that key.
+         * Under a mask, as in Go's redact.Struct, entries are keyed by sorted position and each
+         * holds the masked key and the protected value, so masked keys cannot collide.
          */
         private Map<String, Object> protectMap(Map<?, ?> map, Level floor, int depth) {
             List<KeyedValue> entries = new ArrayList<>(map.size());
-            Set<String> texts = new HashSet<>();
-            boolean positional = floor == Level.MASK;
             for (Map.Entry<?, ?> e : map.entrySet()) {
                 Object key = e.getKey();
                 boolean redacted = key != null && mayCarryProtection(key.getClass());
                 String text = redacted ? REDACTED : String.valueOf(key);
-                positional = positional || redacted || !texts.add(text);
                 entries.add(new KeyedValue(text, redacted, e.getValue()));
             }
             Map<String, Object> out = new LinkedHashMap<>();
-            if (!positional) {
+            if (floor != Level.MASK) {
+                Map<String, List<@Nullable Object>> byText = new LinkedHashMap<>();
                 for (KeyedValue e : entries) {
-                    out.put(e.text(), protect(e.value(), floor, depth + 1));
+                    byText.computeIfAbsent(e.text(), k -> new ArrayList<>(1)).add(protect(e.value(), floor, depth + 1));
                 }
+                byText.forEach((text, values) -> out.put(text, values.size() == 1 ? values.get(0) : values));
                 return out;
             }
             entries.sort(Comparator.comparing(KeyedValue::text, Redact::compareUtf8));
             for (int i = 0; i < entries.size(); i++) {
                 KeyedValue e = entries.get(i);
                 Map<String, Object> entry = new LinkedHashMap<>();
-                entry.put("key", floor == Level.MASK && !e.redacted() ? mask(e.text()) : e.text());
+                entry.put("key", e.redacted() ? e.text() : mask(e.text()));
                 entry.put("value", protect(e.value(), floor, depth + 1));
                 out.put(Integer.toString(i), entry);
             }
@@ -559,7 +571,8 @@ public final class Redact {
     private static final ClassValue<Boolean> MAY_CARRY = new ClassValue<>() {
         @Override
         protected Boolean computeValue(Class<?> type) {
-            return scanType(type, new HashSet<>(), 0);
+            // A value's own class is concrete; a bare Object has no state to protect.
+            return type != Object.class && scanType(type, new HashSet<>(), 0);
         }
     };
 
@@ -567,8 +580,11 @@ public final class Redact {
      * Reports whether a value of {@code cls} could hold something {@link #scrub(Object)} must
      * protect: an {@link O11yRedact} annotation on any field or component reachable through its
      * declared field types (generic arguments and array components included), or a {@link Secret}
-     * or {@link Masked}. Platform types count as clean. Scans deeper than {@link #MAX_DEPTH} fail
-     * closed.
+     * or {@link Masked}. As in Go, a component whose content is unknown until run time fails
+     * closed: a field typed {@code Object}, an interface, an abstract class or a type variable, and
+     * a platform container whose element type is one of those, such as {@code Map<String,
+     * Object>} or a raw {@code List}. A platform container is judged by its type arguments, and
+     * other platform types count as clean. Scans deeper than {@link #MAX_DEPTH} fail closed.
      */
     static boolean mayCarryProtection(Class<?> cls) {
         return MAY_CARRY.get(cls);
@@ -582,7 +598,9 @@ public final class Redact {
             return false;
         }
         if (type instanceof ParameterizedType p) {
-            if (scanType(p.getRawType(), seen, depth + 1)) {
+            // A platform generic such as Map<K, V> or Optional<T> holds what its arguments name.
+            boolean platform = p.getRawType() instanceof Class<?> raw && isPlatformClass(raw);
+            if (!platform && scanType(p.getRawType(), seen, depth + 1)) {
                 return true;
             }
             for (Type arg : p.getActualTypeArguments()) {
@@ -620,7 +638,15 @@ public final class Redact {
         if (c.isArray()) {
             return scanType(c.getComponentType(), seen, depth + 1);
         }
-        if (c.isPrimitive() || isPlatformClass(c)) {
+        if (c.isPrimitive()) {
+            return false;
+        }
+        boolean open = c.isInterface() || (Modifier.isAbstract(c.getModifiers()) && !c.isEnum() && !isPlatformClass(c));
+        if (c == Object.class || open) {
+            // What the field holds is unknown until run time.
+            return true;
+        }
+        if (isPlatformClass(c)) {
             return false;
         }
         if (c.isRecord()) {
