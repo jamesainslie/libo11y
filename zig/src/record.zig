@@ -42,13 +42,14 @@ pub const Record = struct {
         defer r.mutex.unlock(r.io);
         const arena = r.arena.allocator();
         const lv = if (@TypeOf(value) == log_record.Value)
-            copyLogValue(arena, value) catch return
+            redact.cloneLogValueGraph(arena, r.gpa, value, 0) catch return
         else
             redact.toLogValue(arena, value) catch return;
         r.setLocked(arena, key, lv);
     }
 
-    /// Sets every field of an anonymous struct (or slice of `log_record.KeyValue`).
+    /// Sets every field of an anonymous struct, a slice of
+    /// `log_record.KeyValue`, or a pointer to an array of `log_record.KeyValue`.
     pub fn setAttrs(r: *Record, attrs: anytype) void {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
@@ -57,20 +58,32 @@ pub const Record = struct {
         if (T == []const log_record.KeyValue or T == []log_record.KeyValue) {
             for (attrs) |kv| {
                 if (kv.key.len == 0) continue;
-                const val = copyLogValue(arena, kv.value) catch continue;
+                const val = redact.cloneLogValueGraph(arena, r.gpa, kv.value, 0) catch continue;
                 r.setLocked(arena, kv.key, val);
             }
             return;
         }
         const info = @typeInfo(T);
+        if (info == .pointer and info.pointer.size == .one) {
+            const child = @typeInfo(info.pointer.child);
+            if (child == .array and child.array.child == log_record.KeyValue) {
+                for (attrs[0..]) |kv| {
+                    if (kv.key.len == 0) continue;
+                    const val = redact.cloneLogValueGraph(arena, r.gpa, kv.value, 0) catch continue;
+                    r.setLocked(arena, kv.key, val);
+                }
+                return;
+            }
+        }
         if (info == .@"struct") {
             inline for (info.@"struct".field_names) |fname| {
-                const lv = redact.toLogValue(arena, @field(attrs, fname)) catch continue;
-                r.setLocked(arena, fname, lv);
+                if (redact.toLogValue(arena, @field(attrs, fname))) |lv| {
+                    r.setLocked(arena, fname, lv);
+                } else |_| {}
             }
             return;
         }
-        @compileError("Record.setAttrs expects a struct or []const log_record.KeyValue, got " ++ @typeName(T));
+        @compileError("Record.setAttrs expects a struct, []const log_record.KeyValue, or pointer to [N]log_record.KeyValue, got " ++ @typeName(T));
     }
 
     /// Increments an integer counter on the wide event, creating it at `delta`
@@ -130,7 +143,7 @@ pub const Record = struct {
         for (out, r.entries.items) |*dst, src| {
             dst.* = .{
                 .key = try arena.dupe(u8, src.key),
-                .value = try copyLogValue(arena, src.value),
+                .value = try redact.cloneLogValueGraph(arena, r.gpa, src.value, 0),
             };
         }
         return out;
@@ -224,77 +237,6 @@ fn attrsFromAny(arena: Allocator, attrs: anytype) Allocator.Error![]const log_re
         return out;
     }
     @compileError("expected struct or []const log_record.KeyValue, got " ++ @typeName(T));
-}
-
-/// Copies `v` into `arena`, breaking active-ancestor cycles (keyed by kind,
-/// pointer, and slice length so acyclic prefix subslices are preserved) and
-/// capping nesting depth at `max_copy_depth`. Wide arrays and maps are kept
-/// whole so `Record.emitEvent` produces the same PII hash tokens as
-/// `Telemetry.event`; the log pipeline enforces its node budget on emission.
-const max_copy_depth: u32 = log_record.max_value_depth + 1;
-
-fn copyLogValue(arena: Allocator, v: log_record.Value) Allocator.Error!log_record.Value {
-    var state: CopyState = .{};
-    return copyBounded(arena, v, max_copy_depth, &state);
-}
-
-const CopyAncestor = struct {
-    is_map: bool,
-    addr: usize,
-    len: usize,
-};
-
-const CopyState = struct {
-    ancestors: [max_copy_depth]CopyAncestor = undefined,
-    ancestor_len: usize = 0,
-
-    fn contains(s: *const CopyState, is_map: bool, addr: usize, len: usize) bool {
-        for (s.ancestors[0..s.ancestor_len]) |a| {
-            if (a.is_map == is_map and a.addr == addr and a.len == len) return true;
-        }
-        return false;
-    }
-};
-
-fn copyBounded(arena: Allocator, v: log_record.Value, depth_left: u32, state: *CopyState) Allocator.Error!log_record.Value {
-    return switch (v) {
-        .empty, .bool, .int, .double => v,
-        .string => |s| .{ .string = try arena.dupe(u8, s) },
-        .bytes => |b| .{ .bytes = try arena.dupe(u8, b) },
-        .array => |items| blk: {
-            if (items.len == 0) break :blk .{ .array = &.{} };
-            if (depth_left == 0) break :blk .empty;
-            const addr = @intFromPtr(items.ptr);
-            if (state.contains(false, addr, items.len) or state.ancestor_len >= state.ancestors.len) break :blk .empty;
-            state.ancestors[state.ancestor_len] = .{ .is_map = false, .addr = addr, .len = items.len };
-            state.ancestor_len += 1;
-            defer state.ancestor_len -= 1;
-
-            const out = try arena.alloc(log_record.Value, items.len);
-            for (out, items) |*dst, item| {
-                dst.* = try copyBounded(arena, item, depth_left - 1, state);
-            }
-            break :blk .{ .array = out };
-        },
-        .map => |pairs| blk: {
-            if (pairs.len == 0) break :blk .{ .map = &.{} };
-            if (depth_left == 0) break :blk .empty;
-            const addr = @intFromPtr(pairs.ptr);
-            if (state.contains(true, addr, pairs.len) or state.ancestor_len >= state.ancestors.len) break :blk .empty;
-            state.ancestors[state.ancestor_len] = .{ .is_map = true, .addr = addr, .len = pairs.len };
-            state.ancestor_len += 1;
-            defer state.ancestor_len -= 1;
-
-            const out = try arena.alloc(log_record.KeyValue, pairs.len);
-            for (out, pairs) |*dst, p| {
-                dst.* = .{
-                    .key = try arena.dupe(u8, p.key),
-                    .value = try copyBounded(arena, p.value, depth_left - 1, state),
-                };
-            }
-            break :blk .{ .map = out };
-        },
-    };
 }
 
 const testing = std.testing;
@@ -408,7 +350,7 @@ test "Record.max ignores NaN" {
     try testing.expectEqual(@as(f64, 12.5), snap[0].value.double);
 }
 
-test "Record.setAttrs cuts self-referential containers at first cycle and keeps acyclic prefix subslices" {
+test "Record.setAttrs preserves isomorphic cycles, acyclic prefix subslices, and pointer-to-array inputs" {
     var rec = Record.init(testing.allocator, testing.io);
     defer rec.deinit();
 
@@ -424,10 +366,12 @@ test "Record.setAttrs cuts self-referential containers at first cycle and keeps 
     for (wide) |*item| item.* = .{ .int = 7 };
     wide[0] = .{ .array = wide };
 
-    rec.setAttrs(@as([]const log_record.KeyValue, &.{
+    const kvs = [_]log_record.KeyValue{
         .{ .key = "prefix", .value = .{ .array = &prefix_arr } },
         .{ .key = "wide_cycle", .value = .{ .array = wide } },
-    }));
+    };
+    // Pass *const [2]log_record.KeyValue directly (pointer-to-array).
+    rec.setAttrs(&kvs);
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -441,9 +385,37 @@ test "Record.setAttrs cuts self-referential containers at first cycle and keeps 
     try testing.expectEqual(@as(usize, 1), copied_prefix[1].array.len);
     try testing.expectEqual(@as(i64, 42), copied_prefix[1].array[0].int);
 
-    // Wide array keeps all 2100 elements while cutting the back-edge at index 0.
+    // Wide self-referential array keeps all 2100 elements and points back to its
+    // own arena-owned slice (not the caller's buffer).
     const copied_wide = log_record.find(snap, "wide_cycle").?.array;
     try testing.expectEqual(@as(usize, 2100), copied_wide.len);
-    try testing.expectEqual(log_record.Value.empty, copied_wide[0]);
+    try testing.expectEqual(copied_wide.ptr, copied_wide[0].array.ptr);
+    try testing.expect(copied_wide.ptr != wide.ptr);
     try testing.expectEqual(@as(i64, 7), copied_wide[2099].int);
+}
+
+test "Record memoizes a 20-level binary DAG in O(distinct nodes)" {
+    var rec = Record.init(testing.allocator, testing.io);
+    defer rec.deinit();
+
+    var leaf = [_]log_record.Value{ .{ .int = 1 }, .{ .int = 2 } };
+    var levels: [20][2]log_record.Value = undefined;
+    levels[0] = .{ .{ .array = &leaf }, .{ .array = &leaf } };
+    for (1..levels.len) |i| {
+        const prev: log_record.Value = .{ .array = &levels[i - 1] };
+        levels[i] = .{ prev, prev };
+    }
+    const root: log_record.Value = .{ .array = &levels[levels.len - 1] };
+
+    rec.set("dag", root);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const snap = try rec.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.len);
+    // Both children at the top level share the same memoized slice copy.
+    const copied_root = snap[0].value.array;
+    try testing.expectEqual(@as(usize, 2), copied_root.len);
+    try testing.expectEqual(copied_root[0].array.ptr, copied_root[1].array.ptr);
+    // Total arena bytes for a 20-level binary DAG must stay tiny (well under 64 KiB).
+    try testing.expect(arena.queryCapacity() < 64 * 1024);
 }

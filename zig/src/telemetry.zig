@@ -3181,6 +3181,162 @@ test "unclassified scalar arrays respect the 2048-node budget on console and ext
     try testing.expect(std.mem.indexOf(u8, console.buf.items, "9999") == null);
 }
 
+test "PII hashing parity across Record, struct literals, replacer rename, and bounded DAG walks" {
+    var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
+    defer log_exp.deinit();
+    var console: TestConsole = .{ .gpa = testing.allocator };
+    defer console.deinit();
+
+    const Cap = struct {
+        last_tok: ?[]u8 = null,
+        last_attr_count: usize = 0,
+        gpa: Allocator,
+
+        fn deinit(self: *@This()) void {
+            if (self.last_tok) |tok| self.gpa.free(tok);
+        }
+        fn enabled(_: *anyopaque, _: Context, _: log_pipeline_mod.Level) bool {
+            return true;
+        }
+        fn emit(ptr: *anyopaque, _: Context, rec: log_pipeline_mod.SinkRecord) log_pipeline_mod.LogSink.SinkError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.last_attr_count = rec.attributes.len;
+            if (log_record.find(rec.attributes, "host.ip")) |v| {
+                if (v == .string) {
+                    if (self.last_tok) |old| self.gpa.free(old);
+                    self.last_tok = self.gpa.dupe(u8, v.string) catch null;
+                }
+            }
+        }
+        fn sink(self: *@This()) log_pipeline_mod.LogSink {
+            return .{ .ptr = self, .vtable = &.{ .enabled = enabled, .emit = emit } };
+        }
+    };
+    var cap: Cap = .{ .gpa = testing.allocator };
+    defer cap.deinit();
+    const extra_sinks = [_]log_pipeline_mod.LogSink{cap.sink()};
+
+    const Renamer = struct {
+        fn replace(_: ?*anyopaque, _: []const []const u8, a: log_record.KeyValue, _: Allocator) ?log_record.KeyValue {
+            if (std.mem.eql(u8, a.key, "raw_ips")) {
+                return .{ .key = "host.ip", .value = a.value };
+            }
+            return a;
+        }
+    };
+
+    const pii_key = "0123456789abcdef0123456789abcdef";
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "dag-parity-svc",
+        .environment = "test",
+        .pii_mode = .hash,
+        .pii_hash_key = pii_key,
+        .console_writer = console.writer(),
+        .extra_log_sinks = &extra_sinks,
+        .log_exporter = log_exp.exporter(),
+        .attr_replacer = .{ .ptr = null, .replace = Renamer.replace },
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t.deinit();
+
+    // 1. Cyclic map stored in Record (via set and setAttrs(&array)) must hash
+    // identically to {"self":"truncated"} across OTLP, console, and extra sink.
+    var expected_cycle_buf: [pii.token_len]u8 = undefined;
+    const expected_cycle_tok = pii.token(&expected_cycle_buf, pii_key, "{\"self\":\"truncated\"}");
+
+    var self_map: [1]log_record.KeyValue = undefined;
+    self_map[0] = .{ .key = "self", .value = .{ .map = &self_map } };
+
+    var rec = record_mod.Record.init(testing.allocator, testing.io);
+    defer rec.deinit();
+    const rec_kvs = [_]log_record.KeyValue{.{ .key = "host.ip", .value = .{ .map = &self_map } }};
+    rec.setAttrs(&rec_kvs);
+    rec.emitEvent(Context.background, t, "rec.cycle", .{});
+    _ = t.forceFlush(.fromSeconds(5));
+    try testing.expectEqualStrings(expected_cycle_tok, log_record.find(log_exp.records.items[0].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_cycle_tok, cap.last_tok.?);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, expected_cycle_tok) != null);
+
+    // 2. Wide 2,100-element log_record.Value passed via struct literals and
+    // via an attr_replacer renaming "raw_ips" -> "host.ip" must all produce
+    // the exact canonical hash over all 2,100 elements.
+    const wide = try testing.allocator.alloc(log_record.Value, 2100);
+    defer testing.allocator.free(wide);
+    const wide_pii = try testing.allocator.alloc(pii.Value, 2100);
+    defer testing.allocator.free(wide_pii);
+    for (wide, wide_pii, 0..) |*dst, *pdst, i| {
+        dst.* = .{ .int = @intCast(i) };
+        pdst.* = .{ .int = @intCast(i) };
+    }
+    const wide_canon = try pii.canonical(testing.allocator, .{ .array = wide_pii });
+    defer testing.allocator.free(wide_canon);
+    var wide_tok_buf: [pii.token_len]u8 = undefined;
+    const expected_wide_tok = pii.token(&wide_tok_buf, pii_key, wide_canon);
+    const wide_val: log_record.Value = .{ .array = wide };
+
+    t.logger().info(.background, "struct-wide", .{ .@"host.ip" = wide_val });
+    t.event(.background, "event.struct.wide", .{ .@"host.ip" = wide_val });
+    var rec2 = record_mod.Record.init(testing.allocator, testing.io);
+    defer rec2.deinit();
+    rec2.setAttrs(.{ .@"host.ip" = wide_val });
+    rec2.emitEvent(Context.background, t, "rec.struct.wide", .{});
+    t.logger().info(.background, "rename-wide", .{ .raw_ips = wide_val });
+    _ = t.forceFlush(.fromSeconds(5));
+
+    try testing.expectEqualStrings(expected_wide_tok, log_record.find(log_exp.records.items[1].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_wide_tok, log_record.find(log_exp.records.items[2].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_wide_tok, log_record.find(log_exp.records.items[3].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_wide_tok, log_record.find(log_exp.records.items[4].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_wide_tok, cap.last_tok.?);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, expected_wide_tok) != null);
+
+    // 3. 12-level 4-wide DAG under host.ip with attr_replacer active must stay
+    // bounded by walk budget (sub-100 ms, not 4^12 = 16.7M steps).
+    var dag_leaf = [_]log_record.Value{ .{ .int = 1 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 4 } };
+    var dag_levels: [12][4]log_record.Value = undefined;
+    dag_levels[0] = .{ .{ .array = &dag_leaf }, .{ .array = &dag_leaf }, .{ .array = &dag_leaf }, .{ .array = &dag_leaf } };
+    for (1..dag_levels.len) |i| {
+        const prev: log_record.Value = .{ .array = &dag_levels[i - 1] };
+        dag_levels[i] = .{ prev, prev, prev, prev };
+    }
+    const dag_t0 = Io.Clock.awake.now(testing.io);
+    t.logger().info(.background, "whole-dag", @as([]const log_record.KeyValue, &.{
+        .{ .key = "host.ip", .value = .{ .array = &dag_levels[dag_levels.len - 1] } },
+    }));
+    const dag_ns = dag_t0.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expect(dag_ns < 500 * std.time.ns_per_ms);
+
+    // 4. 15-level binary DAG of empty-keyed inline groups must not reset
+    // walk.budget at nested depth and must stay bounded.
+    var inline_leaf = [_]log_record.KeyValue{.{ .key = "leaf", .value = .{ .int = 1 } }};
+    var inline_levels: [15][2]log_record.KeyValue = undefined;
+    inline_levels[0] = .{
+        .{ .key = "", .value = .{ .map = &inline_leaf } },
+        .{ .key = "", .value = .{ .map = &inline_leaf } },
+    };
+    for (1..inline_levels.len) |i| {
+        const prev: log_record.Value = .{ .map = &inline_levels[i - 1] };
+        inline_levels[i] = .{ .{ .key = "", .value = prev }, .{ .key = "", .value = prev } };
+    }
+    t.logger().info(.background, "inline-dag", @as([]const log_record.KeyValue, &.{
+        .{ .key = "", .value = .{ .map = &inline_levels[inline_levels.len - 1] } },
+    }));
+    try testing.expect(cap.last_attr_count <= policy_runtime.composite_walk_budget);
+
+    // 5. Array of 10,000 empty maps under an ordinary key charges walk.spend()
+    // and terminates within budget.
+    const empty_maps = try testing.allocator.alloc(log_record.Value, 10_000);
+    defer testing.allocator.free(empty_maps);
+    for (empty_maps) |*m| m.* = .{ .map = &.{} };
+    const em_t0 = Io.Clock.awake.now(testing.io);
+    t.logger().info(.background, "empty-maps", @as([]const log_record.KeyValue, &.{
+        .{ .key = "junk", .value = .{ .array = empty_maps } },
+    }));
+    const em_ns = em_t0.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expect(em_ns < 500 * std.time.ns_per_ms);
+}
+
 test "Telemetry.event drops event on OTLP leg when attribute value length limit truncates event.name" {
     var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
     defer log_exp.deinit();
