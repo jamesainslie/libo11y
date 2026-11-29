@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Spring startup canary reports the installed sampler and treats application-provided batch log processors as injected.
 - `Telemetry.loggerProvider()` returns a no-op provider when telemetry is disabled, including attach mode with a host-supplied SDK logger provider.
 - The app registry parser validates a second document's YAML version directive after an implicit document end.
 - The Maven Central publisher reads zero-padded polling intervals as decimal seconds.
