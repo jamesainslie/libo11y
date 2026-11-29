@@ -282,7 +282,7 @@ public final class SensitivityPolicy implements SensitivityClassifier {
     // Identity on purpose: the classifier returns the value it was given when it keeps it.
     @SuppressWarnings("ReferenceEquality")
     private @Nullable Object classifyLogValue(
-            String dottedKey, Object value, int depth, LogWalk walk, boolean countViolation) {
+            String dottedKey, @Nullable Object value, int depth, LogWalk walk, boolean countViolation) {
         if (depth > MAX_DEPTH || !walk.spend()) {
             return DROPPED_SENTINEL;
         }
@@ -293,6 +293,11 @@ public final class SensitivityPolicy implements SensitivityClassifier {
         if (top.value() != value) {
             // Tokenized to hmac-sha256:... string
             return top.value();
+        }
+        if (value == null) {
+            // A null member of a map or sequence under a key the policy keeps: logged as null, as Go
+            // logs a nil inside a map or slice.
+            return null;
         }
         if (value instanceof Map<?, ?> map) {
             if (!walk.active.add(map)) {

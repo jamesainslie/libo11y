@@ -38,6 +38,8 @@ import io.opentelemetry.context.ContextKey;
 import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.logs.LogRecordProcessor;
 import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
+import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
+import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
 import io.opentelemetry.sdk.trace.ReadWriteSpan;
 import io.opentelemetry.sdk.trace.ReadableSpan;
 import io.opentelemetry.sdk.trace.SpanProcessor;
@@ -250,9 +252,12 @@ public final class PolicyBridges {
      * bridge produced it. libo11y registers one instance in front of all of its log processors, so
      * each record is classified, and each violation counted, exactly once. The SDK's record cannot
      * remove an attribute, so the delegate receives a view whose reads return the classified
-     * attributes; a record with nothing classified is passed through untouched. Records from
-     * libo11y's own {@code StructuredLogger} are already classified (see {@link #classifiedMark})
-     * and pass through, so their tokens match the console's. The record body is not classified.
+     * attributes, and which classifies any attribute a downstream processor sets on it. Records
+     * from libo11y's own {@code StructuredLogger} are already classified (see {@link
+     * #classifiedMark}) and are not classified again, so their tokens match the console's. A record
+     * with nothing to classify is passed through untouched only when the delegate is one of the
+     * SDK's export processors, which read a record and never set an attribute on it; behind any
+     * other processor every record gets the view. The record body is not classified.
      */
     public static final class PolicyLogRecordProcessor implements LogRecordProcessor {
         /** This instance's mark. Context keys compare by identity, so no other code can recreate it. */
@@ -260,10 +265,16 @@ public final class PolicyBridges {
 
         private final SensitivityPolicy policy;
         private final LogRecordProcessor delegate;
+        /** Whether the delegate could set attributes, so every record needs the classifying view. */
+        private final boolean delegateMaySetAttributes;
 
         public PolicyLogRecordProcessor(SensitivityPolicy policy, LogRecordProcessor delegate) {
             this.policy = policy;
             this.delegate = delegate;
+            // LogRecordProcessor.composite returns a lone processor itself, so libo11y's own batch
+            // processor alone is told apart from a chain that holds an injected processor.
+            this.delegateMaySetAttributes =
+                    !(delegate instanceof BatchLogRecordProcessor || delegate instanceof SimpleLogRecordProcessor);
         }
 
         /**
@@ -281,12 +292,15 @@ public final class PolicyBridges {
             if (delegate == null) {
                 return;
             }
-            if (context != null && Boolean.TRUE.equals(context.get(classifiedKey))) {
-                delegate.onEmit(context.with(classifiedKey, Boolean.FALSE), logRecord);
+            boolean classified = context != null && Boolean.TRUE.equals(context.get(classifiedKey));
+            Context downstream = classified ? context.with(classifiedKey, Boolean.FALSE) : context;
+            Attributes clean = classified ? null : LogAttributeClassifier.classify(logRecord.getAttributes(), policy);
+            if (clean == null && !delegateMaySetAttributes) {
+                delegate.onEmit(downstream, logRecord);
                 return;
             }
-            Attributes clean = LogAttributeClassifier.classify(logRecord.getAttributes(), policy);
-            delegate.onEmit(context, clean == null ? logRecord : new ClassifiedLogRecord(logRecord, policy, clean));
+            Attributes attrs = clean == null ? logRecord.getAttributes() : clean;
+            delegate.onEmit(downstream, new ClassifiedLogRecord(logRecord, policy, attrs));
         }
 
         @Override

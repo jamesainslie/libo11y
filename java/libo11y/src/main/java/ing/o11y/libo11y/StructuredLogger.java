@@ -1,10 +1,12 @@
 package ing.o11y.libo11y;
 
 import ing.o11y.libo11y.internal.SensitivityPolicy;
+import ing.o11y.libo11y.internal.SeverityNames;
 import ing.o11y.libo11y.spec.generated.Spec;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
+import io.opentelemetry.api.common.Value;
 import io.opentelemetry.api.logs.LogRecordBuilder;
 import io.opentelemetry.api.logs.Logger;
 import io.opentelemetry.api.logs.Severity;
@@ -15,6 +17,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -421,7 +424,7 @@ public final class StructuredLogger {
                     .logRecordBuilder()
                     .setTimestamp(now)
                     .setSeverity(severity)
-                    .setSeverityText(severity.name())
+                    .setSeverityText(SeverityNames.slogName(severity))
                     .setBody(entry.message())
                     // Marked as classified so the policy processor does not tokenize a token again.
                     .setContext(classifiedMark.apply(ctx));
@@ -460,17 +463,30 @@ public final class StructuredLogger {
                 case Boolean b -> ab.put(AttributeKey.booleanKey(key), b);
                 case Long l -> ab.put(AttributeKey.longKey(key), l);
                 case Integer i -> ab.put(AttributeKey.longKey(key), i.longValue());
+                case Short sh -> ab.put(AttributeKey.longKey(key), sh.longValue());
+                case Byte by -> ab.put(AttributeKey.longKey(key), by.longValue());
                 case Double d -> ab.put(AttributeKey.doubleKey(key), d);
                 case Float f -> ab.put(AttributeKey.doubleKey(key), f.doubleValue());
+                // A bytes value, as Go's otelslog bridge exports a []byte.
+                case byte[] bytes -> ab.put(AttributeKey.valueKey(key), Value.of(bytes));
                 case List<?> list -> putList(ab, key, list);
                 default -> ab.put(AttributeKey.stringKey(key), String.valueOf(v));
             }
         }
     }
 
-    /** Puts a homogeneous list of integers, floats or booleans as a typed array, and any other list as strings. */
+    /**
+     * Puts a homogeneous list of integers, floats or booleans as a typed array. A list holding a
+     * null or a byte array, which no typed array can carry, becomes a list value whose null
+     * elements are empty values, as Go's otelslog bridge exports a nil element. Any other list
+     * becomes strings.
+     */
     private static void putList(AttributesBuilder ab, String key, List<?> list) {
-        if (!list.isEmpty() && list.stream().allMatch(StructuredLogger::isIntegral)) {
+        if (list.stream().anyMatch(o -> o == null || o instanceof byte[])) {
+            ab.put(
+                    AttributeKey.valueKey(key),
+                    Value.of(list.stream().map(StructuredLogger::elementValue).toList()));
+        } else if (!list.isEmpty() && list.stream().allMatch(StructuredLogger::isIntegral)) {
             ab.put(
                     AttributeKey.longArrayKey(key),
                     list.stream().map(o -> ((Number) o).longValue()).toList());
@@ -489,6 +505,18 @@ public final class StructuredLogger {
         }
     }
 
+    private static Value<?> elementValue(@Nullable Object o) {
+        return switch (o) {
+            case null -> Value.empty();
+            case byte[] bytes -> Value.of(bytes);
+            case Boolean b -> Value.of(b);
+            case Double d -> Value.of(d);
+            case Float f -> Value.of(f.doubleValue());
+            case String s -> Value.of(s);
+            default -> isIntegral(o) ? Value.of(((Number) o).longValue()) : Value.of(String.valueOf(o));
+        };
+    }
+
     private static boolean isIntegral(Object o) {
         return o instanceof Long || o instanceof Integer || o instanceof Short || o instanceof Byte;
     }
@@ -505,7 +533,7 @@ public final class StructuredLogger {
         StringBuilder sb = new StringBuilder(256);
         sb.append('{');
         appendField(sb, "time", entry.timestamp().toString(), false);
-        appendField(sb, "level", entry.severity().name(), true);
+        appendField(sb, "level", SeverityNames.slogName(entry.severity()), true);
         appendField(sb, "msg", entry.message(), true);
         if (!entry.traceId().isEmpty()) {
             appendField(sb, "trace_id", entry.traceId(), true);
@@ -553,6 +581,9 @@ public final class StructuredLogger {
             } else {
                 appendJsonString(sb, f.toString());
             }
+        } else if (val instanceof byte[] bytes) {
+            // Base64, as Go's encoding/json writes a []byte.
+            appendJsonString(sb, Base64.getEncoder().encodeToString(bytes));
         } else if (val instanceof Map<?, ?> m) {
             sb.append('{');
             boolean first = true;
