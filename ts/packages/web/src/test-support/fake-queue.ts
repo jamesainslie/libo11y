@@ -33,9 +33,9 @@ export function createFakeQueue(now: () => number = Date.now): FakeQueue {
       entries.set(entry.id, entry);
       return entry;
     },
-    async claim(at: number, limit: number, leaseMillis: number) {
+    async claim(at: number, limit: number, leaseMillis: number, match?: (entry: QueueEntry) => boolean) {
       const due = [...entries.values()]
-        .filter((e) => e.notBefore <= at && e.leaseUntil <= at)
+        .filter((e) => e.notBefore <= at && e.leaseUntil <= at && (match === undefined || match(e)))
         .sort((a, b) => a.enqueuedAt - b.enqueuedAt)
         .slice(0, limit)
         .map((e) => ({ ...e, leaseUntil: at + leaseMillis }));

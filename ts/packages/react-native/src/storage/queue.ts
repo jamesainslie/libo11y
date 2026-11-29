@@ -176,7 +176,7 @@ export async function openStorageQueue(opts: StorageQueueOptions): Promise<Persi
         }
         return entry;
       }),
-    claim: (now: number, limit: number, leaseMillis: number) =>
+    claim: (now: number, limit: number, leaseMillis: number, match?: (entry: QueueEntry) => boolean) =>
       serial<readonly QueueEntry[]>([], async () => {
         await cleanup();
         const out: QueueEntry[] = [];
@@ -203,6 +203,8 @@ export async function openStorageQueue(opts: StorageQueueOptions): Promise<Persi
             gone.push(e.id);
             continue;
           }
+          // Checked with the body read and before the lease, so a refused entry stays claimable.
+          if (match !== undefined && !match({ ...e, body })) continue;
           const leased = { ...e, leaseUntil: now + leaseMillis };
           entries.set(e.id, leased);
           out.push({ ...leased, body });

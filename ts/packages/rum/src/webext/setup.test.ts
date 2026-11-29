@@ -731,3 +731,29 @@ for (const route of ["otlp", "console"] as const) {
     }
   });
 }
+
+test("a content script never asks replay to clear, on a denied start or a revoke", async () => {
+  for (const [context, initial] of [
+    ["content", "denied"],
+    ["content", "granted"],
+    ["page", "granted"],
+  ] as const) {
+    const ext = createFakeExtension(EXT_ID);
+    ext.stored.set(CONSENT_STORAGE_KEY, initial);
+    fakeWorker(ext);
+    let cleared = 0;
+    const replay = { name: "replay" as const, start: () => () => {}, clear: () => void cleared++ };
+    const t = await start({ ...OPTS, context, rum: { collectors: [replay] } }, rig(ext, context).deps);
+    if (initial === "granted") await t.consent.revoke();
+    assert.equal(cleared, context === "content" ? 0 : 1, `${context} with consent ${initial}`);
+  }
+});
+
+test("setupRumExtension's shutdown returns one promise however often it is called", async () => {
+  const ext = createFakeExtension(EXT_ID);
+  fakeWorker(ext);
+  const t = await start({ ...OPTS, context: "page" }, rig(ext, "page").deps);
+  const first = t.shutdown();
+  assert.equal(t.shutdown(), first);
+  await first;
+});

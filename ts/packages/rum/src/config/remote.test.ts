@@ -372,3 +372,54 @@ test("the pinned documents are bounded, the oldest pinned dropped first", async 
   const cached = JSON.parse(storage.items.get(CONFIG_STORAGE_KEY) ?? "{}") as { pinned?: unknown[] };
   assert.equal(cached.pinned?.length, PINNED_MAX);
 });
+
+test("a stale tab's pin keeps the newer document and ETag another tab cached", async () => {
+  const storage = createFakeStorage();
+  const tabB = client(
+    scripted(new Response(body("v1"), { status: 200, headers: { ETag: '"v1"' } })).f,
+    storage,
+  ).c;
+  await tabB.refresh();
+  const v1 = tabB.current();
+  assert.ok(v1);
+  const tabA = client(
+    scripted(new Response(body("v2", { enabled: false }), { status: 200, headers: { ETag: '"v2"' } })).f,
+    storage,
+  ).c;
+  await tabA.refresh();
+  // tabB still holds v1 in memory, and pins it for the session that runs under it.
+  tabB.pin?.(v1);
+  assert.equal(tabB.find("v1")?.version, "v1", "the pin is kept in memory");
+  const { f, seen } = scripted(new Response(null, { status: 304 }));
+  const tabC = client(f, storage).c;
+  assert.equal(tabC.current()?.version, "v2");
+  assert.equal(tabC.current()?.enabled, false, "the kill switch another tab cached survives the stale pin");
+  assert.equal(tabC.find("v1")?.version, "v1", "the stale tab's pin is shared");
+  await tabC.refresh();
+  assert.equal(new Headers(seen[0]?.init.headers).get("If-None-Match"), '"v2"');
+});
+
+test("a refresh keeps the shared pins in their order and never brings back a pin evicted since", async () => {
+  for (const status of [200, 304, 404]) {
+    const storage = createFakeStorage();
+    const { f } = scripted(
+      new Response(body("v1"), { status: 200 }),
+      status === 200 ? new Response(body("v2"), { status: 200 }) : new Response(null, { status }),
+    );
+    const tabA = client(f, storage).c;
+    await tabA.refresh();
+    tabA.pin?.({ version: "p1" });
+    const other = client(scripted().f, storage).c;
+    const newer = Array.from({ length: PINNED_MAX }, (_, i) => `p${i + 2}`);
+    for (const v of newer) other.pin?.({ version: v });
+    await tabA.refresh();
+    const cached = JSON.parse(storage.items.get(CONFIG_STORAGE_KEY) ?? "{}") as {
+      pinned?: { version: string }[];
+    };
+    assert.deepEqual(
+      cached.pinned?.map((d) => d.version),
+      newer,
+      `after a ${status}, p1 stays evicted and no newer pin is displaced`,
+    );
+  }
+});

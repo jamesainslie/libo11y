@@ -239,3 +239,100 @@ test("a flush of one session never holds another session's batches while it send
   a.close();
   b.close();
 });
+
+function heldDelivery(): Delivery & {
+  readonly sent: OtlpBatch[];
+  sending(): Promise<void>;
+  release(): void;
+} {
+  const d = recordingDelivery();
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  let started: () => void = () => {};
+  const sending = new Promise<void>((r) => (started = r));
+  let first = true;
+  return {
+    ...d,
+    sending: () => sending,
+    release: () => release(),
+    async deliver(b) {
+      if (first) {
+        first = false;
+        started();
+        await held;
+      }
+      return d.deliver(b);
+    },
+  };
+}
+
+test("a flush whose first send outlives a clear hands nothing more over, even once a new grant begins", async () => {
+  const queue = await openQueue({ ...RETENTION_QUEUE_DEFAULTS, indexedDB: new IDBFactory() });
+  const buffer = createRetentionBuffer({ open: async () => queue });
+  await buffer.put({ signal: "logs", body: "before-1" });
+  await buffer.put({ signal: "logs", body: "before-2" });
+  const d = heldDelivery();
+  const flushing = buffer.flush(d);
+  await d.sending();
+  // Revoke clears the buffer; the grant that follows records again.
+  await buffer.clear();
+  assert.equal((await queue.size()).entries, 0);
+  await buffer.put({ signal: "logs", body: "after-1" });
+  d.release();
+  assert.equal(await flushing, 1);
+  assert.deepEqual(
+    d.sent.map((s) => s.body),
+    ["before-1"],
+    "the second batch from before the revoke never reaches the transport",
+  );
+  assert.equal(await buffer.flush(d), 1, "the new grant's own batch is left for its own flush");
+  assert.deepEqual(
+    d.sent.map((s) => s.body),
+    ["before-1", "after-1"],
+  );
+  buffer.close();
+});
+
+test("a flush stops handing batches over once allowed turns false", async () => {
+  const buffer = createRetentionBuffer({
+    open: () => openQueue({ ...RETENTION_QUEUE_DEFAULTS, indexedDB: new IDBFactory() }),
+  });
+  await buffer.put({ signal: "logs", body: "a" });
+  await buffer.put({ signal: "logs", body: "b" });
+  let allowed = true;
+  const d = heldDelivery();
+  const flushing = buffer.flush(d, undefined, () => allowed);
+  await d.sending();
+  allowed = false;
+  d.release();
+  assert.equal(await flushing, 1);
+  assert.deepEqual(
+    d.sent.map((s) => s.body),
+    ["a"],
+  );
+  assert.equal(await buffer.flush(d, undefined, () => false), 0, "a flush not allowed sends nothing");
+  buffer.close();
+});
+
+test("two flushes for different sessions at once each send their own session's batch", async () => {
+  const buffer = createRetentionBuffer({
+    open: () => openQueue({ ...RETENTION_QUEUE_DEFAULTS, indexedDB: new IDBFactory() }),
+  });
+  await buffer.put({ signal: "logs", body: "A-1" });
+  await buffer.put({ signal: "logs", body: "B-1" });
+  const isA = (b: OtlpBatch): boolean => b.body.startsWith("A-");
+  const isB = (b: OtlpBatch): boolean => b.body.startsWith("B-");
+  const da = recordingDelivery();
+  const db = recordingDelivery();
+  assert.deepEqual(await Promise.all([buffer.flush(da, isA), buffer.flush(db, isB)]), [1, 1]);
+  assert.deepEqual(
+    da.sent.map((s) => s.body),
+    ["A-1"],
+  );
+  assert.deepEqual(
+    db.sent.map((s) => s.body),
+    ["B-1"],
+  );
+  assert.equal((await buffer.size()).entries, 0);
+  buffer.close();
+});

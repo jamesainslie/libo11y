@@ -47,9 +47,10 @@ const checkedSampler = abi.checkedSampler;
 const checkedExemplarFilter = abi.checkedExemplarFilter;
 const convertAttrs = abi.convertAttrs;
 const convertAttrsStrict = abi.convertAttrsStrict;
+const appendSharedProcessInstanceId = abi.appendSharedProcessInstanceId;
+const durationFromTimeoutMs = abi.durationFromTimeoutMs;
 const WalkState = abi.WalkState;
 const composite_walk_budget = abi.composite_walk_budget;
-const convertLogValueBounded = abi.convertLogValueBounded;
 const convertLogValueStrict = abi.convertLogValueStrict;
 const convertLogAttrs = abi.convertLogAttrs;
 const ConsoleWriterTrampoline = abi.ConsoleWriterTrampoline;
@@ -119,6 +120,34 @@ export fn o11y__runtime_release_net_signals() void {
 
 export fn o11y__detach_observables(provider: ?*const anyopaque) ?*anyopaque {
     return detachObservableCallbacks(provider);
+}
+
+var process_instance_id_buf: [o11y.identity.uuid_text_len]u8 = undefined;
+var process_instance_id_state: std.atomic.Value(u8) = .init(0);
+
+/// Returns one process-wide random UUIDv4 shared by both `libo11y` and
+/// `libo11ytest.a` when neither explicit `service.instance.id` nor Kubernetes
+/// pod identity is configured.
+fn sharedProcessInstanceId() *const [o11y.identity.uuid_text_len]u8 {
+    const unset = 0;
+    const drawing = 1;
+    const ready = 2;
+    if (process_instance_id_state.cmpxchgStrong(unset, drawing, .acquire, .acquire)) |seen| {
+        var state = seen;
+        while (state != ready) : (state = process_instance_id_state.load(.acquire)) {
+            std.atomic.spinLoopHint();
+        }
+    } else {
+        const source: std.Random.IoSource = .{ .io = rt.syncIo() };
+        _ = o11y.identity.randomV4(&process_instance_id_buf, source.interface());
+        process_instance_id_state.store(ready, .release);
+    }
+    return &process_instance_id_buf;
+}
+
+export fn o11y__process_instance_id(out_buf: ?*[o11y.identity.uuid_text_len]u8) void {
+    const dst = out_buf orelse return;
+    dst.* = sharedProcessInstanceId().*;
 }
 
 export fn o11y__free_observables(list: ?*anyopaque) void {
@@ -374,7 +403,8 @@ fn buildSdk(is_setup: bool, opts: c.Options, diag_out: ?*c.Diagnostic) (o11y.Set
         diag_out,
     );
     const extra_envs = try buildExtraEnvs(arena, opts.extra_environments, opts.extra_environments_len, diag_out);
-    const res_attrs = try convertAttrsStrict(arena, opts.resource_attributes, opts.resource_attributes_len, diag_out);
+    const raw_res_attrs = try convertAttrsStrict(arena, opts.resource_attributes, opts.resource_attributes_len, diag_out);
+    const res_attrs = try appendSharedProcessInstanceId(arena, env, raw_res_attrs, sharedProcessInstanceId());
     const extra_sinks = try buildExtraSinks(arena, opts.extra_log_sinks, opts.extra_log_sinks_len, diag_out);
     const app_regs = try buildAppRegistries(arena, opts.app_registries, opts.app_registries_len, diag_out);
     const hist_buckets = try buildHistogramBuckets(arena, opts.histogram_buckets, opts.histogram_buckets_len, diag_out);
@@ -471,7 +501,7 @@ fn fillReport(report: o11y.ShutdownReport, out_report: ?*c.ShutdownReport) c.Err
 export fn o11y_shutdown(sdk: ?*SdkHandle, timeout_ms: u64, out_report: ?*c.ShutdownReport) c.Err {
     if (out_report) |dst| dst.* = .{};
     const h = sdk orelse return .ok;
-    const timeout: ?Io.Duration = if (timeout_ms == 0) null else .fromMilliseconds(@intCast(@min(timeout_ms, std.math.maxInt(i64))));
+    const timeout: ?Io.Duration = if (timeout_ms == 0) null else durationFromTimeoutMs(timeout_ms);
     const report = h.telemetry.shutdown(timeout);
     return fillReport(report, out_report);
 }
@@ -479,7 +509,7 @@ export fn o11y_shutdown(sdk: ?*SdkHandle, timeout_ms: u64, out_report: ?*c.Shutd
 export fn o11y_force_flush(sdk: ?*SdkHandle, timeout_ms: u64, out_report: ?*c.ShutdownReport) c.Err {
     if (out_report) |dst| dst.* = .{};
     const h = sdk orelse return .ok;
-    const timeout: ?Io.Duration = if (timeout_ms == 0) null else .fromMilliseconds(@intCast(@min(timeout_ms, std.math.maxInt(i64))));
+    const timeout: ?Io.Duration = if (timeout_ms == 0) null else durationFromTimeoutMs(timeout_ms);
     const report = h.telemetry.forceFlush(timeout);
     return fillReport(report, out_report);
 }
@@ -561,7 +591,7 @@ export fn o11y_shutdown_on_signals(sdk: ?*SdkHandle, opts_ptr: ?*const c.SignalO
     defer signal_waiter_active.store(false, .release);
 
     const report = o11y.shutdownOnSignals(h.telemetry.io, h.telemetry, .{
-        .timeout = if (opts.timeout_ms == 0) .fromSeconds(5) else .fromMilliseconds(@intCast(@min(opts.timeout_ms, std.math.maxInt(i64)))),
+        .timeout = if (opts.timeout_ms == 0) .fromSeconds(5) else durationFromTimeoutMs(opts.timeout_ms),
         .before_shutdown = before,
         .signals = sigs,
     });
@@ -1160,7 +1190,7 @@ export fn o11y_log(
     const h = sdk orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const converted = convertLogAttrs(arena_state.allocator(), attrs, attrs_len) catch return;
+    const converted = convertLogAttrs(arena_state.allocator(), &h.telemetry.policy, attrs, attrs_len) catch return;
     h.telemetry.log_pipeline.emit(toZigLevel(level), unwrapCtx(ctx), rt.cStrOrEmpty(message), converted);
 }
 
@@ -1174,7 +1204,7 @@ export fn o11y_event(
     const h = sdk orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const converted = convertLogAttrs(arena_state.allocator(), attrs, attrs_len) catch return;
+    const converted = convertLogAttrs(arena_state.allocator(), &h.telemetry.policy, attrs, attrs_len) catch return;
     h.telemetry.event(unwrapCtx(ctx), rt.cStrOrEmpty(event_name), @as([]const o11y.LogAttribute, converted));
 }
 
@@ -1194,7 +1224,7 @@ export fn o11y_record_set_attrs(rec: ?*RecordHandle, attrs: ?[*]const c.LogAttr,
     const h = rec orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const converted = convertLogAttrs(arena_state.allocator(), attrs, attrs_len) catch return;
+    const converted = convertLogAttrs(arena_state.allocator(), null, attrs, attrs_len) catch return;
     h.rec.setAttrs(@as([]const o11y.LogAttribute, converted));
 }
 
@@ -1209,6 +1239,7 @@ export fn o11y_record_add(rec: ?*RecordHandle, key: ?[*:0]const u8, delta: i64) 
 
 export fn o11y_record_max(rec: ?*RecordHandle, key: ?[*:0]const u8, value: f64) void {
     const h = rec orelse return;
+    if (std.math.isNan(value)) return;
     h.rec.max(rt.cStrOrEmpty(key), value);
 }
 
@@ -1232,7 +1263,7 @@ export fn o11y_record_emit_event(
     const sh = sdk orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const extra = convertLogAttrs(arena_state.allocator(), extra_attrs, extra_attrs_len) catch return;
+    const extra = convertLogAttrs(arena_state.allocator(), &sh.telemetry.policy, extra_attrs, extra_attrs_len) catch return;
     const zctx = unwrapCtx(ctx);
     const name = rt.cStrOrEmpty(event_name);
     if (rec) |h| {

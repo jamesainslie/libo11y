@@ -188,9 +188,10 @@ export function replayWith(deps: ReplayDeps | (() => ReplayDeps), options: Repla
   return {
     name: "replay",
     // RUM erases its storage on a denied start and a revoke even when replay never started here.
+    // A content script's storage is the host page's, which replay never wrote, so it is left alone.
     clear() {
-      const storage = (typeof deps === "function" ? deps() : deps).storage;
-      if (storage !== undefined) clearSequence(storage);
+      const d = typeof deps === "function" ? deps() : deps;
+      if (!d.contentScript && d.storage !== undefined) clearSequence(d.storage);
     },
     start(rt) {
       const d = typeof deps === "function" ? deps() : deps;

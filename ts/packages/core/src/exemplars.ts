@@ -224,6 +224,12 @@ export class ExemplarStore {
     this.maxSeries = opts.maxSeries ?? DEFAULT_MAX_SERIES;
   }
 
+  /** Discards all buffered exemplar samples. */
+  clear(): void {
+    this.series.clear();
+    this.byInstrument.clear();
+  }
+
   /**
    * Offers one measurement. The filter decides whether it may become an exemplar.
    *

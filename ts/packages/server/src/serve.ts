@@ -409,11 +409,8 @@ function spanName(method: string, route: string | undefined): string {
 // Like Go's ServeMux, a route pattern can have a method and host before the path.
 function routeOnly(route: string | undefined): string | undefined {
   if (route === undefined) return undefined;
-  const template = route.trimStart();
-  const pathStart = template.indexOf("/");
-  if (pathStart >= 0) return template.slice(pathStart).trimEnd();
-  const separator = template.search(/\s/);
-  return template.slice(separator + 1).trim() || undefined;
+  const pathStart = route.indexOf("/");
+  return pathStart >= 0 ? route.slice(pathStart).trimEnd() : undefined;
 }
 
 /**

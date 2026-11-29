@@ -217,7 +217,7 @@ JAVA_RELEASE_VERSION ?= v0.1.0
 # o11yrum-release-check.sh validates and the release workflow requires to
 # match the tag. Moves only in a release commit, together with the
 # script's default and a dated go/o11yrum/CHANGELOG.md section.
-O11YRUM_RELEASE_VERSION ?= v0.5.0
+O11YRUM_RELEASE_VERSION ?= v0.5.1
 
 # The o11ymcp MCP server module's own version line (go/o11ymcp/vX.Y.Z),
 # which o11ymcp-release-check.sh validates and the release workflow
@@ -509,7 +509,7 @@ c-check:
 		'    o11y_destroy(sdk);' \
 		'    return (serr == O11Y_OK && o11y_shutdown_report_ok(report)) ? 0 : 2;' \
 		'}' >"$$tmp/cpp_smoke.cc"; \
-	c++ -std=c++17 -Wall -Wextra -Werror -Wpedantic -Ic/zig-out/include "$$tmp/cpp_smoke.cc" -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/qs-cpp"; \
+	c++ -std=c++17 -Wall -Wextra -Wshadow -Werror -Wpedantic -Ic/zig-out/include "$$tmp/cpp_smoke.cc" -Lc/zig-out/lib -Wl,-rpath,"$$(pwd)/c/zig-out/lib" -lo11y -lpthread -lm -o "$$tmp/qs-cpp"; \
 	"$$tmp/qs-cpp"; \
 	printf '%s\n' \
 		'#include <string.h>' \

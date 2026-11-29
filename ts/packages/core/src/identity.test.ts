@@ -136,6 +136,30 @@ test("an unresolved version falls back to 0.0.0-unknown", async () => {
   assert.equal(fromEnv.versionFallback, false);
 });
 
+for (const version of ["", "   "]) {
+  test(`a service.version override of ${JSON.stringify(version)} falls back`, async () => {
+    const built = await buildResource(
+      { ...base, resourceAttributes: { "service.version": version } },
+      noLayers,
+      dropPolicy,
+      platform,
+    );
+    assert.equal(built.resource.attributes["service.version"], "0.0.0-unknown");
+    assert.equal(built.versionFallback, true);
+  });
+}
+
+test("a whitespace-only service.version from the environment falls back", async () => {
+  const built = await buildResource(
+    { serviceName: "svc", environment: "test" },
+    { detected: {}, fromEnv: { "service.version": "   " } },
+    dropPolicy,
+    platform,
+  );
+  assert.equal(built.resource.attributes["service.version"], "0.0.0-unknown");
+  assert.equal(built.versionFallback, true);
+});
+
 test("service.instance.id derives from pod identity, else the platform uuid, and is kept when set", async () => {
   const pod = await buildResource(
     base,
@@ -153,6 +177,26 @@ test("service.instance.id derives from pod identity, else the platform uuid, and
     platform,
   );
   assert.equal(kept.resource.attributes["service.instance.id"], "mine");
+});
+
+test("a whitespace-only service.instance.id is replaced with a derived ID", async () => {
+  const explicit = await buildResource(
+    { ...base, resourceAttributes: { "service.instance.id": "   " } },
+    noLayers,
+    dropPolicy,
+    platform,
+  );
+  assert.equal(explicit.resource.attributes["service.instance.id"], "00000000-0000-4000-8000-000000000000");
+  const fromEnv = await buildResource(
+    base,
+    {
+      detected: {},
+      fromEnv: { "service.instance.id": "   ", "k8s.pod.uid": "0f0c5e8e-3b8a-4c1e-9d3a-2f6b7a1c9e42" },
+    },
+    dropPolicy,
+    platform,
+  );
+  assert.equal(fromEnv.resource.attributes["service.instance.id"], "fceeac15-05b1-5132-b02a-910f70fb6aac");
 });
 
 test("the policy drops or tokenizes resource attributes and counts per rule", async () => {

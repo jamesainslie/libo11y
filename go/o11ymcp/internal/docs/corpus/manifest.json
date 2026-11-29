@@ -4,7 +4,7 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "173d888ce4bce957ff11389662d9d91e4d1bf383f4edad65f6af06e3404bc95f",
+      "sha256": "87cd45084570a5280e22629a46e473b172218ed9477b11a1c961dbc2e1d251dc",
       "bytes": 37549
     },
     {
@@ -32,7 +32,7 @@
       "path": "agents/skills/libo11y-contributing/references/releases.md",
       "title": "Releases and Tag Routes",
       "category": "skill",
-      "sha256": "bc81dabd3e64640884f5b43bc6efcc4dc9315fc38862acc1896183625e9d167c",
+      "sha256": "44dfefc0548f8232a6da0230b4a2abbeae97bde8b6b93e06c7ffc9b297f1747d",
       "bytes": 4110
     },
     {
@@ -263,8 +263,8 @@
       "path": "c/README.md",
       "title": "libo11y for C11",
       "category": "readme",
-      "sha256": "0cb04b9b24a398d7ea14ad7274d1e2a21a1a6d677acbb551b956aaeb1100d26b",
-      "bytes": 18082
+      "sha256": "fd50c8c2f792698138cf9db9c3ccf6a464692704d88048c8965112f134f79666",
+      "bytes": 18861
     },
     {
       "path": "docs/CONVENTIONS.md",
@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "bdc644cab0dd70d4cd0009412be0c3840af575575ffd81022f0d82087554818c",
-      "bytes": 118915
+      "sha256": "f15f27cc0d49d2d2c3a4b09314b9cdc9328bfcc870b6acd098f8e25ff868cf8e",
+      "bytes": 119430
     },
     {
       "path": "docs/RUM.md",
@@ -333,7 +333,7 @@
       "path": "go/o11yrum/README.md",
       "title": "o11yrum",
       "category": "readme",
-      "sha256": "e21ab7d9924eed5acbaaefe91efb4744f1515d619c87ca80600f157e775ecaba",
+      "sha256": "7c6d8b1d03c696982482b9e15f610baabfae956ebce9de128792186698aa2237",
       "bytes": 31427
     },
     {
@@ -347,8 +347,8 @@
       "path": "java/README.md",
       "title": "libo11y Java",
       "category": "readme",
-      "sha256": "e8cef9e74ab7d79a15c0a37ad7a02592a6cb94c6e83841bc28f21862cc543bb0",
-      "bytes": 38388
+      "sha256": "f7eb2ffd0b5b5219e45fc3d81ce5f0e62b22f03765d92128510e8ab1abcf7578",
+      "bytes": 38378
     },
     {
       "path": "ops/README.md",

@@ -84,10 +84,9 @@ export async function buildResource(
     count("identity_environment_invalid");
   }
 
-  // As in Go, a non-blank version option counts as resolved even if resourceAttributes blanks it.
-  const versionFallback = version === "" && str(attrs, "service.version") === "";
+  const versionFallback = str(attrs, "service.version").trim() === "";
   if (versionFallback) attrs["service.version"] = SERVICE_VERSION_FALLBACK;
-  if (str(attrs, "service.instance.id") === "") {
+  if (str(attrs, "service.instance.id").trim() === "") {
     attrs["service.instance.id"] = await instanceIdFor(
       str(attrs, "k8s.pod.uid"),
       str(attrs, "k8s.pod.name"),

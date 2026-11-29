@@ -101,6 +101,29 @@ export function queueConformance(name: string, make: QueueFactory): void {
       assert.equal(new Set(ids).size, 20);
     }));
 
+  test(`${name}: claim with match leases only matching entries and leaves the rest untouched`, () =>
+    withQueue({}, async (q, clock) => {
+      for (const b of ["a1", "b1", "a2", "b2", "a3"]) {
+        await q.put(batch(b));
+        clock.now += 1;
+      }
+      const seen: string[] = [];
+      const isA = (e: QueueEntry): boolean => {
+        seen.push(e.body);
+        return e.body.startsWith("a");
+      };
+      const a = await q.claim(clock.now, 2, 1000, isA);
+      assert.deepEqual(bodies(a), ["a1", "a2"], "oldest matching first, up to the limit");
+      assert.ok(seen.includes("b1"), "match sees the entry with its body");
+      assert.deepEqual(
+        bodies(await q.claim(clock.now, 10, 1000)),
+        ["b1", "b2", "a3"],
+        "entries match refused stay claimable",
+      );
+      assert.deepEqual(await q.claim(clock.now + 1000, 10, 1000, () => false), []);
+      assert.deepEqual(await q.size(), { entries: 5, bytes: 10 }, "a refused entry is not removed");
+    }));
+
   test(`${name}: a lease expires and the entry is claimable again`, () =>
     withQueue({}, async (q, clock) => {
       await q.put(batch("a"));

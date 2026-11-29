@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { context, logs, ROOT_CONTEXT, SeverityNumber } from "@opentelemetry/api";
+import { JsonLogsSerializer } from "@opentelemetry/otlp-transformer";
 import {
   BatchLogRecordProcessor,
   InMemoryLogRecordExporter,
@@ -88,11 +89,12 @@ test("a bridge record through the global logs API is classified and counted once
   await provider.shutdown();
 });
 
-test("direct log records get missing severity fields and keep an explicit severity text", async () => {
+test("direct log records get a default body and severity fields and keep explicit values", async () => {
   const policy = SensitivityPolicy.create({ pii: "drop", registries: [] });
   const { exporter, provider: loggerProvider } = pipeline(policy);
   try {
     const logger = loggerProvider.getLogger("t");
+    logger.emit({ attributes: { count: 1 } });
     logger.emit({ body: "hi" });
     logger.emit({ body: "warning", severityNumber: SeverityNumber.WARN });
     logger.emit({ body: "detail", severityNumber: SeverityNumber.TRACE4, severityText: "" });
@@ -104,6 +106,7 @@ test("direct log records get missing severity fields and keep an explicit severi
         .getFinishedLogRecords()
         .map((record) => [record.body, record.severityNumber, record.severityText]),
       [
+        ["", 9, "INFO"],
         ["hi", 9, "INFO"],
         ["warning", 13, "WARN"],
         ["detail", 4, "TRACE4"],
@@ -112,6 +115,24 @@ test("direct log records get missing severity fields and keep an explicit severi
     );
   } finally {
     await loggerProvider.shutdown();
+  }
+});
+
+test("OTLP JSON encodes an omitted direct log body as an empty string", async () => {
+  const policy = SensitivityPolicy.create({ pii: "drop", registries: [] });
+  const { exporter, provider } = pipeline(policy);
+  try {
+    provider.getLogger("t").emit({ attributes: { count: 1 } });
+    await provider.forceFlush();
+
+    const payload = JsonLogsSerializer.serializeRequest(exporter.getFinishedLogRecords());
+    assert.ok(payload);
+    const request = JSON.parse(new TextDecoder().decode(payload)) as {
+      resourceLogs: { scopeLogs: { logRecords: { body: unknown }[] }[] }[];
+    };
+    assert.deepEqual(request.resourceLogs[0]?.scopeLogs[0]?.logRecords[0]?.body, { stringValue: "" });
+  } finally {
+    await provider.shutdown();
   }
 });
 

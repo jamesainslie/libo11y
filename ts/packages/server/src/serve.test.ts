@@ -118,7 +118,11 @@ test("spans are named by method and route, a method outside the set names the sp
 for (const [method, template, name, route] of [
   ["HEAD", "GET /users/:id", "HEAD /users/:id", "/users/:id"],
   ["PURGE", "PURGE /items/:id", "HTTP /items/:id", "/items/:id"],
+  ["GET", "GET", "GET", undefined],
+  ["GET", "*", "GET", undefined],
+  ["GET", "users", "GET", undefined],
   ["GET", "GET ", "GET", undefined],
+  ["GET", "  GET example.com/users/:id  ", "GET /users/:id", "/users/:id"],
 ] as const) {
   test(`${method} with route template ${JSON.stringify(template)} names its server span ${name}`, async () => {
     await withRecorder(async (rec) => {
