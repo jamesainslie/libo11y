@@ -56,7 +56,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 
 import grpc
 import grpc.aio
-from opentelemetry import context, metrics, propagate, trace
+from opentelemetry import context, metrics, trace
 from opentelemetry.context import Context
 from opentelemetry.metrics import Histogram, MeterProvider
 from opentelemetry.propagators.textmap import Getter, Setter, TextMapPropagator
@@ -65,6 +65,7 @@ from opentelemetry.trace import TracerProvider as OTelTracerProvider
 from opentelemetry.util.types import AttributeValue
 
 from libo11y._internal.http_common import HTTP_DURATION_BUCKETS, error_type_for_exception
+from libo11y._internal.propagators import get_global_propagator
 
 if TYPE_CHECKING:
     # typeshed declares grpcio's call-future and call-iterator types as
@@ -232,7 +233,7 @@ class _InstrumentSource:
     def propagator(self) -> TextMapPropagator:
         if self._telemetry is not None:
             return self._telemetry.propagator
-        return propagate.get_global_textmap()
+        return get_global_propagator()
 
 
 # --------------------------------------------------------------------------

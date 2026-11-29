@@ -49,6 +49,12 @@ def test_unknown_log_level_name_is_rejected(name: str) -> None:
         _init(log_level=name)
 
 
+@pytest.mark.parametrize("bad_level", [True, False, 10.5, ["INFO"]])
+def test_non_int_or_bool_log_level_is_rejected(bad_level: object) -> None:
+    with pytest.raises(libo11y.InvalidOption, match="log_level"):
+        _init(log_level=bad_level)
+
+
 @pytest.mark.parametrize(
     ("name", "level"),
     [
@@ -93,6 +99,13 @@ def test_pii_hash_without_a_key_stays_pii_hash_key() -> None:
         _init(pii_mode=libo11y.PIIMode.HASH)
 
 
+def test_pii_hash_rejects_string_key_and_accepts_bytearray() -> None:
+    with pytest.raises(libo11y.PIIHashKey):
+        _init(pii_mode=libo11y.PIIMode.HASH, pii_hash_key="k" * 32)
+    with _init(pii_mode=libo11y.PIIMode.HASH, pii_hash_key=bytearray(b"k" * 32)) as tel:
+        tel.event("t.ev", {"device.id": "dev-1"})
+
+
 def test_invalid_option_starts_no_worker_thread() -> None:
     before = {t.name for t in threading.enumerate()}
     with pytest.raises(libo11y.InvalidOption):
@@ -121,6 +134,21 @@ def test_unparsable_build_info_is_an_invalid_option_naming_the_path(tmp_path: Pa
         _init(build_info=broken)
     assert str(broken) in str(excinfo.value)
     assert isinstance(excinfo.value.__cause__, ValueError)
+
+
+def test_non_path_and_mistyped_build_info_raise_invalid_option(tmp_path: Path) -> None:
+    with pytest.raises(libo11y.InvalidOption, match="build_info"):
+        _init(build_info=123)
+
+    for payload in (
+        '{"o11y.build.modified": "false"}',
+        '{"vcs.ref.head.revision": 42}',
+        '{"o11y.build.time": 12345}',
+    ):
+        bad = tmp_path / "bad-build-info.json"
+        bad.write_text(payload, encoding="utf-8")
+        with pytest.raises(libo11y.InvalidOption, match="build_info"):
+            _init(build_info=bad)
 
 
 def test_log_exporter_option_is_typed_as_the_log_record_exporter() -> None:

@@ -184,6 +184,7 @@ def test_shutdown_follower_respects_its_own_timeout(monkeypatch: pytest.MonkeyPa
         report = telemetry.shutdown(0.01)
         assert time.monotonic() - start < 0.5
         assert not report.ok
+        assert report.timed_out == ("shutdown",)
         assert isinstance(report.errors["shutdown"], TimeoutError)
     finally:
         release.set()

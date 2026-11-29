@@ -33,7 +33,7 @@ from opentelemetry.sdk.util import BoundedList
 from opentelemetry.trace import Link, SpanKind
 from opentelemetry.util.types import Attributes, AttributeValue
 
-from libo11y._internal.env import EnvView
+from libo11y._internal.env import SDK_DISABLED, EnvView
 from libo11y._internal.exporters import (
     ExportFailures,
     ObservedSpanExporter,
@@ -44,6 +44,7 @@ from libo11y._internal.exporters import (
 )
 from libo11y._internal.logs_bridge import span_contextmanager
 from libo11y._internal.policy import SensitivityPolicy
+from libo11y.errors import O11yError
 from libo11y.options import Options
 from libo11y.spec import Signal
 
@@ -384,6 +385,12 @@ def build_tracer_provider(
         span_limits=_build_span_limits(env),
         active_span_processor=_ShutdownSafeSpanProcessors(),
     )
+    # TracerProvider reads os.environ["OTEL_SDK_DISABLED"] directly; align it
+    # with our resolved EnvView so explicit env= and HERMETIC stay authoritative.
+    if getattr(provider, "_disabled", False):
+        provider._disabled = False  # pyright: ignore[reportPrivateUsage]
+    if getattr(provider, "_disabled", False):
+        raise O11yError(f"o11y: TracerProvider was disabled by ambient {SDK_DISABLED}")
     processors, kind = _span_processors(opts, env, policy, failures)
     for processor in processors:
         provider.add_span_processor(processor)
