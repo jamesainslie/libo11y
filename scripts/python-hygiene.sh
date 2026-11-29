@@ -108,10 +108,10 @@ def forbidden_private_logs_import(node: ast.AST) -> str | None:
             or mod.endswith("._log_exporter")
         ):
             return mod
-        if mod == "opentelemetry":
+        if mod in {"opentelemetry", "opentelemetry.sdk"}:
             for alias in node.names:
                 if alias.name == "_logs":
-                    return "opentelemetry._logs"
+                    return f"{mod}._logs"
     return None
 
 

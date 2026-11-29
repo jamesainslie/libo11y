@@ -116,8 +116,34 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
     def __init__(self, policy: SensitivityPolicy) -> None:
         super().__init__()
         self._policy = policy
+        self._closed = False
+
+    def add_log_record_processor(self, log_record_processor: LogRecordProcessor) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._log_record_processors += (log_record_processor,)
+
+    def enabled(
+        self,
+        *,
+        context: Context | None = None,
+        instrumentation_scope: Any = None,
+        severity_number: SeverityNumber | None = None,
+        event_name: str | None = None,
+    ) -> bool:
+        if self._closed:
+            return False
+        return super().enabled(
+            context=context,
+            instrumentation_scope=instrumentation_scope,
+            severity_number=severity_number,
+            event_name=event_name,
+        )
 
     def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+        if self._closed:
+            return
         processors = self._log_record_processors
         if not processors:
             return
@@ -168,14 +194,26 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
         reset_tok = _CLASSIFIED_RECORD.set(None) if already else None
         try:
             for processor in processors:
+                if self._closed:
+                    return
                 processor.on_emit(log_record)
         finally:
             if reset_tok is not None:
                 _CLASSIFIED_RECORD.reset(reset_tok)
 
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        if self._closed:
+            return True
+        return super().force_flush(timeout_millis)
+
     def shutdown(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            processors = self._log_record_processors
         errors: list[Exception] = []
-        for processor in self._log_record_processors:
+        for processor in processors:
             try:
                 processor.shutdown()
             except Exception as exc:
