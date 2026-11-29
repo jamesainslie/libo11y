@@ -446,12 +446,12 @@ module Libo11y
         i = 0
         n = tok.bytesize
         while i < n
-          i += 1 while i < n && [SPACE, 9, 10, 13].include?(tok.getbyte(i))
+          i += 1 while i < n && space?(tok.getbyte(i))
           break if i >= n
 
           part, i = read_unquoted_part(tok, i, sqlite)
           parts << part
-          i += 1 while i < n && [SPACE, 9, 10, 13].include?(tok.getbyte(i))
+          i += 1 while i < n && space?(tok.getbyte(i))
           i += 1 if i < n && tok.getbyte(i) == DOT
         end
         parts
@@ -462,7 +462,7 @@ module Libo11y
         n = tok.bytesize
         while i < n
           q = tok.getbyte(i)
-          break if q == DOT || [SPACE, 9, 10, 13].include?(q)
+          break if q == DOT || space?(q)
 
           bracket = q == LBRACKET && sqlite
           unless bracket || q == DQUOTE || q == BACKTICK
@@ -484,7 +484,7 @@ module Libo11y
         n = s.bytesize
         while i < n
           c = s.getbyte(i)
-          if [SPACE, 9, 10, 13].include?(c)
+          if space?(c)
             i += 1
           elsif name_start?(c, sqlite)
             finish = skip_name(s, i, sqlite)
@@ -510,12 +510,17 @@ module Libo11y
                 skip_ident(s, i)
               end
           j = i
-          j += 1 while j < n && [SPACE, 9, 10, 13].include?(s.getbyte(j))
+          j += 1 while j < n && space?(s.getbyte(j))
           return i unless j < n && s.getbyte(j) == DOT
 
           k = j + 1
-          k += 1 while k < n && [SPACE, 9, 10, 13].include?(s.getbyte(k))
+          k += 1 while k < n && space?(s.getbyte(k))
           return i unless k < n && name_start?(s.getbyte(k), sqlite)
+
+          if (j > i || k > j + 1) && ident_start?(s.getbyte(k))
+            word = s.byteslice(k, skip_ident(s, k) - k).upcase
+            return i if CLAUSE_KEYWORDS.include?(word)
+          end
 
           i = k
         end

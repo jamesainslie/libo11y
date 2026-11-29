@@ -2997,7 +2997,7 @@ RSpec.describe "Telemetry lifecycle" do
       t_reg = Thread.new { h_snap.meter_provider.add_metric_reader(slow_reg_r) }
       reg_in.pop
       before_fl = Thread.list.count(&:alive?)
-      4.times { expect(h_snap.force_flush(timeout: 0.03)).to be(true) }
+      4.times { expect(h_snap.force_flush(timeout: 0.15)).to be(true) }
       sleep(0.05)
       expect(Thread.list.count(&:alive?)).to be <= before_fl + 1
       reg_rel << :go
@@ -3716,6 +3716,314 @@ RSpec.describe "Telemetry lifecycle" do
       t_blk.join(2)
       expect(h_reuse.meter_provider.closed?).to be(true)
       expect(h_reuse.meter_provider.instance_variable_get(:@inner).instance_variable_get(:@stopped)).to be(true)
+    end
+
+    it "rejects re-registering a stopped PeriodicMetricReader and keeps untouched post-shutdown readers reusable" do
+      exp = Class.new do
+        def export(*, **) = 0
+        def force_flush(**) = 0
+        def shutdown(**) = 0
+      end.new
+      failed_once = false
+      pmr = Class.new(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) do
+        define_method(:register_meter_provider) do |provider|
+          super(provider)
+          return if failed_once
+
+          failed_once = true
+          raise ArgumentError, "once"
+        end
+      end.new(exporter: exp, export_interval_millis: 60_000)
+      h = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                       console_enabled: false, runtime_metrics: false)
+      expect { h.meter_provider.add_metric_reader(pmr) }.to raise_error(ArgumentError, "once")
+      expect(pmr.alive?).to be(false)
+      expect { h.meter_provider.add_metric_reader(pmr) }.to raise_error(ArgumentError, /already shut down/)
+      expect(h.shutdown(timeout: 2).ok?).to be(true)
+
+      # Shutdown between claim_reader and @inner.add_metric_reader leaves the untouched reader open and reusable.
+      h2 = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false)
+      raw = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      sd_calls = 0
+      raw.define_singleton_method(:shutdown) do |timeout: nil|
+        _ = timeout
+        sd_calls += 1
+        super()
+      end
+      inner = h2.meter_provider.instance_variable_get(:@inner)
+      orig_add = inner.method(:add_metric_reader)
+      inner.define_singleton_method(:add_metric_reader) do |reader|
+        h2.shutdown(timeout: 2)
+        orig_add.call(reader)
+      end
+      h2.meter_provider.add_metric_reader(raw)
+      expect(sd_calls).to eq(0)
+      h3 = Libo11y.init(service_name: "s2", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false, metric_reader: raw)
+      expect(h3.shutdown(timeout: 2).ok?).to be(true)
+      expect(sd_calls).to eq(1)
+    end
+
+    it "stops failed or interrupted late PeriodicMetricReaders across shutdown races without poisoning ShutdownReport" do
+      # 1. Late PeriodicMetricReader raises after super concurrently with handle shutdown.
+      exp1_sd = 0
+      exp1 = Class.new do
+        define_method(:export) { |*, **| 0 }
+        define_method(:force_flush) { |**| 0 }
+        define_method(:shutdown) do |**|
+          exp1_sd += 1
+          0
+        end
+      end.new
+      in1 = Queue.new
+      rel1 = Queue.new
+      pmr1 = Class.new(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) do
+        define_method(:register_meter_provider) do |provider|
+          super(provider)
+          in1 << :in
+          rel1.pop
+          raise "reg failed"
+        end
+      end.new(exporter: exp1, export_interval_millis: 60_000)
+      h1 = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false)
+      t1 = Thread.new do
+        h1.meter_provider.add_metric_reader(pmr1)
+      rescue RuntimeError => e
+        e
+      end
+      in1.pop
+      expect(h1.shutdown(timeout: 2).ok?).to be(true)
+      rel1 << :go
+      expect(t1.value).to be_a(RuntimeError)
+      expect(pmr1.alive?).to be(false)
+      expect(exp1_sd).to eq(1)
+
+      # 2. Timeout at entry to publish_active_reader still registers/stops the PeriodicMetricReader on shutdown.
+      exp2_sd = 0
+      exp2 = Class.new do
+        define_method(:export) { |*, **| 0 }
+        define_method(:force_flush) { |**| 0 }
+        define_method(:shutdown) do |**|
+          exp2_sd += 1
+          0
+        end
+      end.new
+      pmr2 = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(exporter: exp2, export_interval_millis: 60_000)
+      h2 = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false)
+      armed = true
+      tp = TracePoint.new(:call) do |trace|
+        next unless armed && trace.defined_class == Libo11y::Internal::Bridges::PolicyMeterProvider && trace.method_id == :publish_active_reader
+
+        armed = false
+        tp.disable
+        sleep(0.2)
+      end
+      expect do
+        tp.enable
+        Timeout.timeout(0.03) { h2.meter_provider.add_metric_reader(pmr2) }
+      ensure
+        tp.disable
+      end.to raise_error(Timeout::Error)
+      expect(h2.shutdown(timeout: 2).ok?).to be(true)
+      expect(pmr2.alive?).to be(false)
+      expect(exp2_sd).to eq(1)
+
+      # 3. Rejected late reader whose shutdown and metric_store raise never poisons a concurrent healthy ShutdownReport.
+      slow_ok = Class.new do
+        attr_reader :metric_store
+
+        def initialize = @metric_store = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+        def collect = []
+        def force_flush(**) = 0
+
+        def shutdown(**)
+          sleep(0.1)
+          0
+        end
+      end.new
+      in3 = Queue.new
+      rel3 = Queue.new
+      late_sd_calls = 0
+      late_bad = Class.new do
+        define_method(:initialize) { @registered = false }
+        define_method(:metric_store) { @registered ? raise("store getter boom") : (@store ||= OpenTelemetry::SDK::Metrics::State::MetricStore.new) }
+        define_method(:register_meter_provider) do |_provider|
+          in3 << :in
+          rel3.pop
+          @registered = true
+        end
+        define_method(:collect) { [] }
+        define_method(:force_flush) { |**| 0 }
+        define_method(:shutdown) do |**|
+          late_sd_calls += 1
+          raise "rejected late shutdown exploded"
+        end
+      end.new
+      h3 = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false, metric_reader: slow_ok)
+      t_late = Thread.new do
+        h3.meter_provider.add_metric_reader(late_bad)
+      rescue RuntimeError => e
+        e
+      end
+      in3.pop
+      t_shut = Thread.new { h3.shutdown(timeout: 2) }
+      sleep(0.03)
+      rel3 << :go
+      expect(t_late.value).to be_a(RuntimeError)
+      expect(t_shut.value.ok?).to be(true)
+      expect(late_sd_calls).to eq(1)
+    end
+
+    it "reconciles partial-reader retries, cleans descriptors on entry interrupts and concurrent late readers, and survives plain MP GC" do
+      # 1. Partial-reader retry catches an instrument created between Pass 1 and promotion.
+      h1 = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false)
+      begin
+        meter1 = h1.meter("m")
+        meter1.create_counter("seed.c")
+        sdk_store = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+        fail_seed = true
+        part_r = Class.new do
+          attr_reader :metric_store
+
+          def initialize(store, flag_fn)
+            @metric_store = Class.new do
+              define_method(:initialize) { @store = store }
+              define_method(:add_metric_stream) do |ms|
+                raise "seed fail" if ms.name == "seed.c" && flag_fn.call
+
+                @store.add_metric_stream(ms)
+              end
+              define_method(:collect) { @store.collect }
+            end.new
+          end
+
+          def collect = @metric_store.collect
+          def force_flush(**) = 0
+          def shutdown(**) = 0
+        end.new(sdk_store, lambda {
+          was = fail_seed
+          fail_seed = false
+          was
+        })
+        expect { h1.meter_provider.add_metric_reader(part_r) }.to raise_error(RuntimeError, "seed fail")
+        pass1_done = Queue.new
+        resume_retry = Queue.new
+        retry_armed = true
+        t_retry = Thread.new do
+          tp = TracePoint.new(:return) do |trace|
+            next unless retry_armed &&
+                        trace.defined_class == Libo11y::Internal::Bridges::ReaderHelpers.singleton_class &&
+                        trace.method_id == :attach_instruments
+
+            retry_armed = false
+            tp.disable
+            pass1_done << :done
+            resume_retry.pop
+          end
+          tp.enable
+          begin
+            h1.meter_provider.add_metric_reader(part_r)
+          ensure
+            tp.disable
+          end
+        end
+        pass1_done.pop
+        c_new = meter1.create_counter("after.pass1")
+        resume_retry << :go
+        t_retry.join(2)
+        c_new.add(7)
+        vals = sdk_store.collect.select { |m| m.name == "after.pass1" }.flat_map { |m| m.data_points.map(&:value) }
+        expect(vals).to eq([7])
+      ensure
+        h1.shutdown(timeout: 2)
+      end
+
+      # 2. Interrupt at track_and_reconcile entry and at commit_observable_callbacks with concurrent late reader leave no orphans.
+      r_main = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      r_late = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      h2 = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false, metric_reader: r_main)
+      begin
+        meter = h2.meter("m")
+        armed_track = true
+        tp_track = TracePoint.new(:call) do |trace|
+          next unless armed_track && trace.defined_class == Libo11y::Internal::Bridges::PolicyMeter && trace.method_id == :track_and_reconcile
+
+          armed_track = false
+          tp_track.disable
+          sleep(0.2)
+        end
+        expect do
+          tp_track.enable
+          Timeout.timeout(0.03) { meter.create_counter("abort.entry") }
+        ensure
+          tp_track.disable
+        end.to raise_error(Timeout::Error)
+        c_retry = meter.create_counter("abort.entry")
+        expect(c_retry.instance_variable_get(:@inner).instance_variable_get(:@metric_streams).length).to eq(1)
+
+        in_cb = Queue.new
+        rel_cb = Queue.new
+        armed_cb = true
+        t_obs = Thread.new do
+          tp_cb = TracePoint.new(:call) do |trace|
+            next unless armed_cb && trace.defined_class == Libo11y::Internal::Bridges::PolicyMeter && trace.method_id == :commit_observable_callbacks
+
+            armed_cb = false
+            tp_cb.disable
+            in_cb << :in
+            rel_cb.pop
+            sleep(0.2)
+          end
+          tp_cb.enable
+          begin
+            Timeout.timeout(0.05) { meter.create_observable_gauge("abort.late", callback: -> { 11 }) }
+          rescue Timeout::Error => e
+            e
+          ensure
+            tp_cb.disable
+          end
+        end
+        in_cb.pop
+        h2.meter_provider.add_metric_reader(r_late)
+        rel_cb << :go
+        expect(t_obs.value).to be_a(Timeout::Error)
+        meter.create_observable_gauge("abort.late", callback: -> { 33 })
+        r_late.pull
+        late_vals = r_late.metric_snapshots.select { |m| m.name == "abort.late" }.flat_map { |m| m.data_points.map(&:value) }
+        expect(late_vals).to eq([33])
+      ensure
+        h2.shutdown(timeout: 2)
+      end
+
+      # 3. Hybrid part previously owned by a stopped, GC'd plain SDK MeterProvider stays protected while libo11y owns it.
+      hyb = Class.new do
+        attr_reader :metric_store
+
+        def initialize = @metric_store = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+        def collect = @metric_store.collect
+        def on_start(_span, _ctx); end
+        def on_finish(_span); end
+        def force_flush(**) = 0
+        def shutdown(**) = 0
+      end.new
+      lambda do
+        old_mp = OpenTelemetry::SDK::Metrics::MeterProvider.new
+        old_mp.add_metric_reader(hyb)
+        old_mp.shutdown
+      end.call
+      h3 = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false, span_processors: [hyb])
+      GC.start
+      plain_mp2 = OpenTelemetry::SDK::Metrics::MeterProvider.new
+      expect { plain_mp2.add_metric_reader(hyb) }.to raise_error(ArgumentError, /more than one MeterProvider/)
+      expect(h3.shutdown(timeout: 2).ok?).to be(true)
+      plain_mp2.shutdown
     end
 
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do

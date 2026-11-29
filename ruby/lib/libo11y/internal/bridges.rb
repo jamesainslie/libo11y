@@ -1469,6 +1469,17 @@ module Libo11y
         end
 
         # @api private
+        def drop_streams!(streams)
+          @stream_lock.synchronize do
+            streams.each do |ms|
+              @attached_streams.delete(ms)
+              @rejected_streams.delete(ms)
+              @known_streams.delete(ms)
+            end
+          end
+        end
+
+        # @api private
         def attached_stream?(key)
           @stream_lock.synchronize { @attached_streams.key?(key) }
         end
@@ -2044,7 +2055,7 @@ module Libo11y
         end
 
         def detach_reader_streams(raw, isolated, instruments)
-          store = raw.respond_to?(:metric_store) ? raw.metric_store : nil
+          store = safe_metric_store(raw)
           instruments.each do |instrument|
             streams = instrument.instance_variable_get(:@metric_streams)
             next unless streams.is_a?(Array)
@@ -2058,30 +2069,75 @@ module Libo11y
             end
             removed.each { |ms| StreamGuard.prune_stream(store, ms) } if store
           end
+        rescue StandardError
+          nil
         end
 
-        def cleanup_late_reader(raw:, isolated:, provider:, sdk_provider:, owner:, claimed_part:, attached:, instruments: [])
-          mark_inner_stopped_and_drop(sdk_provider, isolated)
-          detach_reader_streams(raw, isolated, instruments) if attached
-          isolated.stop_tracking_streams!
-          isolated.clear_known_streams!
-          isolated.shutdown(timeout: nil) if attached
-          clear_dangling_meter_provider(raw, sdk_provider) unless attached
+        def safe_metric_store(raw)
+          raw.respond_to?(:metric_store) ? raw.metric_store : nil
+        rescue StandardError
+          nil
+        end
+
+        def shutdown_rejected_reader(raw)
           clear_observed_periodic_reader(raw)
-          if attached
-            Ownership.release_parts([raw], owner) if claimed_part
-          else
-            Ownership.release_reader(raw, provider, sdk_provider: sdk_provider, part_owner: owner, release_part: claimed_part)
+          IsolatedReader.new(raw, nil).shutdown(timeout: nil)
+        end
+
+        def clear_stream_callbacks(stream)
+          stream_mutex = stream.instance_variable_defined?(:@mutex) ? stream.instance_variable_get(:@mutex) : nil
+          clear = lambda do
+            %i[@callback @callbacks].each do |ivar|
+              next unless stream.instance_variable_defined?(ivar)
+
+              cbs = stream.instance_variable_get(ivar)
+              cbs.clear if cbs.is_a?(Array)
+            end
           end
-          OpenTelemetry.logger.warn("libo11y: add_metric_reader after shutdown, the reader is not added")
+          stream_mutex.is_a?(Mutex) && !stream_mutex.owned? ? stream_mutex.synchronize(&clear) : clear.call
+        end
+
+        def detach_aborted_instrument(active_readers, sdk_provider, instrument)
+          streams = instrument.instance_variable_get(:@metric_streams)
+          return unless streams.is_a?(Array) && !streams.empty?
+
+          readers = active_readers.dup
+          sdk_provider.metric_readers.each { |reader| readers << reader if readers.none? { |known| known.equal?(reader) } }
+          readers.each do |reader|
+            store = safe_metric_store(Ownership.unwrap_reader(reader))
+            streams.each { |ms| StreamGuard.prune_stream(store, ms) } if store
+            reader.drop_streams!(streams) if reader.respond_to?(:drop_streams!)
+          end
+          streams.each { |ms| clear_stream_callbacks(ms) }
+          streams.clear
+        end
+
+        def cleanup_late_reader(raw:, isolated:, provider:, sdk_provider:, owner:, claimed_part:, attached:, failed: false, instruments: [])
+          mark_inner_stopped_and_drop(sdk_provider, isolated)
+          should_stop = attached || (failed && claimed_part && raw.is_a?(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader))
+          begin
+            detach_reader_streams(raw, isolated, instruments) if attached
+          ensure
+            isolated.stop_tracking_streams!
+            isolated.clear_known_streams!
+            clear_observed_periodic_reader(raw)
+            shutdown_rejected_reader(raw) if should_stop
+            clear_dangling_meter_provider(raw, sdk_provider) unless attached
+            if attached
+              Ownership.release_parts([raw], owner) if claimed_part
+            else
+              Ownership.release_reader(raw, provider, sdk_provider: sdk_provider, part_owner: owner, release_part: claimed_part)
+            end
+            OpenTelemetry.logger.warn("libo11y: add_metric_reader after shutdown, the reader is not added")
+          end
         end
 
         def cleanup_unattached_reader(raw:, isolated:, provider:, sdk_provider:, owner:, claimed_part:)
           clear_dangling_meter_provider(raw, sdk_provider)
           isolated.stop_tracking_streams!
           isolated.clear_known_streams!
-          isolated.shutdown(timeout: nil) if claimed_part && raw.is_a?(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader)
           clear_observed_periodic_reader(raw)
+          shutdown_rejected_reader(raw) if claimed_part && raw.is_a?(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader)
           Ownership.release_reader(raw, provider, sdk_provider: sdk_provider, part_owner: owner, release_part: claimed_part)
         end
 
@@ -2192,6 +2248,12 @@ module Libo11y
           end
         end
 
+        # @api private
+        def detach_aborted_instrument(instrument)
+          active = @active_readers_mutex.synchronize { @active_readers.dup }
+          ReaderHelpers.detach_aborted_instrument(active, @inner, instrument)
+        end
+
         def add_metric_reader(reader)
           return nil if @disabled
 
@@ -2210,7 +2272,7 @@ module Libo11y
             return nil if @readers[raw]
 
             if (partial = @partial_readers[raw])
-              attach_partial_reader(raw, partial)
+              attach_and_promote_reader(raw, partial)
             else
               register_new_reader(raw)
             end
@@ -2227,23 +2289,36 @@ module Libo11y
         private
 
         def register_new_reader(raw)
+          if raw.is_a?(OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader) && !raw.alive?
+            raise ArgumentError, "libo11y: PeriodicMetricReader is already shut down"
+          end
+
           isolated = Ownership.reader_for_provider(raw, @failures)
           claimed_part = Ownership.claim_reader(raw, self, part_owner: @owner, sdk_provider: @inner)
           ReaderHelpers.ensure_sanitized_collect(raw)
           ReaderHelpers.ensure_observed_periodic_reader(raw, @failures)
           isolated.start_tracking_streams!
           completed = false
+          published = false
           begin
             @inner.add_metric_reader(isolated)
             completed = true
+            attached = @inner.metric_readers.any? { |known| known.equal?(isolated) }
+            unless attached
+              cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: false, failed: false)
+              published = true
+              return nil
+            end
+            published = publish_active_reader(raw, isolated, claimed_part, partial: true)
+            unless published
+              cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: true, failed: false)
+              published = true
+              return nil
+            end
           ensure
-            finalize_failed_reader_registration(raw, isolated, claimed_part) unless completed
+            finalize_failed_reader_registration(raw, isolated, claimed_part, failed: !completed) unless published
           end
-          unless publish_active_reader(raw, isolated, claimed_part, partial: false)
-            cleanup_late_reader_after_shutdown(raw, isolated, claimed_part)
-            return nil
-          end
-          finish_registered_reader(raw, isolated)
+          attach_and_promote_reader(raw, isolated)
         end
 
         def publish_active_reader(raw, isolated, claimed_part, partial:)
@@ -2257,34 +2332,39 @@ module Libo11y
           end
         end
 
-        def finish_registered_reader(raw, isolated)
-          reconciled = false
+        def attach_and_promote_reader(raw, reader)
+          completed = false
           begin
-            ReaderHelpers.attach_instruments(isolated, tracked_instruments, -> { closed? })
-            reconciled = true
+            ReaderHelpers.attach_instruments(reader, tracked_instruments, -> { closed? })
+            return nil if closed?
+
+            @active_readers_mutex.synchronize { @partial_reader_set.delete(reader) }
+            ReaderHelpers.attach_instruments(reader, tracked_instruments, -> { closed? })
+            completed = true
           ensure
-            unless reconciled
-              ReaderHelpers.prune_rejected_streams(isolated, tracked_instruments)
+            unless completed
+              ReaderHelpers.prune_rejected_streams(reader, tracked_instruments)
               unless closed?
-                @active_readers_mutex.synchronize { @partial_reader_set[isolated] = true }
-                @partial_readers[raw] = isolated
+                @active_readers_mutex.synchronize { @partial_reader_set[reader] = true }
+                @partial_readers[raw] = reader
               end
             end
           end
-          isolated.stop_tracking_streams!
+          reader.stop_tracking_streams!
+          @partial_readers.delete(raw)
           @readers[raw] = true unless closed?
         end
 
-        def finalize_failed_reader_registration(raw, isolated, claimed_part)
+        def finalize_failed_reader_registration(raw, isolated, claimed_part, failed: true)
           ReaderHelpers.prune_rejected_streams(isolated, tracked_instruments)
           attached = @inner.metric_readers.any? { |known| known.equal?(isolated) }
           if closed?
-            cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: attached)
+            cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: attached, failed: failed)
           elsif attached
             if publish_active_reader(raw, isolated, claimed_part, partial: true)
               @partial_readers[raw] = isolated
             else
-              cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: true)
+              cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: true, failed: failed)
             end
           else
             ReaderHelpers.cleanup_unattached_reader(
@@ -2293,30 +2373,27 @@ module Libo11y
           end
         end
 
-        def cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: true)
+        def cleanup_late_reader_after_shutdown(raw, isolated, claimed_part, attached: true, failed: false)
           @closed = true
           ReaderHelpers.cleanup_late_reader(
             raw: raw, isolated: isolated, provider: self, sdk_provider: @inner,
-            owner: @owner, claimed_part: claimed_part, attached: attached, instruments: tracked_instruments
+            owner: @owner, claimed_part: claimed_part, attached: attached, failed: failed, instruments: tracked_instruments
           )
         end
 
-        def tracked_instruments
-          @internal_instruments + @meters.values.flat_map(&:tracked_instruments)
-        end
+        def tracked_instruments = @internal_instruments + @meters.values.flat_map(&:tracked_instruments)
+        def shutdown(timeout: nil) = run_provider_shutdown(:shutdown, timeout)
+        def shutdown_in_flight? = @coordinator.shutdown_in_flight?
+        def flush_and_shutdown(timeout: nil) = run_provider_shutdown(:flush_and_shutdown, timeout)
+        def force_flush(timeout: nil) = @coordinator.force_flush(snapshot_active_readers, timeout)
 
-        def attach_partial_reader(raw, partial)
-          completed = false
-          begin
-            ReaderHelpers.attach_instruments(partial, tracked_instruments, -> { closed? })
-            completed = true
-          ensure
-            ReaderHelpers.prune_rejected_streams(partial, tracked_instruments) unless completed
-          end
-          partial.stop_tracking_streams!
-          @partial_readers.delete(raw)
-          @active_readers_mutex.synchronize { @partial_reader_set.delete(partial) }
-          @readers[raw] = true unless closed?
+        public :shutdown, :shutdown_in_flight?, :flush_and_shutdown, :force_flush
+
+        def run_provider_shutdown(method_name, timeout)
+          readers = claim_readers_for_shutdown
+          return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
+
+          @coordinator.public_send(method_name, readers, timeout, on_all_done: metrics_release_callback(readers))
         end
 
         public
@@ -2352,35 +2429,6 @@ module Libo11y
         def resource = @inner.resource
         def metric_readers = @inner.metric_readers
         def exemplar_filter = @inner.exemplar_filter
-
-        def shutdown(timeout: nil)
-          readers = claim_readers_for_shutdown
-          return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
-
-          @coordinator.shutdown(readers, timeout, on_all_done: metrics_release_callback(readers))
-        end
-
-        # @api private
-        def shutdown_in_flight?
-          @coordinator.shutdown_in_flight?
-        end
-
-        # Flushes and shuts down every registered reader concurrently under one
-        # shared deadline while serializing operations on each individual reader
-        # so an in-flight flush finishes before its reader closes and one
-        # blocked reader never keeps other healthy readers running.
-        #
-        # @api private
-        def flush_and_shutdown(timeout: nil)
-          readers = claim_readers_for_shutdown
-          return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
-
-          @coordinator.flush_and_shutdown(readers, timeout, on_all_done: metrics_release_callback(readers))
-        end
-
-        def force_flush(timeout: nil)
-          @coordinator.force_flush(snapshot_active_readers, timeout)
-        end
 
         private
 
@@ -2453,7 +2501,7 @@ module Libo11y
           define_method(factory) do |name, **options|
             safe_name = Bridges.snapshot_utf8(name)
             safe_options = scrub_instrument_options(options)
-            instrument = with_stream_rollback do |state|
+            instrument = with_stream_rollback(safe_name) do |state|
               inst = @inner.public_send(factory, safe_name, **safe_options)
               track_and_reconcile(inst, safe_name, state)
               inst
@@ -2480,7 +2528,7 @@ module Libo11y
             orig_cb = rest[0]
             rest[0] = nil
           end
-          instrument = with_stream_rollback do |state|
+          instrument = with_stream_rollback(safe_name) do |state|
             inst = @inner.create_instrument(kind, safe_name, safe_unit, safe_desc, *rest)
             was_new = track_and_reconcile(inst, safe_name, state)
             commit_observable_callbacks(inst, orig_cb, was_new, safe_name) if defer_cb && !orig_cb.nil?
@@ -2498,7 +2546,7 @@ module Libo11y
           safe_name = Bridges.snapshot_utf8(name)
           options = scrub_instrument_options(options)
           options = normalize_histogram_advisory(options, explicit_bucket_boundaries)
-          instrument = with_stream_rollback do |state|
+          instrument = with_stream_rollback(safe_name) do |state|
             inst = @inner.create_histogram(safe_name, **options)
             track_and_reconcile(inst, safe_name, state)
             inst
@@ -2519,7 +2567,7 @@ module Libo11y
               safe_options = safe_options.dup
               orig_cb = safe_options.delete(:callback)
             end
-            instrument = with_stream_rollback do |state|
+            instrument = with_stream_rollback(safe_name) do |state|
               inst = @inner.public_send(factory, safe_name, **safe_options)
               was_new = track_and_reconcile(inst, safe_name, state)
               commit_observable_callbacks(inst, orig_cb, was_new, safe_name) if defer_cb && !orig_cb.nil?
@@ -2541,10 +2589,11 @@ module Libo11y
 
         # Serializes instrument creation per meter and rolls back streams and
         # descriptors if creation raises or is interrupted before returning.
-        def with_stream_rollback
+        def with_stream_rollback(name)
           @create_mutex.synchronize do
             prev = Thread.current[CREATING_STREAMS_KEY]
             created = []
+            before_descs = snapshot_descriptors(name)
             state = { untrack: nil, clear_callbacks: true }
             committed = false
             Thread.current[CREATING_STREAMS_KEY] = created
@@ -2555,7 +2604,7 @@ module Libo11y
             ensure
               Thread.current[CREATING_STREAMS_KEY] = prev
               unless committed
-                untrack_instrument(*state[:untrack]) if state[:untrack]
+                untrack_aborted_instruments(name, before_descs, state[:untrack])
                 rollback_created_streams(created, clear_callbacks: state[:clear_callbacks])
               end
               @provider&.closed?
@@ -2566,7 +2615,7 @@ module Libo11y
         def rollback_created_streams(created, clear_callbacks:)
           created.each do |entry|
             StreamGuard.prune_stream(entry.store, entry.stream)
-            clear_stream_callbacks(entry.stream) if clear_callbacks
+            ReaderHelpers.clear_stream_callbacks(entry.stream) if clear_callbacks
             next unless entry.lock
 
             entry.lock.synchronize do
@@ -2575,19 +2624,6 @@ module Libo11y
               entry.known&.delete(entry.stream)
             end
           end
-        end
-
-        def clear_stream_callbacks(stream)
-          stream_mutex = stream.instance_variable_defined?(:@mutex) ? stream.instance_variable_get(:@mutex) : nil
-          clear = lambda do
-            %i[@callback @callbacks].each do |ivar|
-              next unless stream.instance_variable_defined?(ivar)
-
-              cbs = stream.instance_variable_get(ivar)
-              cbs.clear if cbs.is_a?(Array)
-            end
-          end
-          stream_mutex.is_a?(Mutex) && !stream_mutex.owned? ? stream_mutex.synchronize(&clear) : clear.call
         end
 
         def commit_observable_callbacks(instrument, callback, was_new, name)
@@ -2631,23 +2667,44 @@ module Libo11y
           was_new
         end
 
-        def untrack_instrument(instrument, name)
-          @mutex.synchronize { @instruments.delete(instrument) }
-          return unless @inner.is_a?(OpenTelemetry::SDK::Metrics::Meter)
+        def snapshot_descriptors(name)
+          known = {}.compare_by_identity
+          return known unless @inner.is_a?(OpenTelemetry::SDK::Metrics::Meter)
 
           meter_mutex = @inner.instance_variable_get(:@mutex)
-          remove = lambda do
+          collect = lambda do
             descriptors = @inner.instance_variable_get(:@instrument_descriptors)
-            next unless descriptors.is_a?(Hash)
-
-            key = name.to_s.downcase
-            list = descriptors[key]
-            next unless list.is_a?(Array)
-
-            kept = list.reject { |desc| desc.instrument.equal?(instrument) }
-            kept.empty? ? descriptors.delete(key) : descriptors[key] = kept
+            list = descriptors.is_a?(Hash) ? descriptors[name.to_s.downcase] : nil
+            list.each { |desc| known[desc.instrument] = true } if list.is_a?(Array)
           end
-          meter_mutex.is_a?(Mutex) ? meter_mutex.synchronize(&remove) : remove.call
+          meter_mutex.is_a?(Mutex) ? meter_mutex.synchronize(&collect) : collect.call
+          known
+        end
+
+        def untrack_aborted_instruments(name, before_descs, tracked)
+          aborted = []
+          aborted << tracked.first if tracked
+          if @inner.is_a?(OpenTelemetry::SDK::Metrics::Meter)
+            meter_mutex = @inner.instance_variable_get(:@mutex)
+            remove = lambda do
+              descriptors = @inner.instance_variable_get(:@instrument_descriptors)
+              next unless descriptors.is_a?(Hash)
+
+              key = name.to_s.downcase
+              list = descriptors[key]
+              next unless list.is_a?(Array)
+
+              kept = list.reject do |desc|
+                fresh = !before_descs.key?(desc.instrument) || (tracked && desc.instrument.equal?(tracked.first))
+                aborted << desc.instrument if fresh && aborted.none? { |inst| inst.equal?(desc.instrument) }
+                fresh
+              end
+              kept.empty? ? descriptors.delete(key) : descriptors[key] = kept
+            end
+            meter_mutex.is_a?(Mutex) ? meter_mutex.synchronize(&remove) : remove.call
+          end
+          @mutex.synchronize { aborted.each { |inst| @instruments.delete(inst) } }
+          aborted.each { |inst| @provider&.detach_aborted_instrument(inst) }
         end
 
         def scrub_instrument_options(options)
@@ -3082,8 +3139,9 @@ module Libo11y
         READER_OWNERS_MUTEX = Mutex.new
         PART_OWNERS = ObjectSpace::WeakMap.new
         PART_ROLES = ObjectSpace::WeakMap.new
+        RESTORED_UPSTREAM_OWNERS = {}.compare_by_identity
         PART_OWNERS_MUTEX = Mutex.new
-        private_constant :READER_OWNERS, :READER_OWNERS_MUTEX, :PART_OWNERS, :PART_ROLES, :PART_OWNERS_MUTEX
+        private_constant :READER_OWNERS, :READER_OWNERS_MUTEX, :PART_OWNERS, :PART_ROLES, :RESTORED_UPSTREAM_OWNERS, :PART_OWNERS_MUTEX
 
         module_function
 
@@ -3132,87 +3190,70 @@ module Libo11y
           !(obj.nil? || obj.equal?(true) || obj.equal?(false) || Integer === obj || Float === obj || Symbol === obj) # rubocop:disable Style/CaseEquality
         end
 
-        def upstream_reader_owners
-          mp = OpenTelemetry::SDK::Metrics::MeterProvider
-          return [nil, nil] unless mp.const_defined?(:READER_OWNERS, false)
+        def upstream_reader_owners = Upstream.reader_owners
+        def upstream_reader_owned?(raw, allowed_owner = nil) = Upstream.reader_owned?(raw, allowed_owner)
+        def claim_upstream_reader(raw, sdk_provider, allowed_owner: nil) = Upstream.claim_reader(raw, sdk_provider, allowed_owner: allowed_owner)
+        def release_upstream_reader(raw, sdk_provider, restore_owner: nil) = Upstream.release_reader(raw, sdk_provider, restore_owner: restore_owner)
 
-          owners = mp.const_get(:READER_OWNERS)
-          mutex = mp.const_defined?(:READER_OWNERS_MUTEX, false) ? mp.const_get(:READER_OWNERS_MUTEX) : nil
-          [owners, mutex]
-        end
+        module Upstream
+          module_function
 
-        # Checks whether a plain OpenTelemetry::SDK::Metrics::MeterProvider
-        # already owns raw (both MetricReader subclasses and duck-typed readers).
-        def upstream_reader_owned?(raw, allowed_owner = nil)
-          owners, mutex = upstream_reader_owners
-          if owners
-            existing = mutex ? mutex.synchronize { owners[raw] } : owners[raw]
-            return true if existing && !existing.equal?(allowed_owner)
+          def reader_owners
+            mp = OpenTelemetry::SDK::Metrics::MeterProvider
+            return [nil, nil] unless mp.const_defined?(:READER_OWNERS, false)
+
+            owners = mp.const_get(:READER_OWNERS)
+            mutex = mp.const_defined?(:READER_OWNERS_MUTEX, false) ? mp.const_get(:READER_OWNERS_MUTEX) : nil
+            [owners, mutex]
           end
-          provider = raw.instance_variable_get(:@meter_provider)
-          !provider.nil? && !provider.equal?(allowed_owner)
-        end
 
-        # Atomically checks upstream READER_OWNERS for a non-metric part and
-        # claims an unclaimed entry so a plain SDK MeterProvider cannot
-        # register a hybrid object while libo11y owns it as a span/log part.
-        def claim_upstream_non_metric!(part, owner)
-          raw = unwrap_reader(part)
-          owners, mutex = upstream_reader_owners
-          return unless owners && weakmap_key?(raw)
-
-          libo11y_mp = READER_OWNERS_MUTEX.synchronize { READER_OWNERS[raw] }
-          claim = lambda do
-            existing = owners[raw]
-            stopped = existing && (provider_stopped?(existing) || (libo11y_mp && provider_stopped?(libo11y_mp)))
-            if existing && !existing.equal?(owner) && !stopped
-              raise ArgumentError, "libo11y: injected #{part.class} is already owned by an active meter provider"
+          def reader_owned?(raw, allowed_owner = nil)
+            owners, mutex = reader_owners
+            if owners
+              existing = mutex ? mutex.synchronize { owners[raw] } : owners[raw]
+              return true if existing && !existing.equal?(allowed_owner)
             end
-
-            owners[raw] = owner if existing.nil?
+            provider = raw.instance_variable_get(:@meter_provider)
+            !provider.nil? && !provider.equal?(allowed_owner)
           end
-          mutex ? mutex.synchronize(&claim) : claim.call
-        end
 
-        def claim_upstream_reader(raw, sdk_provider, allowed_owner: nil)
-          owners, mutex = upstream_reader_owners
-          if owners
-            claim = lambda do
-              existing = owners[raw]
-              if existing && !existing.equal?(sdk_provider) && !(allowed_owner && existing.equal?(allowed_owner))
-                raise ArgumentError, READER_OWNERSHIP_ERROR
+          def claim_reader(raw, sdk_provider, allowed_owner: nil)
+            owners, mutex = reader_owners
+            if owners
+              claim = lambda do
+                existing = owners[raw]
+                if existing && !existing.equal?(sdk_provider) && !(allowed_owner && existing.equal?(allowed_owner))
+                  raise ArgumentError, READER_OWNERSHIP_ERROR
+                end
+
+                provider = raw.instance_variable_get(:@meter_provider)
+                if !provider.nil? && !provider.equal?(sdk_provider) && !(allowed_owner && provider.equal?(allowed_owner))
+                  raise ArgumentError, READER_OWNERSHIP_ERROR
+                end
+
+                owners[raw] = sdk_provider if sdk_provider
               end
-
-              provider = raw.instance_variable_get(:@meter_provider)
-              if !provider.nil? && !provider.equal?(sdk_provider) && !(allowed_owner && provider.equal?(allowed_owner))
-                raise ArgumentError, READER_OWNERSHIP_ERROR
-              end
-
-              owners[raw] = sdk_provider if sdk_provider
-            end
-            mutex ? mutex.synchronize(&claim) : claim.call
-          elsif upstream_reader_owned?(raw, sdk_provider)
-            raise ArgumentError, READER_OWNERSHIP_ERROR
-          end
-        end
-
-        def release_upstream_reader(raw, sdk_provider, restore_owner: nil)
-          return unless sdk_provider
-
-          owners, mutex = upstream_reader_owners
-          return unless owners && weakmap_key?(raw)
-
-          release = lambda do
-            next unless owners[raw].equal?(sdk_provider)
-
-            if restore_owner
-              owners[raw] = restore_owner
-            else
-              owners.delete(raw)
+              mutex ? mutex.synchronize(&claim) : claim.call
+            elsif reader_owned?(raw, sdk_provider)
+              raise ArgumentError, READER_OWNERSHIP_ERROR
             end
           end
-          mutex ? mutex.synchronize(&release) : release.call
+
+          def release_reader(raw, sdk_provider, restore_owner: nil)
+            return unless sdk_provider
+
+            owners, mutex = reader_owners
+            return unless owners && Ownership.weakmap_key?(raw)
+
+            release = lambda do
+              next unless owners[raw].equal?(sdk_provider)
+
+              restore_owner ? owners[raw] = restore_owner : owners.delete(raw)
+            end
+            mutex ? mutex.synchronize(&release) : release.call
+          end
         end
+        private_constant :Upstream
 
         # Claims raw for a MeterProvider, recording ownership in both
         # READER_OWNERS and PART_OWNERS/PART_ROLES. Returns true if PART_OWNERS
@@ -3300,28 +3341,62 @@ module Libo11y
         def reserve_parts!(parts_by_role, owner)
           PART_OWNERS_MUTEX.synchronize do
             validate_parts_for_reserve!(parts_by_role, owner)
-            claimed_upstream = []
-            completed = false
-            begin
-              parts_by_role.each do |role, list|
-                list.each do |part|
-                  raw = unwrap_reader(part)
-                  claimed_upstream << raw
-                  if role == :metrics
-                    claim_upstream_reader(raw, owner, allowed_owner: owner)
-                  else
-                    claim_upstream_non_metric!(part, owner)
-                  end
-                end
-              end
-              completed = true
-            ensure
-              claimed_upstream.each { |raw| release_upstream_reader(raw, owner) } unless completed
-            end
+            claim_all_upstream!(parts_by_role, owner)
             parts_by_role.each do |role, list|
               list.each do |part|
                 PART_OWNERS[part] = owner
                 PART_ROLES[part] = role
+              end
+            end
+          end
+        end
+
+        def claim_upstream_non_metric!(part, owner)
+          raw = unwrap_reader(part)
+          owners, mutex = upstream_reader_owners
+          return unless owners && weakmap_key?(raw)
+
+          libo11y_mp = READER_OWNERS_MUTEX.synchronize { READER_OWNERS[raw] }
+          claim = lambda do
+            existing = owners[raw]
+            stopped = existing && (provider_stopped?(existing) || (libo11y_mp && provider_stopped?(libo11y_mp)))
+            if existing && !existing.equal?(owner) && !stopped
+              raise ArgumentError, "libo11y: injected #{part.class} is already owned by an active meter provider"
+            end
+
+            unless existing.equal?(owner)
+              RESTORED_UPSTREAM_OWNERS[raw] = [owner, existing] if existing
+              owners[raw] = owner
+            end
+          end
+          mutex ? mutex.synchronize(&claim) : claim.call
+        end
+
+        def restore_upstream_owner_for(raw, owner)
+          entry = RESTORED_UPSTREAM_OWNERS[raw]
+          return nil unless entry&.first.equal?(owner)
+
+          RESTORED_UPSTREAM_OWNERS.delete(raw)
+          entry.last
+        end
+
+        def claim_all_upstream!(parts_by_role, owner)
+          claimed_upstream = []
+          completed = false
+          begin
+            parts_by_role.each do |role, list|
+              list.each do |part|
+                raw = unwrap_reader(part)
+                claimed_upstream << raw
+                role == :metrics ? claim_upstream_reader(raw, owner, allowed_owner: owner) : claim_upstream_non_metric!(part, owner)
+              end
+            end
+            completed = true
+          ensure
+            unless completed
+              claimed_upstream.each do |raw|
+                restore = restore_upstream_owner_for(raw, owner)
+                release_upstream_reader(raw, owner, restore_owner: restore)
               end
             end
           end
@@ -3386,7 +3461,9 @@ module Libo11y
 
               PART_OWNERS.delete(part)
               PART_ROLES.delete(part)
-              release_upstream_reader(unwrap_reader(part), owner)
+              raw = unwrap_reader(part)
+              restore = restore_upstream_owner_for(raw, owner)
+              release_upstream_reader(raw, owner, restore_owner: restore)
             end
           end
         end
