@@ -245,33 +245,46 @@ pub const LogPipeline = struct {
 
         // 1. Console leg: classify independently, correlate, format, write.
         if (self.console_enabled) {
-            const classified = self.policy.classifyLogAttrs(unscoped, arena);
-            self.writeConsole(now, level, msg, ctx.span_context, classified, arena) catch {
-                rejected = true;
-            };
+            if (self.policy.classifyLogAttrsFallible(unscoped, arena)) |classified| {
+                self.writeConsole(now, level, msg, ctx.span_context, classified, arena) catch {
+                    rejected = true;
+                };
+            } else |_| {
+                // On OOM during classification, drop an event rather than
+                // emitting it without its reserved `event.name`.
+                if (extras.reserved == null) {
+                    self.writeConsole(now, level, msg, ctx.span_context, &.{}, arena) catch {
+                        rejected = true;
+                    };
+                }
+            }
         }
 
         // 2. OTLP log leg: native trace correlation; LoggerProvider runs
-        // policy.applyLog once on the OTLP leg.
+        // policy.applyLog once on the OTLP leg before wire limits.
         if (self.otlp_logger) |default_logger| {
             const otlp = if (scope_name) |name|
                 (if (default_logger.provider) |p| p.logger(.{ .name = name }) else default_logger)
             else
                 default_logger;
-            otlp.emit(ctx, .{
+            const req_key: ?[]const u8 = if (extras.reserved) |res| res.key else null;
+            otlp.emitWithRequiredKey(ctx, .{
                 .timestamp = now,
                 .observed_timestamp = now,
                 .severity = level.toSeverity(),
                 .severity_text = level.asStr(),
                 .body = .{ .string = msg },
                 .attributes = processed,
-            });
+            }, req_key);
         }
 
         // 3. Extra log sinks: classify independently per sink and correlate.
         for (self.extra_sinks) |sink| {
             if (!ctx.force_emit and !sink.enabled(ctx, level)) continue;
-            const classified = self.policy.classifyLogAttrs(unscoped, arena);
+            const classified = self.policy.classifyLogAttrsFallible(unscoped, arena) catch blk: {
+                if (extras.reserved != null) continue;
+                break :blk &.{};
+            };
             const correlated = prependCorrelation(arena, ctx.span_context, classified);
             sink.emit(ctx, .{
                 .time_unix_nano = now,
@@ -1470,4 +1483,31 @@ test "a value that contains itself under a hashed key is tokenized in bounded wo
 
     pl.emit(.info, .background, "req", &.{.{ .key = "host.ip", .value = itself }});
     try testing.expect(std.mem.indexOf(u8, cap.buf.items, "\"host.ip\":\"hmac-sha256:") != null);
+}
+
+test "an event is never emitted without its reserved event.name under classification OOM" {
+    var policy = try policy_runtime.Policy.init(testing.allocator, .drop, "", .empty, null);
+    defer policy.deinit();
+
+    var raw_attrs: [32]log_record.KeyValue = undefined;
+    for (&raw_attrs, 0..) |*kv, i| {
+        kv.* = log_record.kv("k", @as(i64, @intCast(i)));
+    }
+
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var cap: TestBufferWriter = .{ .gpa = testing.allocator };
+        defer cap.deinit();
+        var pl = try LogPipeline.init(failing.allocator(), testing.io, .info, true, .json, cap.writer(), null, null, &.{}, &policy);
+        defer pl.deinit();
+
+        pl.emitWith(.info, Context.background.withForceEmit(), "order.placed", &raw_attrs, .{
+            .reserved = log_record.kv(spec.event_name_key, "order.placed"),
+        }) catch {};
+
+        if (cap.buf.items.len > 0) {
+            try testing.expect(std.mem.indexOf(u8, cap.buf.items, "\"event.name\":\"order.placed\"") != null);
+        }
+    }
 }

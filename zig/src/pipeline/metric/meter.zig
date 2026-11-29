@@ -495,6 +495,7 @@ pub const MeterProvider = struct {
     gpa: Allocator,
     io: Io,
     resource: resource_mod.Resource,
+    views_arena: std.heap.ArenaAllocator,
     views: []const View,
     exemplar_filter: exemplar.Filter,
     cardinality_limit: usize,
@@ -516,7 +517,7 @@ pub const MeterProvider = struct {
         resource: resource_mod.Resource = .empty,
         /// Copied; the readers themselves must outlive the provider.
         readers: []const reader_mod.Reader = &.{},
-        /// Copied; their strings and slices must outlive the provider.
+        /// Deep-copied into the provider's own arena.
         views: []const View = &.{},
         /// Which measurements are offered to exemplar reservoirs. The
         /// environment value comes from `exemplar.filterFromEnv`.
@@ -535,14 +536,20 @@ pub const MeterProvider = struct {
     pub fn create(gpa: Allocator, io: Io, options: Options) Allocator.Error!*MeterProvider {
         const p = try gpa.create(MeterProvider);
         errdefer gpa.destroy(p);
-        const views = try gpa.dupe(View, options.views);
-        errdefer gpa.free(views);
+        var views_arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer views_arena.deinit();
+        const va = views_arena.allocator();
+        const views = try va.alloc(View, options.views.len);
+        for (views, options.views) |*dst, src| {
+            dst.* = try src.dupe(va);
+        }
         const pipelines = try gpa.alloc(Pipeline, options.readers.len);
         errdefer gpa.free(pipelines);
         p.* = .{
             .gpa = gpa,
             .io = io,
             .resource = options.resource,
+            .views_arena = views_arena,
             .views = views,
             .exemplar_filter = options.exemplar_filter,
             .cardinality_limit = options.cardinality_limit,
@@ -578,7 +585,7 @@ pub const MeterProvider = struct {
         p.meters.deinit(gpa);
         for (p.pipelines) |*pl| pl.streams.deinit(gpa);
         gpa.free(p.pipelines);
-        gpa.free(p.views);
+        p.views_arena.deinit();
         gpa.destroy(p);
     }
 

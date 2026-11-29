@@ -70,6 +70,52 @@ pub const Limits = struct {
     attributes_per_link: ?u32 = 128,
 };
 
+/// Reads standard OpenTelemetry span limit environment variables, matching
+/// Go's `sdk/trace.NewSpanLimits`:
+/// - `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` (fallback `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`)
+/// - `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT` (fallback `OTEL_ATTRIBUTE_COUNT_LIMIT`)
+/// - `OTEL_SPAN_EVENT_COUNT_LIMIT`
+/// - `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT`
+/// - `OTEL_SPAN_LINK_COUNT_LIMIT`
+/// - `OTEL_LINK_ATTRIBUTE_COUNT_LIMIT`
+///
+/// A negative integer means unlimited (`null`). Invalid or blank values are
+/// ignored so the fallback or default applies.
+pub fn limitsFromEnv(env: anytype) Limits {
+    var limits: Limits = .{};
+    if (firstEnvInt(env, &.{ "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT" })) |n| {
+        limits.attribute_value_length = if (n < 0) null else std.math.cast(usize, n) orelse std.math.maxInt(usize);
+    }
+    if (firstEnvInt(env, &.{ "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "OTEL_ATTRIBUTE_COUNT_LIMIT" })) |n| {
+        limits.attribute_count = if (n < 0) null else std.math.cast(u32, n) orelse std.math.maxInt(u32);
+    }
+    if (firstEnvInt(env, &.{"OTEL_SPAN_EVENT_COUNT_LIMIT"})) |n| {
+        limits.event_count = if (n < 0) null else std.math.cast(u32, n) orelse std.math.maxInt(u32);
+    }
+    if (firstEnvInt(env, &.{"OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT"})) |n| {
+        limits.attributes_per_event = if (n < 0) null else std.math.cast(u32, n) orelse std.math.maxInt(u32);
+    }
+    if (firstEnvInt(env, &.{"OTEL_SPAN_LINK_COUNT_LIMIT"})) |n| {
+        limits.link_count = if (n < 0) null else std.math.cast(u32, n) orelse std.math.maxInt(u32);
+    }
+    if (firstEnvInt(env, &.{"OTEL_LINK_ATTRIBUTE_COUNT_LIMIT"})) |n| {
+        limits.attributes_per_link = if (n < 0) null else std.math.cast(u32, n) orelse std.math.maxInt(u32);
+    }
+    return limits;
+}
+
+fn firstEnvInt(env: anytype, comptime keys: []const []const u8) ?i64 {
+    inline for (keys) |key| {
+        if (env.get(key)) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (std.fmt.parseInt(i64, trimmed, 10)) |n| return n else |_| {}
+            }
+        }
+    }
+    return null;
+}
+
 /// Options for `Span.addEvent`.
 pub const EventOptions = struct {
     attributes: []const KeyValue = &.{},

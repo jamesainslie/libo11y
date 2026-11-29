@@ -108,7 +108,34 @@ Requires Zig 0.17.1.
 - A blank or whitespace-only `service.version` passed through
   `Options.resource_attributes` after `Options.service_version` falls back
   to `0.0.0-unknown` and sets `o11y.config.service_version_fallback=true`,
+  matching Go. Unicode whitespace trimming (`strings.TrimSpace`) now
+  applies to `service.version`, `service.instance.id`, `service.name`, and
+  `deployment.environment.name`.
+- `OTEL_RESOURCE_ATTRIBUTES` keeps the raw value on invalid `%` escapes
+  and reports both invalid escapes and entries missing `=` to the error
+  handler, matching Go's `sdk/resource`.
+- Outside hermetic mode, `TracerProvider` honors standard `OTEL_SPAN_*`
+  and `OTEL_ATTRIBUTE_*` span limit environment variables
+  (`OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT`,
+  `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_SPAN_EVENT_COUNT_LIMIT`,
+  `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT`, `OTEL_SPAN_LINK_COUNT_LIMIT`,
+  `OTEL_LINK_ATTRIBUTE_COUNT_LIMIT`, and fallbacks
+  `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`, `OTEL_ATTRIBUTE_COUNT_LIMIT`),
   matching Go.
+- `MeterProvider` deep-copies all strings and slices inside `Options.views`
+  and `Options.histogram_buckets` into its own arena, so callers can free
+  configuration buffers immediately after `init` or `setup`.
+- Hashed composite PII conversion (`PiiConversion`) matches `pii.canonical`
+  and Go on depth-17 nodes, cycle back-edges, and duplicate map keys, and
+  the OTLP log leg runs sensitivity classification before wire node/cycle
+  truncation so console, extra sinks, OTLP, and Go produce identical HMAC
+  tokens.
+- `Telemetry.event` drops an event on any leg where classification OOM or
+  `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT=0` prevents preserving `event.name`.
+- `Record` caps container allocations and iterations by remaining node
+  budget and breaks cycles at the first repeated ancestor.
+- `o11ytest.Recorder.checkConforms` checks secret sensitivity on `.map`
+  keys before recursing and recurses into nested `.array` elements.
 - `Telemetry.shutdown` bounds its best-effort `o11y.telemetry.dropped`
   writes by the caller's deadline in a non-cancelable task (skipping the
   best-effort write when no task can start), detaches global `std.log`

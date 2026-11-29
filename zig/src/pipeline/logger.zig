@@ -38,6 +38,14 @@ pub const Logger = struct {
     /// without processors, after shutdown, or when memory runs out, the
     /// record is dropped.
     pub fn emit(logger: *const Logger, ctx: Context, record: log_record.Record) void {
+        logger.emitWithRequiredKey(ctx, record, null);
+    }
+
+    /// Emits a record, dropping it without calling any processor if
+    /// `required_key` is non-null and does not survive classification and
+    /// attribute limits (used by `Telemetry.event` so an event never reaches
+    /// an OTLP sink without `event.name`).
+    pub fn emitWithRequiredKey(logger: *const Logger, ctx: Context, record: log_record.Record, required_key: ?[]const u8) void {
         const provider = logger.provider orelse return;
         if (provider.processors.len == 0) return;
         if (!provider.beginOperation()) return;
@@ -50,15 +58,24 @@ pub const Logger = struct {
         if (r.severity_text.len == 0) r.severity_text = r.severity.text();
         if (r.body == .empty) r.body = .{ .string = "" };
 
-        const data = LogData.create(provider.gpa, r, &provider.resource, &logger.scope, provider.limits) orelse return;
+        const data = LogData.createWithPolicy(
+            provider.gpa,
+            r,
+            &provider.resource,
+            &logger.scope,
+            provider.limits,
+            provider.policy,
+        ) orelse return;
         defer data.release();
+        if (required_key) |rk| {
+            if (log_record.find(data.attributes, rk) == null) return;
+        }
         const sc = ctx.span_context;
         if (sc.isValid()) {
             data.trace_id = sc.trace_id;
             data.span_id = sc.span_id;
             data.trace_flags = sc.flags;
         }
-        data.attributes = provider.policy.applyLog(data.attributes, data.allocator());
         for (provider.processors) |p| p.onEmit(ctx, data);
     }
 

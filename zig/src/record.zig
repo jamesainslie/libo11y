@@ -224,35 +224,75 @@ fn attrsFromAny(arena: Allocator, attrs: anytype) Allocator.Error![]const log_re
 }
 
 /// Copies `v` into `arena`. The copy is bounded the way the log record
-/// copy is, by `log_record.max_value_depth` levels and
-/// `log_record.max_value_nodes` nodes, so a value that contains itself
-/// ends. What lies past either bound is left empty.
+/// copy is, by `log_record.max_value_depth` levels, `log_record.max_value_nodes`
+/// nodes, and active-ancestor cycle detection so wide or cyclic values do
+/// bounded allocation and iteration. What lies past a bound is left empty.
 fn copyLogValue(arena: Allocator, v: log_record.Value) Allocator.Error!log_record.Value {
-    var nodes: usize = log_record.max_value_nodes;
-    return copyBounded(arena, v, log_record.max_value_depth, &nodes);
+    var state: CopyState = .{};
+    return copyBounded(arena, v, log_record.max_value_depth, &state);
 }
 
-fn copyBounded(arena: Allocator, v: log_record.Value, depth_left: u32, nodes_left: *usize) Allocator.Error!log_record.Value {
-    if (nodes_left.* == 0) return .empty;
-    nodes_left.* -= 1;
+const CopyAncestor = struct {
+    is_map: bool,
+    addr: usize,
+};
+
+const CopyState = struct {
+    nodes_left: usize = log_record.max_value_nodes,
+    ancestors: [log_record.max_value_depth]CopyAncestor = undefined,
+    ancestor_len: usize = 0,
+
+    fn contains(s: *const CopyState, is_map: bool, addr: usize) bool {
+        for (s.ancestors[0..s.ancestor_len]) |a| {
+            if (a.is_map == is_map and a.addr == addr) return true;
+        }
+        return false;
+    }
+};
+
+fn copyBounded(arena: Allocator, v: log_record.Value, depth_left: u32, state: *CopyState) Allocator.Error!log_record.Value {
+    if (state.nodes_left == 0) return .empty;
+    state.nodes_left -= 1;
     return switch (v) {
         .empty, .bool, .int, .double => v,
         .string => |s| .{ .string = try arena.dupe(u8, s) },
         .bytes => |b| .{ .bytes = try arena.dupe(u8, b) },
         .array => |items| blk: {
-            if (depth_left == 0) break :blk .empty;
-            const out = try arena.alloc(log_record.Value, items.len);
-            for (out, items) |*dst, item| dst.* = try copyBounded(arena, item, depth_left - 1, nodes_left);
-            break :blk .{ .array = out };
+            if (items.len == 0) break :blk .{ .array = &.{} };
+            if (depth_left == 0 or state.nodes_left == 0) break :blk .empty;
+            const addr = @intFromPtr(items.ptr);
+            if (state.contains(false, addr) or state.ancestor_len >= state.ancestors.len) break :blk .empty;
+            state.ancestors[state.ancestor_len] = .{ .is_map = false, .addr = addr };
+            state.ancestor_len += 1;
+            defer state.ancestor_len -= 1;
+
+            const cap = @min(items.len, state.nodes_left);
+            var out: std.ArrayList(log_record.Value) = try .initCapacity(arena, cap);
+            for (items[0..cap]) |item| {
+                if (state.nodes_left == 0) break;
+                out.appendAssumeCapacity(try copyBounded(arena, item, depth_left - 1, state));
+            }
+            break :blk .{ .array = out.items };
         },
         .map => |pairs| blk: {
-            if (depth_left == 0) break :blk .empty;
-            const out = try arena.alloc(log_record.KeyValue, pairs.len);
-            for (out, pairs) |*dst, p| dst.* = .{
-                .key = try arena.dupe(u8, p.key),
-                .value = try copyBounded(arena, p.value, depth_left - 1, nodes_left),
-            };
-            break :blk .{ .map = out };
+            if (pairs.len == 0) break :blk .{ .map = &.{} };
+            if (depth_left == 0 or state.nodes_left == 0) break :blk .empty;
+            const addr = @intFromPtr(pairs.ptr);
+            if (state.contains(true, addr) or state.ancestor_len >= state.ancestors.len) break :blk .empty;
+            state.ancestors[state.ancestor_len] = .{ .is_map = true, .addr = addr };
+            state.ancestor_len += 1;
+            defer state.ancestor_len -= 1;
+
+            const cap = @min(pairs.len, state.nodes_left);
+            var out: std.ArrayList(log_record.KeyValue) = try .initCapacity(arena, cap);
+            for (pairs[0..cap]) |p| {
+                if (state.nodes_left == 0) break;
+                out.appendAssumeCapacity(.{
+                    .key = try arena.dupe(u8, p.key),
+                    .value = try copyBounded(arena, p.value, depth_left - 1, state),
+                });
+            }
+            break :blk .{ .map = out.items };
         },
     };
 }
@@ -366,4 +406,26 @@ test "Record.max ignores NaN" {
     try testing.expectEqual(@as(usize, 1), snap.len);
     try testing.expectEqualStrings("peak_ms", snap[0].key);
     try testing.expectEqual(@as(f64, 12.5), snap[0].value.double);
+}
+
+test "Record copy bounds allocations and cuts wide self-referential containers at first cycle" {
+    var rec = Record.init(testing.allocator, testing.io);
+    defer rec.deinit();
+
+    // Wide array (4096 elements) whose first element points back to itself.
+    const wide = try testing.allocator.alloc(log_record.Value, 4096);
+    defer testing.allocator.free(wide);
+    for (wide) |*item| item.* = .{ .int = 7 };
+    wide[0] = .{ .array = wide };
+
+    rec.set("wide_cycle", log_record.Value{ .array = wide });
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const snap = try rec.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.len);
+    const copied_arr = snap[0].value.array;
+    // Length must be capped by max_value_nodes, and back-edge cut immediately at index 0.
+    try testing.expect(copied_arr.len <= log_record.max_value_nodes);
+    try testing.expectEqual(log_record.Value.empty, copied_arr[0]);
 }

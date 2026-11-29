@@ -260,9 +260,10 @@ pub const Policy = struct {
 
     /// Classifies a slice of log attributes in `arena`, recursively walking
     /// nested maps and arrays with dotted effective keys. Fails closed on
-    /// depth > 16, cycles, or node budget exhaustion (2048 nodes).
-    pub fn classifyLogAttrs(self: *const Policy, attrs: []const log_record.KeyValue, arena: Allocator) []log_record.KeyValue {
-        var out = std.ArrayList(log_record.KeyValue).initCapacity(arena, attrs.len) catch return &.{};
+    /// depth > 16, cycles, or node budget exhaustion (2048 nodes). Returns
+    /// `error.OutOfMemory` if the output slice cannot be allocated.
+    pub fn classifyLogAttrsFallible(self: *const Policy, attrs: []const log_record.KeyValue, arena: Allocator) Allocator.Error![]log_record.KeyValue {
+        var out = try std.ArrayList(log_record.KeyValue).initCapacity(arena, attrs.len);
         for (attrs) |kv| {
             var walk: LogWalk = .{ .policy = self, .arena = arena };
             if (walk.classifyPair("", kv, 0)) |kept| {
@@ -270,6 +271,13 @@ pub const Policy = struct {
             }
         }
         return out.items;
+    }
+
+    /// Classifies a slice of log attributes in `arena`, recursively walking
+    /// nested maps and arrays with dotted effective keys. Fails closed on
+    /// depth > 16, cycles, node budget exhaustion (2048 nodes), or OOM.
+    pub fn classifyLogAttrs(self: *const Policy, attrs: []const log_record.KeyValue, arena: Allocator) []log_record.KeyValue {
+        return self.classifyLogAttrsFallible(attrs, arena) catch return &.{};
     }
 
     /// Computes the keyed HMAC token of an `attribute.Value`, allocating the
@@ -474,9 +482,25 @@ fn attrToPiiValue(arena: Allocator, v: attribute.Value) Allocator.Error!pii.Valu
 const PiiConversion = struct {
     arena: Allocator,
     budget: usize = 2 * pii.walk_budget,
+    ancestors: [pii.max_depth + 1]PiiAncestor = undefined,
+    ancestor_len: usize = 0,
+
+    const PiiAncestor = struct {
+        is_map: bool,
+        addr: usize,
+    };
+
+    fn hasAncestor(c: *const PiiConversion, is_map: bool, addr: usize) bool {
+        for (c.ancestors[0..c.ancestor_len]) |a| {
+            if (a.is_map == is_map and a.addr == addr) return true;
+        }
+        return false;
+    }
 
     fn convert(c: *PiiConversion, v: log_record.Value, depth: usize) Allocator.Error!pii.Value {
-        if (depth > pii.max_depth + 1) return .{ .string = pii.truncated };
+        // Match pii.Walk.node (and Go's policy.go): nodes past pii.max_depth
+        // render as "truncated" without spending walk budget.
+        if (depth > pii.max_depth) return .{ .string = pii.truncated };
         if (c.budget == 0) return .{ .string = pii.truncated };
         c.budget -= 1;
         return switch (v) {
@@ -487,11 +511,27 @@ const PiiConversion = struct {
             .double => |d| .{ .float = d },
             .bytes => |b| .{ .bytes = b },
             .array => |items| blk: {
+                if (items.len == 0) break :blk .{ .array = &.{} };
+                const addr = @intFromPtr(items.ptr);
+                if (c.hasAncestor(false, addr) or c.ancestor_len >= c.ancestors.len) {
+                    break :blk .{ .string = pii.truncated };
+                }
+                c.ancestors[c.ancestor_len] = .{ .is_map = false, .addr = addr };
+                c.ancestor_len += 1;
+                defer c.ancestor_len -= 1;
                 const out = try c.arena.alloc(pii.Value, items.len);
                 for (out, items) |*dst, item| dst.* = try c.convert(item, depth + 1);
                 break :blk .{ .array = out };
             },
             .map => |pairs| blk: {
+                if (pairs.len == 0) break :blk .{ .map = &.{} };
+                const addr = @intFromPtr(pairs.ptr);
+                if (c.hasAncestor(true, addr) or c.ancestor_len >= c.ancestors.len) {
+                    break :blk .{ .string = pii.truncated };
+                }
+                c.ancestors[c.ancestor_len] = .{ .is_map = true, .addr = addr };
+                c.ancestor_len += 1;
+                defer c.ancestor_len -= 1;
                 const out = try c.arena.alloc(pii.Member, pairs.len);
                 const order = try c.arena.alloc(usize, pairs.len);
                 for (order, 0..) |*o, i| o.* = i;
@@ -505,7 +545,11 @@ const PiiConversion = struct {
     }
 
     fn keyBefore(pairs: []const log_record.KeyValue, a: usize, b: usize) bool {
-        return std.mem.lessThan(u8, pairs[a].key, pairs[b].key);
+        return switch (std.mem.order(u8, pairs[a].key, pairs[b].key)) {
+            .lt => true,
+            .gt => false,
+            .eq => a < b,
+        };
     }
 };
 
@@ -635,4 +679,54 @@ test "Policy log walk enforces dotted keys, depth 16, cycles, and 2048-node budg
     try testing.expectEqual(@as(usize, 1), wide_kept.len);
     try testing.expect(wide_kept[0].value.map.len < 2100);
     try testing.expect(wide_kept[0].value.map.len == composite_walk_budget - 1);
+}
+
+test "PiiConversion matches pii.canonical on depth-17 wide sibling and cyclic map" {
+    var policy = try Policy.init(testing.allocator, .hash, &test_key, .empty, null);
+    defer policy.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Cyclic map {"self": &m} must hash identically to {"self":"truncated"}.
+    var cyclic: [1]log_record.KeyValue = undefined;
+    cyclic[0] = .{ .key = "self", .value = .{ .map = &cyclic } };
+    const cyclic_tok = policy.tokenizeLogValue(arena, .{ .map = &cyclic }).?;
+    var want_buf: [pii.token_len]u8 = undefined;
+    const want_cyclic = pii.token(&want_buf, &test_key, "{\"self\":\"truncated\"}");
+    try testing.expectEqualStrings(want_cyclic, cyclic_tok);
+
+    // 2. Depth-17 wide sibling must not exhaust conversion budget before sibling "z".
+    const wide_leaves = try arena.alloc(log_record.Value, 4100);
+    for (wide_leaves) |*lv| lv.* = .{ .int = 1 };
+    var chain: [15][1]log_record.Value = undefined;
+    chain[0][0] = .{ .array = wide_leaves };
+    for (1..15) |i| {
+        chain[i][0] = .{ .array = &chain[i - 1] };
+    }
+    // Root map is depth 0; "a" is depth 1..15 -> wide_leaves is depth 16 -> elements are depth 17 (> max_depth).
+    const root_map = [_]log_record.KeyValue{
+        .{ .key = "a", .value = .{ .array = &chain[14] } },
+        .{ .key = "z", .value = .{ .string = "alice@example.com" } },
+    };
+    const got_tok = policy.tokenizeLogValue(arena, .{ .map = &root_map }).?;
+
+    // Compute expected canonical directly via pii.canonical on the equivalent pii.Value.
+    const pii_leaves = try arena.alloc(pii.Value, 4100);
+    for (pii_leaves) |*lv| lv.* = .{ .int = 1 };
+    var pii_chain: [15][1]pii.Value = undefined;
+    pii_chain[0][0] = .{ .array = pii_leaves };
+    for (1..15) |i| {
+        pii_chain[i][0] = .{ .array = &pii_chain[i - 1] };
+    }
+    const pii_root = [_]pii.Member{
+        .{ .key = "a", .value = .{ .array = &pii_chain[14] } },
+        .{ .key = "z", .value = .{ .string = "alice@example.com" } },
+    };
+    const want_canon = try pii.canonical(arena, .{ .map = &pii_root });
+    try testing.expect(std.mem.indexOf(u8, want_canon, "\"z\":\"alice@example.com\"") != null);
+    var want_depth_buf: [pii.token_len]u8 = undefined;
+    const want_depth_tok = pii.token(&want_depth_buf, &test_key, want_canon);
+    try testing.expectEqualStrings(want_depth_tok, got_tok);
 }
