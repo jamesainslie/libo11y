@@ -19,7 +19,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc/stats"
 
-	o11y "github.com/jamesainslie/libo11y/go"
+	o11y "github.com/libo11y/libo11y/go"
 )
 
 // Option configures the handler constructors.

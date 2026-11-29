@@ -50,7 +50,7 @@
 // It lives in its own Go module, so applications that do not use it never
 // download it:
 //
-//	go get github.com/jamesainslie/libo11y/go/o11ysql
+//	go get github.com/libo11y/libo11y/go/o11ysql
 //
 //	db, err := o11ysql.Open("sqlite", "file:app.db")
 //
@@ -90,7 +90,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
+	o11y "github.com/libo11y/libo11y/go"
 )
 
 // ErrLegacyDriver reports a driver that lacks a context interface the

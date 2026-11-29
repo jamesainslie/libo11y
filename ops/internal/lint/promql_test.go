@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/ops/internal/catalog"
+	"github.com/libo11y/libo11y/ops/internal/catalog"
 )
 
 var c = catalog.Catalog{

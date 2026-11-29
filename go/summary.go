@@ -10,7 +10,7 @@ import (
 
 	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // EffectiveConfig returns a single-line rendering of the fully resolved

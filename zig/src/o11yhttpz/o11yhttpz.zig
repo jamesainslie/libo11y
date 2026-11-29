@@ -26,7 +26,7 @@ const common = o11yhttp.common;
 const glob = o11yhttp.glob;
 
 /// Instrumentation scope name for `o11yhttpz` spans and metrics.
-pub const scope_name = "github.com/jamesainslie/libo11y/zig/o11yhttpz";
+pub const scope_name = "github.com/libo11y/libo11y/zig/o11yhttpz";
 
 /// Stable OpenTelemetry HTTP duration histogram bucket boundaries (in seconds).
 pub const duration_buckets = common.duration_buckets;

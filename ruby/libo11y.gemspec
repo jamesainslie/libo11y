@@ -10,7 +10,7 @@ Gem::Specification.new do |spec|
   spec.description = "One-call OpenTelemetry setup with unified configuration, W3C context propagation, " \
                      "sensitivity redaction, application attribute registries, and three-way " \
                      "log/trace/metric correlation."
-  spec.homepage = "https://github.com/jamesainslie/libo11y"
+  spec.homepage = "https://github.com/libo11y/libo11y"
   spec.license = "Apache-2.0"
   spec.required_ruby_version = ">= 3.3.0"
 

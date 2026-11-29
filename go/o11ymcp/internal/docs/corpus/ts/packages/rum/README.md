@@ -1,7 +1,7 @@
 # @libo11y/rum
 
 Real user monitoring (RUM) for browsers, built on
-[`@libo11y/web`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/web).
+[`@libo11y/web`](https://github.com/libo11y/libo11y/tree/main/ts/packages/web).
 `setupRum()` runs the web platform with RUM wired in. It keeps one session
 across the tabs of an origin, samples sessions, and sends a summary of
 every view to the RUM gateway.
@@ -14,7 +14,7 @@ npm install @libo11y/rum
 
 The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
 (also attached as a tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 The package has the core (sessions, consent, sampling, the retention
 buffer and view summaries), the `views()`, `actions()`, `errors()`,
@@ -383,7 +383,7 @@ consent is granted later.
 ## Extensions
 
 `@libo11y/rum/webext` records RUM in Manifest V3 extensions, on top of
-[`@libo11y/webext`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/webext).
+[`@libo11y/webext`](https://github.com/libo11y/libo11y/tree/main/ts/packages/webext).
 Extension pages and content scripts record. The service worker sends
 their records to the gateway, so they need no endpoint.
 

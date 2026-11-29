@@ -261,8 +261,8 @@ expect_failure "refuses a package the plan does not list" "@libo11y/nope is not 
 # notes: one line per package left as a tarball, with the release asset
 # URLs to install it from.
 expect_output "writes no notes when no package is left as a tarball" "" \
-	notes "$work/all-published.tsv" jamesainslie/libo11y ts/v1.2.3
-url="https://github.com/jamesainslie/libo11y/releases/download/ts/v1.2.3"
+	notes "$work/all-published.tsv" libo11y/libo11y ts/v1.2.3
+url="https://github.com/libo11y/libo11y/releases/download/ts/v1.2.3"
 expect_output "lists packages not on npm yet with their install commands" "$(
 	cat <<EOF
 Not on npm yet: \`@libo11y/rum\` and \`@libo11y/rum-react\` are attached to this release as tarballs. Install one with:
@@ -270,7 +270,7 @@ Not on npm yet: \`@libo11y/rum\` and \`@libo11y/rum-react\` are attached to this
 - \`@libo11y/rum\`: \`npm install $url/libo11y-rum-1.2.3.tgz\`
 - \`@libo11y/rum-react\`: \`npm install $url/libo11y-rum-react-1.2.3.tgz $url/libo11y-rum-1.2.3.tgz\`
 EOF
-)" notes "$plan" jamesainslie/libo11y ts/v1.2.3
+)" notes "$plan" libo11y/libo11y ts/v1.2.3
 
 # check: tarballs installed offline into a consumer, with the dependency
 # tree complete and every entry point resolving under Node.

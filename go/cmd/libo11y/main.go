@@ -11,7 +11,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/jamesainslie/libo11y/go/internal/appregistry"
+	"github.com/libo11y/libo11y/go/internal/appregistry"
 )
 
 const usage = "usage: libo11y registry check FILE..."

@@ -1,7 +1,7 @@
 # @libo11y/rum-react
 
 React adapter for
-[`@libo11y/rum`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/rum).
+[`@libo11y/rum`](https://github.com/libo11y/libo11y/tree/main/ts/packages/rum).
 `RumProvider` puts the `Rum` handle in React context, `useRum` reads it,
 and `RumErrorBoundary` records render errors as `o11y.rum.error` events
 with source `boundary` and React's component stack.
@@ -17,7 +17,7 @@ It needs React 18.3 or 19 as a peer dependency.
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
 the same version, and is published on npm at `0.4.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 

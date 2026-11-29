@@ -14,8 +14,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // promptly bounds how long a failed New or Setup may take to tear down a

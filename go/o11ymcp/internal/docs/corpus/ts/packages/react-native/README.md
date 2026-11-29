@@ -58,7 +58,7 @@ imports none of them. Tested on Expo SDK 58 only.
 
 A preview. The package first ships in `ts/v0.4.0`, is published on npm at
 `0.4.0` (and attached as a tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)),
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)),
 and its API can change in a minor release until the RUM package for React
 Native, `@libo11y/rum-react-native`, ships on top of it:
 

@@ -4,7 +4,7 @@ resource_metrics {
     attributes { key: "service.name" value { string_value: "checkout" } }
   }
   scope_metrics {
-    scope { name: "github.com/jamesainslie/libo11y/zig" }
+    scope { name: "github.com/libo11y/libo11y/zig" }
     metrics {
       name: "http.server.request.duration"
       unit: "s"

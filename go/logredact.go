@@ -10,8 +10,8 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
-	"github.com/jamesainslie/libo11y/go/internal/spectables"
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/internal/spectables"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // sinkMode identifies which log sink a per-leg classifier is guarding. Both

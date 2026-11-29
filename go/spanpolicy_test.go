@@ -12,9 +12,9 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/internal/spectables"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/internal/spectables"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 func emitClassifiedSpan(sdk *o11y.SDK) {

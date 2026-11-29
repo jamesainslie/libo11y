@@ -8,7 +8,7 @@ import (
 	"go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // redactingLogProcessor enforces the sensitivity policy on every record the

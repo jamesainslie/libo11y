@@ -16,7 +16,7 @@
 // It lives in its own Go module so applications that do not use Gin never
 // pull its dependency tree:
 //
-//	go get github.com/jamesainslie/libo11y/go/o11ygin
+//	go get github.com/libo11y/libo11y/go/o11ygin
 //
 //	router := gin.New()
 //	router.Use(o11ygin.Middleware("api", o11ygin.WithIgnorePaths("/healthz")), gin.Recovery())
@@ -42,7 +42,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
+	o11y "github.com/libo11y/libo11y/go"
 )
 
 // Option configures [Middleware].

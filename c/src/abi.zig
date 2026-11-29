@@ -418,7 +418,7 @@ fn buildSdk(is_setup: bool, opts: c.Options, diag_out: ?*c.Diagnostic) (o11y.Set
         .diagnostic = &zig_diag,
         .sdk_language = "c",
         .sdk_version = rt.c_version,
-        .scope_name = "github.com/jamesainslie/libo11y/c",
+        .scope_name = "github.com/libo11y/libo11y/c",
         .emit_process_runtime = false,
     };
 

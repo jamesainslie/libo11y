@@ -6,7 +6,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // redactingExporter wraps inner so that span attributes are classified by the

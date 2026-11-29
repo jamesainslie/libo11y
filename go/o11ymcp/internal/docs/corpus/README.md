@@ -129,9 +129,9 @@ telemetry.consent.grant();
 token for it. `@libo11y/rum`, its adapters, `@libo11y/rum-replay`, and
 `@libo11y/sourcemaps` install directly from npm (and are also attached as
 tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 The gateway installs with `go install` or as the
-`ghcr.io/jamesainslie/o11yrum-gateway` image, as
+`ghcr.io/libo11y/o11yrum-gateway` image, as
 [Installation (Go)](#installation-go) shows. Every RUM group in the
 specification has development stability.
 
@@ -173,10 +173,10 @@ for libo11y RUM.
 ## Installation (Go)
 
 ```sh
-go get github.com/jamesainslie/libo11y/go@v0.4.0
-go get github.com/jamesainslie/libo11y/go/o11ygin@v0.4.0       # only for Gin
-go get github.com/jamesainslie/libo11y/go/o11yconnect@v0.4.0   # only for Connect
-go get github.com/jamesainslie/libo11y/go/o11ysql@v0.4.0       # only for database/sql
+go get github.com/libo11y/libo11y/go@v0.5.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.5.0       # only for Gin
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.0   # only for Connect
+go get github.com/libo11y/libo11y/go/o11ysql@v0.5.0       # only for database/sql
 ```
 
 The Gin, Connect, and database/sql integrations (`go/o11ygin`,
@@ -193,8 +193,8 @@ forwards it to your collector. It also stores session replay from
 on request. Install the command or pull the image:
 
 ```sh
-go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.4.0
-docker pull ghcr.io/jamesainslie/o11yrum-gateway:0.4.0
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.4.0
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.4.0
 ```
 
 [`go/o11yrum/README.md`](go/o11yrum/README.md) covers configuration and
@@ -207,7 +207,7 @@ alert rules as rule files and a `PrometheusRule`. Import the JSON files into
 Grafana, provision them, or install the whole pack with kustomize from the
 `libo11y-ops-vX.Y.Z.tar.gz` archive on its GitHub Release.
 
-The latest Go release, `go/v0.4.0`, implements spec 1.3.0 and stamps that
+The latest Go release, `go/v0.5.0`, implements spec 1.3.0 and stamps that
 version's schema URL on every resource. The TypeScript packages at
 `ts/v0.4.0` implement spec 1.3.0 too.
 
@@ -226,8 +226,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 func main() {
@@ -305,7 +305,7 @@ by default they record nothing until the application grants consent.
 Native apps on Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native`
 is a preview whose API can change in a minor release. All thirteen shipped
 packages are published on npm at `0.4.0` (and attached as tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native`, RUM for React Native apps over
 `@libo11y/react-native`, is in development and has not shipped yet. It
 first ships in the next TypeScript release.
@@ -359,7 +359,7 @@ and [`ts/packages/web`](ts/packages/web) and
 ## Installation (Zig)
 
 ```sh
-zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/v0.1.0
+zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0
 ```
 
 Requires Zig 0.17.1. The package exports `o11y`, `o11ytest`, and `o11yhttp`
@@ -737,7 +737,7 @@ From `go/v0.2.0`, each release also tags `go/o11yconnect/vX.Y.Z` and
 remote before a release. The RUM gateway module releases on its own line
 as `go/o11yrum/vX.Y.Z`, listed in
 [`go/o11yrum/CHANGELOG.md`](go/o11yrum/CHANGELOG.md), and each release
-publishes the `ghcr.io/jamesainslie/o11yrum-gateway` image with attested
+publishes the `ghcr.io/libo11y/o11yrum-gateway` image with attested
 build provenance.
 
 The TypeScript packages release in lockstep. One `ts/vX.Y.Z` tag publishes
@@ -765,7 +765,7 @@ for the browser.
 
 The Zig package releases from a `zig/vX.Y.Z` tag, starting at `zig/v0.1.0`,
 and is distributed through the root `build.zig` and `build.zig.zon` shim so
-consumers fetch `git+https://github.com/jamesainslie/libo11y#zig/vX.Y.Z`.
+consumers fetch `git+https://github.com/libo11y/libo11y#zig/vX.Y.Z`.
 Each Zig release is listed in [`zig/CHANGELOG.md`](zig/CHANGELOG.md) and
 published as a GitHub Release titled `libo11y-zig vX.Y.Z`.
 `make release-check` (and `make zig-release-check`) validates a consumer

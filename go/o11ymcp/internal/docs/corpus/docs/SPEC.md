@@ -537,7 +537,7 @@ item is never renamed or removed without a major version bump.
   pre-spec `vcs.revision`, `vcs.time`, and `vcs.modified` build-info keys).
 - **Release steps.** Publishing a spec version means tagging the commit
   `spec/vX.Y.Z` and serving the schema file at its schema URL. Schema
-  files are served from the separate `jamesainslie/o11y.ing` repository,
+  files are served from the separate `libo11y/o11y.ing` repository,
   which copies them verbatim from `spec/schemas`. Serving comes first:
   `make schema-published` fails unless the schema URL serves the generated
   file byte for byte, and it must pass before the tag is created.

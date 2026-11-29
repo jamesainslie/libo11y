@@ -11,7 +11,7 @@ dotnet tool install --global Libo11y.Cli  # the libo11y command
 
 Every package releases at one version, from a `dotnet/vX.Y.Z` tag. A release
 whose packages are not on nuget.org yet attaches the `.nupkg` files to its
-[GitHub Release](https://github.com/jamesainslie/libo11y/releases). Download
+[GitHub Release](https://github.com/libo11y/libo11y/releases). Download
 them into one directory and add it as a package source:
 
 ```sh

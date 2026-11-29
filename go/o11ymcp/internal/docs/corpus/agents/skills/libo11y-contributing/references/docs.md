@@ -1,6 +1,6 @@
 # Documentation Register and Writing Rules
 
-All prose in `jamesainslie/libo11y` (docs, READMEs, comments, skills, commit messages, PR descriptions) follows a single matter-of-fact technical register.
+All prose in `libo11y/libo11y` (docs, READMEs, comments, skills, commit messages, PR descriptions) follows a single matter-of-fact technical register.
 
 ## Style rules
 

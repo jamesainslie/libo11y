@@ -137,9 +137,9 @@ telemetry.consent.grant();
 token for it. `@libo11y/rum`, its adapters, `@libo11y/rum-replay`, and
 `@libo11y/sourcemaps` install directly from npm (and are also attached as
 tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 The gateway installs with `go install` or as the
-`ghcr.io/jamesainslie/o11yrum-gateway` image, as
+`ghcr.io/libo11y/o11yrum-gateway` image, as
 [Installation (Go)](#installation-go) shows. Every RUM group in the
 specification has development stability.
 
@@ -181,10 +181,10 @@ for libo11y RUM.
 ## Installation (Go)
 
 ```sh
-go get github.com/jamesainslie/libo11y/go@v0.4.0
-go get github.com/jamesainslie/libo11y/go/o11ygin@v0.4.0       # only for Gin
-go get github.com/jamesainslie/libo11y/go/o11yconnect@v0.4.0   # only for Connect
-go get github.com/jamesainslie/libo11y/go/o11ysql@v0.4.0       # only for database/sql
+go get github.com/libo11y/libo11y/go@v0.5.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.5.0       # only for Gin
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.0   # only for Connect
+go get github.com/libo11y/libo11y/go/o11ysql@v0.5.0       # only for database/sql
 ```
 
 The Gin, Connect, and database/sql integrations (`go/o11ygin`,
@@ -201,8 +201,8 @@ forwards it to your collector. It also stores session replay from
 on request. Install the command or pull the image:
 
 ```sh
-go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.4.0
-docker pull ghcr.io/jamesainslie/o11yrum-gateway:0.4.0
+go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.4.0
+docker pull ghcr.io/libo11y/o11yrum-gateway:0.4.0
 ```
 
 [`go/o11yrum/README.md`](go/o11yrum/README.md) covers configuration and
@@ -215,7 +215,7 @@ alert rules as rule files and a `PrometheusRule`. Import the JSON files into
 Grafana, provision them, or install the whole pack with kustomize from the
 `libo11y-ops-vX.Y.Z.tar.gz` archive on its GitHub Release.
 
-The latest Go release, `go/v0.4.0`, implements spec 1.3.0 and stamps that
+The latest Go release, `go/v0.5.0`, implements spec 1.3.0 and stamps that
 version's schema URL on every resource. The TypeScript packages at
 `ts/v0.4.0` implement spec 1.3.0 too.
 
@@ -234,8 +234,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 func main() {
@@ -313,7 +313,7 @@ by default they record nothing until the application grants consent.
 Native apps on Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native`
 is a preview whose API can change in a minor release. All thirteen shipped
 packages are published on npm at `0.4.0` (and attached as tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native`, RUM for React Native apps over
 `@libo11y/react-native`, is in development and has not shipped yet. It
 first ships in the next TypeScript release.
@@ -367,7 +367,7 @@ and [`ts/packages/web`](ts/packages/web) and
 ## Installation (Zig)
 
 ```sh
-zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/v0.1.0
+zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0
 ```
 
 Requires Zig 0.17.1. The package exports `o11y`, `o11ytest`, and `o11yhttp`
@@ -745,7 +745,7 @@ From `go/v0.2.0`, each release also tags `go/o11yconnect/vX.Y.Z` and
 remote before a release. The RUM gateway module releases on its own line
 as `go/o11yrum/vX.Y.Z`, listed in
 [`go/o11yrum/CHANGELOG.md`](go/o11yrum/CHANGELOG.md), and each release
-publishes the `ghcr.io/jamesainslie/o11yrum-gateway` image with attested
+publishes the `ghcr.io/libo11y/o11yrum-gateway` image with attested
 build provenance.
 
 The TypeScript packages release in lockstep. One `ts/vX.Y.Z` tag publishes
@@ -773,7 +773,7 @@ for the browser.
 
 The Zig package releases from a `zig/vX.Y.Z` tag, starting at `zig/v0.1.0`,
 and is distributed through the root `build.zig` and `build.zig.zon` shim so
-consumers fetch `git+https://github.com/jamesainslie/libo11y#zig/vX.Y.Z`.
+consumers fetch `git+https://github.com/libo11y/libo11y#zig/vX.Y.Z`.
 Each Zig release is listed in [`zig/CHANGELOG.md`](zig/CHANGELOG.md) and
 published as a GitHub Release titled `libo11y-zig vX.Y.Z`.
 `make release-check` (and `make zig-release-check`) validates a consumer
@@ -828,7 +828,7 @@ description: Contribute to the libo11y repository following its repository layou
 
 # Contributing to libo11y
 
-Router for agents working on the `jamesainslie/libo11y` repository itself. Covers public repository workflows only.
+Router for agents working on the `libo11y/libo11y` repository itself. Covers public repository workflows only.
 
 ## Route by task
 
@@ -893,7 +893,7 @@ On shared developer machines, cap concurrency:
 
 # Documentation Register and Writing Rules
 
-All prose in `jamesainslie/libo11y` (docs, READMEs, comments, skills, commit messages, PR descriptions) follows a single matter-of-fact technical register.
+All prose in `libo11y/libo11y` (docs, READMEs, comments, skills, commit messages, PR descriptions) follows a single matter-of-fact technical register.
 
 ## Style rules
 
@@ -936,7 +936,7 @@ Each language and product versions independently using path-prefixed semver tags
 | Family | Latest tag | Spec version | Status |
 |---|---|---|---|
 | `spec` | `spec/v1.3.0` | `1.3.0` | released |
-| `go` | `go/v0.4.0` | `1.3.0` | released |
+| `go` | `go/v0.5.0` | `1.3.0` | released |
 | `go/o11yrum` | `go/o11yrum/v0.3.0` | `1.3.0` | released |
 | `ts` | `ts/v0.4.0` | `1.3.0` | released |
 | `rust` | `rust/v0.1.0` | `1.2.0` | released |
@@ -954,8 +954,8 @@ Each language and product versions independently using path-prefixed semver tags
 | Tag pattern | Directory | Publishes |
 |---|---|---|
 | `go/vX.Y.Z` + `go/o11y{gin,connect,sql}/vX.Y.Z` | `go` (lockstep) | Go module proxy + GitHub Release (`go/v*` keeps repo Latest) |
-| `go/o11yrum/vX.Y.Z` | `go/o11yrum` | Go module + `ghcr.io/jamesainslie/o11yrum-gateway` (multi-arch, provenance attested) + GitHub Release |
-| `go/o11ymcp/vX.Y.Z` | `go/o11ymcp` | Go module + cross-platform binaries with `SHA256SUMS` + `ghcr.io/jamesainslie/libo11y-mcp` (attested) + `@libo11y/mcp` npm packages + GitHub Release |
+| `go/o11yrum/vX.Y.Z` | `go/o11yrum` | Go module + `ghcr.io/libo11y/o11yrum-gateway` (multi-arch, provenance attested) + GitHub Release |
+| `go/o11ymcp/vX.Y.Z` | `go/o11ymcp` | Go module + cross-platform binaries with `SHA256SUMS` + `ghcr.io/libo11y/libo11y-mcp` (attested) + `@libo11y/mcp` npm packages + GitHub Release |
 | `ts/vX.Y.Z` | `ts` (lockstep) | `@libo11y/*` packages on npm via OIDC trusted publishing + tarballs on GitHub Release |
 | `rust/vX.Y.Z` | `rust` (lockstep) | 11 crates on crates.io via OIDC trusted publishing + GitHub Release |
 | `python/vX.Y.Z` | `python` | `libo11y` wheel/sdist on PyPI via OIDC trusted publishing + PEP 740 attestations + GitHub Release |
@@ -981,7 +981,7 @@ Each language and product versions independently using path-prefixed semver tags
 
 # Repository Map
 
-`jamesainslie/libo11y` is a multi-language monorepo where every implementation shares one telemetry specification (`spec/registry`) and one conformance suite (`conformance/`).
+`libo11y/libo11y` is a multi-language monorepo where every implementation shares one telemetry specification (`spec/registry`) and one conformance suite (`conformance/`).
 
 ## Top-level directories
 
@@ -990,7 +990,7 @@ Each language and product versions independently using path-prefixed semver tags
 | `spec/` | Authoritative YAML registry (`spec/registry`), OpenTelemetry schema files (`spec/schemas`), and `spec/CHANGELOG.md` |
 | `conformance/` | Cross-language conformance vectors (`vectors/`, `appregistry/`, `rum-summary/`, `rum-replay/`) |
 | `docs/` | Shared specification and architecture docs (`DESIGN.md`, `SPEC.md`, `CONVENTIONS.md`, `RUM.md`, `PARITY.md`, `taxonomy/`) |
-| `go/` | Core Go module (`github.com/jamesainslie/libo11y/go`), `internal/specgen`, lockstep submodules (`o11ygin`, `o11yconnect`, `o11ysql`), independent gateway module (`o11yrum`), and independent MCP server module (`o11ymcp`) |
+| `go/` | Core Go module (`github.com/libo11y/libo11y/go`), `internal/specgen`, lockstep submodules (`o11ygin`, `o11yconnect`, `o11ysql`), independent gateway module (`o11yrum`), and independent MCP server module (`o11ymcp`) |
 | `ts/` | Bun workspace of `@libo11y/*` packages (`spec`, `core`, `server`, `test`, `web`, `webext`, `rum`, `rum-react`, `rum-tanstack-router`, `rum-connect`, `rum-replay`, `sourcemaps`, `react-native`, `rum-react-native`), `examples/`, and `fixtures/expo-app/` |
 | `rust/` | Cargo workspace of 11 lockstep crates (`libo11y`, `libo11y-spec`, `libo11y-redact`, `libo11y-macros`, `libo11y-test`, `libo11y-http`, `libo11y-reqwest`, `libo11y-tonic`, `libo11y-connect`, `libo11y-sqlx`, `libo11y-cli`) |
 | `python/` | Single PyPI distribution (`libo11y`) managed with `uv`, with optional extras (`httpx`, `requests`, `grpc`, `connect`, `psycopg`, `test`) |
@@ -1008,7 +1008,7 @@ Each language and product versions independently using path-prefixed semver tags
 <!-- generated:begin platforms:table -->
 | Platform | Products | Packages | Version |
 |---|---|---|---|
-| Go (`go`) | core, gateway | `github.com/jamesainslie/libo11y/go`, `github.com/jamesainslie/libo11y/go/o11ygin`, `github.com/jamesainslie/libo11y/go/o11yconnect`, `github.com/jamesainslie/libo11y/go/o11ysql`, `github.com/jamesainslie/libo11y/go/o11yrum` | `0.4.0` |
+| Go (`go`) | core, gateway | `github.com/libo11y/libo11y/go`, `github.com/libo11y/libo11y/go/o11ygin`, `github.com/libo11y/libo11y/go/o11yconnect`, `github.com/libo11y/libo11y/go/o11ysql`, `github.com/jamesainslie/libo11y/go/o11yrum` | `0.5.0` |
 | TypeScript (Bun and Node) (`ts-server`) | core | `@libo11y/server`, `@libo11y/core`, `@libo11y/spec`, `@libo11y/test` | `0.4.0` |
 | Browser (Web and RUM) (`browser`) | core, rum | `@libo11y/web`, `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect`, `@libo11y/rum-replay`, `@libo11y/sourcemaps` | `0.4.0` |
 | Manifest V3 Browser Extension (`webext`) | core, rum | `@libo11y/webext`, `@libo11y/rum` | `0.4.0` |
@@ -1164,7 +1164,7 @@ libo11y provides one opinionated setup call per language built purely on OpenTel
 <!-- generated:begin platforms:table -->
 | Platform | Products | Packages | Version |
 |---|---|---|---|
-| Go (`go`) | core, gateway | `github.com/jamesainslie/libo11y/go`, `github.com/jamesainslie/libo11y/go/o11ygin`, `github.com/jamesainslie/libo11y/go/o11yconnect`, `github.com/jamesainslie/libo11y/go/o11ysql`, `github.com/jamesainslie/libo11y/go/o11yrum` | `0.4.0` |
+| Go (`go`) | core, gateway | `github.com/libo11y/libo11y/go`, `github.com/libo11y/libo11y/go/o11ygin`, `github.com/libo11y/libo11y/go/o11yconnect`, `github.com/libo11y/libo11y/go/o11ysql`, `github.com/jamesainslie/libo11y/go/o11yrum` | `0.5.0` |
 | TypeScript (Bun and Node) (`ts-server`) | core | `@libo11y/server`, `@libo11y/core`, `@libo11y/spec`, `@libo11y/test` | `0.4.0` |
 | Browser (Web and RUM) (`browser`) | core, rum | `@libo11y/web`, `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect`, `@libo11y/rum-replay`, `@libo11y/sourcemaps` | `0.4.0` |
 | Manifest V3 Browser Extension (`webext`) | core, rum | `@libo11y/webext`, `@libo11y/rum` | `0.4.0` |
@@ -1569,18 +1569,18 @@ rec.AssertCorrelated();
 
 <!-- source: agents/skills/libo11y/references/platforms/go.md -->
 
-# Go (`github.com/jamesainslie/libo11y/go`)
+# Go (`github.com/libo11y/libo11y/go`)
 
 Requires Go 1.26+. Core and submodules (`go`, `go/o11ygin`, `go/o11yconnect`, `go/o11ysql`) release in lockstep on `go/v*`. The RUM gateway (`go/o11yrum`) and MCP server (`go/o11ymcp`) version independently.
 
 ## Install
 
 ```sh
-go get github.com/jamesainslie/libo11y/go@v0.4.0
+go get github.com/libo11y/libo11y/go@v0.5.0
 # Optional submodules (match go version):
-go get github.com/jamesainslie/libo11y/go/o11ygin@v0.4.0
-go get github.com/jamesainslie/libo11y/go/o11yconnect@v0.4.0
-go get github.com/jamesainslie/libo11y/go/o11ysql@v0.4.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.5.0
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.0
+go get github.com/libo11y/libo11y/go/o11ysql@v0.5.0
 ```
 
 ## Setup and signals
@@ -2234,7 +2234,7 @@ Requires Zig `0.17.1`. Pure Zig OpenTelemetry pipeline exporting traces, metrics
 ## Install
 
 ```sh
-zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/v0.1.0
+zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0
 ```
 
 Wire modules in `build.zig`: core `o11y`, `o11ytest`, `o11yhttp`, and lazy optional integrations `o11yhttpz` (`.httpz = true`), `o11ypg` (`.pg = true`), and `o11ysqlite` (`.sqlite = true`). Call `libo11y_build.addBuildInfo(b, exe, .{ .service_version = "1.0.0" })` to embed git build metadata.
@@ -2649,8 +2649,8 @@ The RUM gateway accepts browser, extension, and mobile OTLP/HTTP JSON payloads u
 
 ## Install and container image
 
-- Go binary: `go install github.com/jamesainslie/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.2.0`
-- Container image: `ghcr.io/jamesainslie/o11yrum-gateway` (distroless static, numeric UID/GID `65532`, read-only root filesystem, `/healthz`, `/readyz`).
+- Go binary: `go install github.com/libo11y/libo11y/go/o11yrum/cmd/o11yrum-gateway@v0.2.0`
+- Container image: `ghcr.io/libo11y/o11yrum-gateway` (distroless static, numeric UID/GID `65532`, read-only root filesystem, `/healthz`, `/readyz`).
 
 ## Configuration
 
@@ -3403,7 +3403,7 @@ libo11y/
   docs/          cross-language design contract, spec, and conventions
   spec/          telemetry specification registry: the shared,
                  language-neutral source of truth
-  go/            Go modules (github.com/jamesainslie/libo11y/go and the
+  go/            Go modules (github.com/libo11y/libo11y/go and the
                  o11ygin, o11yconnect, and o11ysql submodules), and
                  go/o11yrum, the RUM gateway module on its own version
                  line
@@ -3684,7 +3684,7 @@ on Linux and macOS.
 - No lockstep releases across languages. A change to shared docs never
   forces a release.
 - Each language keeps a `CHANGELOG.md` in Keep a Changelog format.
-- The Go family is four modules: `github.com/jamesainslie/libo11y/go` and
+- The Go family is four modules: `github.com/libo11y/libo11y/go` and
   the submodules `go/o11ygin`, `go/o11yconnect` and `go/o11ysql`. They
   release together at one version. A release tags `go/vX.Y.Z` first, then
   `go/o11ygin/vX.Y.Z`, `go/o11yconnect/vX.Y.Z` and `go/o11ysql/vX.Y.Z`, all
@@ -3749,14 +3749,14 @@ on Linux and macOS.
   from `go/o11yrum/CHANGELOG.md`, never marked Latest, because the main Go
   module keeps Latest. It requests the version from `proxy.golang.org`
   and builds a consumer against it. The `image` job builds
-  `ghcr.io/jamesainslie/o11yrum-gateway` for `linux/amd64` and
+  `ghcr.io/libo11y/o11yrum-gateway` for `linux/amd64` and
   `linux/arm64`, and pushes it tagged `X.Y.Z`, and also `X.Y` and
   `latest` for a version without a `-prerelease` suffix. It attests the
   build provenance with `actions/attest-build-provenance`, smoke-tests the
   pushed image, and prints the digest in the job summary. Verify an image
   with `gh attestation verify
-  oci://ghcr.io/jamesainslie/o11yrum-gateway:X.Y.Z --repo
-  jamesainslie/libo11y`. GHCR creates a new package as private. The owner
+  oci://ghcr.io/libo11y/o11yrum-gateway:X.Y.Z --repo
+  libo11y/libo11y`. GHCR creates a new package as private. The owner
   sets its visibility once, in the package settings on GitHub.
 - TypeScript releases are lockstep. Every `@libo11y/*` package publishes
   at one shared version from a `ts/vX.Y.Z` tag. The first version on npm
@@ -3832,13 +3832,13 @@ on Linux and macOS.
   packed tarball. When a package is not on npm yet, the notes end with a
   paragraph that names it and gives its install command, such as `npm
   install
-  https://github.com/jamesainslie/libo11y/releases/download/ts/vX.Y.Z/libo11y-rum-X.Y.Z.tgz`.
+  https://github.com/libo11y/libo11y/releases/download/ts/vX.Y.Z/libo11y-rum-X.Y.Z.tgz`.
   That is the asset URL GitHub reports, and the same asset also serves
   with the slash in the tag encoded as `ts%2FvX.Y.Z`. `make
   ts-npm-plan-test` tests the plan script against fixture tarballs and a
   fake npm. Publishing authenticates with npm trusted publishing (OIDC),
   so the repository stores no npm token. Each package on npmjs.com trusts
-  `release.yml` in `jamesainslie/libo11y`, with no environment, and
+  `release.yml` in `libo11y/libo11y`, with no environment, and
   allows `npm publish`. A tag ruleset lets only repository admins create,
   move or delete `ts/v*` tags, because pushing one publishes to npm.
 - npm sets up trust only on a package that already exists, so trusted
@@ -3869,7 +3869,7 @@ on Linux and macOS.
      runs `make zig-check` and `scripts/zig-release-check.sh`, publishes the
      GitHub Release titled `libo11y-zig vX.Y.Z` (never marked Latest, so Go
      keeps Latest), and runs a live `zig-smoke` job fetching
-     `git+https://github.com/jamesainslie/libo11y#zig/vX.Y.Z` into a fresh
+     `git+https://github.com/libo11y/libo11y#zig/vX.Y.Z` into a fresh
      consumer against an in-process OTLP receiver.
 - Python releases publish one PyPI distribution (`libo11y`, with optional
   extras) from a `python/vX.Y.Z` tag. `python/pyproject.toml`,
@@ -3944,7 +3944,7 @@ on Linux and macOS.
      `SHA256SUMS`.
 - Publishing to nuget.org authenticates with NuGet trusted publishing
   (OIDC), so the repository stores no NuGet API key. A trusted publishing
-  policy on nuget.org trusts `release.yml` in `jamesainslie/libo11y`, with
+  policy on nuget.org trusts `release.yml` in `libo11y/libo11y`, with
   no environment. `NuGet/login` exchanges the job's OIDC identity for an
   API key that lives one hour, and it needs the nuget.org profile name
   that owns the policy, which the `NUGET_USER` repository variable holds.
@@ -3990,13 +3990,13 @@ on Linux and macOS.
   no `libo11y` gem, a release completes without the push. The job prints a
   warning, and the release notes end with a paragraph that gives the
   Bundler line for the tag, `gem "libo11y", git:
-  "https://github.com/jamesainslie/libo11y", tag: "ruby/vX.Y.Z", glob:
+  "https://github.com/libo11y/libo11y", tag: "ruby/vX.Y.Z", glob:
   "ruby/*.gemspec"`, and the `gem install` command for the attached gem
   file. The owner brings the gem onto RubyGems.org in one of two ways.
   The first is to download the release's gem file, check it against
   `SHA256SUMS`, push it with `gem push libo11y-X.Y.Z.gem` under their own
   RubyGems login, and then add a trusted publisher on the gem's page for
-  repository `jamesainslie/libo11y` and workflow `release.yml`, with no
+  repository `libo11y/libo11y` and workflow `release.yml`, with no
   environment. The second is to create a pending trusted publisher under
   their RubyGems.org profile with the same repository and workflow and the
   gem name `libo11y`, and set the repository variable `RUBYGEMS_OWNER_ID`
@@ -4075,7 +4075,7 @@ on Linux and macOS.
   every alert's `runbook_url`, and `OPS_RELEASE_VERSION` in the `Makefile`
   move together only in a release commit. `ops/` is also a Go module, so the
   tag is a Go module version too, and
-  `go run github.com/jamesainslie/libo11y/ops/cmd/opsgen@vX.Y.Z` works for
+  `go run github.com/libo11y/libo11y/ops/cmd/opsgen@vX.Y.Z` works for
   operators. To release ops version `X.Y.Z`:
   1. Move the entries under `## [Unreleased]` in `ops/CHANGELOG.md` into a
      `## [X.Y.Z] - date` section and update the link references.
@@ -4544,7 +4544,7 @@ capabilities row by row. All three pass the full shared `conformance/` suite
 (instance-id, endpoint-sanitize, PII hash, and all 46 application registry
 cases).
 
-The matrix describes the latest releases: `go/v0.4.0`, `ts/v0.4.0`,
+The matrix describes the latest releases: `go/v0.5.0`, `ts/v0.4.0`,
 `zig/v0.1.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.1.0`.
 
 A status describes how a capability is designed and built. It does not say
@@ -4917,7 +4917,7 @@ them on 2026-11-28, and the next .NET release fixes them.
 - The `o11y.config.*` keys differ from the registered ones.
 
 `java/v0.1.0` has this known defect. It is tracked in
-[#184](https://github.com/jamesainslie/libo11y/issues/184) and is being fixed
+[#184](https://github.com/libo11y/libo11y/issues/184) and is being fixed
 for the next Java release.
 
 - The container detector reads the container ID from `/proc/self/cgroup`
@@ -5020,7 +5020,7 @@ Release milestones for the packages in the table above:
 
 - `@libo11y/web` and `@libo11y/webext` first shipped in `ts/v0.2.1`.
 - `go/o11yrum` first shipped in `go/o11yrum/v0.1.0` alongside the
-  `ghcr.io/jamesainslie/o11yrum-gateway` container image;
+  `ghcr.io/libo11y/o11yrum-gateway` container image;
   [its README](../go/o11yrum/README.md) documents configuration and deployment.
 - `@libo11y/rum` and `@libo11y/rum/webext` first shipped in `ts/v0.3.0`,
   together with adapters for React (`@libo11y/rum-react`), TanStack Router
@@ -6292,7 +6292,7 @@ item is never renamed or removed without a major version bump.
   pre-spec `vcs.revision`, `vcs.time`, and `vcs.modified` build-info keys).
 - **Release steps.** Publishing a spec version means tagging the commit
   `spec/vX.Y.Z` and serving the schema file at its schema URL. Schema
-  files are served from the separate `jamesainslie/o11y.ing` repository,
+  files are served from the separate `libo11y/o11y.ing` repository,
   which copies them verbatim from `spec/schemas`. Serving comes first:
   `make schema-published` fails unless the schema URL serves the generated
   file byte for byte, and it must pass before the tag is created.
@@ -6507,7 +6507,7 @@ dotnet tool install --global Libo11y.Cli  # the libo11y command
 
 Every package releases at one version, from a `dotnet/vX.Y.Z` tag. A release
 whose packages are not on nuget.org yet attaches the `.nupkg` files to its
-[GitHub Release](https://github.com/jamesainslie/libo11y/releases). Download
+[GitHub Release](https://github.com/libo11y/libo11y/releases). Download
 them into one directory and add it as a package source:
 
 ```sh
@@ -6591,10 +6591,10 @@ and [its README](o11ysql/README.md) explains why.
 ## Installation
 
 ```sh
-go get github.com/jamesainslie/libo11y/go@v0.4.0
-go get github.com/jamesainslie/libo11y/go/o11ygin@v0.4.0       # only for Gin
-go get github.com/jamesainslie/libo11y/go/o11yconnect@v0.4.0   # only for Connect
-go get github.com/jamesainslie/libo11y/go/o11ysql@v0.4.0       # only for database/sql
+go get github.com/libo11y/libo11y/go@v0.5.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.5.0       # only for Gin
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.0   # only for Connect
+go get github.com/libo11y/libo11y/go/o11ysql@v0.5.0       # only for database/sql
 ```
 
 The Gin, Connect, and database/sql integrations are separate modules
@@ -6621,8 +6621,8 @@ import (
 
     "go.opentelemetry.io/otel"
 
-    o11y "github.com/jamesainslie/libo11y/go"
-    "github.com/jamesainslie/libo11y/go/spec"
+    o11y "github.com/libo11y/libo11y/go"
+    "github.com/libo11y/libo11y/go/spec"
 )
 
 func main() {
@@ -6921,7 +6921,7 @@ is still adopted), and `WithIgnoreHealthChecks` (excludes `grpc.health.v1`
 probes from tracing and metrics on the server, the client, or both;
 propagation is unaffected).
 
-Gin (module `github.com/jamesainslie/libo11y/go/o11ygin`):
+Gin (module `github.com/libo11y/libo11y/go/o11ygin`):
 
 ```go
 router := gin.New()
@@ -6938,7 +6938,7 @@ through `c.Writer` (`c.HTML`, `c.Data` and the other renderers). otelgin has no
 public-endpoint mechanism and no canonical log line, so `WithPublicEndpoint`
 and `WithCanonicalLine` have no Gin counterpart.
 
-Connect (module `github.com/jamesainslie/libo11y/go/o11yconnect`):
+Connect (module `github.com/libo11y/libo11y/go/o11yconnect`):
 
 ```go
 interceptor, err := o11yconnect.ServerInterceptor(
@@ -7037,7 +7037,7 @@ return sdk.ShutdownOnSignals(ctx)
 db, err := o11ysql.Open("sqlite", "file:app.db")
 ```
 
-`o11ysql` (module `github.com/jamesainslie/libo11y/go/o11ysql`) wraps any
+`o11ysql` (module `github.com/libo11y/libo11y/go/o11ysql`) wraps any
 `database/sql` driver. A statement run under an existing span gets a
 client span named like `SELECT users`, with `db.system.name`,
 `db.operation.name`, and `db.collection.name` when the statement names one
@@ -8082,7 +8082,7 @@ Java 21+ implementation of the libo11y telemetry contract ([docs/DESIGN.md](../d
 This README describes the code on `main`, which has changes that are not
 released yet. [CHANGELOG.md](CHANGELOG.md) lists them under `Unreleased`.
 The README for the latest release is at the
-[`java/v0.1.0` tag](https://github.com/jamesainslie/libo11y/blob/java/v0.1.0/java/README.md).
+[`java/v0.1.0` tag](https://github.com/libo11y/libo11y/blob/java/v0.1.0/java/README.md).
 
 ## Modules (`groupId: ing.o11y`)
 
@@ -8155,7 +8155,7 @@ with its POM, sources and javadoc in Maven repository layout. Download and
 unpack it next to your build:
 
 ```sh
-curl -fsSLO https://github.com/jamesainslie/libo11y/releases/download/java/v0.1.0/libo11y-java-v0.1.0-maven-repository.tar.gz
+curl -fsSLO https://github.com/libo11y/libo11y/releases/download/java/v0.1.0/libo11y-java-v0.1.0-maven-repository.tar.gz
 tar -xzf libo11y-java-v0.1.0-maven-repository.tar.gz
 ```
 
@@ -8760,7 +8760,7 @@ The pack covers RUM. Dashboards for core services (RED by route and RPC, depende
 
 - **Grafana import.** Import each file in `dashboards/` (Dashboards, New, Import), and pick your Prometheus, Loki and Tempo datasources in the variables at the top.
 - **Grafana provisioning.** Point a file dashboard provider at a directory holding `dashboards/*.json`, and load the rule files in `alerts/*.rules.yaml` through Prometheus's `rule_files`.
-- **Kubernetes.** Apply the kustomization, which needs the Prometheus Operator and Grafana's dashboard sidecar (see [Kubernetes](#kubernetes)). Use the unpacked release archive or the remote base `https://github.com/jamesainslie/libo11y//ops?ref=ops/v0.1.1`.
+- **Kubernetes.** Apply the kustomization, which needs the Prometheus Operator and Grafana's dashboard sidecar (see [Kubernetes](#kubernetes)). Use the unpacked release archive or the remote base `https://github.com/libo11y/libo11y//ops?ref=ops/v0.1.1`.
 
 To check a downloaded archive, run `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS`) next to it.
 
@@ -8887,7 +8887,7 @@ Prometheus has failed to scrape a gateway for 5 minutes. The alert sees only gat
 `thresholds.yaml` holds every threshold, minimum traffic and the gateway selector the rules use. The vital bounds default to the specification's rating table. To use your own values, copy the file, change it, and generate the pack:
 
 ```sh
-go run github.com/jamesainslie/libo11y/ops/cmd/opsgen@ops/v0.1.1 -thresholds my-thresholds.yaml -out my-pack/
+go run github.com/libo11y/libo11y/ops/cmd/opsgen@ops/v0.1.1 -thresholds my-thresholds.yaml -out my-pack/
 ```
 
 `min_views_per_hour` sets two gates: the vital alerts need that many samples of the vital an hour, and the error rate alert needs a quarter of it in views over 15 minutes, never less than one view. `opsgen` parses every rule it generates and refuses thresholds that produce PromQL Prometheus would not load.
@@ -8909,7 +8909,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: monitoring
 resources:
-  - https://github.com/jamesainslie/libo11y//ops?ref=ops/v0.1.1
+  - https://github.com/libo11y/libo11y//ops?ref=ops/v0.1.1
 labels:
   - pairs:
       release: kube-prometheus-stack
@@ -9391,7 +9391,7 @@ each release.
 in `ts/v0.4.0`. `@libo11y/react-native` is a preview: its API can change
 in a minor release. All thirteen shipped packages are published on npm at
 `0.4.0` (and attached as tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native` is in development and has not shipped yet.
 It first ships in the next TypeScript release.
 Every package implements spec 1.3.0.
@@ -9544,11 +9544,11 @@ SDK 3.x. It has no runtime dependencies beyond OpenTelemetry and
 
 Core does not detect resources, build exporters or carry async context by
 itself. A runtime package supplies those as a `Platform`. On Bun and Node
-that package is [`@libo11y/server`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/server), which exports `setup` and
+that package is [`@libo11y/server`](https://github.com/libo11y/libo11y/tree/main/ts/packages/server), which exports `setup` and
 `createTelemetry` with its platform already bound. In a browser it is
-[`@libo11y/web`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/web),
+[`@libo11y/web`](https://github.com/libo11y/libo11y/tree/main/ts/packages/web),
 and in a Manifest V3 extension
-[`@libo11y/webext`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/webext).
+[`@libo11y/webext`](https://github.com/libo11y/libo11y/tree/main/ts/packages/webext).
 
 ```sh
 npm install @libo11y/server @libo11y/core '@opentelemetry/api@>=1.10.0 <1.11.0'
@@ -9978,7 +9978,7 @@ reports its own failures through it, so they are written for a
 
 ## Parity
 
-[docs/PARITY.md](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md)
+[docs/PARITY.md](https://github.com/libo11y/libo11y/blob/main/docs/PARITY.md)
 lists where the TypeScript packages match Go and where they differ, with
 the reasons.
 
@@ -10008,7 +10008,7 @@ Set `LIBO11Y_MCP_BINARY=/path/to/libo11y-mcp` to override the resolved binary pa
 `@libo11y/mcp` and its platform packages version independently of the lockstep `@libo11y/*` TypeScript libraries. They release together with `go/o11ymcp` from `go/o11ymcp/vX.Y.Z` tags, with tarballs also attached to each GitHub Release. You can also install directly with Go:
 
 ```sh
-go install github.com/jamesainslie/libo11y/go/o11ymcp/cmd/libo11y-mcp@v0.1.0
+go install github.com/libo11y/libo11y/go/o11ymcp/cmd/libo11y-mcp@v0.1.0
 ```
 
 ---
@@ -10075,7 +10075,7 @@ imports none of them. Tested on Expo SDK 58 only.
 
 A preview. The package first ships in `ts/v0.4.0`, is published on npm at
 `0.4.0` (and attached as a tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)),
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)),
 and its API can change in a minor release until the RUM package for React
 Native, `@libo11y/rum-react-native`, ships on top of it:
 
@@ -10090,7 +10090,7 @@ npm install @libo11y/react-native
 # @libo11y/rum-connect
 
 Connect adapter for
-[`@libo11y/rum`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/rum).
+[`@libo11y/rum`](https://github.com/libo11y/libo11y/tree/main/ts/packages/rum).
 It names the fetch spans of Connect and gRPC-Web RPCs by service and
 method, such as `lor.signing.v1.SigningService/SignDocument`, the way
 `go/o11yconnect` names its client spans, and sets `rpc.system.name` and
@@ -10109,7 +10109,7 @@ and 2.x transports.
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
 the same version, and is published on npm at `0.4.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 
@@ -10284,7 +10284,7 @@ and the Expo Router adapter come in later steps.
 # @libo11y/rum-react
 
 React adapter for
-[`@libo11y/rum`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/rum).
+[`@libo11y/rum`](https://github.com/libo11y/libo11y/tree/main/ts/packages/rum).
 `RumProvider` puts the `Rum` handle in React context, `useRum` reads it,
 and `RumErrorBoundary` records render errors as `o11y.rum.error` events
 with source `boundary` and React's component stack.
@@ -10300,7 +10300,7 @@ It needs React 18.3 or 19 as a peer dependency.
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
 the same version, and is published on npm at `0.4.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 
@@ -10380,7 +10380,7 @@ An action name is a label, never user data.
 # @libo11y/rum-replay
 
 Privacy-first session replay for
-[`@libo11y/rum`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/rum).
+[`@libo11y/rum`](https://github.com/libo11y/libo11y/tree/main/ts/packages/rum).
 It records the page with rrweb's recorder
 ([`@rrweb/record`](https://www.npmjs.com/package/@rrweb/record) 2.2.2,
 pinned exactly) and passes every event through libo11y's own scrubber
@@ -10396,7 +10396,7 @@ npm install @libo11y/rum @libo11y/rum-replay
 The package first ships in `ts/v0.4.0`, releases with `@libo11y/rum` at
 the same version, and is published on npm at `0.4.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 The RUM gateway stores what it uploads from `go/o11yrum/v0.2.0` on, once
 an app enables replay; see
@@ -10598,7 +10598,7 @@ token, replays it, and erases it.
 # @libo11y/rum-tanstack-router
 
 TanStack Router adapter for
-[`@libo11y/rum`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/rum).
+[`@libo11y/rum`](https://github.com/libo11y/libo11y/tree/main/ts/packages/rum).
 It names RUM views by route template, such as `/documents/$docId`, never by
 the URL, and times each soft navigation from its start until the first
 paint after the new route rendered.
@@ -10618,7 +10618,7 @@ Its tests run against `@tanstack/router-core` 1.171 and
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
 the same version, and is published on npm at `0.4.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 
@@ -10690,7 +10690,7 @@ alone is `/`. The router's `basepath` is not part of the name.
 # @libo11y/rum
 
 Real user monitoring (RUM) for browsers, built on
-[`@libo11y/web`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/web).
+[`@libo11y/web`](https://github.com/libo11y/libo11y/tree/main/ts/packages/web).
 `setupRum()` runs the web platform with RUM wired in. It keeps one session
 across the tabs of an origin, samples sessions, and sends a summary of
 every view to the RUM gateway.
@@ -10703,7 +10703,7 @@ npm install @libo11y/rum
 
 The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
 (also attached as a tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 The package has the core (sessions, consent, sampling, the retention
 buffer and view summaries), the `views()`, `actions()`, `errors()`,
@@ -11072,7 +11072,7 @@ consent is granted later.
 ## Extensions
 
 `@libo11y/rum/webext` records RUM in Manifest V3 extensions, on top of
-[`@libo11y/webext`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/webext).
+[`@libo11y/webext`](https://github.com/libo11y/libo11y/tree/main/ts/packages/webext).
 Extension pages and content scripts record. The service worker sends
 their records to the gateway, so they need no endpoint.
 
@@ -11169,7 +11169,7 @@ document the extension's pages fetched.
 # @libo11y/server
 
 The libo11y server platform for TypeScript on Bun 1.3.13 and Node 24. It
-binds [`@libo11y/core`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core) to a server runtime with an
+binds [`@libo11y/core`](https://github.com/libo11y/libo11y/tree/main/ts/packages/core) to a server runtime with an
 `AsyncLocalStorage` context manager, resource detection, OTLP exporters
 built from the `OTEL_*` variables, a protobuf metric serializer that
 carries exemplars, runtime metrics, application registry loading and
@@ -11235,7 +11235,7 @@ An option outside the closed set of values it takes, such as
 `createTelemetry` with `O11yError` code `INVALID_OPTION`.
 
 Both take the `TelemetryOptions` that the
-[core README](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core#options) lists. `OTEL_SDK_DISABLED=true`
+[core README](https://github.com/libo11y/libo11y/tree/main/ts/packages/core#options) lists. `OTEL_SDK_DISABLED=true`
 turns off every export, injected exporters, readers and processors included,
 and runtime metrics. The tracer provider is a no-op provider so no spans are
 recorded while propagation and console log correlation keep working, and a
@@ -11246,8 +11246,8 @@ This package re-exports the core types an application needs most:
 `LifecycleOptions`, `O11yError` and `O11yErrorCode`.
 
 The repository has two complete examples:
-[`examples/bun-server`](https://github.com/jamesainslie/libo11y/tree/main/ts/examples/bun-server) and
-[`examples/node-server`](https://github.com/jamesainslie/libo11y/tree/main/ts/examples/node-server), a `node:http` server
+[`examples/bun-server`](https://github.com/libo11y/libo11y/tree/main/ts/examples/bun-server) and
+[`examples/node-server`](https://github.com/libo11y/libo11y/tree/main/ts/examples/node-server), a `node:http` server
 with a `Request` and `Response` adapter.
 
 ## HTTP servers
@@ -11469,7 +11469,7 @@ list applied in order. Unset or empty, it leaves the default,
 `setup` and `createTelemetry` with `O11yError` code
 `UNSUPPORTED_PROPAGATOR`. Pass a propagator for it through the
 `propagators` option. The
-[core README](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core#options)
+[core README](https://github.com/libo11y/libo11y/tree/main/ts/packages/core#options)
 has the details.
 
 ## Resource
@@ -11532,7 +11532,7 @@ Node 24 keeps the context in both of the last two cases.
 
 ## Parity
 
-[docs/PARITY.md](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md)
+[docs/PARITY.md](https://github.com/libo11y/libo11y/blob/main/docs/PARITY.md)
 lists where the TypeScript packages match Go and where they differ, with
 the reasons.
 
@@ -11553,7 +11553,7 @@ npm install --save-dev @libo11y/sourcemaps
 
 The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
 (also attached as a tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 The gateway stores each map under the app's `service.name`, the release's
 `service.version`, the over-the-air update ID when there is one, and the
@@ -11736,8 +11736,8 @@ npx libo11y registry check o11y-registry.yaml
 ## Reference
 
 The specification itself is
-[docs/SPEC.md](https://github.com/jamesainslie/libo11y/blob/main/docs/SPEC.md).
-[docs/PARITY.md](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md)
+[docs/SPEC.md](https://github.com/libo11y/libo11y/blob/main/docs/SPEC.md).
+[docs/PARITY.md](https://github.com/libo11y/libo11y/blob/main/docs/PARITY.md)
 lists where the TypeScript packages match Go and where they differ.
 
 ---
@@ -11866,7 +11866,7 @@ exported for tests that decode bodies themselves.
 
 ## Parity
 
-[docs/PARITY.md](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md)
+[docs/PARITY.md](https://github.com/libo11y/libo11y/blob/main/docs/PARITY.md)
 lists where the TypeScript packages match Go and where they differ, with
 the reasons.
 
@@ -11877,7 +11877,7 @@ the reasons.
 # @libo11y/web
 
 The libo11y browser platform for TypeScript. It binds
-[`@libo11y/core`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core) to the browser.
+[`@libo11y/core`](https://github.com/libo11y/libo11y/tree/main/ts/packages/core) to the browser.
 `setup()` runs the OpenTelemetry JS 3.x providers with a pluggable context
 manager and a browser resource. Telemetry leaves the page over OTLP/HTTP
 JSON, gzip-compressed where the browser has `CompressionStream`. Batches
@@ -11919,7 +11919,7 @@ telemetry.logger.info("storefront started");
 ```
 
 `setup` takes core's
-[`TelemetryOptions`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core#options)
+[`TelemetryOptions`](https://github.com/libo11y/libo11y/tree/main/ts/packages/core#options)
 and the browser options below. It installs the providers, the propagator
 and the context manager globally, as the server's `setup` does, and it
 emits the `o11y.telemetry.configured` canary. A second call fails with
@@ -12259,7 +12259,7 @@ This package does not depend on `zone.js`.
 # @libo11y/webext
 
 The libo11y Manifest V3 extension platform for TypeScript. It builds on
-[`@libo11y/web`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/web).
+[`@libo11y/web`](https://github.com/libo11y/libo11y/tree/main/ts/packages/web).
 `setupWorker()` runs in the extension's service worker. The browser can
 stop the worker at any time, so the worker stores every batch in IndexedDB
 before it sends it, and it drains the queue on every wake.
@@ -12346,7 +12346,7 @@ the message that woke the worker reaches it. Batches that arrive before the
 telemetry is ready are answered once it is.
 
 `setupWorker` takes core's `TelemetryOptions` and the
-[`@libo11y/web` export options](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/web#endpoints-and-cors):
+[`@libo11y/web` export options](https://github.com/libo11y/libo11y/tree/main/ts/packages/web#endpoints-and-cors):
 `endpoint`, the per-signal endpoints, `headers`, `env`, `transport` and
 `userAgent`. The worker uses the same endpoint order as the page.
 Per-signal options come first, followed by `endpoint`, per-signal
@@ -12529,7 +12529,7 @@ harness.
 Fetch the package into your `build.zig.zon`:
 
 ```sh
-zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/v0.1.0
+zig fetch --save git+https://github.com/libo11y/libo11y#zig/v0.1.0
 ```
 
 Wire the modules you need in `build.zig`:

@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"testing"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11ysql"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11ysql"
 )
 
 func TestNilArgumentsDoNotPanic(t *testing.T) {

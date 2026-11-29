@@ -5,9 +5,9 @@ import (
 	"log/slog"
 	"testing"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // TestBareEventNameIsNotForceExempt locks the structural nature of the event

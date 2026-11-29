@@ -65,9 +65,9 @@ This release fixes most of what the first review of 0.1.0 found. It changes an o
 - Integrations: `Libo11y::Rack::Middleware`, `Libo11y::HttpClient`, and `Libo11y::DB::Client`. The DB client removes literals and comments with the same dialect-aware lexer as `go/o11ysql` (PostgreSQL dollar quoting, escape strings and nested comments, MySQL backslash escapes, double-quoted strings, `#` and versioned comments, SQLite parameters), records `db.query.text` only for `postgresql`, `sqlite`, `mysql` and `mariadb`, capped at 4096 bytes, names the span after the operation and table, and never records a driver's error message.
 - Hermetic test harness (`Libo11y::Testing::Recorder` and `OtlpHttpReceiver`). `OtlpHttpReceiver` serves through WEBrick, which the gem does not depend on. A consumer adds `gem "webrick"` to its test group.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/ruby/v0.2.0...HEAD
-[0.2.0]: https://github.com/jamesainslie/libo11y/compare/ruby/v0.1.0...ruby/v0.2.0
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/ruby/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/ruby/v0.2.0...HEAD
+[0.2.0]: https://github.com/libo11y/libo11y/compare/ruby/v0.1.0...ruby/v0.2.0
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/ruby/v0.1.0
 s"` was refused.
 - `exe/libo11y` prints its usage on standard output and exits 0 for `-h`, `--help` and `help`, as the Go command does.
 - Resident memory is computed with the system's page size, not a fixed 4 KiB.
@@ -87,6 +87,6 @@ s"` was refused.
 - Integrations: `Libo11y::Rack::Middleware`, `Libo11y::HttpClient`, and `Libo11y::DB::Client`. The DB client removes literals and comments with the same dialect-aware lexer as `go/o11ysql` (PostgreSQL dollar quoting, escape strings and nested comments, MySQL backslash escapes, double-quoted strings, `#` and versioned comments, SQLite parameters), records `db.query.text` only for `postgresql`, `sqlite`, `mysql` and `mariadb`, capped at 4096 bytes, names the span after the operation and table, and never records a driver's error message.
 - Hermetic test harness (`Libo11y::Testing::Recorder` and `OtlpHttpReceiver`). `OtlpHttpReceiver` serves through WEBrick, which the gem does not depend on. A consumer adds `gem "webrick"` to its test group.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/ruby/v0.2.0...HEAD
-[0.2.0]: https://github.com/jamesainslie/libo11y/compare/ruby/v0.1.0...ruby/v0.2.0
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/ruby/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/ruby/v0.2.0...HEAD
+[0.2.0]: https://github.com/libo11y/libo11y/compare/ruby/v0.1.0...ruby/v0.2.0
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/ruby/v0.1.0

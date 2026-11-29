@@ -24,9 +24,9 @@ import (
 	"github.com/prometheus/common/model"
 	"gopkg.in/yaml.v3"
 
-	"github.com/jamesainslie/libo11y/ops/internal/fixture"
-	"github.com/jamesainslie/libo11y/ops/internal/gatewaybin"
-	"github.com/jamesainslie/libo11y/ops/internal/lint"
+	"github.com/libo11y/libo11y/ops/internal/fixture"
+	"github.com/libo11y/libo11y/ops/internal/gatewaybin"
+	"github.com/libo11y/libo11y/ops/internal/lint"
 )
 
 // The backends ops/test/compose.yaml publishes on loopback.

@@ -36,7 +36,7 @@ each release.
 in `ts/v0.4.0`. `@libo11y/react-native` is a preview: its API can change
 in a minor release. All thirteen shipped packages are published on npm at
 `0.4.0` (and attached as tarballs to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native` is in development and has not shipped yet.
 It first ships in the next TypeScript release.
 Every package implements spec 1.3.0.

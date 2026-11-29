@@ -9,9 +9,9 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11yproc"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11yproc"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // noGlobalPropagator installs OpenTelemetry's no-op default as the global

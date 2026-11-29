@@ -162,7 +162,7 @@ try {
       files: ["bin", "README.md", "LICENSE"],
       repository: {
         type: "git",
-        url: "git+https://github.com/jamesainslie/libo11y.git",
+        url: "git+https://github.com/libo11y/libo11y.git",
         directory: "ts/packages/mcp",
       },
       homepage: "https://o11y.ing",

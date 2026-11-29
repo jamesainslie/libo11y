@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jamesainslie/libo11y/go/o11yhttp"
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/o11yhttp"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // trackedServer starts a quiet server for h and returns a wait function that

@@ -1,6 +1,6 @@
 # Repository Map
 
-`jamesainslie/libo11y` is a multi-language monorepo where every implementation shares one telemetry specification (`spec/registry`) and one conformance suite (`conformance/`).
+`libo11y/libo11y` is a multi-language monorepo where every implementation shares one telemetry specification (`spec/registry`) and one conformance suite (`conformance/`).
 
 ## Top-level directories
 
@@ -9,7 +9,7 @@
 | `spec/` | Authoritative YAML registry (`spec/registry`), OpenTelemetry schema files (`spec/schemas`), and `spec/CHANGELOG.md` |
 | `conformance/` | Cross-language conformance vectors (`vectors/`, `appregistry/`, `rum-summary/`, `rum-replay/`) |
 | `docs/` | Shared specification and architecture docs (`DESIGN.md`, `SPEC.md`, `CONVENTIONS.md`, `RUM.md`, `PARITY.md`, `taxonomy/`) |
-| `go/` | Core Go module (`github.com/jamesainslie/libo11y/go`), `internal/specgen`, lockstep submodules (`o11ygin`, `o11yconnect`, `o11ysql`), independent gateway module (`o11yrum`), and independent MCP server module (`o11ymcp`) |
+| `go/` | Core Go module (`github.com/libo11y/libo11y/go`), `internal/specgen`, lockstep submodules (`o11ygin`, `o11yconnect`, `o11ysql`), independent gateway module (`o11yrum`), and independent MCP server module (`o11ymcp`) |
 | `ts/` | Bun workspace of `@libo11y/*` packages (`spec`, `core`, `server`, `test`, `web`, `webext`, `rum`, `rum-react`, `rum-tanstack-router`, `rum-connect`, `rum-replay`, `sourcemaps`, `react-native`, `rum-react-native`), `examples/`, and `fixtures/expo-app/` |
 | `rust/` | Cargo workspace of 11 lockstep crates (`libo11y`, `libo11y-spec`, `libo11y-redact`, `libo11y-macros`, `libo11y-test`, `libo11y-http`, `libo11y-reqwest`, `libo11y-tonic`, `libo11y-connect`, `libo11y-sqlx`, `libo11y-cli`) |
 | `python/` | Single PyPI distribution (`libo11y`) managed with `uv`, with optional extras (`httpx`, `requests`, `grpc`, `connect`, `psycopg`, `test`) |
@@ -27,7 +27,7 @@
 <!-- generated:begin platforms:table -->
 | Platform | Products | Packages | Version |
 |---|---|---|---|
-| Go (`go`) | core, gateway | `github.com/jamesainslie/libo11y/go`, `github.com/jamesainslie/libo11y/go/o11ygin`, `github.com/jamesainslie/libo11y/go/o11yconnect`, `github.com/jamesainslie/libo11y/go/o11ysql`, `github.com/jamesainslie/libo11y/go/o11yrum` | `0.4.0` |
+| Go (`go`) | core, gateway | `github.com/libo11y/libo11y/go`, `github.com/libo11y/libo11y/go/o11ygin`, `github.com/libo11y/libo11y/go/o11yconnect`, `github.com/libo11y/libo11y/go/o11ysql`, `github.com/jamesainslie/libo11y/go/o11yrum` | `0.5.0` |
 | TypeScript (Bun and Node) (`ts-server`) | core | `@libo11y/server`, `@libo11y/core`, `@libo11y/spec`, `@libo11y/test` | `0.4.0` |
 | Browser (Web and RUM) (`browser`) | core, rum | `@libo11y/web`, `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect`, `@libo11y/rum-replay`, `@libo11y/sourcemaps` | `0.4.0` |
 | Manifest V3 Browser Extension (`webext`) | core, rum | `@libo11y/webext`, `@libo11y/rum` | `0.4.0` |

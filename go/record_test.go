@@ -7,8 +7,8 @@ import (
 	"slices"
 	"testing"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/spec"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 func TestRecordAccumulatesAndEmits(t *testing.T) {

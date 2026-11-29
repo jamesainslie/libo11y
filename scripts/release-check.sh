@@ -4,15 +4,15 @@
 # local remote. It never touches the real repository's refs, its remote,
 # or the shared module cache.
 #
-# Usage: release-check.sh [VERSION]   (default v0.4.0; `make release-check`
+# Usage: release-check.sh [VERSION]   (default v0.5.0; `make release-check`
 # passes RELEASE_VERSION). The default matches the version the submodules
 # require of the parent module, because the check asserts that requirement.
 # A release commit moves it, here and RELEASE_VERSION in the Makefile,
 # together with the submodules' go.mod requirements.
 set -euo pipefail
 
-version="${1:-v0.4.0}"
-module="github.com/jamesainslie/libo11y"
+version="${1:-v0.5.0}"
+module="github.com/libo11y/libo11y"
 # The Go submodules, each released as go/<name>/VERSION on the go/VERSION
 # commit and requiring the parent module at the same version.
 submodules=(o11ygin o11yconnect o11ysql)
@@ -98,11 +98,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11yconnect"
-	"github.com/jamesainslie/libo11y/go/o11ygin"
-	"github.com/jamesainslie/libo11y/go/o11yproc"
-	"github.com/jamesainslie/libo11y/go/o11ysql"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11yconnect"
+	"github.com/libo11y/libo11y/go/o11ygin"
+	"github.com/libo11y/libo11y/go/o11yproc"
+	"github.com/libo11y/libo11y/go/o11ysql"
 )
 
 // fakeDriver lets o11ysql.Open reach its own wrapping and pool metrics

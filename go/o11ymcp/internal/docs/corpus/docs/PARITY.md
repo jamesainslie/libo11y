@@ -58,7 +58,7 @@ capabilities row by row. All three pass the full shared `conformance/` suite
 (instance-id, endpoint-sanitize, PII hash, and all 46 application registry
 cases).
 
-The matrix describes the latest releases: `go/v0.4.0`, `ts/v0.4.0`,
+The matrix describes the latest releases: `go/v0.5.0`, `ts/v0.4.0`,
 `zig/v0.1.0`, `python/v0.1.0`, `c/v0.2.0`, and `rust/v0.1.0`.
 
 A status describes how a capability is designed and built. It does not say
@@ -431,7 +431,7 @@ them on 2026-11-28, and the next .NET release fixes them.
 - The `o11y.config.*` keys differ from the registered ones.
 
 `java/v0.1.0` has this known defect. It is tracked in
-[#184](https://github.com/jamesainslie/libo11y/issues/184) and is being fixed
+[#184](https://github.com/libo11y/libo11y/issues/184) and is being fixed
 for the next Java release.
 
 - The container detector reads the container ID from `/proc/self/cgroup`

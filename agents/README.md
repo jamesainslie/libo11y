@@ -1,6 +1,6 @@
 # libo11y Claude Code Plugin and Agent Tooling
 
-This directory holds the libo11y agent tooling shipped from `jamesainslie/libo11y`:
+This directory holds the libo11y agent tooling shipped from `libo11y/libo11y`:
 
 - **Consumer skill (`skills/libo11y/`)**: guides coding agents through adopting, configuring, querying, and troubleshooting libo11y and libo11y RUM across Go, TypeScript (Bun, Node, browser, Manifest V3 extensions, React Native), Rust, Python, Java, Ruby, .NET, C, and Zig.
 - **Contributor skill (`skills/libo11y-contributing/`)**: documents the repository layout, telemetry specification pipeline, release tag routes, CI gates, and documentation register.
@@ -17,7 +17,7 @@ For read-only spec and documentation lookups without installing a local binary, 
 In Claude Code, install the plugin from the repository marketplace:
 
 ```sh
-/plugin install libo11y --marketplace jamesainslie/libo11y
+/plugin install libo11y --marketplace libo11y/libo11y
 ```
 
-Go users who prefer not to use `npx` can install the binary directly with `go install github.com/jamesainslie/libo11y/go/o11ymcp/cmd/libo11y-mcp@v0.1.0`.
+Go users who prefer not to use `npx` can install the binary directly with `go install github.com/libo11y/libo11y/go/o11ymcp/cmd/libo11y-mcp@v0.1.0`.

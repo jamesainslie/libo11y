@@ -8,9 +8,9 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 
-	"github.com/jamesainslie/libo11y/ops/internal/dash"
-	"github.com/jamesainslie/libo11y/ops/internal/lint"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/dash"
+	"github.com/libo11y/libo11y/ops/internal/lint"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
 )
 
 func TestGateway(t *testing.T) {

@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/jamesainslie/libo11y/go/internal/appregistry"
+	"github.com/libo11y/libo11y/go/internal/appregistry"
 )
 
 // Where the TypeScript artifacts land, inside the @libo11y/spec package.

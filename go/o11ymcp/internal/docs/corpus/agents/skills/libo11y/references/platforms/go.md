@@ -1,15 +1,15 @@
-# Go (`github.com/jamesainslie/libo11y/go`)
+# Go (`github.com/libo11y/libo11y/go`)
 
 Requires Go 1.26+. Core and submodules (`go`, `go/o11ygin`, `go/o11yconnect`, `go/o11ysql`) release in lockstep on `go/v*`. The RUM gateway (`go/o11yrum`) and MCP server (`go/o11ymcp`) version independently.
 
 ## Install
 
 ```sh
-go get github.com/jamesainslie/libo11y/go@v0.4.0
+go get github.com/libo11y/libo11y/go@v0.5.0
 # Optional submodules (match go version):
-go get github.com/jamesainslie/libo11y/go/o11ygin@v0.4.0
-go get github.com/jamesainslie/libo11y/go/o11yconnect@v0.4.0
-go get github.com/jamesainslie/libo11y/go/o11ysql@v0.4.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.5.0
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.0
+go get github.com/libo11y/libo11y/go/o11ysql@v0.5.0
 ```
 
 ## Setup and signals

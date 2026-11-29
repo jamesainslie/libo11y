@@ -73,5 +73,5 @@ The first release. It implements spec 1.3.0.
 - `OtlpHttpReceiver`, which decodes OTLP/HTTP protobuf, plain or gzip, into the `opentelemetry-proto` types, with `spans`, `logRecords`, `metrics` and `metricPoints` and the `assertNoAttributeKey`, `assertNoAttributeValue` and `assertLogsCorrelated` assertions. There is no OTLP/gRPC receiver.
 - `libo11y-cli`: `libo11y registry check`, with the same output and exit statuses as the Go binary. The jar runs with `java -jar` when its dependency jars sit beside it.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/java/v0.1.0...HEAD
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/java/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/java/v0.1.0...HEAD
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/java/v0.1.0

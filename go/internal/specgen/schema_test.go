@@ -12,7 +12,7 @@ import (
 	schema "go.opentelemetry.io/otel/schema/v1.1"
 	"go.opentelemetry.io/otel/schema/v1.1/types"
 
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 const wantSchemaURL = "https://schemas.o11y.ing/libo11y/1.3.0"

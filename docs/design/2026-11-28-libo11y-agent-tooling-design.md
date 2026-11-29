@@ -9,7 +9,7 @@ Coding agents should be able to adopt libo11y and libo11y RUM in an application,
 ## Where things stand
 
 - Nothing in the repository is written for agents. An agent learns libo11y from the READMEs, `docs/` and the code.
-- The `libo11y` command (`go/cmd/libo11y`) has one command, `libo11y registry check FILE...`. It lives in the core module `github.com/jamesainslie/libo11y/go`.
+- The `libo11y` command (`go/cmd/libo11y`) has one command, `libo11y registry check FILE...`. It lives in the core module `github.com/libo11y/libo11y/go`.
 - `go/o11yrum` is its own module and requires the core module. Its exported API includes `ParseConfig`, `LoadConfig` and `NewFileConfigProvider`. Symbolication is not exported.
 - The spec registry (`spec/registry`, spec 1.3.0) is the source of truth for attribute, event, metric and span names. `go/internal/specgen` generates typed keys for each language from it. `go/spec` holds only the generated constants, not the briefs, notes or stability.
 - The ops pack (`ops/`) holds the dashboards, the recording and alert rules, and a golden list of the metric names the gateway exports (`ops/internal/catalog/testdata/exported.txt`).
@@ -112,7 +112,7 @@ Each finding names the file, the line where one applies, and the reference in th
 
 ### Hosted mode
 
-`libo11y-mcp --http :8080 --read-only` serves the lookup tools only. In this mode the server reads no files outside its embedded data and makes no outbound requests, so it cannot be turned against other hosts. It is stateless, needs no authentication and caps every response size. The container image is `ghcr.io/jamesainslie/libo11y-mcp`, built, signed and attested by the same route as the gateway image. It runs on eks-1 behind Cloudflare, which rate-limits it at the edge. The deployment manifests live in the operator's infrastructure repository, not here.
+`libo11y-mcp --http :8080 --read-only` serves the lookup tools only. In this mode the server reads no files outside its embedded data and makes no outbound requests, so it cannot be turned against other hosts. It is stateless, needs no authentication and caps every response size. The container image is `ghcr.io/libo11y/libo11y-mcp`, built, signed and attested by the same route as the gateway image. It runs on eks-1 behind Cloudflare, which rate-limits it at the edge. The deployment manifests live in the operator's infrastructure repository, not here.
 
 ### Releases
 

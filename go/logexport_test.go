@@ -8,7 +8,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 
-	o11y "github.com/jamesainslie/libo11y/go"
+	o11y "github.com/libo11y/libo11y/go"
 )
 
 func TestWithLogExporterReceivesSlogRecords(t *testing.T) {

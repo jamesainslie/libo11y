@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/jamesainslie/libo11y/go/redact"
+	"github.com/libo11y/libo11y/go/redact"
 )
 
 func ExampleStruct() {

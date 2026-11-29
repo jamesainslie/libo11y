@@ -8,8 +8,13 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-29
+
 ### Changed
 
+- Moved the Go module paths from `github.com/jamesainslie/libo11y/go`
+  (and submodules `o11ygin`, `o11yconnect`, and `o11ysql`) to
+  `github.com/libo11y/libo11y/go`.
 - The derived `service.instance.id` outside Kubernetes is one random
   UUIDv4 per process, as the specification says. It was drawn again for
   every SDK, so two SDKs in one process reported two instances. An
@@ -397,8 +402,8 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ## [0.1.0] - 2026-10-12
 
-First release of both modules: `github.com/jamesainslie/libo11y/go`,
-tagged `go/v0.1.0`, and `github.com/jamesainslie/libo11y/go/o11ygin`,
+First release of both modules: `github.com/libo11y/libo11y/go`,
+tagged `go/v0.1.0`, and `github.com/libo11y/libo11y/go/o11ygin`,
 tagged `go/o11ygin/v0.1.0`. The `o11ygin` module is versioned alongside
 the parent and requires the parent module at the same version. Entries
 under Changed, Fixed, and Security describe changes relative to earlier
@@ -491,7 +496,7 @@ tracking one of those commits can see what moved.
   rule ID is listed in `docs/SPEC.md`, section 8.
 - `make release-check` (`scripts/release-check.sh`) validates the release
   sequence, `go/vX.Y.Z` then `go/o11ygin/vX.Y.Z`, against a throwaway local
-  remote. `go/o11ygin` now requires `github.com/jamesainslie/libo11y/go`
+  remote. `go/o11ygin` now requires `github.com/libo11y/libo11y/go`
   v0.1.0 instead of a placeholder pseudo-version.
 - `make schema-published` (`scripts/schema-published-check.sh`) confirms
   the schema URL serves `spec/schemas/<version>` byte for byte, a release
@@ -689,8 +694,9 @@ tracking one of those commits can see what moved.
   GO-2026-6599, GO-2026-6600), `net/url` (GO-2026-6218), and
   `encoding/asn1` (GO-2026-5972).
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/go/v0.4.0...HEAD
-[0.4.0]: https://github.com/jamesainslie/libo11y/compare/go/v0.3.0...go/v0.4.0
-[0.3.0]: https://github.com/jamesainslie/libo11y/releases/tag/go/v0.3.0
-[0.2.0]: https://github.com/jamesainslie/libo11y/releases/tag/go/v0.2.0
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/go/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/go/v0.5.0...HEAD
+[0.5.0]: https://github.com/libo11y/libo11y/compare/go/v0.4.0...go/v0.5.0
+[0.4.0]: https://github.com/libo11y/libo11y/compare/go/v0.3.0...go/v0.4.0
+[0.3.0]: https://github.com/libo11y/libo11y/releases/tag/go/v0.3.0
+[0.2.0]: https://github.com/libo11y/libo11y/releases/tag/go/v0.2.0
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/go/v0.1.0

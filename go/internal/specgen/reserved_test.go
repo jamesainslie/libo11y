@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/internal/appregistry"
+	"github.com/libo11y/libo11y/go/internal/appregistry"
 )
 
 // TestReservedNamespacesMatchSemconvPin pins the application registry's

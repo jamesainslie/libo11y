@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/ops/internal/dash"
+	"github.com/libo11y/libo11y/ops/internal/dash"
 )
 
 func tiny() dash.Dashboard {

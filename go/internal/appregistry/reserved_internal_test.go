@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jamesainslie/libo11y/go/internal/spectables"
+	"github.com/libo11y/libo11y/go/internal/spectables"
 )
 
 // TestReservedNamespacesCoverSpecTable pins the invariant the runtime

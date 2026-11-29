@@ -14,7 +14,7 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 	"gopkg.in/yaml.v3"
 
-	"github.com/jamesainslie/libo11y/ops"
+	"github.com/libo11y/libo11y/ops"
 )
 
 // Vital holds one vital's rating bounds: good up to Good, poor above Poor.

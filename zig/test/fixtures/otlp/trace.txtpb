@@ -5,7 +5,7 @@ resource_spans {
     attributes { key: "process.pid" value { int_value: 4242 } }
   }
   scope_spans {
-    scope { name: "github.com/jamesainslie/libo11y/zig" version: "0.0.0" }
+    scope { name: "github.com/libo11y/libo11y/zig" version: "0.0.0" }
     spans {
       trace_id: "\x4b\xf9\x2f\x35\x77\xb3\x4d\xa6\xa3\xce\x92\x9d\x0e\x0e\x47\x36"
       span_id: "\x00\xf0\x67\xaa\x0b\xa9\x02\xb7"

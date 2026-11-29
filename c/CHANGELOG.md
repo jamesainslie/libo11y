@@ -29,7 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `o11y_shutdown_on_signals` rejects signal counts above 16, `NULL` arrays with non-zero length, `SIGKILL`/`SIGSTOP`, `sigaction` failures, runtime-reserved signals (`SIGIO`, plus `SIGPIPE` on non-Linux POSIX targets), and signal numbers outside 1 to 64 with `O11Y_ERR_INVALID_ARGUMENT`, returns `O11Y_ERR_ALREADY_SETUP` immediately if another signal waiter is already active in the process, and runs on the owning SDK's I/O handle.
 - `o11y_shutdown(NULL, ...)` and `o11y_force_flush(NULL, ...)` return `O11Y_OK` with an all-OK report, and `o11y_force_flush` sequentially flushes logs, metrics, and traces under one shared deadline.
 - `libo11y` CLI now matches Go, TypeScript, and Rust (`-h`/`--help`/`help` exits 0 to stdout, violations go to stdout, Go-style read/parse errors go to stderr, no 4 MiB file cap).
-- C SDKs now stamp `github.com/jamesainslie/libo11y/c` as their self-telemetry instrumentation scope name via `Options.scope_name`.
+- C SDKs now stamp `github.com/libo11y/libo11y/c` as their self-telemetry instrumentation scope name via `Options.scope_name`.
 - Updated `c/README.md`, `c/examples/quickstart.c`, `docs/PARITY.md` C cells, and Linux LLVM archive generation to eliminate executable-stack notes.
 
 ### Fixed
@@ -55,6 +55,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `libo11y registry check` CLI binary, `pkg-config` (`libo11y.pc`), CMake config (`libo11yConfig.cmake`), and runnable C11 quickstart example.
 - Full C11 unit, shared cross-language conformance, wire, and CLI test suites (`make c-check`).
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/c/v0.2.0...HEAD
-[0.2.0]: https://github.com/jamesainslie/libo11y/compare/c/v0.1.0...c/v0.2.0
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/c/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/c/v0.2.0...HEAD
+[0.2.0]: https://github.com/libo11y/libo11y/compare/c/v0.1.0...c/v0.2.0
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/c/v0.1.0

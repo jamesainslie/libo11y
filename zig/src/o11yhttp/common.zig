@@ -8,7 +8,7 @@ const Io = std.Io;
 const o11y = @import("o11y");
 
 /// Instrumentation scope name for `o11yhttp` spans and metrics.
-pub const scope_name = "github.com/jamesainslie/libo11y/zig/o11yhttp";
+pub const scope_name = "github.com/libo11y/libo11y/zig/o11yhttp";
 
 /// Stable OpenTelemetry HTTP duration histogram bucket boundaries (in seconds).
 pub const duration_buckets = [_]f64{

@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/jamesainslie/libo11y/go/internal/appregistry"
+	"github.com/libo11y/libo11y/go/internal/appregistry"
 )
 
 // Where the generated C11 spec header lands.

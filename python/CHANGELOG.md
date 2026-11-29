@@ -83,5 +83,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - RPC integrations: `libo11y.grpc` (sync and `grpc.aio` server/client interceptors) and `libo11y.connect` (`connectrpc` async/sync interceptors with canonical log lines).
 - Database integration: `libo11y.dbapi` DB-API 2 connection/cursor wrapper with parent-gated client spans, SQL literal sanitization for PostgreSQL/SQLite/MySQL/MariaDB, `db.client.operation.duration` with exemplars, and `psycopg_pool` connection pool metrics.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/python/v0.1.0...HEAD
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/python/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/python/v0.1.0...HEAD
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/python/v0.1.0

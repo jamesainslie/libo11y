@@ -54,7 +54,7 @@ Release milestones for the packages in the table above:
 
 - `@libo11y/web` and `@libo11y/webext` first shipped in `ts/v0.2.1`.
 - `go/o11yrum` first shipped in `go/o11yrum/v0.1.0` alongside the
-  `ghcr.io/jamesainslie/o11yrum-gateway` container image;
+  `ghcr.io/libo11y/o11yrum-gateway` container image;
   [its README](../go/o11yrum/README.md) documents configuration and deployment.
 - `@libo11y/rum` and `@libo11y/rum/webext` first shipped in `ts/v0.3.0`,
   together with adapters for React (`@libo11y/rum-react`), TanStack Router

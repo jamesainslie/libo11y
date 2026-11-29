@@ -12,7 +12,7 @@ libo11y provides one opinionated setup call per language built purely on OpenTel
 <!-- generated:begin platforms:table -->
 | Platform | Products | Packages | Version |
 |---|---|---|---|
-| Go (`go`) | core, gateway | `github.com/jamesainslie/libo11y/go`, `github.com/jamesainslie/libo11y/go/o11ygin`, `github.com/jamesainslie/libo11y/go/o11yconnect`, `github.com/jamesainslie/libo11y/go/o11ysql`, `github.com/jamesainslie/libo11y/go/o11yrum` | `0.4.0` |
+| Go (`go`) | core, gateway | `github.com/libo11y/libo11y/go`, `github.com/libo11y/libo11y/go/o11ygin`, `github.com/libo11y/libo11y/go/o11yconnect`, `github.com/libo11y/libo11y/go/o11ysql`, `github.com/jamesainslie/libo11y/go/o11yrum` | `0.5.0` |
 | TypeScript (Bun and Node) (`ts-server`) | core | `@libo11y/server`, `@libo11y/core`, `@libo11y/spec`, `@libo11y/test` | `0.4.0` |
 | Browser (Web and RUM) (`browser`) | core, rum | `@libo11y/web`, `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect`, `@libo11y/rum-replay`, `@libo11y/sourcemaps` | `0.4.0` |
 | Manifest V3 Browser Extension (`webext`) | core, rum | `@libo11y/webext`, `@libo11y/rum` | `0.4.0` |

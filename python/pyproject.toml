@@ -33,7 +33,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://o11y.ing"
-Repository = "https://github.com/jamesainslie/libo11y"
+Repository = "https://github.com/libo11y/libo11y"
 Documentation = "https://o11y.ing/docs/"
 
 [project.entry-points.pytest11]

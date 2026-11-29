@@ -6,7 +6,7 @@
 # Usage: release-tag.sh TAG
 #
 # Release tags:
-#   go/vX.Y.Z                    github.com/jamesainslie/libo11y/go
+#   go/vX.Y.Z                    github.com/libo11y/libo11y/go
 #   go/<sub>/vX.Y.Z              the o11ygin, o11yconnect and o11ysql submodules
 #   go/o11yrum/vX.Y.Z            the o11yrum RUM gateway module, on its own version line
 #   go/o11ymcp/vX.Y.Z            the o11ymcp MCP server module, on its own version line
@@ -117,7 +117,7 @@ fi
 
 case "$kind" in
 go)
-	module="github.com/jamesainslie/libo11y/$dir"
+	module="github.com/libo11y/libo11y/$dir"
 	;;
 ts)
 	module="@libo11y"

@@ -7,7 +7,7 @@
     "url": "https://github.com/jamesainslie"
   },
   "homepage": "https://o11y.ing",
-  "repository": "https://github.com/jamesainslie/libo11y",
+  "repository": "https://github.com/libo11y/libo11y",
   "license": "Apache-2.0",
   "keywords": [
     "opentelemetry",

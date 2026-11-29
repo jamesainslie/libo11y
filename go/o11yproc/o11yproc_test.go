@@ -13,8 +13,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/o11yproc"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11yproc"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 func TestEnvRoundTripsThroughTheEnvironment(t *testing.T) {

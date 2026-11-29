@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/jamesainslie/libo11y/go/internal/spectables"
+	"github.com/libo11y/libo11y/go/internal/spectables"
 )
 
 // CheckEvent reports every way a record for the named event, carrying the

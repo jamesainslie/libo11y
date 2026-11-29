@@ -3,7 +3,7 @@ package o11y
 import (
 	"context"
 
-	"github.com/jamesainslie/libo11y/go/internal/fanout"
+	"github.com/libo11y/libo11y/go/internal/fanout"
 )
 
 // ForceEmit marks ctx so log records emitted with it bypass every level

@@ -144,7 +144,7 @@ func TestCitedPackagesAndImportPathsExist(t *testing.T) {
 	javaArtifacts := collectJavaArtifacts(t, root)
 	dotnetPackages := collectDotnetPackages(t, root)
 
-	goRe := regexp.MustCompile(`github\.com/jamesainslie/libo11y/[a-zA-Z0-9_/-]+`)
+	goRe := regexp.MustCompile(`github\.com/libo11y/libo11y/[a-zA-Z0-9_/-]+`)
 	tsRe := regexp.MustCompile(`@libo11y/[a-z0-9-]+(?:/[a-z0-9-]+)?`)
 	javaRe := regexp.MustCompile(`ing\.o11y:libo11y[a-z0-9-]*`)
 	dotnetRe := regexp.MustCompile(`\bLibo11y(?:\.[A-Z][a-zA-Z0-9]+)?\b`)
@@ -393,7 +393,7 @@ func collectGoPackages(t *testing.T, root string) map[string]bool {
 		if err != nil {
 			return err
 		}
-		out["github.com/jamesainslie/libo11y/"+filepath.ToSlash(rel)] = true
+		out["github.com/libo11y/libo11y/"+filepath.ToSlash(rel)] = true
 		return nil
 	})
 	if err != nil {

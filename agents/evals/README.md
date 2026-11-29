@@ -46,7 +46,7 @@ scripts/o11ymcp-eval.sh run --runs 1 --out-dir /tmp/o11ymcp-eval
   {
     "scenario": "gateway-403",
     "reason": "Brief explanation of the known failure",
-    "issue": "https://github.com/jamesainslie/libo11y/issues/123",
+    "issue": "https://github.com/libo11y/libo11y/issues/123",
     "release": "0.1.0"
   }
 ]

@@ -10,10 +10,10 @@ and [its README](o11ysql/README.md) explains why.
 ## Installation
 
 ```sh
-go get github.com/jamesainslie/libo11y/go@v0.4.0
-go get github.com/jamesainslie/libo11y/go/o11ygin@v0.4.0       # only for Gin
-go get github.com/jamesainslie/libo11y/go/o11yconnect@v0.4.0   # only for Connect
-go get github.com/jamesainslie/libo11y/go/o11ysql@v0.4.0       # only for database/sql
+go get github.com/libo11y/libo11y/go@v0.5.0
+go get github.com/libo11y/libo11y/go/o11ygin@v0.5.0       # only for Gin
+go get github.com/libo11y/libo11y/go/o11yconnect@v0.5.0   # only for Connect
+go get github.com/libo11y/libo11y/go/o11ysql@v0.5.0       # only for database/sql
 ```
 
 The Gin, Connect, and database/sql integrations are separate modules
@@ -40,8 +40,8 @@ import (
 
     "go.opentelemetry.io/otel"
 
-    o11y "github.com/jamesainslie/libo11y/go"
-    "github.com/jamesainslie/libo11y/go/spec"
+    o11y "github.com/libo11y/libo11y/go"
+    "github.com/libo11y/libo11y/go/spec"
 )
 
 func main() {
@@ -340,7 +340,7 @@ is still adopted), and `WithIgnoreHealthChecks` (excludes `grpc.health.v1`
 probes from tracing and metrics on the server, the client, or both;
 propagation is unaffected).
 
-Gin (module `github.com/jamesainslie/libo11y/go/o11ygin`):
+Gin (module `github.com/libo11y/libo11y/go/o11ygin`):
 
 ```go
 router := gin.New()
@@ -357,7 +357,7 @@ through `c.Writer` (`c.HTML`, `c.Data` and the other renderers). otelgin has no
 public-endpoint mechanism and no canonical log line, so `WithPublicEndpoint`
 and `WithCanonicalLine` have no Gin counterpart.
 
-Connect (module `github.com/jamesainslie/libo11y/go/o11yconnect`):
+Connect (module `github.com/libo11y/libo11y/go/o11yconnect`):
 
 ```go
 interceptor, err := o11yconnect.ServerInterceptor(
@@ -456,7 +456,7 @@ return sdk.ShutdownOnSignals(ctx)
 db, err := o11ysql.Open("sqlite", "file:app.db")
 ```
 
-`o11ysql` (module `github.com/jamesainslie/libo11y/go/o11ysql`) wraps any
+`o11ysql` (module `github.com/libo11y/libo11y/go/o11ysql`) wraps any
 `database/sql` driver. A statement run under an existing span gets a
 client span named like `SELECT users`, with `db.system.name`,
 `db.operation.name`, and `db.collection.name` when the statement names one

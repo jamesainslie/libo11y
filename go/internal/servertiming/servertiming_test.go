@@ -6,7 +6,7 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/internal/servertiming"
+	"github.com/libo11y/libo11y/go/internal/servertiming"
 )
 
 func spanContext(t *testing.T, flags trace.TraceFlags) trace.SpanContext {

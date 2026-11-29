@@ -33,14 +33,14 @@
     </developers>
 
     <scm>
-        <connection>scm:git:https://github.com/jamesainslie/libo11y.git</connection>
-        <developerConnection>scm:git:ssh://git@github.com/jamesainslie/libo11y.git</developerConnection>
-        <url>https://github.com/jamesainslie/libo11y/tree/main/java</url>
+        <connection>scm:git:https://github.com/libo11y/libo11y.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/libo11y/libo11y.git</developerConnection>
+        <url>https://github.com/libo11y/libo11y/tree/main/java</url>
     </scm>
 
     <issueManagement>
         <system>GitHub</system>
-        <url>https://github.com/jamesainslie/libo11y/issues</url>
+        <url>https://github.com/libo11y/libo11y/issues</url>
     </issueManagement>
 
     <!-- With no parent, the BOM pins the plugins its own build uses, at the versions

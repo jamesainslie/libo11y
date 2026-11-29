@@ -9,8 +9,8 @@ import (
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/o11yhttp"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	"github.com/libo11y/libo11y/go/o11yhttp"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 // TestHTTPPropagatesTraceContextAndBaggage drives a real round trip from an

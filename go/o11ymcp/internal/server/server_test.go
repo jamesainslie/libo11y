@@ -172,7 +172,7 @@ func TestLocalModeToolsWork(t *testing.T) {
 	}
 
 	projDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(projDir, "go.mod"), []byte("module example.com/x\n\ngo 1.26.0\n\nrequire github.com/jamesainslie/libo11y/go v0.3.0\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(projDir, "go.mod"), []byte("module example.com/x\n\ngo 1.26.0\n\nrequire github.com/libo11y/libo11y/go v0.3.0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	docOut := callToolJSON(t, cs, "doctor", map[string]any{"path": projDir})

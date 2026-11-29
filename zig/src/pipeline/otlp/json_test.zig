@@ -25,7 +25,7 @@ const parent_span_id = [8]u8{ 0x53, 0x99, 0x5c, 0x3f, 0x42, 0xcd, 0x8a, 0xd8 };
 const link_trace_id = [16]u8{ 0x0a, 0xf7, 0x65, 0x19, 0x16, 0xcd, 0x43, 0xdd, 0x84, 0x48, 0xeb, 0x21, 0x1c, 0x80, 0x31, 0x9c };
 const link_span_id = [8]u8{ 0xb7, 0xad, 0x6b, 0x71, 0x69, 0x20, 0x33, 0x31 };
 const schema_url = "https://schemas.o11y.ing/2.0.0";
-const scope_name = "github.com/jamesainslie/libo11y/zig";
+const scope_name = "github.com/libo11y/libo11y/zig";
 const start_ns: u64 = 1_764_000_000_000_000_000;
 const end_ns: u64 = start_ns + 25_000_000;
 
@@ -121,7 +121,7 @@ fn traceRequest(arena: Allocator) !TraceRequest {
 const trace_json =
     \\{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}},
     \\{"key":"process.pid","value":{"intValue":"4242"}},{"key":"o11y.build.modified","value":{"boolValue":false}}]},
-    \\"scopeSpans":[{"scope":{"name":"github.com/jamesainslie/libo11y/zig","version":"0.0.0",
+    \\"scopeSpans":[{"scope":{"name":"github.com/libo11y/libo11y/zig","version":"0.0.0",
     \\"attributes":[{"key":"o11y.scope.kind","value":{"stringValue":"core"}}]},
     \\"spans":[{"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b7",
     \\"traceState":"o11y=1,vendor=2","parentSpanId":"53995c3f42cd8ad8","flags":257,"name":"GET /orders/{id}",
@@ -212,7 +212,7 @@ fn metricsRequest(arena: Allocator) !MetricsRequest {
 
 const metrics_json =
     \\{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},
-    \\"scopeMetrics":[{"scope":{"name":"github.com/jamesainslie/libo11y/zig"},
+    \\"scopeMetrics":[{"scope":{"name":"github.com/libo11y/libo11y/zig"},
     \\"metrics":[{"name":"http.server.request.duration","unit":"s","histogram":{"dataPoints":[{
     \\"attributes":[{"key":"http.route","value":{"stringValue":"/orders/{id}"}}],
     \\"startTimeUnixNano":"1764000000000000000","timeUnixNano":"1764000000025000000","count":"6","sum":1.375,
@@ -269,7 +269,7 @@ fn logsRequest(arena: Allocator) !LogsRequest {
 
 const logs_json =
     \\{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},
-    \\"scopeLogs":[{"scope":{"name":"github.com/jamesainslie/libo11y/zig","version":"0.0.0"},
+    \\"scopeLogs":[{"scope":{"name":"github.com/libo11y/libo11y/zig","version":"0.0.0"},
     \\"logRecords":[{"timeUnixNano":"1764000000000000000","observedTimeUnixNano":"1764000000000000010",
     \\"severityNumber":9,"severityText":"INFO","body":{"stringValue":"order placed"},
     \\"attributes":[{"key":"order.id","value":{"stringValue":"o-123"}},

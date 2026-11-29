@@ -70,12 +70,12 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
-	"github.com/jamesainslie/libo11y/go/internal/fanout"
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/internal/fanout"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // scopeName identifies telemetry emitted by this library itself.
-const scopeName = "github.com/jamesainslie/libo11y/go"
+const scopeName = "github.com/libo11y/libo11y/go"
 
 // defaultShutdownTimeout bounds Shutdown and ForceFlush when the caller's
 // context carries no deadline of its own.

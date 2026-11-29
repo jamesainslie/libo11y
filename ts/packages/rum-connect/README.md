@@ -1,7 +1,7 @@
 # @libo11y/rum-connect
 
 Connect adapter for
-[`@libo11y/rum`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/rum).
+[`@libo11y/rum`](https://github.com/libo11y/libo11y/tree/main/ts/packages/rum).
 It names the fetch spans of Connect and gRPC-Web RPCs by service and
 method, such as `lor.signing.v1.SigningService/SignDocument`, the way
 `go/o11yconnect` names its client spans, and sets `rpc.system.name` and
@@ -20,7 +20,7 @@ and 2.x transports.
 The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
 the same version, and is published on npm at `0.4.0` (also attached as a
 tarball to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
+[`ts/v0.4.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 

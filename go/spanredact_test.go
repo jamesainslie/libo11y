@@ -15,8 +15,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamesainslie/libo11y/go/internal/spectables"
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/internal/spectables"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // captureExporter records the spans handed to it so a test can inspect the

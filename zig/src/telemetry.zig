@@ -1924,7 +1924,7 @@ test "scope_name names the instrumentation scope of the SDK's own telemetry" {
     var reader = metric_reader.ManualReader.init(testing.io, .{});
     var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
     defer log_exp.deinit();
-    const binding_scope = "github.com/jamesainslie/libo11y/c";
+    const binding_scope = "github.com/libo11y/libo11y/c";
 
     const t = try init(testing.allocator, testing.io, .{
         .service_name = "svc",

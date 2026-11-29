@@ -14,8 +14,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11ytest"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11ytest"
 )
 
 // withBaggage returns ctx carrying one baggage member per key, value pair.
@@ -346,7 +346,7 @@ func TestStartLinkedMergesBaggageAndUsesLibraryScope(t *testing.T) {
 			t.Errorf("baggage %s = %q in the job context, want %q", key, got, want)
 		}
 	}
-	if got := spanNamed(t, rec.Spans(), "job").InstrumentationScope().Name; got != "github.com/jamesainslie/libo11y/go" {
+	if got := spanNamed(t, rec.Spans(), "job").InstrumentationScope().Name; got != "github.com/libo11y/libo11y/go" {
 		t.Errorf("instrumentation scope = %q, want libo11y's", got)
 	}
 }

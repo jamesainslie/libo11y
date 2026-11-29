@@ -603,7 +603,7 @@ func buildLLMsFiles(repoRoot string) (string, string, error) {
 		}
 		fmt.Fprintf(&index, "## %s\n\n", sec.heading)
 		for _, d := range matched {
-			url := "https://github.com/jamesainslie/libo11y/blob/main/" + d.rel
+			url := "https://github.com/libo11y/libo11y/blob/main/" + d.rel
 			if d.summary != "" {
 				fmt.Fprintf(&index, "- [%s](%s): %s\n", d.title, url, d.summary)
 			} else {

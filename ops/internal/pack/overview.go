@@ -1,8 +1,8 @@
 package pack
 
 import (
-	"github.com/jamesainslie/libo11y/ops/internal/dash"
-	"github.com/jamesainslie/libo11y/ops/internal/thresholds"
+	"github.com/libo11y/libo11y/ops/internal/dash"
+	"github.com/libo11y/libo11y/ops/internal/thresholds"
 )
 
 const overviewNote = `**About these numbers.** The gateway derives every metric here from the view summaries of every consented session, so the counts include sessions the trace sampler did not keep. Each vital is reported once per view, as the specification's "Once per view" rule says, so a p75 here can differ from CrUX, which samples differently.`

@@ -1,5 +1,5 @@
 # Thresholds the generated alert rules use. Copy this file, change values, and run
-#   go run github.com/jamesainslie/libo11y/ops/cmd/opsgen@<version> -thresholds my.yaml -out out/
+#   go run github.com/libo11y/libo11y/ops/cmd/opsgen@<version> -thresholds my.yaml -out out/
 # The vital good and poor bounds default to the specification's rating table (docs/SPEC.md).
 min_views_per_hour: 200
 regression_ratio: 1.25

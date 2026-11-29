@@ -5,8 +5,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11yhttp"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11yhttp"
 )
 
 // nilArgOptions are option sets built from nil or zero arguments, each of

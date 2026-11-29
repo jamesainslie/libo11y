@@ -69,7 +69,7 @@ expect_route "routes the go main module" "$(
 	cat <<'EOF'
 kind=go
 dir=go
-module=github.com/jamesainslie/libo11y/go
+module=github.com/libo11y/libo11y/go
 version=0.2.0
 prerelease=false
 lockstep=true
@@ -82,7 +82,7 @@ for sub in o11ygin o11yconnect o11ysql; do
 		cat <<EOF
 kind=go
 dir=go/$sub
-module=github.com/jamesainslie/libo11y/go/$sub
+module=github.com/libo11y/libo11y/go/$sub
 version=1.4.10
 prerelease=false
 lockstep=true
@@ -95,7 +95,7 @@ expect_route "routes the go/o11yrum module on its own version line" "$(
 	cat <<'EOF'
 kind=go
 dir=go/o11yrum
-module=github.com/jamesainslie/libo11y/go/o11yrum
+module=github.com/libo11y/libo11y/go/o11yrum
 version=0.1.0
 prerelease=false
 lockstep=false
@@ -107,7 +107,7 @@ expect_route "marks a go/o11yrum prerelease" "$(
 	cat <<'EOF'
 kind=go
 dir=go/o11yrum
-module=github.com/jamesainslie/libo11y/go/o11yrum
+module=github.com/libo11y/libo11y/go/o11yrum
 version=0.2.0-rc.1
 prerelease=true
 lockstep=false
@@ -119,7 +119,7 @@ expect_route "routes the go/o11ymcp module on its own version line" "$(
 	cat <<'EOF'
 kind=go
 dir=go/o11ymcp
-module=github.com/jamesainslie/libo11y/go/o11ymcp
+module=github.com/libo11y/libo11y/go/o11ymcp
 version=0.1.0
 prerelease=false
 lockstep=false
@@ -131,7 +131,7 @@ expect_route "marks a go/o11ymcp prerelease" "$(
 	cat <<'EOF'
 kind=go
 dir=go/o11ymcp
-module=github.com/jamesainslie/libo11y/go/o11ymcp
+module=github.com/libo11y/libo11y/go/o11ymcp
 version=0.2.0-rc.1
 prerelease=true
 lockstep=false
@@ -143,7 +143,7 @@ expect_route "marks a go prerelease" "$(
 	cat <<'EOF'
 kind=go
 dir=go
-module=github.com/jamesainslie/libo11y/go
+module=github.com/libo11y/libo11y/go
 version=1.0.0-rc.1
 prerelease=true
 lockstep=true

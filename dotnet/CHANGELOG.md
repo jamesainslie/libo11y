@@ -21,5 +21,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - NuGet packaging for `Libo11y.Spec`, `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db` and `Libo11y.Testing`, each with a README, symbols (`.snupkg`) and Source Link, and `Libo11y.Cli` as a .NET tool whose command is `libo11y`.
 - `O11y.Version`, the release the assembly was built from. The `telemetry.distro.version` resource attribute and the version of every libo11y `Meter` and `ActivitySource` report it.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/dotnet/v0.1.0...HEAD
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/dotnet/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/dotnet/v0.1.0...HEAD
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/dotnet/v0.1.0

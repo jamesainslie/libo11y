@@ -18,7 +18,7 @@
 // It lives in its own Go module, so applications that do not use Connect
 // never download it:
 //
-//	go get github.com/jamesainslie/libo11y/go/o11yconnect
+//	go get github.com/libo11y/libo11y/go/o11yconnect
 //
 //	interceptor, err := o11yconnect.ServerInterceptor(o11yconnect.WithIgnoreHealthChecks())
 //	if err != nil {
@@ -42,7 +42,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	o11y "github.com/jamesainslie/libo11y/go"
+	o11y "github.com/libo11y/libo11y/go"
 )
 
 // healthProcedurePrefix is the procedure prefix of the gRPC health service,

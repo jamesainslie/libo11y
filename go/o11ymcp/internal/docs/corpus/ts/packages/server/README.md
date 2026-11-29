@@ -1,7 +1,7 @@
 # @libo11y/server
 
 The libo11y server platform for TypeScript on Bun 1.3.13 and Node 24. It
-binds [`@libo11y/core`](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core) to a server runtime with an
+binds [`@libo11y/core`](https://github.com/libo11y/libo11y/tree/main/ts/packages/core) to a server runtime with an
 `AsyncLocalStorage` context manager, resource detection, OTLP exporters
 built from the `OTEL_*` variables, a protobuf metric serializer that
 carries exemplars, runtime metrics, application registry loading and
@@ -67,7 +67,7 @@ An option outside the closed set of values it takes, such as
 `createTelemetry` with `O11yError` code `INVALID_OPTION`.
 
 Both take the `TelemetryOptions` that the
-[core README](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core#options) lists. `OTEL_SDK_DISABLED=true`
+[core README](https://github.com/libo11y/libo11y/tree/main/ts/packages/core#options) lists. `OTEL_SDK_DISABLED=true`
 turns off every export, injected exporters, readers and processors included,
 and runtime metrics. The tracer provider is a no-op provider so no spans are
 recorded while propagation and console log correlation keep working, and a
@@ -78,8 +78,8 @@ This package re-exports the core types an application needs most:
 `LifecycleOptions`, `O11yError` and `O11yErrorCode`.
 
 The repository has two complete examples:
-[`examples/bun-server`](https://github.com/jamesainslie/libo11y/tree/main/ts/examples/bun-server) and
-[`examples/node-server`](https://github.com/jamesainslie/libo11y/tree/main/ts/examples/node-server), a `node:http` server
+[`examples/bun-server`](https://github.com/libo11y/libo11y/tree/main/ts/examples/bun-server) and
+[`examples/node-server`](https://github.com/libo11y/libo11y/tree/main/ts/examples/node-server), a `node:http` server
 with a `Request` and `Response` adapter.
 
 ## HTTP servers
@@ -301,7 +301,7 @@ list applied in order. Unset or empty, it leaves the default,
 `setup` and `createTelemetry` with `O11yError` code
 `UNSUPPORTED_PROPAGATOR`. Pass a propagator for it through the
 `propagators` option. The
-[core README](https://github.com/jamesainslie/libo11y/tree/main/ts/packages/core#options)
+[core README](https://github.com/libo11y/libo11y/tree/main/ts/packages/core#options)
 has the details.
 
 ## Resource
@@ -364,6 +364,6 @@ Node 24 keeps the context in both of the last two cases.
 
 ## Parity
 
-[docs/PARITY.md](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md)
+[docs/PARITY.md](https://github.com/libo11y/libo11y/blob/main/docs/PARITY.md)
 lists where the TypeScript packages match Go and where they differ, with
 the reasons.

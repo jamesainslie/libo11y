@@ -7,7 +7,7 @@ libo11y/
   docs/          cross-language design contract, spec, and conventions
   spec/          telemetry specification registry: the shared,
                  language-neutral source of truth
-  go/            Go modules (github.com/jamesainslie/libo11y/go and the
+  go/            Go modules (github.com/libo11y/libo11y/go and the
                  o11ygin, o11yconnect, and o11ysql submodules), and
                  go/o11yrum, the RUM gateway module on its own version
                  line
@@ -288,7 +288,7 @@ on Linux and macOS.
 - No lockstep releases across languages. A change to shared docs never
   forces a release.
 - Each language keeps a `CHANGELOG.md` in Keep a Changelog format.
-- The Go family is four modules: `github.com/jamesainslie/libo11y/go` and
+- The Go family is four modules: `github.com/libo11y/libo11y/go` and
   the submodules `go/o11ygin`, `go/o11yconnect` and `go/o11ysql`. They
   release together at one version. A release tags `go/vX.Y.Z` first, then
   `go/o11ygin/vX.Y.Z`, `go/o11yconnect/vX.Y.Z` and `go/o11ysql/vX.Y.Z`, all
@@ -353,14 +353,14 @@ on Linux and macOS.
   from `go/o11yrum/CHANGELOG.md`, never marked Latest, because the main Go
   module keeps Latest. It requests the version from `proxy.golang.org`
   and builds a consumer against it. The `image` job builds
-  `ghcr.io/jamesainslie/o11yrum-gateway` for `linux/amd64` and
+  `ghcr.io/libo11y/o11yrum-gateway` for `linux/amd64` and
   `linux/arm64`, and pushes it tagged `X.Y.Z`, and also `X.Y` and
   `latest` for a version without a `-prerelease` suffix. It attests the
   build provenance with `actions/attest-build-provenance`, smoke-tests the
   pushed image, and prints the digest in the job summary. Verify an image
   with `gh attestation verify
-  oci://ghcr.io/jamesainslie/o11yrum-gateway:X.Y.Z --repo
-  jamesainslie/libo11y`. GHCR creates a new package as private. The owner
+  oci://ghcr.io/libo11y/o11yrum-gateway:X.Y.Z --repo
+  libo11y/libo11y`. GHCR creates a new package as private. The owner
   sets its visibility once, in the package settings on GitHub.
 - TypeScript releases are lockstep. Every `@libo11y/*` package publishes
   at one shared version from a `ts/vX.Y.Z` tag. The first version on npm
@@ -436,13 +436,13 @@ on Linux and macOS.
   packed tarball. When a package is not on npm yet, the notes end with a
   paragraph that names it and gives its install command, such as `npm
   install
-  https://github.com/jamesainslie/libo11y/releases/download/ts/vX.Y.Z/libo11y-rum-X.Y.Z.tgz`.
+  https://github.com/libo11y/libo11y/releases/download/ts/vX.Y.Z/libo11y-rum-X.Y.Z.tgz`.
   That is the asset URL GitHub reports, and the same asset also serves
   with the slash in the tag encoded as `ts%2FvX.Y.Z`. `make
   ts-npm-plan-test` tests the plan script against fixture tarballs and a
   fake npm. Publishing authenticates with npm trusted publishing (OIDC),
   so the repository stores no npm token. Each package on npmjs.com trusts
-  `release.yml` in `jamesainslie/libo11y`, with no environment, and
+  `release.yml` in `libo11y/libo11y`, with no environment, and
   allows `npm publish`. A tag ruleset lets only repository admins create,
   move or delete `ts/v*` tags, because pushing one publishes to npm.
 - npm sets up trust only on a package that already exists, so trusted
@@ -473,7 +473,7 @@ on Linux and macOS.
      runs `make zig-check` and `scripts/zig-release-check.sh`, publishes the
      GitHub Release titled `libo11y-zig vX.Y.Z` (never marked Latest, so Go
      keeps Latest), and runs a live `zig-smoke` job fetching
-     `git+https://github.com/jamesainslie/libo11y#zig/vX.Y.Z` into a fresh
+     `git+https://github.com/libo11y/libo11y#zig/vX.Y.Z` into a fresh
      consumer against an in-process OTLP receiver.
 - Python releases publish one PyPI distribution (`libo11y`, with optional
   extras) from a `python/vX.Y.Z` tag. `python/pyproject.toml`,
@@ -548,7 +548,7 @@ on Linux and macOS.
      `SHA256SUMS`.
 - Publishing to nuget.org authenticates with NuGet trusted publishing
   (OIDC), so the repository stores no NuGet API key. A trusted publishing
-  policy on nuget.org trusts `release.yml` in `jamesainslie/libo11y`, with
+  policy on nuget.org trusts `release.yml` in `libo11y/libo11y`, with
   no environment. `NuGet/login` exchanges the job's OIDC identity for an
   API key that lives one hour, and it needs the nuget.org profile name
   that owns the policy, which the `NUGET_USER` repository variable holds.
@@ -594,13 +594,13 @@ on Linux and macOS.
   no `libo11y` gem, a release completes without the push. The job prints a
   warning, and the release notes end with a paragraph that gives the
   Bundler line for the tag, `gem "libo11y", git:
-  "https://github.com/jamesainslie/libo11y", tag: "ruby/vX.Y.Z", glob:
+  "https://github.com/libo11y/libo11y", tag: "ruby/vX.Y.Z", glob:
   "ruby/*.gemspec"`, and the `gem install` command for the attached gem
   file. The owner brings the gem onto RubyGems.org in one of two ways.
   The first is to download the release's gem file, check it against
   `SHA256SUMS`, push it with `gem push libo11y-X.Y.Z.gem` under their own
   RubyGems login, and then add a trusted publisher on the gem's page for
-  repository `jamesainslie/libo11y` and workflow `release.yml`, with no
+  repository `libo11y/libo11y` and workflow `release.yml`, with no
   environment. The second is to create a pending trusted publisher under
   their RubyGems.org profile with the same repository and workflow and the
   gem name `libo11y`, and set the repository variable `RUBYGEMS_OWNER_ID`
@@ -679,7 +679,7 @@ on Linux and macOS.
   every alert's `runbook_url`, and `OPS_RELEASE_VERSION` in the `Makefile`
   move together only in a release commit. `ops/` is also a Go module, so the
   tag is a Go module version too, and
-  `go run github.com/jamesainslie/libo11y/ops/cmd/opsgen@vX.Y.Z` works for
+  `go run github.com/libo11y/libo11y/ops/cmd/opsgen@vX.Y.Z` works for
   operators. To release ops version `X.Y.Z`:
   1. Move the entries under `## [Unreleased]` in `ops/CHANGELOG.md` into a
      `## [X.Y.Z] - date` section and update the link references.

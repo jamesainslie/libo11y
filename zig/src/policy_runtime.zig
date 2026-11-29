@@ -24,7 +24,7 @@ const metric_reader = @import("pipeline/metric/reader.zig");
 const pipeline_policy = @import("pipeline/policy.zig");
 
 /// The instrumentation scope name for libo11y's own self-metrics.
-pub const scope_name = "github.com/jamesainslie/libo11y/zig";
+pub const scope_name = "github.com/libo11y/libo11y/zig";
 
 /// Maximum nesting depth for composite log attribute walks (matches Go).
 pub const max_composite_depth: usize = 16;

@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	o11y "github.com/jamesainslie/libo11y/go"
-	"github.com/jamesainslie/libo11y/go/o11yproc"
+	o11y "github.com/libo11y/libo11y/go"
+	"github.com/libo11y/libo11y/go/o11yproc"
 )
 
 func TestNilArgumentsDoNotPanic(t *testing.T) {

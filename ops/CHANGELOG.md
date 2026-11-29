@@ -40,6 +40,6 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - An integration test, `make ops-integration`, that CI runs. It starts Loki, Tempo, Prometheus, Grafana and an OpenTelemetry Collector in Docker Compose behind the gateway built from the checkout. It sends three sessions of fixture traffic and runs every panel query through Grafana's query API, and it checks that the panels the fixture covers show data. It also checks that Prometheus loads every rule, that Loki never indexes `session_id` or `o11y_rum_view_id`, and, in headless Chrome, that the session explorer's view link and Loki app variable work.
 - The release archive `libo11y-ops-vX.Y.Z.tar.gz` with `SHA256SUMS`, attached to the GitHub Release for each `ops/vX.Y.Z` tag. `scripts/ops-release-check.sh` validates a release and builds the archive, and `make ops-release-check` runs it.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/ops/v0.1.1...HEAD
-[0.1.1]: https://github.com/jamesainslie/libo11y/compare/ops/v0.1.0...ops/v0.1.1
-[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/ops/v0.1.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/ops/v0.1.1...HEAD
+[0.1.1]: https://github.com/libo11y/libo11y/compare/ops/v0.1.0...ops/v0.1.1
+[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/ops/v0.1.0

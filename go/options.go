@@ -17,8 +17,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
-	"github.com/jamesainslie/libo11y/go/internal/spectables"
-	"github.com/jamesainslie/libo11y/go/spec"
+	"github.com/libo11y/libo11y/go/internal/spectables"
+	"github.com/libo11y/libo11y/go/spec"
 )
 
 // ConsoleFormat selects the encoding of the console log stream.

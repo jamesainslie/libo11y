@@ -9,7 +9,7 @@ import (
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
-	o11y "github.com/jamesainslie/libo11y/go"
+	o11y "github.com/libo11y/libo11y/go"
 )
 
 // TestPIITokenOfLongStringArrayAgreesAcrossPaths pins the point of the

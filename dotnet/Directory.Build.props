@@ -18,8 +18,8 @@
     <PackageProjectUrl>https://o11y.ing</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageTags>opentelemetry;observability;telemetry;otlp;logging;tracing;metrics</PackageTags>
-    <PackageReleaseNotes>https://github.com/jamesainslie/libo11y/blob/main/dotnet/CHANGELOG.md</PackageReleaseNotes>
-    <RepositoryUrl>https://github.com/jamesainslie/libo11y</RepositoryUrl>
+    <PackageReleaseNotes>https://github.com/libo11y/libo11y/blob/main/dotnet/CHANGELOG.md</PackageReleaseNotes>
+    <RepositoryUrl>https://github.com/libo11y/libo11y</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>

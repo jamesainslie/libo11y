@@ -31,7 +31,7 @@ export function resolveBinary({
   const target = PLATFORM_PACKAGES[key];
   if (!target) {
     throw new Error(
-      `Unsupported platform ${platform}/${arch} for @libo11y/mcp. Install from source with: go install github.com/jamesainslie/libo11y/go/o11ymcp/cmd/libo11y-mcp@latest`,
+      `Unsupported platform ${platform}/${arch} for @libo11y/mcp. Install from source with: go install github.com/libo11y/libo11y/go/o11ymcp/cmd/libo11y-mcp@latest`,
     );
   }
 
@@ -47,7 +47,7 @@ export function resolveBinary({
     manifestPath = resolver(`${target.pkg}/package.json`);
   } catch {
     throw new Error(
-      `Optional platform package ${target.pkg} is not installed (npm may have skipped optional dependencies). Reinstall without --omit=optional, or install with: go install github.com/jamesainslie/libo11y/go/o11ymcp/cmd/libo11y-mcp@latest`,
+      `Optional platform package ${target.pkg} is not installed (npm may have skipped optional dependencies). Reinstall without --omit=optional, or install with: go install github.com/libo11y/libo11y/go/o11ymcp/cmd/libo11y-mcp@latest`,
     );
   }
 

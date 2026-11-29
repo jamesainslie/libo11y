@@ -11,7 +11,7 @@ libo11y Zig implements the design contract in [DESIGN.md](../DESIGN.md) for Zig 
 - `zig/` holds only a README.
 - Zig 0.17.1 is the current release (2026-11-02). nixpkgs on the development machine has 0.16.0 at most, and Zig is not installed.
 - The official SDK, [open-telemetry/opentelemetry-zig](https://github.com/open-telemetry/opentelemetry-zig), calls itself alpha, has no tags, and needs Zig 0.17. Its `opentelemetry-proto` module holds Zig bindings generated from the OTLP `.proto` files with [zig-protobuf](https://github.com/Arwalk/zig-protobuf).
-- A Rust implementation is in progress in parallel. Its first PR ([#24](https://github.com/jamesainslie/libo11y/pull/24)) adds `go/internal/specgen/genrust.go`, a Rust workspace and CI gates. The Zig work follows the same pattern and rebases on whichever lands first.
+- A Rust implementation is in progress in parallel. Its first PR ([#24](https://github.com/libo11y/libo11y/pull/24)) adds `go/internal/specgen/genrust.go`, a Rust workspace and CI gates. The Zig work follows the same pattern and rebases on whichever lands first.
 
 ## Findings that shaped the design
 
@@ -36,13 +36,13 @@ std.Io 0.17 has no fiber-local or task-local storage. Under an evented Io many f
 
 ### Zig fetches whole packages only
 
-Zig 0.17.1's package fetcher treats the root of the downloaded archive as the package root, after stripping one top-level directory. A URL cannot name a subdirectory. A spike confirmed this. A consumer of a plain repository archive fails with `unable to find module`. Two layouts worked end to end, including a transitive URL dependency. One is a root shim, and the other is a tarball of `zig/` alone. `git+https://github.com/jamesainslie/libo11y#go/v0.2.0` resolves, so path-prefixed tags work as `git+` references.
+Zig 0.17.1's package fetcher treats the root of the downloaded archive as the package root, after stripping one top-level directory. A URL cannot name a subdirectory. A spike confirmed this. A consumer of a plain repository archive fails with `unable to find module`. Two layouts worked end to end, including a transitive URL dependency. One is a root shim, and the other is a tarball of `zig/` alone. `git+https://github.com/libo11y/libo11y#go/v0.2.0` resolves, so path-prefixed tags work as `git+` references.
 
 ## Decisions
 
 - **Z-D1. Own pipeline on upstream proto bindings.** libo11y implements tracer, meter, logger, processors, propagators and OTLP transports in Zig. It depends on upstream's `opentelemetry-proto` module and zig-protobuf, each pinned by commit hash. It uses the bindings for protobuf only, and writes its own OTLP/JSON encoder (see [Amendments after Z0](#amendments-after-z0)).
 - **Z-D2. Zig 0.17.1.** Development machines get it through home-manager with [mitchellh/zig-overlay](https://github.com/mitchellh/zig-overlay). CI installs it with `mlugg/setup-zig`, pinned by commit.
-- **Z-D3. Distribution through a root shim.** The repository root gains `build.zig` and `build.zig.zon`. The manifest's `.paths` lists only those two files, `LICENSE` and `zig/` without its tests and fixtures under `zig/test/`, so the package hash covers nothing else. The root manifest declares `zig/` as a `.path` dependency, and the root `build.zig` re-exports its modules. Consumers run `zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/vX.Y.Z`.
+- **Z-D3. Distribution through a root shim.** The repository root gains `build.zig` and `build.zig.zon`. The manifest's `.paths` lists only those two files, `LICENSE` and `zig/` without its tests and fixtures under `zig/test/`, so the package hash covers nothing else. The root manifest declares `zig/` as a `.path` dependency, and the root `build.zig` re-exports its modules. Consumers run `zig fetch --save git+https://github.com/libo11y/libo11y#zig/vX.Y.Z`.
 - **Z-D4. Explicit context.** Every libo11y API takes an `o11y.Context` value. The structured logger is the correlated front door. A `std.log` logFn exports every `std.log` record, and it correlates a record with a trace only inside an opt-in per-thread scope from `o11y.bindThread(ctx)`. The documentation states that the scope must not be held across an await under an evented Io.
 - **Z-D5. Explicit environment.** Setup takes the environment map that Zig 0.17 hands to `main`. Hermetic mode is the explicit value `.env = .hermetic`. libo11y never reads the process environment on its own.
 - **Z-D6. Full Go parity.** Everything in `go/v0.2.0` that applies to Zig is in scope, including detached work, child-process propagation, the redact types and the signal-driven shutdown helper.
@@ -211,7 +211,7 @@ Z0 comes first. Z1 and Z2 can run in parallel after it. Z2b and Z3 follow Z2. Z4
 - Tags are `zig/vX.Y.Z`. `ZIG_RELEASE_VERSION` in the Makefile moves only in a release commit, together with the version in `zig/build.zig.zon` and the root shim.
 - `scripts/release-tag.sh` gains a `zig` route. It checks that the version is semantic, that both manifests carry it and that `zig/CHANGELOG.md` has its section, then runs `make zig-check`.
 - The release workflow publishes a GitHub Release titled `libo11y-zig vX.Y.Z` with the changelog section as notes, never marked Latest, so the Go module keeps Latest.
-- A smoke job creates a fresh consumer, runs `zig fetch --save git+https://github.com/jamesainslie/libo11y#zig/vX.Y.Z`, and builds and runs an example against an in-process OTLP receiver.
+- A smoke job creates a fresh consumer, runs `zig fetch --save git+https://github.com/libo11y/libo11y#zig/vX.Y.Z`, and builds and runs an example against an in-process OTLP receiver.
 - No credentials are involved. The owner may add a `zig/v*` tag ruleset like the `ts/v*` ruleset.
 
 ## Documentation

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/jamesainslie/libo11y/go/internal/appregistry"
+	"github.com/libo11y/libo11y/go/internal/appregistry"
 )
 
 // Where the Java artifacts land, inside java/libo11y-spec/src/main/java/ing/o11y/libo11y/spec/generated.

@@ -85,6 +85,6 @@ npx libo11y registry check o11y-registry.yaml
 ## Reference
 
 The specification itself is
-[docs/SPEC.md](https://github.com/jamesainslie/libo11y/blob/main/docs/SPEC.md).
-[docs/PARITY.md](https://github.com/jamesainslie/libo11y/blob/main/docs/PARITY.md)
+[docs/SPEC.md](https://github.com/libo11y/libo11y/blob/main/docs/SPEC.md).
+[docs/PARITY.md](https://github.com/libo11y/libo11y/blob/main/docs/PARITY.md)
 lists where the TypeScript packages match Go and where they differ.
