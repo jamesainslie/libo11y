@@ -7,6 +7,13 @@ import { test } from "node:test";
 import { exemplarStoreOf } from "@libo11y/core/testing";
 import { context, trace } from "@opentelemetry/api";
 import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  MeterProvider,
+  MetricReader,
+  PeriodicExportingMetricReader,
+} from "@opentelemetry/sdk-metrics";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import type { Delivery, SendRequest, SendResult } from "./contracts/transport.ts";
 import type { WebSetupOptions, WebTelemetry } from "./options.ts";
@@ -154,6 +161,70 @@ test("revocation drops buffered spans and logs before calling injected exporters
     );
   } finally {
     await web.shutdown();
+  }
+});
+
+test("an injected metric reader exports only measurements made since revocation", async () => {
+  const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+  const metricReader = new PeriodicExportingMetricReader({ exporter });
+  const web = await createTelemetry({
+    ...OPTIONS,
+    hermetic: true,
+    transport: { offlineQueue: false },
+    metricReader,
+  });
+  try {
+    const counter = web.meterProvider.getMeter("m").createCounter("injected.counter");
+    counter.add(9);
+    await web.consent.revoke();
+    assert.deepEqual(exporter.getMetrics(), []);
+
+    web.consent.grant();
+    await web.forceFlush();
+    assert.deepEqual(exporter.getMetrics(), []);
+
+    counter.add(1);
+    await web.forceFlush();
+    const values = exporter
+      .getMetrics()
+      .flatMap((metrics) =>
+        metrics.scopeMetrics.flatMap((scope) =>
+          scope.metrics
+            .filter((metric) => metric.descriptor.name === "injected.counter")
+            .flatMap((metric) => metric.dataPoints.map((point) => point.value)),
+        ),
+      );
+    assert.deepEqual(values, [1]);
+    await web.consent.revoke();
+    assert.equal((await web.shutdown()).ok, true);
+  } finally {
+    await web.shutdown();
+  }
+});
+
+test("an injected reader drops metrics from additional producers while denied", async () => {
+  class PullReader extends MetricReader {
+    protected async onForceFlush(): Promise<void> {}
+    protected async onShutdown(): Promise<void> {}
+  }
+  const producer = new PullReader();
+  const source = new MeterProvider({ readers: [producer] });
+  source.getMeter("external").createCounter("external.counter").add(9);
+  const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+  const metricReader = new PeriodicExportingMetricReader({ exporter, metricProducers: [producer] });
+  const web = await createTelemetry({
+    ...OPTIONS,
+    hermetic: true,
+    consent: { initial: "denied" },
+    transport: { offlineQueue: false },
+    metricReader,
+  });
+  try {
+    assert.equal((await web.shutdown()).ok, true);
+    assert.deepEqual(exporter.getMetrics(), []);
+  } finally {
+    await web.shutdown();
+    await source.shutdown();
   }
 });
 

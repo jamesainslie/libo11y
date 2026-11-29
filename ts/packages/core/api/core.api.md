@@ -32,6 +32,9 @@ import type { ViewOptions } from '@opentelemetry/sdk-metrics';
 export type AttrReplacer = (key: string, value: unknown, groups: readonly string[]) => readonly [string, unknown] | undefined;
 
 // @public
+export function baselineOf(rm: ResourceMetrics, at?: HrTime): MetricBaseline;
+
+// @public
 export interface BatchOptions {
     // (undocumented)
     readonly exportTimeoutMillis: number;
@@ -168,6 +171,13 @@ export type LogLevel = "trace" | "debug" | "info" | "warn" | "error" | "fatal";
 export type LogValue = string | number | boolean | bigint | null | undefined | Uint8Array | Error | readonly LogValue[] | {
     readonly [key: string]: LogValue;
 };
+
+// @public
+export interface MetricBaseline {
+    readonly at: HrTime;
+    // (undocumented)
+    readonly points: ReadonlyMap<string, DataPoint<unknown>>;
+}
 
 // @public
 export class O11yError extends Error {
@@ -425,6 +435,9 @@ export interface SignalReport {
 
 // @public
 export type SignalRoute = "otlp" | "console" | "none" | "injected";
+
+// @public
+export function sinceBaseline(rm: ResourceMetrics, baseline: MetricBaseline): ResourceMetrics | undefined;
 
 // @public
 export function startRecord(ctx?: Context): {

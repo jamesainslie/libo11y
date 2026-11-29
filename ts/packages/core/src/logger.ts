@@ -26,7 +26,7 @@
  * A report names the step, the class of the error and the attribute key. It never repeats the
  * error's message, which can quote the value that made the hook fail (internal/report.ts).
  */
-import { ATTR_LOG_SOURCE, LOG_SOURCE_VALUE_CONSOLE } from "@libo11y/spec";
+import { ATTR_LOG_SOURCE, EVENT_NAME_KEY, LOG_SOURCE_VALUE_CONSOLE } from "@libo11y/spec";
 import {
   type Context,
   context,
@@ -169,13 +169,19 @@ function buildAttributes(
   return out;
 }
 
-// seal applies the logger's own rules to what the replacer returned: the reserved correlation
-// keys are dropped at the top level, and a record captured from the console carries
-// o11y.log.source=console, first, as capture gave it.
-function seal(attrs: MutableAttrs, captured: boolean): MutableAttrs {
-  const out: MutableAttrs = captured ? { [ATTR_LOG_SOURCE]: LOG_SOURCE_VALUE_CONSOLE } : {};
+// seal restores the attributes the logger owns after flattening groups and running the replacer.
+function seal(attrs: MutableAttrs, captured: boolean, eventName: string | undefined): MutableAttrs {
+  const out: MutableAttrs = {};
+  if (eventName !== undefined) out[EVENT_NAME_KEY] = eventName;
+  if (captured) out[ATTR_LOG_SOURCE] = LOG_SOURCE_VALUE_CONSOLE;
   for (const [k, v] of Object.entries(attrs)) {
-    if (reserved(k) || (captured && k === ATTR_LOG_SOURCE)) continue;
+    if (
+      reserved(k) ||
+      (captured && k === ATTR_LOG_SOURCE) ||
+      (eventName !== undefined && k === EVENT_NAME_KEY)
+    ) {
+      continue;
+    }
     out[k] = v;
   }
   return out;
@@ -345,8 +351,8 @@ export interface EmitOptions {
   readonly otlpOnly?: boolean;
   /** Emit under forceEmit(ctx), so the level gate never drops the record. */
   readonly force?: boolean;
-  /** Reshapes the attributes once they have been read, before they are normalized, as events do. */
-  readonly shape?: (attrs: LogAttributes) => LogAttributes;
+  /** The event name to place first after normalization and replacement. */
+  readonly eventName?: string;
   /**
    * The record was captured from console output. It carries o11y.log.source=console on every sink,
    * set after the replacer, so the replacer cannot drop or change it.
@@ -447,7 +453,10 @@ export class LogPipeline {
     if (!this.enabled(level, ctx)) return [];
     const bound = opts.bound ?? {};
     let merged: LogAttributes = attrs === undefined ? bound : this.bind(bound, attrs);
-    if (opts.shape !== undefined) merged = opts.shape(merged);
+    if (opts.eventName !== undefined && Object.hasOwn(merged, EVENT_NAME_KEY)) {
+      const { [EVENT_NAME_KEY]: _name, ...rest } = merged;
+      merged = rest;
+    }
     const walk: Walk = { report: this.report, onPath: [], copies: undefined };
     const captured = opts.captured === true;
     let built: MutableAttrs = buildAttributes(
@@ -457,7 +466,9 @@ export class LogPipeline {
       this.report,
     );
     if (this.replacer !== undefined) built = normalize(built, this.replacer, [], walk);
-    if (this.replacer !== undefined || captured) built = seal(built, captured);
+    if (this.replacer !== undefined || captured || opts.eventName !== undefined) {
+      built = seal(built, captured, opts.eventName);
+    }
     const time = this.now();
     const failures: SinkFailure[] = [];
 

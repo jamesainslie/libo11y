@@ -715,24 +715,53 @@ test("an accepted batch is drained even when the reply cannot be sent", async ()
   });
 });
 
-test("a revoke while a batch is being stored leaves nothing in the queue", async () => {
+test("revoke waits for an in-flight batch and refuses it after an immediate regrant", async () => {
   const queue = createFakeQueue();
-  let revoke: () => Promise<void> = async () => {};
+  let started = (): void => {};
+  let release = (): void => {};
+  const writing = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const stalled = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   const revoking: PersistentQueue = {
     ...queue,
-    // The revoke and its queue clear run while the put is in flight; the put lands after the clear.
     put: async (b) => {
-      await revoke();
+      started();
+      await stalled;
       return queue.put(b);
     },
   };
   const r = rig({ stored: "granted", queue: revoking });
   await withWorker(r, BASE, async (h) => {
     await r.ext.settle();
-    revoke = () => h.consent.revoke();
-    const reply = (await r.content.chrome.runtime.sendMessage(exportMessage())) as { ok: boolean };
-    assert.equal(reply.ok, false);
+    r.log.length = 0;
+    const reply = r.content.chrome.runtime.sendMessage(exportMessage());
+    await writing;
+
+    let settled = false;
+    const revoked = h.consent.revoke().then(() => {
+      settled = true;
+    });
+    try {
+      assert.equal(h.consent.grant(), "granted");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(settled, false);
+    } finally {
+      release();
+      await revoked;
+      await reply;
+    }
+    assert.deepEqual(await reply, {
+      libo11y: 1,
+      type: "export-reply",
+      ok: false,
+      reason: "consent is not granted",
+    });
+    await r.ext.settle();
     assert.equal(queue.entries.size, 0);
+    assert.ok(!r.log.includes("drain"));
   });
 });
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { context, logs, ROOT_CONTEXT } from "@opentelemetry/api";
+import { context, logs, ROOT_CONTEXT, SeverityNumber } from "@opentelemetry/api";
 import {
   BatchLogRecordProcessor,
   InMemoryLogRecordExporter,
@@ -86,6 +86,33 @@ test("a bridge record through the global logs API is classified and counted once
   assert.equal(record.body, "hello");
   assert.deepEqual(counts.seen.sort(), ["logs/pii_attribute", "logs/secret_attribute"]);
   await provider.shutdown();
+});
+
+test("direct log records get missing severity fields and keep an explicit severity text", async () => {
+  const policy = SensitivityPolicy.create({ pii: "drop", registries: [] });
+  const { exporter, provider: loggerProvider } = pipeline(policy);
+  try {
+    const logger = loggerProvider.getLogger("t");
+    logger.emit({ body: "hi" });
+    logger.emit({ body: "warning", severityNumber: SeverityNumber.WARN });
+    logger.emit({ body: "detail", severityNumber: SeverityNumber.TRACE4, severityText: "" });
+    logger.emit({ body: "custom", severityNumber: SeverityNumber.UNSPECIFIED, severityText: "notice" });
+    await loggerProvider.forceFlush();
+
+    assert.deepEqual(
+      exporter
+        .getFinishedLogRecords()
+        .map((record) => [record.body, record.severityNumber, record.severityText]),
+      [
+        ["hi", 9, "INFO"],
+        ["warning", 13, "WARN"],
+        ["detail", 4, "TRACE4"],
+        ["custom", 9, "notice"],
+      ],
+    );
+  } finally {
+    await loggerProvider.shutdown();
+  }
 });
 
 test("map values are walked on dotted keys and emptied maps dropped", async () => {

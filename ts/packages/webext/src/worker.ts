@@ -137,6 +137,8 @@ interface Accepting {
   readonly gate: ConsentController;
   readonly queue: PersistentQueue;
   readonly delivery: Delivery;
+  readonly grantEpoch: () => number;
+  readonly pendingAccepts: Set<Promise<ExportReply>>;
   /** Applies the stored consent now, so a grant or revoke elsewhere counts before onChanged. */
   readonly refreshConsent: () => Promise<void>;
 }
@@ -165,14 +167,24 @@ async function accept(message: unknown, target: Accepting | undefined): Promise<
   await target.refreshConsent();
   if (target.sdkDisabled) return ACCEPTED;
   if (!target.gate.recording()) return refused(CONSENT_CLOSED);
-  const entry = await target.queue.put({ signal: message.signal, body: message.body });
-  if (entry === undefined) return refused("the queue refused the batch");
-  if (!target.gate.recording()) {
-    // Revoked while the batch was being stored: the revoke's clear may have run before the put.
-    await target.queue.remove([entry.id]);
-    return refused(CONSENT_CLOSED);
+  const epoch = target.grantEpoch();
+  const stillGranted = () => epoch === target.grantEpoch() && target.gate.recording();
+  // Register the write before starting it, and keep it pending until any rollback finishes.
+  const pending = Promise.resolve().then(async () => {
+    if (!stillGranted()) return refused(CONSENT_CLOSED);
+    const entry = await target.queue.put({ signal: message.signal, body: message.body });
+    if (!stillGranted()) {
+      if (entry !== undefined) await target.queue.remove([entry.id]);
+      return refused(CONSENT_CLOSED);
+    }
+    return entry === undefined ? refused("the queue refused the batch") : ACCEPTED;
+  });
+  target.pendingAccepts.add(pending);
+  try {
+    return await pending;
+  } finally {
+    target.pendingAccepts.delete(pending);
   }
-  return ACCEPTED;
 }
 
 // answer accepts message, replies, and drains on acceptance. It never rejects: a failure is a
@@ -384,14 +396,21 @@ export async function setupWorkerWith(
 
   const { controller, queue, delivery, endpoints } = built;
   const telemetry = core;
+  let grantEpoch = 0;
+  const pendingAccepts = new Set<Promise<ExportReply>>();
+  const unregisterGate = controller.subscribe((open) => {
+    if (!open) grantEpoch++;
+  });
   // The queue is emptied first, whatever the flush does: a flush waits for exports in flight, up to
   // its deadline, and a worker stopped in that time would otherwise keep the queue for a later grant.
   const unregisterRevoke = controller.onRevoke(async () => {
-    const cleared = delivery.clear();
-    try {
-      await telemetry.forceFlush();
-    } finally {
-      await cleared;
+    const accepted = Promise.allSettled(pendingAccepts);
+    const purged = Promise.allSettled([delivery.clear(), telemetry.forceFlush()]);
+    const [writes, outcomes] = await Promise.all([accepted, purged]);
+    // If a racing write or its removal failed, clear again after it has settled.
+    if (writes.some((result) => result.status === "rejected")) await delivery.clear();
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected") throw outcome.reason;
     }
   });
   const messaging = createTracedMessaging(chrome, telemetry.propagator, tracedListeners);
@@ -418,6 +437,7 @@ export async function setupWorkerWith(
         ...uninstalls,
         messaging.dispose,
         unregisterRevoke,
+        unregisterGate,
         () => {
           if (activeConsent() === controller.consent) setActiveConsent(undefined);
         },
@@ -454,6 +474,8 @@ export async function setupWorkerWith(
     gate: controller,
     queue,
     delivery,
+    grantEpoch: () => grantEpoch,
+    pendingAccepts,
     refreshConsent: sync?.refresh ?? (async () => {}),
   });
   setTimeout(releaseHeld, 0);

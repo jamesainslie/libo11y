@@ -6,6 +6,7 @@ import { context, ROOT_CONTEXT, TraceFlags, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from "@opentelemetry/sdk-logs";
 import { ConsoleSink } from "./console-sink.ts";
+import { emitEvent } from "./events.ts";
 import type { LogLevel } from "./log-values.ts";
 import { CoreLogger, forceEmit, isForced, LogPipeline, SEVERITY_NUMBER } from "./logger.ts";
 import { RedactingLogRecordProcessor } from "./logs-processor.ts";
@@ -248,6 +249,34 @@ test("a replacer cannot add a top-level trace_id or span_id on either sink", () 
   for (const r of inside.exporter.getFinishedLogRecords()) {
     assert.equal(r.attributes.trace_id, undefined);
     assert.equal(r.attributes.span_id, undefined);
+  }
+});
+
+test("an attribute replacer cannot drop or rewrite an event name on either sink", async () => {
+  const cases: { attrs: Record<string, string>; replacer: AttrReplacer }[] = [
+    {
+      attrs: { label: "kept" },
+      replacer: (key, value) => (key === "event.name" ? undefined : [key, value]),
+    },
+    {
+      attrs: { label: "kept", rename: "spoof" },
+      replacer: (key, value) => (key === "rename" ? ["event.name", value] : [key, value]),
+    },
+  ];
+  for (const { attrs, replacer } of cases) {
+    const { pipeline, lines, exporter, provider } = harness({ replacer });
+    try {
+      emitEvent(pipeline, "my.event", attrs);
+      assert.deepEqual(lines, [
+        '{"time":"2026-11-24T01:02:03.4Z","level":"INFO","msg":"my.event","event.name":"my.event","label":"kept"}',
+      ]);
+      assert.deepEqual(Object.entries(exporter.getFinishedLogRecords()[0]?.attributes ?? {}), [
+        ["event.name", "my.event"],
+        ["label", "kept"],
+      ]);
+    } finally {
+      await provider.shutdown();
+    }
   }
 });
 

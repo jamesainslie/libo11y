@@ -16,7 +16,7 @@ import {
   type ResourceMetrics,
 } from "@opentelemetry/sdk-metrics";
 
-/** A collection exported into the closed gate, and when. */
+/** A collection made while the gate was closed, and when. */
 export interface MetricBaseline {
   /** The boundary: no point exported after it starts earlier. */
   readonly at: HrTime;
@@ -39,7 +39,7 @@ function scopeOf(sm: ResourceMetrics["scopeMetrics"][number]): string {
   return `${sm.scope.name}\u0000${sm.scope.version ?? ""}\u0000${sm.scope.schemaUrl ?? ""}`;
 }
 
-/** The baseline a collection exported into the closed gate sets. */
+/** The baseline a collection made while the gate is closed sets. */
 export function baselineOf(rm: ResourceMetrics, at: HrTime = hrTime()): MetricBaseline {
   const points = new Map<string, DataPoint<unknown>>();
   for (const sm of rm.scopeMetrics) {

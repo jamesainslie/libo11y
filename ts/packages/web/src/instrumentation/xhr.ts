@@ -56,7 +56,11 @@ function startXhrSpan(
   opened: Opened & { readonly url: URL },
   instruments: HttpInstruments,
   telemetry: Telemetry | undefined,
-): { readonly span: Span; readonly finish: (outcome: Outcome) => void } {
+): {
+  readonly span: Span;
+  readonly finish: (outcome: Outcome) => void;
+  readonly grant: ReturnType<typeof trackRequestConsent>;
+} {
   const { tracer, histogram, consent } = instruments;
   const start = performance.now();
   const raw = opened.method;
@@ -128,7 +132,7 @@ function startXhrSpan(
       trace.setSpan(ROOT_CONTEXT, span),
     );
   };
-  return { span, finish };
+  return { span, finish, grant };
 }
 
 /** Whether installXhrInstrumentation's patch is on the prototype. */
@@ -231,7 +235,7 @@ export function installXhrInstrumentationWith(
       Reflect.apply(originalSend, this, args);
       return;
     }
-    const { span, finish, resolved } = started;
+    const { span, finish, grant, resolved } = started;
     opened.finish = (outcome) => {
       opened.finish = undefined;
       finish(outcome);
@@ -241,7 +245,7 @@ export function installXhrInstrumentationWith(
     const spanContext = trace.setSpan(context.active(), span);
     // setRequestHeader appends to a header already set, so a caller's traceparent would be sent
     // twice; the caller's context wins, and the span is still recorded.
-    if (opened.callerTraceparent !== true && shouldPropagate(url, propagateTo)) {
+    if (grant.recording() && opened.callerTraceparent !== true && shouldPropagate(url, propagateTo)) {
       try {
         // XHR headers cannot be removed, so wait for the propagator to finish before applying them.
         const headers: [string, string][] = [];

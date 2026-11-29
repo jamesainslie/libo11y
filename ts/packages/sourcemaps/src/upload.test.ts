@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { type FakeGateway, startFakeGateway } from "./test-support/gateway.ts";
@@ -432,3 +432,45 @@ test("deleteAfterUpload keeps a map shared with a script that failed", async () 
     },
   );
 });
+
+for (const failed of ["/alias.js", "/direct.js", undefined]) {
+  test(`deleteAfterUpload handles a shared symlinked map when ${failed ?? "neither script"} fails`, async () => {
+    await withGateway(
+      startFakeGateway((_i, q) => (q.url === failed ? 400 : 201)),
+      async (gw) => {
+        const dir = tempDir("sm-up-");
+        const shared = join(dir, "shared.js.map");
+        const alias = join(dir, "alias.js.map");
+        const contents = '{"version":3}';
+        writeFileSync(join(dir, "direct.js"), "a()\n//# sourceMappingURL=shared.js.map\n");
+        writeFileSync(join(dir, "alias.js"), "b()\n//# sourceMappingURL=alias.js.map\n");
+        writeFileSync(shared, contents);
+        symlinkSync("shared.js.map", alias);
+
+        const uploading = uploadSourceMaps({
+          endpoint: gw.url,
+          token: "t",
+          service: "s",
+          version: "1",
+          urlPrefix: "/",
+          directory: dir,
+          deleteAfterUpload: true,
+          concurrency: 2,
+        });
+        if (failed === undefined) {
+          assert.equal((await uploading).length, 2);
+          assert.equal(existsSync(shared), false);
+          assert.throws(() => lstatSync(alias), { code: "ENOENT" });
+        } else {
+          await assert.rejects(
+            uploading,
+            (err: unknown) => err instanceof UploadError && err.status === 400 && err.uploaded.length === 1,
+          );
+          assert.equal(readFileSync(shared, "utf8"), contents);
+          assert.equal(readFileSync(alias, "utf8"), contents);
+          assert.match(readFileSync(join(dir, failed), "utf8"), /sourceMappingURL=/);
+        }
+      },
+    );
+  });
+}

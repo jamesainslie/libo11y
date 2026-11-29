@@ -1,4 +1,4 @@
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { findSourceMaps, mapComment, type SourceMapFile } from "./find.ts";
 
@@ -266,15 +266,23 @@ async function removeUploaded(
   files: readonly SourceMapFile[],
   uploaded: readonly (UploadedMap | undefined)[],
 ): Promise<void> {
-  const pending = new Map<string, number>();
+  // Resolve aliases before deleting anything, since removing the target can break a symlink.
+  const canonical = new Map<string, string>();
+  for (const { map } of files) {
+    if (!canonical.has(map)) {
+      // A path that has already disappeared still groups with entries using the same path.
+      canonical.set(map, await realpath(map).catch(() => map));
+    }
+  }
+  const pending = new Set<string>();
   for (const [i, f] of files.entries()) {
-    if (uploaded[i] === undefined) pending.set(f.map, (pending.get(f.map) ?? 0) + 1);
+    if (uploaded[i] === undefined) pending.add(canonical.get(f.map) ?? f.map);
   }
   const removed = new Set<string>();
   for (const [i, f] of files.entries()) {
     if (uploaded[i] === undefined) continue;
     await stripComment(f.script);
-    if (!pending.has(f.map) && !removed.has(f.map)) {
+    if (!pending.has(canonical.get(f.map) ?? f.map) && !removed.has(f.map)) {
       removed.add(f.map);
       await rm(f.map, { force: true });
     }

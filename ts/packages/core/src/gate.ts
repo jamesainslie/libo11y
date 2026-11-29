@@ -5,6 +5,7 @@
  */
 import { ExportResultCode } from "@opentelemetry/core";
 import type { LogRecordExporter, LogRecordProcessor } from "@opentelemetry/sdk-logs";
+import { type IMetricReader, type MetricProducer, MetricReader } from "@opentelemetry/sdk-metrics";
 import {
   type ReadableSpan,
   type Sampler,
@@ -13,6 +14,7 @@ import {
   type SpanProcessor,
 } from "@opentelemetry/sdk-trace";
 import type { WatchedExporter } from "./export-watch.ts";
+import { baselineOf, type MetricBaseline, sinceBaseline } from "./metric-baseline.ts";
 import type { RecordingGate } from "./platform.ts";
 
 /** Discards buffered batches that reach the exporter while the gate is closed. */
@@ -35,6 +37,74 @@ export function gatedSpanExporter(inner: SpanExporter, gate: RecordingGate): Spa
 
 export function gatedLogExporter(inner: LogRecordExporter, gate: RecordingGate): LogRecordExporter {
   return gatedExporter(inner, gate);
+}
+
+/** Gates collections before an injected reader can export them. */
+export function gatedMetricReader(inner: IMetricReader, gate: RecordingGate): IMetricReader {
+  let baseline: MetricBaseline | undefined;
+  let epoch = 0;
+  let collectAtBoundary: MetricProducer["collect"];
+  const unsubscribe = gate.subscribe((recording) => {
+    if (!recording) epoch++;
+  });
+  const gatedCollect =
+    (collect: MetricProducer["collect"]): MetricProducer["collect"] =>
+    async (options) => {
+      const started = epoch;
+      const recording = gate.recording();
+      const result = await collect(options);
+      const { resourceMetrics } = result;
+      const stillRecording = gate.recording();
+      if (!stillRecording && started === epoch) baseline = baselineOf(resourceMetrics);
+      if (!recording || !stillRecording || started !== epoch) {
+        return { ...result, resourceMetrics: { ...resourceMetrics, scopeMetrics: [] } };
+      }
+      if (baseline === undefined) return result;
+      return {
+        ...result,
+        resourceMetrics: sinceBaseline(resourceMetrics, baseline) ?? { ...resourceMetrics, scopeMetrics: [] },
+      };
+    };
+  return {
+    setMetricProducer(producer) {
+      try {
+        if (inner instanceof MetricReader) {
+          // SDK readers can merge additional producers into collect(), including on periodic ticks.
+          const collect = inner.collect;
+          collectAtBoundary = gatedCollect(collect.bind(inner));
+          inner.collect = collectAtBoundary;
+          try {
+            inner.setMetricProducer(producer);
+          } catch (err) {
+            inner.collect = collect;
+            throw err;
+          }
+        } else {
+          collectAtBoundary = gatedCollect(producer.collect.bind(producer));
+          inner.setMetricProducer({ collect: collectAtBoundary });
+        }
+      } catch (err) {
+        unsubscribe();
+        throw err;
+      }
+    },
+    selectAggregation: (type) => inner.selectAggregation(type),
+    selectAggregationTemporality: (type) => inner.selectAggregationTemporality(type),
+    selectCardinalityLimit: (type) => inner.selectCardinalityLimit(type),
+    collect: (options) => inner.collect(options),
+    async forceFlush(options) {
+      if (gate.recording()) await inner.forceFlush(options);
+      // A reader can skip collection when an export is already in progress or when it only pulls.
+      else await collectAtBoundary(options);
+    },
+    async shutdown(options) {
+      try {
+        await inner.shutdown(options);
+      } finally {
+        unsubscribe();
+      }
+    },
+  };
 }
 
 /**

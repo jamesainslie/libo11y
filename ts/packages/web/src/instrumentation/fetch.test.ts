@@ -16,12 +16,19 @@ import {
   type TextMapPropagator,
   trace,
 } from "@opentelemetry/api";
-import type { DataPoint, Histogram } from "@opentelemetry/sdk-metrics";
-import type { ReadableSpan } from "@opentelemetry/sdk-trace";
+import {
+  AggregationTemporality,
+  type DataPoint,
+  type Histogram,
+  InMemoryMetricExporter,
+  PeriodicExportingMetricReader,
+} from "@opentelemetry/sdk-metrics";
+import { InMemorySpanExporter, type ReadableSpan } from "@opentelemetry/sdk-trace";
 import { setActiveConsent } from "../consent/active.ts";
 import { createConsentController } from "../consent/controller.ts";
 import type { Consent, ConsentState } from "../contracts/consent.ts";
 import type { HttpRequestInfo } from "../options.ts";
+import { createTelemetry } from "../setup.ts";
 import { capturingErrors } from "../test-support/errors.ts";
 import { installFetchInstrumentation, instrumentFetch, instrumentFetchWith } from "./fetch.ts";
 import { DURATION_BUCKETS, DURATION_METRIC } from "./http-common.ts";
@@ -310,6 +317,41 @@ test("an ignored URL gets no span and no context", async () => {
     assert.equal(onlyClient(rec).attributes["url.full"], "https://app.example.com/kept");
     assert.equal(fake.calls[0]?.headers.has("traceparent"), false);
     assert.equal(fake.calls[1]?.headers.has("traceparent"), false);
+  });
+});
+
+test("fetch sends no trace context if onStart revokes consent", async () => {
+  await atPage(PAGE, async () => {
+    const spans = new InMemorySpanExporter();
+    const metrics = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+    const telemetry = await createTelemetry({
+      serviceName: "hook-test",
+      environment: "test",
+      hermetic: true,
+      consent: { initial: "granted" },
+      transport: { offlineQueue: false },
+      metricReader: new PeriodicExportingMetricReader({ exporter: metrics }),
+      spanExporter: spans,
+    });
+    let revoked: Promise<void> | undefined;
+    const onStart = () => {
+      revoked = telemetry.consent.revoke();
+    };
+    try {
+      const fake = fakeFetch();
+      const traced = instrumentFetch(fake.fetch, { telemetry, onStart });
+      const response = await traced("/items");
+      assert.equal(response.status, 200);
+      assert.equal(fake.calls[0]?.headers.has("traceparent"), false);
+      assert.ok(revoked);
+      await revoked;
+      telemetry.consent.grant();
+      await telemetry.forceFlush();
+      assert.deepEqual(spans.getFinishedSpans(), []);
+      assert.deepEqual(metrics.getMetrics(), []);
+    } finally {
+      await telemetry.shutdown();
+    }
   });
 });
 
