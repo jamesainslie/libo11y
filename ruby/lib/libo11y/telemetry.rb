@@ -99,9 +99,15 @@ module Libo11y
 
     # Emit a registered (or custom) event, always force-emitted past level gates.
     def event(name, attributes = {}, body: nil)
+      emit_event_with_origins(name, attributes, attributes, body: body)
+    end
+
+    # @api private
+    def emit_event_with_origins(name, attributes, origins, body: nil)
       attrs = {}
       attributes&.each { |k, v| attrs[k.to_s] = v }
-      @logger.log_with_attrs(::Logger::INFO, body || name.to_s, attrs, event_name: name.to_s, force: true, seen: attributes)
+      seen = origins.is_a?(Array) ? origins + [attributes] : attributes
+      @logger.log_with_attrs(::Logger::INFO, body || name.to_s, attrs, event_name: name.to_s, force: true, seen: seen)
     end
 
     # Stops logs, metrics and traces concurrently under one deadline, and
@@ -142,7 +148,7 @@ module Libo11y
       @shutdown_mutex.synchronize do
         # A sink invoked from this handle's own dropped-event writer thread
         # cannot wait for the shutdown that is waiting on that writer thread.
-        return in_progress_report(secs) if @shutdown_in_progress && Thread.current[:libo11y_reporting_shutdown].equal?(self)
+        return in_progress_report(secs) if @shutdown_in_progress && Thread.current[REPORTING_SHUTDOWN_FIBER_KEY].equal?(self)
 
         while @shutdown_in_progress
           remaining = deadline - monotonic
@@ -241,6 +247,9 @@ module Libo11y
       [DROPPED_EVENT_RESERVE, remaining / 4.0].min
     end
 
+    REPORTING_SHUTDOWN_FIBER_KEY = :libo11y_reporting_shutdown
+    private_constant :REPORTING_SHUTDOWN_FIBER_KEY
+
     # Writes one o11y.telemetry.dropped event per failed signal. The OTLP log
     # leg is already down, so they reach the console and the extra sinks
     # only. A slow sink does not hold the shutdown past its deadline: the
@@ -250,7 +259,7 @@ module Libo11y
       return if errors.empty?
 
       writer = Thread.new do
-        Thread.current[:libo11y_reporting_shutdown] = self
+        Thread.current[REPORTING_SHUTDOWN_FIBER_KEY] = self
         errors.each do |signal, error|
           # Nothing is started after the deadline: not an event, not a sink.
           break if monotonic >= deadline
@@ -258,7 +267,7 @@ module Libo11y
           emit_dropped(signal, error, deadline)
         end
       ensure
-        Thread.current[:libo11y_reporting_shutdown] = nil
+        Thread.current[REPORTING_SHUTDOWN_FIBER_KEY] = nil
       end
       writer.report_on_exception = false
       writer.join([deadline - monotonic, 0].max)
@@ -362,6 +371,7 @@ module Libo11y
             claim_global!
             claimed = true
           end
+          injected.reserve!
           telemetry = construct(opts, is_global, built, injected)
           started = true
           telemetry
@@ -442,7 +452,6 @@ module Libo11y
           run_canary(logger, summary_attrs, pipeline.failures.fetch(:logs))
           install_globals(pipeline, propagator)
         end
-        injected.claim_all!
 
         Telemetry.new(
           tracer_provider: pipeline.tracer_provider,

@@ -40,7 +40,9 @@ module Libo11y
 
     def inject_frame(frame = {}, telemetry: nil, context: OpenTelemetry::Context.current)
       propagator = telemetry ? telemetry.propagator : OpenTelemetry.propagation
-      propagator.inject(frame, context: context)
+      staged = {}
+      propagator.inject(staged, context: context)
+      staged.each { |key, value| frame[key] = value }
       frame
     rescue StandardError => e
       OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in inject")

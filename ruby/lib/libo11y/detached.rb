@@ -47,16 +47,31 @@ module Libo11y
         context = OpenTelemetry::Trace.context_with_span(span, parent_context: OpenTelemetry::Context.empty)
         OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator.inject(headers, context: context)
 
-        carrier = new(headers["traceparent"].to_s, headers["tracestate"].to_s, baggage.to_s)
-        carrier = new(carrier.traceparent, "", carrier.baggage) if carrier.marshal_text.bytesize > MAX_CARRIER_BYTES
-        carrier = new(carrier.traceparent, "", "") if carrier.marshal_text.bytesize > MAX_CARRIER_BYTES
-        carrier
+        tp = headers["traceparent"].to_s
+        ts = headers["tracestate"].to_s
+        bag = baggage.to_s
+        ts = "" if encode_text(tp, ts, bag).bytesize > MAX_CARRIER_BYTES
+        bag = "" if encode_text(tp, ts, bag).bytesize > MAX_CARRIER_BYTES
+        new(tp, ts, bag)
       end
 
+      def self.encode_text(traceparent, tracestate, baggage)
+        return "" if traceparent.empty?
+
+        fields = { "baggage" => baggage, "traceparent" => traceparent, "tracestate" => tracestate }
+        fields.reject { |_, value| value.empty? }.map { |key, value| "#{key}=#{Query.escape(value)}" }.join("&")
+      end
+      private_class_method :encode_text
+
       def initialize(traceparent, tracestate, baggage)
-        @traceparent = traceparent.dup.freeze
-        @tracestate = tracestate.dup.freeze
-        @baggage = baggage.dup.freeze
+        @traceparent = traceparent.to_s.dup.freeze
+        @tracestate = tracestate.to_s.dup.freeze
+        @baggage = baggage.to_s.dup.freeze
+        encoded_size = marshal_text.bytesize
+        if encoded_size > MAX_CARRIER_BYTES
+          raise InvalidCarrier, "o11y: invalid carrier: #{encoded_size} bytes exceeds the #{MAX_CARRIER_BYTES} byte limit"
+        end
+
         freeze
       end
 
@@ -206,14 +221,16 @@ module Libo11y
       span_context = OpenTelemetry::Trace.current_span(context).context
       return Carrier::ZERO unless span_context.valid?
 
-      headers = {}
+      staged = {}
       prop = propagator(telemetry)
-      begin
-        prop.inject(headers, context: context)
+      baggage = begin
+        prop.inject(staged, context: context)
+        staged["baggage"].to_s
       rescue StandardError => e
         OpenTelemetry.handle_error(exception: e, message: "libo11y: #{prop.class} raised in inject")
+        ""
       end
-      Carrier.from_span_context(span_context, headers["baggage"].to_s)
+      Carrier.from_span_context(span_context, baggage)
     end
 
     # Returns context with the carrier's baggage merged over its own. The

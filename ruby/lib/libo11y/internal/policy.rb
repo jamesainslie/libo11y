@@ -165,16 +165,16 @@ module Libo11y
         out = {}
         attrs.each do |raw_k, raw_v|
           k = raw_k.to_s
-          v = render(raw_v)
-          changed = true unless v.equal?(raw_v)
           act = decide(signal, k)
           if act == :drop
             changed = true
             next
           elsif act == :rewrite
             changed = true
-            out[k] = tokenize(v)
+            out[k] = tokenize(raw_v)
           else
+            v = render(raw_v)
+            changed = true unless v.equal?(raw_v)
             out[k] = v
           end
         end
@@ -206,8 +206,15 @@ module Libo11y
       def classify_log_attributes(attrs, replacer: nil, seen: nil)
         return {} if attrs.nil? || attrs.empty?
 
-        active = { attrs => true }.compare_by_identity
-        active[seen] = true unless seen.nil?
+        # Set identity comparison before inserting attrs so a value whose
+        # #hash raises cannot abort classification before the walk drops it.
+        active = {}.compare_by_identity
+        active[attrs] = true
+        if seen.is_a?(Array)
+          seen.each { |origin| active[origin] = true unless origin.nil? }
+        elsif !seen.nil?
+          active[seen] = true
+        end
         walk = LogWalk.new(PII::MAX_COMPOSITE_NODES, active, replacer)
         walk_hash(attrs, [], walk).first
       end
@@ -244,7 +251,7 @@ module Libo11y
 
           k = raw_k.to_s
           # Capture-time redaction first, so the replacer never sees a raw Secret or Masked.
-          val = Redact.redactable?(raw_v) ? Redact.render(raw_v) : raw_v
+          val = Redact.redactable?(raw_v) ? Redact.render(raw_v, active: walk.active) : raw_v
 
           if walk.replacer
             replaced = walk.replacer.call(groups, k, val)
@@ -260,7 +267,7 @@ module Libo11y
           when :drop
             changed = true
           when :rewrite
-            out[k] = tokenize(render(val))
+            out[k] = tokenize(val)
           else
             member, keep, member_changed = walk_value(val, groups + [k], 0, walk)
             changed ||= member_changed
@@ -276,7 +283,7 @@ module Libo11y
       # again at zero, so a Hash is bounded by the length of its effective key
       # and an Array by its nesting.
       def walk_value(value, path, depth, walk)
-        value = Redact.render(value) if Redact.redactable?(value)
+        value = Redact.render(value, active: walk.active) if Redact.redactable?(value)
         case value
         when nil, true, false, Integer, Float, String then return [value, true, false]
         when Hash, Array then nil

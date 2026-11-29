@@ -14,13 +14,6 @@ module Libo11y
     class InjectedParts
       include QuietInspect
 
-      # Parts currently owned by a live handle, keyed by object identity so
-      # a failed second start cannot shut down an active handle's exporters,
-      # processors or readers.
-      OWNED = ObjectSpace::WeakMap.new
-      OWNED_MUTEX = Mutex.new
-      private_constant :OWNED, :OWNED_MUTEX
-
       def initialize(options)
         @parts = {
           traces: [options.span_exporter, *Array(options.span_processors)].compact,
@@ -32,27 +25,21 @@ module Libo11y
         @mutex = Mutex.new
       end
 
-      # Marks the parts of signal as owned by the provider built around them.
-      def hand_over(signal)
-        parts = @mutex.synchronize do
-          @handed[signal] = true
-          @parts.fetch(signal)
-        end
-        claim_ownership(parts)
+      # Atomically claims every injected part for this handle before any
+      # provider is built, raising ArgumentError if another active handle or
+      # provider already owns one of them.
+      def reserve!
+        Bridges.reserve_parts!(@parts, self)
       end
 
-      # Marks all parts of this handle as actively owned (including signals
-      # left unused under OTEL_SDK_DISABLED until this handle shuts down).
-      def claim_all!
-        claim_ownership(@parts.values.flatten)
+      # Marks the parts of signal as owned by the provider built around them.
+      def hand_over(signal)
+        @mutex.synchronize { @handed[signal] = true }
       end
 
       # Releases ownership entries held by this handle after shutdown or abandon.
       def release_all!
-        parts = @parts.values.flatten
-        OWNED_MUTEX.synchronize do
-          parts.each { |part| OWNED.delete(part) if OWNED[part].equal?(self) }
-        end
+        Bridges.release_parts(@parts.values.flatten, self)
       end
 
       # Shuts down the parts of signal that no provider owns, each once.
@@ -85,21 +72,6 @@ module Libo11y
 
       private
 
-      def claim_ownership(parts)
-        OWNED_MUTEX.synchronize do
-          parts.each { |part| OWNED[part] ||= self }
-        end
-      end
-
-      def owned_by_other?(part, signal)
-        return true if signal == :metrics && Bridges.reader_owned?(part)
-
-        OWNED_MUTEX.synchronize do
-          owner = OWNED[part]
-          !owner.nil? && !owner.equal?(self)
-        end
-      end
-
       def unclaimed(signal)
         @mutex.synchronize do
           next [] if @handed[signal]
@@ -107,7 +79,7 @@ module Libo11y
           # One at a time, so a part listed twice is claimed once. Any part
           # already owned by another active handle or provider is left alone.
           @parts.fetch(signal).select do |part|
-            next false if owned_by_other?(part, signal)
+            next false if Bridges.part_owned_by_other?(part, self, signal: signal)
             next false if @stopped[part]
 
             @stopped[part] = true

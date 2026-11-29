@@ -304,6 +304,57 @@ RSpec.describe "Propagation beyond a request" do
       end
     end
 
+    it "discards partial writes when a propagator writes before raising in inject" do
+      original = OpenTelemetry.propagation
+      partial_raiser = Class.new do
+        def fields = %w[baggage x-partial]
+
+        def inject(carrier, context: OpenTelemetry::Context.current, setter: OpenTelemetry::Context::Propagation.text_map_setter) # rubocop:disable Lint/UnusedMethodArgument
+          setter.set(carrier, "baggage", "leaked=1")
+          setter.set(carrier, "x-partial", "dirty")
+          raise "partial inject failed"
+        end
+      end.new
+
+      sent_headers = nil
+      response = instance_double(Net::HTTPResponse, code: "200")
+      http = instance_double(Net::HTTP, :use_ssl= => nil, :open_timeout= => nil, :read_timeout= => nil)
+      allow(http).to receive(:request) do |req, _body|
+        sent_headers = req.to_hash
+        response
+      end
+      allow(Net::HTTP).to receive(:new).and_return(http)
+
+      begin
+        OpenTelemetry.propagation = partial_raiser
+        Libo11y::Testing.start_recorder do |rec|
+          carrier = rec.telemetry.tracer("t").in_span("work") { Libo11y::Detached.capture }
+          expect(carrier.baggage).to eq("")
+        end
+
+        frame = { "keep" => "1" }
+        expect(Libo11y::ChildProcess.inject_frame(frame)).to eq("keep" => "1")
+
+        Libo11y::HttpClient.new.request(:get, "http://example.test/ok")
+        expect(sent_headers.keys).not_to include("baggage", "x-partial")
+
+        trace_context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator
+        Libo11y::Testing.start_recorder(propagators: [partial_raiser, trace_context]) do |rec|
+          out = {}
+          rec.telemetry.tracer("t").in_span("work") { rec.telemetry.inject(out) }
+          expect(out.keys).to eq(["traceparent"])
+        end
+      ensure
+        OpenTelemetry.propagation = original
+      end
+    end
+
+    it "enforces the 32 KiB limit on direct Detached::Carrier construction" do
+      expect do
+        Libo11y::Detached::Carrier.new(traceparent, "", "k=#{"v" * 33_000}")
+      end.to raise_error(Libo11y::InvalidCarrier, /32768 byte limit/)
+    end
+
     it "does not fail a request, an outbound call or the handle's own inject and extract" do
       trace_context = OpenTelemetry::Trace::Propagation::TraceContext.text_map_propagator
       Libo11y::Testing.start_recorder(propagators: [bad, trace_context]) do |rec|

@@ -749,6 +749,63 @@ RSpec.describe "Telemetry lifecycle" do
       end
       expect([owned_span.shutdowns, owned_log.shutdowns, owned_shutdowns]).to eq([1, 1, 1])
     end
+
+    it "refuses already-owned exporters, late-added processors, and raw SDK readers without shutting them down" do
+      counting_part = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def export(*, **) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+        def on_start(*, **) = nil
+        def on_finish(*) = nil
+        def on_emit(*, **) = nil
+        def force_flush(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+
+        def shutdown(**)
+          @shutdowns += 1
+          OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end
+
+      owned_span = counting_part.new
+      late_log_proc = counting_part.new
+      late_span_proc = counting_part.new
+      fresh_log = counting_part.new
+      raw_provider = OpenTelemetry::SDK::Metrics::MeterProvider.new
+      raw_reader = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      raw_reader_shutdowns = 0
+      raw_reader.define_singleton_method(:shutdown) do |**|
+        raw_reader_shutdowns += 1
+        super()
+      end
+      raw_provider.add_metric_reader(raw_reader)
+      init_with = ->(**extra) { Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false, **extra) }
+
+      first = setup_with(span_exporter: owned_span)
+      first.logger_provider.add_log_record_processor(late_log_proc)
+      first.tracer_provider.add_span_processor(late_span_proc)
+      begin
+        expect do
+          init_with.call(span_exporter: owned_span, log_exporter: fresh_log, log_level: :bogus)
+        end.to raise_error(ArgumentError, /already owned/)
+        expect(owned_span.shutdowns).to eq(0)
+        expect(fresh_log.shutdowns).to eq(1)
+
+        expect { setup_with(log_processors: [late_log_proc], span_processors: [late_span_proc]) }.to raise_error(Libo11y::AlreadySetup)
+        expect([late_log_proc.shutdowns, late_span_proc.shutdowns]).to eq([0, 0])
+
+        expect { init_with.call(log_processors: [late_log_proc]) }.to raise_error(ArgumentError, /already owned/)
+        expect(late_log_proc.shutdowns).to eq(0)
+
+        expect { setup_with(metric_reader: raw_reader) }.to raise_error(Libo11y::AlreadySetup)
+        expect { init_with.call(metric_reader: raw_reader) }.to raise_error(ArgumentError, /more than one MeterProvider/)
+        expect(raw_reader_shutdowns).to eq(0)
+      ensure
+        first.shutdown
+        raw_provider.shutdown
+      end
+      expect([owned_span.shutdowns, late_log_proc.shutdowns, late_span_proc.shutdowns, raw_reader_shutdowns]).to eq([1, 1, 1, 1])
+    end
   end
 
   describe "a failed start" do

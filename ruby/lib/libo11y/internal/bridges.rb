@@ -330,11 +330,28 @@ module Libo11y
         include QuietInspect
 
         CLASSIFIED_KEY = OpenTelemetry::Context.create_key("libo11y-log-classified")
-        ORIGINAL_ATTRS_KEY = OpenTelemetry::Context.create_key("libo11y-log-original-attrs")
+        ORIGINAL_ATTRS_FIBER_KEY = :libo11y_original_log_attrs
+        private_constant :ORIGINAL_ATTRS_FIBER_KEY
 
         # Returns context marked as carrying a record the libo11y logger classified.
         def self.mark_classified(context)
           context.set_value(CLASSIFIED_KEY, true)
+        end
+
+        # @api private
+        def self.with_original_attrs(source)
+          previous = Thread.current[ORIGINAL_ATTRS_FIBER_KEY]
+          Thread.current[ORIGINAL_ATTRS_FIBER_KEY] = source
+          yield
+        ensure
+          Thread.current[ORIGINAL_ATTRS_FIBER_KEY] = previous
+        end
+
+        # @api private
+        def self.take_original_attrs
+          source = Thread.current[ORIGINAL_ATTRS_FIBER_KEY]
+          Thread.current[ORIGINAL_ATTRS_FIBER_KEY] = nil
+          source
         end
 
         def initialize(policy)
@@ -342,6 +359,7 @@ module Libo11y
         end
 
         def on_emit(log_record, context)
+          seen = self.class.take_original_attrs
           take_identity_from(log_record, context)
           fill_required_fields(log_record)
           return if context&.value(CLASSIFIED_KEY)
@@ -349,7 +367,6 @@ module Libo11y
           attrs = log_record.attributes
           return if attrs.nil? || attrs.empty?
 
-          seen = context&.value(ORIGINAL_ATTRS_KEY)
           log_record.attributes = @policy.classify_log_attributes(attrs, seen: seen)
         end
 
@@ -474,6 +491,7 @@ module Libo11y
           @group = nil
           @closed = false
           @group_lock = Mutex.new
+          @owned_processors = []
         end
 
         # Registers a processor of libo11y's own, which classifies for itself.
@@ -502,6 +520,7 @@ module Libo11y
               register(@group)
             end
             @group.add(processor)
+            @owned_processors << processor if Bridges.track_part(processor, self)
           end
           nil
         end
@@ -509,6 +528,8 @@ module Libo11y
         def shutdown(timeout: nil)
           @group_lock.synchronize { @closed = true }
           super
+        ensure
+          Bridges.release_parts(@owned_processors, self)
         end
       end
 
@@ -527,6 +548,7 @@ module Libo11y
           @group = nil
           @closed = false
           @group_lock = Mutex.new
+          @owned_processors = []
         end
 
         # Registers a processor of libo11y's own, outside the group.
@@ -547,6 +569,7 @@ module Libo11y
               register(@group)
             end
             @group.add(processor)
+            @owned_processors << processor if Bridges.track_part(processor, self)
           end
           nil
         end
@@ -554,17 +577,23 @@ module Libo11y
         def shutdown(timeout: nil)
           @group_lock.synchronize { @closed = true }
           super
+        ensure
+          Bridges.release_parts(@owned_processors, self)
         end
 
         # Copies the caller's attributes before the SDK builds a LogRecord:
         # the SDK retains a plain Hash via to_h and trims it in place, which
         # mutates reusable hashes and raises FrozenError on frozen ones.
-        # Carries the caller's original hash identity in context so cycle
-        # detection cuts self-referential top-level hashes.
+        # Carries the original hash identity via a private fiber-local so
+        # cycle detection cuts self-referential top-level hashes without
+        # exposing raw attributes in OpenTelemetry::Context or breaking
+        # callers that pass context: nil.
         def on_emit(attributes: nil, context: OpenTelemetry::Context.current, **)
-          copied = !attributes.nil? && attributes.respond_to?(:to_h) ? attributes.to_h.dup : attributes
-          ctx = attributes.is_a?(Hash) ? context.set_value(PolicyLogRecordProcessor::ORIGINAL_ATTRS_KEY, attributes) : context
-          super(attributes: copied, context: ctx, **)
+          source = !attributes.nil? && attributes.respond_to?(:to_h) ? attributes.to_h : nil
+          copied = source ? source.dup : attributes
+          PolicyLogRecordProcessor.with_original_attrs(source) do
+            super(attributes: copied, context: context, **)
+          end
         end
       end
 
@@ -819,7 +848,9 @@ module Libo11y
       READER_OWNERSHIP_ERROR = "MetricReader cannot be registered with more than one MeterProvider"
       READER_OWNERS = ObjectSpace::WeakMap.new
       READER_OWNERS_MUTEX = Mutex.new
-      private_constant :READER_OWNERS, :READER_OWNERS_MUTEX
+      PART_OWNERS = ObjectSpace::WeakMap.new
+      PART_OWNERS_MUTEX = Mutex.new
+      private_constant :READER_OWNERS, :READER_OWNERS_MUTEX, :PART_OWNERS, :PART_OWNERS_MUTEX
 
       # A metric reader as the SDK's meter provider gets it from libo11y.
       def reader_for_provider(reader, failures)
@@ -832,7 +863,22 @@ module Libo11y
 
       def reader_owned?(reader)
         raw = unwrap_reader(reader)
-        READER_OWNERS_MUTEX.synchronize { !READER_OWNERS[raw].nil? }
+        return true if READER_OWNERS_MUTEX.synchronize { !READER_OWNERS[raw].nil? }
+
+        upstream_reader_owned?(raw)
+      end
+
+      # Checks whether a plain OpenTelemetry::SDK::Metrics::MeterProvider
+      # already owns raw (both MetricReader subclasses and duck-typed readers).
+      def upstream_reader_owned?(raw)
+        mp = OpenTelemetry::SDK::Metrics::MeterProvider
+        if mp.const_defined?(:READER_OWNERS, false)
+          owners = mp.const_get(:READER_OWNERS)
+          mutex = mp.const_defined?(:READER_OWNERS_MUTEX, false) ? mp.const_get(:READER_OWNERS_MUTEX) : nil
+          owned = mutex ? mutex.synchronize { !owners[raw].nil? } : !owners[raw].nil?
+          return true if owned
+        end
+        !raw.instance_variable_get(:@meter_provider).nil?
       end
 
       def claim_reader(reader, owner)
@@ -849,6 +895,51 @@ module Libo11y
         raw = unwrap_reader(reader)
         READER_OWNERS_MUTEX.synchronize do
           READER_OWNERS.delete(raw) if READER_OWNERS[raw].equal?(owner)
+        end
+      end
+
+      def part_owned_by_other?(part, owner, signal: nil)
+        return true if signal == :metrics && reader_owned?(part)
+
+        PART_OWNERS_MUTEX.synchronize do
+          existing = PART_OWNERS[part]
+          !existing.nil? && !existing.equal?(owner)
+        end
+      end
+
+      # Atomically verifies that none of parts_by_signal are owned by another
+      # active handle or provider, and claims them for owner. Raises
+      # ArgumentError without mutating ownership on conflict.
+      def reserve_parts!(parts_by_signal, owner)
+        PART_OWNERS_MUTEX.synchronize do
+          parts_by_signal.each do |signal, list|
+            list.each do |part|
+              raise ArgumentError, READER_OWNERSHIP_ERROR if signal == :metrics && reader_owned?(part)
+
+              existing = PART_OWNERS[part]
+              if !existing.nil? && !existing.equal?(owner)
+                raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle"
+              end
+            end
+          end
+          parts_by_signal.each_value do |list|
+            list.each { |part| PART_OWNERS[part] = owner }
+          end
+        end
+      end
+
+      def track_part(part, owner)
+        PART_OWNERS_MUTEX.synchronize do
+          return false if PART_OWNERS[part]
+
+          PART_OWNERS[part] = owner
+          true
+        end
+      end
+
+      def release_parts(parts, owner)
+        PART_OWNERS_MUTEX.synchronize do
+          parts.each { |part| PART_OWNERS.delete(part) if PART_OWNERS[part].equal?(owner) }
         end
       end
 

@@ -84,7 +84,9 @@ module Libo11y
         # it rides on.
         def inject(carrier, context: OpenTelemetry::Context.current, setter: OpenTelemetry::Context::Propagation.text_map_setter)
           @propagators.each do |propagator|
-            propagator.inject(carrier, context: context, setter: setter)
+            staged = {}
+            propagator.inject(staged, context: context, setter: OpenTelemetry::Context::Propagation.text_map_setter)
+            staged.each { |key, value| setter.set(carrier, key, value) }
           rescue StandardError => e
             OpenTelemetry.handle_error(exception: e, message: "libo11y: #{propagator.class} raised in inject")
           end

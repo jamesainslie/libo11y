@@ -6,6 +6,7 @@ module Libo11y
     def initialize
       @mutex = Mutex.new
       @attrs = {}
+      @origins = ObjectSpace::WeakMap.new
     end
 
     def set(key, value)
@@ -17,6 +18,7 @@ module Libo11y
       return self if hash.nil?
 
       @mutex.synchronize do
+        @origins[hash] = true if hash.is_a?(Hash)
         hash.each { |k, v| @attrs[k.to_s] = v }
       end
       self
@@ -58,9 +60,12 @@ module Libo11y
     end
 
     def emit_event(telemetry, name, extra = nil)
-      merged = attributes
-      extra&.each { |k, v| merged[k.to_s] = v }
-      telemetry.event(name, merged)
+      merged, origins = @mutex.synchronize { [@attrs.dup, @origins.keys] }
+      if extra
+        origins << extra if extra.is_a?(Hash)
+        extra.each { |k, v| merged[k.to_s] = v }
+      end
+      telemetry.emit_event_with_origins(name, merged, origins)
     end
   end
 

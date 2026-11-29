@@ -186,9 +186,12 @@ module Libo11y
 
     # Returns value with every Secret, Masked and Fields object inside it
     # rendered. Hashes and Arrays are walked. Nesting past MAX_DEPTH and a
-    # reference back into the value being walked render as REDACTED.
-    def self.render(value)
-      protect(value, PASSTHROUGH, 0, {}.compare_by_identity)
+    # reference back into the value being walked (or any active ancestor
+    # passed in active) render as REDACTED.
+    def self.render(value, active: nil)
+      seen = {}.compare_by_identity
+      active&.each_key { |obj| seen[obj] = true }
+      protect(value, PASSTHROUGH, 0, seen)
     end
 
     # floor is the strictest protection of the fields that hold value.
