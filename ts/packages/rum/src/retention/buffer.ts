@@ -2,8 +2,9 @@
  * The retention buffer: detail of a session not yet kept,
  * in its own IndexedDB queue so a reload keeps it and every tab of the session shares it. Flushing
  * claims a few entries at a time with a lease and removes each one once it is handed over, so two
- * tabs that both see the session become kept send each batch once. A flush keeps leased only the
- * batches it sends: another session's batches it reads are released before it sends anything.
+ * tabs that both see the session become kept send each batch once. A flush leases only the batches
+ * keep accepts, so another session's batches stay claimable while it sends. A clear or close ends
+ * every flush begun before it.
  * Where IndexedDB is unavailable, openQueue gives a memory queue and a reload loses it. The queue
  * is opened on first use, so a caller that uses it only after consent creates no database before
  * consent.
@@ -11,8 +12,6 @@
 import type { Delivery, OtlpBatch, PersistentQueue } from "@libo11y/web/portable";
 import { diag } from "@opentelemetry/api";
 import type { RetentionBuffer } from "../contracts/retention.ts";
-
-type QueueEntry = Awaited<ReturnType<PersistentQueue["claim"]>>[number];
 
 /** The retention queue's database and bounds. setupRum's rum.retention overrides the bounds. */
 export const RETENTION_QUEUE_DEFAULTS: {
@@ -46,6 +45,8 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
   const lease = CLAIM_BATCH * (opts.sendTimeoutMillis ?? DEFAULT_SEND_TIMEOUT_MILLIS) + LEASE_MARGIN_MILLIS;
   let opening: Promise<PersistentQueue | undefined> | undefined;
   let closed = false;
+  // Bumped by clear and close.
+  let epoch = 0;
   const queue = (): Promise<PersistentQueue | undefined> => {
     opening ??= opts.open().catch((err: unknown) => {
       diag.warn("o11y: rum: the retention buffer could not open", err);
@@ -62,42 +63,29 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
         diag.warn("o11y: rum: a retention buffer write failed", err);
       }
     },
-    async flush(delivery: Delivery, keep?: (batch: OtlpBatch) => boolean) {
-      if (closed) return 0;
+    async flush(delivery: Delivery, keep?: (batch: OtlpBatch) => boolean, allowed?: () => boolean) {
+      // A clear or close ends every flush begun before it: a batch it claimed before a revoke is
+      // never handed over, even under a grant that began since.
+      const e = epoch;
+      const ok = (): boolean => !closed && e === epoch && (allowed === undefined || allowed());
       let sent = 0;
       try {
         const q = await queue();
-        if (q === undefined) return 0;
         for (;;) {
-          // Claims up to CLAIM_BATCH batches keep accepts. Those it refuses, as another session's
-          // that is not kept yet, are released before anything is sent, so that session's own
-          // flush can claim them while this one waits on the network.
-          const matched: QueueEntry[] = [];
-          const refused: string[] = [];
-          try {
-            while (matched.length < CLAIM_BATCH) {
-              const entries = await q.claim(now(), CLAIM_BATCH, lease);
-              if (entries.length === 0) break;
-              for (const e of entries) {
-                if (matched.length < CLAIM_BATCH && (keep === undefined || keep(e))) matched.push(e);
-                else refused.push(e.id);
-              }
-            }
-          } finally {
-            for (const id of refused) {
-              try {
-                await q.reschedule(id, now());
-              } catch (err) {
-                diag.warn("o11y: rum: releasing a retention batch failed", err);
-              }
-            }
-          }
-          if (matched.length === 0) return sent;
-          for (const e of matched) {
+          if (q === undefined || !ok()) return sent;
+          // The queue leases only the batches keep accepts, in one transaction, so another session's
+          // batches stay claimable by that session's own flush while this one waits on the network.
+          const claimed = await q.claim(now(), CLAIM_BATCH, lease, keep);
+          if (claimed.length === 0) return sent;
+          for (const b of claimed) {
+            if (!ok()) return sent;
+            // A queue that ignores match leaves a refused batch leased until its lease runs out, unsent.
+            if (keep !== undefined && !keep(b)) continue;
             // The delivery keeps a retryable failure in its own retry queue, so the entry is done here.
-            await delivery.deliver({ signal: e.signal, body: e.body });
+            await delivery.deliver({ signal: b.signal, body: b.body });
             sent++;
-            await q.remove([e.id]);
+            if (!ok()) return sent;
+            await q.remove([b.id]);
           }
         }
       } catch (err) {
@@ -122,6 +110,7 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
     },
     async clear() {
       if (closed) return;
+      epoch++;
       try {
         // Opens the queue if needed: a previous page of the session may have left entries.
         await (await queue())?.clear();
@@ -135,6 +124,7 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
     },
     close() {
       closed = true;
+      epoch++;
       void opening?.then((q) => q?.close());
     },
   };

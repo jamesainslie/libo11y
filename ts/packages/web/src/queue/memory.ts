@@ -28,7 +28,7 @@ export function createMemoryQueue(opts?: QueueOptions): PersistentQueue {
       entries.set(entry.id, entry);
       return { ...entry };
     },
-    async claim(now: number, limit: number, leaseMillis: number) {
+    async claim(now: number, limit: number, leaseMillis: number, match?: (entry: QueueEntry) => boolean) {
       const out: QueueEntry[] = [];
       for (const e of ordered()) {
         if (isExpired(e, now, bounds)) {
@@ -36,7 +36,7 @@ export function createMemoryQueue(opts?: QueueOptions): PersistentQueue {
           continue;
         }
         if (out.length >= limit) break;
-        if (!isDue(e, now)) continue;
+        if (!isDue(e, now) || (match !== undefined && !match(e))) continue;
         const leased = { ...e, leaseUntil: now + leaseMillis };
         entries.set(e.id, leased);
         out.push({ ...leased });

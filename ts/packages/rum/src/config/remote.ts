@@ -78,9 +78,9 @@ interface Cache {
 }
 
 interface State {
-  etag: string | undefined;
-  doc: RemoteConfigDocument | undefined;
-  prior: RemoteConfigDocument | undefined;
+  etag?: string | undefined;
+  doc?: RemoteConfigDocument | undefined;
+  prior?: RemoteConfigDocument | undefined;
   /** The pinned documents, each version once, pinned longest ago first. */
   pinned: readonly RemoteConfigDocument[];
 }
@@ -100,6 +100,8 @@ const pinning = (
   doc: RemoteConfigDocument,
 ): RemoteConfigDocument[] => [...pinned.filter((d) => d.version !== doc.version), doc].slice(-PINNED_MAX);
 
+const NONE: State = { pinned: [] };
+
 export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigClient {
   let state: State | undefined;
   /** Bumped by clear and stop, so a response that outlives them is not used. */
@@ -107,14 +109,15 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
   /** The request in flight, and the generation it belongs to. */
   let inflight: { readonly gen: number; readonly done: Promise<boolean> } | undefined;
 
-  /** What storage holds now, without touching the state in memory. */
-  const readStorage = (): State => {
-    let cache: Cache = {};
+  /** What storage holds now, without touching the state in memory. Undefined when it holds nothing. */
+  const readStorage = (): State | undefined => {
+    let cache: Cache;
     try {
       const raw = o.storage?.getItem(CONFIG_STORAGE_KEY);
-      if (raw != null) cache = (JSON.parse(raw) as Cache | null) ?? {};
+      if (raw == null) return undefined;
+      cache = (JSON.parse(raw) as Cache | null) ?? {};
     } catch {
-      cache = {};
+      return undefined;
     }
     const doc = parseRemoteConfig(cache.body);
     let pinned: RemoteConfigDocument[] = [];
@@ -130,25 +133,31 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     };
   };
   const load = (): State => {
-    state ??= readStorage();
+    state ??= readStorage() ?? NONE;
     return state;
   };
-  /** Saves s as the state, with the documents other tabs pinned since added before its own. */
-  const save = (s: State): void => {
-    let pinned = readStorage().pinned;
-    for (const d of s.pinned) pinned = pinning(pinned, d);
-    state = { ...s, pinned };
+  /** Stores s as the cache. */
+  const write = (s: State): void => {
     const cache: Cache = {
       ...(s.etag === undefined ? {} : { etag: s.etag }),
       ...(s.doc === undefined ? {} : { body: wire(s.doc) }),
       ...(s.prior === undefined ? {} : { prior: wire(s.prior) }),
-      ...(pinned.length === 0 ? {} : { pinned: pinned.map(wire) }),
+      ...(s.pinned.length === 0 ? {} : { pinned: s.pinned.map(wire) }),
     };
     try {
       o.storage?.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cache));
     } catch {
       // A full or blocked storage keeps the document in memory for this page only.
     }
+  };
+  /**
+   * Saves a fetched s as the state, with the pins storage holds as they are: every tab's, in the
+   * order they were pinned. A tab writes its own pins when it pins, so a refresh never brings back a
+   * pin evicted since or displaces a newer one.
+   */
+  const save = (s: State): void => {
+    state = { ...s, pinned: (readStorage() ?? s).pinned };
+    write(state);
   };
 
   const fetchOnce = async (gen: number): Promise<boolean> => {
@@ -191,7 +200,7 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     const cur = load();
     if (got.status === 404) {
       if (cur.doc === undefined) return false;
-      save({ etag: undefined, doc: undefined, prior: cur.doc, pinned: cur.pinned });
+      save({ prior: cur.doc, pinned: cur.pinned });
       return true;
     }
     if (got.status !== 200) return false;
@@ -223,12 +232,16 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
       // Another tab may have cached the document a session it started runs under. What storage
       // holds is only read: the live document and its ETag change by a fetch alone, which reports
       // the change to onChange.
-      return known(load(), version) ?? known(readStorage(), version);
+      return known(load(), version) ?? known(readStorage() ?? NONE, version);
     },
     pin(doc) {
       const s = load();
       if (s.pinned[s.pinned.length - 1] === doc) return;
-      save({ ...s, pinned: pinning(s.pinned, doc) });
+      const plus = (x: State): State => ({ ...x, pinned: pinning(x.pinned, doc) });
+      state = plus(s);
+      // Adds the pin to what storage holds, never this tab's document or ETag: another tab may have
+      // cached a newer one since.
+      write(plus(readStorage() ?? s));
     },
     refresh,
     start(onChange) {
@@ -255,7 +268,7 @@ export function createRemoteConfig(o: RemoteConfigClientOptions): RemoteConfigCl
     },
     clear() {
       generation++;
-      state = { etag: undefined, doc: undefined, prior: undefined, pinned: [] };
+      state = NONE;
       try {
         o.storage?.removeItem(CONFIG_STORAGE_KEY);
       } catch {

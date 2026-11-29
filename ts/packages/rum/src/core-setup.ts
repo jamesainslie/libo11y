@@ -395,8 +395,17 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     }
     return doc;
   };
+  /**
+   * A session started under a document this context has not got yet runs under the newest one until
+   * its own arrives, when onRemote reapplies. One started without a version keeps the code settings.
+   */
   const forSession = (s: SessionState | undefined): RumSettings =>
-    remote === undefined ? resolved : remote.apply(resolved, sessionDocument(s));
+    remote === undefined
+      ? resolved
+      : remote.apply(
+          resolved,
+          sessionDocument(s) ?? (s?.configVersion === undefined ? undefined : remote.current()),
+        );
   const newest = (): RumSettings =>
     remote === undefined ? resolved : remote.apply(resolved, remote.current());
   const retention = createRetentionBuffer({
@@ -957,10 +966,13 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
   };
 
   const flushRetention = async (): Promise<void> => {
+    // A revoke or shutdown meanwhile (stopAll) ends this flush, even once a new grant records again.
+    const gen = generation;
+    const still = (): boolean => gen === generation && gate.recording();
     reportFlush(t, "rum: retention flush", await t.forceFlush());
     await settled();
-    if (gate.recording()) for (const h of holders()) h.release();
-    if (delivery !== undefined && gate.recording()) await retention.flush(delivery, keep);
+    if (still()) for (const h of holders()) h.release();
+    if (delivery !== undefined && still()) await retention.flush(delivery, keep, still);
   };
   // Session end: when tabs rotate an expired session at the same moment, each ends
   // it and starts a session of its own, then all adopt the same newest one. The tab whose session
@@ -1073,9 +1085,13 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     }
     await storage?.flush?.();
   };
-  /** Asks every collector to remove what it stored. One that fails keeps no other from it. */
+  /**
+   * Asks every collector to remove what it stored. One that fails keeps no other from it. Replay in a
+   * scoped context (a content script) stored nothing, and its storage there is the host page's.
+   */
   const clearCollectors = async (): Promise<void> => {
-    for (const r of await Promise.allSettled(resolved.collectors.map(async (c) => c.clear?.()))) {
+    const cs = resolved.collectors.filter((c) => deps.scope === undefined || c.name !== "replay");
+    for (const r of await Promise.allSettled(cs.map(async (c) => c.clear?.()))) {
       if (r.status === "rejected")
         diag.debug("o11y: rum: a collector failed to remove what it stored", r.reason);
     }

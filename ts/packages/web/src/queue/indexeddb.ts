@@ -283,11 +283,16 @@ class IndexedDbQueue implements PersistentQueue {
     });
   }
 
-  claim(now: number, limit: number, leaseMillis: number): Promise<readonly QueueEntry[]> {
+  claim(
+    now: number,
+    limit: number,
+    leaseMillis: number,
+    match?: (entry: QueueEntry) => boolean,
+  ): Promise<readonly QueueEntry[]> {
     return this.run(
       "claim",
       [],
-      (q) => q.claim(now, limit, leaseMillis),
+      (q) => q.claim(now, limit, leaseMillis, match),
       (db) => {
         if (limit <= 0) return Promise.resolve([]);
         return transact(db, "readwrite", (store, fail) => {
@@ -299,7 +304,7 @@ class IndexedDbQueue implements PersistentQueue {
             const row: unknown = cursor.value;
             if (!isEntry(row) || isExpired(row, now, this.bounds)) {
               cursor.delete();
-            } else if (isDue(row, now)) {
+            } else if (isDue(row, now) && (match === undefined || match(row))) {
               const leased: QueueEntry = { ...row, leaseUntil: now + leaseMillis };
               cursor.update(leased);
               out.push(leased);

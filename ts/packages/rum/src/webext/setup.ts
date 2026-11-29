@@ -221,12 +221,14 @@ export async function setupRumExtensionWith(
   );
   const handle = t as unknown as RumExtensionTelemetry & { shutdown: RumExtensionTelemetry["shutdown"] };
   const rumShutdown = handle.shutdown.bind(handle);
-  handle.shutdown = async (opts) => {
-    shutDown = true;
-    const report = await rumShutdown(opts);
-    cache?.close();
-    return report;
-  };
+  let shutdownPromise: ReturnType<typeof rumShutdown> | undefined;
+  handle.shutdown = (opts) =>
+    (shutdownPromise ??= (async () => {
+      shutDown = true;
+      const report = await rumShutdown(opts);
+      cache?.close();
+      return report;
+    })());
   return handle;
 }
 

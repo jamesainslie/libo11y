@@ -8,10 +8,12 @@ export interface RetentionBuffer {
   /**
    * Sends every stored batch that keep accepts (default every batch) through delivery, and removes
    * each once it is handed over. A batch keep refuses, as one of another session not kept yet, stays
-   * in the buffer and is claimable again once the flush ends. Resolves with the batches handed over.
-   * Never rejects.
+   * in the buffer, claimable by another flush meanwhile. The flush stops before its next step once
+   * allowed (default always true) is false, or a clear or close ran since it began, so no batch it
+   * claimed before a consent revoke is handed over. Resolves with the batches handed over. Never
+   * rejects.
    */
-  flush(delivery: Delivery, keep?: (batch: OtlpBatch) => boolean): Promise<number>;
+  flush(delivery: Delivery, keep?: (batch: OtlpBatch) => boolean, allowed?: () => boolean): Promise<number>;
   /** Removes every stored batch. Never rejects. */
   clear(): Promise<void>;
   /**

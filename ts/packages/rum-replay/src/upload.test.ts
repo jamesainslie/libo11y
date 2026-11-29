@@ -200,6 +200,27 @@ test("a segment whose session may not upload is dropped and nothing is numbered"
   assert.deepEqual(numbered, []);
 });
 
+test("a retry whose session may no longer upload is not sent, and the next segment goes", async () => {
+  const OTHER = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  let allowed = true;
+  const { up, sent, clock } = setup({
+    responses: [new Response(null, { status: 503, headers: { "Retry-After": "2" } })],
+    allowed: (s) => s !== SESSION || allowed,
+  });
+  up.enqueue(SESSION, envelope(1));
+  await settle();
+  assert.equal(sent.length, 1);
+  allowed = false;
+  up.enqueue(OTHER, envelope(2));
+  clock.advance(2000);
+  await settle();
+  assert.deepEqual(
+    sent.map((s) => s.url.searchParams.get("session")),
+    [SESSION, OTHER],
+    "no second POST for the session that left, and the uploader moves on",
+  );
+});
+
 test("past maxQueue the oldest unsent segment is dropped", async () => {
   const { up, sent, clock } = setup({
     responses: [new Response(null, { status: 503, headers: { "Retry-After": "1" } })],
