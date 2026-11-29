@@ -578,6 +578,27 @@ _GO_SUMMARIZE_CASES: list[tuple[str, str, str, Dialect]] = [
     ("CREATE TABLE IF NOT EXISTS widgets (id INTEGER)", "CREATE", "widgets", _PG),
     ("WITH x AS (SELECT ?) SELECT * FROM x", "", "", _PG),
     ("COMMIT", "COMMIT", "", _PG),
+    ("DELETE t FROM t JOIN t AS t2 USING (id)", "DELETE", "t", _PG),
+    ("DELETE FROM t USING t a JOIN t b USING (id) WHERE a.x = ?", "DELETE", "t", _PG),
+    (
+        "MERGE INTO t USING t a JOIN t b USING (id) ON t.id = a.id WHEN MATCHED THEN DELETE",
+        "MERGE",
+        "t",
+        _PG,
+    ),
+    (
+        "MERGE INTO dst USING ((VALUES (?))) AS s(id) ON dst.id = s.id WHEN MATCHED THEN DELETE",
+        "MERGE",
+        "",
+        _PG,
+    ),
+    (
+        "MERGE INTO dst USING (TABLE src) ON dst.id = src.id WHEN MATCHED THEN DELETE",
+        "MERGE",
+        "",
+        _PG,
+    ),
+    ("DELETE FROM dst USING (TABLE src) WHERE dst.id = src.id", "DELETE", "", _PG),
 ]
 
 
