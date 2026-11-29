@@ -134,9 +134,10 @@ telemetry.consent.grant();
 ```
 
 `endpoint` points at the gateway, and `clientToken` is the app's public
-token for it. The RUM packages are not on npm yet. Until their first npm
-publish, they install from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0).
+token for it. `@libo11y/rum`, its adapters, `@libo11y/rum-replay`, and
+`@libo11y/sourcemaps` install directly from npm (and are also attached as
+tarballs to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 The gateway installs with `go install` or as the
 `ghcr.io/jamesainslie/o11yrum-gateway` image, as
 [Installation (Go)](#installation-go) shows. Every RUM group in the
@@ -308,14 +309,11 @@ OpenTelemetry JS 3.x. `@libo11y/server` and `@libo11y/test` run on Bun
 by default they record nothing until the application grants consent.
 `@libo11y/rum`, its adapters `@libo11y/rum-react`,
 `@libo11y/rum-tanstack-router` and `@libo11y/rum-connect`, and
-`@libo11y/sourcemaps` first ship in `ts/v0.3.0`. `@libo11y/rum-replay`
-and `@libo11y/react-native`, the platform for React Native apps on
-Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native` is a
-preview whose API can change in a minor release. These seven packages
-are not on npm yet. Until their first npm publish, they install from the
-tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs.
+`@libo11y/sourcemaps` first ship in `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native`, the platform for React
+Native apps on Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native`
+is a preview whose API can change in a minor release. All thirteen shipped
+packages are published on npm at `0.4.0` (and attached as tarballs to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native`, RUM for React Native apps over
 `@libo11y/react-native`, is in development and has not shipped yet. It
 first ships in the next TypeScript release.
@@ -759,9 +757,8 @@ The TypeScript packages release in lockstep. One `ts/vX.Y.Z` tag publishes
 npm trusted publishing. The first version on npm is 0.1.1, and
 `@libo11y/web` and `@libo11y/webext` join at 0.2.1. The RUM packages and
 `@libo11y/sourcemaps` first ship in `ts/v0.3.0`, and
-`@libo11y/rum-replay` and `@libo11y/react-native` in `ts/v0.4.0`. None of
-them is on npm yet, so they install from the latest release's tarballs
-until their first publish.
+`@libo11y/rum-replay` and `@libo11y/react-native` in `ts/v0.4.0`; all
+seven join npm at `0.4.0`.
 The TypeScript packages implement spec 1.3.0. Each
 TypeScript release is listed in [`ts/CHANGELOG.md`](ts/CHANGELOG.md).
 Trusted publishing cannot create a package on npm, so a release leaves a
@@ -1871,8 +1868,6 @@ Core OpenTelemetry platform for React Native 0.88+ on Hermes (preview, first shi
 npm install @libo11y/react-native
 ```
 
-Until its first npm publish, install from the `ts/v0.4.0` GitHub Release tarball (`libo11y-react-native-0.4.0.tgz`).
-
 ## Expo setup
 
 Import `setupExpo` from `@libo11y/react-native/expo` (requires Expo SDK 58+ peer packages `expo-application`, `expo-device`, `expo-file-system`, `expo-updates`). It wires device file storage (`expoFileStorage`), native `service.version`, `o11y.rum.app.update_id`, and `o11y.rum.device.class` automatically.
@@ -2447,7 +2442,7 @@ sum by (o11yrum_app) (rate(o11yrum_symbolication_frames_total[15m]))
 
 # RUM Framework Adapters (React, TanStack Router, Connect)
 
-All three adapters release in lockstep with `@libo11y/rum` on `ts/v*` (install from the `ts/v0.4.0` GitHub Release tarballs until their first npm publish).
+All three adapters release in lockstep with `@libo11y/rum` on `ts/v*` and are published on npm at `0.4.0`.
 
 ## React (`@libo11y/rum-react`)
 
@@ -2529,7 +2524,7 @@ export async function initRumWithConnect() {
 
 # Browser RUM (`@libo11y/rum`)
 
-Real User Monitoring for web apps built on `@libo11y/web`. First ships in `ts/v0.3.0` (install from the `ts/v0.4.0` GitHub Release tarball until its first npm publish).
+Real User Monitoring for web apps built on `@libo11y/web`. First ships in `ts/v0.3.0` and published on npm at `0.4.0`.
 
 ## Install
 
@@ -2737,7 +2732,7 @@ export function initExpoRumTelemetry() {
 
 # Session Replay (`@libo11y/rum-replay`)
 
-Privacy-first DOM session replay for `@libo11y/rum`. First ships in `ts/v0.4.0` alongside gateway replay storage in `go/o11yrum/v0.2.0` (install from the `ts/v0.4.0` GitHub Release tarball until its first npm publish).
+Privacy-first DOM session replay for `@libo11y/rum`. First ships in `ts/v0.4.0` alongside gateway replay storage in `go/o11yrum/v0.2.0` and published on npm at `0.4.0`.
 
 ## Browser setup
 
@@ -2843,8 +2838,6 @@ Upload JavaScript source maps at build time so `o11yrum-gateway` symbolicates mi
 ```sh
 npm install --save-dev @libo11y/sourcemaps
 ```
-
-Until its first npm publish, install from the `ts/v0.4.0` GitHub Release tarball (`libo11y-sourcemaps-0.4.0.tgz`).
 
 ## CLI upload in CI
 
@@ -3775,9 +3768,7 @@ on Linux and macOS.
   `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect` and
   `@libo11y/sourcemaps` first ship in `ts/v0.3.0`, which implements spec
   1.3.0, and `@libo11y/rum-replay` and `@libo11y/react-native` in
-  `ts/v0.4.0`. They are new to npm, so they install from the tarballs
-  attached to the latest `ts/` GitHub Release until their first npm
-  publish. Every package keeps
+  `ts/v0.4.0`; all seven join npm at `0.4.0`. Every package keeps
   `"private": true` in the source tree, and `release.ts pack` drops it
   from each packed `package.json`, so only packed tarballs publish.
   `make release-check` also runs `scripts/ts-release-check.sh` for
@@ -4975,12 +4966,13 @@ on 2026-11-28, and the next Python release (`python/v0.2.0`) fixes them:
 
 # libo11y RUM
 
-This document defines the architecture, data model, wire contracts, and
-conventions of libo11y RUM. The conventions entered the libo11y specification
-in spec 1.1.0, and later additions are tagged with their specification version
-below. The canonical definitions live in [`spec/registry`](../spec/registry),
-which is authoritative where this document differs. All RUM registry groups
-currently have development stability.
+This document describes the architecture, data model, wire contracts, and
+current implementations of libo11y RUM. The conventions entered the libo11y
+specification in spec 1.1.0, and later additions are tagged with their
+specification version below. [SPEC.md](SPEC.md) defines the normative
+recording and timing requirements, and [`spec/registry`](../spec/registry) is
+authoritative for signal names, attributes, and requirements. All RUM registry
+groups currently have development stability.
 
 ## Scope
 
@@ -4990,21 +4982,28 @@ network requests, errors, vitals, and optional session replay; the RUM gateway
 validates and processes incoming telemetry.
 
 RUM clients emit spans, events, and optional delta-temporality application
-metrics through the standard OpenTelemetry API and send them to the RUM
-gateway over OTLP. The gateway validates incoming batches and forwards traces
-and logs to configured OTLP sinks. When a metrics producer is configured, it
-derives standard RUM metrics from view summaries, re-aggregates accepted
-application metrics, and exports both through its metrics exporter. For
-applications with replay ingest enabled, the optional session replay collector
-uploads allowlist-scrubbed segments to a separate gateway endpoint for object
-storage. Every RUM implementation follows the `o11y.rum.*` conventions in the
-libo11y specification.
+metrics through the standard OpenTelemetry API and send configured signals to
+the RUM gateway over OTLP (for example, configuring `endpoint: "/_o11y"` in
+browser setup). The gateway validates incoming batches and forwards traces
+and logs to configured OTLP sinks. With a metric producer configured, it
+derives standard RUM metrics from validated view summaries after configured
+sinks accept the log batch, and re-aggregates accepted delta application
+metrics into cumulative series; `o11yrum-gateway` exports both through the
+metric reader selected by `OTEL_METRICS_EXPORTER`. For applications with
+replay ingest enabled, the optional session replay collector uploads
+allowlist-scrubbed segments to a separate gateway endpoint for object storage.
+Every RUM implementation follows the `o11y.rum.*` conventions in the libo11y
+specification.
 
 Privacy defaults are described under [Privacy](#privacy). Application code
 selects which collectors to install and configures sampling rates. Client
-implementations use upstream OpenTelemetry instrumentation packages such as
-`opentelemetry-js-contrib` where they meet the specification, and provide
-libo11y-maintained collectors for the remaining signals.
+implementations build on the OpenTelemetry API and SDKs and use upstream
+instrumentation where it meets the specification. The current packages provide
+libo11y-maintained collectors: fetch and XHR instrumentation for browsers and
+extensions, document-load instrumentation for browsers and extension pages
+(rejected in content scripts), network instrumentation and app-start spans for
+React Native, and RUM collectors using `web-vitals` for browser Web Vitals and
+optional `@rrweb/record` for browser session replay.
 
 ## Platform support
 
@@ -5017,7 +5016,7 @@ platforms. The Go RUM module runs the gateway.
 | Core | `go` | `@libo11y/server` | `@libo11y/web` | `@libo11y/webext` | `@libo11y/react-native` (preview) | `Libo11y` Swift package (planned) | `libo11y-android` (planned) |
 | RUM | gateway `go/o11yrum` | not applicable | `@libo11y/rum` | `@libo11y/rum/webext` | `@libo11y/rum-react-native` (in development) | `Libo11yRUM` (planned) | `libo11y-rum-android` (planned) |
 
-Release milestones for the RUM and browser packages:
+Release milestones for the packages in the table above:
 
 - `@libo11y/web` and `@libo11y/webext` first shipped in `ts/v0.2.1`.
 - `go/o11yrum` first shipped in `go/o11yrum/v0.1.0` alongside the
@@ -5028,24 +5027,25 @@ Release milestones for the RUM and browser packages:
   (`@libo11y/rum-tanstack-router`), Connect (`@libo11y/rum-connect`), and the
   source map uploader `@libo11y/sourcemaps`.
 - Session replay (`@libo11y/rum-replay`) is an optional collector for browser
-  RUM installed via `replay()`. It selects sessions using its own sample rate,
-  recording head-sampled sessions and (with `onRetain` enabled)
-  non-head-sampled sessions eligible for later retention with rrweb behind the
-  libo11y scrubber. It uploads segments only for
-  [retained sessions](#session-sampling), masks all text by default, and drops
-  input values and input events. It first shipped in `ts/v0.4.0`, paired with
-  gateway replay storage in `go/o11yrum/v0.2.0` (see
-  [Session replay](#session-replay)).
+  RUM, installed via `replay()`. It records with rrweb behind the libo11y
+  scrubber. Using its own sample rate, it records head-sampled sessions and,
+  with `onRetain` enabled, non-head-sampled sessions eligible for later
+  retention. It uploads segments only for
+  [retained sessions](#session-sampling), masks DOM text by default (processing
+  stylesheet content separately), and drops input values and input events. It
+  first shipped in `ts/v0.4.0`, paired with gateway replay storage in
+  `go/o11yrum/v0.2.0` (see [Session replay](#session-replay)).
 - `@libo11y/react-native` first shipped in `ts/v0.4.0` as a preview.
 - `@libo11y/rum-react-native` is under development in
   `ts/packages/rum-react-native` and targeted for the next TypeScript release.
   It returns the same `Rum` handle interface as `@libo11y/rum`, allowing the
   React and Connect adapters to work without modification.
 
-`@libo11y/rum`, its adapters, `@libo11y/sourcemaps`, `@libo11y/rum-replay`,
-and `@libo11y/react-native` are not yet published to npm. Until their initial
-npm publish, install them from the tarballs attached to the `ts/v0.4.0` GitHub
-Release.
+All shipped browser, extension, replay, source-map, and React Native packages
+(`@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
+`@libo11y/rum-connect`, `@libo11y/sourcemaps`, `@libo11y/rum-replay`, and
+`@libo11y/react-native`) are published on npm at `0.4.0` and also attached as
+tarballs to the `ts/v0.4.0` GitHub Release.
 
 ## Data model
 
@@ -5060,30 +5060,41 @@ flowchart LR
   V --> R[resource load]
   V --> E[error]
   V --> W[vital]
-  A -.->|when active| F
+  A -.->|fallback parent| F
   F -->|traceparent| B[backend trace]
   R -.->|Server-Timing traceparent| B
 ```
 
 A session groups one or more views (a page or route on the web, or a screen on
-mobile). Each view associates actions, network requests, errors, and vitals
-recorded while it is active. An action represents a user interaction and links
-to the network requests and route transitions it triggers. Instrumented fetch
-and XHR requests inject W3C `traceparent` for same-origin requests and allowed
-cross-origin requests so backends that extract it join the request's trace.
-The resource timing collector records non-fetch browser loads such as scripts,
-stylesheets, and images, linking a resource span to the server span when the
-browser exposes a valid `Server-Timing` `traceparent` entry.
+mobile). RUM associates actions, errors, and requests with their view. In the
+browser, Web Vitals reports use the original load view or the
+back/forward-cache restore view according to the report's navigation type,
+including reports that arrive after a soft navigation. An eligible resource
+timing that starts before `loadEventEnd`, or is recorded while `loadEventEnd`
+is still zero, belongs to the tracked load view; later resource timings belong
+to the current view. An action represents a user interaction; fetch and XHR spans
+fall back to an open action span as parent (see [Span shapes](#span-shapes)
+for the exact parent and link rules). With W3C propagation enabled,
+instrumented fetch and XHR requests send `traceparent` to the same origin and
+to permitted cross-origin destinations, allowing backends that extract it to
+join the propagated trace (XHR preserves a caller-supplied `traceparent`). The
+resource timing collector records eligible HTTP(S) resource loads such as
+scripts, stylesheets, and images (excluding `fetch`, `xmlhttprequest`,
+`beacon`, non-HTTP(S) URLs, and ignored URLs), linking a resource span to the
+server span when the browser exposes a valid `Server-Timing` `traceparent`
+entry.
 
-Every RUM span and event carries `session.id`. All RUM spans (including
-resource spans) and view-scoped events (`o11y.rum.error`,
-`o11y.rum.frustration`, `o11y.rum.view.summary`, and `browser.web_vital`) also
-carry `o11y.rum.view.id`; session start and end events omit it. The Grafana
-session explorer in the ops pack ([`ops`](../ops/README.md)) queries Loki and
-Tempo by `session.id` and uses `o11y.rum.view.id` to narrow results to a
-view. Metrics omit both attributes because both identifiers have unbounded
-cardinality. The registry defines span shapes for views, actions, and app
-loads; resource spans do not currently have a registered span shape.
+Registered RUM span shapes, resource spans, and view-scoped events
+(`o11y.rum.error`, `o11y.rum.frustration`, `o11y.rum.view.summary`, and
+`browser.web_vital`) carry both `session.id` and `o11y.rum.view.id`. Session
+start and end events carry `session.id` and omit `o11y.rum.view.id`. The
+browser also attaches `session.id` and `o11y.rum.view.id` to instrumented
+request spans when the corresponding session and view are available. The
+Grafana session explorer in the ops pack ([`ops`](../ops/README.md)) queries
+Loki and Tempo by `session.id` and uses `o11y.rum.view.id` to narrow results
+to a view. Metrics omit both attributes because both identifiers have
+unbounded cardinality. The registry defines span shapes for views, actions,
+and app loads; resource spans do not currently have a registered span shape.
 
 ## Conventions
 
@@ -5107,13 +5118,13 @@ and apply across all RUM platforms.
 | `o11y.rum.view.id` | string | internal | unbounded | random identifier for a single view instance within a session |
 | `o11y.rum.view.kind` | string | public | enum | `initial`, `soft`, `bfcache_restore`, `prerender`, `screen` |
 | `o11y.rum.action.type` | string | public | enum | `click`, `tap`, `long_press`, `swipe`, `scroll`, `submit`, `key_press`, `custom` |
-| `o11y.rum.action.name` | string | internal | bounded | in the browser, the closest `data-o11y` label or an interactive element's `aria-label`, omitted inside `[data-o11y-mask]`; excludes user-entered text |
+| `o11y.rum.action.name` | string | internal | bounded | the element's `data-o11y` label or a privacy-safe accessible name (the browser reads only `data-o11y` or, when absent, `aria-label` on an eligible element, as described below) |
 | `o11y.rum.frustration.type` | string | public | enum | `rage`, `dead`, `error` |
 | `o11y.rum.error.source` | string | public | enum | `uncaught`, `unhandled_rejection`, `console`, `boundary`, `resource`, `csp`, `network`, `crash`, `anr`, `hang`, `custom` |
-| `o11y.rum.error.fingerprint` | string | internal | bounded | stable grouping key computed by the gateway's symbolication stage from exception type, message, and available stack frames |
+| `o11y.rum.error.fingerprint` | string | internal | bounded | stable grouping key computed by the gateway's symbolication stage when an object store is configured (see below) |
 | `o11y.rum.element.selector` | string | internal | unbounded | selector or view identifier of the UI element |
 | `o11y.rum.element.text` | string | pii | unbounded | visible text of the UI element |
-| `o11y.rum.device.class` | string | public | enum | `desktop`, `mobile`, `tablet`, `tv`, `bot`, `unknown` |
+| `o11y.rum.device.class` | string | public | enum | `desktop`, `mobile`, `tablet`, `tv`, `bot`, `unknown` (derived by the gateway from the user agent for browsers when absent, and set to `bot` for bot user agents; native clients can supply it) |
 | `o11y.rum.connection.type` | string | public | enum | `wifi`, `cellular`, `ethernet`, `offline`, `unknown` |
 | `o11y.rum.connection.effective` | string | public | enum | `slow-2g`, `2g`, `3g`, `4g` |
 | `o11y.rum.vital.rating` | string | public | enum | `good`, `needs-improvement`, `poor` |
@@ -5122,6 +5133,21 @@ and apply across all RUM platforms.
 | `o11y.rum.config.version` | string | public | bounded | version identifier of the remote configuration active for the session |
 | `o11y.rum.span.shape` | string | public | enum | `view`, `action`, `app_load` (spec 1.3.0) |
 | `o11y.rum.app.update_id` | string | public | bounded | over-the-air update identifier for a mobile app, such as an Expo Updates ID; absent for the embedded bundle (spec 1.3.0) |
+
+To compute `o11y.rum.action.name`, the browser resolves the action element
+first (the submitted element on `submit`, or the closest interactive ancestor
+or target otherwise). If that resolved element is on or inside
+`[data-o11y-mask]`, the name is omitted. Otherwise, the collector uses the
+nearest `data-o11y` value, or falls back to `aria-label` on an interactive
+resolved element only when `data-o11y` is absent. It collapses and trims
+whitespace, omits blank results, and truncates to 64 UTF-16 code units.
+
+To compute `o11y.rum.error.fingerprint`, the gateway's symbolication stage
+(when an object store is configured) hashes `exception.type` together with the
+normalized script paths and function names of up to five URL-bearing stack
+frames, omitting line and column numbers. When no URL-bearing frames are
+present, it hashes `exception.type` together with up to 256 UTF-8 bytes of the
+digit-folded message.
 
 The view summary group `registry.o11y.rum.summary` in
 [`spec/registry/attributes/rum-summary.yaml`](../spec/registry/attributes/rum-summary.yaml)
@@ -5135,7 +5161,7 @@ zero.
 |---|---|---|
 | `o11y.rum.summary.seq` | int | zero-based index of the summary within its view |
 | `o11y.rum.summary.time_on_view` | double | seconds the view was visible during the interval |
-| `o11y.rum.summary.requests` | int | requests initiated by the view |
+| `o11y.rum.summary.requests` | int | instrumented HTTP client requests started during the view, excluding the document fetch |
 | `o11y.rum.summary.long_animation_frames` | int | long animation frames observed on the view |
 | `o11y.rum.summary.errors.<source>` | int | error count for one `o11y.rum.error.source` value (one attribute per enum member) |
 | `o11y.rum.summary.frustrations.<type>` | int | frustration count for one `o11y.rum.frustration.type` value (one attribute per enum member) |
@@ -5159,14 +5185,14 @@ The detail group `registry.o11y.rum.detail` in
 [`spec/registry/attributes/rum-detail.yaml`](../spec/registry/attributes/rum-detail.yaml)
 defines the additional attributes exported for retained sessions (spec 1.3.0).
 Breadcrumbs are attached to `o11y.rum.error`. Vital attribution attributes are
-attached to the upstream `browser.web_vital` event, which in semconv 1.41.0
-carries only the vital name, value, delta, and ID. Resource and Server-Timing
-attributes are attached to resource spans. All durations are reported in
-seconds.
+attached to the upstream `browser.web_vital` event, whose semconv 1.41.0 body
+carries `name`, `value`, `delta`, and `id`. Resource and Server-Timing
+attributes are attached to resource spans. Numeric vital and Server-Timing
+durations are reported in seconds, while breadcrumb ages use milliseconds.
 
 | Attribute | Type | Sensitivity | Cardinality | Meaning |
 |---|---|---|---|---|
-| `o11y.rum.error.breadcrumbs` | string | internal | unbounded | actions, view changes, and requests preceding an error, oldest first, one per line as `<kind> <label> -<age>ms`; request labels include method, host, and status, excluding paths |
+| `o11y.rum.error.breadcrumbs` | string | internal | unbounded | actions, view changes, and requests preceding an error, oldest first, one per line as `<kind> <label> -<age>ms`; HTTP breadcrumbs include method, host, and status or `failed` (excluding paths), and RPC breadcrumbs use the RPC method |
 | `o11y.rum.vital.attribution.input_delay`, `.processing_duration`, `.presentation_delay` | double | public | unbounded | INP attribution timings |
 | `o11y.rum.vital.attribution.interaction_type` | string | public | enum | INP interaction type: `pointer` or `keyboard` |
 | `o11y.rum.vital.attribution.time_to_first_byte` | double | public | unbounded | LCP and FCP time-to-first-byte attribution |
@@ -5201,39 +5227,59 @@ from `@libo11y/spec`).
 | Shape | Records | Required attributes | Conditionally required |
 |---|---|---|---|
 | `view` | each view | `o11y.rum.span.shape`, `o11y.rum.platform`, `o11y.rum.view.name`, `o11y.rum.view.id`, `o11y.rum.view.kind`, `session.id` | none |
-| `action` | each user action | `o11y.rum.span.shape`, `o11y.rum.action.type`, `o11y.rum.view.id`, `session.id` | `o11y.rum.action.name`, when the element has an eligible `data-o11y` label or `aria-label` outside `[data-o11y-mask]` |
+| `action` | each user action | `o11y.rum.span.shape`, `o11y.rum.action.type`, `o11y.rum.view.id`, `session.id` | `o11y.rum.action.name`, when the element has a `data-o11y` label or a privacy-safe accessible name (in the browser: `data-o11y`, or `aria-label` on an eligible element when `data-o11y` is absent) |
 | `app_load` | document load on the web, app start on mobile | `o11y.rum.span.shape`, `o11y.rum.platform`, `o11y.rum.view.id`, `session.id` | none |
 
-Spec 1.3.0 specifies the start and end boundaries for `view` and `action`
-spans.
+Browser and extension pages implement the spec 1.3.0 timing boundaries for
+`view` and `action` spans as follows (content scripts handle initial views
+differently; see [Extensions](#extensions)):
 
 | Shape | Starts | Ends |
 |---|---|---|
-| `view`, initial | as a child of `app_load` | at the first paint after the routed view renders |
-| `view`, soft navigation | as a root span, at the route change | at the first paint after the new route renders, capped at 10 seconds |
-| `action` | as a root span, at the user interaction | at its last observed activity (see below), capped at 10 seconds |
+| `view`, load (`initial` or `prerender`) | at navigation start, as a child of `app_load` when available | at the first paint (or next task under the fallback) after the routed view renders; spec cap 10 seconds (see below) |
+| `view`, soft navigation | as a root span, at the route change | at the first paint (or next task under the fallback) after the new route renders, capped at 10 seconds |
+| `action` (live DOM action) | as a root span, at the user interaction | at its last observed activity (see below), or at the configured deadline cap (default 10 seconds) |
 
-The browser view collector caps all view spans at 10 seconds, closing them
-earlier if the view ends. Without an explicit render notification (such as a
-router adapter), the initial view ends at the completed navigation's
-`loadEventEnd` or at the first paint after the `load` event. Back/forward
-cache restores (`bfcache_restore`) start as root spans. The initial view span
-starts as a root span if `app_load` is still unavailable 1 second after the
-view span is due to end. A `view` span measures the transition into a view
-rather than total dwell time; dwell time is reported on
-`o11y.rum.view.summary`. Requests initiated while an action is open are
-recorded as children of the action span. The action span links to its view
-span when the view's span context is available, and a view transition caused
-by an action links back to that action span.
+The specification caps view spans at 10 seconds, and the browser view
+collector schedules a 10-second cap timer. An unfinished view span ends early
+when its view closes (for example when a new view starts) or when the
+collector stops. Whenever view completion waits for a paint, a hidden document
+or an environment without `requestAnimationFrame` falls back to the next task
+(`setTimeout(..., 0)`).
 
-An `action` span ends at the timestamp of its last observed activity (its
-start, a child request's start or completion, a DOM mutation, or a view
-start). By default, the browser action collector closes the span once no child
-request is pending and 100 ms have elapsed without activity (configurable via
-`idleMillis`, with a configurable 10-second `capMillis`), excluding the quiet
-window from the span duration. Starting a new action closes any currently open
-action span immediately. Programmatic actions (`rum.addAction`) are recorded
-as zero-duration instant spans.
+A router adapter signals rendering with `rum.viewRendered()` (which takes no
+arguments): during collection, the browser normally ends the span after the
+next paint (or next task under the fallback), and when collection starts after
+a prior render notification, the SDK can use the internally recorded timestamp
+if it falls within the view. With history tracking enabled and no explicit
+render notification, the initial view ends at `loadEventEnd` when navigation
+completed before the view collector started (in the current implementation,
+even if `loadEventEnd` is more than 10 seconds after navigation start), and
+otherwise ends at the first paint after the `load` event; a soft navigation
+ends at the first paint after 100 ms without DOM mutations.
+
+Back/forward cache restores (`bfcache_restore`) start as root spans. If
+`app_load` is unavailable when a load view (`initial` or `prerender`) is due
+to end, the collector waits up to 1 second for its context (closing earlier on
+shutdown) and emits the span as a root if `app_load` is still unavailable. A
+`view` span measures the transition into a view rather than visible dwell
+time; visible time is reported on `o11y.rum.view.summary`. Fetch and XHR spans
+use an existing active span as parent when present, and otherwise fall back to
+the open action span. An action span links to its view span when the view's
+span context is available, and a soft view created by history tracking or
+`rum.startView()` links back to an action span that is still recording when
+navigation starts.
+
+When an action settles on idle, the span ends at the timestamp of its last
+observed activity (its start, a child request's start or completion, a DOM
+mutation, or a view start). By default, the browser action collector settles
+once no child request is pending and 100 ms have elapsed without activity
+(configurable via `idleMillis`), excluding the quiet window from the span
+duration; a separate deadline cap (default 10 seconds, configurable via
+`capMillis`) ends a still-open span at the cap timestamp. Starting a new
+action closes any currently open action span immediately at its last activity.
+Programmatic actions (`rum.addAction`) and buffered bootstrap clicks replayed
+after RUM starts are recorded as zero-duration instant spans.
 
 Clients name these spans `view <o11y.rum.view.name>`,
 `action <o11y.rum.action.type>`, and `app_load`. Span names are intended for
@@ -5256,17 +5302,24 @@ entries with non-empty names and finite durations are recorded as
 ### Session sampling
 
 A session is *retained* when it is head-sampled at start or when an error or
-frustration signal later promotes it. Only retained sessions export detailed
-telemetry: spans, events other than view summaries, and session replay
-segments. While consent is granted, clients emit `o11y.rum.view.summary` for
-every view regardless of whether the session is retained. On close, page hide,
-or client shutdown, each applicable tracked view emits a summary if it has not
-emitted one yet or has unsent counts, newly accrued visible time, or
-previously unreported vitals. Tracked views include open views plus up to ten
-recently closed views (and a load view pinned until its late vitals commit on
-hide), so vitals committed after a view closes are still flushed. Each vital
-appears at most once per view in summaries; retained sessions can also emit
-updated `browser.web_vital` detail events.
+frustration signal later promotes it. Through SDK-managed export, only
+retained sessions export detailed telemetry: spans, events other than view
+summaries, and session replay segments (an application-supplied
+`spanProcessor` runs outside SDK-managed retention routing and is responsible
+for any retention rules it needs). While consent is granted, clients emit
+`o11y.rum.view.summary` for every view regardless of whether the session is
+retained. On view close, page hide, or client shutdown, each applicable
+tracked view emits a summary if it has not emitted one yet or has unsent
+counts, newly accrued visible time, or vitals committed to the summary
+accumulator since its last summary. Page hide commits held vitals before
+flushing summaries; client shutdown stops the vitals collector (discarding any
+uncommitted held vitals) before flushing summaries already accumulated. The
+accumulator keeps open views plus up to ten unpinned recently closed views;
+when the vitals collector holds a report for a still-tracked view, it pins
+that view until the held vital commits on hide (pinning has no effect if the
+view was already pruned), so late reports update summaries while their view
+remains tracked. Each vital appears at most once per view in summaries;
+retained sessions can also emit updated `browser.web_vital` detail events.
 
 All clients evaluate head sampling deterministically from `session.id` so tabs
 sharing a session and implementations across languages reach the same
@@ -5282,38 +5335,48 @@ sampled = fnv1a32(utf8(session.id)) / 2^32 < sessionSampleRate
 head-samples no sessions and `1` head-samples every session.
 
 For sessions that are not head-sampled, detailed spans and events are held in
-a shared IndexedDB retention buffer across the session's tabs (falling back to
-an in-memory queue where IndexedDB is unavailable; default 2 MiB and 15
-minutes, configurable via `retention.maxBytes` and `retention.maxAgeMillis`).
-If an error or frustration signal occurs, the session becomes retained,
-flushes the buffered records, and exports subsequent detail records. If the
-session ends without being retained, its buffered records are discarded.
+a retention buffer (default 2 MiB and 15 minutes, configurable via
+`retention.maxBytes` and `retention.maxAgeMillis`). Browser tabs on the same
+origin share an IndexedDB retention queue (falling back to an in-memory queue
+where IndexedDB is unavailable); extension content scripts use an in-memory
+queue. In React Native, `setupRumExpo` uses persistent file storage by
+default, while `setupRumReactNative` defaults to in-memory storage unless a
+storage adapter is configured. If an error or frustration signal occurs, the
+session becomes retained, flushes eligible buffered records, and exports
+subsequent detail records. During a flush of the shared queue, each claimed
+batch is sent only if every session it contains is eligible and is removed
+from the queue afterward, so a flush can discard batches from competing
+sessions before they expire. If a session ends without being retained, its
+remaining buffered records are discarded.
 
 ### Multi-tab sessions
 
-When multiple tabs detect session expiration concurrently, each tab closes the
-expired session, creates a replacement session, and converges on the most
-recently created session ID during a 500 ms election window. Only the tab
-whose new session wins the election emits `o11y.rum.session.end` for the
-expired session. When an unretained session expires, the client removes
-batches containing that session's ID from the shared retention buffer.
+When tabs or extension contexts exchange competing session records, they
+converge on the session with the latest start time (breaking equal start times
+in favor of the lexicographically smaller ID). When multiple tabs detect
+session expiration concurrently, each tab closes the expired session and
+creates a replacement session. For a retained expired session, the tab waits
+500 ms and emits `o11y.rum.session.end` only if its replacement session is
+still current. When an unretained session expires, the client removes batches
+containing that session's ID from the shared retention buffer.
 
-The same coordination applies when multiple contexts initialize concurrently
-with no stored session, such as a browser extension's side panel and content
-script. A client emits `o11y.rum.session.start` for a retained session only
-after the 500 ms election window completes and confirms that its session
-remains the shared session. If the page becomes hidden before the window
-elapses, it flushes a pending start event provided its session is still
-current. For non-retained sessions, `o11y.rum.session.start` is written to the
-retention buffer immediately; sessions that lose the election are not retained
-and therefore are not exported.
+A locally created head-sampled session uses the same 500 ms delay before
+emitting `o11y.rum.session.start`, confirming its session remains current when
+multiple contexts initialize concurrently with no stored session (such as an
+extension's side panel and content script), with an early check on page hide.
+For a non-head-sampled session, the client buffers `o11y.rum.session.start`
+immediately and can flush it if the session is retained; sessions that lose
+the election without being retained are abandoned. Either detailed telemetry
+or a promoted session's start event can reach the gateway before contexts
+converge on the winning session.
 
 ### Gateway wire contract
 
-RUM clients send OTLP/HTTP requests to `POST /_o11y/v1/traces`,
-`POST /_o11y/v1/logs`, and `POST /_o11y/v1/metrics`, passing request metadata
-in query parameters because `navigator.sendBeacon` cannot attach custom HTTP
-headers:
+The RUM gateway exposes OTLP/HTTP ingest routes at `POST /_o11y/v1/traces`,
+`POST /_o11y/v1/logs`, and `POST /_o11y/v1/metrics` (clients export each
+signal only when its endpoint is configured, such as `endpoint: "/_o11y"` in
+browser setup), and clients pass request metadata in query parameters because
+`navigator.sendBeacon` cannot attach custom HTTP headers:
 
 - `sent_at`: client Unix timestamp in milliseconds at transmission time
   (updated on each retry).
@@ -5323,8 +5386,10 @@ headers:
 
 Application metrics emitted through the OpenTelemetry Meter API must use delta
 temporality; the gateway accepts only delta sums and delta explicit-bucket
-histograms. Accepted application metrics are re-aggregated into the gateway's
-own metrics exporter and dropped when no metrics producer is configured.
+histograms. When a metric producer is configured, the gateway re-aggregates
+accepted points into cumulative series by application and permitted labels
+(dropping exemplars), and `o11yrum-gateway` exports them through its configured
+metric reader; without a metric producer, accepted points are dropped.
 
 Session replay segments are uploaded to
 `POST /_o11y/v1/replay?service=<service.name>&session=<session.id>&segment=<index>&sent_at=<unix-ms>`
@@ -5334,29 +5399,49 @@ a gzipped JSON envelope containing scrubbed rrweb events (starting with rrweb
 metadata followed by a full DOM snapshot), the views active during the
 segment, and the request spans started during the segment. `segment` is the
 segment's zero-based index within the session (`o11y.rum.replay.segment`),
-coordinated across all tabs sharing the session.
+coordinated across tabs via shared `localStorage` and Web Locks (with an
+in-memory per-context fallback if a storage operation fails).
 
 ### Extensions
 
 In a Manifest V3 browser extension, extension pages and content scripts record
 RUM telemetry and forward records to the background service worker, which
-configures export and grants storage access. All contexts share a single
-session via `chrome.storage.session`, and remote configuration is cached in
-`chrome.storage.local`. The platform attribute is set to `webext`.
+configures export and grants content scripts access to `chrome.storage.session`
+via `allowRumSessionInContentScripts`. Extension pages share a single session
+through `chrome.storage.session`, and content scripts join that shared session
+once the service worker opens `chrome.storage.session` to them (otherwise each
+content script keeps its own in-memory session). Remote configuration is cached
+in `chrome.storage.local` and requires an absolute `http` or `https` URL. The
+platform attribute is set to `webext`.
 
-Because a content script executes inside a host page's document, its telemetry
-is isolated to extension-owned state: it records a single view named
-`content-script` by default (configurable via `content.viewName`) whose span
-carries only the host page's `url.domain` (no full URL), actions scoped to the
-extension's UI root, and errors originating from extension scripts. It does
-not record vitals, resources, long animation frames, `app_load`, or session
-replay, since those reflect the host page rather than the extension.
+Because a content script executes inside a host page's document, its scope
+filters recorded events to extension-owned triggers. It starts its initial
+view when RUM begins collection with the fixed view name `content-script`
+(configurable via `content.viewName`) and ignores host-page route changes,
+though a back/forward-cache restore or an explicit `rum.startView()` call can
+create another view. When the view collector is installed, that initial view
+starts as a root span, is immediately marked rendered, and carries only the
+host page's `url.domain` (no full URL). DOM action events are filtered to
+`content.uiRoot` (and omitted when `content.uiRoot` is unset), though the
+action collector's `MutationObserver` watches the document root, so host-page
+DOM mutations can still affect action settlement and frustration detection.
+The error collector filters browser error events (`error`,
+`unhandledrejection`, and `securitypolicyviolation`, including element load
+failures) by extension origin; separately, it records network errors for the
+content script's own instrumented requests that finish without an HTTP status
+(excluding aborts), and optional `console.error` capture runs in the content
+script's console when enabled. A content script does not record vitals,
+resources, long animation frames, `app_load`, or session replay, since those
+reflect the host page rather than the extension.
 
 ### Remote configuration
 
-Clients with remote configuration enabled fetch
+The gateway serves remote configuration at
 `GET /_o11y/v1/config?service=<service.name>` (plus `&client_token=<token>`
-when configured) after consent is granted, without credentials. The gateway
+when configured). Clients with remote configuration enabled derive the config
+URL from the configured export endpoint or use an explicit
+`remoteConfig({ url })` override, fetching it after consent is granted without
+credentials. The gateway
 returns `{"version": "<version>", "config": {...}}` with the version quoted in
 the `ETag` header (16 hexadecimal digits from the built-in file-backed
 provider), `304` when `If-None-Match` matches, and `404` when no configuration
@@ -5365,17 +5450,23 @@ clients interpret supported keys and ignore unknown ones:
 
 | Key | Type | Meaning |
 |---|---|---|
-| `enabled` | boolean | `false` stops RUM collectors and ends the current view immediately (kill switch); removing it or setting it to `true` resumes collection while consent is granted |
+| `enabled` | boolean | `false` stops RUM collectors and ends the current view immediately (underlying platform instrumentation follows its own settings); removing it or setting it to `true` resumes RUM collection while consent is granted |
 | `sessionSampleRate` | number, 0 to 1 | head-sampling rate for new sessions, clamped to the bounds set in application code (default bounds allow no change) |
 | `collectors` | object of booleans | `false` disables a collector installed by the application; `true` cannot add a collector the application did not install |
 | `replay` | object | replay overrides, restricted to stricter settings than code defaults: `enabled: false`, a lower `sampleRate` within code limits, `onRetain: false`, additional `mask` and `block` selectors, and `unmask` intersected with the application's configured list |
 
-Sampling and collector changes take effect on the next session rather than the
-active session, whereas `enabled` takes effect immediately as noted above.
-Each session records its active configuration version in
-`o11y.rum.config.version` on `o11y.rum.session.start` and on view summaries.
-Remote configuration cannot relax masking or privacy restrictions configured
-in code.
+A new session records the newest known configuration version. For a session
+that carries a configuration version, a client looks up that version and falls
+back to the newest available document if the requested version is unavailable;
+when the matching document arrives later, the client reapplies the settings
+and reconciles collectors without restarting collectors that remain enabled. A
+session started without a configuration version keeps the settings supplied by
+application code. A running replay recording keeps the settings it started
+with. Changes to `enabled` take effect immediately as noted above.
+`o11y.rum.session.start` records the configuration version stored on the
+session record when present, while `o11y.rum.view.summary` records the version
+from the applied settings at emission. Remote configuration cannot relax
+masking or privacy restrictions configured in code.
 
 ### Metrics
 
@@ -5383,16 +5474,21 @@ Platform-neutral RUM metrics are defined in
 [`spec/registry/metrics/rum.yaml`](../spec/registry/metrics/rum.yaml), and
 browser metrics are defined in
 [`spec/registry/metrics/rum-browser.yaml`](../spec/registry/metrics/rum-browser.yaml).
-All metric labels have `bounded` or `enum` cardinality. Bold labels below are
-required. Because a single gateway serves multiple applications, the gateway
-attaches `service.name` from the reporting application.
+All metric labels have `bounded` or `enum` cardinality. Bold labels in the
+table below are required on regular series. Because a single gateway serves
+multiple applications, the gateway attaches `service.name` from the reporting
+application. When an application exceeds the gateway's per-metric series cap,
+additional measurements roll into an overflow series carrying only
+`service.name` and `otel.metric.overflow=true` (omitting labels such as
+`o11y.rum.view.name`).
 
-The gateway derives all standard RUM metrics from `o11y.rum.view.summary`
-events; clients do not export these metrics directly. Section 6 of
-[SPEC.md](SPEC.md) defines the attribute-to-metric mapping and the threshold
-table used to compute `o11y.rum.vital.rating`. Generated code exposes a
-constant for each metric name, such as `spec.MetricRUMVitalLCP` in Go and
-`METRIC_RUM_VITAL_LCP` in TypeScript.
+With a metric producer configured, the gateway derives all standard RUM
+metrics from validated `o11y.rum.view.summary` events after configured sinks
+accept the log batch; clients do not export these metrics directly. Section 6
+of [SPEC.md](SPEC.md) defines the attribute-to-metric mapping and the
+threshold table used to compute `o11y.rum.vital.rating`. Generated code
+exposes a constant for each metric name, such as `spec.MetricRUMVitalLCP` in
+Go and `METRIC_RUM_VITAL_LCP` in TypeScript.
 
 | Metric | Instrument | Unit | Labels |
 |---|---|---|---|
@@ -5420,21 +5516,28 @@ browser vitals collector also emits the upstream semantic convention event
 `browser.web_vital` for retained sessions; that event is owned by OpenTelemetry
 semantic conventions and is not duplicated in the libo11y registry.
 
-In semconv 1.41.0, `browser.web_vital` carries `name`, `value`, `delta`, and
-`id` in the log record body. libo11y RUM emits `name` in lowercase (`lcp`,
-`inp`, `cls`, `fcp`, `ttfb`) and expresses `value` and `delta` in seconds for
-timing vitals and as a unitless score for CLS. It attaches `session.id` and
-the load view's `o11y.rum.view.id`, plus `o11y.rum.vital.attribution.*`
-attributes from `registry.o11y.rum.detail` and `o11y.rum.element.selector`
-when available. This event omits vital ratings.
+In semconv 1.41.0, the body of `browser.web_vital` carries `name`, `value`,
+`delta`, and `id`. Semconv lists `cls`, `fid`, `inp`, and `lcp` as well-known
+names and permits custom names; libo11y emits lowercase `cls`, `inp`, and
+`lcp`, reports `fcp` and `ttfb` as custom names, and does not collect `fid`.
+It expresses `value` and `delta` in seconds for timing vitals and as a
+unitless score for CLS. As attributes, it attaches `session.id` and the
+corresponding load or back/forward-cache restore view's `o11y.rum.view.id`,
+plus `o11y.rum.vital.attribution.*` attributes from `registry.o11y.rum.detail`
+and `o11y.rum.element.selector` when available. This event omits vital
+ratings.
 
 | Event | Records | Required attributes | Optional attributes |
 |---|---|---|---|
-| `o11y.rum.error` | an error captured by RUM | `o11y.rum.error.source`, `exception.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.error.fingerprint`, `o11y.rum.error.breadcrumbs`, `o11y.rum.replay.segment` (when the local replay uploader has allocated a segment for the session) |
-| `o11y.rum.frustration` | a frustration signal on a UI element | `o11y.rum.frustration.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.element.selector`, `o11y.rum.replay.segment` (when the local replay uploader has allocated a segment for the session) |
-| `o11y.rum.session.start` | session start | `session.id`, `o11y.rum.platform` | `o11y.rum.config.version` (attached by clients when remote configuration is active; not yet declared in the registry event group) |
+| `o11y.rum.error` | an error captured by RUM | `o11y.rum.error.source`, `exception.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.error.fingerprint` (computed by the gateway when an object store is configured), `o11y.rum.error.breadcrumbs`, `o11y.rum.replay.segment` (attached by the replay collector once the local uploader has allocated a segment for the session; not yet declared in the registry event group) |
+| `o11y.rum.frustration` | a frustration signal on a UI element | `o11y.rum.frustration.type`, `session.id`, `o11y.rum.view.id` | `o11y.rum.element.selector`, `o11y.rum.replay.segment` (attached by the replay collector once the local uploader has allocated a segment for the session; not yet declared in the registry event group) |
+| `o11y.rum.session.start` | session start | `session.id`, `o11y.rum.platform` | `o11y.rum.config.version` (from the session record when present; not yet declared in the registry event group) |
 | `o11y.rum.session.end` | session end | `session.id`, `o11y.rum.session.retained` | none |
-| `o11y.rum.view.summary` | per-view count and visible-time deltas, plus newly reported vitals (spec 1.3.0) | `o11y.rum.platform`, `o11y.rum.view.id`, `o11y.rum.view.name`, `o11y.rum.view.kind`, `session.id`, `o11y.rum.summary.seq`, `o11y.rum.summary.time_on_view` | `o11y.rum.device.class`, `o11y.rum.connection.effective`, `o11y.rum.config.version`, and the count and vital attributes of `registry.o11y.rum.summary` |
+| `o11y.rum.view.summary` | per-view count and visible-time deltas, plus newly reported vitals (spec 1.3.0) | `o11y.rum.platform`, `o11y.rum.view.id`, `o11y.rum.view.name`, `o11y.rum.view.kind`, `session.id`, `o11y.rum.summary.seq`, `o11y.rum.summary.time_on_view` | `o11y.rum.device.class`, `o11y.rum.connection.effective`, `o11y.rum.config.version` (from the applied settings at emission when present), and the count and vital attributes of `registry.o11y.rum.summary` |
+
+In addition to the registry attributes above, the browser error collector
+sends `exception.message` and, when available, `exception.stacktrace` on
+`o11y.rum.error`.
 
 ## Extending the conventions
 
@@ -5456,12 +5559,14 @@ Introducing a new span shape also requires updating the spec checker, as
 
 ## Session replay
 
-Session replay captures DOM state and mutations for retained sessions so a
-replay player can reconstruct page rendering over time. The browser collector
-is provided by `replay()` in `@libo11y/rum-replay`, and `go/o11yrum` handles
-ingestion, secondary scrubbing, object storage, retrieval, and erasure.
-Implementation details live in the collector
-[README](../ts/packages/rum-replay/README.md) and the gateway
+Session replay records DOM snapshots and mutations for head-sampled sessions
+selected by its sample rate so a replay player can reconstruct page rendering
+over time. With `onRetain` enabled, it also records selected non-head-sampled
+sessions and buffers lead-up segments until retention; segments upload only
+after a session is retained. The browser collector is provided by `replay()` in
+`@libo11y/rum-replay`, and `go/o11yrum` handles ingestion, secondary scrubbing,
+object storage, retrieval, and erasure. Implementation details live in the
+collector [README](../ts/packages/rum-replay/README.md) and the gateway
 [README](../go/o11yrum/README.md#session-replay). This section defines the
 wire and privacy contract between them.
 
@@ -5470,26 +5575,31 @@ wire and privacy contract between them.
 The collector captures DOM snapshots and mutations using rrweb pinned at 2.2.2
 and passes every event through the libo11y allowlist scrubber before buffering.
 Any event type, field, or attribute not explicitly permitted by the allowlist
-is dropped. The gateway applies the same scrubbing rules on ingest, and both
-implementations are verified against shared conformance vectors in
-[`conformance/rum-replay`](../conformance/rum-replay).
+is dropped. Both the client and gateway enforce the shared allowlists and URL
+rules (verified against shared conformance vectors in
+[`conformance/rum-replay`](../conformance/rum-replay)); the client evaluates
+configured CSS mask, unmask, and block selectors against the live DOM, while
+the gateway evaluates the stored segment tree, enforces fixed masks and block
+markers, and masks DOM text by default.
 
 | Recorded | Excluded |
 |---|---|
 | DOM structure, mutations, scroll position, viewport size, and pointer movement | Input values (`value`, `checked`, `selected`) and input events |
-| Masked text (every non-ASCII-whitespace character replaced with `*`) | Unmasked text inside form controls, editable content, `[data-o11y-mask]`, or configured mask selectors (text in `input`, `select`, `option`, and mask selectors is always masked; text in `textarea` and editable content is dropped) |
-| Unmasked text matching selectors configured in `privacy.unmask` in application code | Content inside `[data-o11y-block]` or configured block selectors, replaced with an empty placeholder |
-| Allowlisted attributes; text-bearing values are masked by default and follow the element's unmask rules where permitted | All non-allowlisted attributes, including `on*` event handlers and `data-*` attributes other than libo11y's `data-o11y*` markers |
+| Masked DOM text (every non-ASCII-whitespace character replaced with `*`; stylesheet content is processed separately below) | Unmasked text inside form controls, editable content, `[data-o11y-mask]`, or configured mask selectors (text in `input`, `select`, `option`, and mask selectors is always masked; text in `textarea` and editable content is dropped) |
+| Unmasked text matching selectors configured in `privacy.unmask` in application code | Content inside `[data-o11y-block]` or configured block selectors, replaced with an empty placeholder (which can retain `class` and element dimensions) |
+| Allowlisted attributes; the masked attribute set (`title`, `alt`, `placeholder`, `label`, `content`, `summary`, `abbr`, and text-bearing ARIA attributes such as `aria-label` and `aria-description`) is masked by default and follows the element's unmask rules where permitted, while structural and marker attributes (including `data-o11y`) are kept literal | All non-allowlisted attributes, including `on*` event handlers and `data-*` attributes other than `data-o11y`, `data-o11y-mask`, `data-o11y-unmask`, and `data-o11y-block` |
 | HTTP(S) URLs keeping scheme, host, path up to the first `;`, and allowlisted query parameters; relative URLs remain relative; fragment-only references matching `^#[A-Za-z_:][A-Za-z0-9_:-]{0,63}$` are kept | Path parameters after `;`, non-allowlisted query parameters, other URL fragments, userinfo, and non-HTTP(S) schemes |
-| Stylesheets and CSS attributes with recognized URLs rewritten by the URL rules above | Canvas pixel data, fonts, console logs, custom events, and plugin events |
+| Stylesheets and CSS attributes with recognized URLs rewritten by the URL rules above | Canvas pixel data, rrweb font events, console logs, custom events, and plugin events |
 
 Replay can retain allowlisted URL paths, CSS strings, `id`, `class`, `name`,
-and SVG geometry; use `[data-o11y-block]` or `privacy.block` for elements that
-expose personal data through those fields. DOM markup alone cannot unmask
-text, and remote configuration can only make replay privacy rules stricter.
-Recording, buffering, and scheduling uploads occur only while consent is
-`granted`; revoking consent clears local replay buffers and scheduled retries,
-while previously stored objects are removed through the replay erasure API.
+`data-o11y`, and SVG geometry; use `[data-o11y-block]` or `privacy.block` for
+elements that
+expose personal data through children or other attributes, and keep personal
+data out of a blocked element's `class` (which the placeholder can retain).
+DOM markup alone cannot unmask text, and remote configuration can only make
+replay privacy rules stricter. Recording, buffering, and scheduling uploads
+occur only while consent is `granted`; see [Privacy](#privacy) for revocation
+and erasure behavior.
 
 ### Segments and numbering
 
@@ -5499,11 +5609,13 @@ segment and a failed upload affects only that time window. An open segment
 closes after 30 seconds, at 10,000 events, when the serialized length of
 events after the opening snapshot reaches 1,048,576 UTF-16 code units, on a
 new rrweb metadata event, when the page becomes hidden, on session change, or
-when the recorder stops (stopping during teardown discards any segment not
-already handed off for upload). After a segment closes, the recorder waits for
-the next event before requesting a new snapshot. The collector emits the first
-segment even without an incremental event; subsequent segments require at
-least one incremental event.
+when an `onRetain`-buffered session is promoted to retained.
+When the collector stops (for example on shutdown or consent revocation), it
+discards the open segment and any queued uploads and cancels pending retries.
+After a segment closes, the recorder waits for the next event before
+requesting a new snapshot. The collector emits the first segment even without
+an incremental event; subsequent segments require at least one incremental
+event.
 
 Replay requires Web Locks, `CompressionStream`, and `localStorage` access at
 startup; if any is unavailable, replay stays off. `o11y.rum.replay.segment`
@@ -5543,14 +5655,17 @@ non-2xx response (including other 4xx and 5xx statuses) drops the segment.
 
 ### Storage, retention, and the read API
 
-On ingest, the gateway re-runs the allowlist scrubber and masks all text by
-default regardless of client configuration. Setting
+On ingest, the gateway re-runs the allowlist scrubber and masks DOM text by
+default (processing stylesheet content under the URL rules) regardless of
+client configuration. Setting
 `replay.unmasked_text: true` for an application in gateway configuration
 preserves text unmasked by the client; the gateway still masks or drops text
 under form controls, editable content, and `[data-o11y-mask]`, and enforces
 `[data-o11y-block]`, while configured CSS mask selectors remain enforced by the
-client. The gateway adjusts timestamps for clock skew using `sent_at` and
-writes two objects per segment to the configured object store:
+client. When a valid `sent_at` differs from request arrival time by at least
+`edge.clock_skew_threshold` (default 1 second), the gateway shifts timestamps
+for clock skew, then writes two objects per segment to the configured object
+store:
 `replay/<namespace>/<session.id>/<segment>.json.gz` (the envelope) and
 `replay/<namespace>/<session.id>/<segment>.meta.json` (segment metadata),
 where `<segment>` is zero-padded to 6 digits in both keys and `<namespace>` is
@@ -5560,19 +5675,21 @@ existing objects for the same segment index.
 
 Segments expire `replay.retention` (default 30 days) after the gateway stores
 them (`stored_at`). The read API omits expired segments from listings and
-returns `404` when fetching them, while the deletion endpoint can still erase
-expired objects that remain in storage; expired objects are otherwise removed
-by a sweeper or object-store lifecycle policy.
+returns `404` when fetching them. Expired objects can remain in storage until
+the gateway's sweeper (if enabled), an operator-configured object-store
+lifecycle policy, or an explicit erasure request through the deletion endpoint
+removes them.
 
-The read API is internal-only. The gateway serves it on a dedicated listener
-(`replay.read_listen`) authenticated with bearer tokens loaded from
-`replay.read_token_file` (reloaded on `SIGHUP`). It provides endpoints to list
-a session's segments and fetch a segment envelope (for subject access
-requests), and to delete all objects for a session (for erasure requests). A
-server-side player backend calls this API; a standalone UI player is not
-currently shipped, and the end-to-end test suite (`make rum-e2e`) verifies
-round-trip playback using `@rrweb/replay`. In the sequence diagram below, read
-API paths omit the common `/v1/replay/{service}/` prefix.
+The read API uses a dedicated, bearer-authenticated listener intended for
+internal deployment. Configure `replay.read_listen` (which must bind to an
+address that does not overlap the ingest listener) and
+`replay.read_token_file` (reloaded on `SIGHUP`) to enable it. It provides
+endpoints to list a session's segments and fetch a segment envelope (for
+subject access requests),
+and to delete all objects for a session (for erasure requests). A replay player can call this API from its backend; a standalone UI player is
+not currently shipped, and the end-to-end test suite (`make rum-e2e`) verifies
+round-trip playback using `@rrweb/replay`. In the sequence diagram below, read API paths
+omit the common `/v1/replay/{service}/` prefix.
 
 ```mermaid
 sequenceDiagram
@@ -5597,23 +5714,31 @@ sequenceDiagram
 
 ## Privacy
 
-RUM starts its collectors only after consent is `granted` (on its first start,
-the browser resource collector can read performance timings already buffered
-by the browser). Revoking consent stops recording and clears local telemetry
-buffers, local replay segments, and scheduled replay retries; previously
-stored replay objects are removed via the replay erasure API.
+RUM starts its collectors only after consent is `granted`. On their first
+start, the browser resource timing and long animation frame collectors request
+performance entries already buffered by the browser, which can include
+activity from before consent was granted. On first grant, the Web Vitals
+collector can also report measurements from before consent, including FCP from
+buffered paint entries and TTFB from the original navigation. After consent is
+granted, document-load instrumentation can also emit `app_load` and
+`documentFetch` spans whose timestamps predate consent. Revoking consent stops
+collection, clears local telemetry buffers and local replay queues, and cancels
+scheduled replay retries. An operator can erase previously stored replay objects
+through the gateway's authenticated replay deletion endpoint.
 
 `o11y.rum.element.text` is classified as `pii` because visible UI text can
 contain names, addresses, or other personal data; the sensitivity policy
-therefore drops it under the default `drop` PII mode. Built-in RUM collectors
-omit form input values. The action collector reads `data-o11y` and eligible
-`aria-label` attributes, so application code should keep user-entered text out
-of those labels.
+therefore drops it under the default `drop` PII mode. Built-in RUM collectors do not read form input values directly, though
+exception messages and enabled `console.error` capture can still record values
+that application code includes in them. The action collector reads `data-o11y`
+and eligible `aria-label` attributes, so application code should keep
+user-entered text out of those labels.
 
 Session replay preserves eligible form element structure while dropping input
-values and input events, masks all text by default, applies allowlist
-scrubbing on both client and gateway, and prohibits DOM markup or remote
-configuration from weakening privacy rules (see
+values and input events, masks DOM text by default (processing stylesheet
+content separately), applies allowlist scrubbing on both client and gateway,
+and prohibits DOM markup or remote configuration from weakening privacy rules
+(see
 [What is recorded](#what-is-recorded) and
 [Storage, retention, and the read API](#storage-retention-and-the-read-api)).
 
@@ -7458,7 +7583,7 @@ The script path is the URL's path, so one upload serves every origin and
 unknown app and an app without uploads all answer 401, and each failed
 attempt spends the client's rate limit. Authenticated uploads are not
 rate limited. `@libo11y/sourcemaps` and its `libo11y-sourcemaps` command
-upload a build's maps. That package is not on npm yet.
+upload a build's maps.
 
 Each frame is looked up by the resource's `service.version` and
 `o11y.rum.app.update_id` (a record's own update ID wins). A resolved frame
@@ -9179,10 +9304,9 @@ each release.
 `@libo11y/rum-connect` and `@libo11y/sourcemaps` first ship in
 `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native` first ship
 in `ts/v0.4.0`. `@libo11y/react-native` is a preview: its API can change
-in a minor release. These seven packages are not on npm yet. Until their
-first npm publish, they install from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs.
+in a minor release. All thirteen shipped packages are published on npm at
+`0.4.0` (and attached as tarballs to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 `@libo11y/rum-react-native` is in development and has not shipped yet.
 It first ships in the next TypeScript release.
 Every package implements spec 1.3.0.
@@ -9212,9 +9336,9 @@ platform instead:
 ```sh
 npm install @libo11y/web      # pages
 npm install @libo11y/webext   # Manifest V3 service workers, content scripts and extension pages
-npm install @libo11y/rum      # RUM over @libo11y/web (release tarball until it reaches npm)
-npm install @libo11y/rum-react @libo11y/rum-tanstack-router @libo11y/rum-connect   # RUM adapters (release tarballs until they reach npm)
-npm install @libo11y/rum-replay   # session replay for RUM (release tarball until it reaches npm)
+npm install @libo11y/rum      # RUM over @libo11y/web
+npm install @libo11y/rum-react @libo11y/rum-tanstack-router @libo11y/rum-connect   # RUM adapters
+npm install @libo11y/rum-replay   # session replay for RUM
 ```
 
 The [web README](packages/web/README.md) and the
@@ -9796,7 +9920,7 @@ Set `LIBO11Y_MCP_BINARY=/path/to/libo11y-mcp` to override the resolved binary pa
 
 ## Release cadence
 
-`@libo11y/mcp` and its platform packages version independently of the lockstep `@libo11y/*` TypeScript libraries. They release together with `go/o11ymcp` from `go/o11ymcp/vX.Y.Z` tags. Until their first npm publish, install from the tarballs attached to the `go/o11ymcp/v0.1.0` GitHub Release, or install directly with Go:
+`@libo11y/mcp` and its platform packages version independently of the lockstep `@libo11y/*` TypeScript libraries. They release together with `go/o11ymcp` from `go/o11ymcp/vX.Y.Z` tags, with tarballs also attached to each GitHub Release. You can also install directly with Go:
 
 ```sh
 go install github.com/jamesainslie/libo11y/go/o11ymcp/cmd/libo11y-mcp@v0.1.0
@@ -9864,16 +9988,14 @@ imports none of them. Tested on Expo SDK 58 only.
 
 ## Status
 
-A preview. The package first ships in `ts/v0.4.0`, and its API can change
-in a minor release until the RUM package for React Native,
-`@libo11y/rum-react-native`, ships on top of it. It is not on npm yet.
-Until its first npm publish, install it from the tarball attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URL:
+A preview. The package first ships in `ts/v0.4.0`, is published on npm at
+`0.4.0` (and attached as a tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)),
+and its API can change in a minor release until the RUM package for React
+Native, `@libo11y/rum-react-native`, ships on top of it:
 
 ```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-react-native-0.4.0.tgz
+npm install @libo11y/react-native
 ```
 
 ---
@@ -9899,17 +10021,10 @@ and 2.x transports.
 
 ## Status
 
-The package first ships in `ts/v0.3.0`, and it releases with
-`@libo11y/rum` at the same version. Neither is on npm yet. Until their
-first npm publish, install both from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-connect-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
+the same version, and is published on npm at `0.4.0` (also attached as a
+tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 
@@ -10073,7 +10188,7 @@ not that tap's child.
 
 ## Status
 
-In development. The package is not released and not on npm. It first
+In development. The package has no installable release yet and first
 ships in the next TypeScript release, after `ts/v0.4.0`. Errors, taps
 and the Expo Router adapter come in later steps.
 
@@ -10097,17 +10212,10 @@ It needs React 18.3 or 19 as a peer dependency.
 
 ## Status
 
-The package first ships in `ts/v0.3.0`, and it releases with
-`@libo11y/rum` at the same version. Neither is on npm yet. Until their
-first npm publish, install both from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-react-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
+the same version, and is published on npm at `0.4.0` (also attached as a
+tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 
@@ -10194,19 +10302,16 @@ pinned exactly) and passes every event through libo11y's own scrubber
 before anything is buffered. Text is masked by default, and input values
 are never recorded.
 
+```sh
+npm install @libo11y/rum @libo11y/rum-replay
+```
+
 ## Status
 
-The package first ships in `ts/v0.4.0`, and it releases with
-`@libo11y/rum` at the same version. Neither is on npm yet. Until their
-first npm publish, install both from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-replay-0.4.0.tgz
-```
+The package first ships in `ts/v0.4.0`, releases with `@libo11y/rum` at
+the same version, and is published on npm at `0.4.0` (also attached as a
+tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 The RUM gateway stores what it uploads from `go/o11yrum/v0.2.0` on, once
 an app enables replay; see
@@ -10425,17 +10530,10 @@ Its tests run against `@tanstack/router-core` 1.171 and
 
 ## Status
 
-The package first ships in `ts/v0.3.0`, and it releases with
-`@libo11y/rum` at the same version. Neither is on npm yet. Until their
-first npm publish, install both from the tarballs attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URLs:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-tanstack-router-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0`, releases with `@libo11y/rum` at
+the same version, and is published on npm at `0.4.0` (also attached as a
+tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 ## Usage
 
@@ -10518,15 +10616,9 @@ npm install @libo11y/rum
 
 ## Status
 
-The package first ships in `ts/v0.3.0`. It is not on npm yet. Until its
-first npm publish, install it from the tarball attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URL:
-
-```sh
-npm install \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-rum-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
+(also attached as a tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 The package has the core (sessions, consent, sampling, the retention
 buffer and view summaries), the `views()`, `actions()`, `errors()`,
@@ -11374,15 +11466,9 @@ fingerprint. It runs on Bun 1.3.13 and Node 24.
 npm install --save-dev @libo11y/sourcemaps
 ```
 
-The package first ships in `ts/v0.3.0`. It is not on npm yet. Until its
-first npm publish, install it from the tarball attached to the
-[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0),
-whose notes list the exact URL:
-
-```sh
-npm install --save-dev \
-  https://github.com/jamesainslie/libo11y/releases/download/ts/v0.4.0/libo11y-sourcemaps-0.4.0.tgz
-```
+The package first ships in `ts/v0.3.0` and is published on npm at `0.4.0`
+(also attached as a tarball to the
+[`ts/v0.4.0` GitHub Release](https://github.com/jamesainslie/libo11y/releases/tag/ts/v0.4.0)).
 
 The gateway stores each map under the app's `service.name`, the release's
 `service.version`, the over-the-air update ID when there is one, and the

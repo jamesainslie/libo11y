@@ -17,7 +17,7 @@ Set `LIBO11Y_MCP_BINARY=/path/to/libo11y-mcp` to override the resolved binary pa
 
 ## Release cadence
 
-`@libo11y/mcp` and its platform packages version independently of the lockstep `@libo11y/*` TypeScript libraries. They release together with `go/o11ymcp` from `go/o11ymcp/vX.Y.Z` tags. Until their first npm publish, install from the tarballs attached to the `go/o11ymcp/v0.1.0` GitHub Release, or install directly with Go:
+`@libo11y/mcp` and its platform packages version independently of the lockstep `@libo11y/*` TypeScript libraries. They release together with `go/o11ymcp` from `go/o11ymcp/vX.Y.Z` tags, with tarballs also attached to each GitHub Release. You can also install directly with Go:
 
 ```sh
 go install github.com/jamesainslie/libo11y/go/o11ymcp/cmd/libo11y-mcp@v0.1.0
