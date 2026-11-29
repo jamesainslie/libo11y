@@ -19,7 +19,7 @@ from libo11y._internal.http_common import (
     BodySpanGuard,
     ClientExchange,
     InstrumentResolver,
-    Origin,
+    RedirectOrigin,
     origin_of,
     sanitize_url_full,
     should_propagate,
@@ -48,24 +48,26 @@ class _TrackedHooks(dict[str, Any]):
     """
 
     __slots__ = ("_o11y_first_origin",)
-    _o11y_first_origin: Origin
+    _o11y_first_origin: RedirectOrigin
 
-    def __init__(self, hooks: Mapping[str, Any], first_origin: Origin) -> None:
+    def __init__(self, hooks: Mapping[str, Any], first_origin: RedirectOrigin) -> None:
         super().__init__(hooks)
         self._o11y_first_origin = first_origin
 
 
-def _first_redirect_origin(request: requests.PreparedRequest) -> Origin | None:
+def _first_redirect_origin(request: requests.PreparedRequest) -> RedirectOrigin | None:
     hooks: object = request.hooks
     if isinstance(hooks, _TrackedHooks):
         return hooks._o11y_first_origin  # pyright: ignore[reportPrivateUsage]
     return None
 
 
-def _remember_redirect_origin(request: requests.PreparedRequest, first_origin: Origin) -> None:
-    hooks: object = request.hooks
-    if isinstance(hooks, _TrackedHooks):
+def _remember_redirect_origin(
+    request: requests.PreparedRequest, first_origin: RedirectOrigin
+) -> None:
+    if _first_redirect_origin(request) == first_origin:
         return
+    hooks: object = request.hooks
     base: Mapping[str, Any] = cast(Mapping[str, Any], hooks) if isinstance(hooks, Mapping) else {}
     request.hooks = _TrackedHooks(base, first_origin)
 
@@ -533,17 +535,14 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         raw_url = request.url or ""
         parsed = urlsplit(raw_url)
         origin = origin_of(parsed.scheme, parsed.hostname or "", parsed.port)
-        first_origin = _first_redirect_origin(request)
-        redirected = first_origin is not None
-        chain_origin = first_origin if first_origin is not None else origin
-
-        same_origin = not redirected or first_origin == origin
+        redirect = _first_redirect_origin(request) or RedirectOrigin(origin)
+        same_origin = redirect.origin == origin
         allow_prop = same_origin and should_propagate(self._propagate_fn, raw_url)
 
         if self._filter is not None and not self._filter(request):
             outbound = _clone_prepared_request(request)
-            if redirected and not same_origin:
-                strip_headers(instruments.propagator, outbound.headers)
+            if not same_origin:
+                strip_headers(instruments.propagator, outbound.headers, redirect.fields)
             else:
                 strip_egress_cleared(instruments.propagator, outbound.headers)
             response = super().send(
@@ -551,7 +550,7 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             )
             response.request = request
             if response.is_redirect:
-                _remember_redirect_origin(request, chain_origin)
+                _remember_redirect_origin(request, redirect.with_propagator(instruments.propagator))
             return response
 
         exchange = ClientExchange(
@@ -567,8 +566,8 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             outbound = _clone_prepared_request(request)
             if allow_prop:
                 exchange.inject(outbound.headers)
-            elif redirected and not same_origin:
-                exchange.strip(outbound.headers)
+            elif not same_origin:
+                exchange.strip(outbound.headers, redirect.fields)
             else:
                 exchange.strip_egress_cleared(outbound.headers)
             response = super().send(
@@ -581,7 +580,7 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             )
             response.request = request
             if response.is_redirect:
-                _remember_redirect_origin(request, chain_origin)
+                _remember_redirect_origin(request, redirect.with_propagator(instruments.propagator))
             _observe_response(exchange, response)
             return response
 

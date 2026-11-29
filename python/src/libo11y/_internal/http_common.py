@@ -558,9 +558,16 @@ def strip_header_names(names: Iterable[str], headers: MutableMapping[str, str]) 
         headers.pop(name, None)
 
 
-def strip_headers(propagator: TextMapPropagator, headers: MutableMapping[str, str]) -> None:
-    """Remove every header propagator injects or clears, such as traceparent and baggage."""
-    strip_header_names(set(propagator.fields) | egress_cleared_fields(propagator), headers)
+def propagation_header_names(propagator: TextMapPropagator) -> frozenset[str]:
+    """Return the headers the propagator declares or clears on egress."""
+    return frozenset(propagator.fields) | egress_cleared_fields(propagator)
+
+
+def strip_headers(
+    propagator: TextMapPropagator, headers: MutableMapping[str, str], prior_fields: frozenset[str]
+) -> None:
+    """Remove propagation headers declared on either side of a redirect."""
+    strip_header_names(propagation_header_names(propagator) | prior_fields, headers)
 
 
 def strip_egress_cleared(propagator: TextMapPropagator, headers: MutableMapping[str, str]) -> None:
@@ -775,6 +782,16 @@ class ServerExchange:
 
 type Origin = tuple[str, str, int | None]
 
+
+@dataclass(frozen=True, slots=True)
+class RedirectOrigin:
+    origin: Origin
+    fields: frozenset[str] = frozenset()
+
+    def with_propagator(self, propagator: TextMapPropagator) -> RedirectOrigin:
+        return RedirectOrigin(self.origin, self.fields | propagation_header_names(propagator))
+
+
 _DEFAULT_PORTS: Final[Mapping[str, int]] = {"http": 80, "https": 443}
 
 
@@ -878,9 +895,9 @@ class ClientExchange:
                 )
             )
 
-    def strip(self, headers: MutableMapping[str, str]) -> None:
-        """Remove every header the propagator injects or clears, such as traceparent and baggage."""
-        strip_headers(self._instruments.propagator, headers)
+    def strip(self, headers: MutableMapping[str, str], prior_fields: frozenset[str]) -> None:
+        """Remove propagation fields from this and previous instrumented hops."""
+        strip_headers(self._instruments.propagator, headers, prior_fields)
 
     def strip_egress_cleared(self, headers: MutableMapping[str, str]) -> None:
         """Remove headers rejected by the baggage egress filter (if any)."""
