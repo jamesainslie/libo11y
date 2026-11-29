@@ -12,6 +12,7 @@ const net = Io.net;
 const Allocator = std.mem.Allocator;
 const http = @import("http.zig");
 const hpack = @import("hpack.zig");
+const Deadline = Io.Clock.Timestamp;
 
 /// RFC 9113 Section 3.4 client connection preface.
 pub const client_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -525,9 +526,10 @@ pub const Connection = struct {
         io: Io,
         endpoint: *const http.Endpoint,
         tls_config: ?*const http.TlsConfig,
+        limit: ?Deadline,
         failure: *http.Failure,
     ) OpenError!*Connection {
-        const stream = http.connect(io, endpoint) catch |err| {
+        const stream = http.connect(io, endpoint, limit) catch |err| {
             failure.* = classifyConnect(err);
             return if (failure.kind == .canceled) error.Canceled else error.ConnectFailed;
         };

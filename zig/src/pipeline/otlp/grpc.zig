@@ -674,7 +674,7 @@ pub const Transport = struct {
         while (true) {
             const c = t.conn orelse c: {
                 var failure: http.Failure = undefined;
-                const opened = h2.Connection.open(t.gpa, t.io, &t.endpoint, t.tls_config, &failure) catch |err| switch (err) {
+                const opened = h2.Connection.open(t.gpa, t.io, &t.endpoint, t.tls_config, limit, &failure) catch |err| switch (err) {
                     error.Canceled => return .canceled,
                     error.OutOfMemory => return .oom,
                     error.ConnectFailed => {

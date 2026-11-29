@@ -393,11 +393,12 @@ pub const Transport = struct {
     const Attempt = struct {
         t: *Transport,
         payload: []const u8,
+        limit: Deadline,
         done: Io.Event = .unset,
         finished: std.atomic.Value(bool) = .init(false),
 
         fn run(a: *Attempt) Outcome {
-            const outcome = a.t.attemptOnce(a.payload);
+            const outcome = a.t.attemptOnce(a.payload, a.limit);
             a.finished.store(true, .release);
             a.done.set(a.t.io);
             return outcome;
@@ -406,7 +407,7 @@ pub const Transport = struct {
 
     /// Runs one attempt as a concurrent task bounded by `limit`.
     fn runAttempt(t: *Transport, payload: []const u8, limit: Deadline) Outcome {
-        var attempt: Attempt = .{ .t = t, .payload = payload };
+        var attempt: Attempt = .{ .t = t, .payload = payload, .limit = limit };
         if (!t.register(&attempt.done)) return .shutdown;
         defer t.unregister();
         var future = t.io.concurrent(Attempt.run, .{&attempt}) catch |err| switch (err) {
@@ -434,12 +435,12 @@ pub const Transport = struct {
 
     /// One request and response on the current connection, dialing first
     /// when there is none.
-    fn attemptOnce(t: *Transport, payload: []const u8) Outcome {
+    fn attemptOnce(t: *Transport, payload: []const u8, limit: Deadline) Outcome {
         var may_redial = true;
         while (true) {
             const c = t.conn orelse c: {
                 var failure: http.Failure = undefined;
-                const opened = http.Connection.open(t.gpa, t.io, &t.endpoint, t.tls_config, &failure) catch |err| switch (err) {
+                const opened = http.Connection.open(t.gpa, t.io, &t.endpoint, t.tls_config, limit, &failure) catch |err| switch (err) {
                     error.Canceled => return .canceled,
                     error.OutOfMemory => return .oom,
                     error.ConnectFailed => {
