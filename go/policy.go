@@ -270,7 +270,7 @@ func groupNode(v slog.Value, depth int, w *compositeWalk) any {
 	if depth > maxCompositeDepth || !w.spend() {
 		return canonicalTruncated
 	}
-	members := inlineGroups(v.Group())
+	members, truncated := inlineGroups(v.Group(), depth, w)
 	slices.SortStableFunc(members, func(a, b slog.Attr) int { return strings.Compare(a.Key, b.Key) })
 	obj := make(map[string]any, len(members))
 	for _, m := range members {
@@ -287,22 +287,37 @@ func groupNode(v slog.Value, depth int, w *compositeWalk) any {
 			obj[m.Key] = slogNode(m.Value)
 		}
 	}
+	if truncated {
+		obj[""] = canonicalTruncated
+	}
 	return obj
 }
 
 // inlineGroups returns members with every value resolved and the members of
-// each empty-keyed group in place of that group, at any depth.
-func inlineGroups(members []slog.Attr) []slog.Attr {
+// each empty-keyed group in place of that group, bounded by maxCompositeDepth
+// and w's node budget so nested or recursive inline groups cannot overflow the
+// stack.
+func inlineGroups(members []slog.Attr, depth int, w *compositeWalk) ([]slog.Attr, bool) {
 	out := make([]slog.Attr, 0, len(members))
+	truncated := false
 	for _, m := range members {
 		m.Value = m.Value.Resolve()
 		if m.Key == "" && m.Value.Kind() == slog.KindGroup {
-			out = append(out, inlineGroups(m.Value.Group())...)
+			if depth+1 > maxCompositeDepth {
+				truncated = true
+				continue
+			}
+			if !w.spend() {
+				return out, true
+			}
+			nested, nestedTrunc := inlineGroups(m.Value.Group(), depth+1, w)
+			out = append(out, nested...)
+			truncated = truncated || nestedTrunc
 			continue
 		}
 		out = append(out, m)
 	}
-	return out
+	return out, truncated
 }
 
 // canonicalAny renders an arbitrary slog payload in the canonical form.
@@ -503,8 +518,39 @@ func anyNode(x any, depth int, w *compositeWalk) any {
 		}
 		slices.SortFunc(pairs, func(a, b pair) int { return strings.Compare(a.name, b.name) })
 		obj := make(map[string]any, len(pairs))
-		for _, p := range pairs {
-			obj[p.name] = anyNode(p.val, depth+1, w)
+		for i := 0; i < len(pairs); {
+			j := i + 1
+			for j < len(pairs) && pairs[j].name == pairs[i].name {
+				j++
+			}
+			if j == i+1 {
+				obj[pairs[i].name] = anyNode(pairs[i].val, depth+1, w)
+			} else {
+				// Distinct map keys can render to the same string (such as two
+				// NaN keys or int(1) and int64(1)). Give every candidate the
+				// same sub-budget and compare JSON encodings so neither
+				// truncation nor string-vs-composite collisions depend on
+				// randomized map iteration order.
+				count := j - i
+				perCand := max(w.budget/count, 0)
+				basePath := w.onPath[:len(w.onPath):len(w.onPath)]
+				var best any
+				var bestText string
+				spent := 0
+				for k := i; k < j; k++ {
+					sub := compositeWalk{onPath: basePath, budget: perCand}
+					cand := anyNode(pairs[k].val, depth+1, &sub)
+					spent += perCand - max(sub.budget, 0)
+					raw, _ := json.Marshal(cand)
+					text := string(raw)
+					if k == i || text < bestText {
+						best, bestText = cand, text
+					}
+				}
+				w.budget -= spent
+				obj[pairs[i].name] = best
+			}
+			i = j
 		}
 		return obj
 	}

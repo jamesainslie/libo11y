@@ -2,6 +2,7 @@ package o11y_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -167,4 +168,32 @@ func TestMetricPolicyKeepsDefaultStreamIdentity(t *testing.T) {
 		}
 	}
 	t.Fatal("metric plain not collected under its instrument name")
+}
+
+// A stateful custom view that returns false on its first call and true on its
+// second call must not cause both the custom view and the catch-all view to
+// miss, which would let the SDK install its unprotected implicit default stream.
+func TestMetricPolicyStatefulViewCannotBypassDefaultFilter(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	flakyView := func(inst sdkmetric.Instrument) (sdkmetric.Stream, bool) {
+		if inst.Name != "c" {
+			return sdkmetric.Stream{}, false
+		}
+		if calls.Add(1) == 1 {
+			return sdkmetric.Stream{}, false
+		}
+		return sdkmetric.Stream{Name: "c.stateful"}, true
+	}
+	sdk, _, reader, _ := newHermetic(t, o11y.WithViews(flakyView), o11y.WithSensitivityForTest(secretTable))
+	recordClassified(t, sdk)
+	sums := collectSums(t, reader)
+	points := sums["c"]
+	if len(points) != 1 || len(sums["c.stateful"]) != 0 {
+		t.Fatalf("streams = %v, want only the protected default stream c", sums)
+	}
+	assertPointClean(t, points[0], true)
+	if calls.Load() != 1 {
+		t.Errorf("view called %d times for one instrument, want 1", calls.Load())
+	}
 }

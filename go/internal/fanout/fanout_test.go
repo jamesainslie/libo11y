@@ -519,3 +519,58 @@ func TestWithGroupCannotForgeCorrelationKeys(t *testing.T) {
 		t.Errorf("nested outer.trace_id = %v, want x=nested-ok", outer)
 	}
 }
+
+// A replacer that returns a slog.Group (named, empty, or inline) must still
+// obey group depth bounds, empty-group elision, and top-level correlation key
+// reservation without re-entering Replace.
+func TestReplacerReturnedGroupHonorsBoundsAndReservedKeys(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	replaceCalls := 0
+	handler := fanout.New(fanout.Config{
+		Legs: []slog.Handler{fanout.Correlate(slog.NewJSONHandler(&buf, nil))},
+		Replace: func(_ []string, a slog.Attr) slog.Attr {
+			replaceCalls++
+			switch a.Key {
+			case "deep":
+				g := slog.Group("g", slog.String("leaf", "too-deep"))
+				for range fanout.MaxGroupDepth + 2 {
+					g = slog.Group("g", g)
+				}
+				return g
+			case "empty":
+				return slog.Group("elided")
+			case "forge":
+				return slog.Group("",
+					slog.String(fanout.TraceIDKey, "forged-trace"),
+					slog.String(fanout.SpanIDKey, "forged-span"),
+					slog.String("kept", "yes"))
+			default:
+				return a
+			}
+		},
+	})
+	sc := spanContext(t)
+	ctx := trace.ContextWithSpanContext(context.Background(), sc)
+	slog.New(handler).InfoContext(ctx, "m", "deep", 1, "empty", 1, "forge", 1)
+
+	out := buf.String()
+	for _, forbidden := range []string{"too-deep", "elided", "forged-trace", "forged-span"} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("record unexpectedly contains %q: %s", forbidden, out)
+		}
+	}
+	records := parseJSONLines(t, &buf)
+	if len(records) != 1 {
+		t.Fatalf("got %d records, want 1", len(records))
+	}
+	if records[0]["kept"] != "yes" {
+		t.Errorf("inline group survivor lost: %v", records[0])
+	}
+	if records[0][fanout.TraceIDKey] != sc.TraceID().String() || records[0][fanout.SpanIDKey] != sc.SpanID().String() {
+		t.Errorf("correlation = %v/%v, want span's", records[0][fanout.TraceIDKey], records[0][fanout.SpanIDKey])
+	}
+	if replaceCalls != 3 {
+		t.Errorf("Replace called %d times, want 3 (no re-entry on returned group members)", replaceCalls)
+	}
+}
