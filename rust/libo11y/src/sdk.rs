@@ -25,7 +25,7 @@ use crate::export::failures::ExportFailures;
 use crate::layer::{Parts, PartsCell, layers};
 use crate::lifecycle::{
     Busy, DEFAULT_SHUTDOWN_TIMEOUT, FlushError, Op, ShutdownCell, ShutdownError, SignalFailure,
-    Step, run_steps, run_steps_after_open,
+    Step, StepOutcome, run_steps, run_steps_after_open,
 };
 use crate::log_layer::LogPipeline;
 use crate::metrics::process::ProcessMetrics;
@@ -301,9 +301,11 @@ impl Sdk {
                 signal: Signal::Logs,
                 busy: Some(Arc::clone(&busy[0])),
                 failures: Some(failures),
-                run: Box::new(move |timeout| match op {
-                    Op::Shutdown => provider.shutdown_with_timeout(timeout),
-                    Op::Flush => provider.force_flush(),
+                run: Box::new(move |timeout| {
+                    StepOutcome::from(match op {
+                        Op::Shutdown => provider.shutdown_with_timeout(timeout),
+                        Op::Flush => provider.force_flush(),
+                    })
                 }),
             });
         }
@@ -313,9 +315,11 @@ impl Sdk {
             signal: Signal::Metrics,
             busy: Some(Arc::clone(&busy[1])),
             failures: Some(failures),
-            run: Box::new(move |timeout| match op {
-                Op::Shutdown => meters.shutdown_with_timeout(timeout),
-                Op::Flush => meters.force_flush(),
+            run: Box::new(move |timeout| {
+                StepOutcome::from(match op {
+                    Op::Shutdown => meters.shutdown_with_timeout(timeout),
+                    Op::Flush => meters.force_flush(),
+                })
             }),
         });
         let tracers = self.0.tracer_provider.clone();
