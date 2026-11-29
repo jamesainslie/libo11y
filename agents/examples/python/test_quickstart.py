@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 import pytest
 
@@ -10,15 +11,7 @@ from libo11y.testing import OTLPHTTPReceiver, start_recorder
 
 
 def test_python_init_and_signals(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in (
-        "OTEL_SDK_DISABLED",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
-        "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
-        "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
-    ):
+    for key in [k for k in os.environ if k.startswith("OTEL_")]:
         monkeypatch.delenv(key, raising=False)
 
     with OTLPHTTPReceiver() as receiver:

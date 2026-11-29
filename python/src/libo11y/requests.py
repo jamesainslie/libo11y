@@ -21,10 +21,10 @@ from libo11y._internal.http_common import (
     InstrumentResolver,
     Origin,
     origin_of,
+    required_http_port,
+    restore_injected_headers,
     sanitize_url_full,
     should_propagate,
-    strip_header_names,
-    strip_headers,
 )
 
 if TYPE_CHECKING:
@@ -42,49 +42,61 @@ _HTTP_VERSIONS: Final[Mapping[int, str]] = {9: "0.9", 10: "1.0", 11: "1.1", 20: 
 
 
 class _PendingRedirects:
-    """Remembers the first hop's origin and injected headers across redirect hops.
+    """Remembers the first hop's origin across redirect hops.
 
     Shared across all instrumented :class:`HTTPAdapter` instances so redirects
     that switch adapters (for example ``http://`` to ``https://``) keep their
-    provenance and strip the headers written by the previous hop.
+    first-hop origin provenance.
 
     ``requests.Session.resolve_redirects`` creates each follow-up hop with
     ``req.copy()``, which preserves the exact ``req.hooks`` dict object across
-    every hop in the chain even after all trace headers are stripped. Keeping a
-    bounded strong reference to ``hooks`` prevents ``id(hooks)`` reuse while an
-    entry is live.
+    every hop in the chain. Keeping a bounded strong reference to ``hooks``
+    prevents ``id(hooks)`` reuse while an entry is live.
     """
 
     __slots__ = ("_entries", "_lock")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._entries: OrderedDict[int, tuple[object, Origin, frozenset[str]]] = OrderedDict()
+        self._entries: OrderedDict[int, tuple[object, Origin]] = OrderedDict()
 
-    def remember(
-        self, hooks: object, first_origin: Origin, injected_fields: frozenset[str]
-    ) -> None:
+    def remember(self, hooks: object, first_origin: Origin) -> None:
         if hooks is None:
             return
         key = id(hooks)
         with self._lock:
-            self._entries[key] = (hooks, first_origin, injected_fields)
+            self._entries[key] = (hooks, first_origin)
             self._entries.move_to_end(key)
             while len(self._entries) > _MAX_PENDING_REDIRECTS:
                 self._entries.popitem(last=False)
 
-    def take(self, hooks: object) -> tuple[Origin, frozenset[str]] | None:
+    def get(self, hooks: object) -> Origin | None:
+        """Peek at provenance without consuming it so copied or retried hops still know origin."""
         if hooks is None:
             return None
         key = id(hooks)
         with self._lock:
-            entry = self._entries.pop(key, None)
+            entry = self._entries.get(key)
             if entry is not None and entry[0] is hooks:
-                return entry[1], entry[2]
+                self._entries.move_to_end(key)
+                return entry[1]
             return None
 
 
 _PENDING_REDIRECTS: Final[_PendingRedirects] = _PendingRedirects()
+
+
+def _has_buffered_decoded_data(raw: Any) -> bool:
+    """Report whether urllib3 still holds undecoded tail or buffered decoded bytes."""
+    decoded_buf = getattr(raw, "_decoded_buffer", None)
+    if decoded_buf is not None:
+        try:
+            if len(decoded_buf) > 0:
+                return True
+        except TypeError:
+            pass
+    decoder = getattr(raw, "_decoder", None)
+    return bool(getattr(decoder, "has_unconsumed_tail", False))
 
 
 def _extract_read_amt(args: tuple[Any, ...], kwargs: dict[str, Any]) -> int | None:
@@ -100,14 +112,40 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
     Preserves the real urllib3.HTTPResponse object on response.raw so
     isinstance(), decode_content assignment, iteration, and context management
     behave identically to an uninstrumented requests.Session.
+
+    Tracks active outer read depth so urllib3's internal release_conn() before
+    body decoding finishes does not end the span before DecodeError or buffered
+    decoded reads complete.
     """
+    active_reads = 0
+    released_during_read = False
+
+    def _finish_read(succeeded: bool) -> None:
+        nonlocal active_reads, released_during_read
+        active_reads -= 1
+        if (
+            succeeded
+            and active_reads == 0
+            and released_during_read
+            and not _has_buffered_decoded_data(raw)
+        ):
+            released_during_read = False
+            exchange.end_span()
+
     orig_read = getattr(raw, "read", None)
     if callable(orig_read):
 
         def _read(*args: Any, **kwargs: Any) -> Any:
+            nonlocal active_reads
             amt = _extract_read_amt(args, kwargs)
-            with BodySpanGuard(exchange):
-                chunk = orig_read(*args, **kwargs)
+            active_reads += 1
+            succeeded = False
+            try:
+                with BodySpanGuard(exchange):
+                    chunk = orig_read(*args, **kwargs)
+                succeeded = True
+            finally:
+                _finish_read(succeeded)
             if amt is None or amt < 0 or (amt > 0 and not chunk):
                 exchange.end_span()
             return chunk
@@ -118,9 +156,16 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
     if callable(orig_read1):
 
         def _read1(*args: Any, **kwargs: Any) -> Any:
+            nonlocal active_reads
             amt = _extract_read_amt(args, kwargs)
-            with BodySpanGuard(exchange):
-                chunk = orig_read1(*args, **kwargs)
+            active_reads += 1
+            succeeded = False
+            try:
+                with BodySpanGuard(exchange):
+                    chunk = orig_read1(*args, **kwargs)
+                succeeded = True
+            finally:
+                _finish_read(succeeded)
             if amt != 0 and not chunk:
                 exchange.end_span()
             return chunk
@@ -131,9 +176,16 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
     if callable(orig_readline):
 
         def _readline(*args: Any, **kwargs: Any) -> Any:
+            nonlocal active_reads
             size = args[0] if args and isinstance(args[0], int) else kwargs.get("size", -1)
-            with BodySpanGuard(exchange):
-                line = orig_readline(*args, **kwargs)
+            active_reads += 1
+            succeeded = False
+            try:
+                with BodySpanGuard(exchange):
+                    line = orig_readline(*args, **kwargs)
+                succeeded = True
+            finally:
+                _finish_read(succeeded)
             if size != 0 and not line:
                 exchange.end_span()
             return line
@@ -144,10 +196,17 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
     if callable(orig_readlines):
 
         def _readlines(*args: Any, **kwargs: Any) -> Any:
+            nonlocal active_reads
             hint = args[0] if args and isinstance(args[0], int) else kwargs.get("hint", -1)
-            with BodySpanGuard(exchange):
-                lines = orig_readlines(*args, **kwargs)
-            if hint is None or (isinstance(hint, int) and hint <= 0):
+            active_reads += 1
+            succeeded = False
+            try:
+                with BodySpanGuard(exchange):
+                    lines = orig_readlines(*args, **kwargs)
+                succeeded = True
+            finally:
+                _finish_read(succeeded)
+            if hint is None or (isinstance(hint, int) and hint <= 0) or not lines:
                 exchange.end_span()
             return lines
 
@@ -157,9 +216,16 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
     if callable(orig_readinto):
 
         def _readinto(buf: Any) -> Any:
+            nonlocal active_reads
             buf_len = len(buf)
-            with BodySpanGuard(exchange):
-                n = orig_readinto(buf)
+            active_reads += 1
+            succeeded = False
+            try:
+                with BodySpanGuard(exchange):
+                    n = orig_readinto(buf)
+                succeeded = True
+            finally:
+                _finish_read(succeeded)
             if buf_len > 0 and n == 0:
                 exchange.end_span()
             return n
@@ -171,24 +237,72 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
         stream_fn = cast(Callable[..., Iterator[bytes]], orig_stream)
 
         def _stream(amt: int | None = 65536, decode_content: bool | None = None) -> Iterator[bytes]:
+            nonlocal active_reads
             if amt == 0:
                 return
             try:
                 with BodySpanGuard(exchange):
-                    yield from stream_fn(amt, decode_content=decode_content)
+                    it = iter(stream_fn(amt, decode_content=decode_content))
+                while True:
+                    active_reads += 1
+                    succeeded = False
+                    try:
+                        with BodySpanGuard(exchange):
+                            try:
+                                chunk = next(it)
+                            except StopIteration:
+                                succeeded = True
+                                break
+                        succeeded = True
+                    finally:
+                        _finish_read(succeeded)
+                    yield chunk
             finally:
                 exchange.end_span()
 
         raw.stream = _stream
 
+    orig_read_chunked = getattr(raw, "read_chunked", None)
+    if callable(orig_read_chunked):
+        read_chunked_fn = cast(Callable[..., Iterator[bytes]], orig_read_chunked)
+
+        def _read_chunked(*args: Any, **kwargs: Any) -> Iterator[bytes]:
+            nonlocal active_reads
+            try:
+                with BodySpanGuard(exchange):
+                    it = iter(read_chunked_fn(*args, **kwargs))
+                while True:
+                    active_reads += 1
+                    succeeded = False
+                    try:
+                        with BodySpanGuard(exchange):
+                            try:
+                                chunk = next(it)
+                            except StopIteration:
+                                succeeded = True
+                                break
+                        succeeded = True
+                    finally:
+                        _finish_read(succeeded)
+                    yield chunk
+            finally:
+                if active_reads == 0:
+                    exchange.end_span()
+
+        raw.read_chunked = _read_chunked
+
     orig_close = getattr(raw, "close", None)
     if callable(orig_close):
 
         def _close() -> None:
+            nonlocal released_during_read
             try:
                 orig_close()
             finally:
-                exchange.end_span()
+                if active_reads == 0:
+                    exchange.end_span()
+                else:
+                    released_during_read = True
 
         raw.close = _close
 
@@ -196,10 +310,14 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
     if callable(orig_release):
 
         def _release_conn() -> None:
+            nonlocal released_during_read
             try:
                 orig_release()
             finally:
-                exchange.end_span()
+                if active_reads == 0:
+                    exchange.end_span()
+                else:
+                    released_during_read = True
 
         raw.release_conn = _release_conn
 
@@ -243,7 +361,7 @@ class _ObservedRawProxy:
         hint = args[0] if args and isinstance(args[0], int) else kwargs.get("hint", -1)
         with BodySpanGuard(self._exchange):
             lines = self._inner.readlines(*args, **kwargs)
-        if hint is None or (isinstance(hint, int) and hint <= 0):
+        if hint is None or (isinstance(hint, int) and hint <= 0) or not lines:
             self._exchange.end_span()
         return lines
 
@@ -263,6 +381,13 @@ class _ObservedRawProxy:
         try:
             with BodySpanGuard(self._exchange):
                 yield from self._inner.stream(amt, decode_content=decode_content)
+        finally:
+            self._exchange.end_span()
+
+    def read_chunked(self, *args: Any, **kwargs: Any) -> Iterator[bytes]:
+        try:
+            with BodySpanGuard(self._exchange):
+                yield from self._inner.read_chunked(*args, **kwargs)
         finally:
             self._exchange.end_span()
 
@@ -396,25 +521,19 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
         raw_url = request.url or ""
         parsed = urlsplit(raw_url)
         origin = origin_of(parsed.scheme, parsed.hostname or "", parsed.port)
-        pending = _PENDING_REDIRECTS.take(request.hooks)
-        first_origin = pending[0] if pending is not None else None
-        previous_fields: frozenset[str] = pending[1] if pending is not None else frozenset()
+        first_origin = _PENDING_REDIRECTS.get(request.hooks)
         redirected = first_origin is not None
         chain_origin = first_origin if first_origin is not None else origin
 
         same_origin = not redirected or first_origin == origin
         allow_prop = same_origin and should_propagate(self._propagate_fn, raw_url)
-        if redirected and not allow_prop:
-            strip_header_names(previous_fields, request.headers)
-            strip_headers(instruments.propagator, request.headers)
-            previous_fields = frozenset()
 
         if self._filter is not None and not self._filter(request):
             response = super().send(
                 request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies
             )
             if response.is_redirect:
-                _PENDING_REDIRECTS.remember(request.hooks, chain_origin, previous_fields)
+                _PENDING_REDIRECTS.remember(request.hooks, chain_origin)
             return response
 
         exchange = ClientExchange(
@@ -422,13 +541,12 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
             method_raw=request.method or "",
             url_full=sanitize_url_full(raw_url),
             host=parsed.hostname or "",
-            port=parsed.port,
+            port=required_http_port(parsed.scheme, parsed.port),
             peer_service=self._peer_service,
+            scheme=parsed.scheme,
         )
-        injected_fields = previous_fields
         with exchange.observe():
-            if allow_prop:
-                injected_fields = previous_fields | exchange.inject(request.headers)
+            prior = exchange.inject(request.headers) if allow_prop else {}
 
             response = super().send(
                 request,
@@ -439,7 +557,9 @@ class HTTPAdapter(requests.adapters.HTTPAdapter):
                 proxies=proxies,
             )
             if response.is_redirect:
-                _PENDING_REDIRECTS.remember(request.hooks, chain_origin, injected_fields)
+                if prior:
+                    restore_injected_headers(prior, request.headers)
+                _PENDING_REDIRECTS.remember(request.hooks, chain_origin)
             _observe_response(exchange, response)
             return response
 

@@ -15,6 +15,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import (
     Event,
     ReadableSpan,
+    Span,
     SpanLimits,
     SpanProcessor,
     SynchronousMultiSpanProcessor,
@@ -176,24 +177,60 @@ class _PolicySpanProcessors(SynchronousMultiSpanProcessor):
     Every SpanProcessor registered on the provider, whether injected through
     Options, built from the environment, or added later via
     TracerProvider.add_span_processor(), receives the policy-enforced span view
-    while violations are counted once per span.
+    while violations are counted once per span. Once shutdown() begins, further
+    callbacks and repeated shutdown() calls are no-ops, matching Go PR #297.
     """
 
     def __init__(self, policy: SensitivityPolicy) -> None:
         super().__init__()
         self._policy = policy
+        self._closed = False
+
+    def add_span_processor(self, span_processor: SpanProcessor) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._span_processors += (span_processor,)
+
+    def on_start(
+        self,
+        span: Span,
+        parent_context: Context | None = None,
+    ) -> None:
+        if self._closed:
+            return
+        super().on_start(span, parent_context=parent_context)
+
+    def _on_ending(self, span: Span) -> None:
+        # Suppress the private live-span _on_ending hook so processors cannot
+        # observe unclassified attributes set after on_start.
+        del span
 
     def on_end(self, span: ReadableSpan) -> None:
+        if self._closed:
+            return
         processors = self._span_processors
         if not processors:
             return
         redacted, _ = _redact_span(span, self._policy)
         for processor in processors:
+            if self._closed:
+                return
             processor.on_end(redacted)
 
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        if self._closed:
+            return True
+        return super().force_flush(timeout_millis)
+
     def shutdown(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            processors = self._span_processors
         errors: list[Exception] = []
-        for processor in self._span_processors:
+        for processor in processors:
             try:
                 processor.shutdown()
             except Exception as exc:

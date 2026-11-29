@@ -86,6 +86,9 @@ expect_failure "fails private _logs import outside logs_bridge.py" 1 "private lo
 expect_failure "fails from opentelemetry import _logs outside logs_bridge.py" 1 "private logs import opentelemetry._logs outside logs_bridge.py" \
 	"$(tree priv-logs-api 'src/mod.py=from opentelemetry import _logs')"
 
+expect_failure "fails from opentelemetry.sdk import _logs outside logs_bridge.py" 1 "private logs import opentelemetry.sdk._logs outside logs_bridge.py" \
+	"$(tree priv-logs-sdk 'src/mod.py=from opentelemetry.sdk import _logs')"
+
 expect_pass "allows private _logs imports inside _internal/logs_bridge.py" \
 	"$(tree priv-logs-bridge 'src/libo11y/_internal/logs_bridge.py=from opentelemetry import _logs\nfrom opentelemetry.sdk._logs import LoggerProvider')"
 

@@ -59,8 +59,9 @@ def test_injected_span_processor_and_exporter_both_receive_redacted_spans() -> N
         assert counts == [1]
 
 
-def test_injected_span_processor_receives_ending_hook() -> None:
+def test_injected_span_processor_does_not_receive_unclassified_ending_hook() -> None:
     processor = Processor()
+    reader = InMemoryMetricReader()
     with libo11y.init(
         env=libo11y.HERMETIC,
         service_name="checkout",
@@ -68,11 +69,105 @@ def test_injected_span_processor_receives_ending_hook() -> None:
         console_enabled=False,
         runtime_metrics=False,
         span_processor=processor,
+        metric_reader=reader,
     ) as telemetry:
         with telemetry.tracer_provider.get_tracer("test").start_as_current_span("checkout") as span:
+            # Secret added after span start must not leak via _on_ending and must be scrubbed
+            # in on_end with single violation accounting.
+            span.set_attribute("http.request.header.authorization", "Bearer post-start-secret")
             assert processor.ending == []
-        assert processor.ending == [span]
+        assert processor.ending == []
         assert len(processor.ended) == 1
+        assert "http.request.header.authorization" not in (processor.ended[0].attributes or {})
+        assert telemetry.force_flush()
+        data = reader.get_metrics_data()
+        assert data is not None
+        counts = [
+            point.value
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == METRIC_SCHEMA_VIOLATIONS and isinstance(metric.data, Sum)
+            for point in metric.data.data_points
+            if (point.attributes or {}).get("o11y.signal") == "traces"
+        ]
+        assert counts == [1]
+
+
+def test_post_shutdown_span_and_log_processors_stop_callbacks_and_are_idempotent() -> None:
+    from opentelemetry.sdk._logs import LogRecordProcessor, ReadWriteLogRecord
+
+    span_events: list[tuple[str, ...]] = []
+    log_events: list[tuple[str, ...]] = []
+
+    class RecordingSP(SpanProcessor):
+        def on_start(self, span: Span, parent_context: object = None) -> None:
+            del parent_context
+            span_events.append(("on_start", span.name))
+
+        def on_end(self, span: ReadableSpan) -> None:
+            span_events.append(("on_end", span.name))
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            span_events.append(("force_flush",))
+            return True
+
+        def shutdown(self) -> None:
+            span_events.append(("shutdown",))
+
+    class RecordingLP(LogRecordProcessor):
+        def on_emit(self, log_record: ReadWriteLogRecord) -> None:
+            log_events.append(("on_emit", str(log_record.log_record.body)))
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            del timeout_millis
+            log_events.append(("force_flush",))
+            return True
+
+        def shutdown(self) -> None:
+            log_events.append(("shutdown",))
+
+    tel = libo11y.init(
+        env=libo11y.HERMETIC,
+        service_name="post-shutdown",
+        environment="test",
+        console_enabled=False,
+        runtime_metrics=False,
+        span_processor=RecordingSP(),
+    )
+    tel.logger_provider.add_log_record_processor(RecordingLP())
+
+    tracer = tel.tracer_provider.get_tracer("test")
+    logger = tel.logger_provider.get_logger("test")
+    in_flight = tracer.start_span("in-flight")
+    with tracer.start_as_current_span("before"):
+        pass
+    logger.emit(body="before-log")
+
+    assert tel.shutdown()
+    # Repeated provider shutdowns and flushes must not re-invoke child processors.
+    tel.tracer_provider.shutdown()
+    tel.logger_provider.shutdown()
+    assert tel.tracer_provider.force_flush()
+    assert tel.logger_provider.force_flush()
+
+    # Ending an in-flight span or emitting new signals after shutdown must not fire callbacks.
+    in_flight.end()
+    with tracer.start_as_current_span("after"):
+        pass
+    logger.emit(body="after-log")
+
+    assert span_events == [
+        ("on_start", "in-flight"),
+        ("on_start", "before"),
+        ("on_end", "before"),
+        ("shutdown",),
+    ]
+    assert log_events == [
+        ("on_emit", "before-log"),
+        ("shutdown",),
+    ]
 
 
 def test_failing_processor_shutdown_still_stops_the_injected_exporter() -> None:
