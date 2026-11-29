@@ -1,3 +1,5 @@
+#include <math.h>
+
 #include "o11y/test.h"
 #include "test_framework.h"
 
@@ -315,6 +317,8 @@ static void test_wide_event_record_and_capture_redaction(void) {
     o11y_record_max(wide, "downstream.max_ms", 10.5);
     o11y_record_max(wide, "downstream.max_ms", 4.0);
     o11y_record_max(wide, "downstream.max_ms", 22.75);
+    o11y_record_max(wide, "downstream.max_ms", (double)NAN); /* NaN must not replace finite max */
+    o11y_record_max(wide, "downstream.nan_only", (double)NAN); /* NaN must not create entry */
     o11y_record_set_error(wide, "UpstreamTimeout");
 
     o11y_log_attr_t extra[] = {
@@ -331,6 +335,7 @@ static void test_wide_event_record_and_capture_redaction(void) {
     double max_ms = 0.0;
     ASSERT_TRUE(o11y_test_log_attr_double(ev, "downstream.max_ms", &max_ms));
     ASSERT_EQ_DBL(22.75, max_ms, 1e-6);
+    ASSERT_FALSE(o11y_test_log_has_attr(ev, "downstream.nan_only"));
     ASSERT_EQ_STR("UpstreamTimeout", o11y_test_log_attr_str(ev, "error.type"));
     ASSERT_EQ_STR("failure", o11y_test_log_attr_str(ev, O11Y_ATTR_OUTCOME));
 

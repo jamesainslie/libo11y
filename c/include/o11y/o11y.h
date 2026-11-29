@@ -116,9 +116,9 @@ void o11y_string_free(char *s);
 
 typedef struct o11y_sdk o11y_sdk_t;
 typedef struct o11y_ctx o11y_ctx_t;
-typedef struct o11y_tracer o11y_tracer_t;
+typedef struct o11y_tracer_s o11y_tracer_t;
 typedef struct o11y_span o11y_span_t;
-typedef struct o11y_meter o11y_meter_t;
+typedef struct o11y_meter_s o11y_meter_t;
 typedef struct o11y_record o11y_record_t;
 typedef struct o11y_detached_carrier o11y_detached_carrier_t;
 typedef struct o11y_linked_span o11y_linked_span_t;
@@ -135,7 +135,7 @@ typedef struct o11y_span_id {
     uint8_t bytes[8];
 } o11y_span_id_t;
 
-typedef struct o11y_span_context {
+typedef struct o11y_span_context_s {
     o11y_trace_id_t trace_id;
     o11y_span_id_t span_id;
     uint8_t trace_flags;
@@ -802,9 +802,15 @@ o11y_err_t o11y_init(
 
 /**
  * Shuts down logs, metrics, and traces concurrently under one shared timeout
- * (0 uses the 5000 ms default). Idempotent: concurrent and later callers wait
- * and receive the same per-signal report. Accepts NULL sdk (zeroes out_report
- * and returns O11Y_OK).
+ * (0 uses the 5000 ms default). Idempotent: shutdown executes once. Every
+ * caller returns by its own timeout. A concurrent caller whose timeout expires
+ * while shutdown is still running stops waiting and receives O11Y_ERR_TIMEOUT
+ * for every signal; concurrent callers that wait for completion and later
+ * callers receive the same per-signal report. A signal still shutting down at
+ * the first caller's deadline is reported as O11Y_ERR_TIMEOUT, best-effort
+ * dropped-event sinks do not hold the initiating caller past its deadline, and
+ * o11y_destroy waits for any remaining background shutdown work before freeing
+ * the SDK. Accepts NULL sdk (zeroes out_report and returns O11Y_OK).
  */
 o11y_err_t o11y_shutdown(
     o11y_sdk_t *sdk,
@@ -1133,6 +1139,7 @@ void o11y_record_destroy(o11y_record_t *rec);
 void o11y_record_set(o11y_record_t *rec, o11y_log_attr_t attr);
 void o11y_record_set_attrs(o11y_record_t *rec, const o11y_log_attr_t *attrs, size_t attrs_len);
 void o11y_record_add(o11y_record_t *rec, const char *key, int64_t delta);
+/** Records the larger of the existing and new double value for key; ignores NaN. */
 void o11y_record_max(o11y_record_t *rec, const char *key, double value);
 void o11y_record_set_error(o11y_record_t *rec, const char *error_type);
 void o11y_record_emit_event(

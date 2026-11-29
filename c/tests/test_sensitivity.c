@@ -379,15 +379,86 @@ static void test_out_params_zeroed_nested_bounds_and_violations_signal(void) {
     ASSERT_TRUE(strstr(deep_console, "deep_nonpii") == NULL);
     ASSERT_TRUE(strstr(deep_console, "cyclic_nonpii") == NULL);
     ASSERT_TRUE(strstr(deep_console, "cyclic_map_nonpii") == NULL);
+    /* Non-PII scalar arrays are not truncated by the composite walk budget. */
+    ASSERT_STR_CONTAINS(deep_console, ",2999]");
 
-    /* Over-depth PII map fails closed without emitting JSON null or a truncated mismatch. */
+    /* Over-depth PII map is tokenized whole matching Go vector and o11y_pii_hash_value. */
     o11y_log_attr_t over_depth_pii[] = {
         { .key = "acme.user.email", .value = pii_deep20 },
     };
     o11y_log_info(sdk, NULL, "pii-over-depth-check", over_depth_pii, 1);
     const o11y_test_log_t *odlr = o11y_test_find_log(rec, "pii-over-depth-check");
     ASSERT_NOT_NULL(odlr);
-    ASSERT_FALSE(o11y_test_log_has_attr(odlr, "acme.user.email"));
+    ASSERT_EQ_STR(tok20, o11y_test_log_attr_str(odlr, "acme.user.email"));
+
+    /* Mixed-sibling over-depth PII map must not prune sibling and collide with {"a":"ok"}. */
+    o11y_log_attr_t mixed_entries[2] = {
+        o11y_log_kv_str("a", "ok"),
+        { .key = "b", .value = pii_deep20 },
+    };
+    o11y_log_value_t mixed_val = o11y_log_val_map(mixed_entries, 2);
+    o11y_log_attr_t only_a_entries[1] = { o11y_log_kv_str("a", "ok") };
+    o11y_log_value_t only_a_val = o11y_log_val_map(only_a_entries, 1);
+    char tok_mixed[45] = {0}, tok_only_a[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&mixed_val, full_key, sizeof(full_key), NULL, tok_mixed));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&only_a_val, full_key, sizeof(full_key), NULL, tok_only_a));
+    ASSERT_TRUE(strcmp(tok_mixed, tok_only_a) != 0);
+    o11y_log_attr_t mixed_log_attrs[] = {
+        { .key = "acme.user.email", .value = mixed_val },
+    };
+    o11y_log_info(sdk, NULL, "pii-mixed-sibling-check", mixed_log_attrs, 1);
+    const o11y_test_log_t *mlr = o11y_test_find_log(rec, "pii-mixed-sibling-check");
+    ASSERT_NOT_NULL(mlr);
+    ASSERT_EQ_STR(tok_mixed, o11y_test_log_attr_str(mlr, "acme.user.email"));
+
+    /* Wide PII string array (2048 vs 2047 and cross-signal 2050-element host.ip parity). */
+    const size_t wide_ip_n = 2050;
+    const char **ip_strs = (const char **)calloc(wide_ip_n, sizeof(const char *));
+    o11y_log_value_t *ip_log_vals = (o11y_log_value_t *)calloc(wide_ip_n, sizeof(o11y_log_value_t));
+    ASSERT_NOT_NULL(ip_strs);
+    ASSERT_NOT_NULL(ip_log_vals);
+    for (size_t i = 0; i < wide_ip_n; i++) {
+        ip_strs[i] = "x";
+        ip_log_vals[i] = o11y_log_val_str("x");
+    }
+    o11y_log_value_t arr_2047 = o11y_log_val_array(ip_log_vals, 2047);
+    o11y_log_value_t arr_2048 = o11y_log_val_array(ip_log_vals, 2048);
+    o11y_log_value_t arr_2050 = o11y_log_val_array(ip_log_vals, wide_ip_n);
+    char tok_2047[45] = {0}, tok_2048[45] = {0}, tok_2050[45] = {0};
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&arr_2047, full_key, sizeof(full_key), NULL, tok_2047));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&arr_2048, full_key, sizeof(full_key), NULL, tok_2048));
+    ASSERT_EQ_ERR(O11Y_OK, o11y_pii_hash_value(&arr_2050, full_key, sizeof(full_key), NULL, tok_2050));
+    ASSERT_TRUE(strcmp(tok_2047, tok_2048) != 0);
+    ASSERT_TRUE(strcmp(tok_2047, tok_2050) != 0);
+
+    o11y_log_attr_t vec2048_attrs[] = {
+        { .key = "acme.user.email", .value = arr_2048 },
+    };
+    o11y_log_info(sdk, NULL, "pii-vec-2048", vec2048_attrs, 1);
+    const o11y_test_log_t *v2048 = o11y_test_find_log(rec, "pii-vec-2048");
+    ASSERT_NOT_NULL(v2048);
+    ASSERT_EQ_STR(tok_2048, o11y_test_log_attr_str(v2048, "acme.user.email"));
+
+    o11y_log_attr_t ip_log_attrs[] = {
+        { .key = "host.ip", .value = arr_2050 },
+    };
+    o11y_log_info(sdk, NULL, "pii-cross-signal-ip", ip_log_attrs, 1);
+    const o11y_test_log_t *iplr = o11y_test_find_log(rec, "pii-cross-signal-ip");
+    ASSERT_NOT_NULL(iplr);
+    ASSERT_EQ_STR(tok_2050, o11y_test_log_attr_str(iplr, "host.ip"));
+
+    o11y_attr_t span_ip_attrs[] = {
+        o11y_kv_str_array("host.ip", ip_strs, wide_ip_n),
+    };
+    o11y_span_start_options_t span_ip_opts = { .attributes = span_ip_attrs, .attributes_len = 1 };
+    o11y_span_t *ip_sp = o11y_tracer_start(o11y_tracer(sdk, "pii"), NULL, "pii-span-ip", &span_ip_opts);
+    o11y_span_end(ip_sp);
+    const o11y_test_span_t *ip_rec_sp = o11y_test_find_span(rec, "pii-span-ip");
+    ASSERT_NOT_NULL(ip_rec_sp);
+    ASSERT_EQ_STR(tok_2050, o11y_test_span_attr_str(ip_rec_sp, "host.ip"));
+
+    free(ip_log_vals);
+    free(ip_strs);
     free(huge_arr);
 
     o11y_test_destroy(rec);

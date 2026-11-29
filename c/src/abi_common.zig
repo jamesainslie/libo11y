@@ -431,6 +431,70 @@ pub fn convertAttrsStrict(
     return out.items;
 }
 
+pub const Policy = @FieldType(o11y.Telemetry, "policy");
+
+/// Clamps `timeout_ms` safely before converting to `Io.Duration` so large
+/// unsigned values (such as `UINT64_MAX`) cannot overflow nanoseconds.
+pub fn durationFromTimeoutMs(timeout_ms: u64) Io.Duration {
+    const max_ms: u64 = @intCast(@divTrunc(std.math.maxInt(i64), std.time.ns_per_ms));
+    return .fromMilliseconds(@intCast(@min(timeout_ms, max_ms)));
+}
+
+/// Appends the process-wide `service.instance.id` shared across `libo11y` and
+/// `libo11ytest.a` when neither `OTEL_RESOURCE_ATTRIBUTES` nor explicit
+/// `resource_attributes` already supplies `service.instance.id` or Kubernetes
+/// pod identity (`k8s.pod.uid` / `k8s.pod.name`).
+pub fn appendSharedProcessInstanceId(
+    arena: Allocator,
+    env: o11y.Env,
+    res_attrs: []o11y.Attribute,
+    process_id: []const u8,
+) Allocator.Error![]o11y.Attribute {
+    var has_instance_id = false;
+    var has_pod_uid = false;
+    var has_pod_name = false;
+
+    if (!env.isHermetic()) {
+        if (env.get("OTEL_RESOURCE_ATTRIBUTES")) |raw_env| {
+            var it = std.mem.splitScalar(u8, raw_env, ',');
+            while (it.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                const key = std.mem.trim(u8, pair[0..eq], " \t\r\n");
+                if (key.len == 0) continue;
+                const val = std.mem.trim(u8, pair[eq + 1 ..], " \t\r\n");
+                if (std.mem.eql(u8, key, "service.instance.id")) {
+                    has_instance_id = val.len > 0;
+                } else if (std.mem.eql(u8, key, o11y.spec.attr.k8s_pod_uid)) {
+                    has_pod_uid = val.len > 0;
+                } else if (std.mem.eql(u8, key, o11y.spec.attr.k8s_pod_name)) {
+                    has_pod_name = val.len > 0;
+                }
+            }
+        }
+    }
+
+    for (res_attrs) |kv| {
+        const non_empty_str = switch (kv.value) {
+            .string => |s| s.len > 0,
+            else => false,
+        };
+        if (std.mem.eql(u8, kv.key, "service.instance.id")) {
+            has_instance_id = non_empty_str;
+        } else if (std.mem.eql(u8, kv.key, o11y.spec.attr.k8s_pod_uid)) {
+            has_pod_uid = non_empty_str;
+        } else if (std.mem.eql(u8, kv.key, o11y.spec.attr.k8s_pod_name)) {
+            has_pod_name = non_empty_str;
+        }
+    }
+
+    if (has_instance_id or has_pod_uid or has_pod_name) return res_attrs;
+
+    var out = try std.ArrayList(o11y.Attribute).initCapacity(arena, res_attrs.len + 1);
+    out.appendSliceAssumeCapacity(res_attrs);
+    out.appendAssumeCapacity(o11y.kv("service.instance.id", try arena.dupe(u8, process_id)));
+    return out.items;
+}
+
 pub const composite_walk_budget: usize = o11y.pii.walk_budget;
 
 pub const WalkAncestor = struct {
@@ -441,7 +505,7 @@ pub const WalkAncestor = struct {
 
 pub const WalkState = struct {
     remaining: usize,
-    ancestors: [o11y.pii.max_depth + 2]WalkAncestor = undefined,
+    ancestors: [o11y.pii.max_depth + 3]WalkAncestor = undefined,
     ancestor_len: usize = 0,
 
     pub fn enter(self: *WalkState, kind: c.LogValueKind, addr: usize, len: usize) bool {
@@ -459,8 +523,26 @@ pub const WalkState = struct {
     }
 };
 
-pub fn convertLogValueBounded(arena: Allocator, v: c.LogValue, depth: usize, walk: *WalkState) Allocator.Error!?o11y.LogValue {
-    if (walk.remaining == 0) return null;
+fn piiKeyLessThan(keys: []const []const u8, a: usize, b: usize) bool {
+    return std.mem.lessThan(u8, keys[a], keys[b]);
+}
+
+fn isHashedPath(arena: Allocator, policy: ?*const Policy, prefix: []const u8, key: []const u8) bool {
+    const p = policy orelse return false;
+    if (key.len == 0) return false;
+    if (prefix.len == 0) return p.actionOf(key) == .rewrite;
+    const dotted = std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, key }) catch return false;
+    return p.actionOf(dotted) == .rewrite;
+}
+
+/// Converts a C log value under a hashed PII key (`O11Y_PII_HASH`) into a Zig
+/// `o11y.LogValue` preserving container lengths and canonical `"truncated"`
+/// markers past `pii.max_depth`, cycles, or the walk budget, matching
+/// `o11y_pii_hash_value`, `zig/src/policy_runtime.zig`'s `PiiConversion`, and
+/// Go's `conformance/vectors/pii-hash.json`.
+pub fn convertLogValueHashed(arena: Allocator, v: c.LogValue, depth: usize, walk: *WalkState) Allocator.Error!o11y.LogValue {
+    if (depth > o11y.pii.max_depth) return .{ .string = o11y.pii.truncated };
+    if (walk.remaining == 0) return .{ .string = o11y.pii.truncated };
     walk.remaining -= 1;
     return switch (v.kind) {
         .empty => .empty,
@@ -481,16 +563,92 @@ pub fn convertLogValueBounded(arena: Allocator, v: c.LogValue, depth: usize, wal
             break :blk .{ .bytes = try arena.dupe(u8, bv.data.?[0..bv.len]) };
         },
         .array => blk: {
-            // Match zig/src/log_pipeline.zig and zig/src/policy_runtime.zig depth >= max_composite_depth.
-            if (depth >= o11y.pii.max_depth) break :blk null;
             const av = v.value.array_val;
             if (av.len == 0 or av.items == null) break :blk .{ .array = &.{} };
+            if (!walk.enter(.array, @intFromPtr(av.items.?), av.len)) break :blk .{ .string = o11y.pii.truncated };
+            defer walk.leave();
+            const out = try arena.alloc(o11y.LogValue, av.len);
+            for (av.items.?[0..av.len], out) |item, *dst| {
+                dst.* = if (depth + 1 > o11y.pii.max_depth or walk.remaining == 0)
+                    .{ .string = o11y.pii.truncated }
+                else
+                    try convertLogValueHashed(arena, item, depth + 1, walk);
+            }
+            break :blk .{ .array = out };
+        },
+        .map => blk: {
+            const mv = v.value.map_val;
+            if (mv.len == 0 or mv.items == null) break :blk .{ .map = &.{} };
+            if (!walk.enter(.map, @intFromPtr(mv.items.?), mv.len)) break :blk .{ .string = o11y.pii.truncated };
+            defer walk.leave();
+            const items = mv.items.?[0..mv.len];
+            const keys = try arena.alloc([]const u8, mv.len);
+            const order = try arena.alloc(usize, mv.len);
+            for (items, keys, order, 0..) |item, *k, *o, i| {
+                k.* = rt.cStrOrEmpty(item.key);
+                o.* = i;
+            }
+            std.mem.sort(usize, order, keys, piiKeyLessThan);
+
+            const out = try arena.alloc(o11y.LogAttribute, mv.len);
+            for (order) |idx| {
+                out[idx] = .{
+                    .key = try arena.dupe(u8, keys[idx]),
+                    .value = if (depth + 1 > o11y.pii.max_depth or walk.remaining == 0)
+                        .{ .string = o11y.pii.truncated }
+                    else
+                        try convertLogValueHashed(arena, items[idx].value, depth + 1, walk),
+                };
+            }
+            break :blk .{ .map = out };
+        },
+        _ => .empty,
+    };
+}
+
+pub fn convertLogValueBounded(
+    arena: Allocator,
+    policy: ?*const Policy,
+    prefix: []const u8,
+    v: c.LogValue,
+    depth: usize,
+    walk: *WalkState,
+) Allocator.Error!?o11y.LogValue {
+    return switch (v.kind) {
+        .empty => .empty,
+        .string => blk: {
+            const sv = v.value.str_val;
+            const slice: []const u8 = if (sv.data) |d|
+                (if (sv.has_len) d[0..sv.len] else std.mem.span(@as([*:0]const u8, @ptrCast(d))))
+            else
+                "";
+            break :blk .{ .string = try arena.dupe(u8, slice) };
+        },
+        .bool => .{ .bool = v.value.bool_val },
+        .int => .{ .int = v.value.int_val },
+        .double => .{ .double = v.value.double_val },
+        .bytes => blk: {
+            const bv = v.value.bytes_val;
+            if (bv.len == 0 or bv.data == null) break :blk .{ .bytes = &.{} };
+            break :blk .{ .bytes = try arena.dupe(u8, bv.data.?[0..bv.len]) };
+        },
+        .array => blk: {
+            if (policy == null) {
+                if (depth > o11y.pii.max_depth) break :blk .{ .string = o11y.pii.truncated };
+            } else if (depth >= o11y.pii.max_depth) {
+                break :blk null;
+            }
+            const av = v.value.array_val;
+            if (av.len == 0 or av.items == null) break :blk .{ .array = &.{} };
+            if (walk.remaining == 0) break :blk null;
+            walk.remaining -= 1;
             if (!walk.enter(.array, @intFromPtr(av.items.?), av.len)) break :blk null;
             defer walk.leave();
             var kept: std.ArrayList(o11y.LogValue) = .empty;
             for (av.items.?[0..av.len]) |item| {
-                if (walk.remaining == 0) break;
-                if (try convertLogValueBounded(arena, item, depth + 1, walk)) |val| {
+                const is_comp = item.kind == .array or item.kind == .map;
+                if (is_comp and walk.remaining == 0) break;
+                if (try convertLogValueBounded(arena, policy, prefix, item, depth + 1, walk)) |val| {
                     try kept.append(arena, val);
                 }
             }
@@ -498,18 +656,42 @@ pub fn convertLogValueBounded(arena: Allocator, v: c.LogValue, depth: usize, wal
             break :blk .{ .array = kept.items };
         },
         .map => blk: {
-            // Match zig/src/log_pipeline.zig and zig/src/policy_runtime.zig depth >= max_composite_depth.
-            if (depth >= o11y.pii.max_depth) break :blk null;
+            if (policy == null) {
+                if (depth > o11y.pii.max_depth) break :blk .{ .string = o11y.pii.truncated };
+            } else if (depth >= o11y.pii.max_depth) {
+                break :blk null;
+            }
             const mv = v.value.map_val;
             if (mv.len == 0 or mv.items == null) break :blk .{ .map = &.{} };
+            if (walk.remaining == 0) break :blk null;
+            walk.remaining -= 1;
             if (!walk.enter(.map, @intFromPtr(mv.items.?), mv.len)) break :blk null;
             defer walk.leave();
             var kept: std.ArrayList(o11y.LogAttribute) = .empty;
             for (mv.items.?[0..mv.len]) |src| {
-                if (walk.remaining == 0) break;
-                if (try convertLogValueBounded(arena, src.value, depth + 1, walk)) |val| {
+                const member_key = rt.cStrOrEmpty(src.key);
+                if (isHashedPath(arena, policy, prefix, member_key)) {
+                    var hwalk: WalkState = .{ .remaining = 2 * o11y.pii.walk_budget };
+                    @memcpy(hwalk.ancestors[0..walk.ancestor_len], walk.ancestors[0..walk.ancestor_len]);
+                    hwalk.ancestor_len = walk.ancestor_len;
+                    const val = try convertLogValueHashed(arena, src.value, 0, &hwalk);
                     try kept.append(arena, .{
-                        .key = try arena.dupe(u8, rt.cStrOrEmpty(src.key)),
+                        .key = try arena.dupe(u8, member_key),
+                        .value = val,
+                    });
+                    continue;
+                }
+                const is_comp = src.value.kind == .array or src.value.kind == .map;
+                if (is_comp and walk.remaining == 0) break;
+                const next_prefix: []const u8 = if (member_key.len == 0)
+                    prefix
+                else if (prefix.len == 0)
+                    member_key
+                else
+                    try std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, member_key });
+                if (try convertLogValueBounded(arena, policy, next_prefix, src.value, depth + 1, walk)) |val| {
+                    try kept.append(arena, .{
+                        .key = try arena.dupe(u8, member_key),
                         .value = val,
                     });
                 }
@@ -588,15 +770,25 @@ pub fn convertLogValueStrict(
     };
 }
 
-pub fn convertLogAttrs(arena: Allocator, raw: ?[*]const c.LogAttr, len: usize) Allocator.Error![]o11y.LogAttribute {
+pub fn convertLogAttrs(arena: Allocator, policy: ?*const Policy, raw: ?[*]const c.LogAttr, len: usize) Allocator.Error![]o11y.LogAttribute {
     if (len == 0) return &.{};
     const ptr = raw orelse return &.{};
     var out = try std.ArrayList(o11y.LogAttribute).initCapacity(arena, len);
     for (ptr[0..len]) |src| {
-        var walk: WalkState = .{ .remaining = composite_walk_budget };
-        if (try convertLogValueBounded(arena, src.value, 0, &walk)) |val| {
+        const key = rt.cStrOrEmpty(src.key);
+        if (isHashedPath(arena, policy, "", key)) {
+            var hwalk: WalkState = .{ .remaining = 2 * o11y.pii.walk_budget };
+            const val = try convertLogValueHashed(arena, src.value, 0, &hwalk);
             out.appendAssumeCapacity(.{
-                .key = try arena.dupe(u8, rt.cStrOrEmpty(src.key)),
+                .key = try arena.dupe(u8, key),
+                .value = val,
+            });
+            continue;
+        }
+        var walk: WalkState = .{ .remaining = composite_walk_budget };
+        if (try convertLogValueBounded(arena, policy, key, src.value, 0, &walk)) |val| {
+            out.appendAssumeCapacity(.{
+                .key = try arena.dupe(u8, key),
                 .value = val,
             });
         }

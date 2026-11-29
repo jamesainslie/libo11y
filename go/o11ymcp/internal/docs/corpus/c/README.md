@@ -183,13 +183,18 @@ Setup refuses to start without a `service.name` and a valid
 `o11y.schema.violations` and starts anyway, for migration.
 
 `o11y_shutdown` flushes the three signals concurrently under one deadline
-(5000 ms when `timeout_ms` is 0), runs once so later and concurrent callers
-receive the same report, and reports one error per signal.
+(5000 ms when `timeout_ms` is 0), runs once, and reports one error per signal.
+Every caller returns by its own timeout: a concurrent caller whose timeout
+expires while shutdown is still running stops waiting and receives
+`O11Y_ERR_TIMEOUT` for every signal, while callers that wait for completion
+and later callers receive the same per-signal report. Best-effort dropped-event
+writes do not hold the initiating caller past its deadline, and `o11y_destroy`
+waits for any remaining background shutdown work before freeing the SDK.
 `o11y_force_flush` flushes logs, metrics and traces sequentially under one
 shared deadline (5000 ms when `timeout_ms` is 0). Passing `NULL` to either
 returns `O11Y_OK` with an all-OK report. `o11y_shutdown_on_signals` waits for
-SIGINT or SIGTERM, restores the default handling, runs an optional callback
-and shuts down under one shared deadline.
+SIGINT or SIGTERM (at most one active waiter per process), restores the default
+handling, runs an optional callback and shuts down under one shared deadline.
 
 ## Propagation
 
@@ -219,11 +224,12 @@ There is no thread-local or global context.
 `libo11ytest.a` is a companion archive that exports only `o11y_test_*`, so it
 links cleanly with either `libo11y.a` or `libo11y.so`/`.dylib` with no
 duplicate symbols. When linking static archives directly, list `libo11ytest.a`
-before `libo11y.a` (`-lo11ytest -lo11y`). (`libo11y` exports internal `o11y__*` helper symbols reserved for `libo11ytest.a`
-to share signal refcounts, check ABI layout, and release observable callbacks on
-recorder teardown). Include `"o11y/test.h"`, or use `pkg-config --cflags --libs
-libo11ytest` or CMake's `libo11y::o11ytest` (or `libo11y::o11ytest_static` for
-static core linking).
+before `libo11y.a` (`-lo11ytest -lo11y`). (`libo11y` exports internal `o11y__*`
+helper symbols reserved for `libo11ytest.a` to share signal refcounts, share
+the process `service.instance.id`, check ABI layout, and release observable
+callbacks on recorder teardown.) Include `"o11y/test.h"`, or use `pkg-config
+--cflags --libs libo11ytest` or CMake's `libo11y::o11ytest` (or
+`libo11y::o11ytest_static` for static core linking).
 
 - `o11y_test_start` creates a hermetic recorder. It reads no environment
   variable and touches no POSIX signal handlers or network I/O, so recorders
@@ -271,8 +277,12 @@ spans and the resource is counted on the `o11y.schema.violations` metric.
   `attr_replacer_fn` callback runs before the policy (renaming keys or
   deep-copying replacement values through `o11y_attr_replacement_set_key` and
   `o11y_attr_replacement_set_value`), so renaming a key to a classified name
-  cannot bypass it. Nested maps and arrays are walked on their dotted keys, and
-  what lies past depth 16, on a cycle, or past 2048 nodes fails closed. A
+  cannot bypass it. Nested maps and arrays are walked on their dotted keys:
+  non-hashed composites past depth 16, on a cycle, or past 2048 composite nodes
+  are dropped without emitting JSON `null` (scalar array elements do not spend
+  the composite budget), while composites under `O11Y_PII_HASH` are tokenized
+  whole with canonical `"truncated"` markers past depth 16, cycles, or the
+  2048-node PII walk budget, matching `o11y_pii_hash_value` and Go. A
   context from `o11y_ctx_with_force_emit` bypasses the level gate, as
   `o11y_event` does.
 - Capture-time redaction. C has no reflection, so the caller redacts a
