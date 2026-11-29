@@ -90,6 +90,45 @@ pub(crate) fn discard_one(stop: Box<dyn FnOnce() + Send>) {
     discard_all(vec![stop]);
 }
 
+/// Disposes of caught panic payloads on a separate detached worker thread with
+/// no inline fallback, leaking the payloads rather than dropping them inline
+/// if thread creation fails.
+pub(crate) fn dispose_panic_payloads_detached(payloads: Vec<Box<dyn std::any::Any + Send>>) {
+    dispose_panic_payloads_with(payloads, |task| {
+        std::thread::Builder::new()
+            .name("libo11y-panic-cleanup".to_owned())
+            .spawn(task)
+            .map(|_| ())
+    });
+}
+
+fn dispose_panic_payloads_with<S>(payloads: Vec<Box<dyn std::any::Any + Send>>, mut spawn: S)
+where
+    S: FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
+    if payloads.is_empty() {
+        return;
+    }
+    let slot = Arc::new(Mutex::new(Some(payloads)));
+    let worker_slot = Arc::clone(&slot);
+    let task: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let Some(payloads) = worker_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        for payload in payloads {
+            drop_panic_payload(payload);
+        }
+    });
+    if spawn(task).is_err() {
+        let unrun = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        std::mem::forget(unrun);
+    }
+}
+
 /// Shuts down `component` by reference inside one `catch_unwind` and then
 /// drops `component` inside a second `catch_unwind`, disposing of any caught
 /// panic payloads only after `component` has been dropped.
@@ -713,15 +752,7 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
                             Some(payload),
                         ),
                     };
-                    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let StepSlot::Open { window, progress } = &mut *guard {
-                        let mut merged = progress
-                            .take()
-                            .map_or_else(StepOutcome::default, |p| p.take());
-                        merged.merge(step_outcome);
-                        let outcome = finish_step_outcome(merged, window.take());
-                        *guard = StepSlot::Finished(outcome);
-                    }
+                    finish_open_slot(&slot, step_outcome);
                     payload
                 };
                 let _ = tx.send(i);
@@ -754,6 +785,20 @@ pub(crate) fn run_steps_after_open<F: FnOnce()>(
         pending -= 1;
     }
     collect_step_outcomes(op, slots, signals, timeout)
+}
+
+/// Publishes a step worker's completed outcome into `slot` if the caller
+/// deadline has not already drained and closed it.
+fn finish_open_slot(slot: &Mutex<StepSlot>, step_outcome: StepOutcome) {
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let StepSlot::Open { window, progress } = &mut *guard {
+        let mut merged = progress
+            .take()
+            .map_or_else(StepOutcome::default, |p| p.take());
+        merged.merge(step_outcome);
+        let outcome = finish_step_outcome(merged, window.take());
+        *guard = StepSlot::Finished(outcome);
+    }
 }
 
 /// Atomically collects each step's published outcome, or closes and drains
@@ -2067,14 +2112,7 @@ mod tests {
             )) as SharedError);
             let _ = recorded_tx.send(());
             let _ = release_rx.recv();
-            let mut guard = worker_slot.lock().unwrap_or_else(PoisonError::into_inner);
-            if let StepSlot::Open { window, progress } = &mut *guard {
-                let partial = progress
-                    .take()
-                    .map_or_else(StepOutcome::default, |p| p.take());
-                let outcome = finish_step_outcome(partial, window.take());
-                *guard = StepSlot::Finished(outcome);
-            }
+            finish_open_slot(&worker_slot, StepOutcome::default());
         });
 
         // Establish publication before draining the still-open StepSlot.
@@ -2166,6 +2204,33 @@ mod tests {
         assert!(
             payload_dropped.load(Ordering::SeqCst),
             "shutdown panic payload dropped after component destructor signaled"
+        );
+    }
+
+    #[test]
+    fn dispose_panic_payloads_spawn_failure_leaks_without_inline_drop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PanicOnInlineDrop(Arc<AtomicBool>);
+        impl Drop for PanicOnInlineDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("must not drop inline on spawn failure");
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let payload: Box<dyn std::any::Any + Send> =
+            Box::new(PanicOnInlineDrop(Arc::clone(&dropped)));
+        dispose_panic_payloads_with(vec![payload], |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "simulated thread exhaustion",
+            ))
+        });
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "payload must be leaked rather than dropped inline when spawn fails"
         );
     }
 }

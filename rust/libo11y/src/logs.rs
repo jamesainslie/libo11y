@@ -9,26 +9,71 @@
 use std::fmt;
 use std::time::Duration;
 
+use opentelemetry::InstrumentationScope;
+use opentelemetry::logs::Severity;
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::logs::{
-    BatchConfig, BatchConfigBuilder, BatchLogProcessor, LogExporter, SdkLoggerProvider,
+    BatchConfig, BatchConfigBuilder, BatchLogProcessor, LogExporter, LogProcessor, SdkLogRecord,
+    SdkLoggerProvider,
 };
 
 use crate::env::EnvLookup;
-use crate::export::failures::{ExportFailures, ObservedLogExporter};
+use crate::export::failures::{
+    EXPORTER_PANICKED_MSG, ExportFailures, ObservedLogExporter, TeardownPanic,
+};
 use crate::logredact::RedactingLogProcessor;
 use crate::policy::Policy;
 use crate::violations::ViolationRecorder;
 
+/// Wraps upstream's [`BatchLogProcessor`] so terminal exporter teardown panics
+/// (caught by [`ObservedLogExporter`], whose shutdown return value upstream's
+/// batch worker discards) still surface through `shutdown_with_timeout`,
+/// including for direct `SdkLoggerProvider` calls that open no
+/// `ExportFailures` window.
+#[derive(Debug)]
+pub(crate) struct ObservedBatchLogProcessor {
+    inner: BatchLogProcessor,
+    exporter_panicked: TeardownPanic,
+}
+
+impl LogProcessor for ObservedBatchLogProcessor {
+    fn emit(&self, data: &mut SdkLogRecord, instrumentation: &InstrumentationScope) {
+        self.inner.emit(data, instrumentation);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        let result = self.inner.shutdown_with_timeout(timeout);
+        if result.is_ok() && self.exporter_panicked.occurred() {
+            return Err(OTelSdkError::InternalFailure(
+                EXPORTER_PANICKED_MSG.to_owned(),
+            ));
+        }
+        result
+    }
+
+    fn event_enabled(&self, level: Severity, target: &str, name: Option<&str>) -> bool {
+        self.inner.event_enabled(level, target, name)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
 /// A log exporter waiting to be batched. It erases the exporter's type.
 pub(crate) trait PendingLogExporter: Send {
     /// The batch log processor over the exporter, wrapped to observe
-    /// failures.
+    /// failures and surface terminal exporter teardown panics.
     fn into_processor(
         self: Box<Self>,
         failures: ExportFailures,
         batch: BatchConfig,
-    ) -> BatchLogProcessor;
+    ) -> ObservedBatchLogProcessor;
 
     /// Shuts down an exporter the SDK will not use.
     fn discard(self: Box<Self>);
@@ -42,10 +87,16 @@ impl<E: LogExporter + 'static> PendingLogExporter for PendingLog<E> {
         self: Box<Self>,
         failures: ExportFailures,
         batch: BatchConfig,
-    ) -> BatchLogProcessor {
-        BatchLogProcessor::builder(ObservedLogExporter::new(self.0, failures))
+    ) -> ObservedBatchLogProcessor {
+        let exporter = ObservedLogExporter::new(self.0, failures);
+        let exporter_panicked = exporter.teardown_panic();
+        let inner = BatchLogProcessor::builder(exporter)
             .with_batch_config(batch)
-            .build()
+            .build();
+        ObservedBatchLogProcessor {
+            inner,
+            exporter_panicked,
+        }
     }
 
     fn discard(self: Box<Self>) {

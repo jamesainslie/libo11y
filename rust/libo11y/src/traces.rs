@@ -21,7 +21,9 @@ use libo11y_spec::{Signal, go_quote};
 
 use crate::diagnostics::TelemetryError;
 use crate::env::EnvLookup;
-use crate::export::failures::{ExportFailures, ObservedSpanExporter, SharedError};
+use crate::export::failures::{
+    EXPORTER_PANICKED_MSG, ExportFailures, ObservedSpanExporter, SharedError, TeardownPanic,
+};
 use crate::lifecycle::{Busy, STILL_RUNNING_MARKER, StepOutcome, StepProgress, drop_panic_payload};
 use crate::violations::ViolationRecorder;
 use crate::{Decision, Policy, Violations};
@@ -209,6 +211,7 @@ impl StoredShutdownOutcome {
         match result {
             Ok(()) => Self::Ok,
             Err(OTelSdkError::Timeout(after)) => Self::Timeout(*after),
+            Err(OTelSdkError::InternalFailure(msg)) => Self::Err(msg.clone()),
             Err(err) => Self::Err(err.to_string()),
         }
     }
@@ -706,6 +709,13 @@ impl TracePipeline {
                 .spawn(move || {
                     let (outcome, payload) =
                         proc_for_worker.run_claimed_shutdown(deadline, report_timeout);
+                    let outcome = match outcome {
+                        ProcessorOutcome::Result(Err(OTelSdkError::Timeout(_)))
+                        | ProcessorOutcome::TimedOut(_) => {
+                            ProcessorOutcome::TimedOut(report_timeout)
+                        }
+                        other => other,
+                    };
                     record_processor_outcome(&progress_for_worker, outcome);
                     let _ = tx.send(());
                     if let Some(payload) = payload {
@@ -898,9 +908,11 @@ fn record_processor_outcome(progress: &StepProgress, outcome: ProcessorOutcome) 
     }
 }
 
-/// Publishes an observed shutdown's stored outcome into `progress`, formatting
-/// an observed timeout with the observing caller's `report_timeout` rather than
-/// another caller's deadline.
+/// Publishes an observed shutdown's stored outcome into `progress`.
+///
+/// By contract on [`TracePipeline::shutdown_with_timeout`], observed timeout
+/// outcomes always format with the observing caller's `report_timeout` rather
+/// than another caller's deadline.
 fn record_observed_outcome(
     progress: &StepProgress,
     outcome: &StoredShutdownOutcome,
@@ -916,17 +928,56 @@ fn record_observed_outcome(
     }
 }
 
+/// Wraps upstream's [`BatchSpanProcessor`] so terminal exporter teardown
+/// panics (caught by [`ObservedSpanExporter`], whose shutdown return value
+/// upstream's batch worker discards) still surface through
+/// `shutdown_with_timeout`, including for direct `SdkTracerProvider` calls
+/// that open no `ExportFailures` window.
+#[derive(Debug)]
+pub(crate) struct ObservedBatchSpanProcessor {
+    inner: BatchSpanProcessor,
+    exporter_panicked: TeardownPanic,
+}
+
+impl SpanProcessor for ObservedBatchSpanProcessor {
+    fn on_start(&self, span: &mut Span, cx: &Context) {
+        self.inner.on_start(span, cx);
+    }
+
+    fn on_end(&self, span: SpanData) {
+        self.inner.on_end(span);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        let result = self.inner.shutdown_with_timeout(timeout);
+        if result.is_ok() && self.exporter_panicked.occurred() {
+            return Err(OTelSdkError::InternalFailure(
+                EXPORTER_PANICKED_MSG.to_owned(),
+            ));
+        }
+        result
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
 /// A span exporter waiting to be wrapped and batched. It erases the
 /// exporter's type, which the builder cannot name.
 pub(crate) trait PendingSpanExporter: Send {
     /// The batch span processor over the exporter, wrapped to observe
-    /// failures and, inside that, to redact.
+    /// failures, surface terminal exporter teardown panics, and redact.
     fn into_processor(
         self: Box<Self>,
         redactor: SpanRedactor,
         failures: ExportFailures,
         batch: BatchConfig,
-    ) -> BatchSpanProcessor;
+    ) -> ObservedBatchSpanProcessor;
 
     /// Shuts down an exporter the SDK will not use.
     fn discard(self: Box<Self>);
@@ -941,12 +992,17 @@ impl<E: SpanExporter + 'static> PendingSpanExporter for Pending<E> {
         redactor: SpanRedactor,
         failures: ExportFailures,
         batch: BatchConfig,
-    ) -> BatchSpanProcessor {
+    ) -> ObservedBatchSpanProcessor {
         let exporter =
             ObservedSpanExporter::new(RedactingSpanExporter::new(self.0, redactor), failures);
-        BatchSpanProcessor::builder(exporter)
+        let exporter_panicked = exporter.teardown_panic();
+        let inner = BatchSpanProcessor::builder(exporter)
             .with_batch_config(batch)
-            .build()
+            .build();
+        ObservedBatchSpanProcessor {
+            inner,
+            exporter_panicked,
+        }
     }
 
     fn discard(self: Box<Self>) {
