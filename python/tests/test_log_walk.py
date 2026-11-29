@@ -195,3 +195,156 @@ def test_budget_exhausted_inside_a_sequence_drops_the_remaining_elements() -> No
 
     # One node for entering the sequence; top-level key "s" spends no composite budget.
     assert out["s"] == seq[: MAX_COMPOSITE_NODES - 1]
+
+
+def test_nested_redactables_in_plain_containers_are_scrubbed_before_attr_replacer() -> None:
+    import dataclasses
+    from typing import Annotated, cast
+
+    from libo11y.redact import REDACTED, SECRET, Masked, Secret, redacted
+
+    @redacted
+    @dataclasses.dataclass
+    class _Inner:
+        tok: Annotated[str, SECRET]
+
+    seen_types: list[type[object]] = []
+
+    def spy_replacer(_groups: tuple[str, ...], k: str, v: Any) -> tuple[str, Any]:
+        if isinstance(v, dict):
+            d = cast(dict[str, object], v)
+            for mv in d.values():
+                seen_types.append(type(mv))
+                assert not isinstance(mv, (Secret, Masked, _Inner))
+            return k, d
+        if isinstance(v, list):
+            lst = cast(list[object], v)
+            for el in lst:
+                seen_types.append(type(el))
+                assert not isinstance(el, (Secret, Masked, _Inner))
+            return k, lst
+        return k, v
+
+    policy = SensitivityPolicy()
+    out = policy.classify_log_attributes(
+        {
+            "outer_dict": {
+                "s": Secret("TOP-SECRET-123"),
+                "m": Masked("abcd"),
+                "r": _Inner("raw-tok"),
+            },
+            "outer_list": [Secret("TOP-SECRET-456"), Masked("xy")],
+        },
+        replacer=spy_replacer,
+    )
+    assert out == {
+        "outer_dict": {"s": REDACTED, "m": "XXXX", "r": {"tok": REDACTED}},
+        "outer_list": [REDACTED, "XX"],
+    }
+    assert seen_types
+
+
+def test_positional_map_shallow_copy_and_key_edits_keep_policy_enforcement() -> None:
+    import dataclasses
+    from typing import Annotated, cast
+
+    from libo11y.options import PIIMode
+    from libo11y.redact import MASK, REDACTED, Secret, redacted
+    from libo11y.spec import Sensitivity
+
+    @redacted
+    @dataclasses.dataclass
+    class _Demo:
+        fields: dict[Any, str]
+
+    @redacted
+    @dataclasses.dataclass
+    class _MaskedSub:
+        sub: Annotated[dict[str, str], MASK]
+
+    policy = SensitivityPolicy(
+        pii_mode=PIIMode.DROP,
+        app_classes={
+            "demo.fields.token": Sensitivity.SECRET,
+            "grp.sub.secret_field": Sensitivity.SECRET,
+            "grp.sub.email": Sensitivity.PII,
+            "grp.sub.renamed_secret": Sensitivity.SECRET,
+        },
+    )
+
+    # 1. Shallow copy `dict(v)` of positional map must still drop demo.fields.token.
+    def copy_fields(groups: tuple[str, ...], k: str, v: Any) -> tuple[str, Any]:
+        if groups == ("demo",) and k == "fields" and isinstance(v, dict):
+            return k, dict(cast(dict[str, Any], v))
+        return k, v
+
+    out_copy = policy.classify_log_attributes(
+        {"demo": _Demo(fields={Secret("hidden-key"): "safe", "token": "raw-value"})},
+        replacer=copy_fields,
+    )
+    assert out_copy == {"demo": {"fields": {"0": {"key": REDACTED, "value": "safe"}}}}
+
+    # 2. Shallow copy of MASK positional map still drops secret_field and email.
+    def copy_sub(groups: tuple[str, ...], k: str, v: Any) -> tuple[str, Any]:
+        if groups == ("grp",) and k == "sub" and isinstance(v, dict):
+            return k, dict(cast(dict[str, Any], v))
+        return k, v
+
+    out_mask_copy = policy.classify_log_attributes(
+        {
+            "grp": _MaskedSub(
+                sub={
+                    "secret_field": "my-secret",
+                    "email": "alice@example.com",
+                    "ok": "hello",
+                }
+            )
+        },
+        replacer=copy_sub,
+    )
+    assert out_mask_copy == {"grp": {"sub": {"1": {"key": "XX", "value": "XXXXX"}}}}
+
+    # 3. Editing an unmasked positional entry's displayed "key" in place is honored and classified.
+    def rename_unmasked(groups: tuple[str, ...], k: str, v: Any) -> tuple[str, Any]:
+        if groups == ("demo",) and k == "fields" and isinstance(v, dict):
+            d = cast(dict[str, Any], v)
+            for item in d.values():
+                if isinstance(item, dict):
+                    item_d = cast(dict[str, Any], item)
+                    if item_d.get("key") == "benign":
+                        item_d["key"] = "contact_addr"
+                    elif item_d.get("key") == "promote":
+                        item_d["key"] = "token"
+            return k, d
+        return k, v
+
+    out_rename = policy.classify_log_attributes(
+        {"demo": _Demo(fields={Secret("h"): "s", "benign": "keep-me", "promote": "drop-me"})},
+        replacer=rename_unmasked,
+    )
+    assert out_rename == {
+        "demo": {
+            "fields": {
+                "0": {"key": REDACTED, "value": "s"},
+                "1": {"key": "contact_addr", "value": "keep-me"},
+            }
+        }
+    }
+
+    # 4. Renaming a MASKED entry to a registered secret name drops it without exposing raw key.
+    seen_keys: list[str] = []
+
+    def rename_masked(groups: tuple[str, ...], k: str, v: Any) -> tuple[str, Any]:
+        if groups == ("grp", "sub"):
+            seen_keys.append(k)
+            if k == "XX":
+                return "renamed_secret", v
+        return k, v
+
+    out_mask_rename = policy.classify_log_attributes(
+        {"grp": _MaskedSub(sub={"ok": "hello", "other": "stay"})},
+        replacer=rename_masked,
+    )
+    assert "ok" not in seen_keys
+    assert "other" not in seen_keys
+    assert out_mask_rename == {"grp": {"sub": {"1": {"key": "XXXXX", "value": "XXXX"}}}}

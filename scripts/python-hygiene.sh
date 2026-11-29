@@ -30,6 +30,7 @@ done
 
 python3 - "$@" <<'PY'
 import ast
+import importlib.util
 import os
 import sys
 
@@ -96,7 +97,48 @@ def _is_forbidden_private_logs_name(name: str) -> bool:
     )
 
 
-def forbidden_private_logs_import(node: ast.AST) -> str | None:
+def _collect_import_aliases(tree: ast.AST) -> tuple[set[str], set[str], set[str], set[str]]:
+    importlib_mods = {"importlib"}
+    builtins_mods = {"builtins"}
+    import_mod_fns = {"import_module"}
+    dunder_import_fns = {"__import__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "importlib":
+                    importlib_mods.add(bound)
+                elif alias.name == "builtins":
+                    builtins_mods.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if mod == "importlib" and alias.name == "import_module":
+                    import_mod_fns.add(bound)
+                elif mod == "builtins" and alias.name == "__import__":
+                    dunder_import_fns.add(bound)
+    return importlib_mods, builtins_mods, import_mod_fns, dunder_import_fns
+
+
+def _call_str_arg(node: ast.Call, pos: int, kw: str) -> str | None:
+    expr: ast.expr | None = None
+    if pos < len(node.args):
+        expr = node.args[pos]
+    else:
+        for k in node.keywords:
+            if k.arg == kw:
+                expr = k.value
+                break
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    return None
+
+
+def forbidden_private_logs_import(
+    node: ast.AST,
+    aliases: tuple[set[str], set[str], set[str], set[str]],
+) -> str | None:
     if isinstance(node, ast.Import):
         for alias in node.names:
             if _is_forbidden_private_logs_name(alias.name):
@@ -110,30 +152,37 @@ def forbidden_private_logs_import(node: ast.AST) -> str | None:
             if _is_forbidden_private_logs_name(fq):
                 return fq
     elif isinstance(node, ast.Call):
+        importlib_mods, builtins_mods, import_mod_fns, dunder_import_fns = aliases
         func = node.func
-        is_dynamic_import = (
-            (isinstance(func, ast.Name) and func.id in {"__import__", "import_module"})
-            or (
-                isinstance(func, ast.Attribute)
-                and func.attr == "import_module"
-                and isinstance(func.value, ast.Name)
-                and func.value.id == "importlib"
-            )
-            or (
-                isinstance(func, ast.Attribute)
-                and func.attr == "__import__"
-                and isinstance(func.value, ast.Name)
-                and func.value.id == "builtins"
-            )
+        is_import_module = (isinstance(func, ast.Name) and func.id in import_mod_fns) or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "import_module"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in importlib_mods
         )
-        if is_dynamic_import and node.args:
-            first = node.args[0]
-            if (
-                isinstance(first, ast.Constant)
-                and isinstance(first.value, str)
-                and _is_forbidden_private_logs_name(first.value)
-            ):
-                return first.value
+        is_dunder_import = (isinstance(func, ast.Name) and func.id in dunder_import_fns) or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "__import__"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in builtins_mods
+        )
+        if is_import_module:
+            name = _call_str_arg(node, 0, "name")
+            if name is not None:
+                resolved = name
+                if name.startswith("."):
+                    package = _call_str_arg(node, 1, "package")
+                    if package is not None:
+                        try:
+                            resolved = importlib.util.resolve_name(name, package)
+                        except ValueError:
+                            resolved = name
+                if _is_forbidden_private_logs_name(resolved):
+                    return resolved
+        elif is_dunder_import:
+            name = _call_str_arg(node, 0, "name")
+            if name is not None and _is_forbidden_private_logs_name(name):
+                return name
     return None
 
 
@@ -158,6 +207,7 @@ for path in files:
         source = fh.read()
     lines = source.splitlines()
     tree = ast.parse(source, filename=path)
+    aliases = _collect_import_aliases(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             name = forbidden_call_name(node.func)
@@ -166,7 +216,7 @@ for path in files:
                 text = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
                 violations.append(f"{path}:{lineno}: {name} outside a test: {text}")
             elif not is_logs_bridge(path):
-                priv = forbidden_private_logs_import(node)
+                priv = forbidden_private_logs_import(node, aliases)
                 if priv is not None:
                     lineno = node.lineno
                     text = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
@@ -181,7 +231,7 @@ for path in files:
             elif is_base_exception(node.type):
                 violations.append(f"{path}:{lineno}: except BaseException outside a test: {text}")
         elif not is_logs_bridge(path):
-            priv = forbidden_private_logs_import(node)
+            priv = forbidden_private_logs_import(node, aliases)
             if priv is not None:
                 lineno = getattr(node, "lineno", 0)
                 text = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
