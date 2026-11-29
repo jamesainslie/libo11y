@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const attribute = @import("attribute.zig");
 const ids = @import("ids.zig");
 const policy_mod = @import("policy.zig");
 const resource_mod = @import("resource.zig");
@@ -435,48 +436,10 @@ fn copyValue(arena: Allocator, value: Value, rules: CopyRules, state: *CopyState
     }
 }
 
-/// The length of the valid UTF-8 sequence at the start of `s`, or null
-/// when `s` starts with an invalid byte, as Go's decoder sees it.
-fn sequenceLength(s: []const u8) ?usize {
-    const len = std.unicode.utf8ByteSequenceLength(s[0]) catch return null;
-    if (len > s.len) return null;
-    _ = std.unicode.utf8Decode(s[0..len]) catch return null;
-    return len;
-}
-
-/// Copies `s` cut to at most `limit` characters, as Go's attrnorm
-/// truncate does. A string no longer than `limit` bytes is kept as it is.
-/// A longer one keeps its first `limit` code points; when it holds
-/// invalid UTF-8, the invalid bytes are removed first.
+/// Copies `s` cut to at most `max_len` characters, as Go's attrnorm
+/// truncate does.
 pub fn truncateChars(arena: Allocator, s: []const u8, max_len: ?usize) Allocator.Error![]const u8 {
-    const limit = max_len orelse return arena.dupe(u8, s);
-    if (s.len <= limit) return arena.dupe(u8, s);
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        const len = sequenceLength(s[i..]) orelse {
-            if (limit == 0) return "";
-            break;
-        };
-        count += 1;
-        if (count > limit) return arena.dupe(u8, s[0..i]);
-        i += len;
-    }
-    if (i == s.len) return arena.dupe(u8, s);
-    // An invalid byte at `i`: keep the valid prefix, then copy valid code
-    // points, skipping invalid bytes, up to the limit.
-    var out: std.ArrayList(u8) = try .initCapacity(arena, s.len - 1);
-    out.appendSliceAssumeCapacity(s[0..i]);
-    while (i < s.len and count < limit) {
-        const len = sequenceLength(s[i..]) orelse {
-            i += 1;
-            continue;
-        };
-        out.appendSliceAssumeCapacity(s[i .. i + len]);
-        i += len;
-        count += 1;
-    }
-    return out.items;
+    return attribute.truncateChars(arena, s, max_len);
 }
 
 test {
