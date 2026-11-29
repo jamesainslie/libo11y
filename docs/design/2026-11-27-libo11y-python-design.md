@@ -64,7 +64,7 @@ flowchart LR
   testing[libo11y.testing] --> core
   subgraph core[libo11y]
     api[public API] --> policy[sensitivity policy]
-    policy --> seams[span exporter wrapper, log processor, meter wrapper]
+    policy --> seams[span processor policy, log processor policy, meter wrapper]
     seams --> sdk[opentelemetry-sdk 1.45]
   end
   sdk --> otlp[OTLP HTTP and gRPC exporters]
@@ -87,7 +87,7 @@ libo11y uses the OpenTelemetry context API and keeps no trace state of its own. 
 
 ### Traces
 
-Spans come from the SDK `TracerProvider`. The samplers are always on, always off, trace id ratio and parent-based. `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` select them, and the `sampler` option wins over both. `SpanLimits` and the batch processor settings are passed explicitly. A wrapping span exporter applies the policy to span, event and link attributes before the batch leaves the process, as Go's `spanredact` does. It forwards a batch that needs no redaction unchanged.
+Spans come from the SDK `TracerProvider`. The samplers are always on, always off, trace id ratio and parent-based. `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` select them, and the `sampler` option wins over both. `SpanLimits` and the batch processor settings are passed explicitly. `_PolicySpanProcessors` on the `TracerProvider` classifies span, event and link attributes once ahead of `on_end` dispatch for every registered processor (built-in exporters, injected `span_processor`, and processors added through `add_span_processor()`). It forwards spans that need no redaction unchanged.
 
 ### Metrics
 
@@ -95,7 +95,7 @@ Spans come from the SDK `TracerProvider`. The samplers are always on, always off
 
 ### Logs
 
-`setup` attaches a `logging.Handler` to the root logger. `init` attaches nothing and exposes `telemetry.logging_handler()`. The handler takes attributes from a record's `extra` fields. It reads the trace and span ids from the active context when the record is emitted. It fans each record out to a console leg and an OTLP leg. The console leg writes JSON lines in the Go console format to `sys.stdout`, or to the text stream in the `console_writer` option. Both legs apply the user's attribute replacer and then the policy. The policy walks nested values and fails closed past depth 16, on a cycle, or past a budget of 2048 nodes. `libo11y.force_emit()` returns a context manager whose records bypass level gates. A context-local re-entrancy guard keeps the SDK's own logging from looping back into the handler.
+`setup` attaches a `logging.Handler` to the root logger. `init` attaches nothing and exposes `telemetry.logging_handler()`. The handler takes attributes from a record's `extra` fields. It reads the trace and span ids from the active context when the record is emitted. It fans each record out to a console leg and an OTLP leg. The console leg writes JSON lines in the Go console format to `sys.stdout`, or to the text stream in the `console_writer` option. Both legs apply the user's attribute replacer and then the policy. The policy walks nested composite attributes with a fresh 2048-node budget per top-level composite (matching Go) and fails closed past depth 16, on a cycle, or past that budget. Direct `_logs` API records pass through `_PolicyLogRecordProcessors` once ahead of all registered processors (including those added via `add_log_record_processor()`). `libo11y.force_emit()` returns a context manager whose records bypass level gates. A context-local re-entrancy guard keeps the SDK's own logging from looping back into the handler.
 
 ### Export
 

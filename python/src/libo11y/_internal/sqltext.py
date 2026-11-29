@@ -425,7 +425,18 @@ def _names_table(operation: str, keyword: str, toks: list[str], k: int, in_subqu
     if keyword == "UPDATE":
         return prev not in _UPDATE_CLAUSE
     if keyword == "USING":
-        return operation in ("DELETE", "MERGE") and not in_subquery
+        if operation not in ("DELETE", "MERGE") or in_subquery:
+            return False
+        if k + 1 < len(toks) and toks[k + 1] == "(":
+            # Distinguish JOIN ... USING (col, ...) from derived sources
+            # such as MERGE/DELETE ... USING (VALUES|SELECT|WITH|TABLE ...).
+            p = k + 1
+            while p < len(toks) and toks[p] == "(":
+                p += 1
+            if p >= len(toks):
+                return True  # fail closed on a truncated USING (
+            return toks[p].upper() in ("SELECT", "WITH", "VALUES", "TABLE")
+        return True
     return False
 
 

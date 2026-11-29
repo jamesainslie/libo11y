@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import dataclasses
 import inspect
+import json
 import sys
 import typing
 from collections.abc import Mapping, Sequence
@@ -130,6 +131,29 @@ class _Unresolved:
         return _UnresolvedAlias(cls, (params,))
 
 
+class _UnresolvedUnion:
+    """Union expression involving an unresolved generic stand-in, keeping every branch."""
+
+    __slots__ = ("members",)
+
+    def __init__(self, members: tuple[object, ...]) -> None:
+        self.members = members
+
+    def __call__(self) -> None:
+        # Callable, so typing accepts it as the first argument of Annotated.
+        raise TypeError("union contains a type that is not defined yet")
+
+    def __or__(self, other: object) -> _UnresolvedUnion:
+        if isinstance(other, _UnresolvedUnion):
+            return _UnresolvedUnion(self.members + other.members)
+        return _UnresolvedUnion((*self.members, other))
+
+    def __ror__(self, other: object) -> _UnresolvedUnion:
+        if isinstance(other, _UnresolvedUnion):
+            return _UnresolvedUnion(other.members + self.members)
+        return _UnresolvedUnion((other, *self.members))
+
+
 class _UnresolvedAlias:
     """A subscripted stand-in, such as ``LocalBox[int]`` before LocalBox exists."""
 
@@ -143,21 +167,33 @@ class _UnresolvedAlias:
         # Callable, so typing accepts it as the first argument of Annotated.
         raise TypeError(f"{self.origin.__name__} is not defined yet")
 
-    def __or__(self, other: object) -> _UnresolvedAlias:
-        return self
+    def __or__(self, other: object) -> _UnresolvedUnion:
+        if isinstance(other, _UnresolvedUnion):
+            return _UnresolvedUnion((self, *other.members))
+        return _UnresolvedUnion((self, other))
 
-    def __ror__(self, other: object) -> _UnresolvedAlias:
-        return self
+    def __ror__(self, other: object) -> _UnresolvedUnion:
+        if isinstance(other, _UnresolvedUnion):
+            return _UnresolvedUnion((*other.members, self))
+        return _UnresolvedUnion((other, self))
 
 
 class _AnnotationNamespace(dict[str, object]):
-    """Evaluation locals resolving names from a module, then builtins, then stand-ins."""
+    """Evaluation locals resolving names from locals, module globals, builtins, then stand-ins."""
 
-    def __init__(self, module_globals: Mapping[str, object], cls: type) -> None:
+    def __init__(
+        self,
+        module_globals: Mapping[str, object],
+        cls: type,
+        local_ns: Mapping[str, object] = {},
+    ) -> None:
         super().__init__({cls.__name__: cls})
         self._globals = module_globals
+        self._locals = local_ns
 
     def __missing__(self, key: str) -> object:
+        if key in self._locals:
+            return self._locals[key]
         if key in self._globals:
             return self._globals[key]
         if hasattr(builtins, key):
@@ -184,42 +220,73 @@ def _field_owner(cls: type, name: str) -> type:
 _MAX_ANNOTATION_UNWRAP: Final[int] = 8
 
 
-def _field_annotation(cls: type, field: dataclasses.Field[object]) -> object:
-    """Return a field's annotation, evaluating postponed and quoted annotations leniently."""
-    ann: object = field.type
+@dataclasses.dataclass(frozen=True, slots=True)
+class _EvalContext:
+    """Namespace context used to resolve postponed and nested ForwardRef/string annotations."""
+
+    module_globals: Mapping[str, object]
+    owner: type
+    local_ns: Mapping[str, object]
+
+
+def _field_eval_context(
+    cls: type,
+    field: dataclasses.Field[object],
+    caller_locals: Mapping[str, object],
+    caller_module: str | None,
+) -> _EvalContext:
     owner = _field_owner(cls, field.name)
     module = sys.modules.get(owner.__module__)
     module_globals: Mapping[str, object] = vars(module) if module is not None else {}
+    local_ns: Mapping[str, object] = (
+        caller_locals if owner is cls and caller_module == owner.__module__ else {}
+    )
+    return _EvalContext(module_globals=module_globals, owner=owner, local_ns=local_ns)
+
+
+def _eval_annotation_expr(field_name: str, expr: object, eval_ctx: _EvalContext) -> object:
+    """Evaluate a postponed string or ForwardRef annotation leniently."""
+    ann = expr
+    cur_globals = eval_ctx.module_globals
+    cur_locals = eval_ctx.local_ns
 
     for _ in range(_MAX_ANNOTATION_UNWRAP):
         if isinstance(ann, ForwardRef):
+            fwd_mod: object = getattr(ann, "__forward_module__", None)
+            if isinstance(fwd_mod, str) and fwd_mod in sys.modules:
+                cur_globals = vars(sys.modules[fwd_mod])
+                cur_locals = {}
             ann = ann.__forward_arg__
         if not isinstance(ann, str):
             return ann
         if not ann.strip():
             raise TypeError(
-                f"cannot evaluate empty annotation {ann!r} of field {field.name!r} "
+                f"cannot evaluate empty annotation {ann!r} of field {field_name!r} "
                 "to read its redaction tags"
             )
         try:
             ann = cast(
                 object,
-                eval(ann, dict(module_globals), _AnnotationNamespace(module_globals, owner)),
+                eval(
+                    ann,
+                    dict(cur_globals),
+                    _AnnotationNamespace(cur_globals, eval_ctx.owner, cur_locals),
+                ),
             )
         except Exception as exc:
             raise TypeError(
-                f"cannot evaluate the annotation {ann!r} of field {field.name!r} "
+                f"cannot evaluate the annotation {ann!r} of field {field_name!r} "
                 "to read its redaction tags"
             ) from exc
 
     raise TypeError(
-        f"annotation of field {field.name!r} remained a string after "
+        f"annotation of field {field_name!r} remained a string after "
         f"{_MAX_ANNOTATION_UNWRAP} evaluations"
     )
 
 
 def _is_unresolved(value: object) -> bool:
-    return isinstance(value, _UnresolvedAlias) or (
+    return isinstance(value, (_UnresolvedAlias, _UnresolvedUnion)) or (
         isinstance(value, type) and issubclass(value, _Unresolved)
     )
 
@@ -229,27 +296,62 @@ _NO_DEFAULT: Final[object] = getattr(typing, "NoDefault", object())
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _BoundAnnotation:
-    """Annotation paired with the TypeVar bindings in scope where it appeared."""
+    """Annotation paired with the TypeVar bindings, eval context, and alias stack in scope."""
 
     annotation: object
     env: Mapping[object, _BoundAnnotation]
+    seen: frozenset[int]
+    eval_ctx: _EvalContext
 
 
 def _extract_field_protection(
     field_name: str,
     annotation: object,
+    eval_ctx: _EvalContext,
     _env: Mapping[object, _BoundAnnotation] | None = None,
     _seen: frozenset[int] = frozenset(),
+    _tv_seen: frozenset[int] = frozenset(),
 ) -> _Protection:
     env: Mapping[object, _BoundAnnotation] = {} if _env is None else _env
 
+    if isinstance(annotation, (str, ForwardRef)):
+        annotation = _eval_annotation_expr(field_name, annotation, eval_ctx)
+
     # Resolve TypeVar bindings carried from parameterized PEP 695 TypeAliasType applications.
-    if annotation in env:
+    # Guard by type parameter class so unhashable args (such as Callable's parameter list)
+    # never fail a dict membership test.
+    if (
+        isinstance(annotation, (typing.TypeVar, typing.ParamSpec, typing.TypeVarTuple))
+        and annotation in env
+    ):
+        tv_id = id(annotation)
+        if tv_id in _tv_seen:
+            raise TypeError(
+                f"cyclic type parameter {annotation!r} on field {field_name!r} "
+                "cannot be resolved for redaction tags"
+            )
         bound = env[annotation]
-        return _extract_field_protection(field_name, bound.annotation, bound.env, _seen)
+        return _extract_field_protection(
+            field_name,
+            bound.annotation,
+            bound.eval_ctx,
+            bound.env,
+            bound.seen,
+            _tv_seen | {tv_id},
+        )
+
+    # Callable[[A, B], R] exposes its parameter list as a Python list in get_args().
+    if isinstance(annotation, list):
+        level = _Protection.PASSTHROUGH
+        for item in cast(list[object], annotation):
+            item_level = _extract_field_protection(field_name, item, eval_ctx, env, _seen, _tv_seen)
+            if item_level > level:
+                level = item_level
+        return level
 
     # Unwrap PEP 695 TypeAliasType (plain or parameterized) with TypeVar substitution and
-    # per-path cycle detection (so sibling uses of the same alias never false-positive).
+    # per-path cycle detection (so sibling or nested applications like Identity[Identity[T]]
+    # never false-positive while true alias cycles still raise TypeError).
     alias: TypeAliasType | None = None
     alias_args: tuple[object, ...] = ()
     if isinstance(annotation, TypeAliasType):
@@ -268,15 +370,28 @@ def _extract_field_protection(
                 "cannot be resolved for redaction tags"
             )
         next_seen = _seen | {alias_id}
+        alias_mod = sys.modules.get(alias.__module__) if isinstance(alias.__module__, str) else None
+        alias_eval_ctx = (
+            _EvalContext(
+                module_globals=vars(alias_mod),
+                owner=eval_ctx.owner,
+                local_ns=eval_ctx.local_ns if alias.__module__ == eval_ctx.owner.__module__ else {},
+            )
+            if alias_mod is not None
+            else eval_ctx
+        )
         type_params = alias.__type_params__
         child_env: dict[object, _BoundAnnotation] = {}
         for idx, tp in enumerate(type_params):
             if idx < len(alias_args):
-                child_env[tp] = _BoundAnnotation(alias_args[idx], env)
+                child_env[tp] = _BoundAnnotation(alias_args[idx], env, _seen, eval_ctx)
             else:
                 default: object = getattr(tp, "__default__", _NO_DEFAULT)
                 if default is not _NO_DEFAULT:
-                    child_env[tp] = _BoundAnnotation(default, env)
+                    # Bind PEP 696 defaults incrementally so chained defaults like
+                    # `type Chain[T = Annotated[str, SECRET], U = T] = U` resolve T.
+                    default_env: dict[object, _BoundAnnotation] = {**env, **child_env}
+                    child_env[tp] = _BoundAnnotation(default, default_env, _seen, alias_eval_ctx)
         try:
             value = alias.__value__
         except Exception as exc:
@@ -284,13 +399,25 @@ def _extract_field_protection(
                 f"cannot resolve type alias {alias.__name__!r} on field {field_name!r} "
                 "to read its redaction tags"
             ) from exc
-        level = _extract_field_protection(field_name, value, child_env, next_seen)
-        # Validate any extra/unused type arguments so typos or protection tags in them
-        # are never silently discarded.
+        level = _extract_field_protection(
+            field_name, value, alias_eval_ctx, child_env, next_seen, frozenset()
+        )
+        # Validate any extra/unused type arguments in the caller's scope so typos or
+        # protection tags in them are never silently discarded.
         for arg in alias_args:
-            arg_level = _extract_field_protection(field_name, arg, env, next_seen)
+            arg_level = _extract_field_protection(field_name, arg, eval_ctx, env, _seen, _tv_seen)
             if arg_level > level:
                 level = arg_level
+        return level
+
+    if isinstance(annotation, _UnresolvedUnion):
+        level = _Protection.PASSTHROUGH
+        for member in annotation.members:
+            member_level = _extract_field_protection(
+                field_name, member, eval_ctx, env, _seen, _tv_seen
+            )
+            if member_level > level:
+                level = member_level
         return level
 
     if isinstance(annotation, _UnresolvedAlias):
@@ -303,17 +430,23 @@ def _extract_field_protection(
             )
         level = _Protection.PASSTHROUGH
         for arg in annotation.args:
-            arg_level = _extract_field_protection(field_name, arg, env, _seen)
+            arg_level = _extract_field_protection(field_name, arg, eval_ctx, env, _seen, _tv_seen)
             if arg_level > level:
                 level = arg_level
         return level
 
     origin_val: object = get_origin(annotation)
+    if origin_val is typing.Literal:
+        # Literal values (e.g. Literal["secret"]) are runtime values, not type expressions.
+        return _Protection.PASSTHROUGH
+
     if origin_val is Annotated:
         args = get_args(annotation)
         level = _Protection.PASSTHROUGH
         if args:
-            inner_level = _extract_field_protection(field_name, args[0], env, _seen)
+            inner_level = _extract_field_protection(
+                field_name, args[0], eval_ctx, env, _seen, _tv_seen
+            )
             if inner_level > level:
                 level = inner_level
         for meta in args[1:]:
@@ -341,12 +474,87 @@ def _extract_field_protection(
     if generic_args:
         level = _Protection.PASSTHROUGH
         for arg in generic_args:
-            arg_level = _extract_field_protection(field_name, arg, env, _seen)
+            arg_level = _extract_field_protection(field_name, arg, eval_ctx, env, _seen, _tv_seen)
             if arg_level > level:
                 level = arg_level
         return level
 
     return _Protection.PASSTHROUGH
+
+
+def _key_may_carry_protection(key: object, depth: int = 0) -> bool:
+    if depth > _MAX_DEPTH:
+        return True
+    if contains_redactable(key):
+        return True
+    if isinstance(key, (tuple, frozenset)):
+        return any(_key_may_carry_protection(el, depth + 1) for el in cast(tuple[object, ...], key))
+    return bool(dataclasses.is_dataclass(key) and not isinstance(key, type))
+
+
+def _render_map_key(key: object) -> tuple[str, str, bool]:
+    """Render a mapping key as (text, type_name, redacted), failing closed on protected keys."""
+    cls = type(key)
+    type_name = f"{cls.__module__}.{cls.__qualname__}"
+    if _key_may_carry_protection(key):
+        return REDACTED, type_name, True
+    try:
+        text = str(key)
+    except Exception:
+        return REDACTED, type_name, True
+    return text, type_name, False
+
+
+def _protected_order_key(value: object) -> str:
+    """Render an already-protected value deterministically to break tied map-key sorts."""
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    except Exception:
+        return repr(value)
+
+
+def _protect_mapping(
+    m: Mapping[object, object],
+    floor: _Protection,
+    depth: int,
+    active: set[int],
+) -> dict[str, object]:
+    """Protect a mapping matching Go's redact.go: mask keys under MASK, positional on collision."""
+    entries: list[tuple[str, str, bool, object]] = []
+    positional = floor == _Protection.MASK
+    for k, v in m.items():
+        text, type_name, key_redacted = _render_map_key(k)
+        protected_val = _protect(v, floor, depth + 1, active)
+        positional = positional or key_redacted
+        entries.append((text, type_name, key_redacted, protected_val))
+    entries.sort(key=lambda e: (e[0], e[1]))
+    # Break any remaining (text, type_name) ties (for example multiple REDACTED
+    # keys) deterministically by the rendered protected value, matching Go.
+    i = 0
+    while i < len(entries):
+        j = i + 1
+        while (
+            j < len(entries) and entries[j][0] == entries[i][0] and entries[j][1] == entries[i][1]
+        ):
+            j += 1
+        if j > i + 1:
+            entries[i:j] = sorted(entries[i:j], key=lambda e: _protected_order_key(e[3]))
+        i = j
+    if not positional:
+        for idx in range(1, len(entries)):
+            if entries[idx][0] == entries[idx - 1][0]:
+                positional = True
+                break
+    out: dict[str, object] = {}
+    for pos, (text, _type_name, key_redacted, protected_val) in enumerate(entries):
+        if not positional:
+            out[text] = protected_val
+            continue
+        rendered_key = text
+        if floor == _Protection.MASK and not key_redacted:
+            rendered_key = _mask_string(rendered_key)
+        out[str(pos)] = {"key": rendered_key, "value": protected_val}
+    return out
 
 
 def _protect(value: object, floor: _Protection, depth: int, active: set[int]) -> object:
@@ -356,7 +564,7 @@ def _protect(value: object, floor: _Protection, depth: int, active: set[int]) ->
         return None
     if isinstance(value, (Secret, Masked)):
         return value._o11y_redact_value(floor, depth, active)  # pyright: ignore[reportPrivateUsage]
-    if hasattr(value, "_o11y_redact_value"):
+    if not isinstance(value, type) and hasattr(value, "_o11y_redact_value"):
         return cast(_Redactable, value)._o11y_redact_value(floor, depth, active)  # pyright: ignore[reportPrivateUsage]
     if isinstance(value, bool):
         return _mask_string("true" if value else "false") if floor == _Protection.MASK else value
@@ -377,8 +585,7 @@ def _protect(value: object, floor: _Protection, depth: int, active: set[int]) ->
     active.add(oid)
     try:
         if isinstance(value, Mapping):
-            m = cast(Mapping[object, object], value)
-            return {str(k): _protect(v, floor, depth + 1, active) for k, v in m.items()}
+            return _protect_mapping(cast(Mapping[object, object], value), floor, depth, active)
         if isinstance(value, Sequence):
             seq = cast(Sequence[object], value)
             return [_protect(el, floor, depth + 1, active) for el in seq]
@@ -390,7 +597,7 @@ def _protect(value: object, floor: _Protection, depth: int, active: set[int]) ->
     finally:
         active.discard(oid)
 
-    text = str(value)
+    text = str(cast(object, value))
     return _mask_string(text) if floor == _Protection.MASK else text
 
 
@@ -445,10 +652,23 @@ def redacted[C: type](cls: C) -> C:
     if not dataclasses.is_dataclass(cls):
         raise TypeError("@redacted must decorate a dataclass")
 
+    caller_locals: dict[str, object] = {}
+    caller_module: str | None = None
+    frame = inspect.currentframe()
+    try:
+        caller = frame.f_back if frame is not None else None
+        if caller is not None:
+            caller_locals = dict(caller.f_locals)
+            mod_name: object = caller.f_globals.get("__name__")
+            caller_module = mod_name if isinstance(mod_name, str) else None
+    finally:
+        del frame
+
     field_plans: list[tuple[str, _Protection]] = []
     for f in dataclasses.fields(cls):
-        ann = _field_annotation(cls, f)
-        prot = _extract_field_protection(f.name, ann)
+        eval_ctx = _field_eval_context(cls, f, caller_locals, caller_module)
+        ann = _eval_annotation_expr(f.name, f.type, eval_ctx)
+        prot = _extract_field_protection(f.name, ann, eval_ctx)
         field_plans.append((f.name, prot))
     plans_tuple = tuple(field_plans)
 
@@ -499,6 +719,8 @@ def redacted[C: type](cls: C) -> C:
 
 def contains_redactable(value: object) -> bool:
     """Fast check for whether value is a Secret, Masked, or @redacted instance."""
+    if isinstance(value, type):
+        return False
     return isinstance(value, (Secret, Masked)) or hasattr(value, "_o11y_redact_value")
 
 

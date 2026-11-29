@@ -22,7 +22,9 @@ from libo11y.redact import (
     json_default,
     redacted,
     render_redacted,
+    to_redacted_dict,
 )
+from libo11y.testing import start_recorder
 
 # Finding 5: annotations resolve under `from __future__ import annotations`.
 
@@ -436,3 +438,223 @@ def test_redacted_substitutes_generic_alias_args_and_handles_unions_and_containe
         @dataclasses.dataclass
         class _BadContainerArg:
             a: list[Annotated[str, "secrte"]]
+
+
+type _LoopAlias[T] = _LoopAlias[T]  # type: ignore[misc]
+
+
+def test_redacted_unresolved_unions_nested_generic_aliases_and_unhashable_args() -> None:
+    from typing import Literal
+
+    @redacted
+    @dataclasses.dataclass
+    class _ComplexAnnotations:
+        union_right: _LaterBox[int] | Annotated[str, SECRET]  # type: ignore[name-defined]  # noqa: F821
+        union_left: Annotated[str, SECRET] | _LaterBox[int]  # type: ignore[name-defined]  # noqa: F821
+        union_three: _UnknownPlain | _LaterBox[int] | Annotated[str, SECRET]  # type: ignore[name-defined]  # noqa: F821
+        nested_id: _IdentityAlias[_IdentityAlias[Annotated[str, SECRET]]]
+        fn_plain: Callable[[int], str]
+        fn_secret: Callable[[Annotated[str, SECRET]], None]
+        dict_meta: Annotated[str, {"meta": "info"}]
+        lit_secret: Literal["secret"]
+        lit_bogus: Literal["not-a-tag"]
+
+    class _LaterBox[T]:
+        pass
+
+    class _UnknownPlain:
+        pass
+
+    del _LaterBox, _UnknownPlain
+
+    inst = _ComplexAnnotations(
+        union_right="raw-u1",
+        union_left="raw-u2",
+        union_three="raw-u3",
+        nested_id="raw-nid",
+        fn_plain=str,
+        fn_secret=lambda _x: None,
+        dict_meta="visible-meta",
+        lit_secret="secret",
+        lit_bogus="not-a-tag",
+    )
+    rendered = to_redacted_dict(inst)
+    assert rendered["union_right"] == REDACTED
+    assert rendered["union_left"] == REDACTED
+    assert rendered["union_three"] == REDACTED
+    assert rendered["nested_id"] == REDACTED
+    assert rendered["fn_secret"] == REDACTED
+    assert rendered["dict_meta"] == "visible-meta"
+    assert rendered["lit_secret"] == "secret"
+    assert rendered["lit_bogus"] == "not-a-tag"
+    text = repr(inst)
+    for raw in ("raw-u1", "raw-u2", "raw-u3", "raw-nid"):
+        assert raw not in text
+
+    with pytest.raises(TypeError, match="unknown redaction tag"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _BadUnresolvedUnion:
+            x: _LaterBox2[int] | Annotated[str, "bogus_tag"]  # type: ignore[name-defined]  # noqa: F821
+
+    with pytest.raises(TypeError, match="cyclic type alias"):
+
+        @redacted
+        @dataclasses.dataclass
+        class _CyclicGeneric:
+            x: _LoopAlias[int]
+
+
+def test_redacted_nested_forward_refs_and_pep696_chained_defaults() -> None:
+    import sys
+    import types
+
+    # Build a real module WITHOUT `from __future__ import annotations` so typing constructs
+    # nested ForwardRef and raw str elements inside Optional[...], list[...], Annotated[...],
+    # and TypeAliasType.__value__.
+    mod_name = "_o11y_test_no_future_annotations"
+    mod = types.ModuleType(mod_name)
+    sys.modules[mod_name] = mod
+    try:
+        src = """
+import dataclasses
+from typing import Annotated, Literal, Optional
+from libo11y.redact import MASK, REDACTED, SECRET, redacted, to_redacted_dict
+
+type SecretStr = Annotated[str, SECRET]
+type QuotedAlias = "Annotated[str, SECRET]"
+
+@redacted
+@dataclasses.dataclass
+class NoFutureModel:
+    a: Optional["SecretStr"]
+    b: list["Annotated[str, SECRET]"]
+    c: list["SecretStr"]
+    d: Annotated["SecretStr", MASK]
+    e: QuotedAlias
+    f: Literal["secret"]
+"""
+        exec(compile(src, f"<{mod_name}>", "exec"), mod.__dict__)
+        model_cls = mod.__dict__["NoFutureModel"]
+        inst = model_cls(
+            a="raw-a",
+            b=["raw-b"],
+            c=["raw-c"],
+            d="raw-d",
+            e="raw-e",
+            f="secret",
+        )
+        rendered = to_redacted_dict(inst)
+        for key in ("a", "b", "c", "d", "e"):
+            assert rendered[key] == REDACTED, f"{key} leaked: {rendered[key]!r}"
+        assert rendered["f"] == "secret"
+        text = repr(inst)
+        for raw in ("raw-a", "raw-b", "raw-c", "raw-d", "raw-e"):
+            assert raw not in text
+
+        bad_src = """
+import dataclasses
+from typing import Annotated, Optional
+from libo11y.redact import redacted
+
+@redacted
+@dataclasses.dataclass
+class BadForwardRef:
+    x: Optional["Annotated[str, 'bogus']"]
+"""
+        with pytest.raises(TypeError, match="unknown redaction tag"):
+            exec(compile(bad_src, f"<{mod_name}-bad>", "exec"), mod.__dict__)
+
+        if sys.version_info >= (3, 13):
+            pep696_src = """
+import dataclasses
+from typing import Annotated
+from libo11y.redact import SECRET, redacted, to_redacted_dict
+
+type DefaultChain[T = Annotated[str, SECRET], U = T] = U
+
+@redacted
+@dataclasses.dataclass
+class ChainedDefaultModel:
+    secret: DefaultChain
+"""
+            exec(compile(pep696_src, f"<{mod_name}-pep696>", "exec"), mod.__dict__)
+            chain_inst = mod.__dict__["ChainedDefaultModel"](secret="raw-pep696")
+            assert to_redacted_dict(chain_inst) == {"secret": REDACTED}
+            assert "raw-pep696" not in repr(chain_inst)
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_redacted_class_object_does_not_crash_redaction_or_logging() -> None:
+    from libo11y.redact import contains_redactable
+
+    assert not contains_redactable(_Account)
+    rendered_cls = render_redacted(_Account)
+    assert isinstance(rendered_cls, str)
+
+    with start_recorder(service_name="redact-class-obj") as rec:
+        logger = rec.logger("redact.cls")
+        logger.info("logged class", extra={"model_cls": _Account})
+        assert len(rec.otel_logs()) == 1
+        assert rec.otel_logs()[0].log_record.body == "logged class"
+
+
+def test_redacted_maps_mask_keys_and_use_positional_entries_matching_go() -> None:
+    @redacted
+    @dataclasses.dataclass
+    class _MapHolder:
+        emails: Annotated[dict[str, int], MASK]
+        plain: dict[str, int]
+        by_secret: dict[object, int]
+        colliding: dict[object, int]
+        mixed_protected: dict[object, int]
+
+    inst = _MapHolder(
+        emails={"bob@example.com": 2, "alice@example.com": 1},
+        plain={"b": 2, "a": 1},
+        by_secret={Secret("tok-1"): 10, Secret("tok-2"): 20},
+        colliding={1: 10, "1": 20},
+        mixed_protected={Masked("pii-key"): 3, "plain": 4},
+    )
+    rendered = to_redacted_dict(inst)
+
+    # Under MASK floor: sorted by key text, both key and value masked, positional shape.
+    assert rendered["emails"] == {
+        "0": {"key": "X" * len("alice@example.com"), "value": "X"},
+        "1": {"key": "X" * len("bob@example.com"), "value": "X"},
+    }
+    # Under PASSTHROUGH with distinct unprotected keys: sorted plain shape.
+    assert rendered["plain"] == {"a": 1, "b": 2}
+    assert list(cast(dict[str, object], rendered["plain"]).keys()) == ["a", "b"]
+    # Protected keys never leak, never overwrite each other, and tie-break deterministically
+    # by rendered protected value regardless of dict insertion order (matching Go).
+    assert rendered["by_secret"] == {
+        "0": {"key": REDACTED, "value": 10},
+        "1": {"key": REDACTED, "value": 20},
+    }
+    reversed_order = _MapHolder(
+        emails={"alice@example.com": 1, "bob@example.com": 2},
+        plain={"a": 1, "b": 2},
+        by_secret={Secret("tok-2"): 20, Secret("tok-1"): 10},
+        colliding={"1": 20, 1: 10},
+        mixed_protected={"plain": 4, Masked("pii-key"): 3},
+    )
+    assert to_redacted_dict(reversed_order) == rendered
+    # Distinct keys with colliding str() text use positional shape (sorted by text, type_name).
+    assert rendered["colliding"] == {
+        "0": {"key": "1", "value": 10},
+        "1": {"key": "1", "value": 20},
+    }
+    # Mixed protected and plain keys use positional shape and keep both entries.
+    assert rendered["mixed_protected"] == {
+        "0": {"key": REDACTED, "value": 3},
+        "1": {"key": "plain", "value": 4},
+    }
+
+    encoded = json.dumps(inst, default=json_default)
+    text = repr(inst)
+    for raw in ("alice@example.com", "bob@example.com", "tok-1", "tok-2", "pii-key"):
+        assert raw not in encoded
+        assert raw not in text
