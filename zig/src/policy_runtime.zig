@@ -348,9 +348,12 @@ pub const Policy = struct {
     }
 };
 
+pub const pii_truncated = pii.truncated;
+
 const Ancestor = struct {
     is_map: bool,
     addr: usize,
+    len: usize,
 };
 
 const LogWalk = struct {
@@ -366,12 +369,12 @@ const LogWalk = struct {
         return true;
     }
 
-    fn enter(w: *LogWalk, is_map: bool, addr: usize) bool {
+    fn enter(w: *LogWalk, is_map: bool, addr: usize, len: usize) bool {
         for (w.ancestors[0..w.ancestor_len]) |a| {
-            if (a.is_map == is_map and a.addr == addr) return false;
+            if (a.is_map == is_map and a.addr == addr and a.len == len) return false;
         }
         if (w.ancestor_len >= w.ancestors.len) return false;
-        w.ancestors[w.ancestor_len] = .{ .is_map = is_map, .addr = addr };
+        w.ancestors[w.ancestor_len] = .{ .is_map = is_map, .addr = addr, .len = len };
         w.ancestor_len += 1;
         return true;
     }
@@ -405,10 +408,11 @@ const LogWalk = struct {
                 if (depth >= max_composite_depth or !w.spend()) return null;
                 if (pairs.len == 0) return .{ .map = &.{} };
                 const addr = @intFromPtr(pairs.ptr);
-                if (!w.enter(true, addr)) return null;
+                if (!w.enter(true, addr, pairs.len)) return null;
                 defer w.leave();
 
-                var kept = std.ArrayList(log_record.KeyValue).initCapacity(w.arena, pairs.len) catch return null;
+                const cap = @min(pairs.len, w.budget);
+                var kept = std.ArrayList(log_record.KeyValue).initCapacity(w.arena, cap) catch return null;
                 for (pairs) |member| {
                     if (!w.spend()) break;
                     if (w.classifyPair(prefix, member, depth + 1)) |m_kept| {
@@ -422,16 +426,17 @@ const LogWalk = struct {
                 if (depth >= max_composite_depth or !w.spend()) return null;
                 if (items.len == 0) return .{ .array = &.{} };
                 const addr = @intFromPtr(items.ptr);
-                if (!w.enter(false, addr)) return null;
+                if (!w.enter(false, addr, items.len)) return null;
                 defer w.leave();
 
-                var kept = std.ArrayList(log_record.Value).initCapacity(w.arena, items.len) catch return null;
+                const cap = @min(items.len, w.budget);
+                var kept = std.ArrayList(log_record.Value).initCapacity(w.arena, cap) catch return null;
                 for (items) |elem| {
-                    const is_comp = elem == .map or elem == .array;
-                    if (is_comp and !w.spend()) {
-                        break;
-                    }
-                    if (w.classifyValue(prefix, elem, depth + 1)) |e_kept| {
+                    if (w.budget == 0) break;
+                    if (elem != .map and elem != .array) {
+                        if (!w.spend()) break;
+                        kept.appendAssumeCapacity(elem);
+                    } else if (w.classifyValue(prefix, elem, depth + 1)) |e_kept| {
                         kept.appendAssumeCapacity(e_kept);
                     }
                 }
@@ -488,11 +493,12 @@ const PiiConversion = struct {
     const PiiAncestor = struct {
         is_map: bool,
         addr: usize,
+        len: usize,
     };
 
-    fn hasAncestor(c: *const PiiConversion, is_map: bool, addr: usize) bool {
+    fn hasAncestor(c: *const PiiConversion, is_map: bool, addr: usize, len: usize) bool {
         for (c.ancestors[0..c.ancestor_len]) |a| {
-            if (a.is_map == is_map and a.addr == addr) return true;
+            if (a.is_map == is_map and a.addr == addr and a.len == len) return true;
         }
         return false;
     }
@@ -513,10 +519,10 @@ const PiiConversion = struct {
             .array => |items| blk: {
                 if (items.len == 0) break :blk .{ .array = &.{} };
                 const addr = @intFromPtr(items.ptr);
-                if (c.hasAncestor(false, addr) or c.ancestor_len >= c.ancestors.len) {
+                if (c.hasAncestor(false, addr, items.len) or c.ancestor_len >= c.ancestors.len) {
                     break :blk .{ .string = pii.truncated };
                 }
-                c.ancestors[c.ancestor_len] = .{ .is_map = false, .addr = addr };
+                c.ancestors[c.ancestor_len] = .{ .is_map = false, .addr = addr, .len = items.len };
                 c.ancestor_len += 1;
                 defer c.ancestor_len -= 1;
                 const out = try c.arena.alloc(pii.Value, items.len);
@@ -526,10 +532,10 @@ const PiiConversion = struct {
             .map => |pairs| blk: {
                 if (pairs.len == 0) break :blk .{ .map = &.{} };
                 const addr = @intFromPtr(pairs.ptr);
-                if (c.hasAncestor(true, addr) or c.ancestor_len >= c.ancestors.len) {
+                if (c.hasAncestor(true, addr, pairs.len) or c.ancestor_len >= c.ancestors.len) {
                     break :blk .{ .string = pii.truncated };
                 }
-                c.ancestors[c.ancestor_len] = .{ .is_map = true, .addr = addr };
+                c.ancestors[c.ancestor_len] = .{ .is_map = true, .addr = addr, .len = pairs.len };
                 c.ancestor_len += 1;
                 defer c.ancestor_len -= 1;
                 const out = try c.arena.alloc(pii.Member, pairs.len);

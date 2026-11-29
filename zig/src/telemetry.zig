@@ -15,6 +15,7 @@ const error_handler_mod = @import("error_handler.zig");
 const goquote = @import("goquote.zig");
 const ids = @import("pipeline/ids.zig");
 const log_pipeline_mod = @import("log_pipeline.zig");
+const pii = @import("pii.zig");
 const policy_runtime = @import("policy_runtime.zig");
 const process_metrics_mod = @import("process_metrics.zig");
 const record_mod = @import("record.zig");
@@ -3017,26 +3018,192 @@ test "hashed wide array and cyclic map produce identical PII tokens on console, 
     });
     defer t.deinit();
 
-    // 1. Cyclic map under host.ip.
+    // 1. Cyclic map under host.ip must hash {"self":"truncated"} on every leg,
+    // matching direct policy classification and Go.
+    var cyclic_tok_buf: [pii.token_len]u8 = undefined;
+    const expected_cyclic_tok = pii.token(&cyclic_tok_buf, pii_key, "{\"self\":\"truncated\"}");
+
     var cyclic: [1]log_record.KeyValue = undefined;
     cyclic[0] = .{ .key = "self", .value = .{ .map = &cyclic } };
     const cyclic_attrs = [_]log_record.KeyValue{.{ .key = "host.ip", .value = .{ .map = &cyclic } }};
     t.logger().info(.background, "cyclic", @as([]const log_record.KeyValue, &cyclic_attrs));
     _ = t.forceFlush(.fromSeconds(5));
     const otlp_cyclic = log_record.find(log_exp.records.items[0].attributes, "host.ip").?.string;
-    try testing.expectEqualStrings(cap.last_tok.?, otlp_cyclic);
-    try testing.expect(std.mem.indexOf(u8, console.buf.items, otlp_cyclic) != null);
+    try testing.expectEqualStrings(expected_cyclic_tok, otlp_cyclic);
+    try testing.expectEqualStrings(expected_cyclic_tok, cap.last_tok.?);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, expected_cyclic_tok) != null);
 
-    // 2. Wide array (>2048 elements) under host.ip.
+    // 2. Wide array (>2048 elements) under host.ip matches pii.canonical exactly.
     const wide = try testing.allocator.alloc(log_record.Value, 2100);
     defer testing.allocator.free(wide);
-    for (wide, 0..) |*v, i| v.* = .{ .int = @intCast(i) };
+    const wide_pii = try testing.allocator.alloc(pii.Value, 2100);
+    defer testing.allocator.free(wide_pii);
+    for (wide, wide_pii, 0..) |*v, *pv, i| {
+        v.* = .{ .int = @intCast(i) };
+        pv.* = .{ .int = @intCast(i) };
+    }
+    const expected_wide_canon = try pii.canonical(testing.allocator, .{ .array = wide_pii });
+    defer testing.allocator.free(expected_wide_canon);
+    var wide_tok_buf: [pii.token_len]u8 = undefined;
+    const expected_wide_tok = pii.token(&wide_tok_buf, pii_key, expected_wide_canon);
+
     const wide_attrs = [_]log_record.KeyValue{.{ .key = "host.ip", .value = .{ .array = wide } }};
     t.logger().info(.background, "wide", @as([]const log_record.KeyValue, &wide_attrs));
     _ = t.forceFlush(.fromSeconds(5));
     const otlp_wide = log_record.find(log_exp.records.items[1].attributes, "host.ip").?.string;
-    try testing.expectEqualStrings(cap.last_tok.?, otlp_wide);
-    try testing.expect(std.mem.indexOf(u8, console.buf.items, otlp_wide) != null);
+    try testing.expectEqualStrings(expected_wide_tok, otlp_wide);
+    try testing.expectEqualStrings(expected_wide_tok, cap.last_tok.?);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, expected_wide_tok) != null);
+
+    // 3. Record.emitEvent produces the exact same token as Telemetry.event for
+    // a wide array under a hashed PII key.
+    var rec = record_mod.Record.init(testing.allocator, testing.io);
+    defer rec.deinit();
+    rec.setAttrs(@as([]const log_record.KeyValue, &wide_attrs));
+    rec.emitEvent(Context.background, t, "wide.record", .{});
+    t.event(.background, "wide.direct", @as([]const log_record.KeyValue, &wide_attrs));
+    _ = t.forceFlush(.fromSeconds(5));
+    const otlp_rec = log_record.find(log_exp.records.items[2].attributes, "host.ip").?.string;
+    const otlp_direct = log_record.find(log_exp.records.items[3].attributes, "host.ip").?.string;
+    try testing.expectEqualStrings(expected_wide_tok, otlp_rec);
+    try testing.expectEqualStrings(expected_wide_tok, otlp_direct);
+
+    // 4. With an attr_replacer active, a cyclic map under host.ip still hashes
+    // {"self":"truncated"} on every leg.
+    const PassThrough = struct {
+        fn replace(_: ?*anyopaque, _: []const []const u8, attr: log_record.KeyValue, _: Allocator) ?log_record.KeyValue {
+            return attr;
+        }
+    };
+    var log_exp_rep = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
+    defer log_exp_rep.deinit();
+    const t_rep = try init(testing.allocator, testing.io, .{
+        .service_name = "pii-legs-rep-svc",
+        .environment = "test",
+        .pii_mode = .hash,
+        .pii_hash_key = pii_key,
+        .console_enabled = false,
+        .log_exporter = log_exp_rep.exporter(),
+        .attr_replacer = .{ .ptr = null, .replace = PassThrough.replace },
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t_rep.deinit();
+    t_rep.logger().info(.background, "cyclic-rep", @as([]const log_record.KeyValue, &cyclic_attrs));
+    _ = t_rep.forceFlush(.fromSeconds(5));
+    const rep_cyclic = log_record.find(log_exp_rep.records.items[0].attributes, "host.ip").?.string;
+    try testing.expectEqualStrings(expected_cyclic_tok, rep_cyclic);
+
+    // 5. Empty map {} and [{}, 42] under host.ip hash "{}" and "[{},42]" on every
+    // leg, both with and without an attr_replacer.
+    var empty_tok_buf: [pii.token_len]u8 = undefined;
+    const expected_empty_tok = pii.token(&empty_tok_buf, pii_key, "{}");
+    const expected_arr_empty_canon = try pii.canonical(testing.allocator, .{
+        .array = &.{ .{ .map = &.{} }, .{ .int = 42 } },
+    });
+    defer testing.allocator.free(expected_arr_empty_canon);
+    var arr_empty_tok_buf: [pii.token_len]u8 = undefined;
+    const expected_arr_empty_tok = pii.token(&arr_empty_tok_buf, pii_key, expected_arr_empty_canon);
+
+    const empty_map_attrs = [_]log_record.KeyValue{.{ .key = "host.ip", .value = .{ .map = &.{} } }};
+    const arr_with_empty = [_]log_record.Value{ .{ .map = &.{} }, .{ .int = 42 } };
+    const arr_empty_attrs = [_]log_record.KeyValue{.{ .key = "host.ip", .value = .{ .array = &arr_with_empty } }};
+
+    t.logger().info(.background, "empty-map", @as([]const log_record.KeyValue, &empty_map_attrs));
+    t.logger().info(.background, "arr-empty-map", @as([]const log_record.KeyValue, &arr_empty_attrs));
+    _ = t.forceFlush(.fromSeconds(5));
+    try testing.expectEqualStrings(expected_empty_tok, log_record.find(log_exp.records.items[4].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_arr_empty_tok, log_record.find(log_exp.records.items[5].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_arr_empty_tok, cap.last_tok.?);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, expected_empty_tok) != null);
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, expected_arr_empty_tok) != null);
+
+    t_rep.logger().info(.background, "empty-map-rep", @as([]const log_record.KeyValue, &empty_map_attrs));
+    t_rep.logger().info(.background, "arr-empty-map-rep", @as([]const log_record.KeyValue, &arr_empty_attrs));
+    _ = t_rep.forceFlush(.fromSeconds(5));
+    try testing.expectEqualStrings(expected_empty_tok, log_record.find(log_exp_rep.records.items[1].attributes, "host.ip").?.string);
+    try testing.expectEqualStrings(expected_arr_empty_tok, log_record.find(log_exp_rep.records.items[2].attributes, "host.ip").?.string);
+
+    // 6. A wide unclassified scalar array before host.ip must not exhaust OTLP's
+    // CopyState and erase the later hashed host.ip token.
+    var ip_tok_buf: [pii.token_len]u8 = undefined;
+    const expected_ip_tok = pii.token(&ip_tok_buf, pii_key, "10.0.0.1");
+    const mixed_attrs = [_]log_record.KeyValue{
+        .{ .key = "wide_nums", .value = .{ .array = wide } },
+        .{ .key = "host.ip", .value = .{ .string = "10.0.0.1" } },
+    };
+    t.logger().info(.background, "wide-then-pii", @as([]const log_record.KeyValue, &mixed_attrs));
+    _ = t.forceFlush(.fromSeconds(5));
+    try testing.expectEqualStrings(expected_ip_tok, log_record.find(log_exp.records.items[6].attributes, "host.ip").?.string);
+}
+
+test "unclassified scalar arrays respect the 2048-node budget on console and extra sinks" {
+    var console: TestConsole = .{ .gpa = testing.allocator };
+    defer console.deinit();
+
+    const Cap = struct {
+        seen_len: usize = 0,
+        fn enabled(_: *anyopaque, _: Context, _: log_pipeline_mod.Level) bool {
+            return true;
+        }
+        fn emit(ptr: *anyopaque, _: Context, rec: log_pipeline_mod.SinkRecord) log_pipeline_mod.LogSink.SinkError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (log_record.find(rec.attributes, "nums")) |v| {
+                self.seen_len = v.array.len;
+            }
+        }
+        fn sink(self: *@This()) log_pipeline_mod.LogSink {
+            return .{ .ptr = self, .vtable = &.{ .enabled = enabled, .emit = emit } };
+        }
+    };
+    var cap: Cap = .{};
+    const extra_sinks = [_]log_pipeline_mod.LogSink{cap.sink()};
+
+    const t = try init(testing.allocator, testing.io, .{
+        .service_name = "wide-scalar-svc",
+        .environment = "test",
+        .console_writer = console.writer(),
+        .extra_log_sinks = &extra_sinks,
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t.deinit();
+
+    const raw = try testing.allocator.alloc(log_record.Value, 10_000);
+    defer testing.allocator.free(raw);
+    for (raw, 0..) |*v, i| v.* = .{ .int = @intCast(i) };
+    const attrs = [_]log_record.KeyValue{.{ .key = "nums", .value = .{ .array = raw } }};
+    t.logger().info(.background, "many-ints", @as([]const log_record.KeyValue, &attrs));
+
+    try testing.expect(cap.seen_len > 0);
+    try testing.expect(cap.seen_len <= policy_runtime.composite_walk_budget);
+    // Element 9999 must not appear on the console leg either.
+    try testing.expect(std.mem.indexOf(u8, console.buf.items, "9999") == null);
+}
+
+test "Telemetry.event drops event on OTLP leg when attribute value length limit truncates event.name" {
+    var log_exp = log_processor.InMemoryLogExporter.init(testing.allocator, testing.io);
+    defer log_exp.deinit();
+
+    const env_pairs = [_][2][]const u8{
+        .{ "OTEL_TRACES_EXPORTER", "none" },
+        .{ "OTEL_METRICS_EXPORTER", "none" },
+        .{ "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "0" },
+    };
+    const t = try init(testing.allocator, testing.io, .{
+        .env = .{ .pairs = &env_pairs },
+        .service_name = "event-val-limit",
+        .environment = "test",
+        .console_enabled = false,
+        .log_exporter = log_exp.exporter(),
+        .runtime_metrics = false,
+        .startup_summary = false,
+    });
+    defer t.deinit();
+
+    t.event(.background, "order.placed", .{ .order_id = "o1" });
+    _ = t.forceFlush(.fromSeconds(5));
+    try testing.expectEqual(@as(usize, 0), log_exp.records.items.len);
 }
 
 test "Telemetry.event drops event on OTLP leg when OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT=0" {

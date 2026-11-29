@@ -327,6 +327,7 @@ const CopyRules = struct {
 const Ancestor = struct {
     is_map: bool,
     addr: usize,
+    len: usize,
 };
 
 const CopyState = struct {
@@ -334,9 +335,9 @@ const CopyState = struct {
     ancestors: [max_value_depth]Ancestor = undefined,
     ancestor_len: usize = 0,
 
-    fn contains(s: *const CopyState, is_map: bool, addr: usize) bool {
+    fn contains(s: *const CopyState, is_map: bool, addr: usize, len: usize) bool {
         for (s.ancestors[0..s.ancestor_len]) |a| {
-            if (a.is_map == is_map and a.addr == addr) return true;
+            if (a.is_map == is_map and a.addr == addr and a.len == len) return true;
         }
         return false;
     }
@@ -371,11 +372,13 @@ fn copyAttributes(arena: Allocator, attrs: []const KeyValue, limits: Limits) All
     };
     const depth = if (limits.attribute_value_depth) |d| @min(d, max_value_depth) else max_value_depth;
     const rules: CopyRules = .{ .remaining_depth = depth, .max_len = limits.attribute_value_length };
-    var state: CopyState = .{};
-    for (unique.items) |*a| a.* = .{
-        .key = try arena.dupe(u8, a.key),
-        .value = try copyValue(arena, a.value, rules, &state),
-    };
+    for (unique.items) |*a| {
+        var state: CopyState = .{};
+        a.* = .{
+            .key = try arena.dupe(u8, a.key),
+            .value = try copyValue(arena, a.value, rules, &state),
+        };
+    }
     return .{ .attributes = unique.items, .dropped = dropped };
 }
 
@@ -397,8 +400,8 @@ fn copyValue(arena: Allocator, value: Value, rules: CopyRules, state: *CopyState
         .array => |items| {
             if (items.len == 0) return .{ .array = &.{} };
             const addr = @intFromPtr(items.ptr);
-            if (state.contains(false, addr) or state.ancestor_len >= state.ancestors.len) return .empty;
-            state.ancestors[state.ancestor_len] = .{ .is_map = false, .addr = addr };
+            if (state.contains(false, addr, items.len) or state.ancestor_len >= state.ancestors.len) return .empty;
+            state.ancestors[state.ancestor_len] = .{ .is_map = false, .addr = addr, .len = items.len };
             state.ancestor_len += 1;
             defer state.ancestor_len -= 1;
 
@@ -413,8 +416,8 @@ fn copyValue(arena: Allocator, value: Value, rules: CopyRules, state: *CopyState
         .map => |pairs| {
             if (pairs.len == 0) return .{ .map = &.{} };
             const addr = @intFromPtr(pairs.ptr);
-            if (state.contains(true, addr) or state.ancestor_len >= state.ancestors.len) return .empty;
-            state.ancestors[state.ancestor_len] = .{ .is_map = true, .addr = addr };
+            if (state.contains(true, addr, pairs.len) or state.ancestor_len >= state.ancestors.len) return .empty;
+            state.ancestors[state.ancestor_len] = .{ .is_map = true, .addr = addr, .len = pairs.len };
             state.ancestor_len += 1;
             defer state.ancestor_len -= 1;
 
