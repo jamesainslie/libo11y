@@ -355,6 +355,9 @@ func TestOwnersAreSeparateMetrics(t *testing.T) {
 			if v, ok := sm.Scope.Attributes.Value("service.name"); ok && v.AsString() == "" {
 				t.Fatalf("ownedFirst=%v: emitted empty service.name scope attribute: %+v", ownedFirst, sm.Scope)
 			}
+			if _, bad := sm.Scope.Attributes.Value("o11y.metric.conflict"); bad {
+				t.Fatalf("ownedFirst=%v: emitted reserved o11y.metric.conflict scope attribute: %+v", ownedFirst, sm.Scope)
+			}
 			seenNames := map[string]bool{}
 			for _, m := range sm.Metrics {
 				if seenNames[m.Name] {
@@ -362,6 +365,100 @@ func TestOwnersAreSeparateMetrics(t *testing.T) {
 				}
 				seenNames[m.Name] = true
 			}
+		}
+		if ownedFirst {
+			if v, ok := sms[1].Scope.Attributes.Value("o11yrum.metric.conflict"); !ok || !v.AsBool() {
+				t.Fatalf("ownedFirst=true: want o11yrum.metric.conflict=true on second scope, got %+v", sms[1].Scope)
+			}
+		}
+	}
+}
+
+func TestScopeTupleIdentityAndConflictPreservesAttrs(t *testing.T) {
+	a := New(10, time.Now)
+	attrs := attribute.NewSet(attribute.String("shop.module", "checkout"))
+	d1 := Desc{
+		Owner:           "a",
+		Scope:           "app",
+		ScopeVersion:    "1.0.0",
+		ScopeSchemaURL:  "https://opentelemetry.io/schemas/1.40.0",
+		ScopeAttributes: attrs,
+		Name:            "x",
+		Unit:            "1",
+		Kind:            Sum,
+		Monotonic:       true,
+	}
+	// Same scope tuple, incompatible definition from owner "b": must isolate
+	// while keeping ScopeVersion, ScopeSchemaURL, and pre-existing ScopeAttributes.
+	d2 := d1
+	d2.Owner = "b"
+	d2.Kind = Histogram
+	d2.Unit = "s"
+	d2.Monotonic = false
+	d2.Bounds = []float64{1}
+	// Different ScopeVersion: completely distinct scope, no conflict with d1.
+	d3 := d1
+	d3.ScopeVersion = "2.0.0"
+	// Caller supplying reserved conflict key service.name="b" in ScopeAttributes
+	// must have it stripped so it cannot collide with d2's conflict scope.
+	d4 := d1
+	d4.Owner = "c"
+	d4.ScopeAttributes = attribute.NewSet(
+		attribute.String("shop.module", "checkout"),
+		attribute.String("service.name", "b"),
+	)
+
+	if err := a.Add(d1, attribute.NewSet(attribute.String("service.name", "a")), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Record(d2, attribute.NewSet(attribute.String("service.name", "b")), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Add(d3, attribute.NewSet(attribute.String("service.name", "a")), 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Add(d4, attribute.NewSet(attribute.String("service.name", "c")), 2); err != nil {
+		t.Fatal(err)
+	}
+
+	sms := a.Produce()
+	if len(sms) != 3 {
+		t.Fatalf("got %d ScopeMetrics, want 3 (v1 primary, v1 conflict b, v2): %+v", len(sms), sms)
+	}
+	// Primary scope keeps v1, schemaURL, shop.module=checkout, and merges a + c (d4).
+	if sms[0].Scope.Version != "1.0.0" || sms[0].Scope.SchemaURL != d1.ScopeSchemaURL {
+		t.Fatalf("primary scope metadata = %+v", sms[0].Scope)
+	}
+	if v, ok := sms[0].Scope.Attributes.Value("shop.module"); !ok || v.AsString() != "checkout" {
+		t.Fatalf("primary scope lost shop.module: %+v", sms[0].Scope)
+	}
+	if _, leaked := sms[0].Scope.Attributes.Value("service.name"); leaked {
+		t.Fatalf("primary scope kept reserved service.name: %+v", sms[0].Scope)
+	}
+	if pts := sms[0].Metrics[0].Data.(metricdata.Sum[float64]).DataPoints; len(pts) != 2 {
+		t.Fatalf("primary merged points = %d, want 2", len(pts))
+	}
+	// Conflicting scope for b preserves v1, schemaURL, shop.module=checkout, and adds service.name=b.
+	if sms[1].Scope.Version != "1.0.0" || sms[1].Scope.SchemaURL != d1.ScopeSchemaURL {
+		t.Fatalf("conflict scope metadata = %+v", sms[1].Scope)
+	}
+	if v, ok := sms[1].Scope.Attributes.Value("shop.module"); !ok || v.AsString() != "checkout" {
+		t.Fatalf("conflict scope lost shop.module: %+v", sms[1].Scope)
+	}
+	if v, ok := sms[1].Scope.Attributes.Value("service.name"); !ok || v.AsString() != "b" {
+		t.Fatalf("conflict scope missing service.name=b: %+v", sms[1].Scope)
+	}
+	// Distinct version scope keeps v2.
+	if sms[2].Scope.Version != "2.0.0" {
+		t.Fatalf("v2 scope = %+v", sms[2].Scope)
+	}
+	for _, sm := range sms {
+		seen := map[string]bool{}
+		for _, m := range sm.Metrics {
+			if seen[m.Name] {
+				t.Fatalf("duplicate metric name %q in scope %+v", m.Name, sm.Scope)
+			}
+			seen[m.Name] = true
 		}
 	}
 }

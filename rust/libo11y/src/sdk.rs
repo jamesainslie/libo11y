@@ -218,8 +218,11 @@ impl Sdk {
     /// batch that upstream's processors would otherwise report as success.
     ///
     /// A signal that [`Sdk::force_flush`] is still flushing shuts down once
-    /// that flush ends. If the deadline comes first, the signal is reported
-    /// as timed out and its provider is stopped when the flush ends.
+    /// that flush ends (for traces with registered processors, per-processor
+    /// serialization lets healthy processors shut down immediately). If the
+    /// deadline comes first, the signal is reported as timed out alongside any
+    /// export failures recorded before the deadline, and its provider is
+    /// stopped when the flush ends.
     ///
     /// Each failed signal is also reported as an `o11y.telemetry.dropped`
     /// event to the log sinks still running. The events are written on a

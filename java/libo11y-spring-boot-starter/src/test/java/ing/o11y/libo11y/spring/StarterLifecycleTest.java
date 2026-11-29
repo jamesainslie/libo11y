@@ -11,11 +11,16 @@ import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.core.Appender;
 import ch.qos.logback.core.ConsoleAppender;
 import ing.o11y.libo11y.O11y;
+import ing.o11y.libo11y.O11yException;
 import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.logback.O11yLogbackAppender;
 import ing.o11y.libo11y.micrometer.SensitivityMeterFilter;
 import io.micrometer.core.instrument.config.MeterFilter;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.sdk.logs.data.LogRecordData;
+import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
+import io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -74,31 +79,141 @@ class StarterLifecycleTest {
     }
 
     @Test
-    void twoContextsInOneJvmStartWithTheDefaults() {
+    void twoContextsInOneJvmCoexistWithExplicitRootOwnershipAndSecondDefaultFailsFast() {
         runner.run(first -> {
             assertNull(first.getStartupFailure());
-            runner.run(second -> {
+            // Explicit ownership: secondary context opts out of shared root Logback capture.
+            runner.withPropertyValues("libo11y.install-logback-appender=false").run(second -> {
                 assertNull(second.getStartupFailure());
                 assertFalse(first.getBean(Telemetry.class) == second.getBean(Telemetry.class));
+            });
+            // A second context trying to claim the already-owned shared root LoggerContext fails fast.
+            runner.run(conflicting -> {
+                Throwable failure = conflicting.getStartupFailure();
+                assertNotNull(failure);
+                Throwable cause = failure;
+                while (cause != null && !(cause instanceof O11yException)) {
+                    cause = cause.getCause();
+                }
+                assertNotNull(cause, "expected O11yException cause, got: " + failure);
+                O11yException ex = (O11yException) cause;
+                assertEquals(O11yException.ErrorCode.ALREADY_SETUP, ex.code());
+                var analysis = new O11yFailureAnalyzer().analyze(ex);
+                assertNotNull(analysis);
+                assertTrue(analysis.getAction().contains("LoggerContext"), analysis.getAction());
             });
             assertNull(O11y.global(), "the starter must never install process globals");
         });
     }
 
     @Test
-    void eachContextOwnsItsLogbackAppender() {
+    void twoContextsWithIsolatedLoggerContextsKeepCollectorsAndPoliciesSeparate() {
+        LoggerContext ctxA = new LoggerContext();
+        LoggerContext ctxB = new LoggerContext();
+        InMemoryLogRecordExporter exporterA = InMemoryLogRecordExporter.create();
+        InMemoryLogRecordExporter exporterB = InMemoryLogRecordExporter.create();
+        try {
+            runner.withUserConfiguration(Capture.class)
+                    .withBean(LoggerContext.class, () -> ctxA)
+                    .withBean(
+                            O11yOptionsCustomizer.class,
+                            () -> b -> b.addLogRecordProcessor(SimpleLogRecordProcessor.create(exporterA)))
+                    .withPropertyValues("libo11y.pii-mode=drop")
+                    .run(first -> {
+                        assertNull(first.getStartupFailure());
+                        runner.withUserConfiguration(Capture.class)
+                                .withBean(LoggerContext.class, () -> ctxB)
+                                .withBean(
+                                        O11yOptionsCustomizer.class,
+                                        () -> b -> b.addLogRecordProcessor(SimpleLogRecordProcessor.create(exporterB)))
+                                .withPropertyValues(
+                                        "libo11y.pii-mode=hash",
+                                        "libo11y.pii-hash-key=0123456789abcdef0123456789abcdef")
+                                .run(second -> {
+                                    assertNull(second.getStartupFailure());
+
+                                    ctxA.getLogger("tenant.a")
+                                            .atInfo()
+                                            .addKeyValue("host.ip", "10.0.0.1")
+                                            .log("only-in-context-a");
+                                    ctxB.getLogger("tenant.b")
+                                            .atInfo()
+                                            .addKeyValue("host.ip", "10.0.0.2")
+                                            .log("only-in-context-b");
+
+                                    List<LogRecordData> logsA = exporterA.getFinishedLogRecordItems();
+                                    List<LogRecordData> logsB = exporterB.getFinishedLogRecordItems();
+
+                                    LogRecordData fromA = logsA.stream()
+                                            .filter(r -> r.getBodyValue() != null
+                                                    && "only-in-context-a"
+                                                            .equals(r.getBodyValue()
+                                                                    .asString()))
+                                            .findFirst()
+                                            .orElseThrow();
+                                    assertNull(
+                                            fromA.getAttributes().get(AttributeKey.stringKey("host.ip")),
+                                            "context A drops PII");
+                                    assertTrue(
+                                            logsA.stream()
+                                                    .noneMatch(r -> r.getBodyValue() != null
+                                                            && "only-in-context-b"
+                                                                    .equals(r.getBodyValue()
+                                                                            .asString())),
+                                            "context B logs must never leak into context A's collector");
+
+                                    LogRecordData fromB = logsB.stream()
+                                            .filter(r -> r.getBodyValue() != null
+                                                    && "only-in-context-b"
+                                                            .equals(r.getBodyValue()
+                                                                    .asString()))
+                                            .findFirst()
+                                            .orElseThrow();
+                                    String hashedIp = fromB.getAttributes().get(AttributeKey.stringKey("host.ip"));
+                                    assertNotNull(hashedIp);
+                                    assertTrue(hashedIp.startsWith("hmac-sha256:"), hashedIp);
+                                    assertTrue(
+                                            logsB.stream()
+                                                    .noneMatch(r -> r.getBodyValue() != null
+                                                            && "only-in-context-a"
+                                                                    .equals(r.getBodyValue()
+                                                                            .asString())),
+                                            "context A logs must never leak into context B's collector");
+                                });
+
+                        // Closing context B leaves context A's isolated appender attached and working.
+                        Capture captureA = first.getBean(Capture.class);
+                        captureA.entries.clear();
+                        ctxA.getLogger("tenant.a").info("still-routed-in-a");
+                        assertTrue(
+                                captureA.entries.stream().anyMatch(e -> "still-routed-in-a".equals(e.message())),
+                                "context A must still receive logs on its LoggerContext: " + captureA.entries);
+                    });
+        } finally {
+            ctxA.stop();
+            ctxB.stop();
+        }
+    }
+
+    @Test
+    void closingOwnerRestoresSharedRootLoggerForSubsequentContext() {
         int before = libo11yAppenders();
         runner.withUserConfiguration(Capture.class).run(first -> {
             assertEquals(before + 1, libo11yAppenders());
-            runner.withUserConfiguration(Capture.class).run(second -> assertEquals(before + 2, libo11yAppenders()));
-            assertEquals(before + 1, libo11yAppenders(), "closing one context must leave the other's appender");
-
             Capture capture = first.getBean(Capture.class);
             capture.entries.clear();
-            LoggerFactory.getLogger("lifecycle.check").info("still routed");
-            assertTrue(
-                    capture.entries.stream().anyMatch(e -> "still routed".equals(e.message())),
-                    "the first context must still receive SLF4J logs: " + capture.entries);
+            LoggerFactory.getLogger("lifecycle.check").info("first-routed");
+            assertTrue(capture.entries.stream().anyMatch(e -> "first-routed".equals(e.message())));
+        });
+        assertEquals(before, libo11yAppenders());
+
+        runner.withUserConfiguration(Capture.class).run(second -> {
+            assertNull(second.getStartupFailure());
+            assertEquals(before + 1, libo11yAppenders());
+            Capture capture = second.getBean(Capture.class);
+            capture.entries.clear();
+            LoggerFactory.getLogger("lifecycle.check").info("second-routed");
+            assertTrue(capture.entries.stream().anyMatch(e -> "second-routed".equals(e.message())));
         });
         assertEquals(before, libo11yAppenders());
     }
@@ -165,8 +280,6 @@ class StarterLifecycleTest {
             consoleOn.run(first -> {
                 assertNull(first.getStartupFailure());
                 assertEquals(List.of(), rootConsoles(), "the root console would print every SLF4J line twice");
-                consoleOn.run(second -> assertEquals(List.of(), rootConsoles()));
-                assertEquals(List.of(), rootConsoles(), "the first context still owns the console");
 
                 LoggerFactory.getLogger("lifecycle.console").info("printed once");
                 String console = first.getBean(Capture.class).console.toString(StandardCharsets.UTF_8);
@@ -175,7 +288,7 @@ class StarterLifecycleTest {
                         console.lines().filter(l -> l.contains("printed once")).count(),
                         console);
             });
-            assertEquals(before, rootConsoles(), "closing the last context must restore the root console");
+            assertEquals(before, rootConsoles(), "closing the owning context must restore the root console");
         } finally {
             root().detachAppender(boot);
             boot.stop();

@@ -111,7 +111,9 @@ func (h *Handler) ingest(w http.ResponseWriter, r *http.Request, sig Signal) {
 		// the gateway's own metrics, or dropped without a producer.
 		drops = v.metrics(d.metrics)
 		if h.derive == nil {
-			drops[reasonNoProducer] += metricPoints(d.metrics)
+			if n := metricPoints(d.metrics); n > 0 {
+				drops[reasonNoProducer] += n
+			}
 			break
 		}
 		for reason, n := range h.derive.appMetrics(service, d.metrics) {

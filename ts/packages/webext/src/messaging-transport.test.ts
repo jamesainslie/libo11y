@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ChromeLike } from "./chrome.ts";
 import { createMessagingTransport } from "./messaging-transport.ts";
+import { isExportMessage } from "./protocol.ts";
 import { createFakeExtension } from "./test-support/fake-chrome.ts";
 
 function chromeSending(send: (message: unknown) => Promise<unknown>): ChromeLike & { sent: unknown[] } {
@@ -20,12 +21,25 @@ function chromeSending(send: (message: unknown) => Promise<unknown>): ChromeLike
   };
 }
 
-test("each batch goes to the worker as an ExportMessage, body unchanged", async () => {
+test("each batch goes to the worker as an ExportMessage with the observed generation", async () => {
   const chrome = chromeSending(async () => ({ libo11y: 1, type: "export-reply", ok: true }));
   const body = JSON.stringify({ resourceSpans: [{ scopeSpans: [] }] });
-  const result = await createMessagingTransport(chrome).send({ signal: "traces", body, mode: "normal" });
+  const result = await createMessagingTransport(chrome, undefined, () => 4).send({
+    signal: "traces",
+    body,
+    mode: "normal",
+  });
   assert.deepEqual(result, { kind: "ok" });
-  assert.deepEqual(chrome.sent, [{ libo11y: 1, type: "export", signal: "traces", body }]);
+  assert.deepEqual(chrome.sent, [{ libo11y: 1, type: "export", signal: "traces", body, revocation: 4 }]);
+});
+
+test("an export frame accepts only a nonnegative safe integer as its optional generation", () => {
+  const frame = { libo11y: 1, type: "export", signal: "logs", body: "{}" };
+  assert.equal(isExportMessage(frame), true);
+  assert.equal(isExportMessage({ ...frame, revocation: 0 }), true);
+  for (const revocation of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1", null]) {
+    assert.equal(isExportMessage({ ...frame, revocation }), false);
+  }
 });
 
 test("the mode is ignored: unload sends by messaging too", async () => {

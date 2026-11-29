@@ -62,6 +62,7 @@ export interface ExportMessage {
     readonly body: string;
     // (undocumented)
     readonly libo11y: typeof PROTOCOL_VERSION;
+    readonly revocation?: number;
     // (undocumented)
     readonly signal: OtlpSignal;
     // (undocumented)

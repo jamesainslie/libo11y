@@ -4,7 +4,8 @@
  * claims a few entries at a time with a lease and removes each one once it is handed over, so two
  * tabs that both see the session become kept send each batch once. A flush leases only the batches
  * keep accepts, so another session's batches stay claimable while it sends. A clear or close ends
- * every flush begun before it.
+ * every flush begun before it, and close closes the queue once the batches already handed over are
+ * removed.
  * Where IndexedDB is unavailable, openQueue gives a memory queue and a reload loses it. The queue
  * is opened on first use, so a caller that uses it only after consent creates no database before
  * consent.
@@ -47,6 +48,8 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
   let closed = false;
   // Bumped by clear and close.
   let epoch = 0;
+  /** Settles once every batch handed over so far is removed or failed, for close to wait on. */
+  let handing: Promise<unknown> = Promise.resolve();
   const queue = (): Promise<PersistentQueue | undefined> => {
     opening ??= opts.open().catch((err: unknown) => {
       diag.warn("o11y: rum: the retention buffer could not open", err);
@@ -85,9 +88,12 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
             if (keep !== undefined && !keep(b)) continue;
             // The delivery keeps a retryable failure in its own retry queue, so the entry is done here,
             // and a batch handed over is removed even when the flush ends meanwhile.
-            await delivery.deliver({ signal: b.signal, body: b.body });
-            sent++;
-            await q.remove([b.id]);
+            const handed = delivery.deliver({ signal: b.signal, body: b.body }).then(() => {
+              sent++;
+              return q.remove([b.id]);
+            });
+            handing = Promise.allSettled([handing, handed]);
+            await handed;
           }
         }
       } catch (err) {
@@ -127,7 +133,9 @@ export function createRetentionBuffer(opts: RetentionBufferOptions): RetentionBu
     close() {
       closed = true;
       epoch++;
-      void opening?.then((q) => q?.close());
+      // The queue stays open until the batches already handed over are removed, so a later page
+      // never sends them again.
+      void handing.then(() => opening?.then((q) => q?.close()));
     },
   };
 }

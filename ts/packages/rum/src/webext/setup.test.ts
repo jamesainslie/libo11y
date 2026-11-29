@@ -7,7 +7,7 @@ import { CONSENT_STORAGE_KEY } from "../../../webext/src/consent-sync.ts";
 import { type ExportMessage, isExportMessage } from "../../../webext/src/protocol.ts";
 import { createFakeExtension, type FakeExtension } from "../../../webext/src/test-support/fake-chrome.ts";
 import { installRumBootstrapOn, takeBootstrap } from "../bootstrap/buffer.ts";
-import { CONFIG_STORAGE_KEY, remoteConfig } from "../config/remote.ts";
+import { CONFIG_PINNED_STORAGE_KEY, CONFIG_STORAGE_KEY, remoteConfig } from "../config/remote.ts";
 import type { CollectorName, RumRuntime } from "../contracts/runtime.ts";
 import { errorsWith } from "../errors/collector.ts";
 import { longAnimationFrames } from "../loaf.ts";
@@ -15,6 +15,7 @@ import { resources } from "../resources/collector.ts";
 import { SESSION_STORAGE_KEY } from "../session/local-store.ts";
 import { runtimeOf } from "../setup.ts";
 import { createFakeStorage } from "../test-support/fake-storage.ts";
+import { withGlobals } from "../test-support/globals.ts";
 import { views } from "../views/collector.ts";
 import { vitals } from "../vitals/collector.ts";
 import { contentScope, errorSourceUrl } from "./scope.ts";
@@ -576,6 +577,44 @@ test("a resolved revoke has already removed the session and the configuration ca
   await t.consent.revoke();
   assert.equal(ext.sessionStored.has(SESSION_STORAGE_KEY), false);
   assert.equal(ext.stored.has(CONFIG_STORAGE_KEY), false);
+});
+
+test("a content script pins and revokes without navigator.locks, even where location reads as the extension's", async () => {
+  const ext = createFakeExtension(EXT_ID);
+  ext.stored.set(CONSENT_STORAGE_KEY, "granted");
+  ext.stored.set(CONFIG_STORAGE_KEY, JSON.stringify({ etag: '"c1"', body: { version: "c1", config: {} } }));
+  fakeWorker(ext);
+  const requested: string[] = [];
+  const restore = withGlobals({
+    navigator: {
+      locks: {
+        async request(name: string, cb: () => Promise<void>) {
+          requested.push(name);
+          await cb();
+        },
+      },
+    },
+    location: { href: `${BASE_URL}page.html` },
+  });
+  try {
+    const r = rig(ext, "content", {
+      fetch: (() => new Promise(() => {})) as unknown as typeof globalThis.fetch,
+    });
+    const t = await start(
+      {
+        ...OPTS,
+        context: "content",
+        rum: { remoteConfig: remoteConfig({ url: "https://app.test/_o11y/v1/config" }) },
+      },
+      r.deps,
+    );
+    await until(() => ext.stored.has(CONFIG_PINNED_STORAGE_KEY), "the session's document pinned");
+    await t.consent.revoke();
+    assert.equal(ext.stored.has(CONFIG_PINNED_STORAGE_KEY), false);
+    assert.deepEqual(requested, [], "the host page's lock manager is never used");
+  } finally {
+    restore();
+  }
 });
 
 test("a context that starts denied has removed what an earlier context stored once setup resolves", async () => {

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"math"
 	"regexp"
+	"slices"
+	"strings"
 	"sync"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -38,24 +40,30 @@ const (
 	maxAppLabelLen = 256
 )
 
-// keyOverflow marks the aggregator's overflow series. Only the gateway
-// sets it.
-const keyOverflow = "otel.metric.overflow"
+// keyOverflow and keyMetricConflict are gateway-owned metric attributes that
+// clients may not supply.
+const (
+	keyOverflow       = "otel.metric.overflow"
+	keyMetricConflict = "o11yrum.metric.conflict"
+)
 
 // instrumentNamePattern is the OpenTelemetry instrument name syntax.
 var instrumentNamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_./-]{0,254}$`)
 
-// Caps on the identifying strings of an app metric, from the
-// OpenTelemetry API's limits for instrument units.
+// Caps on the identifying strings of an app metric. maxUnitLen and
+// maxScopeNameLen follow OpenTelemetry API limits; maxScopeSchemaURLLen is a
+// gateway cap on client-supplied schema URLs.
 const (
-	maxScopeNameLen = 255
-	maxUnitLen      = 63
+	maxScopeNameLen      = 255
+	maxScopeSchemaURLLen = 512
+	maxUnitLen           = 63
 )
 
 // metrics validates md in place for re-aggregation: the resource and scope
-// attributes go through the policy like any record's, and so do data point
-// attributes, which then keep only the labels metricLabel allows: keys the
-// specification classifies bounded or enum, and keys the app lists in
+// attributes go through the policy like any record's (with scope attributes
+// additionally excluding PII, secret, unbounded, per-instance, and gateway-owned
+// keys), and data point attributes keep only the labels metricLabel allows:
+// keys the specification classifies bounded or enum, and keys the app lists in
 // app_metric_labels, within the label budget appMetrics applies. Exemplars
 // are removed, because they carry trace and span IDs.
 // Nothing is dropped here; appMetrics decides which points it can
@@ -66,6 +74,13 @@ func (v *validator) metrics(md pmetric.Metrics) dropCounts {
 		v.resource(rm.Resource())
 		for j := range rm.ScopeMetrics().Len() {
 			sm := rm.ScopeMetrics().At(j)
+			sm.Scope().Attributes().RemoveIf(func(k string, _ pcommon.Value) bool {
+				if v.policy.metricScopeAttr(k) {
+					return false
+				}
+				v.attrsRemoved++
+				return true
+			})
 			v.filter(sm.Scope().Attributes())
 			for k := range sm.Metrics().Len() {
 				m := sm.Metrics().At(k)
@@ -161,7 +176,20 @@ type appMetricSet struct {
 	admit map[string]*sync.Mutex          // serializes first admission per service.name
 }
 
-type appMetricID struct{ scope, name string }
+type appScopeDesc struct {
+	name      string
+	version   string
+	schemaURL string
+	attrs     attribute.Set
+}
+
+type appMetricID struct {
+	scopeName      string
+	scopeVersion   string
+	scopeSchemaURL string
+	scopeAttrs     attribute.Distinct
+	name           string
+}
 
 // has reports whether service has already admitted id.
 func (s *appMetricSet) has(service string, id appMetricID) bool {
@@ -221,7 +249,7 @@ func (d *deriver) appMetrics(service string, md pmetric.Metrics) dropCounts {
 		rm := md.ResourceMetrics().At(i)
 		for j := range rm.ScopeMetrics().Len() {
 			sm := rm.ScopeMetrics().At(j)
-			scope := sm.Scope().Name()
+			scope := appScope(sm)
 			for k := range sm.Metrics().Len() {
 				m := sm.Metrics().At(k)
 				if reason := d.appMetric(service, scope, m, drops); reason != "" {
@@ -237,17 +265,28 @@ func (d *deriver) appMetrics(service string, md pmetric.Metrics) dropCounts {
 
 // appMetric aggregates one metric. It returns a reason when the whole
 // metric is refused, and otherwise counts refused points into drops.
-func (d *deriver) appMetric(service, scope string, m pmetric.Metric, drops dropCounts) string {
+func (d *deriver) appMetric(service string, scope appScopeDesc, m pmetric.Metric, drops dropCounts) string {
 	name := m.Name()
 	switch {
-	case hasAnyPrefix(name, reservedMetricPrefixes) || scope == scopeName:
+	case hasAnyPrefix(name, reservedMetricPrefixes) || scope.name == scopeName:
 		return reasonReservedMetric
-	case !instrumentNamePattern.MatchString(name) || len(scope) > maxScopeNameLen || !validUnit(m.Unit()):
+	case !instrumentNamePattern.MatchString(name) || len(scope.name) > maxScopeNameLen ||
+		len(scope.version) > maxScopeNameLen || len(scope.schemaURL) > maxScopeSchemaURLLen ||
+		!validUnit(m.Unit()):
 		return reasonInvalidName
 	}
 	// The owner keeps each app's metrics apart, so one app's clients cannot
 	// claim another app's metric with a different definition.
-	desc := aggregate.Desc{Owner: service, Scope: scope, Name: name, Unit: m.Unit(), Description: m.Description()}
+	desc := aggregate.Desc{
+		Owner:           service,
+		Scope:           scope.name,
+		ScopeVersion:    scope.version,
+		ScopeSchemaURL:  scope.schemaURL,
+		ScopeAttributes: scope.attrs,
+		Name:            name,
+		Unit:            m.Unit(),
+		Description:     m.Description(),
+	}
 	switch m.Type() {
 	case pmetric.MetricTypeSum:
 		if reason := deltaOnly(m.Sum().AggregationTemporality()); reason != "" {
@@ -262,7 +301,13 @@ func (d *deriver) appMetric(service, scope string, m pmetric.Metric, drops dropC
 	default:
 		return reasonUnsupportedMetric
 	}
-	id := appMetricID{scope, name}
+	id := appMetricID{
+		scopeName:      scope.name,
+		scopeVersion:   scope.version,
+		scopeSchemaURL: scope.schemaURL,
+		scopeAttrs:     scope.attrs.Equivalent(),
+		name:           name,
+	}
 	// Already admitted metrics aggregate without taking the per-service
 	// admission lock.
 	if d.apps.has(service, id) {
@@ -466,7 +511,115 @@ func appLabels(service string, attrs pcommon.Map) (attribute.Set, bool) {
 	return attribute.NewSet(kvs...), true
 }
 
-// metricPoints counts every data point of md.
+// appScope extracts the sanitized instrumentation scope tuple from sm.
+// sm.Scope().Attributes() has already passed through metricScopeAttr and
+// validator.filter; this helper additionally strips gateway-owned/per-instance
+// keys, caps kept attributes to maxAppLabels (sorted deterministically by key),
+// and converts remaining scalar and homogeneous scalar-slice attributes (up to
+// maxAppLabels elements) into an attribute.Set. Empty slices are preserved as
+// empty string slices.
+func appScope(sm pmetric.ScopeMetrics) appScopeDesc {
+	sc := sm.Scope()
+	attrs := sc.Attributes()
+	var kvs []attribute.KeyValue
+	if attrs.Len() > 0 {
+		kvs = make([]attribute.KeyValue, 0, min(attrs.Len(), maxAppLabels))
+		for k, v := range attrs.All() {
+			if len(k) > maxAppLabelLen || k == "service.instance.id" || k == keyServiceName || k == keyOverflow || k == keyMetricConflict {
+				continue
+			}
+			if kv, ok := pcommonAttr(k, v); ok {
+				kvs = append(kvs, kv)
+			}
+		}
+		if len(kvs) > maxAppLabels {
+			slices.SortFunc(kvs, func(a, b attribute.KeyValue) int {
+				return strings.Compare(string(a.Key), string(b.Key))
+			})
+			kvs = kvs[:maxAppLabels]
+		}
+	}
+	var set attribute.Set
+	if len(kvs) > 0 {
+		set = attribute.NewSet(kvs...)
+	}
+	return appScopeDesc{
+		name:      sc.Name(),
+		version:   sc.Version(),
+		schemaURL: sm.SchemaUrl(),
+		attrs:     set,
+	}
+}
+
+func pcommonAttr(k string, v pcommon.Value) (attribute.KeyValue, bool) {
+	switch v.Type() {
+	case pcommon.ValueTypeStr:
+		return attribute.String(k, truncateUTF8(v.Str(), maxAppLabelLen)), true
+	case pcommon.ValueTypeBool:
+		return attribute.Bool(k, v.Bool()), true
+	case pcommon.ValueTypeInt:
+		return attribute.Int64(k, v.Int()), true
+	case pcommon.ValueTypeDouble:
+		f := v.Double()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return attribute.KeyValue{}, false
+		}
+		return attribute.Float64(k, f), true
+	case pcommon.ValueTypeSlice:
+		s := v.Slice()
+		if s.Len() == 0 {
+			return attribute.StringSlice(k, nil), true
+		}
+		n := min(s.Len(), maxAppLabels)
+		elemType := s.At(0).Type()
+		switch elemType {
+		case pcommon.ValueTypeStr:
+			out := make([]string, n)
+			for i := range n {
+				if s.At(i).Type() != pcommon.ValueTypeStr {
+					return attribute.KeyValue{}, false
+				}
+				out[i] = truncateUTF8(s.At(i).Str(), maxAppLabelLen)
+			}
+			return attribute.StringSlice(k, out), true
+		case pcommon.ValueTypeBool:
+			out := make([]bool, n)
+			for i := range n {
+				if s.At(i).Type() != pcommon.ValueTypeBool {
+					return attribute.KeyValue{}, false
+				}
+				out[i] = s.At(i).Bool()
+			}
+			return attribute.BoolSlice(k, out), true
+		case pcommon.ValueTypeInt:
+			out := make([]int64, n)
+			for i := range n {
+				if s.At(i).Type() != pcommon.ValueTypeInt {
+					return attribute.KeyValue{}, false
+				}
+				out[i] = s.At(i).Int()
+			}
+			return attribute.Int64Slice(k, out), true
+		case pcommon.ValueTypeDouble:
+			out := make([]float64, n)
+			for i := range n {
+				if s.At(i).Type() != pcommon.ValueTypeDouble {
+					return attribute.KeyValue{}, false
+				}
+				f := s.At(i).Double()
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return attribute.KeyValue{}, false
+				}
+				out[i] = f
+			}
+			return attribute.Float64Slice(k, out), true
+		}
+	}
+	return attribute.KeyValue{}, false
+}
+
+// metricPoints counts every recorded data point of md, excluding sum and
+// histogram points flagged NoRecordedValue.
 func metricPoints(md pmetric.Metrics) int64 {
 	var n int64
 	for i := range md.ResourceMetrics().Len() {
@@ -474,7 +627,7 @@ func metricPoints(md pmetric.Metrics) int64 {
 		for j := range rm.ScopeMetrics().Len() {
 			ms := rm.ScopeMetrics().At(j).Metrics()
 			for k := range ms.Len() {
-				n += pointCount(ms.At(k))
+				n += recordedPointCount(ms.At(k))
 			}
 		}
 	}

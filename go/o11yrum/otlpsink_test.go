@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -965,6 +966,127 @@ func TestGRPCTarget(t *testing.T) {
 			t.Errorf("grpcTarget(%q) succeeded, want bare-fragment rejection", bad)
 		}
 	}
+}
+
+func TestOTLPSinkHTTPOversized200ResponseFailsPermanently(t *testing.T) {
+	largeResp := func() []byte {
+		resp := ptraceotlp.NewExportResponse()
+		resp.PartialSuccess().SetRejectedSpans(1)
+		resp.PartialSuccess().SetErrorMessage(strings.Repeat("x", maxCollectorResponse+4096))
+		raw, err := resp.MarshalProto()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	for name, tc := range map[string]struct {
+		gzipBody bool
+		rawCap   bool // true sends >64 KiB compressed bytes; false sends small gzip that inflates >64 KiB
+	}{
+		"plain over 64 KiB":                {gzipBody: false},
+		"gzip decompressed over 64 KiB":    {gzipBody: true, rawCap: false},
+		"gzip compressed wire over 64 KiB": {gzipBody: true, rawCap: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var payload []byte
+			switch {
+			case !tc.gzipBody:
+				payload = largeResp()
+			case !tc.rawCap:
+				var err error
+				payload, err = gzipBytes(largeResp())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(payload) > maxCollectorResponse {
+					t.Fatalf("compressed payload unexpectedly exceeded cap: %d", len(payload))
+				}
+			default:
+				// Incompressible random bytes wrapped in gzip exceed 64 KiB on the wire.
+				incompressible := make([]byte, maxCollectorResponse+8192)
+				if _, err := rand.Read(incompressible); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				payload, err = gzipBytes(incompressible)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(payload) <= maxCollectorResponse {
+					t.Fatalf("compressed payload unexpectedly fit under cap: %d", len(payload))
+				}
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/x-protobuf")
+				if tc.gzipBody {
+					w.Header().Set("Content-Encoding", "gzip")
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+			}))
+			t.Cleanup(srv.Close)
+
+			sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+			err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()})
+			if err == nil {
+				t.Fatal("Export returned nil for oversized HTTP 200 response, want permanent error")
+			}
+			se, ok := errors.AsType[*sinkRejectError](err)
+			if !ok || se.retryable || se.status != http.StatusInternalServerError {
+				t.Fatalf("err = %v (type %T), want non-retryable 500 sinkRejectError", err, err)
+			}
+		})
+	}
+
+	t.Run("corrupt gzip 200 fails permanently", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("not-valid-gzip"))
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()})
+		se, ok := errors.AsType[*sinkRejectError](err)
+		if !ok || se.retryable || se.status != http.StatusInternalServerError {
+			t.Fatalf("err = %v (type %T), want non-retryable 500 sinkRejectError", err, err)
+		}
+	})
+
+	t.Run("truncated 200 body read error stays retryable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("short"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		sink := newSink(t, OTLPSinkConfig{Endpoint: srv.URL})
+		err := sink.Export(context.Background(), Batch{Service: "shop-web", Signal: SignalTraces, Traces: sampleTraces()})
+		if err == nil {
+			t.Fatal("Export returned nil for truncated HTTP 200 body, want retryable error")
+		}
+		if _, isReject := errors.AsType[*sinkRejectError](err); isReject {
+			t.Fatalf("truncated body classified as sinkRejectError (%v), want retryable transport error", err)
+		}
+		if rej := classifySinkRejection(err); rej.status != http.StatusServiceUnavailable {
+			t.Fatalf("classifySinkRejection = %+v, want 503", rej)
+		}
+	})
 }
 
 func selfSignedCert(t *testing.T) (tls.Certificate, *x509.CertPool) {

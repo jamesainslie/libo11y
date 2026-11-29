@@ -211,7 +211,7 @@ impl StoredShutdownOutcome {
             Self::Ok => ProcessorOutcome::Result(Ok(())),
             Self::Timeout(after) => ProcessorOutcome::Result(Err(OTelSdkError::Timeout(after))),
             Self::Err(msg) => ProcessorOutcome::Result(Err(OTelSdkError::InternalFailure(msg))),
-            Self::Panicked => ProcessorOutcome::Panicked(Box::new("the provider panicked")),
+            Self::Panicked => ProcessorOutcome::Panicked,
         }
     }
 }
@@ -337,28 +337,30 @@ impl SharedSpanProcessor {
 
     /// Runs the inner processor's shutdown while the caller already holds
     /// `self.0.busy`, recording the shared outcome before releasing the gate.
+    /// Returns any caught panic payload separately so callers can publish the
+    /// outcome and release `busy` before dropping the payload.
     fn run_inner_shutdown_with_guard(
         &self,
         _busy_guard: BusyGuard<'_>,
         deadline: Option<Instant>,
         timeout: Duration,
-    ) -> ProcessorOutcome {
+    ) -> (ProcessorOutcome, Option<Box<dyn Any + Send>>) {
         let mut unwind = UnwindFinishGuard(Some(self));
         let left = deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now()));
-        let outcome = match catch_unwind(AssertUnwindSafe(|| {
+        let (outcome, payload) = match catch_unwind(AssertUnwindSafe(|| {
             self.0.inner.shutdown_with_timeout(left)
         })) {
             Ok(result) => {
                 self.finish_shutdown(StoredShutdownOutcome::from_result(&result));
-                ProcessorOutcome::Result(result)
+                (ProcessorOutcome::Result(result), None)
             }
             Err(payload) => {
                 self.finish_shutdown(StoredShutdownOutcome::Panicked);
-                ProcessorOutcome::Panicked(payload)
+                (ProcessorOutcome::Panicked, Some(payload))
             }
         };
         unwind.0 = None;
-        outcome
+        (outcome, payload)
     }
 
     /// Runs the inner processor's shutdown after [`Self::begin_shutdown`]
@@ -368,7 +370,7 @@ impl SharedSpanProcessor {
         &self,
         deadline: Option<Instant>,
         timeout: Duration,
-    ) -> ProcessorOutcome {
+    ) -> (ProcessorOutcome, Option<Box<dyn Any + Send>>) {
         self.0.busy.claim();
         self.run_inner_shutdown_with_guard(BusyGuard(&self.0.busy), deadline, timeout)
     }
@@ -442,18 +444,20 @@ impl SpanProcessor for SharedSpanProcessor {
         match self.begin_shutdown() {
             ShutdownClaim::Run => {
                 if self.0.busy.try_claim() {
-                    return match self.run_inner_shutdown_with_guard(
+                    let (outcome, payload) = self.run_inner_shutdown_with_guard(
                         BusyGuard(&self.0.busy),
                         deadline,
                         timeout,
-                    ) {
-                        ProcessorOutcome::Result(res) => res,
-                        ProcessorOutcome::TimedOut(after) => Err(OTelSdkError::Timeout(after)),
-                        ProcessorOutcome::StillRunning => Err(OTelSdkError::InternalFailure(
-                            STILL_RUNNING_MARKER.to_owned(),
-                        )),
-                        ProcessorOutcome::Panicked(payload) => std::panic::resume_unwind(payload),
-                    };
+                    );
+                    if let Some(payload) = payload {
+                        // Convert panics to an SDK error instead of resuming
+                        // unwind: upstream `SdkTracerProvider::drop` calls
+                        // `shutdown_with_timeout` inside `Drop`, where a second
+                        // unwind during an application panic would abort the
+                        // process and skip shutting down sibling processors.
+                        drop_panic_payload(payload);
+                    }
+                    return outcome.into_sdk_result();
                 }
                 // An active flush holds `busy`. Queue the claimed shutdown on
                 // a worker thread so the caller stays bounded by `timeout`
@@ -463,24 +467,13 @@ impl SpanProcessor for SharedSpanProcessor {
                 let spawned = std::thread::Builder::new()
                     .name("libo11y-traces-shutdown".to_owned())
                     .spawn(move || {
-                        if let ProcessorOutcome::Panicked(payload) =
-                            proc_for_worker.run_claimed_shutdown(deadline, timeout)
-                        {
+                        let (_, payload) = proc_for_worker.run_claimed_shutdown(deadline, timeout);
+                        if let Some(payload) = payload {
                             drop_panic_payload(payload);
                         }
                     });
                 match spawned {
-                    Ok(_) => match self.wait_shutdown(deadline, timeout) {
-                        ProcessorOutcome::Result(res) => res,
-                        ProcessorOutcome::TimedOut(after) => Err(OTelSdkError::Timeout(after)),
-                        ProcessorOutcome::StillRunning => Err(OTelSdkError::InternalFailure(
-                            STILL_RUNNING_MARKER.to_owned(),
-                        )),
-                        ProcessorOutcome::Panicked(payload) => {
-                            drop_panic_payload(payload);
-                            StoredShutdownOutcome::Panicked.into_sdk_result()
-                        }
-                    },
+                    Ok(_) => self.wait_shutdown(deadline, timeout).into_sdk_result(),
                     Err(err) => {
                         let msg = err.to_string();
                         self.finish_shutdown(StoredShutdownOutcome::Err(msg.clone()));
@@ -488,17 +481,7 @@ impl SpanProcessor for SharedSpanProcessor {
                     }
                 }
             }
-            ShutdownClaim::Wait => match self.wait_shutdown(deadline, timeout) {
-                ProcessorOutcome::Result(res) => res,
-                ProcessorOutcome::TimedOut(after) => Err(OTelSdkError::Timeout(after)),
-                ProcessorOutcome::StillRunning => Err(OTelSdkError::InternalFailure(
-                    STILL_RUNNING_MARKER.to_owned(),
-                )),
-                ProcessorOutcome::Panicked(payload) => {
-                    drop_panic_payload(payload);
-                    StoredShutdownOutcome::Panicked.into_sdk_result()
-                }
-            },
+            ShutdownClaim::Wait => self.wait_shutdown(deadline, timeout).into_sdk_result(),
         }
     }
 
@@ -522,7 +505,20 @@ enum ProcessorOutcome {
     Result(OTelSdkResult),
     TimedOut(Duration),
     StillRunning,
-    Panicked(Box<dyn Any + Send>),
+    Panicked,
+}
+
+impl ProcessorOutcome {
+    fn into_sdk_result(self) -> OTelSdkResult {
+        match self {
+            Self::Result(res) => res,
+            Self::TimedOut(after) => Err(OTelSdkError::Timeout(after)),
+            Self::StillRunning => Err(OTelSdkError::InternalFailure(
+                STILL_RUNNING_MARKER.to_owned(),
+            )),
+            Self::Panicked => StoredShutdownOutcome::Panicked.into_sdk_result(),
+        }
+    }
 }
 
 impl TracePipeline {
@@ -585,8 +581,12 @@ impl TracePipeline {
             let spawned = std::thread::Builder::new()
                 .name(format!("libo11y-traces-shutdown-{i}"))
                 .spawn(move || {
-                    let outcome = proc_for_worker.run_claimed_shutdown(deadline, report_timeout);
+                    let (outcome, payload) =
+                        proc_for_worker.run_claimed_shutdown(deadline, report_timeout);
                     let _ = tx.send((i, outcome));
+                    if let Some(payload) = payload {
+                        drop_panic_payload(payload);
+                    }
                 });
             match spawned {
                 Ok(_) => {
@@ -661,17 +661,21 @@ impl TracePipeline {
             let spawned = std::thread::Builder::new()
                 .name(format!("libo11y-traces-flush-{i}"))
                 .spawn(move || {
-                    let outcome = {
+                    let (outcome, payload) = {
                         let _busy_guard = busy_guard;
                         match catch_unwind(AssertUnwindSafe(|| proc_for_worker.inner_force_flush()))
                         {
-                            Ok(res) => ProcessorOutcome::Result(res),
-                            Err(payload) => ProcessorOutcome::Panicked(payload),
+                            Ok(res) => (ProcessorOutcome::Result(res), None),
+                            Err(payload) => (ProcessorOutcome::Panicked, Some(payload)),
                         }
                     };
                     // `_busy_guard` is already dropped so a caller receiving
-                    // completion never races an immediate follow-up flush.
+                    // completion never races an immediate follow-up flush, and
+                    // any caught panic payload is dropped only after reporting.
                     let _ = tx.send((i, outcome));
+                    if let Some(payload) = payload {
+                        drop_panic_payload(payload);
+                    }
                 });
             match spawned {
                 Ok(_) => {
@@ -719,10 +723,11 @@ impl TracePipeline {
             if matches!(processor.begin_shutdown(), ShutdownClaim::Run) {
                 let proc_handle = processor.clone();
                 stops.push(Box::new(move || {
-                    if let ProcessorOutcome::Panicked(payload) = proc_handle.run_claimed_shutdown(
+                    let (_, payload) = proc_handle.run_claimed_shutdown(
                         Instant::now().checked_add(Duration::ZERO),
                         Duration::ZERO,
-                    ) {
+                    );
+                    if let Some(payload) = payload {
                         drop_panic_payload(payload);
                     }
                 }));
@@ -737,7 +742,7 @@ impl TracePipeline {
 }
 
 fn aggregate_processor_outcomes(outcomes: Vec<Option<ProcessorOutcome>>) -> OTelSdkResult {
-    let mut panic_payload: Option<Box<dyn Any + Send>> = None;
+    let mut panicked = false;
     let mut non_timeout_errors: Vec<String> = Vec::new();
     let mut longest_timeout: Option<Duration> = None;
     let mut still_running = false;
@@ -755,12 +760,8 @@ fn aggregate_processor_outcomes(outcomes: Vec<Option<ProcessorOutcome>>) -> OTel
             ProcessorOutcome::Result(Err(err)) => {
                 non_timeout_errors.push(err.to_string());
             }
-            ProcessorOutcome::Panicked(payload) => {
-                if panic_payload.is_none() {
-                    panic_payload = Some(payload);
-                } else {
-                    drop_panic_payload(payload);
-                }
+            ProcessorOutcome::Panicked => {
+                panicked = true;
             }
         }
     }
@@ -771,15 +772,12 @@ fn aggregate_processor_outcomes(outcomes: Vec<Option<ProcessorOutcome>>) -> OTel
         } else if still_running {
             non_timeout_errors.push(STILL_RUNNING_MARKER.to_owned());
         }
-        if let Some(payload) = panic_payload {
-            drop_panic_payload(payload);
+        if panicked {
             non_timeout_errors.push("span processor panicked".to_owned());
         }
         return Err(OTelSdkError::InternalFailure(non_timeout_errors.join("; ")));
     }
-    if let Some(payload) = panic_payload {
-        std::panic::resume_unwind(payload);
-    }
+    assert!(!panicked, "span processor panicked");
     if let Some(after) = longest_timeout {
         return Err(OTelSdkError::Timeout(after));
     }
@@ -1009,10 +1007,13 @@ impl Drop for GuardedProcessors {
         for processor in std::mem::take(&mut self.0) {
             if matches!(processor.begin_shutdown(), ShutdownClaim::Run) {
                 stops.push(Box::new(move || {
-                    let _ = processor.run_claimed_shutdown(
+                    let (_, payload) = processor.run_claimed_shutdown(
                         Instant::now().checked_add(Duration::ZERO),
                         Duration::ZERO,
                     );
+                    if let Some(payload) = payload {
+                        drop_panic_payload(payload);
+                    }
                 }));
             }
         }

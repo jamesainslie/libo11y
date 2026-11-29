@@ -169,6 +169,11 @@ test("opening the gate records, and closing it stops recording again", async () 
     assert.equal(sum("shared"), 1, "a measurement while closed is not kept");
     assert.equal(observed, 1);
     assert.deepEqual(logBodies(), ["log open", "api open", "event.open"]);
+
+    gate.set(true);
+    shared.add(3);
+    await t.forceFlush();
+    assert.equal(sum("shared"), 3, "the platform reader exports only the new grant's total");
   } finally {
     await t.shutdown();
   }
@@ -225,7 +230,7 @@ test("setupWith writes the canary to the console at once and defers its OTLP leg
     gate.set(true);
     await t.forceFlush();
     assert.equal(canaries(logBodies()), 1, "sent once");
-    assert.equal(gate.listeners(), 3, "the span processor, log processor and exemplar store still listen");
+    assert.equal(gate.listeners(), 4, "the signal pipelines and exemplar store still listen");
   } finally {
     await t.shutdown();
   }
@@ -253,11 +258,7 @@ test("shutdown stops waiting for the gate to open", async () => {
   const { platform } = rig(gate);
   const t = await setupWith(OPTIONS, platform);
   try {
-    assert.equal(
-      gate.listeners(),
-      4,
-      "the canary, span processor, log processor and exemplar store are listening",
-    );
+    assert.equal(gate.listeners(), 5, "the canary, signal pipelines and exemplar store are listening");
   } finally {
     await t.shutdown();
   }
@@ -270,7 +271,7 @@ test("startupSummary false defers nothing", async () => {
   const { platform, logBodies } = rig(gate);
   const t = await setupWith({ ...OPTIONS, startupSummary: false }, platform);
   try {
-    assert.equal(gate.listeners(), 3, "the span processor, log processor and exemplar store are listening");
+    assert.equal(gate.listeners(), 4, "the signal pipelines and exemplar store are listening");
     gate.set(true);
     await t.forceFlush();
     assert.equal(canaries(logBodies()), 0);
@@ -295,7 +296,7 @@ test("failed setup unsubscribes from the gate", async () => {
     }),
     failure,
   );
-  assert.equal(listenersDuringSetup, 4);
+  assert.equal(listenersDuringSetup, 5);
   assert.equal(gate.listeners(), 0);
 });
 

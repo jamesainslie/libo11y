@@ -89,13 +89,14 @@ export async function openStorageQueue(opts: StorageQueueOptions): Promise<Persi
   // say) is dropped after MAX_READ_FAILURES, so it cannot hold the queue up for its whole age.
   const readFailures = new Map<string, number>();
   let chain: Promise<unknown> = Promise.resolve();
-  const serial = <T>(fallback: T, fn: () => Promise<T>): Promise<T> => {
+  const serial = <T>(fallback: T, fn: () => Promise<T>, requireSuccess?: boolean): Promise<T> => {
     const run = async (): Promise<T> => {
       if (closed) return fallback;
       try {
         return await fn();
       } catch (err) {
         diag.warn("libo11y: react-native: a retry queue operation failed", err);
+        if (requireSuccess) throw err;
         return fallback;
       }
     };
@@ -123,22 +124,23 @@ export async function openStorageQueue(opts: StorageQueueOptions): Promise<Persi
       }),
     );
   };
-  // Removes the bodies no entry owns, once per queue (and again after clear). Best effort: an
-  // orphan that cannot be listed or removed waits for the next launch, and never fails the put or
-  // claim that ran the cleanup.
-  const cleanup = async (): Promise<void> => {
+  // Removes bodies no entry owns, once per queue and again after clear. Only a strict clear fails
+  // when storage cannot list or remove them.
+  const cleanup = async (requireSuccess?: boolean): Promise<void> => {
     if (cleaned || closed) return;
     cleaned = true;
     let keys: readonly string[];
     try {
       keys = await storage.getAllKeys();
     } catch (err) {
+      if (requireSuccess) throw err;
       diag.warn("libo11y: react-native: listing the retry queue's orphans failed", err);
       return;
     }
     for (const key of keys) {
       if (key.startsWith(bodyPrefix) && !entries.has(key.slice(bodyPrefix.length))) {
         await storage.removeItem(key).catch((err: unknown) => {
+          if (requireSuccess) throw err;
           diag.warn("libo11y: react-native: removing an orphan of the retry queue failed", err);
         });
       }
@@ -229,14 +231,18 @@ export async function openStorageQueue(opts: StorageQueueOptions): Promise<Persi
         await drop(known);
         await writeIndex();
       }),
-    clear: () =>
-      serial(undefined, async () => {
-        entries.clear();
-        readFailures.clear();
-        cleaned = false;
-        await storage.removeItem(indexKey);
-        await cleanup();
-      }),
+    clear: (requireSuccess) =>
+      serial(
+        undefined,
+        async () => {
+          entries.clear();
+          readFailures.clear();
+          cleaned = false;
+          await storage.removeItem(indexKey);
+          await cleanup(requireSuccess);
+        },
+        requireSuccess,
+      ),
     releaseLeases: () =>
       serial(undefined, async () => {
         for (const [id, e] of entries) if (e.leaseUntil !== 0) entries.set(id, { ...e, leaseUntil: 0 });

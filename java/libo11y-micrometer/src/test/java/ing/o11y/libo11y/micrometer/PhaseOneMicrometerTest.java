@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import ing.o11y.libo11y.ForceEmit;
 import ing.o11y.libo11y.O11yRecord;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.spec.generated.Spec;
@@ -21,6 +22,8 @@ import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationHandler;
 import io.micrometer.observation.ObservationRegistry;
 import io.micrometer.observation.transport.ReceiverContext;
+import io.micrometer.observation.transport.SenderContext;
+import io.micrometer.tracing.Tracer;
 import io.opentelemetry.api.baggage.Baggage;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
@@ -219,6 +222,157 @@ class PhaseOneMicrometerTest {
             assertNull(summary.get("exception.message"));
             assertNotNull(summary.get(Spec.Attributes.OUTCOME.getKey()));
             assertEquals(Spec.Outcome.SUCCESS.value(), summary.get(Spec.Attributes.OUTCOME.getKey()));
+        }
+    }
+
+    @Test
+    void otelContextThreadLocalAccessorPropagatesForceEmitAloneAndAlongsideSameSpan() throws Exception {
+        ContextSnapshotFactory factory = ContextSnapshotFactory.builder().build();
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (O11yRecorder rec = O11yRecorder.start()) {
+            // 1. ForceEmit alone (no span, no baggage, no O11yRecord)
+            ContextSnapshot soloSnapshot;
+            try (Scope ignored = ForceEmit.enable()) {
+                soloSnapshot = factory.captureAll();
+            }
+            boolean seenSolo = pool.submit(soloSnapshot.wrap(() -> ForceEmit.isForced(Context.current())))
+                    .get(5, TimeUnit.SECONDS);
+            assertTrue(seenSolo, "ForceEmit alone must be captured and restored across hops");
+            boolean leakedAfterSolo =
+                    pool.submit(() -> ForceEmit.isForced(Context.current())).get(5, TimeUnit.SECONDS);
+            assertFalse(leakedAfterSolo, "ForceEmit must not leak onto pooled thread");
+
+            // 2. ForceEmit added on top of the same active span already current on the target thread
+            Span span = rec.telemetry().tracer("force").spanBuilder("op").startSpan();
+            try (Scope ignored = Context.root().with(span).makeCurrent()) {
+                ContextSnapshot forcedWithSameSpan;
+                try (Scope ignored2 = ForceEmit.enable()) {
+                    forcedWithSameSpan = factory.captureAll();
+                }
+                assertFalse(ForceEmit.isForced(Context.current()));
+                try (ContextSnapshot.Scope restored = forcedWithSameSpan.setThreadLocals()) {
+                    assertTrue(
+                            ForceEmit.isForced(Context.current()),
+                            "ForceEmit must be restored even when span/baggage/record match current thread");
+                }
+                assertFalse(ForceEmit.isForced(Context.current()));
+            } finally {
+                span.end();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void transportErrorsGetSafeErrorTypeWhileHttpServer4xxStaysUnsetAndPublicEndpointIsScoped() {
+        try (O11yRecorder rec = O11yRecorder.start()) {
+            Telemetry t = rec.telemetry();
+            O11yMicrometerTracing tracing = O11yMicrometerTracing.create(t);
+            ObservationRegistry obs = ObservationRegistry.create();
+            obs.observationConfig()
+                    .observationHandler(new ObservationHandler.FirstMatchingCompositeObservationHandler(
+                            O11yTracingObservationHandlers.sender(tracing.tracer(), tracing.propagator()),
+                            O11yTracingObservationHandlers.receiver(
+                                    tracing.tracer(),
+                                    tracing.propagator(),
+                                    t.propagators(),
+                                    ctx -> "http.server".equals(ctx.getName())),
+                            O11yTracingObservationHandlers.defaultHandler(tracing.tracer())));
+
+            // 1. Generic non-HTTP Sender failure (e.g., Kafka/RabbitMQ) with no error.type key gets safe error.type +
+            // ERROR
+            SenderContext<Map<String, String>> senderCtx = new SenderContext<>((carrier, key, value) -> {});
+            senderCtx.setCarrier(new java.util.HashMap<>());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> Observation.createNotStarted("kafka.send", () -> senderCtx, obs)
+                            .observe(() -> {
+                                throw new IllegalArgumentException("secret-kafka-payload");
+                            }));
+            SpanData kafkaSend = rec.spans().stream()
+                    .filter(s -> "kafka.send".equals(s.getName()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(StatusCode.ERROR, kafkaSend.getStatus().getStatusCode());
+            assertEquals("", kafkaSend.getStatus().getDescription());
+            assertEquals(List.of(), kafkaSend.getEvents());
+            assertEquals(
+                    IllegalArgumentException.class.getName(),
+                    kafkaSend.getAttributes().get(AttributeKey.stringKey("error.type")));
+
+            // 2. Non-HTTP Receiver inherits inbound traceparent even when HTTP publicEndpoint is active, and gets
+            // error.type + ERROR on failure
+            String inboundTrace = "4bf92f3577b34da6a3ce929d0e0e4736";
+            Map<String, String> headers = Map.of("traceparent", "00-" + inboundTrace + "-00f067aa0ba902b7-01");
+            ReceiverContext<Map<String, String>> msgCtx = new ReceiverContext<>((carrier, key) -> carrier.get(key));
+            msgCtx.setCarrier(headers);
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> Observation.createNotStarted("kafka.receive", () -> msgCtx, obs)
+                            .observe(() -> {
+                                throw new IllegalStateException("secret-consumer-msg");
+                            }));
+            SpanData kafkaRecv = rec.spans().stream()
+                    .filter(s -> "kafka.receive".equals(s.getName()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(
+                    inboundTrace,
+                    kafkaRecv.getTraceId(),
+                    "non-HTTP receiver must keep producer parent trace when publicEndpoint predicate does not match");
+            assertEquals(StatusCode.ERROR, kafkaRecv.getStatus().getStatusCode());
+            assertEquals("", kafkaRecv.getStatus().getDescription());
+            assertEquals(List.of(), kafkaRecv.getEvents());
+            assertEquals(
+                    IllegalStateException.class.getName(),
+                    kafkaRecv.getAttributes().get(AttributeKey.stringKey("error.type")));
+
+            // 3. Matching HTTP server Receiver links inbound trace (new root) AND keeps 404 UNSET even with error
+            ReceiverContext<Map<String, String>> http404Ctx = new ReceiverContext<>((carrier, key) -> carrier.get(key));
+            http404Ctx.setCarrier(headers);
+            Observation http404 = Observation.createNotStarted("http.server", () -> http404Ctx, obs)
+                    .lowCardinalityKeyValue("http.response.status_code", "404")
+                    .start();
+            http404.error(new RuntimeException("not-found-handled-exception"));
+            http404.stop();
+            SpanData httpSpan = rec.spans().stream()
+                    .filter(s -> "http.server".equals(s.getName()))
+                    .findFirst()
+                    .orElseThrow();
+            assertNotEquals(inboundTrace, httpSpan.getTraceId(), "matching HTTP receiver must start a new root trace");
+            assertEquals(1, httpSpan.getLinks().size());
+            assertEquals(
+                    inboundTrace, httpSpan.getLinks().get(0).getSpanContext().getTraceId());
+            assertEquals(StatusCode.UNSET, httpSpan.getStatus().getStatusCode());
+            assertNull(httpSpan.getAttributes().get(AttributeKey.stringKey("error.type")));
+        }
+    }
+
+    @Test
+    void safeErrorTracerPreventsExceptionMessagesAndEventsOnDirectSpanErrors() {
+        try (O11yRecorder rec = O11yRecorder.start()) {
+            O11yMicrometerTracing tracing = O11yMicrometerTracing.create(rec.telemetry());
+            Tracer safeTracer = O11yTracingObservationHandlers.safeErrorTracer(tracing.tracer());
+
+            io.micrometer.tracing.Span span =
+                    safeTracer.nextSpan().name("annotated.op").start();
+            try (Tracer.SpanInScope ignored = safeTracer.withSpan(span)) {
+                span.error(new IllegalStateException("super-secret-annotation-error"));
+            } finally {
+                span.end();
+            }
+
+            SpanData data = rec.spans().stream()
+                    .filter(s -> "annotated.op".equals(s.getName()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(StatusCode.ERROR, data.getStatus().getStatusCode());
+            assertEquals("", data.getStatus().getDescription());
+            assertEquals(List.of(), data.getEvents());
+            assertEquals(
+                    IllegalStateException.class.getName(),
+                    data.getAttributes().get(AttributeKey.stringKey("error.type")));
         }
     }
 }

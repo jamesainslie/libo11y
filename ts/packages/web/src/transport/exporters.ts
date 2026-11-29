@@ -46,11 +46,7 @@ export interface ExporterOptions {
    * accepts only delta sums and histograms, so `@libo11y/rum` asks for "delta".
    */
   readonly metricTemporality?: "cumulative" | "delta";
-  /**
-   * The consent gate. A metric collection exported while it is closed sets the consent boundary,
-   * and later cumulative collections are exported as their change since it (sinceBaseline), so a
-   * revocation leaves no earlier total to export. Without a gate there is no boundary.
-   */
+  /** The platform consent gate. Core applies the consent boundary at collection time. */
   readonly gate?: RecordingGate;
 }
 
@@ -154,6 +150,11 @@ export function createMetricExporter(
   temporality: "cumulative" | "delta" = "cumulative",
   gate?: RecordingGate,
 ): PushMetricExporter {
+  const exporter = metricExporter(delivery, temporality);
+  return gate === undefined ? exporter : consentMetricExporter(exporter, gate);
+}
+
+function metricExporter(delivery: Delivery, temporality?: "cumulative" | "delta"): PushMetricExporter {
   const selected = temporality === "delta" ? AggregationTemporality.DELTA : AggregationTemporality.CUMULATIVE;
   const inner = deliveryExporter<ResourceMetrics>(
     delivery,
@@ -161,13 +162,12 @@ export function createMetricExporter(
     (items) => serializeMetrics(items[0] as ResourceMetrics),
     NORMAL,
   );
-  const exporter: PushMetricExporter = {
+  return {
     export: (metrics, resultCallback) => inner.export([metrics], resultCallback),
     forceFlush: () => inner.forceFlush(),
     shutdown: () => inner.shutdown(),
     selectAggregationTemporality: () => selected,
   };
-  return gate === undefined ? exporter : consentMetricExporter(exporter, gate);
 }
 
 function consentMetricExporter(inner: PushMetricExporter, gate: RecordingGate): PushMetricExporter {
@@ -265,15 +265,9 @@ export function createExporterSet(
   let metricReader: IMetricReader | undefined;
   const metricInner =
     metrics === "console"
-      ? (): PushMetricExporter => {
-          const exporter = new ConsoleMetricExporter();
-          return exporterOpts.gate === undefined
-            ? exporter
-            : consentMetricExporter(exporter, exporterOpts.gate);
-        }
+      ? () => new ConsoleMetricExporter()
       : metrics === "otlp" && endpoints.metrics !== undefined
-        ? (): PushMetricExporter =>
-            createMetricExporter(delivery, exporterOpts.metricTemporality, exporterOpts.gate)
+        ? () => metricExporter(delivery, exporterOpts.metricTemporality)
         : undefined;
   if (metricInner !== undefined) {
     metricReader = build("metric reader", () => {

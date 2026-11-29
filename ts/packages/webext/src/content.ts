@@ -150,11 +150,12 @@ export async function setupContentScriptWith(
   }
   const { state: stored, revocation } = await readConsentSnapshot(chrome);
   const controller = deps.createConsentController(stored === undefined ? {} : { initial: stored });
-  const steps: (() => unknown)[] = [syncConsent(controller, chrome, revocation).stop];
+  const sync = syncConsent(controller, chrome, revocation);
+  const steps: (() => unknown)[] = [sync.stop];
   const queue = deps.createMemoryQueue({});
   steps.push(() => queue.close());
   const delivery = deps.createDelivery({
-    transport: createMessagingTransport(chrome),
+    transport: createMessagingTransport(chrome, undefined, sync.observedRevocation),
     queue,
     gate: controller,
     mode: () => "normal",
@@ -174,6 +175,18 @@ export async function setupContentScriptWith(
     ...(options.userAgent === undefined ? {} : { userAgent: options.userAgent }),
   };
   let telemetry: Awaited<ReturnType<typeof setupWith>>;
+  // Erase retries even if consent changes while core is still starting. Another grant can send
+  // only after erasure and consent writes, so retries keep their original generation.
+  steps.unshift(
+    controller.onRevoke(async () => {
+      const cleared = Promise.all([delivery.clear(), sync.revocation()]);
+      try {
+        await telemetry?.forceFlush();
+      } finally {
+        await cleared;
+      }
+    }),
+  );
   try {
     const platform = deps.webPlatform({
       name: "webext",
@@ -197,17 +210,6 @@ export async function setupContentScriptWith(
   const doc = deps.document;
   if (doc !== undefined)
     steps.unshift(deps.installFlushOnHide(doc, deps.window, () => flushInBackground(core, "flush on hide")));
-  steps.unshift(
-    // The queue is emptied first, whatever the flush does, as on a page.
-    controller.onRevoke(async () => {
-      const cleared = delivery.clear();
-      try {
-        await core.forceFlush();
-      } finally {
-        await cleared;
-      }
-    }),
-  );
   const messaging = createTracedMessaging(chrome, core.propagator);
   const uninstalls: (() => void)[] = [];
 
