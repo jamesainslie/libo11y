@@ -1314,6 +1314,23 @@ def test_requests_slot_only_raw_proxy_readlines_positive_hint_ends_span_on_eof(
             sess.close()
 
 
+def test_requests_raw_stream_keeps_span_open_after_response_is_collected() -> None:
+    import gc
+    import weakref
+
+    with start_recorder() as rec, _loopback(_Seen()) as url, _session(rec) as session:
+        response = session.get(url, stream=True)
+        raw = response.raw
+        response_ref = weakref.ref(response)
+        del response
+        gc.collect()
+
+        assert response_ref() is None
+        assert _client_spans(rec) == []
+        assert raw.read() == b"ok"
+        assert len(_client_spans(rec)) == 1
+
+
 def test_requests_exact_length_raw_read_ends_span_without_close() -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 

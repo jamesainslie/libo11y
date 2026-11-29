@@ -325,7 +325,7 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
 class _ObservedRawProxy:
     """Fallback proxy for custom slot-only response.raw objects lacking __dict__."""
 
-    __slots__ = ("_exchange", "_inner")
+    __slots__ = ("__weakref__", "_exchange", "_inner")
     _inner: Any
     _exchange: ClientExchange
 
@@ -483,7 +483,11 @@ def _observe_response(exchange: ClientExchange, response: requests.Response) -> 
             exchange.end_span()
 
     response.close = _resp_close  # type: ignore[method-assign]
-    weakref.finalize(response, exchange.end_span)
+    # A caller can retain the raw stream after discarding the response.
+    try:
+        weakref.finalize(response.raw, exchange.end_span)
+    except TypeError:
+        weakref.finalize(response, exchange.end_span)
 
 
 def _protocol_version(response: requests.Response) -> str | None:
