@@ -135,16 +135,16 @@ Requires Zig 0.17.1.
   keys, and the OTLP log leg runs sensitivity classification before wire
   node/cycle truncation with per-attribute `CopyState` budgets so console,
   extra sinks, OTLP, and Go produce identical HMAC tokens.
-- `Telemetry.event` drops an event on the OTLP leg and notifies
-  `Options.error_handler` when classification OOM,
-  `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`, or
+- `Telemetry.event` drops an event on the OTLP leg on classification OOM, or
+  when `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` or
   `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT` prevents preserving
-  `event.name` intact.
+  `event.name` intact (notifying `Options.error_handler` on limit drops).
 - `Record` and `redact.toLogValue` deep-copy `log_record.Value` graphs via
-  memoized isomorphic copying keyed by `(kind, ptr, len)` so shared DAG
-  subgraphs copy in O(distinct nodes) time and memory, wide composites stay
-  whole for downstream PII hashing, and cyclic maps preserve their back-edge
-  structure in the target arena. `Record.setAttrs` also accepts pointers to
+  `o11y.redact.cloneLogValueGraph`, a visit-order-independent memoized
+  isomorphic copy keyed by `(kind, ptr, len)` so shared DAG subgraphs copy
+  in O(distinct nodes) time and memory, wide composites stay whole for
+  downstream PII hashing, and cyclic maps preserve their back-edge structure
+  in the target arena. `Record.setAttrs` also accepts pointers to
   `[N]log_record.KeyValue` arrays and fixes struct-literal compilation.
 - `LogPipeline` enforces its 2,048-node composite walk budget by nesting
   depth (so nested empty-keyed inline groups cannot reset the budget),

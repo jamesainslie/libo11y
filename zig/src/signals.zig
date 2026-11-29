@@ -241,6 +241,12 @@ pub fn shutdownOnSignals(io: Io, telemetry: anytype, options: Options) @TypeOf(t
     // Restore default handling immediately so a second signal kills the process.
     disarm(options.signals);
 
+    // Match Go's context.WithoutCancel: once signal wait ends (including via
+    // task cancellation), run before_shutdown and telemetry shutdown under
+    // cancel protection so shutdown completes within the shared deadline.
+    const prev = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev);
+
     const shared_deadline = deadline_mod.after(io, options.timeout);
     if (options.before_shutdown) |cb| {
         cb.func(cb.ptr, shared_deadline);
