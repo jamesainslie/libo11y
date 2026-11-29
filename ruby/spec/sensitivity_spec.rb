@@ -264,6 +264,129 @@ RSpec.describe "Sensitivity classification on every signal" do
       end
     end
 
+    it "keeps non-cyclic nested hashes previously passed to Record#set_all or Record#emit_event" do
+      Libo11y::Testing.start_recorder do |rec|
+        ctx = { "tenant" => "acme", "region" => "eu" }
+        r1 = Libo11y::Record.new
+        r1.set_all(ctx)
+        r1.set("ctx", ctx)
+        r1.emit_event(rec.telemetry, "app.non_cyclic_set_all")
+
+        r2 = Libo11y::Record.new
+        r2.set("req", ctx)
+        r2.emit_event(rec.telemetry, "app.non_cyclic_extra", ctx)
+
+        expect(rec.logs[0].attributes).to include("tenant" => "acme", "ctx.tenant" => "acme", "ctx.region" => "eu")
+        expect(rec.logs[1].attributes).to include("tenant" => "acme", "req.tenant" => "acme", "req.region" => "eu")
+      end
+    end
+
+    it "cuts self-referential Record#set_all hashes on Rack canonical_line across every sink" do
+      extra_sink = []
+      Libo11y::Testing.start_recorder(console_enabled: true, extra_log_sinks: [->(r) { extra_sink << r }]) do |rec|
+        app = lambda do |_env|
+          cyclic = { "http.request.header.authorization" => "Bearer rack-secret", "device.id" => "rack-pii", "ok" => "rack" }
+          cyclic["self"] = cyclic
+          Libo11y.current_record.set_all(cyclic)
+          [200, { "content-type" => "text/plain" }, ["ok"]]
+        end
+        mw = Libo11y::Rack::Middleware.new(app, telemetry: rec.telemetry, canonical_line: true)
+        mw.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/orders")
+
+        combined = [rec.console_io.string, extra_sink.map { |r| r[:attributes] }.to_s, rec.logs.map(&:attributes).to_s].join("\n")
+        expect(combined).not_to include("rack-secret", "rack-pii")
+        expect(rec.logs.last.attributes).to include("ok" => "rack", "url.path" => "/orders")
+      end
+    end
+
+    it "does not let a reused OpenTelemetry context exempt a later log record from classification" do
+      captured_ctx = nil
+      capturer = Class.new do
+        def initialize(cb)
+          @cb = cb
+        end
+
+        def on_emit(_log_record, context) = @cb.call(context)
+        def force_flush(**) = 0
+        def shutdown(**) = 0
+      end.new(->(ctx) { captured_ctx ||= ctx })
+
+      Libo11y::Testing.start_recorder(log_processors: [capturer]) do |rec|
+        rec.telemetry.logger.info("first", { "ok" => "1" })
+        expect(captured_ctx).not_to be_nil
+
+        rec.telemetry.logger_provider.logger(name: "native").on_emit(
+          body: "second",
+          attributes: { "http.request.header.authorization" => "Bearer reused-ctx-secret", "ok" => "2" },
+          context: captured_ctx
+        )
+
+        second = rec.logs.find { |r| r.body == "second" }
+        expect(second.attributes).to eq("ok" => "2")
+      end
+    end
+
+    it "bounds Redact::Fields getters under the 2048-node budget on logs and PII hash mode" do
+      calls = 0
+      item_class = Class.new do
+        include Libo11y::Redact::Fields
+
+        def initialize(counter)
+          @counter = counter
+          @val = "v"
+        end
+
+        def val
+          @counter.call
+          @val
+        end
+      end
+      wrapper_class = Struct.new(:items) do
+        include Libo11y::Redact::Fields
+      end
+
+      items = Array.new(2051) { item_class.new(-> { calls += 1 }) }
+      wrapped = wrapper_class.new(items)
+
+      Libo11y::Testing.start_recorder(pii_mode: :hash, pii_hash_key: "k" * 32) do |rec|
+        rec.telemetry.logger.info("bounded-log", { "wrap" => wrapped })
+        log_calls = calls
+        expect(log_calls).to be < 2051
+
+        calls = 0
+        rec.telemetry.logger.info("bounded-pii", { "device.id" => wrapped })
+        expect(calls).to be < 2051
+        expect(rec.logs.last.attributes["device.id"]).to start_with("hmac-sha256:")
+      end
+    end
+
+    it "scrubs unclassified invalid UTF-8 strings on Telemetry#logger without dropping console or poisoning OTLP batches" do
+      bad = "bad\xffbyte".dup.force_encoding(Encoding::UTF_8)
+      Libo11y::Testing.start_recorder(console_enabled: true) do |rec|
+        rec.telemetry.logger.info("msg #{bad}", { "note" => bad, "list" => [bad], "nested" => { "k" => bad } })
+        rec.telemetry.logger.info("healthy", { "ok" => "yes" })
+
+        expect(rec.console_records.length).to eq(2)
+        expect(rec.console_records[0]["note"]).to eq("bad\uFFFDbyte")
+        expect(rec.logs.length).to eq(2)
+        expect(rec.logs[0].attributes["note"]).to eq("bad\uFFFDbyte")
+        expect(rec.logs[1].body).to eq("healthy")
+      end
+    end
+
+    it "sorts PII map keys by UTF-8 bytes regardless of Ruby source encoding" do
+      key = "k" * 32
+      iso_e = "é".encode(Encoding::ISO_8859_1)
+      utf_e = "é"
+      utf_y = "ÿ"
+      utf_euro = "€"
+
+      expect(Libo11y::Internal::PII.token(key, { iso_e => "1", utf_y => "2" }))
+        .to eq(Libo11y::Internal::PII.token(key, { utf_e => "1", utf_y => "2" }))
+      expect(Libo11y::Internal::PII.token(key, { iso_e => "1", utf_euro => "2" }))
+        .to eq(Libo11y::Internal::PII.token(key, { utf_e => "1", utf_euro => "2" }))
+    end
+
     it "does not expose raw attributes in context to downstream log processors and accepts context: nil" do
       seen_contexts = []
       inspector = Class.new do

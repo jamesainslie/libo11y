@@ -99,15 +99,9 @@ module Libo11y
 
     # Emit a registered (or custom) event, always force-emitted past level gates.
     def event(name, attributes = {}, body: nil)
-      emit_event_with_origins(name, attributes, attributes, body: body)
-    end
-
-    # @api private
-    def emit_event_with_origins(name, attributes, origins, body: nil)
       attrs = {}
       attributes&.each { |k, v| attrs[k.to_s] = v }
-      seen = origins.is_a?(Array) ? origins + [attributes] : attributes
-      @logger.log_with_attrs(::Logger::INFO, body || name.to_s, attrs, event_name: name.to_s, force: true, seen: seen)
+      @logger.log_with_attrs(::Logger::INFO, body || name.to_s, attrs, event_name: name.to_s, force: true, seen: attributes)
     end
 
     # Stops logs, metrics and traces concurrently under one deadline, and
@@ -346,6 +340,13 @@ module Libo11y
                              event_name: Spec::EVENT_TELEMETRY_DROPPED, force: true, deadline: deadline, otel: false)
     rescue StandardError
       nil
+    end
+
+    def emit_event_with_origins(name, attributes, key_origins, body: nil)
+      @logger.log_with_attrs(
+        ::Logger::INFO, body || name.to_s, attributes,
+        event_name: name.to_s, force: true, key_origins: key_origins
+      )
     end
   end
 

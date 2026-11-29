@@ -70,8 +70,51 @@ RSpec.describe "Propagation beyond a request" do
       carrier("traceparent=#{traceparent}&baggage=#{URI.encode_www_form_component(value)}").baggage
     end
 
-    it "keeps the last of the members that share a key, as W3C baggage does" do
-      expect(with_baggage("k=first,a=1,k=second")).to eq("a=1,k=second")
+    it "preserves valid duplicate baggage in serialized text and resolves last-wins on restore or alongside invalid members, matching Go" do
+      valid = carrier("traceparent=#{traceparent}&baggage=#{URI.encode_www_form_component("k=first,a=1,k=second")}")
+      expect(valid.baggage).to eq("k=first,a=1,k=second")
+      restored = Libo11y::Detached.restore_baggage(valid, context: OpenTelemetry::Context.empty)
+      expect(OpenTelemetry::Baggage.value("k", context: restored)).to eq("second")
+      expect(OpenTelemetry::Baggage.value("a", context: restored)).to eq("1")
+
+      expect(with_baggage("k=first,===,a=1,k=second")).to eq("a=1,k=second")
+    end
+
+    it "accepts a valid carrier under 32 KiB whose unescaped tracestate expands past 32 KiB on re-encoding" do
+      repeated = "traceparent=#{traceparent}&tracestate=#{"k=v," * 7000}"
+      expect(repeated.bytesize).to be < Libo11y::Detached::MAX_CARRIER_BYTES
+      parsed_repeated = carrier(repeated)
+      expect(parsed_repeated.span_context).to be_valid
+      expect(parsed_repeated.marshal_text.bytesize).to be <= Libo11y::Detached::MAX_CARRIER_BYTES
+
+      distinct_ts = (1..32).map { |i| "k#{i}=#{"/" * 450}" }.join(",")
+      distinct = "traceparent=#{traceparent}&tracestate=#{distinct_ts}"
+      expect(distinct.bytesize).to be < Libo11y::Detached::MAX_CARRIER_BYTES
+      parsed_distinct = carrier(distinct)
+      expect(parsed_distinct.span_context).to be_valid
+      expect(parsed_distinct.tracestate).to eq("")
+      expect(parsed_distinct.marshal_text.bytesize).to be <= Libo11y::Detached::MAX_CARRIER_BYTES
+    end
+
+    it "restores identical baggage before and after text serialization at the W3C limits and with invalid escapes" do
+      many = (1..65).map { |i| "k#{i}=v#{i}" }.join(",")
+      oversized = "k1=v1,big=#{"x" * 8200}"
+      bad_escape = "a=1,bad=%zz,b=2"
+
+      [
+        [many, 64, { "k1" => "v1", "k64" => "v64", "k65" => nil }],
+        [oversized, 0, { "k1" => nil }],
+        [bad_escape, 2, { "a" => "1", "b" => "2", "bad" => nil }]
+      ].each do |bag, count, checks|
+        direct = Libo11y::Detached::Carrier.new(traceparent, "", bag)
+        round_tripped = carrier(direct.marshal_text)
+
+        [direct, round_tripped].each do |item|
+          ctx = Libo11y::Detached.restore_baggage(item, context: OpenTelemetry::Context.empty)
+          expect(OpenTelemetry::Baggage.values(context: ctx).size).to eq(count)
+          checks.each { |k, v| expect(OpenTelemetry::Baggage.value(k, context: ctx)).to eq(v) }
+        end
+      end
     end
 
     it "drops a baggage value over 8192 bytes whole, and members beyond the 64th" do

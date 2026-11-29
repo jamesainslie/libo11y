@@ -6,20 +6,32 @@ module Libo11y
     def initialize
       @mutex = Mutex.new
       @attrs = {}
-      @origins = ObjectSpace::WeakMap.new
+      @origin_of = {}
     end
 
     def set(key, value)
-      @mutex.synchronize { @attrs[key.to_s] = value }
+      sk = key.to_s
+      @mutex.synchronize do
+        @attrs[sk] = value
+        @origin_of.delete(sk)
+      end
       self
     end
 
     def set_all(hash) # rubocop:disable Naming/AccessorMethodName -- it merges into the record and returns it, as set does
       return self if hash.nil?
 
+      origin = hash.is_a?(Hash) ? hash : nil
       @mutex.synchronize do
-        @origins[hash] = true if hash.is_a?(Hash)
-        hash.each { |k, v| @attrs[k.to_s] = v }
+        hash.each do |k, v|
+          sk = k.to_s
+          @attrs[sk] = v
+          if origin
+            @origin_of[sk] = origin
+          else
+            @origin_of.delete(sk)
+          end
+        end
       end
       self
     end
@@ -29,6 +41,7 @@ module Libo11y
       @mutex.synchronize do
         cur = @attrs[k]
         @attrs[k] = (cur.is_a?(Numeric) ? cur : 0) + delta
+        @origin_of.delete(k)
       end
       self
     end
@@ -50,7 +63,10 @@ module Libo11y
       k = key.to_s
       @mutex.synchronize do
         current = @attrs[k]
-        @attrs[k] = candidate unless current.is_a?(Float) && current >= candidate
+        unless current.is_a?(Float) && current >= candidate
+          @attrs[k] = candidate
+          @origin_of.delete(k)
+        end
       end
       self
     end
@@ -60,12 +76,20 @@ module Libo11y
     end
 
     def emit_event(telemetry, name, extra = nil)
-      merged, origins = @mutex.synchronize { [@attrs.dup, @origins.keys] }
+      merged, origins = @mutex.synchronize { [@attrs.dup, @origin_of.dup] }
       if extra
-        origins << extra if extra.is_a?(Hash)
-        extra.each { |k, v| merged[k.to_s] = v }
+        extra_origin = extra.is_a?(Hash) ? extra : nil
+        extra.each do |k, v|
+          sk = k.to_s
+          merged[sk] = v
+          if extra_origin
+            origins[sk] = extra_origin
+          else
+            origins.delete(sk)
+          end
+        end
       end
-      telemetry.emit_event_with_origins(name, merged, origins)
+      telemetry.send(:emit_event_with_origins, name, merged, origins)
     end
   end
 

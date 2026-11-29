@@ -26,6 +26,10 @@ module Libo11y
           true
         end
 
+        def budget_remaining?
+          @remaining.positive?
+        end
+
         def enter?(obj)
           oid = obj.object_id
           return false if @active.key?(oid)
@@ -204,44 +208,87 @@ module Libo11y
         end
       end
 
-      def build_node(value, depth, walk)
+      def build_node(value, depth, walk, floor = :passthrough)
         return CANONICAL_TRUNCATED if depth > MAX_COMPOSITE_DEPTH || !walk.spend?
-
-        value = Redact.render(value) if Redact.redactable?(value)
+        return Redact::REDACTED if floor == :redact
 
         case value
-        when true then "true"
-        when false then "false"
-        when Float then canonical_float(value)
+        when nil then ""
+        when Redact::Secret then Redact::REDACTED
+        when Redact::Masked then value.to_s
+        when true then apply_floor("true", floor)
+        when false then apply_floor("false", floor)
+        when Float then apply_floor(canonical_float(value), floor)
         when String
-          value.encoding == Encoding::BINARY ? [value].pack("m0") : value
+          text = value.encoding == Encoding::BINARY ? [value].pack("m0") : value
+          apply_floor(text, floor)
+        when Redact::Fields
+          build_fields_node(value, depth, walk, floor)
         when Hash
-          return CANONICAL_TRUNCATED unless walk.enter?(value)
-
-          begin
-            pairs = value.map do |k, v|
-              ks = k.is_a?(String) ? k : k.to_s
-              [ks.b, ks, v]
-            end
-            pairs.sort_by!(&:first)
-            obj = {}
-            pairs.each do |_, ks, v|
-              obj[ks] = build_node(v, depth + 1, walk)
-            end
-            obj
-          ensure
-            walk.leave(value)
-          end
+          build_hash_node(value, depth, walk, floor)
         when Array
-          return CANONICAL_TRUNCATED unless walk.enter?(value)
-
-          begin
-            value.map { |el| build_node(el, depth + 1, walk) }
-          ensure
-            walk.leave(value)
-          end
+          build_array_node(value, depth, walk, floor)
         else
-          value.to_s
+          apply_floor(value.to_s, floor)
+        end
+      end
+
+      def apply_floor(text, floor)
+        floor == :mask ? Redact.mask_string(text) : text
+      end
+
+      def build_fields_node(value, depth, walk, floor)
+        return CANONICAL_TRUNCATED unless walk.enter?(value)
+
+        begin
+          specs = Redact.field_specs(value, floor).map do |name, next_floor|
+            ks = name.to_s
+            [utf8_or_binary_bytes(ks), ks, name, next_floor]
+          end
+          specs.sort_by!(&:first)
+          obj = {}
+          specs.each do |_, ks, name, next_floor|
+            if depth + 1 > MAX_COMPOSITE_DEPTH || !walk.budget_remaining?
+              obj[ks] = CANONICAL_TRUNCATED
+            elsif next_floor == :redact
+              walk.spend?
+              obj[ks] = Redact::REDACTED
+            else
+              obj[ks] = build_node(Redact.read_field(value, name), depth + 1, walk, next_floor)
+            end
+          end
+          obj
+        ensure
+          walk.leave(value)
+        end
+      end
+
+      def build_hash_node(value, depth, walk, floor)
+        return CANONICAL_TRUNCATED unless walk.enter?(value)
+
+        begin
+          pairs = value.map do |k, v|
+            ks = k.is_a?(String) ? k : k.to_s
+            [utf8_or_binary_bytes(ks), ks, v]
+          end
+          pairs.sort_by!(&:first)
+          obj = {}
+          pairs.each do |_, ks, v|
+            obj[ks] = build_node(v, depth + 1, walk, floor)
+          end
+          obj
+        ensure
+          walk.leave(value)
+        end
+      end
+
+      def build_array_node(value, depth, walk, floor)
+        return CANONICAL_TRUNCATED unless walk.enter?(value)
+
+        begin
+          value.map { |el| build_node(el, depth + 1, walk, floor) }
+        ensure
+          walk.leave(value)
         end
       end
 
@@ -257,15 +304,15 @@ module Libo11y
         str.byteslice(0, stop)
       end
 
-      def canonical_value(value)
-        node = build_node(value, 0, Walk.new)
+      def canonical_value(value, floor: :passthrough)
+        node = build_node(value, 0, Walk.new, floor)
         return node if node.is_a?(String)
 
         render_json_node(node)
       end
 
-      def token(key, value)
-        canonical = canonical_value(value)
+      def token(key, value, floor: :passthrough)
+        canonical = canonical_value(value, floor: floor)
         digest = OpenSSL::HMAC.digest("SHA256", key, utf8_or_binary_bytes(canonical))
         "hmac-sha256:#{digest.byteslice(0, 16).unpack1("H*")}"
       end

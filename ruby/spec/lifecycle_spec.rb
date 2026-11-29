@@ -806,6 +806,72 @@ RSpec.describe "Telemetry lifecycle" do
       end
       expect([owned_span.shutdowns, late_log_proc.shutdowns, late_span_proc.shutdowns, raw_reader_shutdowns]).to eq([1, 1, 1, 1])
     end
+
+    it "rejects cross-provider late registration for processors and duck-typed raw SDK readers while keeping same-provider duplicates idempotent" do
+      counting_part = Class.new do
+        attr_reader :shutdowns
+
+        def initialize = @shutdowns = 0
+        def on_start(*, **) = nil
+        def on_finish(*) = nil
+        def on_emit(*, **) = nil
+        def force_flush(**) = OpenTelemetry::SDK::Trace::Export::SUCCESS
+
+        def shutdown(**)
+          @shutdowns += 1
+          OpenTelemetry::SDK::Trace::Export::SUCCESS
+        end
+      end
+      duck_reader = Class.new do
+        attr_reader :shutdowns, :metric_store
+
+        def initialize
+          @shutdowns = 0
+          @metric_store = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+        end
+
+        def collect = []
+        def force_flush(**) = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+
+        def shutdown(**)
+          @shutdowns += 1
+          OpenTelemetry::SDK::Metrics::Export::SUCCESS
+        end
+      end.new
+
+      log_proc = counting_part.new
+      span_proc = counting_part.new
+      raw_mp = OpenTelemetry::SDK::Metrics::MeterProvider.new
+      raw_mp.add_metric_reader(duck_reader)
+
+      init_with = ->(**extra) { Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC, console_enabled: false, runtime_metrics: false, **extra) }
+      h1 = init_with.call
+      h2 = init_with.call
+      begin
+        h1.logger_provider.add_log_record_processor(log_proc)
+        h1.logger_provider.add_log_record_processor(log_proc) # idempotent on same provider
+        h1.tracer_provider.add_span_processor(span_proc)
+        h1.tracer_provider.add_span_processor(span_proc)
+
+        expect { h2.logger_provider.add_log_record_processor(log_proc) }.to raise_error(ArgumentError, /already owned/)
+        expect { h2.tracer_provider.add_span_processor(span_proc) }.to raise_error(ArgumentError, /already owned/)
+        expect { h2.meter_provider.add_metric_reader(duck_reader) }.to raise_error(ArgumentError, /more than one MeterProvider/)
+
+        h2.shutdown
+        expect([log_proc.shutdowns, span_proc.shutdowns, duck_reader.shutdowns]).to eq([0, 0, 0])
+      ensure
+        h1.shutdown
+        raw_mp.shutdown
+      end
+      expect([log_proc.shutdowns, span_proc.shutdowns, duck_reader.shutdowns]).to eq([1, 1, 1])
+    end
+
+    it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
+      mp = OpenTelemetry::SDK::Metrics::MeterProvider
+      expect(mp.const_defined?(:READER_OWNERS, false)).to be(true)
+      expect(mp.const_defined?(:READER_OWNERS_MUTEX, false)).to be(true)
+      expect(Libo11y::Telemetry.public_instance_methods(false)).not_to include(:emit_event_with_origins)
+    end
   end
 
   describe "a failed start" do

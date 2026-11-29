@@ -151,8 +151,8 @@ module Libo11y
           if @disabled
             Bridges::NoopTracerProvider.new
           else
-            Bridges::PolicyTracerProvider.new(policy: @policy, failures: @failures.fetch(:traces), sampler: sampler, resource: @resource,
-                                              span_limits: Env.span_limits(@env))
+            Bridges::PolicyTracerProvider.new(policy: @policy, failures: @failures.fetch(:traces), owner: @injected, sampler: sampler,
+                                              resource: @resource, span_limits: Env.span_limits(@env))
           end
         )
         # An injected processor owns the export path, as an injected exporter
@@ -199,7 +199,7 @@ module Libo11y
         # The histograms libo11y has a view for, which add_view may not select again.
         bucketed = @disabled ? [] : HistogramBuckets::DEFAULTS.keys | (@options.histogram_buckets || {}).to_h.keys.map(&:to_s)
         @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy, disabled: @disabled, bucketed: bucketed, views: @views || [],
-                                                                         failures: @failures.fetch(:metrics))
+                                                                         failures: @failures.fetch(:metrics), owner: @injected)
         unless @disabled
           reader = metric_reader(mode)
           if reader
@@ -283,7 +283,7 @@ module Libo11y
       def build_logs
         provider = @disabled ? Bridges::DisabledLoggerProvider : Bridges::QuietLoggerProvider
         @logger_provider = track(
-          provider.new(failures: @failures.fetch(:logs), resource: @resource, log_record_limits: Env.log_record_limits(@env))
+          provider.new(failures: @failures.fetch(:logs), owner: @injected, resource: @resource, log_record_limits: Env.log_record_limits(@env))
         )
         # An injected processor owns the export path, as an injected
         # exporter does, so no exporter is built from the environment beside it.
@@ -295,8 +295,12 @@ module Libo11y
         @logger_provider.register(Bridges::PolicyLogRecordProcessor.new(@policy))
         # The exporting processor and the injected ones go into the
         # provider's group, which isolates them from one another and takes
-        # each once.
-        [log_export_processor(mode), *processors].compact.each { |processor| @logger_provider.add_log_record_processor(processor) }
+        # each once. The exporting processor receives a detached snapshot so
+        # later application processors cannot mutate records already queued.
+        exporting = log_export_processor(mode)
+        [exporting && Bridges::SnapshotLogRecordProcessor.new(exporting), *processors].compact.each do |processor|
+          @logger_provider.add_log_record_processor(processor)
+        end
         @injected.hand_over(:logs)
       end
 

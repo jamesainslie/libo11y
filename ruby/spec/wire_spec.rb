@@ -400,4 +400,55 @@ RSpec.describe "What reaches the wire and the SDK" do
       end
     end
   end
+
+  describe "OTLP log snapshot isolation" do
+    it "prevents a later application log processor from mutating a record already queued for OTLP" do
+      receiver = Libo11y::Testing::OtlpHttpReceiver.new
+      mutator = Class.new do
+        def on_emit(log_record, _context)
+          log_record.attributes["http.request.header.authorization"] = "Bearer mutated-secret"
+          log_record.attributes["tags"] << "mutated" if log_record.attributes["tags"].is_a?(Array)
+        end
+
+        def force_flush(**) = 0
+        def shutdown(**) = 0
+      end.new
+
+      begin
+        tel = Libo11y.init(
+          service_name: "wire-snap",
+          environment: Libo11y::Spec::Environment::TEST,
+          console_enabled: false,
+          runtime_metrics: false,
+          env: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => receiver.endpoint,
+            "OTEL_EXPORTER_OTLP_PROTOCOL" => "http/protobuf",
+            "OTEL_TRACES_EXPORTER" => "none",
+            "OTEL_METRICS_EXPORTER" => "none",
+            "OTEL_BLRP_SCHEDULE_DELAY" => "60000"
+          }
+        )
+        begin
+          tel.logger_provider.add_log_record_processor(mutator)
+          tel.logger_provider.logger(name: "app").on_emit(
+            body: "queued",
+            attributes: { "ok" => "yes", "tags" => ["clean"] }
+          )
+          expect(tel.force_flush(timeout: 5)).to be(true)
+        ensure
+          tel.shutdown(timeout: 5)
+        end
+
+        records = receiver.log_requests.flat_map(&:resource_logs).flat_map(&:scope_logs).flat_map(&:log_records)
+        expect(records.length).to eq(1)
+        attrs = records.first.attributes.to_h do |kv|
+          val = kv.value.value == :array_value ? kv.value.array_value.values.map(&:string_value) : kv.value.string_value
+          [kv.key, val]
+        end
+        expect(attrs).to eq("ok" => "yes", "tags" => ["clean"])
+      ensure
+        receiver.stop
+      end
+    end
+  end
 end

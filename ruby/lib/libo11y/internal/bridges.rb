@@ -229,7 +229,11 @@ module Libo11y
         # Adds a processor to the group, once. The list is replaced and not
         # changed, since records are emitted on other threads.
         def add(processor)
-          @processors = [*@processors, processor] unless @processors.any? { |known| known.equal?(processor) }
+          @processors = [*@processors, processor] unless include?(processor)
+        end
+
+        def include?(processor)
+          @processors.any? { |known| known.equal?(processor) }
         end
 
         def on_emit(log_record, context)
@@ -242,6 +246,67 @@ module Libo11y
 
         def shutdown(timeout: nil)
           worst(each_processor("shutdown", timeout) { |processor, left| processor.shutdown(timeout: left) })
+        end
+      end
+
+      # Wraps an export log processor so it receives a deep-copied LogRecordData
+      # snapshot at handoff. A later application processor that enriches or
+      # mutates the mutable LogRecord cannot alter a record already queued for
+      # OTLP export.
+      class SnapshotLogRecordProcessor
+        include QuietInspect
+
+        Snapshot = Struct.new(:data) do
+          def to_log_record_data = data
+        end
+        private_constant :Snapshot
+
+        def initialize(inner)
+          @inner = inner
+        end
+
+        def on_emit(log_record, context)
+          detached = log_record.to_log_record_data.dup
+          detached.severity_text = deep_copy(detached.severity_text)
+          detached.body = deep_copy(detached.body)
+          detached.attributes = deep_copy(detached.attributes)
+          detached.event_name = deep_copy(detached.event_name)
+          @inner.on_emit(Snapshot.new(detached), context)
+        end
+
+        def force_flush(timeout: nil)
+          @inner.force_flush(timeout: timeout)
+        end
+
+        def shutdown(timeout: nil)
+          @inner.shutdown(timeout: timeout)
+        end
+
+        private
+
+        def deep_copy(value, active = {}.compare_by_identity)
+          case value
+          when Hash
+            return value if active.key?(value)
+
+            active[value] = true
+            begin
+              value.each_with_object({}) { |(k, v), out| out[k.is_a?(String) ? k.dup : k] = deep_copy(v, active) }
+            ensure
+              active.delete(value)
+            end
+          when Array
+            return value if active.key?(value)
+
+            active[value] = true
+            begin
+              value.map { |el| deep_copy(el, active) }
+            ensure
+              active.delete(value)
+            end
+          when String then value.dup
+          else value
+          end
         end
       end
 
@@ -258,7 +323,11 @@ module Libo11y
         # Adds a processor to the group, once. The list is replaced and not
         # changed, since spans are finishing on other threads.
         def add(processor)
-          @processors = [*@processors, processor] unless @processors.any? { |known| known.equal?(processor) }
+          @processors = [*@processors, processor] unless include?(processor)
+        end
+
+        def include?(processor)
+          @processors.any? { |known| known.equal?(processor) }
         end
 
         def on_start(span, parent_context)
@@ -329,13 +398,27 @@ module Libo11y
       class PolicyLogRecordProcessor
         include QuietInspect
 
-        CLASSIFIED_KEY = OpenTelemetry::Context.create_key("libo11y-log-classified")
+        CLASSIFIED_FIBER_KEY = :libo11y_log_classified
         ORIGINAL_ATTRS_FIBER_KEY = :libo11y_original_log_attrs
-        private_constant :ORIGINAL_ATTRS_FIBER_KEY
+        private_constant :CLASSIFIED_FIBER_KEY, :ORIGINAL_ATTRS_FIBER_KEY
 
-        # Returns context marked as carrying a record the libo11y logger classified.
-        def self.mark_classified(context)
-          context.set_value(CLASSIFIED_KEY, true)
+        # Marks a single synchronous emission from Telemetry#logger as already
+        # classified, without attaching any bypass marker to OpenTelemetry::Context.
+        #
+        # @api private
+        def self.with_classified
+          previous = Thread.current[CLASSIFIED_FIBER_KEY]
+          Thread.current[CLASSIFIED_FIBER_KEY] = true
+          yield
+        ensure
+          Thread.current[CLASSIFIED_FIBER_KEY] = previous
+        end
+
+        # @api private
+        def self.take_classified?
+          classified = Thread.current[CLASSIFIED_FIBER_KEY]
+          Thread.current[CLASSIFIED_FIBER_KEY] = false
+          classified ? true : false
         end
 
         # @api private
@@ -359,10 +442,11 @@ module Libo11y
         end
 
         def on_emit(log_record, context)
+          classified = self.class.take_classified?
           seen = self.class.take_original_attrs
           take_identity_from(log_record, context)
           fill_required_fields(log_record)
-          return if context&.value(CLASSIFIED_KEY)
+          return if classified
 
           attrs = log_record.attributes
           return if attrs.nil? || attrs.empty?
@@ -484,10 +568,11 @@ module Libo11y
 
         # @param failures [ExportFailures] where a processor's error is kept
         #   for the shutdown report
-        def initialize(policy:, failures:, **)
+        def initialize(policy:, failures:, owner: nil, **)
           super(**)
           @group_policy = policy
           @failures = failures
+          @owner = owner || self
           @group = nil
           @closed = false
           @group_lock = Mutex.new
@@ -514,13 +599,15 @@ module Libo11y
         def add_span_processor(processor)
           @group_lock.synchronize do
             next OpenTelemetry.logger.warn("libo11y: add_span_processor after shutdown, the processor is not added") if @closed
+            next if @group&.include?(processor)
 
+            claimed = Bridges.claim_part!(processor, @owner)
             if @group.nil?
               @group = PolicySpanProcessor.new([], @group_policy, @failures)
               register(@group)
             end
             @group.add(processor)
-            @owned_processors << processor if Bridges.track_part(processor, self)
+            @owned_processors << processor if claimed
           end
           nil
         end
@@ -529,7 +616,7 @@ module Libo11y
           @group_lock.synchronize { @closed = true }
           super
         ensure
-          Bridges.release_parts(@owned_processors, self)
+          Bridges.release_parts(@owned_processors, @owner)
         end
       end
 
@@ -542,9 +629,10 @@ module Libo11y
 
         # @param failures [ExportFailures] where a processor's error is kept
         #   for the shutdown report
-        def initialize(failures: nil, **)
+        def initialize(failures: nil, owner: nil, **)
           super(**)
           @failures = failures
+          @owner = owner || self
           @group = nil
           @closed = false
           @group_lock = Mutex.new
@@ -563,13 +651,15 @@ module Libo11y
         def add_log_record_processor(processor)
           @group_lock.synchronize do
             next OpenTelemetry.logger.warn("libo11y: add_log_record_processor after shutdown, the processor is not added") if @closed
+            next if @group&.include?(processor)
 
+            claimed = Bridges.claim_part!(processor, @owner)
             if @group.nil?
               @group = IsolatedLogProcessors.new([], @failures)
               register(@group)
             end
             @group.add(processor)
-            @owned_processors << processor if Bridges.track_part(processor, self)
+            @owned_processors << processor if claimed
           end
           nil
         end
@@ -578,7 +668,7 @@ module Libo11y
           @group_lock.synchronize { @closed = true }
           super
         ensure
-          Bridges.release_parts(@owned_processors, self)
+          Bridges.release_parts(@owned_processors, @owner)
         end
 
         # Copies the caller's attributes before the SDK builds a LogRecord:
@@ -618,13 +708,14 @@ module Libo11y
         # @param views [Array<Hash>] the views of the views option
         # @param failures [ExportFailures] where a reader's error is kept
         #   for the shutdown report
-        def initialize(inner, policy, disabled: false, bucketed: [], views: [], failures: nil)
+        def initialize(inner, policy, disabled: false, bucketed: [], views: [], failures: nil, owner: nil)
           @inner = inner
           @policy = policy
           @disabled = disabled
           @bucketed = bucketed
           @views = views.dup
           @failures = failures
+          @owner = owner || self
           @mutex = Mutex.new
           @meters = {}
           @readers = {}.compare_by_identity
@@ -649,7 +740,7 @@ module Libo11y
             end
             return nil if @readers[raw]
 
-            Bridges.claim_reader(raw, self)
+            Bridges.claim_reader(raw, self, part_owner: @owner)
             begin
               @inner.add_metric_reader(Bridges.reader_for_provider(raw, @failures))
             rescue StandardError
@@ -881,13 +972,19 @@ module Libo11y
         !raw.instance_variable_get(:@meter_provider).nil?
       end
 
-      def claim_reader(reader, owner)
+      def claim_reader(reader, owner, part_owner: nil)
         raw = unwrap_reader(reader)
-        READER_OWNERS_MUTEX.synchronize do
-          existing = READER_OWNERS[raw]
-          raise ArgumentError, READER_OWNERSHIP_ERROR if existing && !existing.equal?(owner)
+        PART_OWNERS_MUTEX.synchronize do
+          existing_part = PART_OWNERS[raw]
+          raise ArgumentError, READER_OWNERSHIP_ERROR if !existing_part.nil? && !existing_part.equal?(part_owner)
 
-          READER_OWNERS[raw] = owner
+          READER_OWNERS_MUTEX.synchronize do
+            existing = READER_OWNERS[raw]
+            raise ArgumentError, READER_OWNERSHIP_ERROR if existing && !existing.equal?(owner)
+            raise ArgumentError, READER_OWNERSHIP_ERROR if existing.nil? && upstream_reader_owned?(raw)
+
+            READER_OWNERS[raw] = owner
+          end
         end
       end
 
@@ -928,9 +1025,15 @@ module Libo11y
         end
       end
 
-      def track_part(part, owner)
+      # Claims part for owner during late provider registration. Returns false
+      # if owner already holds part, raises ArgumentError if another active
+      # handle holds part, and returns true when newly claimed.
+      def claim_part!(part, owner)
         PART_OWNERS_MUTEX.synchronize do
-          return false if PART_OWNERS[part]
+          existing = PART_OWNERS[part]
+          return false if existing.equal?(owner)
+
+          raise ArgumentError, "libo11y: injected #{part.class} is already owned by another active handle" unless existing.nil?
 
           PART_OWNERS[part] = owner
           true

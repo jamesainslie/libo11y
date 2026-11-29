@@ -325,17 +325,17 @@ module Libo11y
 
         return unless @canonical_line
 
-        summary = record.attributes.merge(
+        summary = {
           "http.request.method" => request.verb,
           "http.response.status_code" => request.status,
           "url.path" => request.path,
           Spec::ATTR_DURATION => elapsed,
           Spec::ATTR_OUTCOME => error_type ? Spec::Outcome::FAILURE : Spec::Outcome::SUCCESS
-        )
+        }
         summary["http.request.method_original"] = request.original if request.original
         summary["http.route"] = route if route
         summary["error.type"] = error_type if error_type
-        @telemetry.event(Spec::EVENT_REQUEST_SUMMARY, summary)
+        record.emit_event(@telemetry, Spec::EVENT_REQUEST_SUMMARY, summary)
       end
 
       # The context the server span starts in, and its links. A public

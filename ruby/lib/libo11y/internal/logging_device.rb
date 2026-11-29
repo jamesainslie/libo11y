@@ -107,7 +107,7 @@ module Libo11y
       # @param otel [Boolean] false keeps the record out of the OpenTelemetry
       #   log pipeline, for a record about that pipeline shutting down
       def log_with_attrs(severity, body, attrs = {}, event_name: nil, force: nil, raise_on_sink_error: false, deadline: nil, otel: true,
-                         seen: nil)
+                         seen: nil, key_origins: nil)
         forced = force.nil? ? Libo11y.force_emit? : force
         emit_record(
           severity: severity,
@@ -118,7 +118,8 @@ module Libo11y
           raise_on_sink_error: raise_on_sink_error,
           deadline: deadline,
           otel: otel,
-          seen: seen || attrs
+          seen: seen || attrs,
+          key_origins: key_origins
         )
         true
       end
@@ -179,14 +180,15 @@ module Libo11y
         end
       end
 
-      def emit_record(severity:, body:, attrs:, event_name:, force:, raise_on_sink_error:, deadline: nil, otel: true, seen: nil)
+      def emit_record(severity:, body:, attrs:, event_name:, force:, raise_on_sink_error:, deadline: nil, otel: true,
+                      seen: nil, key_origins: nil)
         return if Thread.current[REENTRY_FIBER_KEY]
         # One level gates every sink. force_emit and events pass it.
         return unless force || severity >= level
 
         Thread.current[REENTRY_FIBER_KEY] = true
         begin
-          record = build_record(severity, body, attrs, event_name, seen)
+          record = build_record(severity, body, attrs, event_name, seen: seen, key_origins: key_origins)
           sinks(record, raise_on_sink_error, deadline, otel).each do |write|
             break if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
 
@@ -209,7 +211,7 @@ module Libo11y
 
       # The record every sink gets: the trace identity of the active span,
       # and the attributes after the replacer and the policy, classified once.
-      def build_record(severity, body, attrs, event_name, seen = nil)
+      def build_record(severity, body, attrs, event_name, seen: nil, key_origins: nil)
         now = Time.now.utc
         severity_number, severity_text = SEVERITY_TO_OTEL.fetch(severity, [9, "INFO"])
         span_context = OpenTelemetry::Trace.current_span.context
@@ -217,7 +219,7 @@ module Libo11y
         attributes = attrs.to_h { |key, value| [key.to_s, value] }
         named = event_name && !event_name.empty?
         attributes.delete(Spec::EVENT_NAME_KEY) if named
-        classified = @policy.classify_log_attributes(attributes, replacer: @attr_replacer, seen: seen || attrs)
+        classified = @policy.classify_log_attributes(attributes, replacer: @attr_replacer, seen: seen || attrs, key_origins: key_origins)
         # trace_id and span_id are reserved: they come from the active span
         # only. Removed after the replacer, which could bring them back.
         classified.delete("trace_id")
@@ -250,24 +252,35 @@ module Libo11y
       end
 
       def console_line(record)
-        payload = { "time" => record[:timestamp].iso8601(6), "level" => record[:severity_text], "msg" => record[:body] }
+        payload = { "time" => record[:timestamp].iso8601(6), "level" => record[:severity_text], "msg" => utf8_safe(record[:body]) }
         payload["trace_id"] = record[:trace_id] if record[:trace_id]
         payload["span_id"] = record[:span_id] if record[:span_id]
         record[:attributes].each do |key, value|
-          payload[key] = json_safe(value) unless %w[time level msg trace_id span_id].include?(key)
+          safe_key = utf8_safe(key)
+          payload[safe_key] = json_safe(value) unless %w[time level msg trace_id span_id].include?(safe_key)
         end
         "#{JSON.generate(payload)}\n"
       end
 
       # JSON has no NaN and no infinity, so those floats are written as the
-      # strings Go's slog writes: "NaN", "+Inf" and "-Inf".
+      # strings Go's slog writes: "NaN", "+Inf" and "-Inf". Strings are also
+      # normalized to valid UTF-8 so one malformed byte never drops the line.
       def json_safe(value)
         case value
+        when String then utf8_safe(value)
         when Float then value.finite? ? value : PII.canonical_float(value)
-        when Hash then value.transform_values { |v| json_safe(v) }
+        when Hash then value.each_with_object({}) { |(k, v), out| out[utf8_safe(k.to_s)] = json_safe(v) }
         when Array then value.map { |v| json_safe(v) }
         else value
         end
+      end
+
+      def utf8_safe(str)
+        return str unless str.is_a?(String)
+        return str if str.encoding == Encoding::UTF_8 && str.valid_encoding?
+        return str.dup.force_encoding(Encoding::UTF_8).scrub if [Encoding::UTF_8, Encoding::BINARY].include?(str.encoding)
+
+        str.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
       end
 
       # Encodes and writes one line. A failure to encode or to write stays
@@ -286,7 +299,7 @@ module Libo11y
 
       def emit_otel(record, raise_on_sink_error:)
         attributes = flatten_for_otel(record[:attributes])
-        name = record[:event_name]
+        name = utf8_safe(record[:event_name])
         if name && !name.empty?
           # Written after flattening, so a group that flattens to event.name
           # cannot replace it, and last, because over the attribute count
@@ -294,11 +307,18 @@ module Libo11y
           attributes.delete(Spec::EVENT_NAME_KEY)
           attributes[Spec::EVENT_NAME_KEY] = name
         end
-        @otel_logger.on_emit(
-          **record.slice(:timestamp, :observed_timestamp, :severity_number, :severity_text, :body, :event_name),
-          attributes: attributes,
-          context: Bridges::PolicyLogRecordProcessor.mark_classified(OpenTelemetry::Context.current)
-        )
+        Bridges::PolicyLogRecordProcessor.with_classified do
+          @otel_logger.on_emit(
+            timestamp: record[:timestamp],
+            observed_timestamp: record[:observed_timestamp],
+            severity_number: record[:severity_number],
+            severity_text: record[:severity_text],
+            body: utf8_safe(record[:body]),
+            event_name: name,
+            attributes: attributes,
+            context: OpenTelemetry::Context.current
+          )
+        end
       rescue StandardError
         raise if raise_on_sink_error
       end
@@ -309,24 +329,35 @@ module Libo11y
       # The SDK refuses any other list and then stops checking the record's
       # remaining attributes.
       def otel_list(list)
-        members = list.map { |el| el.is_a?(Hash) || el.is_a?(Array) ? JSON.generate(json_safe(el)) : el }
+        members = list.map do |el|
+          if el.is_a?(Hash) || el.is_a?(Array)
+            JSON.generate(json_safe(el))
+          elsif el.is_a?(String)
+            utf8_safe(el)
+          else
+            el
+          end
+        end
         one_kind = [[String], [Integer, Float], [TrueClass, FalseClass]].any? do |kinds|
           members.all? { |member| kinds.any? { |kind| member.is_a?(kind) } }
         end
-        one_kind ? members : members.map(&:to_s)
+        one_kind ? members : members.map { |member| utf8_safe(member.to_s) }
       end
 
       def flatten_for_otel(hash, prefix = nil, out = {})
         hash.each do |k, v|
-          full = prefix ? "#{prefix}.#{k}" : k.to_s
+          key = utf8_safe(k.to_s)
+          full = prefix ? "#{prefix}.#{key}" : key
           if v.is_a?(Hash)
             flatten_for_otel(v, full, out)
           elsif v.is_a?(Array)
             out[full] = otel_list(v)
-          elsif v.is_a?(String) || v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(TrueClass) || v.is_a?(FalseClass)
+          elsif v.is_a?(String)
+            out[full] = utf8_safe(v)
+          elsif v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(TrueClass) || v.is_a?(FalseClass)
             out[full] = v
           elsif !v.nil?
-            out[full] = v.to_s
+            out[full] = utf8_safe(v.to_s)
           end
         end
         out
