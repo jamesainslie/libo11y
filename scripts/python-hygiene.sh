@@ -86,32 +86,54 @@ def is_logs_bridge(path: str) -> bool:
     return norm.endswith("/_internal/logs_bridge.py") or norm == "_internal/logs_bridge.py"
 
 
+def _is_forbidden_private_logs_name(name: str) -> bool:
+    return (
+        name == "opentelemetry._logs"
+        or name.startswith("opentelemetry._logs.")
+        or name == "opentelemetry.sdk._logs"
+        or name.startswith("opentelemetry.sdk._logs.")
+        or (name.startswith("opentelemetry.") and name.endswith("._log_exporter"))
+    )
+
+
 def forbidden_private_logs_import(node: ast.AST) -> str | None:
     if isinstance(node, ast.Import):
         for alias in node.names:
-            name = alias.name
-            if (
-                name == "opentelemetry._logs"
-                or name.startswith("opentelemetry._logs.")
-                or name == "opentelemetry.sdk._logs"
-                or name.startswith("opentelemetry.sdk._logs.")
-                or name.endswith("._log_exporter")
-            ):
-                return name
+            if _is_forbidden_private_logs_name(alias.name):
+                return alias.name
     elif isinstance(node, ast.ImportFrom):
         mod = node.module or ""
-        if (
-            mod == "opentelemetry._logs"
-            or mod.startswith("opentelemetry._logs.")
-            or mod == "opentelemetry.sdk._logs"
-            or mod.startswith("opentelemetry.sdk._logs.")
-            or mod.endswith("._log_exporter")
-        ):
+        if _is_forbidden_private_logs_name(mod):
             return mod
-        if mod in {"opentelemetry", "opentelemetry.sdk"}:
-            for alias in node.names:
-                if alias.name == "_logs":
-                    return f"{mod}._logs"
+        for alias in node.names:
+            fq = f"{mod}.{alias.name}" if mod else alias.name
+            if _is_forbidden_private_logs_name(fq):
+                return fq
+    elif isinstance(node, ast.Call):
+        func = node.func
+        is_dynamic_import = (
+            (isinstance(func, ast.Name) and func.id in {"__import__", "import_module"})
+            or (
+                isinstance(func, ast.Attribute)
+                and func.attr == "import_module"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "importlib"
+            )
+            or (
+                isinstance(func, ast.Attribute)
+                and func.attr == "__import__"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "builtins"
+            )
+        )
+        if is_dynamic_import and node.args:
+            first = node.args[0]
+            if (
+                isinstance(first, ast.Constant)
+                and isinstance(first.value, str)
+                and _is_forbidden_private_logs_name(first.value)
+            ):
+                return first.value
     return None
 
 
@@ -143,6 +165,14 @@ for path in files:
                 lineno = node.lineno
                 text = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
                 violations.append(f"{path}:{lineno}: {name} outside a test: {text}")
+            elif not is_logs_bridge(path):
+                priv = forbidden_private_logs_import(node)
+                if priv is not None:
+                    lineno = node.lineno
+                    text = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
+                    violations.append(
+                        f"{path}:{lineno}: private logs import {priv} outside logs_bridge.py: {text}"
+                    )
         elif isinstance(node, ast.ExceptHandler):
             lineno = node.lineno
             text = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""

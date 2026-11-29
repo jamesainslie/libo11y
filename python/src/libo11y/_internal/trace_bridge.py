@@ -42,10 +42,11 @@ from libo11y._internal.exporters import (
     build_span_exporter,
     shutdown_exporter,
 )
+from libo11y._internal.logging_handler import default_error_handler
 from libo11y._internal.logs_bridge import span_contextmanager
 from libo11y._internal.policy import SensitivityPolicy
 from libo11y.errors import O11yError
-from libo11y.options import Options
+from libo11y.options import ErrorHandler, Options
 from libo11y.spec import Signal
 
 
@@ -181,10 +182,23 @@ class _PolicySpanProcessors(SynchronousMultiSpanProcessor):
     callbacks and repeated shutdown() calls are no-ops, matching Go PR #297.
     """
 
-    def __init__(self, policy: SensitivityPolicy) -> None:
+    def __init__(
+        self,
+        policy: SensitivityPolicy,
+        error_handler: ErrorHandler | None = None,
+    ) -> None:
         super().__init__()
         self._policy = policy
+        self._error_handler: ErrorHandler = (
+            error_handler if error_handler is not None else default_error_handler
+        )
         self._closed = False
+
+    def _report(self, exc: Exception) -> None:
+        try:
+            self._error_handler(exc)
+        except Exception:
+            default_error_handler(exc)
 
     def add_span_processor(self, span_processor: SpanProcessor) -> None:
         with self._lock:
@@ -199,7 +213,13 @@ class _PolicySpanProcessors(SynchronousMultiSpanProcessor):
     ) -> None:
         if self._closed:
             return
-        super().on_start(span, parent_context=parent_context)
+        for processor in self._span_processors:
+            if self._closed:
+                return
+            try:
+                processor.on_start(span, parent_context=parent_context)
+            except Exception as exc:
+                self._report(exc)
 
     def _on_ending(self, span: Span) -> None:
         # Suppress the private live-span _on_ending hook so processors cannot
@@ -216,12 +236,25 @@ class _PolicySpanProcessors(SynchronousMultiSpanProcessor):
         for processor in processors:
             if self._closed:
                 return
-            processor.on_end(redacted)
+            try:
+                processor.on_end(redacted)
+            except Exception as exc:
+                self._report(exc)
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         if self._closed:
             return True
-        return super().force_flush(timeout_millis)
+        ok = True
+        for processor in self._span_processors:
+            if self._closed:
+                return ok
+            try:
+                if not processor.force_flush(timeout_millis):
+                    ok = False
+            except Exception as exc:
+                ok = False
+                self._report(exc)
+        return ok
 
     def shutdown(self) -> None:
         with self._lock:
@@ -378,7 +411,7 @@ def build_tracer_provider(
         resource=resource,
         shutdown_on_exit=False,
         span_limits=_build_span_limits(env),
-        active_span_processor=_PolicySpanProcessors(policy),
+        active_span_processor=_PolicySpanProcessors(policy, error_handler=opts.error_handler),
     )
     # TracerProvider reads os.environ["OTEL_SDK_DISABLED"] directly; align it
     # with our resolved EnvView so explicit env= and HERMETIC stay authoritative.
