@@ -728,7 +728,7 @@ wait:
 		emitCtx := context.WithoutCancel(ctx)
 		for i, st := range steps {
 			if causes[i] != nil {
-				s.emitDropped(emitCtx, st.signal, causes[i])
+				s.emitDroppedSafe(emitCtx, st.signal, causes[i])
 			}
 		}
 	}()
@@ -736,6 +736,14 @@ wait:
 	case <-emitted:
 	case <-ctx.Done():
 	}
+}
+
+// emitDroppedSafe emits one o11y.telemetry.dropped event and recovers any
+// panic from an extra log sink so best-effort shutdown drop reporting never
+// crashes the process or blocks reporting for remaining signals.
+func (s *SDK) emitDroppedSafe(ctx context.Context, signal string, cause error) {
+	defer func() { _ = recover() }()
+	s.emitDropped(ctx, signal, cause)
 }
 
 // shutdownReserve is the most [SDK.Shutdown] keeps back from the signals'

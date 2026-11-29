@@ -41,11 +41,11 @@ type redactingLogProcessor struct {
 func (redactingLogProcessor) Enabled(context.Context, sdklog.EnabledParameters) bool { return true }
 
 // OnEmit fills any missing spec-required record fields (ObservedTimestamp,
-// Timestamp, Severity, and SeverityText) and drops or tokenizes classified
-// attributes in place. A first pass decides without recording whether
-// anything is classified, so a record with nothing classified leaves its
-// attributes untouched; it allocates only when it walks map or slice values
-// (their member copies and nested effective keys).
+// Timestamp, Severity, SeverityText, and Body) and drops or tokenizes
+// classified attributes in place. A first pass decides without recording
+// whether anything is classified, so a record with nothing classified leaves
+// its attributes untouched; it allocates only when it walks map or slice
+// values (their member copies and nested effective keys).
 //
 // Rewriting the attributes resets the record's dropped-attribute count, which
 // sdk/log offers no way to preserve; it changes only when a classified
@@ -89,6 +89,9 @@ func fillRequiredFields(r *sdklog.Record) {
 	}
 	if r.SeverityText() == "" {
 		r.SetSeverityText(r.Severity().String())
+	}
+	if r.Body().Type() == attribute.EMPTY {
+		r.SetBody(attribute.StringValue(""))
 	}
 }
 

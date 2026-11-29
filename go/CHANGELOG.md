@@ -59,8 +59,23 @@ adhere to [Semantic Versioning](https://semver.org/).
   written, and the initiating caller waits for those best-effort writes
   at most until its own context ends.
 - Records emitted directly through `SDK.LoggerProvider()` now receive
-  default `ObservedTimestamp`, `Timestamp`, `Severity` (`INFO`), and
-  `SeverityText` values when unset, matching `docs/SPEC.md` section 4.
+  default `ObservedTimestamp`, `Timestamp`, `Severity` (`INFO`),
+  `SeverityText`, and `Body` (`""`) values when unset, matching
+  `docs/SPEC.md` section 4.
+- `attribute.Value` maps and slices (and pointers or slices holding them)
+  passed through `slog.Any` are now walked on their dotted member keys on
+  every slog sink and canonicalized through `attrNode` under classified
+  keys, matching third-party log bridges.
+- `Shutdown` now recovers panics from extra log sinks during best-effort
+  `o11y.telemetry.dropped` emission so a panicking sink cannot crash the
+  process or skip drop reporting for remaining failed signals.
+- PII hashing now matches `otelslog` for `uint64` values above
+  `math.MaxInt64` across top-level attributes, slog groups, and Go maps,
+  and renders `error` values under classified keys via `Error()` (with panic
+  recovery) so they share tokens with spans and bridges.
+- A blank or whitespace-only `service.version` passed through
+  `WithResourceAttributes` after `WithServiceVersion` now falls back to
+  `0.0.0-unknown` and sets `o11y.config.service_version_fallback=true`.
 - PII hashing now canonicalizes `time.Duration` as nanoseconds and
   `time.Time` as Unix nanoseconds on the slog path, so slog groups and
   maps containing durations or timestamps hash identically to the

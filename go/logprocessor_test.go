@@ -2,7 +2,10 @@ package o11y_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"strings"
 	"testing"
@@ -210,7 +213,7 @@ func TestOTLPLegTokenMatchesConsoleForTextValues(t *testing.T) {
 
 // Direct emission through SDK.LoggerProvider() must still carry the spec's
 // required record fields: non-zero Timestamp and ObservedTimestamp, a
-// defined SeverityNumber, and non-empty SeverityText.
+// defined SeverityNumber, non-empty SeverityText, and a non-empty-type Body.
 func TestDirectLoggerProviderRecordGetsRequiredDefaults(t *testing.T) {
 	t.Parallel()
 	exp := &memLogExporter{}
@@ -218,7 +221,6 @@ func TestDirectLoggerProviderRecordGetsRequiredDefaults(t *testing.T) {
 	logger := sdk.LoggerProvider().Logger("direct")
 
 	var bare log.Record
-	bare.SetBody(attribute.StringValue("bare"))
 	logger.Emit(context.Background(), bare)
 
 	var sevOnly log.Record
@@ -253,6 +255,12 @@ func TestDirectLoggerProviderRecordGetsRequiredDefaults(t *testing.T) {
 	}
 	if recs[0].SeverityText() != "INFO" {
 		t.Errorf("bare record SeverityText = %q, want INFO", recs[0].SeverityText())
+	}
+	if recs[0].Body().Type() != attribute.STRING || recs[0].Body().AsString() != "" {
+		t.Errorf("bare record Body = (%v, %q), want (STRING, \"\")", recs[0].Body().Type(), recs[0].Body().AsString())
+	}
+	if recs[1].Body().AsString() != "warn-no-text" {
+		t.Errorf("sevOnly record Body = %q, want warn-no-text", recs[1].Body().AsString())
 	}
 	if recs[1].Severity() != log.SeverityWarn || recs[1].SeverityText() != "WARN" {
 		t.Errorf("sevOnly record Severity/Text = %v/%q, want WARN/WARN", recs[1].Severity(), recs[1].SeverityText())
@@ -296,5 +304,102 @@ func TestBridgeAndSlogHashDurationAndTimeGroupIdentically(t *testing.T) {
 		if ownAttrs[key] != bridgeAttrs[key] {
 			t.Errorf("%s token mismatch: slog=%q bridge=%q", key, ownAttrs[key], bridgeAttrs[key])
 		}
+	}
+}
+
+// Large uint64 values (> math.MaxInt64) must tokenize identically on libo11y's
+// slog path and a third-party otelslog bridge across top-level attributes,
+// slog groups, and Go maps.
+func TestBridgeAndSlogHashLargeUint64Identically(t *testing.T) {
+	t.Parallel()
+	exp := &memLogExporter{}
+	sdk, _, _, _ := newHermetic(t, o11y.WithLogExporter(exp), o11y.WithoutConsoleLog(),
+		o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+	big := uint64(math.MaxUint64)
+	attrs := []any{
+		slog.Uint64("host.ip", big),
+		slog.Group("host.mac", slog.Uint64("u", big)),
+		slog.Any("device.id", map[string]any{"u": big}),
+		slog.Any("host", map[string]any{"ip": big}),
+	}
+	sdk.Logger().Info("own", attrs...)
+	third := otelslog.NewLogger("thirdparty", otelslog.WithLoggerProvider(sdk.LoggerProvider()))
+	third.Info("bridged", attrs...)
+
+	if err := sdk.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	recs := exp.snapshot()
+	if len(recs) != 2 {
+		t.Fatalf("got %d records, want 2", len(recs))
+	}
+	ownAttrs, bridgeAttrs := logAttrs(recs[0]), logAttrs(recs[1])
+	for _, key := range []string{"host.ip", "host.mac", "device.id"} {
+		if !strings.HasPrefix(ownAttrs[key], "hmac-sha256:") {
+			t.Fatalf("own %s = %q, want token", key, ownAttrs[key])
+		}
+		if ownAttrs[key] != bridgeAttrs[key] {
+			t.Errorf("%s token mismatch: slog=%q bridge=%q", key, ownAttrs[key], bridgeAttrs[key])
+		}
+	}
+	ownHost := hostOfRecord(recs[0])["host.ip"]
+	bridgeHost := hostOfRecord(recs[1])["host.ip"]
+	if len(ownHost) != 1 || len(bridgeHost) != 1 || ownHost[0] != bridgeHost[0] {
+		t.Errorf("map member host.ip token mismatch: slog=%v bridge=%v", ownHost, bridgeHost)
+	}
+}
+
+type panickingNilErr struct{ msg string }
+
+func (e *panickingNilErr) Error() string { return e.msg }
+
+// An error value under a PII key must hash its Error() string on the slog
+// path so it shares a token with the same string on spans and bridges, and a
+// nil-pointer error whose Error method panics must recover cleanly.
+func TestSlogErrorUnderClassifiedKeyMatchesStringToken(t *testing.T) {
+	t.Parallel()
+	exp := &memLogExporter{}
+	sdk, spans, _, console := newHermetic(t, o11y.WithLogExporter(exp),
+		o11y.WithPIIMode(o11y.PIIHash), o11y.WithPIIHashKey(testKey))
+
+	errVal := errors.New("10.0.0.1")
+	wrapped := fmt.Errorf("connect %w", errVal)
+	var nilErr *panickingNilErr
+
+	sdk.Logger().Info("err", "host.ip", errVal, "host.mac", wrapped, "device.id", nilErr)
+	_, sp := sdk.TracerProvider().Tracer("t").Start(context.Background(), "op")
+	sp.SetAttributes(
+		attribute.String("host.ip", errVal.Error()),
+		attribute.String("host.mac", wrapped.Error()),
+	)
+	sp.End()
+	if err := sdk.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	ended := spans.Ended()
+	if len(ended) != 1 {
+		t.Fatalf("got %d spans, want 1", len(ended))
+	}
+	spanAttrs := map[string]string{}
+	for _, kv := range ended[0].Attributes() {
+		spanAttrs[string(kv.Key)] = kv.Value.AsString()
+	}
+	cRec := consoleRecords(t, console)[0]
+	oRec := logAttrs(exp.snapshot()[0])
+	for _, key := range []string{"host.ip", "host.mac"} {
+		want := spanAttrs[key]
+		if !strings.HasPrefix(want, "hmac-sha256:") {
+			t.Fatalf("span %s = %q, want token", key, want)
+		}
+		if got, _ := cRec[key].(string); got != want {
+			t.Errorf("console %s = %q, want span token %q", key, got, want)
+		}
+		if got := oRec[key]; got != want {
+			t.Errorf("OTLP %s = %q, want span token %q", key, got, want)
+		}
+	}
+	if got := oRec["device.id"]; !strings.HasPrefix(got, "hmac-sha256:") {
+		t.Errorf("nil error token = %q, want hmac-sha256 token without panic", got)
 	}
 }
