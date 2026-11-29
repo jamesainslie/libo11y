@@ -211,7 +211,7 @@ RSpec.describe "Libo11y core" do
         utf16_tel.shutdown(timeout: 2)
       end
 
-      # Explicit resource_attributes identity values preserve raw spacing and empty env under strict_identity: false.
+      # Explicit resource_attributes identity values preserve raw spacing, empty env, and non-string service.name under strict_identity: false.
       padded = Libo11y.init(
         strict_identity: false,
         env: Libo11y::HERMETIC,
@@ -225,6 +225,41 @@ RSpec.describe "Libo11y core" do
         expect(padded.resource.attributes["deployment.environment.name"]).to eq("")
       ensure
         padded.shutdown(timeout: 2)
+      end
+
+      numeric_name = Libo11y.init(
+        strict_identity: false,
+        env: Libo11y::HERMETIC,
+        console_enabled: false,
+        runtime_metrics: false,
+        resource_attributes: { "service.name" => 42 }
+      )
+      begin
+        expect(numeric_name.resource.attributes["service.name"]).to eq(42)
+      ensure
+        numeric_name.shutdown(timeout: 2)
+      end
+
+      # Invalid UTF-8 and UTF-16LE strings in build_info and env hashes normalize cleanly without raising.
+      bad_utf8 = "\xFF".dup.force_encoding(Encoding::UTF_8)
+      safe_env_tel = Libo11y.init(
+        service_name: "checkout",
+        environment: "test",
+        env: {
+          "OTEL_TRACES_EXPORTER" => "none",
+          "OTEL_METRICS_EXPORTER" => "none",
+          "OTEL_LOGS_EXPORTER" => "none",
+          "OTEL_SERVICE_NAME" => bad_utf8
+        },
+        build_info: { "version" => bad_utf8, "build_modified" => "true".encode(Encoding::UTF_16LE) },
+        console_enabled: false,
+        runtime_metrics: false
+      )
+      begin
+        expect(safe_env_tel.resource.attributes["service.version"]).to eq("\uFFFD")
+        expect(safe_env_tel.resource.attributes[Libo11y::Spec::ATTR_BUILD_MODIFIED]).to be(true)
+      ensure
+        safe_env_tel.shutdown(timeout: 2)
       end
     end
   end

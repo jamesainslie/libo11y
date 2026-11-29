@@ -7,7 +7,7 @@
 # Ruby's own lexer, so a word in a comment, a string, a symbol or a heredoc
 # is never a finding. Findings, one line each on stderr as
 # FILE:LINE: WHAT in library code:
-#   puts, print, pp        a write to standard output, on any receiver
+#   puts, print, printf, putc, pp  a write to standard output, on any receiver
 #   p                      as a call, also Kernel.p. A local variable or a
 #                          parameter named p, and a method p of another object,
 #                          are not findings
@@ -71,24 +71,40 @@ def ident_node?(node)
 end
 
 # Returns all possible tail expression nodes of a receiver, unwrapping
-# parentheses and begin/rescue/else blocks so receivers from any branch
-# (such as (begin; raise; rescue; binding; end).pry) are inspected.
+# parentheses, begin/rescue/else blocks, and if/unless/ternary expressions so
+# receivers from any branch (such as (begin; raise; rescue; binding; end).pry)
+# are inspected.
 def receiver_tails(node, out = [])
   return out unless node.is_a?(Array)
 
-  if node[0] == :paren && node[1].is_a?(Array) && !node[1].empty?
-    receiver_tails(node[1].last, out)
-  elsif node[0] == :begin && node[1].is_a?(Array) && node[1][0] == :bodystmt
-    body, rescue_clause, else_clause = node[1][1], node[1][2], node[1][3]
+  case node[0]
+  when :paren
+    receiver_tails(node[1].last, out) if node[1].is_a?(Array) && !node[1].empty?
+  when :begin
+    if node[1].is_a?(Array) && node[1][0] == :bodystmt
+      body, rescue_clause, else_clause = node[1][1], node[1][2], node[1][3]
+      receiver_tails(body.last, out) if body.is_a?(Array) && !body.empty?
+      while rescue_clause.is_a?(Array) && rescue_clause[0] == :rescue
+        rbody = rescue_clause[3]
+        receiver_tails(rbody.last, out) if rbody.is_a?(Array) && !rbody.empty?
+        rescue_clause = rescue_clause[4]
+      end
+      if else_clause.is_a?(Array)
+        else_stmts = else_clause[0] == :else ? else_clause[1] : else_clause
+        receiver_tails(else_stmts.last, out) if else_stmts.is_a?(Array) && !else_stmts.empty?
+      end
+    else
+      out << node
+    end
+  when :if, :unless, :elsif
+    body, rest = node[2], node[3]
     receiver_tails(body.last, out) if body.is_a?(Array) && !body.empty?
-    while rescue_clause.is_a?(Array) && rescue_clause[0] == :rescue
-      rbody = rescue_clause[3]
-      receiver_tails(rbody.last, out) if rbody.is_a?(Array) && !rbody.empty?
-      rescue_clause = rescue_clause[4]
-    end
-    if else_clause.is_a?(Array) && else_clause[0] == :else && else_clause[1].is_a?(Array) && !else_clause[1].empty?
-      receiver_tails(else_clause[1].last, out)
-    end
+    receiver_tails(rest, out) if rest.is_a?(Array)
+  when :else
+    receiver_tails(node[1].last, out) if node[1].is_a?(Array) && !node[1].empty?
+  when :ifop
+    receiver_tails(node[2], out)
+    receiver_tails(node[3], out)
   else
     out << node
   end

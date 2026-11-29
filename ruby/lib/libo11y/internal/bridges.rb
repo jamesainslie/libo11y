@@ -214,33 +214,33 @@ module Libo11y
         private_class_method :redact_status, :redact_events, :redact_links, :rebuild_status
       end
 
-      # Hands the injected span processors each finished span as a redacted
-      # snapshot. on_start gets the live span. The span is classified once,
-      # before any processor sees it, so its violations are counted once
-      # whichever processor reads it.
-      # Calls a list of injected processors so that one that raises does not
-      # keep the others from running, as the SDK's tracer provider does for
-      # its own. A shutdown or a flush gives each the time that is left.
       # Thread-local key carrying the caller's absolute monotonic deadline from
       # Telemetry#force_flush and Telemetry#run_shutdown into providers and
       # ReaderCoordinator so nested queues never start a second, later clock.
       DEADLINE_KEY = :libo11y_lifecycle_deadline
 
+      # Calls a list of injected processors so that one that raises does not
+      # keep the others from running, as the SDK's tracer provider does for
+      # its own. Shutdown and flush run concurrently under a shared deadline.
       module ProcessorFanOut
         # @api private
         def lifecycle_targets
           @processors
         end
 
+        # @api private
+        def mark_stopped!
+          @stopped = true
+        end
+
         private
 
-        # Calls the block with each processor and the seconds left, or nil
-        # without a timeout. An error is kept for the signal's report, sent
-        # to OpenTelemetry's error handler, and counted as a failure.
-        def each_processor(action, timeout = nil)
-          deadline = timeout && (Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout)
+        # Calls the block with each processor. An error is kept for the
+        # signal's report, sent to OpenTelemetry's error handler, and counted
+        # as a failure.
+        def each_processor(action)
           @processors.map do |processor|
-            yield processor, deadline && [deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max
+            yield processor
           rescue StandardError => e
             @failures&.record(e)
             OpenTelemetry.handle_error(exception: e, message: "libo11y: #{processor.class} raised in #{action}")
@@ -248,23 +248,19 @@ module Libo11y
           end
         end
 
-        def fanout_coordinator
-          @fanout_coordinator ||= ReaderCoordinator.new(@failures)
-        end
-
         def fanout_lifecycle(action, timeout, deadline: nil, &on_done)
+          mark_stopped! if action == :shutdown
           list = @processors
-          return OpenTelemetry::SDK::Trace::Export::SUCCESS if list.empty?
+          if list.empty?
+            on_done&.call if action == :shutdown
+            return OpenTelemetry::SDK::Trace::Export::SUCCESS
+          end
 
           if action == :shutdown
-            fanout_coordinator.shutdown(list, timeout, deadline: deadline, &on_done)
+            @fanout_coordinator.shutdown(list, timeout, deadline: deadline, on_all_done: on_done)
           else
-            fanout_coordinator.force_flush(list, timeout, deadline: deadline)
+            @fanout_coordinator.force_flush(list, timeout, deadline: deadline)
           end
-        end
-
-        def worst(results)
-          results.map { |res| Bridges.normalize_lifecycle_status(res) }.max || OpenTelemetry::SDK::Trace::Export::SUCCESS
         end
       end
 
@@ -279,14 +275,20 @@ module Libo11y
         def initialize(processor, failures)
           @processors = [processor]
           @failures = failures
+          @stopped = false
+          @fanout_coordinator = ReaderCoordinator.new(failures)
         end
 
         def on_start(span, parent_context)
-          each_processor("on_start") { |processor, _| processor.on_start(span, parent_context) }
+          return if @stopped
+
+          each_processor("on_start") { |processor| processor.on_start(span, parent_context) }
         end
 
         def on_finish(span)
-          each_processor("on_finish") { |processor, _| processor.on_finish(span) }
+          return if @stopped
+
+          each_processor("on_finish") { |processor| processor.on_finish(span) }
         end
 
         def force_flush(timeout: nil)
@@ -308,6 +310,8 @@ module Libo11y
         def initialize(processors, failures)
           @processors = processors
           @failures = failures
+          @stopped = false
+          @fanout_coordinator = ReaderCoordinator.new(failures)
         end
 
         # Adds a processor to the group, once. The list is replaced and not
@@ -323,7 +327,9 @@ module Libo11y
         end
 
         def on_emit(log_record, context)
-          each_processor("on_emit") { |processor, _| processor.on_emit(log_record, context) }
+          return if @stopped
+
+          each_processor("on_emit") { |processor| processor.on_emit(log_record, context) }
         end
 
         def force_flush(timeout: nil, deadline: nil)
@@ -495,6 +501,10 @@ module Libo11y
         end
       end
 
+      # Hands the injected span processors each finished span as a redacted
+      # snapshot. on_start gets the live span. The span is classified once,
+      # before any processor sees it, so its violations are counted once
+      # whichever processor reads it.
       class PolicySpanProcessor
         include ProcessorFanOut
         include QuietInspect
@@ -503,6 +513,8 @@ module Libo11y
           @processors = processors
           @policy = policy
           @failures = failures
+          @stopped = false
+          @fanout_coordinator = ReaderCoordinator.new(failures)
         end
 
         # Adds a processor to the group, once. The list is replaced and not
@@ -516,19 +528,25 @@ module Libo11y
         end
 
         def on_start(span, parent_context)
-          each_processor("on_start") { |processor, _| processor.on_start(span, parent_context) }
+          return if @stopped
+
+          each_processor("on_start") { |processor| processor.on_start(span, parent_context) }
         end
 
         # The SDK calls this, when a processor defines it, as a span is about
         # to end. Like on_start it gets the live span, which the policy has
         # not classified yet.
         def on_finishing(span)
-          each_processor("on_finishing") { |processor, _| processor.on_finishing(span) if processor.respond_to?(:on_finishing) }
+          return if @stopped
+
+          each_processor("on_finishing") { |processor| processor.on_finishing(span) if processor.respond_to?(:on_finishing) }
         end
 
         def on_finish(span)
+          return if @stopped
+
           finished = FinishedSpan.new(PolicySpanExporter.redact_span_data(span.to_span_data, @policy), span.context)
-          each_processor("on_finish") { |processor, _| processor.on_finish(finished) }
+          each_processor("on_finish") { |processor| processor.on_finish(finished) }
         end
 
         def force_flush(timeout: nil, deadline: nil)
@@ -739,17 +757,16 @@ module Libo11y
         end
 
         def add_metric_stream(stream)
-          key = StreamGuard.key_for(stream)
-          return nil if @lock.synchronize { @attached[key] }
+          return nil if @lock.synchronize { @attached.key?(stream) }
 
           @inner.add_metric_stream(stream)
-          @lock.synchronize { @attached[key] = true }
+          @lock.synchronize { @attached[stream] = true }
           nil
         rescue StandardError
           accepted = stream_accepted?(@inner, stream)
           @lock.synchronize do
             if accepted
-              @attached[key] = true
+              @attached[stream] = true
             else
               @rejected[stream] = true
             end
@@ -765,32 +782,19 @@ module Libo11y
           @inner.respond_to?(name, include_private)
         end
 
-        def self.key_for(stream)
-          scope = stream.instrumentation_scope
-          [
-            scope&.name.to_s,
-            scope&.version.to_s,
-            scope&.attributes || {},
-            stream.name.to_s,
-            stream.instrument_kind,
-            stream.unit.to_s,
-            stream.description.to_s
-          ]
-        end
-
         private
 
         # Detects whether store (an SDK MetricStore, a subclass, or a duck-typed
         # delegator) already retained the freshly constructed stream before
         # raising. Direct MetricStore instances check only @metric_streams.
-        # Duck-typed wrappers run a bounded BFS (depth 16, 512 nodes, 4096
-        # entries per collection): direct MetricStore members inside containers
-        # are checked immediately before recursing into collection elements,
-        # and if any reachable SDK MetricStore is found those stores are
-        # authoritative over wrapper audit arrays (such as @attempts). Pure
-        # custom stores without a backing MetricStore fall back to checking
-        # collection entries (Array, Set, Hash, including 1-level Struct or
-        # entry-wrapper objects) while ignoring scalar diagnostic ivars.
+        # Duck-typed wrappers run a two-tier FIFO BFS (depth 16, separate 512-node
+        # and 512-enqueue budgets for wrapper objects vs collection containers,
+        # 4096 entries per collection): wrapper objects (custom objects, Struct,
+        # Data) drain before collection containers so large audit arrays never
+        # starve discovery of a wrapped SDK MetricStore. Any reachable SDK
+        # MetricStore is authoritative over wrapper audit arrays. Pure custom
+        # stores without a backing MetricStore fall back to checking collection
+        # entries (including 1-level Struct, Data, or object wrappers).
         def stream_accepted?(store, stream)
           return metric_store_has_stream?(store, stream) if store.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
 
@@ -802,8 +806,10 @@ module Libo11y
             seen_stores: {}.compare_by_identity,
             best_depth: best_depth,
             expanded_depth: {}.compare_by_identity,
-            visited: 0,
-            enqueue_budget: MAX_SCAN_ENQUEUE,
+            priority_visited: 0,
+            collection_visited: 0,
+            priority_budget: MAX_SCAN_ENQUEUE,
+            collection_budget: MAX_SCAN_ENQUEUE,
             found_metric_store: false,
             found_in_collection: false
           }
@@ -811,7 +817,11 @@ module Libo11y
         end
 
         def scan_wrapper(state, stream)
-          while (entry = state[:priority_queue].shift || state[:collection_queue].shift)
+          loop do
+            from_priority = !state[:priority_queue].empty?
+            entry = from_priority ? state[:priority_queue].shift : state[:collection_queue].shift
+            break unless entry
+
             node, depth = entry
             next if skip_bfs_node?(node, depth, state)
 
@@ -823,9 +833,11 @@ module Libo11y
               next
             end
 
+            visit_key = from_priority ? :priority_visited : :collection_visited
+            next if state[visit_key] >= MAX_SCAN_NODES
+
             state[:expanded_depth][node] = depth
-            state[:visited] += 1
-            break if state[:visited] >= MAX_SCAN_NODES
+            state[visit_key] += 1
             next if depth >= MAX_SCAN_DEPTH
 
             return true if enqueue_children?(state, node, depth + 1, stream)
@@ -850,6 +862,10 @@ module Libo11y
           node.nil? || node.equal?(true) || node.equal?(false) || node.is_a?(Numeric) || node.is_a?(Symbol) || node.is_a?(String)
         end
 
+        def collection_node?(node)
+          node.is_a?(Array) || node.is_a?(Set) || node.is_a?(Hash)
+        end
+
         def check_candidate_store?(state, node, stream)
           return false unless node.is_a?(OpenTelemetry::SDK::Metrics::State::MetricStore)
           return false if state[:seen_stores].key?(node)
@@ -867,11 +883,14 @@ module Libo11y
 
           prev = state[:best_depth][node]
           return true if !prev.nil? && prev <= next_depth
-          return false if state[:enqueue_budget] <= 0
 
-          state[:enqueue_budget] -= 1
+          use_priority = priority && !collection_node?(node)
+          budget_key = use_priority ? :priority_budget : :collection_budget
+          return false if state[budget_key] <= 0
+
+          state[budget_key] -= 1
           state[:best_depth][node] = next_depth
-          (priority ? state[:priority_queue] : state[:collection_queue]) << [node, next_depth]
+          (use_priority ? state[:priority_queue] : state[:collection_queue]) << [node, next_depth]
           true
         end
 
@@ -884,15 +903,15 @@ module Libo11y
             vals = node.is_a?(Struct) ? node.to_a : node.deconstruct
             return true if vals.any? { |val| check_candidate_store?(state, val, stream) }
 
-            vals.each { |val| break unless push_candidate?(state, val, next_depth, priority: true) }
+            vals.each { |val| push_candidate?(state, val, next_depth, priority: true) }
             false
           else
-            # Check direct MetricStore ivars first, then FIFO-enqueue wrapper ivars
-            # on the priority queue ahead of collection element scans.
+            # Check direct MetricStore ivars first; enqueue wrapper ivars on
+            # priority_queue and collection ivars on collection_queue.
             vals = node.instance_variables.map { |ivar| node.instance_variable_get(ivar) }
             return true if vals.any? { |val| check_candidate_store?(state, val, stream) }
 
-            vals.each { |val| break unless push_candidate?(state, val, next_depth, priority: true) }
+            vals.each { |val| push_candidate?(state, val, next_depth, priority: true) }
             false
           end
         end
@@ -974,10 +993,17 @@ module Libo11y
           @inner = inner
           @mutex = Mutex.new
           @first_failure = nil
+          @worst_status = OpenTelemetry::SDK::Metrics::Export::SUCCESS
+          @timeout_error = nil
         end
 
         def first_failure
-          @mutex.synchronize { @first_failure }
+          @mutex.synchronize do
+            return nil if @first_failure.nil?
+
+            error = @worst_status == OpenTelemetry::SDK::Metrics::Export::TIMEOUT ? (@timeout_error || @first_failure.first) : @first_failure.first
+            [error, @worst_status].freeze
+          end
         end
 
         def force_flush(...)
@@ -1016,6 +1042,8 @@ module Libo11y
         def record_failure(error, status)
           @mutex.synchronize do
             @first_failure = [error, status].freeze if @first_failure.nil?
+            @worst_status = status if status > @worst_status
+            @timeout_error = error if status == OpenTelemetry::SDK::Metrics::Export::TIMEOUT && @timeout_error.nil?
           end
         end
       end
@@ -1053,10 +1081,14 @@ module Libo11y
             status = Bridges.normalize_lifecycle_status(raw_status)
             return status unless status == OpenTelemetry::SDK::Metrics::Export::SUCCESS
 
-            failed = slot.find { |code| !code.nil? && !(code.is_a?(Integer) && code == OpenTelemetry::SDK::Metrics::Export::SUCCESS) }
-            return status if failed.nil?
+            failed = slot.reject { |code| code.nil? || (code.is_a?(Integer) && code == OpenTelemetry::SDK::Metrics::Export::SUCCESS) }
+            return status if failed.empty?
 
-            Bridges.normalize_lifecycle_status(failed)
+            if failed.any? { |code| code.is_a?(Integer) && code == OpenTelemetry::SDK::Metrics::Export::TIMEOUT }
+              OpenTelemetry::SDK::Metrics::Export::TIMEOUT
+            else
+              OpenTelemetry::SDK::Metrics::Export::FAILURE
+            end
           ensure
             Thread.current[FLUSH_RESULT_KEY] = prev
           end
@@ -1160,7 +1192,7 @@ module Libo11y
           @failures = failures
           @stream_lock = Mutex.new
           @tracking_streams = false
-          @attached_streams = {}
+          @attached_streams = {}.compare_by_identity
           @rejected_streams = {}.compare_by_identity
         end
 
@@ -1311,13 +1343,15 @@ module Libo11y
 
               @closed = true
               @stopped = true
+              @coordinator.begin_shutdown!
+              @span_processors.each { |proc| proc.mark_stopped! if proc.respond_to?(:mark_stopped!) }
               [@span_processors.dup, @owned_processors.dup]
             end
           end
           targets = procs.flat_map { |proc| proc.is_a?(ProcessorFanOut) ? proc.lifecycle_targets : [proc] }
           release = lambda do
             Ownership.release_parts(owned, @owner)
-            @owner.release_signal(:traces) if @owner.respond_to?(:release_signal)
+            @owner.release_signal(:traces) if @owner.respond_to?(:release_signal) && (!@owner.respond_to?(:handed?) || @owner.handed?(:traces))
           end
           @coordinator.shutdown(targets, timeout, on_all_done: release)
         end
@@ -1405,13 +1439,15 @@ module Libo11y
 
               @closed = true
               @stopped = true
+              @coordinator.begin_shutdown!
+              @log_record_processors.each { |proc| proc.mark_stopped! if proc.respond_to?(:mark_stopped!) }
               [@log_record_processors.dup, @owned_processors.dup]
             end
           end
           targets = procs.flat_map { |proc| proc.is_a?(ProcessorFanOut) ? proc.lifecycle_targets : [proc] }
           release = lambda do
             Ownership.release_parts(owned, @owner)
-            @owner.release_signal(:logs) if @owner.respond_to?(:release_signal)
+            @owner.release_signal(:logs) if @owner.respond_to?(:release_signal) && (!@owner.respond_to?(:handed?) || @owner.handed?(:logs))
           end
           @coordinator.shutdown(targets, timeout, on_all_done: release)
         end
@@ -1444,9 +1480,9 @@ module Libo11y
       end
 
       # Coordinates per-reader serialization (via ReaderGate) with cross-reader
-      # concurrency under a shared monotonic deadline for PolicyMeterProvider.
+      # concurrency under a shared monotonic deadline for providers and fanouts.
       class ReaderCoordinator
-        ReaderGate = Struct.new(:mutex, :stopped)
+        ReaderGate = Struct.new(:mutex, :cv, :busy, :stopped)
         private_constant :ReaderGate
 
         def initialize(failures)
@@ -1456,42 +1492,44 @@ module Libo11y
           @shutdown_in_flight = false
         end
 
+        def begin_shutdown!
+          @mutex.synchronize { @shutdown_in_flight = true }
+        end
+
         def shutdown_in_flight?
           @mutex.synchronize { @shutdown_in_flight }
         end
 
         def shutdown(readers, timeout, deadline: nil, on_all_done: nil)
+          finish = track_shutdown(on_all_done)
           if readers.empty?
-            on_all_done&.call
+            finish.call
             return OpenTelemetry::SDK::Metrics::Export::SUCCESS
           end
 
           deadline = resolve_deadline(timeout, deadline)
-          run_concurrently(readers, deadline, on_all_done: track_shutdown(on_all_done)) do |reader|
-            g = gate(reader)
-            g.mutex.synchronize do
-              g.stopped = true
+          run_concurrently(readers, deadline, on_all_done: finish) do |reader|
+            with_shutdown_gate(reader) do
               invoke_step(reader, :shutdown, step_timeout(deadline, timeout), deadline: deadline)
             end
           end
         end
 
         def flush_and_shutdown(readers, timeout, deadline: nil, on_all_done: nil)
+          finish = track_shutdown(on_all_done)
           if readers.empty?
-            on_all_done&.call
+            finish.call
             return OpenTelemetry::SDK::Metrics::Export::SUCCESS
           end
 
           deadline = resolve_deadline(timeout, deadline)
-          run_concurrently(readers, deadline, on_all_done: track_shutdown(on_all_done)) do |reader|
-            g = gate(reader)
-            g.mutex.synchronize do
+          run_concurrently(readers, deadline, on_all_done: finish) do |reader|
+            with_shutdown_gate(reader) do
               flush_status = if deadline && monotonic >= deadline
                                OpenTelemetry::SDK::Metrics::Export::TIMEOUT
                              else
                                invoke_step(reader, :force_flush, step_timeout(deadline, timeout), deadline: deadline)
                              end
-              g.stopped = true
               shutdown_status = invoke_step(reader, :shutdown, step_timeout(deadline, timeout), deadline: deadline)
               [flush_status, shutdown_status].grep(Integer).max || OpenTelemetry::SDK::Metrics::Export::SUCCESS
             end
@@ -1505,15 +1543,7 @@ module Libo11y
           return OpenTelemetry::SDK::Metrics::Export::TIMEOUT if deadline && monotonic >= deadline
 
           run_concurrently(readers, deadline) do |reader|
-            next OpenTelemetry::SDK::Metrics::Export::TIMEOUT if deadline && monotonic >= deadline
-
-            g = gate(reader)
-            g.mutex.synchronize do
-              next OpenTelemetry::SDK::Metrics::Export::SUCCESS if g.stopped
-              next OpenTelemetry::SDK::Metrics::Export::TIMEOUT if deadline && monotonic >= deadline
-
-              invoke_step(reader, :force_flush, step_timeout(deadline, timeout), deadline: deadline)
-            end
+            run_gated_flush(reader, timeout, deadline)
           end
         end
 
@@ -1527,6 +1557,57 @@ module Libo11y
           end
         end
 
+        def with_shutdown_gate(reader)
+          g = gate(reader)
+          g.mutex.synchronize do
+            g.cv.wait(g.mutex) while g.busy
+            g.busy = true
+            g.stopped = true
+            g.cv.broadcast
+          end
+          yield
+        ensure
+          g.mutex.synchronize do
+            g.busy = false
+            g.cv.broadcast
+          end
+        end
+
+        def run_gated_flush(reader, timeout, deadline)
+          g = gate(reader)
+          acquired = acquire_flush_gate(g, deadline)
+          return acquired unless acquired == :acquired
+
+          begin
+            invoke_step(reader, :force_flush, step_timeout(deadline, timeout), deadline: deadline)
+          ensure
+            g.mutex.synchronize do
+              g.busy = false
+              g.cv.broadcast
+            end
+          end
+        end
+
+        def acquire_flush_gate(gate, deadline)
+          gate.mutex.synchronize do
+            while gate.busy && !gate.stopped
+              if deadline
+                rem = deadline - monotonic
+                return OpenTelemetry::SDK::Metrics::Export::TIMEOUT if rem <= 0
+
+                gate.cv.wait(gate.mutex, rem)
+              else
+                gate.cv.wait(gate.mutex)
+              end
+            end
+            return OpenTelemetry::SDK::Metrics::Export::SUCCESS if gate.stopped
+            return OpenTelemetry::SDK::Metrics::Export::TIMEOUT if deadline && monotonic >= deadline
+
+            gate.busy = true
+            :acquired
+          end
+        end
+
         def resolve_deadline(timeout, deadline)
           return deadline if deadline
 
@@ -1537,7 +1618,7 @@ module Libo11y
         end
 
         def gate(reader)
-          @mutex.synchronize { @gates[reader] ||= ReaderGate.new(Mutex.new, false) }
+          @mutex.synchronize { @gates[reader] ||= ReaderGate.new(Mutex.new, ConditionVariable.new, false, false) }
         end
 
         def monotonic
@@ -1744,8 +1825,10 @@ module Libo11y
         def attach_partial_reader(raw, partial)
           config = OpenTelemetry::SDK::Metrics::MeterProvider.reader_config(partial)
           entries = @internal_instruments + @meters.values.flat_map(&:tracked_instruments)
-          entries.each do |key, instrument|
-            next if partial.attached_stream?(key)
+          entries.each do |entry|
+            instrument = entry.last
+            streams = instrument.instance_variable_get(:@metric_streams)
+            next if streams.is_a?(Array) && streams.any? { |ms| partial.attached_stream?(ms) }
 
             instrument.register_with_new_metric_store(partial.metric_store, default_aggregation: config)
           end
@@ -1803,8 +1886,7 @@ module Libo11y
           readers = claim_readers_for_shutdown
           return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
 
-          release = -> { @owner.release_signal(:metrics) if @owner.respond_to?(:release_signal) }
-          @coordinator.shutdown(readers, timeout, on_all_done: release)
+          @coordinator.shutdown(readers, timeout, on_all_done: metrics_release_callback)
         end
 
         # @api private
@@ -1822,8 +1904,7 @@ module Libo11y
           readers = claim_readers_for_shutdown
           return OpenTelemetry::SDK::Metrics::Export::FAILURE if readers.nil?
 
-          release = -> { @owner.release_signal(:metrics) if @owner.respond_to?(:release_signal) }
-          @coordinator.flush_and_shutdown(readers, timeout, on_all_done: release)
+          @coordinator.flush_and_shutdown(readers, timeout, on_all_done: metrics_release_callback)
         end
 
         def force_flush(timeout: nil)
@@ -1831,6 +1912,12 @@ module Libo11y
         end
 
         private
+
+        def metrics_release_callback
+          lambda do
+            @owner.release_signal(:metrics) if @owner.respond_to?(:release_signal) && (!@owner.respond_to?(:handed?) || @owner.handed?(:metrics))
+          end
+        end
 
         def claim_readers_for_shutdown
           @mutex.synchronize do
@@ -1844,6 +1931,7 @@ module Libo11y
 
               @closed = true
               @inner.instance_variable_set(:@stopped, true)
+              @coordinator.begin_shutdown!
               @inner.metric_readers.dup
             end
           end

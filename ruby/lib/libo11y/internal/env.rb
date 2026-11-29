@@ -3,6 +3,7 @@
 require "openssl"
 require "uri"
 require_relative "sdk_load"
+require_relative "policy"
 require_relative "../errors"
 
 module Libo11y
@@ -17,10 +18,17 @@ module Libo11y
       #   nor HERMETIC
       def resolve_map(env_opt)
         return {} if env_opt.equal?(Libo11y::HERMETIC)
-        return ENV.to_h if env_opt.nil?
-        raise ArgumentError, "libo11y: env must be a Hash or Libo11y::HERMETIC, got #{env_opt.class}" unless env_opt.is_a?(Hash)
 
-        env_opt.transform_keys(&:to_s).transform_values(&:to_s)
+        raw = if env_opt.nil?
+                ENV.to_h
+              elsif env_opt.is_a?(Hash)
+                env_opt
+              else
+                raise ArgumentError, "libo11y: env must be a Hash or Libo11y::HERMETIC, got #{env_opt.class}"
+              end
+        raw.each_with_object({}) do |(k, v), out|
+          out[SensitivityPolicy.utf8_safe(k.to_s)] = SensitivityPolicy.utf8_safe(v.to_s)
+        end
       end
 
       # The first of the named variables that is set to more than blanks,
@@ -28,7 +36,7 @@ module Libo11y
       # therefore falls back to the general one.
       def value(env_map, *names)
         names.each do |name|
-          raw = env_map[name].to_s.strip
+          raw = SensitivityPolicy.utf8_safe(env_map[name].to_s).strip
           return raw unless raw.empty?
         end
         nil
@@ -39,7 +47,7 @@ module Libo11y
       end
 
       def sdk_disabled?(env_map)
-        env_map["OTEL_SDK_DISABLED"].to_s.strip.downcase == "true"
+        SensitivityPolicy.utf8_safe(env_map["OTEL_SDK_DISABLED"].to_s).strip.downcase == "true"
       end
 
       # The pairs of a "k=v,k2=v2" list, as OTEL_RESOURCE_ATTRIBUTES and the

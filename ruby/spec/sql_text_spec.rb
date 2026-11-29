@@ -174,6 +174,9 @@ RSpec.describe Libo11y::Internal::SqlText do
       end
       unclosed = "DELETE t FROM t JOIN t USING (#{"id, " * 5_000}"
       expect(described_class.summarize(unclosed, :standard)).to eq(["DELETE", ""])
+      # MAX_COLLECTION_BYTES (128) applies after UTF-8 scrubbing so 100 invalid bytes (300 scrubbed bytes) drop to "".
+      invalid_table = "SELECT * FROM ".b + ("\xFF".b * 100)
+      expect(described_class.summarize(invalid_table, :standard)).to eq(["SELECT", ""])
     end
   end
 end

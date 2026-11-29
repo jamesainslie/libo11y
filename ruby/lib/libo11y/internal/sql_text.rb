@@ -199,9 +199,10 @@ module Libo11y
           collection = name
           k = after - 1 if after > k
         end
-        return [operation, ""] if collection.bytesize > MAX_COLLECTION_BYTES
+        scrubbed = String.new(collection, encoding: Encoding::UTF_8).scrub
+        return [operation, ""] if scrubbed.bytesize > MAX_COLLECTION_BYTES
 
-        [operation, String.new(collection, encoding: Encoding::UTF_8).scrub]
+        [operation, scrubbed]
       end
 
       # Looks past the table name at toks[j] for the comma of a list of

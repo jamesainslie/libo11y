@@ -200,6 +200,8 @@ module Libo11y
         bucketed = @disabled ? [] : HistogramBuckets::DEFAULTS.keys | (@options.histogram_buckets || {}).to_h.keys.map(&:to_s)
         @meter_provider = Bridges::PolicyMeterProvider.new(raw, @policy, disabled: @disabled, bucketed: bucketed, views: @views || [],
                                                                          failures: @failures.fetch(:metrics), owner: @injected)
+        @built.delete_if { |item| item.equal?(raw) }
+        track(@meter_provider)
         unless @disabled
           reader = metric_reader(mode)
           if reader

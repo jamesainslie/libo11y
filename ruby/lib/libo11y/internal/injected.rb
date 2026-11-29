@@ -22,7 +22,13 @@ module Libo11y
         }
         @handed = {}
         @stopped = {}.compare_by_identity
+        @unused_in_flight = Hash.new(0)
         @mutex = Mutex.new
+      end
+
+      # Whether any unused-part shutdown worker for signal is still running.
+      def unused_in_flight?(signal)
+        @mutex.synchronize { @unused_in_flight[signal].positive? }
       end
 
       # Atomically claims every injected part for this handle before any
@@ -59,23 +65,24 @@ module Libo11y
         Bridges::Ownership.release_parts(@parts.values.flatten, self)
       end
 
-      # Shuts down the parts of signal that no provider owns, each once.
-      # Every part gets its shutdown. A part that raises, or answers with
-      # the SDK's timeout or failure code, is an error. One error is raised
-      # as it is, and several as one ExporterError that holds each message.
+      # Shuts down the parts of signal that no provider owns, each once,
+      # concurrently under the shared monotonic deadline so a blocked part
+      # never starves healthy siblings. Every part's ownership stays claimed
+      # until its own shutdown thread exits.
       def stop_unused(signal, timeout:)
-        errors = unclaimed(signal).filter_map do |part|
-          status = Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: timeout) : part.shutdown
-          code = Bridges.normalize_lifecycle_status(status)
-          raise Timeout::Error, "the injected #{part.class} timed out" if code == OpenTelemetry::SDK::Trace::Export::TIMEOUT
-          raise ExporterError, "the injected #{part.class} answered #{status.inspect}" unless code == OpenTelemetry::SDK::Trace::Export::SUCCESS
+        parts = unclaimed(signal)
+        return nil if parts.empty?
 
-          nil
-        rescue StandardError => e
-          e
-        end
-        raise errors.first if errors.length == 1
-        raise ExporterError, errors.map(&:message).join("; ") unless errors.empty?
+        deadline = Thread.current[Bridges::DEADLINE_KEY] || (monotonic + timeout)
+        errors = Array.new(parts.length)
+        @mutex.synchronize { @unused_in_flight[signal] += parts.length }
+        threads = spawn_unused_workers(signal, parts, deadline, errors)
+        join_unused_workers(parts, threads, deadline, errors)
+        collected = errors.compact
+        raise collected.first if collected.length == 1
+        raise ExporterError, collected.map(&:message).join("; ") unless collected.empty?
+
+        nil
       end
 
       # One callable for each part no provider owns, which shuts that part
@@ -93,6 +100,41 @@ module Libo11y
       end
 
       private
+
+      def monotonic
+        Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      end
+
+      def spawn_unused_workers(signal, parts, deadline, errors)
+        parts.each_with_index.map do |part, idx|
+          Thread.new do
+            Thread.current[Bridges::DEADLINE_KEY] = deadline
+            rem = [deadline - monotonic, 0.001].max
+            status = Bridges.takes_timeout?(part, :shutdown) ? part.shutdown(timeout: rem) : part.shutdown
+            code = Bridges.normalize_lifecycle_status(status)
+            if code == OpenTelemetry::SDK::Trace::Export::TIMEOUT
+              errors[idx] = Timeout::Error.new("the injected #{part.class} timed out")
+            elsif code != OpenTelemetry::SDK::Trace::Export::SUCCESS
+              errors[idx] = ExporterError.new("the injected #{part.class} answered #{status.inspect}")
+            end
+          rescue StandardError => e
+            errors[idx] = e
+          ensure
+            Thread.current[Bridges::DEADLINE_KEY] = nil
+            release_part(part)
+            @mutex.synchronize { @unused_in_flight[signal] -= 1 }
+          end
+        end
+      end
+
+      def join_unused_workers(parts, threads, deadline, errors)
+        threads.each_with_index do |thread, idx|
+          rem = [deadline - monotonic, 0].max
+          next if thread.join(rem)
+
+          errors[idx] ||= Timeout::Error.new("the injected #{parts[idx].class} timed out")
+        end
+      end
 
       def unclaimed(signal)
         @mutex.synchronize do

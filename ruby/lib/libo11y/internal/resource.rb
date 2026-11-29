@@ -97,7 +97,7 @@ module Libo11y
       # Pathname names. Anything else, and a file that cannot be read or
       # holds no JSON object, gives no build info.
       def load_build_info(opt)
-        return opt.transform_keys(&:to_s) if opt.is_a?(Hash)
+        return opt.transform_keys { |k| SensitivityPolicy.utf8_safe(k.to_s) } if opt.is_a?(Hash)
         return {} unless opt.is_a?(String) || opt.is_a?(Pathname)
         return {} unless File.file?(opt)
 
@@ -113,12 +113,12 @@ module Libo11y
         return value if [true, false].include?(value)
         return nil unless value.is_a?(String)
 
-        { "true" => true, "false" => false }[value.strip.downcase]
+        { "true" => true, "false" => false }[SensitivityPolicy.utf8_safe(value).strip.downcase]
       end
 
       # A build info value as text, or nil when it is missing or blank.
       def build_value(build_info, key)
-        text = build_info[key].to_s.strip
+        text = SensitivityPolicy.utf8_safe(build_info[key].to_s).strip
         text.empty? ? nil : text
       end
 
@@ -265,7 +265,7 @@ module Libo11y
           raise NoServiceName if options.strict_identity
 
           recorder&.record(Spec::Signal::RESOURCE, "identity_service_name")
-          attrs["service.name"] = "unknown_service" if name.empty? && !attrs["service.name"].is_a?(String)
+          attrs["service.name"] = "unknown_service" if attrs["service.name"].nil?
         end
 
         environment = raw_string_attr(attrs, "deployment.environment.name")

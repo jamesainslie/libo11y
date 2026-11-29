@@ -239,7 +239,8 @@ module Libo11y
         begin
           status = every(steps)
         ensure
-          in_flight = provider.respond_to?(:shutdown_in_flight?) && provider.shutdown_in_flight?
+          in_flight = (provider.respond_to?(:shutdown_in_flight?) && provider.shutdown_in_flight?) ||
+                      @injected.unused_in_flight?(signal)
           @injected.release_signal(signal) unless status == OpenTelemetry::SDK::Trace::Export::TIMEOUT || in_flight
         end
       end
@@ -316,7 +317,8 @@ module Libo11y
           original = failed.first
           # The SDK's code for a part that ran out of time.
           if status.is_a?(Integer) && status == OpenTelemetry::SDK::Trace::Export::TIMEOUT
-            original ||= Timeout::Error.new("the provider answered with a timeout")
+            msg = monotonic >= deadline ? "timed out after #{secs}s" : "the provider answered with a timeout"
+            original ||= Timeout::Error.new(msg)
           end
           cause = original&.message
           cause ||= "the provider answered #{status}" if status.is_a?(Integer) && !status.zero?
@@ -430,7 +432,7 @@ module Libo11y
       def release_provider_signal(provider, injected)
         signal = case provider
                  when Internal::Bridges::PolicyTracerProvider, Internal::Bridges::NoopTracerProvider then :traces
-                 when OpenTelemetry::SDK::Metrics::MeterProvider then :metrics
+                 when Internal::Bridges::PolicyMeterProvider, OpenTelemetry::SDK::Metrics::MeterProvider then :metrics
                  when Internal::Bridges::QuietLoggerProvider then :logs
                  end
         injected.release_signal(signal) if signal && injected.handed?(signal)

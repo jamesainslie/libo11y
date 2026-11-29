@@ -2316,6 +2316,269 @@ RSpec.describe "Telemetry lifecycle" do
       end
     end
 
+    it "bounds flush retry threads, guards shutdown ownership and post-shutdown spans, and isolates disabled unused parts" do
+      # 1. Blocked force_flush retries exit on deadline without accumulating worker threads.
+      retry_gate = Queue.new
+      stuck_proc = Class.new do
+        def initialize(queue) = @queue = queue
+        def on_start(_span, _ctx); end
+        def on_finish(_span); end
+        def shutdown(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+
+        def force_flush(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @queue.pop
+          0
+        end
+      end.new(retry_gate)
+      retry_tel = Libo11y.init(
+        service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+        console_enabled: false, runtime_metrics: false, span_processors: [stuck_proc]
+      )
+      base_threads = Thread.list.count(&:alive?)
+      expect(retry_tel.force_flush(timeout: 0.04)).to be(false)
+      after_first = Thread.list.count(&:alive?)
+      6.times { expect(retry_tel.force_flush(timeout: 0.04)).to be(false) }
+      sleep(0.05)
+      expect(Thread.list.count(&:alive?)).to be <= after_first + 2
+      retry_gate << :go
+      expect(retry_tel.shutdown(timeout: 2).ok?).to be(true)
+      expect(base_threads).to be >= 1
+
+      # 2. Spans opened before shutdown do not export after their handle shuts down and transfers exporter ownership.
+      events = []
+      reused_exp = Class.new do
+        def initialize(log) = @log = log
+        def force_flush(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+
+        def export(spans, timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @log.concat(spans.map(&:name))
+          0
+        end
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @log << :shutdown
+          0
+        end
+      end.new(events)
+      h1 = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false, span_exporter: reused_exp)
+      old_span = h1.tracer("t").start_span("old-handle")
+      expect(h1.shutdown(timeout: 2).ok?).to be(true)
+      h2 = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                        console_enabled: false, runtime_metrics: false, span_exporter: reused_exp)
+      old_span.finish
+      expect(events).to eq([:shutdown])
+      expect(h2.shutdown(timeout: 2).ok?).to be(true)
+
+      # 3. OTEL_SDK_DISABLED=true: direct provider shutdown keeps ownership of unused parts; shutdown stops healthy siblings concurrently.
+      dis_gate = Queue.new
+      dis_lp1 = Class.new do
+        def initialize(queue) = @queue = queue
+        def on_emit(_rec, _ctx); end
+        def force_flush(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @queue.pop
+          0
+        end
+      end.new(dis_gate)
+      dis_lp2 = Class.new do
+        attr_reader :closed
+
+        def initialize = @closed = false
+        def on_emit(_rec, _ctx); end
+        def force_flush(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+
+        def shutdown(timeout: nil) # rubocop:disable Lint/UnusedMethodArgument
+          @closed = true
+          0
+        end
+      end.new
+      dis_mr = OpenTelemetry::SDK::Metrics::Export::InMemoryMetricPullExporter.new
+      dis_h = Libo11y.init(
+        service_name: "s", environment: "test", env: { "OTEL_SDK_DISABLED" => "true" },
+        console_enabled: false, runtime_metrics: false, log_processors: [dis_lp1, dis_lp2], metric_reader: dis_mr
+      )
+      dis_h.logger_provider.shutdown(timeout: 1)
+      dis_h.meter_provider.shutdown(timeout: 1)
+      expect do
+        Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                     console_enabled: false, runtime_metrics: false, metric_reader: dis_mr)
+      end.to raise_error(ArgumentError, /already owned/)
+      dis_rep = dis_h.shutdown(timeout: 0.1)
+      expect(dis_rep.logs_error).not_to be_nil
+      expect(dis_lp2.closed).to be(true)
+      expect do
+        Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                     console_enabled: false, runtime_metrics: false, log_processors: [dis_lp1])
+      end.to raise_error(ArgumentError, /already owned/)
+      dis_gate << :unblock
+      sleep(0.05)
+
+      # 4. StreamGuard: 600-element @attempts before 2-hop Data wrapper still finds MetricStore; instrument retry attaches cleanly.
+      sdk_s = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+      outer_w = Data.define(:inner).new(Data.define(:store).new(sdk_s))
+      starved_store = Class.new do
+        def initialize(outer)
+          @attempts = Array.new(600) { Object.new }
+          @outer = outer
+          @failed = false
+        end
+
+        def add_metric_stream(stream)
+          @attempts << stream
+          if !@failed && stream.name == "starve_c"
+            @failed = true
+            raise "starve boom"
+          end
+          @outer.inner.store.add_metric_stream(stream)
+        end
+
+        def collect = @outer.inner.store.collect
+      end.new(outer_w)
+      sg_h = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                          console_enabled: false, runtime_metrics: false)
+      begin
+        sc = sg_h.meter("sg").create_counter("starve_c")
+        sg_r = Class.new do
+          attr_reader :metric_store
+
+          def initialize(store) = @metric_store = store
+          def collect = @metric_store.collect
+          def force_flush(**) = 0
+          def shutdown(**) = 0
+        end.new(starved_store)
+        expect { sg_h.meter_provider.add_metric_reader(sg_r) }.to raise_error(RuntimeError)
+        expect { sg_h.meter_provider.add_metric_reader(sg_r) }.not_to raise_error
+        sc.add(9)
+        expect(starved_store.collect.select { |m| m.name == "starve_c" }.map { |m| m.data_points.first.value }).to eq([9])
+      ensure
+        sg_h.shutdown(timeout: 2)
+      end
+
+      # Retrying instrument creation during partial reader registration attaches the replacement instrument.
+      retry_sdk = OpenTelemetry::SDK::Metrics::State::MetricStore.new
+      retry_store = Class.new do
+        def initialize(inner)
+          @inner = inner
+          @fail_first = true
+          @fail_second_create = true
+        end
+
+        def add_metric_stream(stream)
+          if @fail_first && stream.name == "first_c"
+            @fail_first = false
+            raise "enter partial"
+          end
+          @inner.add_metric_stream(stream)
+          return unless @fail_second_create && stream.name == "second_c"
+
+          @fail_second_create = false
+          raise "retained then boom"
+        end
+
+        def collect = @inner.collect
+      end.new(retry_sdk)
+      pr_h = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                          console_enabled: false, runtime_metrics: false)
+      begin
+        pr_h.meter("pr").create_counter("first_c")
+        pr_r = Class.new do
+          attr_reader :metric_store
+
+          def initialize(store) = @metric_store = store
+          def collect = @metric_store.collect
+          def force_flush(**) = 0
+          def shutdown(**) = 0
+        end.new(retry_store)
+        expect { pr_h.meter_provider.add_metric_reader(pr_r) }.to raise_error(RuntimeError, "enter partial")
+        expect { pr_h.meter("pr").create_counter("second_c") }.to raise_error(RuntimeError, "retained then boom")
+        second_c = pr_h.meter("pr").create_counter("second_c")
+        expect { pr_h.meter_provider.add_metric_reader(pr_r) }.not_to raise_error
+        second_c.add(7)
+        vals = retry_store.collect.select { |m| m.name == "second_c" }.flat_map { |m| m.data_points.map(&:value) }
+        expect(vals).to eq([7])
+      ensure
+        pr_h.shutdown(timeout: 2)
+      end
+
+      # 5. PeriodicMetricReader: export returning true fails force_flush; FAILURE then TIMEOUT in shutdown returns TIMEOUT.
+      true_exp = Class.new do
+        define_method(:export) { |_items, timeout: nil| true } # rubocop:disable Lint/UnusedBlockArgument
+        def force_flush(timeout: nil) = OpenTelemetry::SDK::Metrics::Export::FAILURE # rubocop:disable Lint/UnusedMethodArgument
+        def shutdown(timeout: nil) = OpenTelemetry::SDK::Metrics::Export::TIMEOUT # rubocop:disable Lint/UnusedMethodArgument
+      end.new
+      pmr = OpenTelemetry::SDK::Metrics::Export::PeriodicMetricReader.new(exporter: true_exp, export_interval_millis: 60_000)
+      pmr_h = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                           console_enabled: false, runtime_metrics: false, metric_reader: pmr)
+      pmr_h.meter("pmr").create_counter("c").add(1)
+      expect(pmr_h.meter_provider.force_flush(timeout: 2)).to eq(OpenTelemetry::SDK::Metrics::Export::FAILURE)
+      expect(pmr_h.meter_provider.shutdown(timeout: 2)).to eq(OpenTelemetry::SDK::Metrics::Export::TIMEOUT)
+      pmr_h.shutdown(timeout: 2)
+
+      # 6. Builder.abandon releases PART_OWNERS when PolicyMeterProvider#shutdown returns TIMEOUT on failed start.
+      to_reader = Class.new do
+        def metric_store = @metric_store ||= OpenTelemetry::SDK::Metrics::State::MetricStore.new
+        def collect = []
+        def force_flush(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+        def shutdown(timeout: nil) = OpenTelemetry::SDK::Metrics::Export::TIMEOUT # rubocop:disable Lint/UnusedMethodArgument
+      end.new
+      bad_log = Class.new do
+        def export(_recs, timeout: nil) = 1 # rubocop:disable Lint/UnusedMethodArgument
+        def force_flush(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+        def shutdown(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+      end.new
+      expect do
+        Libo11y.setup(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                      console_enabled: false, runtime_metrics: false, metric_reader: to_reader, log_exporter: bad_log)
+      end.to raise_error(Libo11y::CanaryRejected)
+      expect(Libo11y::Internal::Bridges::Ownership.const_get(:PART_OWNERS)[to_reader]).to be_nil
+
+      # 7. Paused direct provider shutdown keeps ownership claimed across concurrent Telemetry#shutdown.
+      pause_entered = Queue.new
+      pause_release = Queue.new
+      pause_sp = Class.new do
+        def on_start(_span, _ctx); end
+        def on_finish(_span); end
+        def force_flush(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+        def shutdown(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+      end.new
+      pause_h = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                             console_enabled: false, runtime_metrics: false, span_processors: [pause_sp])
+      coord = pause_h.tracer_provider.instance_variable_get(:@coordinator)
+      coord.singleton_class.prepend(Module.new do
+        define_method(:shutdown) do |*args, **kwargs|
+          pause_entered << :in
+          pause_release.pop
+          super(*args, **kwargs)
+        end
+      end)
+      t_dir = Thread.new { pause_h.tracer_provider.shutdown(timeout: 2) }
+      pause_entered.pop
+      pause_h.shutdown(timeout: 0.1)
+      expect do
+        Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                     console_enabled: false, runtime_metrics: false, span_processors: [pause_sp])
+      end.to raise_error(ArgumentError, /already owned/)
+      pause_release << :go
+      t_dir.join(2)
+      reused_sp_h = Libo11y.init(service_name: "s", environment: "test", env: Libo11y::HERMETIC,
+                                 console_enabled: false, runtime_metrics: false, span_processors: [pause_sp])
+      reused_sp_h.shutdown(timeout: 2)
+
+      # 8. PolicySpanProcessor#shutdown invokes its on_done block.
+      p_done = false
+      p_stub = Class.new do
+        def on_start(_span, _ctx); end
+        def on_finish(_span); end
+        def force_flush(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+        def shutdown(timeout: nil) = 0 # rubocop:disable Lint/UnusedMethodArgument
+      end.new
+      psp = Libo11y::Internal::Bridges::PolicySpanProcessor.new([p_stub], Libo11y::Internal::SensitivityPolicy.new)
+      psp.shutdown(timeout: 1) { p_done = true }
+      expect(p_done).to be(true)
+    end
+
     it "verifies the pinned metrics SDK reader-ownership internals and keeps internal event hooks off Telemetry's public API" do
       mp = OpenTelemetry::SDK::Metrics::MeterProvider
       expect(mp.const_defined?(:READER_OWNERS, false)).to be(true)
