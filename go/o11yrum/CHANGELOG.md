@@ -8,6 +8,51 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
+OTLP/gRPC egress, OTLP failure classification with `Retry-After` /
+`RetryInfo` propagation, collector `PartialSuccess` surfacing, and
+HTTP/gRPC sink hardening. It still requires
+`github.com/jamesainslie/libo11y/go` v0.4.0 or later.
+
+### Added
+
+- OTLP/gRPC egress in `OTLPSink` and `sinks.otlp`: set `sinks.otlp.protocol`
+  to `grpc` (default `http/protobuf`), or let `o11yrum-gateway` pick up
+  `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` alongside `OTEL_EXPORTER_OTLP_ENDPOINT`.
+  `http://` endpoints dial plaintext (requiring an explicit port), `https://`
+  endpoints dial TLS 1.2+ with the system root CAs, `compression` applies
+  gRPC gzip compression (default on), and `headers` are sent as lowercased
+  outgoing metadata.
+
+### Changed
+
+- `OTLPSink` and ingest now classify collector failures per the OTLP
+  specification: transient errors answer `503` with `Retry-After`
+  (honoring collector `Retry-After` headers and gRPC `RetryInfo` delays,
+  capped at 5 minutes), while permanent collector rejections (such as
+  HTTP `400`/`413`/`403`/`500` or gRPC `InvalidArgument`,
+  `PermissionDenied`, and `ResourceExhausted` without `RetryInfo`) answer
+  `400`, `413` or `500` without `Retry-After` so clients do not retry
+  unrecoverable batches forever. Collector `PartialSuccess` rejections
+  now count in `o11yrum.records.dropped` under `o11yrum.reason=sink_partial`
+  and appear in the gateway's `200` partial-success response without
+  echoing raw collector messages.
+- `OTLPSink` now refuses HTTP redirects (so `307`/`308` cannot forward
+  telemetry or custom headers to another host and `301`/`302`/`303`
+  cannot turn a POST into a GET), validates HTTP endpoints (no userinfo,
+  query or fragment) and HTTP header names, values and case-insensitive
+  duplicates at startup, and formats HTTP status errors from Go's
+  standard status text rather than the collector's reason phrase.
+- `ParseConfig` and `NewOTLPSink` now reject negative `sinks.otlp.timeout`
+  values (previously treated as the 5s default) and validate
+  `sinks.otlp.protocol` and `sinks.otlp.compression` even when no endpoint
+  is set.
+- `o11yrum-gateway` now refuses case-insensitive duplicate keys in
+  `OTEL_EXPORTER_OTLP_HEADERS`, matches config headers against env headers
+  case-insensitively, and omits raw header/URL values from sink validation
+  errors.
+
 ### Fixed
 
 - `Symbolicator.Symbolicate` now validates `Namespace` with the same
@@ -195,7 +240,8 @@ v0.4.0 or later.
   store is configured, published by the release
   workflow with attested build provenance.
 
-[Unreleased]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.3.0...HEAD
+[Unreleased]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.4.0...HEAD
+[0.4.0]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.3.0...go/o11yrum/v0.4.0
 [0.3.0]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.2.0...go/o11yrum/v0.3.0
 [0.2.0]: https://github.com/jamesainslie/libo11y/compare/go/o11yrum/v0.1.0...go/o11yrum/v0.2.0
 [0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/go/o11yrum/v0.1.0

@@ -57,6 +57,9 @@ func TestParseConfigRefuses(t *testing.T) {
 		"bad country cidr": {"edge: {country: {header: CF-IPCountry, trusted_from: [\"x\"]}}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "edge.country.trusted_from"},
 		"negative skew":    {"edge: {clock_skew_threshold: -1s}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "clock_skew_threshold"},
 		"negative delay":   {"shutdown_delay: -1s\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "shutdown_delay"},
+		"bad sink proto":   {"sinks: {otlp: {protocol: http/json}}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "sinks.otlp: protocol"},
+		"bad sink comp":    {"sinks: {otlp: {compression: zstd}}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "sinks.otlp: compression"},
+		"neg sink timeout": {"sinks: {otlp: {timeout: -1s}}\napps:\n  - {service_name: a, origins: [\"https://a\"]}\n", "sinks.otlp: timeout"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseConfig([]byte(tc.yaml))

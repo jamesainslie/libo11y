@@ -78,6 +78,9 @@ apps:
 sinks:
   otlp:
     endpoint: http://127.0.0.1:4318
+    # http/protobuf (default) or grpc. For grpc, http:// dials plaintext
+    # (and requires a port) and https:// dials TLS with the system root CAs.
+    protocol: http/protobuf
     headers:
       X-Scope-OrgID: shop
     timeout: 5s

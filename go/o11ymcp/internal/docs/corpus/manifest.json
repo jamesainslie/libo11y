@@ -4,7 +4,7 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "58d6dfeba1ef6a45088d80c1993b544199b6c959db8461fc32e74de5b5155fec",
+      "sha256": "b21d7723b02dd9206097c36ad0ca26638d32d857a58283c86e0197bb836fe0ba",
       "bytes": 37717
     },
     {
@@ -291,8 +291,8 @@
       "path": "docs/RUM.md",
       "title": "libo11y RUM",
       "category": "docs",
-      "sha256": "886a9cd0f066ef2cc65939371b343a5f2a3a00aacf19f714fe17baa6e4b995ee",
-      "bytes": 40726
+      "sha256": "47d769947613e3f234ee005c91652ae5418d8da29e761a65f2078220f1ae4b4f",
+      "bytes": 51268
     },
     {
       "path": "docs/SPEC.md",
@@ -333,8 +333,8 @@
       "path": "go/o11yrum/README.md",
       "title": "o11yrum",
       "category": "readme",
-      "sha256": "1756da5521044d2390946f21f4f3d2a460670cb92a39097e7bb6fdedf0fd81e0",
-      "bytes": 28690
+      "sha256": "d71af58bd44f6f102cb6818a84f687093d75077b1e59675b6b28e149ca8ae6da",
+      "bytes": 31494
     },
     {
       "path": "go/o11ysql/README.md",
