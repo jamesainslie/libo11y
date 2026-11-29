@@ -260,9 +260,9 @@ final class YamlV3Parser {
                 }
             }
         } catch (YAMLException ex) {
-            // The probe differs from the text only inside double-quoted scalars, so the text fails to
-            // tokenize at the same place. Parsing the text unchanged reports that syntax error.
-            return text;
+            // Keep any double-quoted spans collected before a later tokenizer error (for example
+            // an unterminated string in a second document), so the first document still rewrites
+            // valid \' escapes and reports its own decode error first.
         }
 
         StringBuilder out = new StringBuilder(text.length());
@@ -352,35 +352,32 @@ final class YamlV3Parser {
             Pattern.compile("^%YAML[ \\t]+(\\d+)\\.(\\d+)(?:[ \\t]*(?:#.*)?)?$");
 
     private static void checkYamlDirectives(String text) {
-        // Check %YAML directives at column 0 before document start or after '...'.
+        // Check %YAML directives at column 0 before the first document begins. Later documents'
+        // %YAML directives are validated when parseStream reaches each DocumentStartEvent so a
+        // decode error in the first document still takes precedence over a later document's error.
         String[] lines = text.split("\\r?\\n", -1);
-        boolean inDirectiveZone = true;
         for (String line : lines) {
-            if (inDirectiveZone) {
-                if (line.startsWith("%YAML")) {
-                    Matcher m = YAML_DIRECTIVE_RE.matcher(line);
-                    if (!m.matches()) {
-                        throw new SyntaxException("found incompatible YAML directive");
-                    }
-                    // yaml.v3 reads at most two digits for each version number.
-                    if (m.group(1).length() > 2 || m.group(2).length() > 2) {
-                        throw new SyntaxException("found extremely long version number");
-                    }
-                    int major = Integer.parseInt(m.group(1));
-                    int minor = Integer.parseInt(m.group(2));
-                    if (major != 1 || minor != 1) {
-                        throw new SyntaxException("found incompatible YAML document");
-                    }
-                } else if (line.startsWith("%TAG")
-                        || line.trim().isEmpty()
-                        || line.trim().startsWith("#")) {
-                    // still in directive header
-                } else {
-                    // A document start marker, or any other line, ends the directive header.
-                    inDirectiveZone = false;
+            if (line.startsWith("%YAML")) {
+                Matcher m = YAML_DIRECTIVE_RE.matcher(line);
+                if (!m.matches()) {
+                    throw new SyntaxException("found incompatible YAML directive");
                 }
-            } else if (line.equals("...") || line.startsWith("... ") || line.startsWith("...\t")) {
-                inDirectiveZone = true;
+                // yaml.v3 reads at most two digits for each version number.
+                if (m.group(1).length() > 2 || m.group(2).length() > 2) {
+                    throw new SyntaxException("found extremely long version number");
+                }
+                int major = Integer.parseInt(m.group(1));
+                int minor = Integer.parseInt(m.group(2));
+                if (major != 1 || minor != 1) {
+                    throw new SyntaxException("found incompatible YAML document");
+                }
+            } else if (line.startsWith("%TAG")
+                    || line.trim().isEmpty()
+                    || line.trim().startsWith("#")) {
+                // still in first document's directive header
+            } else {
+                // First document start marker, or any content line, ends the first directive header.
+                break;
             }
         }
     }

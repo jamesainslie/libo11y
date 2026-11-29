@@ -203,11 +203,20 @@ class OtlpSignalEnvTest {
         assertEquals(
                 "http://[::1]:4318/ingest/v1/traces",
                 ipv6Userinfo.otlp(O11yEnvParser.TRACES).endpoint());
+
+        O11yEnvParser.ParsedEnv perSignal = O11yEnvParser.parse(Map.of(
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://user:pass@collector:4318/custom/traces?k=v#frag",
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://user:pass@collector:4318?k=v#frag"));
+        assertEquals(
+                "http://collector:4318/custom/traces",
+                perSignal.otlp(O11yEnvParser.TRACES).endpoint());
+        assertEquals(
+                "http://collector:4318/", perSignal.otlp(O11yEnvParser.METRICS).endpoint());
     }
 
     @Test
     void invalidSamplerArgFallsBackToRatioOneInsteadOfAborting() {
-        for (String bad : List.of("bad", "-0.1", "1.5", "NaN")) {
+        for (String bad : List.of("bad", "-0.1", "1.5", "NaN", "0.1d", "0.5f", "0x1p-1")) {
             Map<String, String> env = Map.of("OTEL_TRACES_SAMPLER", "traceidratio", "OTEL_TRACES_SAMPLER_ARG", bad);
             O11yEnvParser.ParsedEnv parsed = O11yEnvParser.parse(env);
             assertEquals("TraceIdRatioBased{1.000000}", parsed.sampler().getDescription(), bad);

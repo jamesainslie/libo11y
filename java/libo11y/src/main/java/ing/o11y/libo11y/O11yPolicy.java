@@ -11,6 +11,7 @@ import io.opentelemetry.context.propagation.ContextPropagators;
 import io.opentelemetry.context.propagation.TextMapPropagator;
 import io.opentelemetry.sdk.logs.LogLimits;
 import io.opentelemetry.sdk.logs.LogRecordProcessor;
+import io.opentelemetry.sdk.metrics.Aggregation;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.SpanProcessor;
 import java.util.List;
@@ -128,6 +129,22 @@ public final class O11yPolicy implements SensitivityClassifier {
      */
     public PiiMode piiMode() {
         return policy.piiMode();
+    }
+
+    /**
+     * Validates and builds an explicit bucket histogram {@link Aggregation} for {@code instrument},
+     * failing with {@link O11yException.ErrorCode#INVALID_OPTION} when any boundary is non-finite
+     * or boundaries are not in strictly ascending order.
+     *
+     * @param instrument the instrument name for error messages
+     * @param boundaries the bucket boundaries
+     * @return the explicit bucket histogram aggregation
+     * @throws O11yException when the boundaries are invalid
+     */
+    public static Aggregation explicitBucketAggregation(String instrument, List<Double> boundaries) {
+        Objects.requireNonNull(instrument, "instrument");
+        Objects.requireNonNull(boundaries, "boundaries");
+        return O11y.bucketAggregation(instrument, boundaries);
     }
 
     @Override

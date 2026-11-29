@@ -30,6 +30,10 @@ final class LogAttributeClassifier {
     private static final class Walk {
         private int remaining = SensitivityPolicy.MAX_NODES;
 
+        boolean hasRemaining() {
+            return remaining > 0;
+        }
+
         boolean spend() {
             if (remaining <= 0) {
                 return false;
@@ -251,11 +255,20 @@ final class LogAttributeClassifier {
         List<Value<?>> elements = (List<Value<?>>) v.getValue();
         List<Value<?>> kept = new ArrayList<>(Math.min(elements.size(), 64));
         for (Value<?> e : elements) {
-            if (isComposite(e) && !walk.spend()) {
-                changed = true;
-                break;
+            Value<?> out;
+            if (isComposite(e)) {
+                if (!walk.hasRemaining()) {
+                    changed = true;
+                    break;
+                }
+                out = walk(prefix, e, depth + 1, walk, policy, maxLen);
+            } else {
+                if (!walk.spend()) {
+                    changed = true;
+                    break;
+                }
+                out = limitScalarValue(e, maxLen);
             }
-            Value<?> out = walk(prefix, e, depth + 1, walk, policy, maxLen);
             if (out != e) {
                 changed = true;
             }

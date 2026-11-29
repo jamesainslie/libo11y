@@ -554,12 +554,12 @@ public final class O11y {
     public static Telemetry attach(Attachment attachment, @Nullable O11yOptions options) {
         Objects.requireNonNull(attachment, "attachment");
         O11yOptions opts = options == null ? O11yOptions.builder().build() : options;
+        SensitivityPolicy policy = attachment.policy.internal();
         if (!attachment.disabled) {
-            verifySpanFront(attachment.sdkTracerProvider, attachment.spanFront);
-            verifyLogFront(attachment.sdkLoggerProvider, attachment.logFront);
+            verifySpanFront(attachment.sdkTracerProvider, attachment.spanFront, policy);
+            verifyLogFront(attachment.sdkLoggerProvider, attachment.logFront, policy);
         }
 
-        SensitivityPolicy policy = attachment.policy.internal();
         MeterProvider policyMeterProvider = new PolicyBridges.PolicyMeterProvider(attachment.sdkMeterProvider, policy);
         LongCounter violationCounter = attachment
                 .sdkMeterProvider
@@ -603,6 +603,19 @@ public final class O11y {
             String svc = attachment.resource.getAttribute(AttributeKey.stringKey("service.name"));
             effectiveConfig.put("service.name", svc == null ? "" : svc);
         }
+        if (!effectiveConfig.containsKey("service.version")) {
+            String ver = attachment.resource.getAttribute(AttributeKey.stringKey("service.version"));
+            if (ver != null && !ver.isEmpty()) {
+                effectiveConfig.put("service.version", ver);
+            }
+        }
+        String cfgPrefix = Spec.Attributes.CONFIG.getKey() + ".";
+        effectiveConfig.putIfAbsent(cfgPrefix + "console", opts.consoleEnabled() ? "json" : "off");
+        effectiveConfig.putIfAbsent(cfgPrefix + "level", levelName(opts.logLevel()));
+        effectiveConfig.putIfAbsent(
+                cfgPrefix + "pii_mode", policy.piiMode().name().toLowerCase(java.util.Locale.ROOT));
+        effectiveConfig.putIfAbsent(
+                cfgPrefix + "propagators", propagatorFields(List.of(attachment.propagators.getTextMapPropagator())));
 
         Map<Spec.Signal, List<PolicyBridges.GuardedStop>> attachedGuarded = new LinkedHashMap<>();
         if (attachment.spanFront instanceof PolicyBridges.PolicySpanProcessor sp
@@ -656,19 +669,30 @@ public final class O11y {
         return telemetry;
     }
 
-    private static void verifySpanFront(SdkTracerProvider provider, @Nullable SpanProcessor spanFront) {
-        if (!(spanFront instanceof PolicyBridges.PolicySpanProcessor)) {
+    // Identity on purpose: the attached front must enforce this attachment's exact policy and be
+    // the exact processor instance installed on the SDK provider.
+    @SuppressWarnings("ReferenceEquality")
+    private static void verifySpanFront(
+            SdkTracerProvider provider, @Nullable SpanProcessor spanFront, SensitivityPolicy expectedPolicy) {
+        if (!(spanFront instanceof PolicyBridges.PolicySpanProcessor policyFront)) {
             throw new O11yException(
                     O11yException.ErrorCode.INVALID_OPTION,
                     "attached SdkTracerProvider requires a libo11y policy span processor front");
         }
-        String text = provider.toString();
-        String expected = ", spanProcessor=" + spanFront;
-        int idx = text.indexOf(expected);
-        boolean exact = idx >= 0
-                && (idx + expected.length() == text.length()
-                        || text.charAt(idx + expected.length()) == ','
-                        || text.charAt(idx + expected.length()) == '}');
+        if (policyFront.policy() != expectedPolicy) {
+            throw new O11yException(
+                    O11yException.ErrorCode.INVALID_OPTION,
+                    "attached span front was not created by the attachment's O11yPolicy");
+        }
+        Object installed = readSharedStateProcessor(provider, "activeSpanProcessor");
+        boolean exact;
+        if (installed != UNREADABLE_PROCESSOR) {
+            exact = installed == spanFront;
+        } else {
+            String text = provider.toString();
+            String suffix = ", spanProcessor=" + spanFront + "}";
+            exact = text.endsWith(suffix);
+        }
         if (!exact) {
             throw new O11yException(
                     O11yException.ErrorCode.INVALID_OPTION,
@@ -679,19 +703,30 @@ public final class O11y {
         }
     }
 
-    private static void verifyLogFront(SdkLoggerProvider provider, @Nullable LogRecordProcessor logFront) {
-        if (!(logFront instanceof PolicyBridges.PolicyLogRecordProcessor)) {
+    // Identity on purpose: the attached front must enforce this attachment's exact policy and be
+    // the exact processor instance installed on the SDK provider.
+    @SuppressWarnings("ReferenceEquality")
+    private static void verifyLogFront(
+            SdkLoggerProvider provider, @Nullable LogRecordProcessor logFront, SensitivityPolicy expectedPolicy) {
+        if (!(logFront instanceof PolicyBridges.PolicyLogRecordProcessor policyFront)) {
             throw new O11yException(
                     O11yException.ErrorCode.INVALID_OPTION,
                     "attached SdkLoggerProvider requires a libo11y policy log record processor front");
         }
-        String text = provider.toString();
-        String expected = ", logRecordProcessor=" + logFront;
-        int idx = text.indexOf(expected);
-        boolean exact = idx >= 0
-                && (idx + expected.length() == text.length()
-                        || text.charAt(idx + expected.length()) == ','
-                        || text.charAt(idx + expected.length()) == '}');
+        if (policyFront.policy() != expectedPolicy) {
+            throw new O11yException(
+                    O11yException.ErrorCode.INVALID_OPTION,
+                    "attached log front was not created by the attachment's O11yPolicy");
+        }
+        Object installed = readSharedStateProcessor(provider, "logRecordProcessor");
+        boolean exact;
+        if (installed != UNREADABLE_PROCESSOR) {
+            exact = installed == logFront;
+        } else {
+            String text = provider.toString();
+            String suffix = ", logRecordProcessor=" + logFront + "}";
+            exact = text.endsWith(suffix);
+        }
         if (!exact) {
             throw new O11yException(
                     O11yException.ErrorCode.INVALID_OPTION,
@@ -699,6 +734,24 @@ public final class O11y {
                             + logFront
                             + "); register LogRecordProcessor beans instead of adding them directly in a"
                             + " SdkLoggerProviderBuilderCustomizer");
+        }
+    }
+
+    private static final Object UNREADABLE_PROCESSOR = new Object();
+
+    private static @Nullable Object readSharedStateProcessor(Object provider, String processorFieldName) {
+        try {
+            var sharedField = provider.getClass().getDeclaredField("sharedState");
+            sharedField.setAccessible(true);
+            Object sharedState = sharedField.get(provider);
+            if (sharedState == null) {
+                return UNREADABLE_PROCESSOR;
+            }
+            var procField = sharedState.getClass().getDeclaredField(processorFieldName);
+            procField.setAccessible(true);
+            return procField.get(sharedState);
+        } catch (ReflectiveOperationException | RuntimeException ex) {
+            return UNREADABLE_PROCESSOR;
         }
     }
 
@@ -1235,7 +1288,7 @@ public final class O11y {
      *
      * @throws O11yException {@code INVALID_OPTION} for an invalid boundary list
      */
-    private static Aggregation bucketAggregation(String instrument, List<Double> boundaries) {
+    static Aggregation bucketAggregation(String instrument, List<Double> boundaries) {
         String problem = null;
         for (int i = 0; i < boundaries.size() && problem == null; i++) {
             double b = boundaries.get(i);

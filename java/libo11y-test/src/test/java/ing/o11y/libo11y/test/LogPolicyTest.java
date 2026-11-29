@@ -1194,6 +1194,47 @@ class LogPolicyTest {
         } finally {
             t.shutdown();
         }
+
+        // Large flat non-PII scalar Value array set by a downstream processor must still obey MAX_NODES.
+        List<Value<?>> hugeScalars = new ArrayList<>(5_000);
+        for (int i = 0; i < 5_000; i++) {
+            hugeScalars.add(Value.of("0123456789abcdef-" + i));
+        }
+        Value<?> hugeScalarArr = Value.of(hugeScalars);
+        List<LogRecordData> flatSeen = new CopyOnWriteArrayList<>();
+        Telemetry tFlat = ing.o11y.libo11y.O11y.init(ing.o11y.libo11y.O11yOptions.builder()
+                .serviceName("pii-flat-scalar-bound")
+                .environment("test")
+                .serviceVersion("1.0.0")
+                .consoleEnabled(false)
+                .runtimeMetrics(false)
+                .env(Map.of(
+                        "OTEL_TRACES_EXPORTER", "none",
+                        "OTEL_METRICS_EXPORTER", "none",
+                        "OTEL_LOGS_EXPORTER", "none",
+                        "OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT", "8"))
+                .addLogRecordProcessor((ctx, r) -> r.setAttribute(AttributeKey.valueKey("app.flat"), hugeScalarArr))
+                .addLogRecordProcessor((ctx, r) -> flatSeen.add(r.toLogRecordData()))
+                .build());
+        try {
+            tFlat.loggerProvider()
+                    .get("bridge")
+                    .logRecordBuilder()
+                    .setBody("flat")
+                    .emit();
+            assertEquals(1, flatSeen.size());
+            Value<?> capped = flatSeen.get(0).getAttributes().get(AttributeKey.valueKey("app.flat"));
+            assertNotNull(capped);
+            assertEquals(io.opentelemetry.api.common.ValueType.ARRAY, capped.getType());
+            @SuppressWarnings("unchecked")
+            List<Value<?>> els = (List<Value<?>>) capped.getValue();
+            assertTrue(
+                    els.size() <= ing.o11y.libo11y.internal.SensitivityPolicy.MAX_NODES,
+                    "flat scalar array exceeded MAX_NODES: " + els.size());
+            assertEquals("01234567", els.get(0).asString());
+        } finally {
+            tFlat.shutdown();
+        }
     }
 
     @Test

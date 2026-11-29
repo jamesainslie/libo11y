@@ -51,18 +51,17 @@ verify_staged_artifacts() {
 	local verified=0
 	local file rel inventory
 	inventory="$(mktemp)"
+	# Clean up the inventory file on normal return or error exit.
+	trap 'rm -f -- "${inventory:-}"' RETURN EXIT
 	if ! find "$consumer_repo/ing/o11y" -type f \( -name '*.jar' -o -name '*.pom' \) -print0 >"$inventory"; then
-		rm -f -- "$inventory"
 		fail "failed to scan consumer repository"
 	fi
 	while IFS= read -r -d '' file; do
 		rel="${file#"$consumer_repo"/}"
 		if [[ ! -f "$stage/$rel" ]]; then
-			rm -f -- "$inventory"
 			fail "the consumer resolved $rel, which the layout does not hold"
 		fi
 		if ! cmp -s "$file" "$stage/$rel"; then
-			rm -f -- "$inventory"
 			fail "the consumer's $rel is not the staged file"
 		fi
 		# Maven 3.9 records "<file>>libo11y-stage="; Maven 3.10 adds a URL hash ("<file>>libo11y-stage-<hex>=").
@@ -71,19 +70,54 @@ verify_staged_artifacts() {
 			index($0, name ">libo11y-stage-") == 1 && substr($0, length(name ">libo11y-stage-") + 1) ~ /^[0-9a-f]+=$/ { found = 1; exit }
 			END { exit !found }
 		' "${file%/*}/_remote.repositories" 2>/dev/null; then
-			rm -f -- "$inventory"
 			fail "the consumer did not take $rel from the libo11y-stage repository"
 		fi
 		verified=$((verified + 1))
 	done <"$inventory"
-	rm -f -- "$inventory"
 	[[ "$verified" -gt 0 ]] || fail "the consumer resolved no libo11y jars or POMs"
 	echo "java-release-check: the consumer's $verified libo11y jars and POMs are the staged files"
+}
+
+sign_staged_artifacts() {
+	local stage="$1"
+	local work_tmp="$2"
+	command -v gpg >/dev/null || fail "gpg is not on PATH"
+	GNUPGHOME="$work_tmp/gnupg"
+	export GNUPGHOME
+	mkdir -p -m 700 "$GNUPGHOME"
+	gpg --batch --quiet --import <<<"$MAVEN_GPG_PRIVATE_KEY"
+	local signed=0
+	local sign_inventory file
+	sign_inventory="$(mktemp "$work_tmp/sign-inventory.XXXXXX")"
+	trap 'rm -f -- "${sign_inventory:-}"' RETURN EXIT
+	if ! find "$stage" -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.asc' -print0 >"$sign_inventory"; then
+		fail "failed to scan staged artifacts for signing"
+	fi
+	while IFS= read -r -d '' file; do
+		gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 \
+			--armor --detach-sign --output "$file.asc" "$file" 3<<<"${MAVEN_GPG_PASSPHRASE:-}"
+		gpg --batch --quiet --verify "$file.asc" "$file" 2>"$work_tmp/gpg-verify.log" || {
+			cat "$work_tmp/gpg-verify.log" >&2
+			fail "the signature of ${file#"$stage"/} does not verify"
+		}
+		signed=$((signed + 1))
+	done <"$sign_inventory"
+	[[ "$signed" -gt 0 ]] || fail "found no staged artifacts to sign"
+	echo "java-release-check: signed and verified $signed files"
 }
 
 if [[ "${1:-}" == "--verify-staged-only" ]]; then
 	[[ $# -eq 3 && -n "$2" && -n "$3" ]] || usage
 	verify_staged_artifacts "$2" "$3"
+	exit 0
+fi
+
+if [[ "${1:-}" == "--sign-staged-only" ]]; then
+	[[ $# -eq 2 && -n "$2" ]] || usage
+	[[ -n "${MAVEN_GPG_PRIVATE_KEY:-}" ]] || fail "MAVEN_GPG_PRIVATE_KEY is required for --sign-staged-only"
+	sign_tmp="$(mktemp -d)"
+	trap 'rm -rf -- "$sign_tmp"' EXIT
+	sign_staged_artifacts "$2" "$sign_tmp"
 	exit 0
 fi
 
@@ -465,30 +499,7 @@ fi
 find "$stage" -name 'maven-metadata.xml*' -type f -delete
 
 if [[ -n "${MAVEN_GPG_PRIVATE_KEY:-}" ]]; then
-	command -v gpg >/dev/null || fail "gpg is not on PATH"
-	GNUPGHOME="$tmp/gnupg"
-	export GNUPGHOME
-	mkdir -m 700 "$GNUPGHOME"
-	gpg --batch --quiet --import <<<"$MAVEN_GPG_PRIVATE_KEY"
-	signed=0
-	sign_inventory="$(mktemp "$tmp/sign-inventory.XXXXXX")"
-	if ! find "$stage" -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.asc' -print0 >"$sign_inventory"; then
-		rm -f -- "$sign_inventory"
-		fail "failed to scan staged artifacts for signing"
-	fi
-	while IFS= read -r -d '' file; do
-		gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 \
-			--armor --detach-sign --output "$file.asc" "$file" 3<<<"${MAVEN_GPG_PASSPHRASE:-}"
-		gpg --batch --quiet --verify "$file.asc" "$file" 2>"$tmp/gpg-verify.log" || {
-			cat "$tmp/gpg-verify.log" >&2
-			rm -f -- "$sign_inventory"
-			fail "the signature of ${file#"$stage"/} does not verify"
-		}
-		signed=$((signed + 1))
-	done <"$sign_inventory"
-	rm -f -- "$sign_inventory"
-	[[ "$signed" -gt 0 ]] || fail "found no staged artifacts to sign"
-	echo "java-release-check: signed and verified $signed files"
+	sign_staged_artifacts "$stage" "$tmp"
 else
 	echo "java-release-check: MAVEN_GPG_PRIVATE_KEY is not set, so the artifacts are unsigned" >&2
 fi

@@ -283,6 +283,30 @@ if expect_status "$name" 2 && expect_err "$name" "usage"; then
 	echo "ok   $name"
 fi
 
+name="bounds every HTTP request with curl connect and max-time deadlines"
+new_state timeouts
+echo 404 >"$state/exists-code"
+echo "id-6" >"$state/upload-body"
+echo '{"deploymentId":"id-6","deploymentState":"VALIDATED"}' >"$state/status-bodies"
+status=0
+PATH="$work/bin:$PATH" FAKE_CURL_DIR="$state" \
+	JAVA_CENTRAL_POLL_SECONDS=1 JAVA_CENTRAL_MAX_POLLS=5 \
+	JAVA_CENTRAL_CONNECT_TIMEOUT=12 JAVA_CENTRAL_REQUEST_TIMEOUT=30 JAVA_CENTRAL_UPLOAD_TIMEOUT=120 \
+	env MAVEN_CENTRAL_USERNAME=user MAVEN_CENTRAL_PASSWORD=secret-token \
+	"$script" --validate-only v0.1.0 "$bundle" >"$state/out" 2>"$state/err" || status=$?
+if expect_status "$name" 0; then
+	bad_lines="$(grep -v -E -- '--connect-timeout [0-9]+ --max-time [0-9]+' "$state/calls.log" || true)"
+	if [[ -n "$bad_lines" ]]; then
+		fail "$name: curl call missing timeout flags: $bad_lines"
+	elif ! grep -qF -- "--connect-timeout 12 --max-time 120" "$state/calls.log"; then
+		fail "$name: upload missing upload timeout"
+	elif ! grep -E -- '--connect-timeout [0-9]+ --max-time [1-5] .*/status\?' "$state/calls.log" >/dev/null; then
+		fail "$name: status poll did not cap max-time to remaining poll budget"
+	else
+		echo "ok   $name"
+	fi
+fi
+
 if [[ "$failures" -gt 0 ]]; then
 	echo "$failures case(s) failed" >&2
 	exit 1
