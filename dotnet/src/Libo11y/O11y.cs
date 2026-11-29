@@ -310,6 +310,7 @@ public static class O11y
                     o.Headers = headers;
                     o.Compression = O11yEnvParser.SignalCompression(envMap, "METRICS");
                     o.TimeoutMilliseconds = timeoutMs;
+                    readerOpts.TemporalityPreference = O11yEnvParser.ParseMetricTemporality(envMap);
                     readerOpts.PeriodicExportingMetricReaderOptions.ExportIntervalMilliseconds = intervalMs;
                     readerOpts.PeriodicExportingMetricReaderOptions.ExportTimeoutMilliseconds = exportTimeout;
                 });

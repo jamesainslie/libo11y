@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text;
 using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
@@ -140,6 +141,90 @@ public sealed class OtlpConfigurationTests
         finally
         {
             System.Environment.SetEnvironmentVariable(variable, original);
+        }
+    }
+
+    // AggregationTemporality values in the OTLP metrics protocol.
+    private const int Delta = 1;
+    private const int Cumulative = 2;
+
+    [Theory]
+    [InlineData(" DeLtA ", "cumulative", Delta, Delta)]
+    [InlineData("lowmemory", "cumulative", Delta, Cumulative)]
+    [InlineData("cumulative", "delta", Cumulative, Cumulative)]
+    [InlineData(null, "delta", Cumulative, Cumulative)]
+    [InlineData(" ", "delta", Cumulative, Cumulative)]
+    [InlineData("2", "delta", Cumulative, Cumulative)]
+    public void MetricTemporality_UsesTheSelectedEnvironment(
+        string? preference, string ambientPreference, int counterTemporality, int observableTemporality)
+    {
+        const string variable = "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE";
+        const string service = "otlp-metric-temporality";
+        string? original = System.Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            System.Environment.SetEnvironmentVariable(variable, ambientPreference);
+            using var receiver = new OtlpHttpReceiver();
+            var env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_TRACES_EXPORTER"] = "none",
+                ["OTEL_LOGS_EXPORTER"] = "none",
+            };
+            if (preference is not null) env[variable] = preference;
+            using var telemetry = O11y.Init(OtlpOptions(service, env));
+            using var meter = new Meter(service);
+            meter.CreateCounter<long>("test.counter").Add(1);
+            meter.CreateObservableCounter("test.observable", () => 1L);
+
+            Assert.True(telemetry.ForceFlush());
+
+            var sums = ReadSumTemporalities(Assert.Single(receiver.MetricRequests).Body);
+            Assert.Equal(counterTemporality, sums["test.counter"]);
+            Assert.Equal(observableTemporality, sums["test.observable"]);
+        }
+        finally
+        {
+            System.Environment.SetEnvironmentVariable(variable, original);
+        }
+    }
+
+    private static Dictionary<string, long> ReadSumTemporalities(byte[] request) =>
+        // ExportMetricsServiceRequest.resource_metrics -> ResourceMetrics.scope_metrics -> ScopeMetrics.metrics
+        ReadMessages(request, 1).SelectMany(resource => ReadMessages(resource, 2))
+            .SelectMany(scope => ReadMessages(scope, 2))
+            .SelectMany(metric => ReadMessages(metric, 7).Select(sum => (
+                Name: Encoding.UTF8.GetString(ReadMessages(metric, 1).Single()),
+                Temporality: ReadFields(sum).Single(field => field.Tag == (2 << 3)).Varint)))
+            .ToDictionary(sum => sum.Name, sum => sum.Temporality, StringComparer.Ordinal);
+
+    private static IEnumerable<byte[]> ReadMessages(byte[] message, int fieldNumber) =>
+        ReadFields(message).Where(field => field.Tag == ((fieldNumber << 3) | 2)).Select(field => field.Bytes!);
+
+    private static IEnumerable<(int Tag, long Varint, byte[]? Bytes)> ReadFields(byte[] message)
+    {
+        using var stream = new MemoryStream(message);
+        using var reader = new BinaryReader(stream);
+        while (stream.Position < stream.Length)
+        {
+            int tag = reader.Read7BitEncodedInt();
+            switch (tag & 7)
+            {
+                case 0:
+                    yield return (tag, reader.Read7BitEncodedInt64(), null);
+                    break;
+                case 1:
+                    reader.ReadUInt64();
+                    break;
+                case 2:
+                    yield return (tag, 0, reader.ReadBytes(reader.Read7BitEncodedInt()));
+                    break;
+                case 5:
+                    reader.ReadUInt32();
+                    break;
+                default:
+                    throw new InvalidDataException($"Unexpected protobuf wire type in tag {tag}");
+            }
         }
     }
 
