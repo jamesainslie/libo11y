@@ -595,9 +595,13 @@ fn toLogValueProtected(comptime T: type, value: T, comptime floor: Protection, c
         return .{ .string = redacted_literal };
     }
     if (T == log_record.Value) {
-        var walk: LogValueWalk = .{};
-        if (comptime floor == .mask) return maskLogValue(arena, value, depth, &walk);
-        return cloneLogValue(arena, value, depth, &walk);
+        if (comptime floor == .mask) {
+            var walk: LogValueWalk = .{};
+            return maskLogValue(arena, value, depth, &walk);
+        }
+        var stack_buf: [2048]u8 = undefined;
+        var scratch_alloc: std.heap.BufferFirstAllocator = .init(&stack_buf, arena);
+        return cloneLogValueGraph(arena, scratch_alloc.allocator(), value, depth);
     }
     if (comptime @typeInfo(T) == .@"struct" and @hasDecl(T, "o11y_redact_kind")) {
         switch (comptime T.o11y_redact_kind) {
@@ -746,42 +750,71 @@ const LogValueWalk = struct {
     }
 };
 
-fn cloneLogValue(arena: Allocator, v: log_record.Value, depth: usize, w: *LogValueWalk) Allocator.Error!log_record.Value {
-    if (depth > max_depth or !w.spend()) return .empty;
+const CloneKey = struct {
+    is_map: bool,
+    addr: usize,
+    len: usize,
+};
+
+const CloneMemo = std.AutoHashMapUnmanaged(CloneKey, log_record.Value);
+
+/// Deep-copies `v` into `arena` as an isomorphic graph using memoization keyed
+/// by `(kind, ptr, len)`. Shared DAG subgraphs are copied once (O(distinct
+/// nodes) time and memory) and cyclic back-edges reuse the newly allocated
+/// target slice in `arena` so downstream PII hashing sees the exact same cycle
+/// structure as a direct `Telemetry.event` call. Wide slices are kept whole;
+/// the log pipeline enforces its node budget on emission. `scratch` holds only
+/// the temporary memo table and is freed before returning.
+pub fn cloneLogValueGraph(
+    arena: Allocator,
+    scratch: Allocator,
+    v: log_record.Value,
+    start_depth: usize,
+) Allocator.Error!log_record.Value {
+    var memo: CloneMemo = .empty;
+    defer memo.deinit(scratch);
+    return cloneLogValueMemo(arena, scratch, v, start_depth, &memo);
+}
+
+fn cloneLogValueMemo(
+    arena: Allocator,
+    scratch: Allocator,
+    v: log_record.Value,
+    depth: usize,
+    memo: *CloneMemo,
+) Allocator.Error!log_record.Value {
     return switch (v) {
         .empty, .bool, .int, .double => v,
         .string => |s| .{ .string = try arena.dupe(u8, s) },
         .bytes => |b| .{ .bytes = try arena.dupe(u8, b) },
         .array => |items| blk: {
             if (items.len == 0) break :blk .{ .array = &.{} };
-            if (!w.enter(false, @intFromPtr(items.ptr), items.len)) break :blk .empty;
-            defer w.leave();
-            const cap = @min(items.len, w.budget);
-            const out = try arena.alloc(log_record.Value, cap);
-            var n: usize = 0;
-            for (items[0..cap]) |item| {
-                if (w.budget == 0) break;
-                out[n] = try cloneLogValue(arena, item, depth + 1, w);
-                n += 1;
+            if (depth >= max_depth) break :blk .empty;
+            const key: CloneKey = .{ .is_map = false, .addr = @intFromPtr(items.ptr), .len = items.len };
+            if (memo.get(key)) |cached| break :blk cached;
+            const out = try arena.alloc(log_record.Value, items.len);
+            const result: log_record.Value = .{ .array = out };
+            try memo.put(scratch, key, result);
+            for (out, items) |*dst, item| {
+                dst.* = try cloneLogValueMemo(arena, scratch, item, depth + 1, memo);
             }
-            break :blk .{ .array = out[0..n] };
+            break :blk result;
         },
         .map => |pairs| blk: {
             if (pairs.len == 0) break :blk .{ .map = &.{} };
-            if (!w.enter(true, @intFromPtr(pairs.ptr), pairs.len)) break :blk .empty;
-            defer w.leave();
-            const cap = @min(pairs.len, w.budget);
-            const out = try arena.alloc(log_record.KeyValue, cap);
-            var n: usize = 0;
-            for (pairs[0..cap]) |p| {
-                if (w.budget == 0) break;
-                out[n] = .{
+            if (depth >= max_depth) break :blk .empty;
+            const key: CloneKey = .{ .is_map = true, .addr = @intFromPtr(pairs.ptr), .len = pairs.len };
+            if (memo.get(key)) |cached| break :blk cached;
+            const out = try arena.alloc(log_record.KeyValue, pairs.len);
+            const result: log_record.Value = .{ .map = out };
+            try memo.put(scratch, key, result);
+            for (out, pairs) |*dst, p| {
+                dst.* = .{
                     .key = try arena.dupe(u8, p.key),
-                    .value = try cloneLogValue(arena, p.value, depth + 1, w),
+                    .value = try cloneLogValueMemo(arena, scratch, p.value, depth + 1, memo),
                 };
-                n += 1;
             }
-            break :blk .{ .map = out[0..n] };
+            break :blk result;
         },
     };
 }
