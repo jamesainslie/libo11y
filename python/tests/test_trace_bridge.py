@@ -596,3 +596,51 @@ def test_direct_provider_force_flush_shares_single_monotonic_deadline() -> None:
         assert tel.logger_provider.force_flush(20) is False
         assert [lbl for lbl, _ in log_calls] == ["lp1"]
         assert log_calls[0][1] <= 20
+
+
+def test_trace_string_length_limits_truncate_nested_values_on_spans_events_and_links() -> None:
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import Link
+
+    span_exp = InMemorySpanExporter()
+    with libo11y.init(
+        env={
+            "OTEL_METRICS_EXPORTER": "none",
+            "OTEL_LOGS_EXPORTER": "none",
+            "OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT": "3",
+        },
+        service_name="nested-trunc",
+        environment="test",
+        pii_mode=libo11y.PIIMode.HASH,
+        pii_hash_key=b"k" * 32,
+        console_enabled=False,
+        runtime_metrics=False,
+        span_processor=SimpleSpanProcessor(span_exp),
+    ) as tel:
+        tracer = tel.tracer_provider.get_tracer("test")
+        with tracer.start_as_current_span("root") as root:
+            link = Link(
+                root.get_span_context(),
+                attributes={"public": {"note": "long-string"}},  # type: ignore[dict-item]
+            )
+            with tracer.start_as_current_span(
+                "child",
+                links=[link],
+                attributes={
+                    "public": {"note": "long-string"},  # type: ignore[dict-item]
+                    "device.id": "user-device-123456",
+                },
+            ) as child:
+                child.add_event(
+                    "ev",
+                    attributes={"public": {"note": "long-string"}},  # type: ignore[dict-item]
+                )
+        assert tel.force_flush()
+
+        child_span = next(s for s in span_exp.get_finished_spans() if s.name == "child")
+        assert (child_span.attributes or {})["public"] == {"note": "lon"}
+        assert str((child_span.attributes or {})["device.id"]).startswith("hmac-sha256:")
+        assert len(str((child_span.attributes or {})["device.id"])) == len("hmac-sha256:") + 32
+        assert (child_span.events[0].attributes or {})["public"] == {"note": "lon"}
+        assert (child_span.links[0].attributes or {})["public"] == {"note": "lon"}

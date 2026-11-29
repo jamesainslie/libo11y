@@ -926,3 +926,33 @@ def test_dbapi_records_error_type_and_status_on_base_exception(rec: Recorder) ->
         if p["attributes"].get("error.type") == "SystemExit"
     ]
     assert len(pts) == 1
+
+
+@pytest.mark.parametrize(
+    ("query", "want"),
+    [
+        (
+            "MERGE INTO orders USING (staging) AS s ON orders.id = s.id WHEN MATCHED THEN DELETE",
+            ("MERGE", ""),
+        ),
+        (
+            "DELETE FROM orders USING (staging JOIN other ON staging.id = other.id) "
+            "WHERE orders.id = staging.id",
+            ("DELETE", ""),
+        ),
+        ("DELETE FROM orders USING (staging", ("DELETE", "")),
+        (
+            "MERGE INTO orders USING (staging_a, staging_b) AS s ON orders.id = s.id "
+            "WHEN MATCHED THEN DELETE",
+            ("MERGE", ""),
+        ),
+        (
+            "DELETE FROM orders JOIN orders USING (id)",
+            ("DELETE", "orders"),
+        ),
+    ],
+)
+def test_sqltext_using_parenthesized_source_matches_go(query: str, want: tuple[str, str]) -> None:
+    from libo11y._internal import sqltext
+
+    assert sqltext.summarize(query) == want

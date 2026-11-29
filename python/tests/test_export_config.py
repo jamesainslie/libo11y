@@ -605,3 +605,9 @@ def test_explicit_grpc_env_ignores_malformed_ambient_timeout(
     monkeypatch.setenv(f"OTEL_EXPORTER_OTLP_{signal.upper()}_TIMEOUT", " 	")
     with _init(_only(signal, "http://127.0.0.1:4317", OTEL_EXPORTER_OTLP_PROTOCOL="grpc")):
         pass
+
+
+def test_sanitize_endpoint_withholds_lone_surrogates() -> None:
+    from libo11y._internal.endpoint import WITHHELD, sanitize_endpoint
+
+    assert sanitize_endpoint("http://user:pass@host/\udc80") == WITHHELD

@@ -45,48 +45,148 @@ class Action(Enum):
     DROP = 2
 
 
-def _truncate_flat_value(value: Any, max_value_len: int) -> tuple[Any, bool]:
-    """Truncate string or sequence-of-string values to max_value_len, matching OTel SDK."""
+def _truncate_flat_value(
+    value: Any,
+    max_value_len: int,
+    depth: int = 0,
+    active: set[int] | None = None,
+) -> tuple[Any, bool]:
+    """Truncate strings and nested sequence/mapping string leaves to max_value_len."""
     if isinstance(value, str):
         if len(value) > max_value_len:
             return value[:max_value_len], True
         return value, False
+    if isinstance(value, (bool, int, float, bytes, bytearray)) or value is None:
+        return value, False
+    if depth >= MAX_COMPOSITE_DEPTH:
+        return value, False
     if isinstance(value, (tuple, list)):
         seq = cast(Sequence[Any], value)
-        changed = False
-        items: list[Any] = []
-        for el in seq:
-            if isinstance(el, str) and len(el) > max_value_len:
-                items.append(el[:max_value_len])
-                changed = True
-            else:
-                items.append(el)
-        if not changed:
+        oid = id(cast(object, value))
+        seen: set[int] = active if active is not None else set()
+        if oid in seen:
             return cast(Any, value), False
-        return (tuple(items) if isinstance(value, tuple) else items), True
+        seen.add(oid)
+        try:
+            changed = False
+            items: list[Any] = []
+            for el in seq:
+                trunc_el, el_changed = _truncate_flat_value(el, max_value_len, depth + 1, seen)
+                items.append(trunc_el)
+                changed = changed or el_changed
+            if not changed:
+                return cast(Any, value), False
+            return (tuple(items) if isinstance(value, tuple) else items), True
+        finally:
+            seen.discard(oid)
+    if isinstance(value, Mapping):
+        mapping = cast(Mapping[Any, Any], value)
+        oid = id(cast(object, value))
+        seen = active if active is not None else set()
+        if oid in seen:
+            return cast(Any, value), False
+        seen.add(oid)
+        try:
+            changed = False
+            out_map: dict[Any, Any] = {}
+            for k, v in mapping.items():
+                trunc_v, v_changed = _truncate_flat_value(v, max_value_len, depth + 1, seen)
+                out_map[k] = trunc_v
+                changed = changed or v_changed
+            if not changed:
+                return cast(Any, value), False
+            return out_map, True
+        finally:
+            seen.discard(oid)
     return value, False
 
 
 def _propagate_positional_meta(
     orig_val: object, new_val: object, pos_meta: _PositionalMeta
 ) -> None:
-    """Keep positional key metadata when attr_replacer copies or transforms a positional map."""
-    if new_val is orig_val or not isinstance(orig_val, Mapping) or not isinstance(new_val, Mapping):
+    """Keep positional key metadata when attr_replacer copies or deep-copies containers."""
+    if new_val is orig_val or not pos_meta.containers:
         return
-    orig_hit = pos_meta.containers.get(id(cast(object, orig_val)))
-    if orig_hit is None or orig_hit[0] is not orig_val:
-        return
-    orig_entries = orig_hit[1]
-    derived: dict[str, _PositionalEntry] = {}
-    for raw_pk, item in cast(Mapping[object, object], new_val).items():
-        pk = str(raw_pk)
-        item_hit = pos_meta.items.get(id(item))
-        if item_hit is not None and item_hit[0] is item:
-            derived[pk] = item_hit[1]
-        elif pk in orig_entries and isinstance(item, Mapping) and "value" in item:
-            derived[pk] = orig_entries[pk]
-    if derived:
-        pos_meta.containers[id(cast(object, new_val))] = (cast(dict[str, object], new_val), derived)
+    budget = [MAX_COMPOSITE_NODES]
+    seen: set[tuple[int, int]] = set()
+
+    def _walk(orig: object, new: object, depth: int) -> None:
+        if new is orig or depth > MAX_COMPOSITE_DEPTH or budget[0] <= 0:
+            return
+        if isinstance(orig, (bool, int, float, str, bytes, bytearray)) or orig is None:
+            return
+        if isinstance(new, (bool, int, float, str, bytes, bytearray)) or new is None:
+            return
+        pair = (id(orig), id(new))
+        if pair in seen:
+            return
+        seen.add(pair)
+        budget[0] -= 1
+
+        if isinstance(orig, Mapping) and isinstance(new, Mapping):
+            orig_map = cast(Mapping[object, object], orig)
+            new_map = cast(Mapping[object, object], new)
+            orig_hit = pos_meta.containers.get(id(cast(object, orig)))
+            if orig_hit is not None and orig_hit[0] is orig:
+                orig_entries = orig_hit[1]
+                derived: dict[str, _PositionalEntry] = {}
+                for raw_pk, item in new_map.items():
+                    pk = str(raw_pk)
+                    item_hit = pos_meta.items.get(id(item))
+                    entry: _PositionalEntry | None = None
+                    orig_item: object = None
+                    if item_hit is not None and item_hit[0] is item:
+                        entry = item_hit[1]
+                        orig_item = orig_map.get(raw_pk, orig_map.get(pk))
+                    elif pk in orig_entries and isinstance(item, Mapping) and "value" in item:
+                        entry = orig_entries[pk]
+                        orig_item = orig_map.get(raw_pk, orig_map.get(pk))
+                    elif isinstance(item, Mapping) and "key" in item and "value" in item:
+                        # Entry copied under a new positional key: match by rendered key
+                        # when provenance is unambiguous.
+                        disp = str(cast(Mapping[object, object], item)["key"])
+                        matches = [e for e in orig_entries.values() if e.rendered_key == disp]
+                        if matches and len({(e.raw_key, e.key_masked) for e in matches}) == 1:
+                            entry = matches[0]
+                    if entry is not None:
+                        derived[pk] = entry
+                        if isinstance(item, dict):
+                            pos_meta.items[id(cast(object, item))] = (
+                                cast(dict[str, object], item),
+                                entry,
+                            )
+                        if isinstance(orig_item, Mapping) and isinstance(item, Mapping):
+                            o_map = cast(Mapping[object, object], orig_item)
+                            n_map = cast(Mapping[object, object], item)
+                            if "value" in o_map and "value" in n_map:
+                                _walk(o_map["value"], n_map["value"], depth + 1)
+                if derived:
+                    pos_meta.containers[id(cast(object, new))] = (
+                        cast(dict[str, object], new),
+                        derived,
+                    )
+                return
+
+            for nk, nv in new_map.items():
+                if budget[0] <= 0:
+                    return
+                if nk in orig_map:
+                    _walk(orig_map[nk], nv, depth + 1)
+                else:
+                    sk = str(nk)
+                    if sk in orig_map:
+                        _walk(orig_map[sk], nv, depth + 1)
+            return
+
+        if isinstance(orig, Sequence) and isinstance(new, Sequence):
+            for o_el, n_el in zip(
+                cast(Sequence[object], orig), cast(Sequence[object], new), strict=False
+            ):
+                if budget[0] <= 0:
+                    return
+                _walk(o_el, n_el, depth + 1)
+
+    _walk(orig_val, new_val, 0)
 
 
 def _infer_positional_entries(
@@ -285,6 +385,7 @@ class SensitivityPolicy:
         *,
         max_value_len: int | None = None,
         rewritten_paths: set[tuple[str, ...]] | None = None,
+        preserved_rewrites: Mapping[tuple[str, ...], frozenset[str]] | None = None,
     ) -> dict[str, Any]:
         """Apply capture-time redaction, the user replacer and the policy to log attributes.
 
@@ -313,6 +414,16 @@ class SensitivityPolicy:
                 k, val = replaced
                 _propagate_positional_meta(orig_val, val, pos_meta)
 
+            if (
+                preserved_rewrites is not None
+                and isinstance(val, str)
+                and val in preserved_rewrites.get((k,), ())
+            ):
+                out[k] = val
+                if rewritten_paths is not None:
+                    rewritten_paths.add((k,))
+                continue
+
             act = self.decide(Signal.LOGS, k)
             if act is Action.DROP:
                 continue
@@ -336,6 +447,7 @@ class SensitivityPolicy:
                 pos_meta,
                 max_value_len,
                 rewritten_paths,
+                preserved_rewrites,
             )
             if keep:
                 out[k] = member
@@ -360,6 +472,7 @@ class SensitivityPolicy:
         pos_meta: _PositionalMeta,
         max_value_len: int | None,
         rewritten_paths: set[tuple[str, ...]] | None,
+        preserved_rewrites: Mapping[tuple[str, ...], frozenset[str]] | None,
     ) -> tuple[dict[str, Any], bool]:
         """Classify one mapping's members: what survives, and whether any member was dropped."""
         out: dict[str, Any] = {}
@@ -380,6 +493,17 @@ class SensitivityPolicy:
                 k, val = replaced
                 _propagate_positional_meta(orig_val, val, pos_meta)
 
+            item_path = (*output_path, k)
+            if (
+                preserved_rewrites is not None
+                and isinstance(val, str)
+                and val in preserved_rewrites.get(item_path, ())
+            ):
+                out[k] = val
+                if rewritten_paths is not None:
+                    rewritten_paths.add(item_path)
+                continue
+
             candidate_keys = [".".join((*p, k)) for p in policy_prefixes]
             act = self._decide_strictest(Signal.LOGS, candidate_keys)
             if act is Action.DROP:
@@ -388,14 +512,14 @@ class SensitivityPolicy:
             if act is Action.REWRITE:
                 out[k] = self.tokenize(val)
                 if rewritten_paths is not None:
-                    rewritten_paths.add((*output_path, k))
+                    rewritten_paths.add(item_path)
                 continue
 
             member, keep, member_changed = self._walk_value(
                 val,
                 tuple((*p, k) for p in policy_prefixes),
                 (*replacer_groups, k),
-                (*output_path, k),
+                item_path,
                 0,
                 budget,
                 active,
@@ -403,6 +527,7 @@ class SensitivityPolicy:
                 pos_meta,
                 max_value_len,
                 rewritten_paths,
+                preserved_rewrites,
             )
             changed = changed or member_changed
             if keep:
@@ -422,6 +547,7 @@ class SensitivityPolicy:
         pos_meta: _PositionalMeta,
         max_value_len: int | None,
         rewritten_paths: set[tuple[str, ...]] | None,
+        preserved_rewrites: Mapping[tuple[str, ...], frozenset[str]] | None,
     ) -> tuple[dict[str, Any], bool]:
         """Classify a positionally rendered mapping's surviving entries on their real key paths."""
         out: dict[str, Any] = {}
@@ -473,6 +599,7 @@ class SensitivityPolicy:
                     pos_meta,
                     max_value_len,
                     rewritten_paths,
+                    preserved_rewrites,
                 )
                 changed = changed or member_changed
                 if keep:
@@ -551,6 +678,7 @@ class SensitivityPolicy:
                     pos_meta,
                     max_value_len,
                     rewritten_paths,
+                    preserved_rewrites,
                 )
                 changed = changed or member_changed
                 if keep:
@@ -601,6 +729,7 @@ class SensitivityPolicy:
                     pos_meta,
                     max_value_len,
                     rewritten_paths,
+                    preserved_rewrites,
                 )
                 changed = changed or member_changed
                 if keep:
@@ -623,6 +752,7 @@ class SensitivityPolicy:
         pos_meta: _PositionalMeta,
         max_value_len: int | None,
         rewritten_paths: set[tuple[str, ...]] | None,
+        preserved_rewrites: Mapping[tuple[str, ...], frozenset[str]] | None,
     ) -> tuple[Any, bool, bool]:
         """Classify one value held under the effective key path.
 
@@ -673,6 +803,7 @@ class SensitivityPolicy:
                         pos_meta,
                         max_value_len,
                         rewritten_paths,
+                        preserved_rewrites,
                     )
                     return out, bool(out) or not changed, changed
                 inferred = _infer_positional_entries(m, pos_meta)
@@ -689,6 +820,7 @@ class SensitivityPolicy:
                         pos_meta,
                         max_value_len,
                         rewritten_paths,
+                        preserved_rewrites,
                     )
                     return out, bool(out) or not changed, changed
                 out, changed = self._walk_mapping(
@@ -702,6 +834,7 @@ class SensitivityPolicy:
                     pos_meta,
                     max_value_len,
                     rewritten_paths,
+                    preserved_rewrites,
                 )
                 return out, bool(out) or not changed, changed
             seq = cast(Sequence[Any], value)
@@ -723,6 +856,7 @@ class SensitivityPolicy:
                     pos_meta,
                     max_value_len,
                     rewritten_paths,
+                    preserved_rewrites,
                 )
                 changed = changed or member_changed
                 if keep:

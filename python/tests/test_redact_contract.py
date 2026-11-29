@@ -1353,3 +1353,81 @@ def test_type_aware_protected_order_key_and_pii_surrogates_and_colliding_keys() 
     assert canonical_value({1: "a", "1": "z"}) == '{"1":"a"}'
     assert canonical_value({"1": "z", 1: "a"}) == '{"1":"a"}'
     assert canonical_value({1: "a", "1": ["a"]}) == canonical_value({"1": ["a"], 1: "a"})
+
+
+def test_attr_replacer_pre_scrubs_sets_and_frozensets() -> None:
+    from libo11y._internal.policy import SensitivityPolicy
+    from libo11y.options import PIIMode
+
+    @redacted
+    @dataclasses.dataclass(frozen=True)
+    class _Cred:
+        user: str
+        pw: Annotated[str, SECRET]
+
+    seen: list[tuple[str, Any]] = []
+
+    def inspect_replacer(groups: tuple[str, ...], key: str, value: Any) -> tuple[str, Any]:
+        if groups == ():
+            seen.append((key, value))
+        return key, value
+
+    policy = SensitivityPolicy(pii_mode=PIIMode.DROP)
+    policy.classify_log_attributes(
+        {
+            "s": {Secret("set-secret")},
+            "fs": frozenset({Secret("fset-secret")}),
+            "dc_fs": frozenset({_Cred("alice", "pw-secret")}),
+        },
+        replacer=inspect_replacer,
+    )
+    by_key = dict(seen)
+    assert by_key["s"] == {REDACTED}
+    assert by_key["fs"] == frozenset({REDACTED})
+    assert by_key["dc_fs"] == [{"user": "alice", "pw": REDACTED}]
+    assert "set-secret" not in repr(seen)
+    assert "fset-secret" not in repr(seen)
+    assert "pw-secret" not in repr(seen)
+
+
+def test_mixin_omitting_super_init_subclass_does_not_leak_inherited_redacted_fields() -> None:
+    from libo11y.redact import OMIT
+
+    class _NonCooperativeMixin:
+        def __init_subclass__(cls, **kwargs: Any) -> None:
+            del kwargs
+
+    @redacted
+    @dataclasses.dataclass
+    class _Base:
+        public: str
+        secret: Annotated[str, SECRET]
+        masked: Annotated[str, MASK]
+        omitted: Annotated[str, OMIT]
+
+    @dataclasses.dataclass
+    class _Child(_NonCooperativeMixin, _Base):
+        extra: str = "ok"
+
+    child = _Child(public="pub", secret="TOPSECRET", masked="4111-CARD", omitted="HIDE-ME")
+    rep = repr(child)
+    assert "TOPSECRET" not in rep
+    assert "4111-CARD" not in rep
+    assert "HIDE-ME" not in rep
+    assert str(child) == REDACTED
+    assert format(child, "") == REDACTED
+    assert render_redacted(child) == REDACTED
+
+
+def test_same_module_forward_ref_preserves_function_locals() -> None:
+    from typing import ForwardRef
+
+    local_tag = SECRET
+
+    @redacted
+    @dataclasses.dataclass
+    class _WithLocalForwardRef:
+        token: Annotated[str, ForwardRef("local_tag", module=__name__)]
+
+    assert local_tag == SECRET
+    assert to_redacted_dict(_WithLocalForwardRef(token="raw-tok")) == {"token": REDACTED}

@@ -38,6 +38,7 @@ from opentelemetry.sdk._logs.export import (
     InMemoryLogRecordExporter,
     LogRecordExporter,
     LogRecordExportResult,
+    SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.trace import SpanContext
@@ -59,6 +60,10 @@ from libo11y._internal.pii import MAX_COMPOSITE_DEPTH, MAX_COMPOSITE_NODES
 from libo11y._internal.policy import SensitivityPolicy
 from libo11y.errors import ForeignProvider, O11yError
 from libo11y.options import ErrorHandler, Options, level_name
+from libo11y.redact import (
+    _PositionalMeta,  # pyright: ignore[reportPrivateUsage]
+    _scrub_redactables_for_replacer,  # pyright: ignore[reportPrivateUsage]
+)
 
 __all__ = [
     "GlobalLoggerProvider",
@@ -84,8 +89,8 @@ _CLASSIFIED_RECORD: ContextVar[LogRecord | None] = ContextVar(
 _REWRITTEN_PII_PATHS: ContextVar[frozenset[tuple[str, ...]]] = ContextVar(
     "libo11y_rewritten_pii_paths", default=frozenset()
 )
-_PRUNED_COMPOSITE_KEYS: ContextVar[frozenset[str]] = ContextVar(
-    "libo11y_pruned_composite_keys", default=frozenset()
+_RAW_COMPOSITES: ContextVar[Mapping[str, Any] | None] = ContextVar(
+    "libo11y_raw_composites", default=None
 )
 _RESERVED_CORRELATION_KEYS: frozenset[str] = frozenset({"trace_id", "span_id"})
 span_contextmanager = _agnosticcontextmanager
@@ -236,12 +241,46 @@ def _prune_composite_value(
         active.discard(oid)
 
 
+def _extract_rewritten_tokens(
+    attrs: Mapping[str, Any] | None,
+    paths: set[tuple[str, ...]] | frozenset[tuple[str, ...]],
+) -> dict[tuple[str, ...], frozenset[str]]:
+    """Collect the exact rewritten PII string values currently stored at each rewritten path."""
+    if not attrs or not paths:
+        return {}
+    collected: dict[tuple[str, ...], set[str]] = {}
+
+    def _collect(obj: Any, path: tuple[str, ...], idx: int, out_set: set[str]) -> None:
+        if idx == len(path):
+            if isinstance(obj, str):
+                out_set.add(obj)
+            elif isinstance(obj, (list, tuple)):
+                for el in cast(Sequence[Any], obj):
+                    _collect(el, path, idx, out_set)
+            return
+        if isinstance(obj, Mapping):
+            m = cast(Mapping[str, Any], obj)
+            key = path[idx]
+            if key in m:
+                _collect(m[key], path, idx + 1, out_set)
+        elif isinstance(obj, (list, tuple)):
+            for el in cast(Sequence[Any], obj):
+                _collect(el, path, idx, out_set)
+
+    for p in paths:
+        tokens: set[str] = set()
+        _collect(attrs, p, 0, tokens)
+        if tokens:
+            collected[p] = tokens
+    return {p: frozenset(toks) for p, toks in collected.items()}
+
+
 def _prune_composites_for_sdk(
     attrs: Mapping[Any, Any],
-) -> tuple[dict[Any, Any], frozenset[str]]:
+) -> tuple[dict[Any, Any], dict[str, Any]]:
     """Bound composite attribute graphs so SDK BoundedAttributes never raises RecursionError."""
     out: dict[Any, Any] = {}
-    pruned_keys: set[str] = set()
+    raw_composites: dict[str, Any] = {}
     root_id = id(attrs)
     for raw_k, raw_v in attrs.items():
         if not isinstance(raw_v, (Mapping, Sequence)) or isinstance(raw_v, (str, bytes, bytearray)):
@@ -249,16 +288,18 @@ def _prune_composites_for_sdk(
             continue
         budget = [MAX_COMPOSITE_NODES]
         active = {root_id}
-        member, keep, _ = _prune_composite_value(raw_v, 1, 0, budget, active)
+        member, keep, changed = _prune_composite_value(raw_v, 1, 0, budget, active)
+        if (changed or not keep) and isinstance(raw_k, str) and raw_k:
+            # Preserve the original unpruned value so SensitivityPolicy runs
+            # tokenization and violation accounting on the exact caller input.
+            raw_composites[raw_k] = raw_v
         if keep:
             out[raw_k] = member
         else:
             # Keep a benign placeholder so SDK BoundedAttributes preserves dropped_attributes
-            # count; _PolicyLogRecordProcessors removes keys in pruned_keys during classification.
+            # count; _PolicyLogRecordProcessors classifies the original value via _RAW_COMPOSITES.
             out[raw_k] = ""
-            if isinstance(raw_k, str) and raw_k:
-                pruned_keys.add(raw_k)
-    return out, frozenset(pruned_keys)
+    return out, raw_composites
 
 
 def severity_for_level(levelno: int) -> tuple[SeverityNumber, str]:
@@ -344,6 +385,47 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
                 self._report(exc)
         return False
 
+    def _reenforce_after_processor(
+        self,
+        log_record: ReadWriteLogRecord,
+        rewritten_tokens: dict[tuple[str, ...], frozenset[str]],
+    ) -> dict[tuple[str, ...], frozenset[str]]:
+        """Re-apply SensitivityPolicy after a user processor mutates log_record."""
+        rec = log_record.log_record
+        if rec.body is not None and not isinstance(
+            rec.body, (bool, int, float, str, bytes, bytearray)
+        ):
+            rec.body = cast(AnyValue, _scrub_redactables_for_replacer(rec.body, _PositionalMeta()))
+        orig_attrs = rec.attributes
+        if not isinstance(orig_attrs, Mapping) or not orig_attrs:
+            return {}
+        raw_attrs = {k: v for k, v in orig_attrs.items() if k not in _RESERVED_CORRELATION_KEYS}
+        next_rewritten: set[tuple[str, ...]] = set()
+        reclassified = {
+            k: v
+            for k, v in self._policy.classify_log_attributes(
+                raw_attrs,
+                max_value_len=self._max_value_len,
+                rewritten_paths=next_rewritten,
+                preserved_rewrites=rewritten_tokens,
+            ).items()
+            if k not in _RESERVED_CORRELATION_KEYS
+        }
+        if isinstance(orig_attrs, BoundedAttributes):
+            prior_dropped = orig_attrs.dropped
+            bounded = BoundedAttributes(
+                maxlen=orig_attrs.maxlen,
+                attributes=reclassified,
+                immutable=False,
+                max_value_len=None,
+            )
+            bounded.max_value_len = self._max_value_len
+            bounded.dropped += prior_dropped
+            rec.attributes = bounded
+        else:
+            rec.attributes = reclassified
+        return _extract_rewritten_tokens(rec.attributes, next_rewritten)
+
     def on_emit(self, log_record: ReadWriteLogRecord) -> None:
         if self._closed:
             return
@@ -352,6 +434,7 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
             return
         rec = log_record.log_record
         already = _CLASSIFIED_RECORD.get() is rec
+        rewritten_paths: set[tuple[str, ...]] = set()
         if not already:
             rec_ctx = cast(Context | None, rec.context)
             ctx = rec_ctx if rec_ctx is not None else context_api.get_current()
@@ -373,17 +456,22 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
 
             orig_attrs = rec.attributes
             if orig_attrs:
-                pruned_keys = _PRUNED_COMPOSITE_KEYS.get()
-                skip_keys = (
-                    _RESERVED_CORRELATION_KEYS | pruned_keys
-                    if pruned_keys
-                    else _RESERVED_CORRELATION_KEYS
-                )
-                raw_attrs = {k: v for k, v in orig_attrs.items() if k not in skip_keys}
+                raw_composites = _RAW_COMPOSITES.get()
+                raw_attrs = {
+                    k: (
+                        raw_composites[k]
+                        if raw_composites is not None and k in raw_composites
+                        else v
+                    )
+                    for k, v in orig_attrs.items()
+                    if k not in _RESERVED_CORRELATION_KEYS
+                }
                 classified = {
                     k: v
                     for k, v in self._policy.classify_log_attributes(
-                        raw_attrs, max_value_len=self._max_value_len
+                        raw_attrs,
+                        max_value_len=self._max_value_len,
+                        rewritten_paths=rewritten_paths,
                     ).items()
                     if k not in _RESERVED_CORRELATION_KEYS
                 }
@@ -400,42 +488,67 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
                     rec.attributes = bounded
                 else:
                     rec.attributes = classified
-        elif self._max_value_len is not None and rec.attributes:
-            rewritten = _REWRITTEN_PII_PATHS.get()
-            orig_attrs = rec.attributes
-            truncated = {
-                k: _truncate_classified_value(v, (k,), self._max_value_len, rewritten)
-                for k, v in orig_attrs.items()
-            }
-            if isinstance(orig_attrs, BoundedAttributes):
-                prior_dropped = orig_attrs.dropped
-                bounded = BoundedAttributes(
-                    maxlen=orig_attrs.maxlen,
-                    attributes=truncated,
-                    immutable=False,
-                    max_value_len=None,
-                )
-                bounded.max_value_len = self._max_value_len
-                bounded.dropped += prior_dropped
-                rec.attributes = bounded
-            else:
-                rec.attributes = truncated
+        else:
+            rewritten_paths = set(_REWRITTEN_PII_PATHS.get())
+            if self._max_value_len is not None and rec.attributes:
+                orig_attrs = rec.attributes
+                rewritten_frozen = frozenset(rewritten_paths)
+                truncated = {
+                    k: _truncate_classified_value(v, (k,), self._max_value_len, rewritten_frozen)
+                    for k, v in orig_attrs.items()
+                }
+                if isinstance(orig_attrs, BoundedAttributes):
+                    prior_dropped = orig_attrs.dropped
+                    bounded = BoundedAttributes(
+                        maxlen=orig_attrs.maxlen,
+                        attributes=truncated,
+                        immutable=False,
+                        max_value_len=None,
+                    )
+                    bounded.max_value_len = self._max_value_len
+                    bounded.dropped += prior_dropped
+                    rec.attributes = bounded
+                else:
+                    rec.attributes = truncated
 
+        rewritten_tokens = _extract_rewritten_tokens(
+            cast(Mapping[str, Any] | None, rec.attributes), rewritten_paths
+        )
         reset_tok = _CLASSIFIED_RECORD.set(None) if already else None
         reset_rewritten = _REWRITTEN_PII_PATHS.set(frozenset()) if already else None
-        reset_pruned = _PRUNED_COMPOSITE_KEYS.set(frozenset())
+        reset_raw = _RAW_COMPOSITES.set(None)
+        last_idx = len(processors) - 1
         try:
-            for processor in processors:
+            for idx, processor in enumerate(processors):
                 if self._closed:
                     return
-                try:
-                    # Give each processor an isolated snapshot so downstream mutations
-                    # cannot poison sibling processors or pending export batches.
-                    processor.on_emit(_clone_read_write_log_record(log_record, self._max_value_len))
-                except Exception as exc:
-                    self._report(exc)
+                is_last = idx == last_idx
+                is_export_boundary = isinstance(
+                    processor, (BatchLogRecordProcessor, SimpleLogRecordProcessor)
+                )
+                if is_export_boundary:
+                    try:
+                        # Snapshot before handing off to an export processor whenever later
+                        # processors may still mutate the record; skip the clone for the last one.
+                        target_rec = (
+                            log_record
+                            if is_last
+                            else _clone_read_write_log_record(log_record, self._max_value_len)
+                        )
+                        processor.on_emit(target_rec)
+                    except Exception as exc:
+                        self._report(exc)
+                else:
+                    try:
+                        processor.on_emit(log_record)
+                    except Exception as exc:
+                        self._report(exc)
+                    finally:
+                        rewritten_tokens = self._reenforce_after_processor(
+                            log_record, rewritten_tokens
+                        )
         finally:
-            _PRUNED_COMPOSITE_KEYS.reset(reset_pruned)
+            _RAW_COMPOSITES.reset(reset_raw)
             if reset_rewritten is not None:
                 _REWRITTEN_PII_PATHS.reset(reset_rewritten)
             if reset_tok is not None:
@@ -584,31 +697,53 @@ class _ContextPreservingLogger(logs_api.Logger):
             if isinstance(record, ReadWriteLogRecord):
                 raw_attrs = record.log_record.attributes
                 if isinstance(raw_attrs, Mapping):
-                    sanitized, pruned = _prune_composites_for_sdk(raw_attrs)
+                    sanitized, raw_composites = _prune_composites_for_sdk(raw_attrs)
                     cloned_api = copy.copy(record.log_record)
-                    cloned_api.attributes = sanitized
+                    if isinstance(raw_attrs, BoundedAttributes):
+                        sanitized_bounded = BoundedAttributes(
+                            maxlen=raw_attrs.maxlen,
+                            attributes=sanitized,
+                            immutable=False,
+                            max_value_len=None,
+                        )
+                        sanitized_bounded.max_value_len = raw_attrs.max_value_len
+                        sanitized_bounded.dropped = raw_attrs.dropped
+                        cloned_api.attributes = sanitized_bounded
+                    else:
+                        cloned_api.attributes = sanitized
                     cloned_rw = object.__new__(ReadWriteLogRecord)
                     cloned_rw.log_record = cloned_api
                     cloned_rw.resource = record.resource
                     cloned_rw.instrumentation_scope = record.instrumentation_scope
                     cloned_rw.limits = record.limits
-                    tok = _PRUNED_COMPOSITE_KEYS.set(pruned)
+                    tok = _RAW_COMPOSITES.set(raw_composites or None)
                     try:
                         self._inner.emit(cloned_rw)  # type: ignore[arg-type]
                     finally:
-                        _PRUNED_COMPOSITE_KEYS.reset(tok)
+                        _RAW_COMPOSITES.reset(tok)
                     return
                 self._inner.emit(record)
                 return
             if isinstance(record.attributes, Mapping):
-                sanitized, pruned = _prune_composites_for_sdk(record.attributes)
+                sanitized, raw_composites = _prune_composites_for_sdk(record.attributes)
                 cloned_rec = copy.copy(record)
-                cloned_rec.attributes = sanitized
-                tok = _PRUNED_COMPOSITE_KEYS.set(pruned)
+                if isinstance(record.attributes, BoundedAttributes):
+                    sanitized_bounded = BoundedAttributes(
+                        maxlen=record.attributes.maxlen,
+                        attributes=sanitized,
+                        immutable=False,
+                        max_value_len=None,
+                    )
+                    sanitized_bounded.max_value_len = record.attributes.max_value_len
+                    sanitized_bounded.dropped = record.attributes.dropped
+                    cloned_rec.attributes = sanitized_bounded
+                else:
+                    cloned_rec.attributes = sanitized
+                tok = _RAW_COMPOSITES.set(raw_composites or None)
                 try:
                     self._inner.emit(cloned_rec)
                 finally:
-                    _PRUNED_COMPOSITE_KEYS.reset(tok)
+                    _RAW_COMPOSITES.reset(tok)
                 return
             self._inner.emit(record)
             return
@@ -616,12 +751,12 @@ class _ContextPreservingLogger(logs_api.Logger):
             # Upstream LogRecord.__init__ checks `if not context: context = get_current()`.
             # Bind INVALID_SPAN so the context is truthy while resolving to no active span.
             context = trace.set_span_in_context(trace.INVALID_SPAN, context)
-        pruned: frozenset[str] = frozenset()
+        raw_composites_kw: dict[str, Any] = {}
         emit_attrs: Attributes = attributes
         if isinstance(attributes, Mapping):
-            sanitized, pruned = _prune_composites_for_sdk(attributes)
+            sanitized, raw_composites_kw = _prune_composites_for_sdk(attributes)
             emit_attrs = sanitized
-        tok = _PRUNED_COMPOSITE_KEYS.set(pruned)
+        tok = _RAW_COMPOSITES.set(raw_composites_kw or None)
         try:
             self._inner.emit(
                 timestamp=timestamp,
@@ -635,7 +770,7 @@ class _ContextPreservingLogger(logs_api.Logger):
                 exception=exception,
             )
         finally:
-            _PRUNED_COMPOSITE_KEYS.reset(tok)
+            _RAW_COMPOSITES.reset(tok)
 
     def enabled(
         self,

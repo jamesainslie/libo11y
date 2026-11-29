@@ -348,3 +348,77 @@ def test_positional_map_shallow_copy_and_key_edits_keep_policy_enforcement() -> 
     assert "ok" not in seen_keys
     assert "other" not in seen_keys
     assert out_mask_rename == {"grp": {"sub": {"1": {"key": "XXXXX", "value": "XXXX"}}}}
+
+
+def test_outer_replacer_deepcopy_preserves_nested_positional_map_policy() -> None:
+    import copy
+    from dataclasses import dataclass
+    from typing import Annotated
+
+    from libo11y._internal.policy import ViolationRecorder
+    from libo11y.redact import MASK, REDACTED, Secret, redacted
+    from libo11y.spec import Sensitivity
+
+    class _KeyStr:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def __str__(self) -> str:
+            return self._text
+
+    @redacted
+    @dataclass
+    class _Container:
+        labels: dict[object, object]
+
+    @redacted
+    @dataclass
+    class _MaskedContainer:
+        labels: Annotated[dict[str, str], MASK]
+
+    recorder = ViolationRecorder()
+    policy = SensitivityPolicy(
+        pii_mode=PIIMode.DROP,
+        app_classes={"demo.labels.token": Sensitivity.SECRET},
+        recorder=recorder,
+    )
+
+    def deep_copy_outer(groups: tuple[str, ...], k: str, v: Any) -> tuple[str, Any]:
+        if groups == () and k == "demo":
+            return k, copy.deepcopy(v)
+        return k, v
+
+    # 1. Secret key + registered secret inside @redacted dataclass copied by outer replacer.
+    out_secret_key = policy.classify_log_attributes(
+        {"demo": _Container(labels={Secret("key"): "ok", "token": "synthetic-secret"})},
+        replacer=deep_copy_outer,
+    )
+    assert out_secret_key == {"demo": {"labels": {"0": {"key": REDACTED, "value": "ok"}}}}
+    assert "synthetic-secret" not in str(out_secret_key)
+
+    # 2. Colliding-key positional map inside @redacted dataclass copied by outer replacer.
+    out_colliding = policy.classify_log_attributes(
+        {
+            "demo": _Container(
+                labels={"token": "CLEARTEXT-1", _KeyStr("token"): "CLEARTEXT-2", "ok": "keep"}
+            )
+        },
+        replacer=deep_copy_outer,
+    )
+    assert "CLEARTEXT-1" not in str(out_colliding)
+    assert "CLEARTEXT-2" not in str(out_colliding)
+    assert out_colliding == {"demo": {"labels": {"0": {"key": "ok", "value": "keep"}}}}
+
+    # 3. MASK positional map inside @redacted dataclass deep-copied by outer replacer.
+    out_masked = policy.classify_log_attributes(
+        {"demo": _MaskedContainer(labels={"token": "secret-val", "ok": "hi"})},
+        replacer=deep_copy_outer,
+    )
+    assert out_masked == {"demo": {"labels": {"0": {"key": "XX", "value": "XX"}}}}
+
+    # 4. Deep-copied list of @redacted dataclasses preserves nested positional metadata.
+    out_list = policy.classify_log_attributes(
+        {"demo": [_Container(labels={Secret("k"): "ok", "token": "drop-me"})]},
+        replacer=deep_copy_outer,
+    )
+    assert out_list == {"demo": [{"labels": {"0": {"key": REDACTED, "value": "ok"}}}]}
