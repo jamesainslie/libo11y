@@ -18,18 +18,33 @@ import java.io.NotSerializableException;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.lang.constant.ModuleDesc;
+import java.lang.ref.SoftReference;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.EventObject;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -522,6 +537,239 @@ class RedactTest {
         assertEquals("XXX", Masked.of("abc").toString());
         assertEquals("", Redact.scrub(Masked.of(null)));
         assertEquals("", Masked.of(null).toString());
+    }
+
+    private static final Card CARD = new Card("4111", "raw-holder-tok", "9", 1228);
+
+    private static final Map<String, Object> CARD_SCRUBBED = cardScrubbed();
+
+    private static Map<String, Object> cardScrubbed() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("number", "4111");
+        m.put("cvv", Redact.REDACTED);
+        m.put("expiry", 1228);
+        return m;
+    }
+
+    @Test
+    void jdkHoldersAreWalkedNotPrinted() {
+        assertEquals(CARD_SCRUBBED, Redact.scrub(Optional.of(CARD)));
+        assertEquals(Redact.REDACTED, Redact.scrub(Optional.of(new Secret<>("pw"))));
+        assertEquals(CARD_SCRUBBED, Redact.scrub(new AtomicReference<>(CARD)));
+        assertEquals(CARD_SCRUBBED, Redact.scrub(new SoftReference<>(CARD)));
+        assertEquals(CARD_SCRUBBED, Redact.scrub(CompletableFuture.completedFuture(CARD)));
+        assertEquals(List.of(CARD_SCRUBBED, "ok"), Redact.scrub(new AtomicReferenceArray<>(new Object[] {CARD, "ok"})));
+        assertEquals(Map.of("card", CARD_SCRUBBED), Redact.scrub(Map.entry("card", CARD)));
+        assertEquals(Map.of("card", CARD_SCRUBBED), Redact.scrub(new AbstractMap.SimpleEntry<>("card", CARD)));
+        assertEquals(
+                Map.of("0", Map.of("key", "XXXX", "value", Redact.REDACTED)),
+                Redact.scrub(Masked.of(Map.entry("card", Secret.of("pw")))));
+        assertEquals("XXX", Redact.scrub(Masked.of(Optional.of("abc"))));
+        assertEquals(true, Redact.scrub(new AtomicBoolean(true)));
+        assertEquals(7, Redact.scrub(OptionalInt.of(7)));
+        assertEquals(7L, Redact.scrub(OptionalLong.of(7L)));
+        assertEquals(1.5d, Redact.scrub(OptionalDouble.of(1.5d)));
+        assertEquals(null, Redact.scrub(Optional.empty()));
+        assertEquals(null, Redact.scrub(OptionalInt.empty()));
+        assertEquals(null, Redact.scrub(new CompletableFuture<>()), "a future with no value yet holds nothing");
+        assertEquals(
+                Redact.REDACTED,
+                Redact.scrub(CompletableFuture.failedFuture(new TaggedException("raw-holder-tok"))),
+                "a failed future renders its error by the error rule");
+        assertEquals(
+                "java.lang.IllegalStateException: down",
+                Redact.scrub(CompletableFuture.failedFuture(new IllegalStateException("down"))));
+
+        Map<String, Object> nested = new LinkedHashMap<>();
+        nested.put("maybe", Optional.of(List.of(CARD)));
+        assertFalse(String.valueOf(Redact.scrub(nested)).contains("raw-holder-tok"));
+    }
+
+    @Test
+    void aHolderThatHoldsItselfFailsClosed() {
+        AtomicReference<Object> self = new AtomicReference<>();
+        self.set(self);
+        assertEquals(Redact.REDACTED, Redact.scrub(self));
+    }
+
+    @Test
+    void knownJdkLeavesRenderAsTheirText() {
+        UUID id = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
+        assertEquals(id.toString(), Redact.scrub(id));
+        assertEquals("2026-11-29T10:15:30Z", Redact.scrub(Instant.parse("2026-11-29T10:15:30Z")));
+        assertEquals("PT1S", Redact.scrub(Duration.ofSeconds(1)));
+        assertEquals("https://example.com/a", Redact.scrub(URI.create("https://example.com/a")));
+        assertEquals("a/b", Redact.scrub(Path.of("a", "b")), "a path is text, not an iterable of names");
+        assertEquals("ab", Redact.scrub(java.nio.CharBuffer.wrap("ab")));
+        assertEquals(Redact.mask(id.toString()), Redact.scrub(Masked.of(id)));
+    }
+
+    @Test
+    void anUnknownJdkObjectFailsClosed() {
+        // EventObject prints its source, so an unknown JDK class must not be trusted to print.
+        assertEquals(Redact.REDACTED, Redact.scrub(new EventObject(CARD)));
+        assertEquals(Redact.REDACTED, Redact.scrub(new Object()));
+        assertEquals(Redact.REDACTED, Redact.scrub(Thread.currentThread()));
+    }
+
+    /** Holds a JDK wrapper and prints it, as a hand-written toString often does. */
+    static class HolderOfWrappers {
+        Optional<Card> card = Optional.of(CARD);
+
+        @Override
+        public String toString() {
+            return "HolderOfWrappers " + card;
+        }
+    }
+
+    static final class WrapperException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        private final transient Optional<Card> card;
+
+        WrapperException(Optional<Card> card) {
+            this.card = card;
+        }
+
+        @Override
+        public String getMessage() {
+            return "charge failed: " + card;
+        }
+    }
+
+    @Test
+    void aProtectedValueInsideAJdkHolderIsProtectedWhereverItIsReached() {
+        assertEquals(Map.of("card", CARD_SCRUBBED), Redact.scrub(new HolderOfWrappers()));
+        assertEquals(Redact.REDACTED, Redact.scrub(new WrapperException(Optional.of(CARD))));
+        assertEquals(
+                "ing.o11y.libo11y.RedactTest$WrapperException: charge failed: Optional.empty",
+                Redact.scrub(new WrapperException(Optional.empty())));
+
+        Map<Object, Object> keyed = new LinkedHashMap<>();
+        keyed.put(Optional.of(CARD), "a");
+        keyed.put(List.of(CARD), "b");
+        keyed.put(Optional.of("plain"), "c");
+        Map<String, Object> out = asMap(Redact.scrub(keyed));
+        assertEquals(List.of("REDACTED", "Optional[plain]"), new ArrayList<>(out.keySet()));
+        assertEquals(List.of("a", "b"), out.get("REDACTED"));
+    }
+
+    /** A plain, non-final class with nothing to protect. */
+    static class Person {
+        String name = "alice";
+
+        @Override
+        public String toString() {
+            return "Person " + name;
+        }
+    }
+
+    /** A subclass that adds an annotated field and prints it. */
+    static class TaggedPerson extends Person {
+        @O11yRedact
+        String ssn = "raw-sub-tok-1";
+
+        @Override
+        public String toString() {
+            return "TaggedPerson " + name + " " + ssn;
+        }
+    }
+
+    static class SecretPerson extends Person {
+        Secret<String> password = Secret.of("raw-sub-tok-2");
+
+        @Override
+        public String toString() {
+            return "SecretPerson " + name + " " + password.expose();
+        }
+    }
+
+    static class MaskedPerson extends Person {
+        Masked<String> phone = Masked.of("raw-sub-tok-3");
+
+        @Override
+        public String toString() {
+            return "MaskedPerson " + name + " " + phone.expose();
+        }
+    }
+
+    /** Declares a field of the plain base type and prints it. */
+    static class Account {
+        Person owner;
+
+        Account(Person owner) {
+            this.owner = owner;
+        }
+
+        @Override
+        public String toString() {
+            return "Account " + owner;
+        }
+    }
+
+    static class Team {
+        List<Person> members;
+
+        Team(List<Person> members) {
+            this.members = members;
+        }
+
+        @Override
+        public String toString() {
+            return "Team " + members;
+        }
+    }
+
+    /** Declares a field of a JDK throwable type, which a user subclass can fill. */
+    static class Failure {
+        RuntimeException cause;
+
+        Failure(RuntimeException cause) {
+            this.cause = cause;
+        }
+
+        @Override
+        public String toString() {
+            return "Failure " + cause.getMessage();
+        }
+    }
+
+    @Test
+    void aSubclassThatAddsProtectionIsJudgedByItsRuntimeClass() {
+        Map<String, Object> tagged =
+                asMap(asMap(Redact.scrub(new Account(new TaggedPerson()))).get("owner"));
+        assertEquals("alice", tagged.get("name"));
+        assertEquals(Redact.REDACTED, tagged.get("ssn"));
+        assertEquals(
+                Redact.REDACTED,
+                asMap(asMap(Redact.scrub(new Account(new SecretPerson()))).get("owner"))
+                        .get("password"));
+        assertEquals(
+                "XXXXXXXXXXXXX",
+                asMap(asMap(Redact.scrub(new Account(new MaskedPerson()))).get("owner"))
+                        .get("phone"));
+        Object team = Redact.scrub(new Team(List.of(new Person(), new TaggedPerson())));
+        assertEquals(
+                List.of("Person alice", Map.of("ssn", Redact.REDACTED, "name", "alice")),
+                asMap(team).get("members"));
+        assertEquals(Map.of("cause", Redact.REDACTED), Redact.scrub(new Failure(new TaggedException("raw-sub-tok-4"))));
+        Map<Object, Object> keyed = new LinkedHashMap<>();
+        keyed.put(new Account(new TaggedPerson()), "v");
+        assertEquals(Map.of("REDACTED", "v"), Redact.scrub(keyed));
+
+        for (Object v : List.of(
+                new Account(new TaggedPerson()),
+                new Account(new SecretPerson()),
+                new Account(new MaskedPerson()),
+                new Failure(new TaggedException("raw-sub-tok-4")),
+                keyed)) {
+            assertFalse(
+                    String.valueOf(Redact.scrub(v)).contains("raw-sub-tok"),
+                    v.getClass().getName());
+        }
+        // A value of the declared class itself is still judged clean and printed.
+        assertEquals(Map.of("owner", "Person alice"), Redact.scrub(new Account(new Person())));
+        assertEquals("Person alice", Redact.scrub(new Person()));
     }
 
     @SuppressWarnings("unchecked")

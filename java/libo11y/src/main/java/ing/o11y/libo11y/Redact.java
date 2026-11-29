@@ -5,6 +5,7 @@ import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
+import java.lang.ref.Reference;
 import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
@@ -16,15 +17,39 @@ import java.lang.reflect.RecordComponent;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.URL;
+import java.nio.charset.Charset;
+import java.nio.file.Path;
+import java.time.ZoneId;
+import java.time.temporal.TemporalAccessor;
+import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Currency;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TimeZone;
+import java.util.UUID;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -211,24 +236,49 @@ public final class Redact {
      * Returns a log-safe form of {@code value} with every protection applied.
      *
      * <p>{@link Secret} renders {@value #REDACTED} and {@link Masked} renders masked. Records
-     * render as a map of their components, and other classes that carry an {@link O11yRedact}
-     * annotation anywhere in their fields, inherited fields included, or that hold a type that
-     * does, render as a map of their fields. Each component or field takes the strictest of its
+     * render as a map of their components, and other classes that could hold something to protect
+     * render as a map of their fields. A class could hold something to protect when an {@link
+     * O11yRedact} annotation, a {@link Secret} or a {@link Masked} is reachable through its fields,
+     * inherited fields included, or when a field's declared type does not fix what it holds: an
+     * interface, an abstract class, {@code Object}, a type variable, a class that is not final, a
+     * {@link Throwable} type, or a JDK container or holder whose type arguments are one of those or
+     * are missing. Every value is judged by its runtime class, so a subclass that adds a protected
+     * field is protected wherever it is held. Each component or field takes the strictest of its
      * own protection and the protection in scope, so the fields of a record inside a masked field
-     * are masked at minimum. Protection follows values into maps, iterables and arrays.
+     * are masked at minimum.
      *
-     * <p>Under no protection, strings, numbers, booleans, characters, enums, byte arrays and other
-     * primitive arrays are returned unchanged, so every input the sensitivity policy tokenizes
-     * keeps its token. Maps become maps keyed by each key's text, in the map's own order, so the
-     * sensitivity policy still judges every entry on its own dotted key. A key whose type could
-     * carry protection renders as {@value #REDACTED}, and the values of keys that render the same
-     * text are listed, in map order, under that one key. Iterables and object arrays become lists.
-     * Under a mask, a map becomes a map keyed by sorted position, each entry holding the masked key
-     * and the protected value, so masked keys cannot collide. A {@link Throwable}
-     * renders as its {@code toString()}, masked under a mask, when nothing reachable from it (its
-     * fields, its cause chain and its suppressed errors) could carry protection, and as {@value
-     * #REDACTED} otherwise, because its message may fold that content into its text, as Go renders
-     * an error. Any other value renders as its {@code toString()}, masked under a mask.
+     * <p>JDK classes are never printed blindly, because their {@code toString()} prints whatever
+     * they hold. Each one is a scalar, a text value, a container, a holder, or unknown:
+     *
+     * <ul>
+     *   <li>scalars: strings, numbers, booleans, characters and enums. Under no protection they are
+     *       returned unchanged, as are byte arrays and other primitive arrays, so every input the
+     *       sensitivity policy tokenizes keeps its token.
+     *   <li>text values: other character sequences, {@code java.time} values ({@link
+     *       TemporalAccessor}, {@link TemporalAmount} and {@link ZoneId}), {@link UUID}, {@link
+     *       URI}, {@link URL}, {@link Path}, {@link java.io.File}, {@link InetAddress}, {@link
+     *       InetSocketAddress}, {@link Locale}, {@link Currency}, {@link Charset}, {@link TimeZone}
+     *       and {@link Date}. They render as their {@code toString()}.
+     *   <li>containers: maps, iterables, arrays and the atomic arrays, walked element by element.
+     *       Iterables and arrays become lists. A map becomes a map keyed by each key's text, in the
+     *       map's own order, so the sensitivity policy still judges every entry on its own dotted
+     *       key. A key that could hold something to protect renders as {@value #REDACTED}, and the
+     *       values of keys that render the same text are listed, in map order, under that one key.
+     *       Under a mask, a map becomes a map keyed by sorted position, each entry holding the
+     *       masked key and the protected value, so masked keys cannot collide.
+     *   <li>holders, which render as what they hold: {@link Optional} and its primitive forms
+     *       ({@code null} when empty), {@link Reference}, {@link AtomicReference} and {@link
+     *       AtomicBoolean}, and a {@link Future} that completed with a value. A failed future
+     *       renders its error, and a future without a value yet renders {@code null}. A map entry
+     *       renders as a map with that one entry.
+     *   <li>any other JDK object renders as {@value #REDACTED}. A JDK record is walked as a record.
+     * </ul>
+     *
+     * <p>A {@link Throwable} renders as its {@code toString()}, masked under a mask, when nothing
+     * reachable from it (its fields, its cause chain and its suppressed errors) could carry
+     * protection, and as {@value #REDACTED} otherwise, because its message may fold that content
+     * into its text, as Go renders an error. Any other value of a class outside the JDK renders as
+     * its {@code toString()}, masked under a mask, when it could not hold anything to protect.
      *
      * <p>Scrubbing never throws. A cycle, a value deeper than {@link #MAX_DEPTH}, a component or
      * field it cannot read (such as one in a package the module does not open), and a method that
@@ -284,7 +334,7 @@ public final class Redact {
             }
         }
 
-        private Object protectNonNull(Object value, Level floor, int depth) {
+        private @Nullable Object protectNonNull(Object value, Level floor, int depth) {
             if (value instanceof Secret<?>) {
                 return REDACTED;
             }
@@ -295,6 +345,10 @@ public final class Redact {
             }
             if (isScalar(value)) {
                 return floor == Level.MASK ? maskValue(value) : value;
+            }
+            if (isTextValue(value)) {
+                String text = value.toString();
+                return floor == Level.MASK ? mask(text) : text;
             }
             if (value instanceof Throwable error) {
                 String text = errorText(error);
@@ -329,6 +383,9 @@ public final class Redact {
                 if (cls.isRecord()) {
                     return protectRecord(value, cls, floor, depth);
                 }
+                if (isPlatformClass(cls)) {
+                    return protectPlatform(value, floor, depth);
+                }
                 if (mayCarryProtection(cls)) {
                     return protectFields(value, cls, floor, depth);
                 }
@@ -351,7 +408,7 @@ public final class Redact {
             List<KeyedValue> entries = new ArrayList<>(map.size());
             for (Map.Entry<?, ?> e : map.entrySet()) {
                 Object key = e.getKey();
-                boolean redacted = key != null && mayCarryProtection(key.getClass());
+                boolean redacted = key != null && !isScalar(key) && !isClean(key);
                 String text = redacted ? REDACTED : String.valueOf(key);
                 entries.add(new KeyedValue(text, redacted, e.getValue()));
             }
@@ -373,6 +430,28 @@ public final class Redact {
                 out.put(Integer.toString(i), entry);
             }
             return out;
+        }
+
+        /**
+         * Renders a JDK object that is not a scalar, a text value or a container: a holder renders
+         * as what it holds, and any other JDK object fails closed.
+         */
+        private @Nullable Object protectPlatform(Object value, Level floor, int depth) {
+            if (value instanceof Map.Entry<?, ?> e) {
+                Map<@Nullable Object, @Nullable Object> one = new LinkedHashMap<>(2);
+                one.put(e.getKey(), e.getValue());
+                return protectMap(one, floor, depth);
+            }
+            List<@Nullable Object> elements = atomicElements(value);
+            if (elements != null) {
+                List<@Nullable Object> out = new ArrayList<>(elements.size());
+                for (Object el : elements) {
+                    out.add(protect(el, floor, depth + 1));
+                }
+                return out;
+            }
+            Object held = heldValue(value);
+            return held == NOT_A_HOLDER ? REDACTED : protect(held, floor, depth + 1);
         }
 
         private Map<String, Object> protectRecord(Object value, Class<?> cls, Level floor, int depth) {
@@ -420,7 +499,7 @@ public final class Redact {
 
     private record KeyedValue(String text, boolean redacted, Object value) {}
 
-    /** How many values {@link #errorIsClean} visits for one error before it fails closed, as in Go. */
+    /** How many values {@link #isClean} visits for one value before it fails closed, as in Go. */
     private static final int MAX_ERROR_NODES = 256;
 
     /**
@@ -429,21 +508,30 @@ public final class Redact {
      * into its text. This is Go's rule for an error value.
      */
     private static String errorText(Throwable error) {
+        return isClean(error) ? error.toString() : REDACTED;
+    }
+
+    /**
+     * Reports whether nothing reachable from {@code value} could carry protection, so its {@code
+     * toString()} is safe to print.
+     */
+    private static boolean isClean(Object value) {
         int[] budget = {MAX_ERROR_NODES};
-        return errorIsClean(error, budget, 0) ? error.toString() : REDACTED;
+        return isClean(value, budget, 0);
     }
 
     /**
      * Reports whether nothing reachable from {@code value} could carry protection. An error is
      * visited through its own fields (above the platform classes), its cause and its suppressed
      * errors, so a cause that is not exposed through {@link Throwable#getCause()} is still
-     * checked; maps, iterables and arrays are visited element by element; any other value is
-     * clean when {@link #mayCarryProtection} says its class is. Running out of budget or depth, a
-     * field that cannot be read, and a method that throws all fail closed.
+     * checked. Maps, iterables, arrays and JDK holders are visited element by element. Scalars and
+     * JDK text values are clean, and any other JDK object is not. Any other value is clean when
+     * {@link #mayCarryProtection} says its class is. Running out of budget or depth, a field that
+     * cannot be read, and a method that throws all fail closed.
      */
     // Identity on purpose: a throwable that is its own cause would recurse.
     @SuppressWarnings("ReferenceEquality")
-    private static boolean errorIsClean(@Nullable Object value, int[] budget, int depth) {
+    private static boolean isClean(@Nullable Object value, int[] budget, int depth) {
         if (--budget[0] < 0 || depth > MAX_DEPTH) {
             return false;
         }
@@ -452,6 +540,9 @@ public final class Redact {
         }
         if (value instanceof Secret<?> || value instanceof Masked<?>) {
             return false;
+        }
+        if (isScalar(value) || isTextValue(value)) {
+            return true;
         }
         if (value instanceof Throwable error) {
             for (Field f : instanceFields(error.getClass())) {
@@ -465,16 +556,16 @@ public final class Redact {
                 } catch (IllegalAccessException | RuntimeException e) {
                     return false;
                 }
-                if (!errorIsClean(fieldValue, budget, depth + 1)) {
+                if (!isClean(fieldValue, budget, depth + 1)) {
                     return false;
                 }
             }
             Throwable cause = error.getCause();
-            if (cause != error && !errorIsClean(cause, budget, depth + 1)) {
+            if (cause != error && !isClean(cause, budget, depth + 1)) {
                 return false;
             }
             for (Throwable s : error.getSuppressed()) {
-                if (!errorIsClean(s, budget, depth + 1)) {
+                if (!isClean(s, budget, depth + 1)) {
                     return false;
                 }
             }
@@ -482,7 +573,7 @@ public final class Redact {
         }
         if (value instanceof Map<?, ?> map) {
             for (Map.Entry<?, ?> e : map.entrySet()) {
-                if (!errorIsClean(e.getKey(), budget, depth + 1) || !errorIsClean(e.getValue(), budget, depth + 1)) {
+                if (!isClean(e.getKey(), budget, depth + 1) || !isClean(e.getValue(), budget, depth + 1)) {
                     return false;
                 }
             }
@@ -490,7 +581,7 @@ public final class Redact {
         }
         if (value instanceof Iterable<?> iter) {
             for (Object el : iter) {
-                if (!errorIsClean(el, budget, depth + 1)) {
+                if (!isClean(el, budget, depth + 1)) {
                     return false;
                 }
             }
@@ -499,13 +590,125 @@ public final class Redact {
         Class<?> cls = value.getClass();
         if (cls.isArray() && !cls.getComponentType().isPrimitive()) {
             for (int i = 0, n = Array.getLength(value); i < n; i++) {
-                if (!errorIsClean(Array.get(value, i), budget, depth + 1)) {
+                if (!isClean(Array.get(value, i), budget, depth + 1)) {
                     return false;
                 }
             }
             return true;
         }
+        if (cls.isArray()) {
+            return true; // a primitive array
+        }
+        if (isPlatformClass(cls)) {
+            if (value instanceof Map.Entry<?, ?> e) {
+                return isClean(e.getKey(), budget, depth + 1) && isClean(e.getValue(), budget, depth + 1);
+            }
+            List<@Nullable Object> elements = atomicElements(value);
+            if (elements != null) {
+                for (Object el : elements) {
+                    if (!isClean(el, budget, depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            Object held = heldValue(value);
+            return held != NOT_A_HOLDER && isClean(held, budget, depth + 1);
+        }
         return !mayCarryProtection(cls);
+    }
+
+    /**
+     * Reports whether {@code value} is a JDK value whose {@code toString()} prints only its own
+     * text: a character sequence other than a string, a {@code java.time} value, or one of the
+     * identifiers and addresses {@link #scrub(Object)} lists.
+     */
+    private static boolean isTextValue(Object value) {
+        return isPlatformClass(value.getClass())
+                && (value instanceof CharSequence
+                        || value instanceof TemporalAccessor
+                        || value instanceof TemporalAmount
+                        || value instanceof ZoneId
+                        || value instanceof UUID
+                        || value instanceof URI
+                        || value instanceof URL
+                        || value instanceof Path
+                        || value instanceof java.io.File
+                        || value instanceof InetAddress
+                        || value instanceof InetSocketAddress
+                        || value instanceof Locale
+                        || value instanceof Currency
+                        || value instanceof Charset
+                        || value instanceof TimeZone
+                        || value instanceof Date);
+    }
+
+    /** Marks a value that {@link #heldValue} does not know as a holder. */
+    private static final Object NOT_A_HOLDER = new Object();
+
+    /**
+     * Returns what a JDK holder holds: the value of an {@link Optional} or its primitive forms
+     * ({@code null} when empty), a {@link Reference}, an {@link AtomicReference} or an {@link
+     * AtomicBoolean}, and the value or error of a completed {@link Future} ({@code null} while it
+     * has neither). Returns {@link #NOT_A_HOLDER} for any other value. Call it only for a JDK class,
+     * whose methods are known not to block or print.
+     */
+    private static @Nullable Object heldValue(Object value) {
+        if (value instanceof Optional<?> o) {
+            return o.orElse(null);
+        }
+        if (value instanceof OptionalInt o) {
+            return o.isPresent() ? o.getAsInt() : null;
+        }
+        if (value instanceof OptionalLong o) {
+            return o.isPresent() ? o.getAsLong() : null;
+        }
+        if (value instanceof OptionalDouble o) {
+            return o.isPresent() ? o.getAsDouble() : null;
+        }
+        if (value instanceof Reference<?> r) {
+            return r.get();
+        }
+        if (value instanceof AtomicReference<?> r) {
+            return r.get();
+        }
+        if (value instanceof AtomicBoolean b) {
+            return b.get();
+        }
+        if (value instanceof Future<?> f) {
+            return switch (f.state()) {
+                case SUCCESS -> f.resultNow();
+                case FAILED -> f.exceptionNow();
+                case RUNNING, CANCELLED -> null;
+            };
+        }
+        return NOT_A_HOLDER;
+    }
+
+    /** Returns the elements of a JDK atomic array, or {@code null} for any other value. */
+    private static @Nullable List<@Nullable Object> atomicElements(Object value) {
+        if (value instanceof AtomicReferenceArray<?> a) {
+            List<@Nullable Object> out = new ArrayList<>(a.length());
+            for (int i = 0; i < a.length(); i++) {
+                out.add(a.get(i));
+            }
+            return out;
+        }
+        if (value instanceof AtomicIntegerArray a) {
+            List<@Nullable Object> out = new ArrayList<>(a.length());
+            for (int i = 0; i < a.length(); i++) {
+                out.add(a.get(i));
+            }
+            return out;
+        }
+        if (value instanceof AtomicLongArray a) {
+            List<@Nullable Object> out = new ArrayList<>(a.length());
+            for (int i = 0; i < a.length(); i++) {
+                out.add(a.get(i));
+            }
+            return out;
+        }
+        return null;
     }
 
     private static boolean isScalar(Object value) {
@@ -581,17 +784,39 @@ public final class Redact {
      * protect: an {@link O11yRedact} annotation on any field or component reachable through its
      * declared field types (generic arguments and array components included), or a {@link Secret}
      * or {@link Masked}. As in Go, a component whose content is unknown until run time fails
-     * closed: a field typed {@code Object}, an interface, an abstract class or a type variable, and
-     * a platform container whose element type is one of those, such as {@code Map<String,
-     * Object>} or a raw {@code List}. A platform container is judged by its type arguments, and
-     * other platform types count as clean. Scans deeper than {@link #MAX_DEPTH} fail closed.
+     * closed: a field typed {@code Object}, an interface, an abstract class, a type variable, a
+     * class that is not final (a subclass can add protection), a {@link Throwable} type, and a
+     * platform container whose element type is one of those or that is used raw, such as {@code
+     * Map<String, Object>} or a raw {@code List}. A platform container is judged by its type
+     * arguments, and other platform types count as clean. {@code cls} itself is a runtime class, so
+     * it is judged by its own fields. Scans deeper than {@link #MAX_DEPTH} fail closed.
      */
     static boolean mayCarryProtection(Class<?> cls) {
         return MAY_CARRY.get(cls);
     }
 
+    /**
+     * Reports whether a field declared as {@code c} can hold a value whose class adds protection
+     * that {@code c}'s own fields do not show: a user class that is not final (records and enums
+     * are), any {@link Throwable} type that is not final, and a platform generic class used raw.
+     */
+    private static boolean isOpenFieldType(Class<?> c) {
+        if (c.isPrimitive() || c.isArray() || c.isEnum() || c.isRecord()) {
+            return false;
+        }
+        boolean subclassable = !Modifier.isFinal(c.getModifiers());
+        if (isPlatformClass(c)) {
+            return (subclassable && Throwable.class.isAssignableFrom(c)) || c.getTypeParameters().length > 0;
+        }
+        return subclassable;
+    }
+
     private static boolean scanType(Type type, Set<Type> seen, int depth) {
         if (depth > MAX_DEPTH) {
+            return true;
+        }
+        if (depth > 0 && type instanceof Class<?> c && isOpenFieldType(c)) {
+            // Checked before the seen set, so a class that holds its own type is still open.
             return true;
         }
         if (!seen.add(type)) {

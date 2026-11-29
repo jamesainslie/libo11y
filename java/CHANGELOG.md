@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - JSpecify nullness annotations. Each jar depends on `org.jspecify:jspecify` 1.0.1, every package is `@NullMarked`, and each parameter, return value and field that can be null is `@Nullable`.
 - Javadoc on every public and protected type and member outside the `internal` package, with every package described.
 - An `Automatic-Module-Name` in every jar's manifest: `ing.o11y.libo11y.spec`, `ing.o11y.libo11y`, `ing.o11y.libo11y.test`, `ing.o11y.libo11y.micrometer`, `ing.o11y.libo11y.spring` and `ing.o11y.libo11y.cli`. No package is split across jars.
+- `Detached.startLinked(Tracer, String, Carrier)`, which starts the linked span with the given tracer under the current context.
+- `O11yDataSource.wrapConnection(Connection)` is public. It instruments a connection the application borrowed from the delegate some other way, such as through the rest of a proxy chain.
 
 ### Changed
 
@@ -34,6 +36,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `O11yFailureAnalyzer` gives `EXPORTER` its own advice, which covers exporter names, endpoints and TLS files.
 - The `libo11y.console-enabled` description in the configuration metadata says that the lines go to standard error.
 - The build runs Error Prone, NullAway on main code, the full `javac` lint set, the Maven Enforcer rules and a Spotless format check, and `java/mvnw` runs Maven 3.10.2. Build one module with `mvn -pl <module> -am`.
+- Breaking: `libo11y.pii-mode=keep`, set through any property source such as `application.yaml` or `LIBO11Y_PIIMODE`, now fails startup with `INVALID_OPTION`. The specification requires the opt-in to cleartext PII to be made in code. Call `piiMode(PiiMode.KEEP)` in an `O11yOptionsCustomizer` bean instead. `drop` and `hash` bind as before.
+- The console `level` field and the OTLP severity text name a level as Go's `slog.Level.String()` does. TRACE is now `DEBUG-4`, INFO2 is `INFO+1` and FATAL is `ERROR+4`, where 0.1.0 wrote the OpenTelemetry names `TRACE`, `INFO2` and `FATAL`. `o11y.config.level` uses the same names, so FATAL is now `ERROR+4` where 0.1.0 wrote `ERROR`.
+- `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS` and `OTEL_EXPORTER_OTLP_LOGS_HEADERS` replace `OTEL_EXPORTER_OTLP_HEADERS` for their signal, as every other per-signal variable does. In 0.1.0 they were merged over it, so a separate collector received the general credentials. A blank per-signal list leaves the general one in place.
+- An invalid `OTEL_EXPORTER_OTLP_<SIGNAL>_TIMEOUT` or `OTEL_EXPORTER_OTLP_<SIGNAL>_COMPRESSION` counts as unset, so the general variable applies.
+- `db.query.text` is omitted for a statement whose literal or comment boundaries depend on server settings or version: an odd run of backslashes before a quote in a plain PostgreSQL string or a MySQL string, or a MySQL `/*! */` or MariaDB `/*M! */` versioned comment. The span name, `db.operation.name` and `db.collection.name` are still recorded. One such statement removes `db.query.text` from its whole batch. `SqlSanitizer.sanitize(String, String)` returns `null` for such text.
+- A failed HTTP request, from `O11yServletFilter`, `O11yRestClientInterceptor` or `O11yHttpClient`, sets the span status to `ERROR` with no description and records no exception event, so the exception message never leaves the process on the span. `error.type` is still the exception's class name.
+- `Redact.scrub` keeps the key text of a plain map in map order. In 0.1.0 a map with one protected key, or two keys with the same text, was renumbered under `0`, `1` and so on, which hid a classified key from the sensitivity policy. A protected key now renders as `REDACTED`, and the values of keys with the same text are listed under that key. A map under a mask keeps the positional form.
+- A `byte[]` log value renders as a base64 string on the console and as a bytes value on OTLP, including inside maps and lists. In 0.1.0 it rendered as its `toString()`, such as `[B@1b6d3586`. Its PII token is unchanged. `Short` and `Byte` values export to OTLP as integers instead of strings.
+- `Redact.scrub` walks the JDK holders `Optional` and its primitive forms, `Reference`, `AtomicReference`, `AtomicBoolean`, the atomic arrays, `Map.Entry` and a completed `Future`, and renders what they hold. It renders known JDK text values, such as `UUID`, `URI`, `Path` and the `java.time` values, as their text, and any other JDK object as `REDACTED`. In 0.1.0 these printed their `toString()`, and a `Path` rendered as nested lists.
+- `Redact.scrub` renders a class with a field whose declared type is a class that is not final, or a `Throwable` type, as a map of its fields instead of its `toString()`, because a subclass can add a protected field. A map key, or a value an exception holds, that could carry protection renders `REDACTED` by the same rule.
+- `Redact.scrub` judges an `Object`, interface, abstract class or type variable field as able to carry protection, as Go judges an interface field, so a class that holds a `Secret` in such a field, or in a `Map<String, Object>` or `List<Object>`, is walked instead of printed. A parameterized JDK container is judged by its type arguments, so `Map<String, String>` stays clean.
+- `Redact.Masked` is a floor rather than a replacement. A wrapped `Secret` still renders `REDACTED`, and a wrapped record keeps its redact and omit fields. `Masked.toString()` returns the text of that protected form.
+- With the starter's `libo11y.console-enabled=true`, the starter installs its appender through `O11yLogbackAppender.install`, which detaches the root logger's console appenders and restores them when the last installation closes. In 0.1.0 Boot's console appender stayed attached, so every SLF4J line printed twice.
+- The explicit identity options, `serviceName`, `serviceVersion`, `serviceNamespace`, `environment` and `extraEnvironments`, are trimmed before they are validated and exported, as Go trims them.
+- `O11yOptions` copies the map given to `env(Map)`, so a later change to that map has no effect.
+- Invalid histogram buckets, a boundary that is not finite or a list that is not strictly ascending, fail setup with `INVALID_OPTION` naming the instrument.
+- `o11y.telemetry.dropped` events and the shutdown failure report go to the console and the extra sinks only, never to the OTLP log leg.
+- `assertConforms()` reports a problem when the trace or log flush before its checks fails or times out.
 
 ### Fixed
 
@@ -43,6 +63,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A log record from another bridge can no longer reuse libo11y's classified mark to skip the sensitivity policy. The mark belongs to each policy processor, and the processor clears it before a delegate sees the context.
 - A failure to unregister the JVM runtime metrics now appears in the metrics entry of the shutdown report instead of being ignored.
 - An `AppRegistryValidator.AppRegistryValidationException` can be serialized, because `AppRegistryViolation` is now `Serializable`.
+- A malformed `base64:` or `hex:` value of `libo11y.pii-hash-key` fails startup with `O11yException(PII_HASH_KEY)` instead of a raw `IllegalArgumentException`. The message quotes no part of the key.
+- On a `DataSource` that is already an AOP proxy, the starter's JDBC instrumentation runs the other advisors and instruments the connection they return. In 0.1.0 it called the target directly and skipped them.
+- A standalone observation event, from `libo11y.emit-observation-events`, carries the observation's trace and span IDs. Before, it was emitted under whatever context was current after Micrometer closed the observation's scope.
+- Cancelling the future that `O11yHttpClient.sendAsync` returns ends the span once with `ERROR` and `error.type` `java.util.concurrent.CancellationException`, and records the duration. Before, the span was never ended.
+- Shutdown releases the global and publishes its report before it writes the `o11y.telemetry.dropped` events. Those writes, and the failure report of `close()` and the `Signals` hook, wait until the shutdown deadline at most, so a blocked extra sink or console cannot hold shutdown. `forceFlush` starts each signal on its own thread, so a blocked span processor cannot stop the other signals flushing.
+- Two injected span processors no longer count one span violation twice. They sit behind one policy processor, so an ended span is classified once.
+- `forceFlush` and shutdown wait for spans and log records that were still queued. The SDK's batch processors could hand a flush the finished result of an earlier one.
+- A null member of a logged map or list no longer aborts the log call. The console writes `null`, and on OTLP a list keeps an empty element and a map leaves the member out.
+- Attributes a downstream log processor sets are classified on every record, structured logger records included. Before, a record with nothing classified reached the processors raw.
+- `Redact.scrub` judges a value by its runtime class, so a subclass that adds an `@O11yRedact` field, a `Secret` or a `Masked` is protected wherever it is held, and a protected value inside a JDK holder such as `Optional` or `AtomicReference` no longer prints through the holder's `toString()`.
+- With `opentelemetry-api-incubator` on the classpath, the instrument builders from libo11y's meters implement the incubator's `Extended*Builder` interfaces and pass attribute advice to the SDK. In 0.1.0 the advice was lost, so HTTP duration histograms from OpenTelemetry instrumentation kept `url.path` and every other attribute. The policy still classifies the advised attributes. The incubator is an optional dependency.
+- Synchronous instruments from libo11y's meters report the SDK's `isEnabled()`, so an instrument on a meter that the SDK's meter configuration disables reports `false`.
+- In `libo11y-test`, the leak checks of `assertConforms()` walk nested log attribute maps and arrays under their dotted keys, and `OtlpHttpReceiver.assertNoAttributeKey` finds a key whatever its value holds, including a key-value list, an empty array or no value.
+
+### Deprecated
+
+- `Detached.startLinked(Telemetry, Tracer, String, Carrier)`. Its `telemetry` argument was never read. Use `Detached.startLinked(Tracer, String, Carrier)`.
 
 ## [0.1.0] - 2026-11-28
 
@@ -73,5 +110,5 @@ The first release. It implements spec 1.3.0.
 - `OtlpHttpReceiver`, which decodes OTLP/HTTP protobuf, plain or gzip, into the `opentelemetry-proto` types, with `spans`, `logRecords`, `metrics` and `metricPoints` and the `assertNoAttributeKey`, `assertNoAttributeValue` and `assertLogsCorrelated` assertions. There is no OTLP/gRPC receiver.
 - `libo11y-cli`: `libo11y registry check`, with the same output and exit statuses as the Go binary. The jar runs with `java -jar` when its dependency jars sit beside it.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/java/v0.1.0...HEAD
-[0.1.0]: https://github.com/libo11y/libo11y/releases/tag/java/v0.1.0
+[Unreleased]: https://github.com/jamesainslie/libo11y/compare/java/v0.1.0...HEAD
+[0.1.0]: https://github.com/jamesainslie/libo11y/releases/tag/java/v0.1.0
