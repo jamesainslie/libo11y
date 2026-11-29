@@ -341,9 +341,50 @@ func (p attrPolicy) metricLabel(k string) bool {
 // kept regardless of pii mode, because scope attributes are exported on
 // cumulative metrics.
 func (p attrPolicy) metricScopeAttr(k string) bool {
-	if isBareTemplate(k) || k == "service.instance.id" || k == keyServiceName || k == keyOverflow || k == keyMetricConflict {
+	if len(k) > maxAppLabelLen || isBareTemplate(k) || k == "service.instance.id" || k == keyServiceName || k == keyOverflow || k == keyMetricConflict {
 		return false
 	}
 	sens, card := specClasses(k)
 	return sens != rumspec.PII && sens != rumspec.Secret && card != rumspec.Unbounded
+}
+
+// applyScope filters metric scope attributes in place using metricScopeAttr
+// and keep, deduplicating repeated keys (first wins), and caps surviving
+// attributes to min(p.maxAttrs, maxKeep) in canonical ascending key order so
+// scope identity never depends on wire attribute order.
+func (p attrPolicy) applyScope(m pcommon.Map, maxKeep int) int {
+	removed := 0
+	seen := make(map[string]bool, m.Len())
+	m.RemoveIf(func(k string, v pcommon.Value) bool {
+		if seen[k] || !p.metricScopeAttr(k) || !p.keep(k, v) {
+			removed++
+			return true
+		}
+		if _, ok := pcommonAttr(k, v); !ok {
+			removed++
+			return true
+		}
+		seen[k] = true
+		return false
+	})
+	limit := max(0, min(p.maxAttrs, maxKeep))
+	if m.Len() > limit {
+		keys := make([]string, 0, m.Len())
+		for k := range m.All() {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		keep := make(map[string]bool, limit)
+		for _, k := range keys[:limit] {
+			keep[k] = true
+		}
+		m.RemoveIf(func(k string, _ pcommon.Value) bool {
+			if keep[k] {
+				return false
+			}
+			removed++
+			return true
+		})
+	}
+	return removed
 }

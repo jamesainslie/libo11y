@@ -8,6 +8,8 @@ import ing.o11y.libo11y.O11yPolicy;
 import ing.o11y.libo11y.PiiMode;
 import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
+import ing.o11y.libo11y.internal.EndpointSanitizer;
+import ing.o11y.libo11y.internal.SeverityNames;
 import ing.o11y.libo11y.micrometer.ExemplarPreservingMeterObservationHandler;
 import ing.o11y.libo11y.micrometer.O11yMeterRegistry;
 import ing.o11y.libo11y.micrometer.O11yObservationHandler;
@@ -17,12 +19,14 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.config.MeterFilter;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.baggage.propagation.W3CBaggagePropagator;
+import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
 import io.opentelemetry.context.propagation.ContextPropagators;
 import io.opentelemetry.context.propagation.TextMapPropagator;
 import io.opentelemetry.exporter.otlp.http.metrics.OtlpHttpMetricExporter;
 import io.opentelemetry.exporter.otlp.http.metrics.OtlpHttpMetricExporterBuilder;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.common.CompletableResultCode;
 import io.opentelemetry.sdk.logs.LogLimits;
 import io.opentelemetry.sdk.logs.LogRecordProcessor;
 import io.opentelemetry.sdk.logs.SdkLoggerProvider;
@@ -30,7 +34,6 @@ import io.opentelemetry.sdk.logs.SdkLoggerProviderBuilder;
 import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
 import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessorBuilder;
 import io.opentelemetry.sdk.logs.export.LogRecordExporter;
-import io.opentelemetry.sdk.metrics.Aggregation;
 import io.opentelemetry.sdk.metrics.ExemplarFilter;
 import io.opentelemetry.sdk.metrics.InstrumentSelector;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
@@ -57,13 +60,18 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
@@ -272,16 +280,28 @@ public class O11yAutoConfiguration {
     }
 
     @Bean
-    ExportObservers libo11yExportObservers() {
+    ExportObservers libo11yExportObservers(Environment env) {
+        Binder binder = Binder.get(env);
+        Duration traceTimeout = bindPositiveDuration(
+                binder, "management.opentelemetry.tracing.export.otlp.timeout", Duration.ofSeconds(10));
+        Duration metricTimeout =
+                bindPositiveDuration(binder, "management.otlp.metrics.export.read-timeout", Duration.ofSeconds(10));
+        Duration logTimeout =
+                bindPositiveDuration(binder, "management.opentelemetry.logging.export.timeout", Duration.ofSeconds(30));
         return new ExportObservers(
-                ExportObserver.create(Spec.Signal.TRACES),
-                ExportObserver.create(Spec.Signal.METRICS),
-                ExportObserver.create(Spec.Signal.LOGS));
+                ExportObserver.create(Spec.Signal.TRACES, traceTimeout),
+                ExportObserver.create(Spec.Signal.METRICS, metricTimeout),
+                ExportObserver.create(Spec.Signal.LOGS, logTimeout));
     }
 
     @Bean
     PolicyFronts libo11yPolicyFronts() {
         return new PolicyFronts();
+    }
+
+    @Bean(destroyMethod = "shutdownIfUnowned")
+    SdkShutdownCoordinator libo11ySdkShutdownCoordinator(O11yProperties props) {
+        return new SdkShutdownCoordinator(props.getShutdownTimeout());
     }
 
     /**
@@ -291,7 +311,10 @@ public class O11yAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(SpanExporters.class)
     SpanExporters libo11ySpanExporters(
-            ObjectProvider<SpanExporter> exporters, O11yOptions options, ExportObservers observers) {
+            ObjectProvider<SpanExporter> exporters, O11yOptions options, ExportObservers observers, Environment env) {
+        if (!isOpenTelemetryEnabled(env)) {
+            return SpanExporters.of(List.of());
+        }
         List<SpanExporter> wrapped = new ArrayList<>();
         exporters.orderedStream().map(observers.traces()::observe).forEach(wrapped::add);
         SpanExporter extra = options.spanExporter();
@@ -309,7 +332,14 @@ public class O11yAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(SpanProcessors.class)
     SpanProcessors libo11ySpanProcessors(
-            ObjectProvider<SpanProcessor> processors, O11yOptions options, O11yPolicy policy, PolicyFronts fronts) {
+            ObjectProvider<SpanProcessor> processors,
+            O11yOptions options,
+            O11yPolicy policy,
+            PolicyFronts fronts,
+            Environment env) {
+        if (!isOpenTelemetryEnabled(env)) {
+            return SpanProcessors.of(List.of());
+        }
         List<SpanProcessor> downstream = new ArrayList<>();
         processors.orderedStream().forEach(downstream::add);
         downstream.addAll(options.spanProcessors());
@@ -331,6 +361,7 @@ public class O11yAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(BatchLogRecordProcessor.class)
+    @ConditionalOnProperty(name = "management.opentelemetry.enabled", havingValue = "true", matchIfMissing = true)
     BatchLogRecordProcessor openTelemetryBatchLogRecordProcessor(
             ObjectProvider<LogRecordExporter> exporters,
             O11yOptions options,
@@ -376,6 +407,7 @@ public class O11yAutoConfiguration {
      * @param options the resolved options
      * @param policy the compiled policy
      * @param fronts records the installed log processor front for attach verification
+     * @param env the Spring environment
      * @return the logger provider
      */
     @Bean
@@ -387,17 +419,20 @@ public class O11yAutoConfiguration {
             ObjectProvider<LogLimits> logLimitsProvider,
             O11yOptions options,
             O11yPolicy policy,
-            PolicyFronts fronts) {
+            PolicyFronts fronts,
+            Environment env) {
         LogLimits limits = logLimitsProvider.getIfAvailable(LogLimits::getDefault);
+        SdkLoggerProviderBuilder builder =
+                SdkLoggerProvider.builder().setResource(resource).setLogLimits(() -> limits);
+        if (!isOpenTelemetryEnabled(env)) {
+            return builder.build();
+        }
         List<LogRecordProcessor> downstream = new ArrayList<>();
         processors.orderedStream().forEach(downstream::add);
         downstream.addAll(options.logRecordProcessors());
         LogRecordProcessor front = policy.wrapLogRecordProcessors(downstream, limits);
         fronts.logFront = front;
-        SdkLoggerProviderBuilder builder = SdkLoggerProvider.builder()
-                .setResource(resource)
-                .setLogLimits(() -> limits)
-                .addLogRecordProcessor(front);
+        builder.addLogRecordProcessor(front);
         customizers.orderedStream().forEach(c -> c.customize(builder));
         return builder.build();
     }
@@ -405,8 +440,8 @@ public class O11yAutoConfiguration {
     /**
      * Builds the shared {@link SdkMeterProvider} using Boot's resource, exemplar setting
      * ({@code management.tracing.exemplars.include}), libo11y's histogram buckets and views,
-     * registered {@link MetricReader} beans, and—under the default {@code libo11y} metrics route—an
-     * OTLP/HTTP periodic reader configured from {@code management.otlp.metrics.export.*} and
+     * registered {@link MetricReader} beans, and (under the default {@code libo11y} metrics route)
+     * an OTLP/HTTP periodic reader configured from {@code management.otlp.metrics.export.*} and
      * {@code management.opentelemetry.otlp.*}.
      *
      * @param resource the composed resource
@@ -431,6 +466,21 @@ public class O11yAutoConfiguration {
         SdkMeterProviderBuilder builder = SdkMeterProvider.builder().setResource(resource);
         builder.setExemplarFilter(resolveExemplarFilter(env));
 
+        for (Map.Entry<String, List<Double>> entry : options.histogramBuckets().entrySet()) {
+            builder.registerView(
+                    InstrumentSelector.builder().setName(entry.getKey()).build(),
+                    View.builder()
+                            .setAggregation(O11yPolicy.explicitBucketAggregation(entry.getKey(), entry.getValue()))
+                            .build());
+        }
+        for (O11yOptions.ViewRegistration view : options.views()) {
+            builder.registerView(view.selector(), view.view());
+        }
+
+        if (!isOpenTelemetryEnabled(env)) {
+            return builder.build();
+        }
+
         readers.orderedStream().forEach(builder::registerMetricReader);
         if (options.metricReader() != null) {
             builder.registerMetricReader(options.metricReader());
@@ -442,16 +492,6 @@ public class O11yAutoConfiguration {
             builder.registerMetricReader(buildOtlpMetricReader(env, sslBundlesProvider.getIfAvailable(), observers));
         }
 
-        for (Map.Entry<String, List<Double>> entry : options.histogramBuckets().entrySet()) {
-            builder.registerView(
-                    InstrumentSelector.builder().setName(entry.getKey()).build(),
-                    View.builder()
-                            .setAggregation(explicitBucketHistogram(entry.getValue()))
-                            .build());
-        }
-        for (O11yOptions.ViewRegistration view : options.views()) {
-            builder.registerView(view.selector(), view.view());
-        }
         return builder.build();
     }
 
@@ -483,14 +523,41 @@ public class O11yAutoConfiguration {
     }
 
     /**
-     * Replaces Spring's inferred {@code close()} destroy method (which blocks up to 10s per hung
-     * exporter) on OpenTelemetry SDK beans with non-blocking {@code shutdown()}, so context close
-     * stays bounded by {@code libo11y.shutdown-timeout}.
+     * Records created OpenTelemetry SDK providers with {@link SdkShutdownCoordinator} so any
+     * provider built before a failed startup is shut down within {@code libo11y.shutdown-timeout}.
+     *
+     * @param coordinatorProvider lazy provider for the shutdown coordinator
+     * @return the post-processor
+     */
+    @Bean
+    static BeanPostProcessor libo11ySdkShutdownTrackingPostProcessor(
+            ObjectProvider<SdkShutdownCoordinator> coordinatorProvider) {
+        return new BeanPostProcessor() {
+            @Override
+            public Object postProcessAfterInitialization(Object bean, String beanName) throws BeansException {
+                if (bean instanceof SdkTracerProvider
+                        || bean instanceof SdkMeterProvider
+                        || bean instanceof SdkLoggerProvider) {
+                    SdkShutdownCoordinator coordinator = coordinatorProvider.getIfAvailable();
+                    if (coordinator != null) {
+                        coordinator.track(bean);
+                    }
+                }
+                return bean;
+            }
+        };
+    }
+
+    /**
+     * Disables Spring's inferred {@code close()} / {@code shutdown()} destroy method on attached
+     * OpenTelemetry SDK beans so {@link Telemetry#shutdown()} (or {@link SdkShutdownCoordinator}
+     * on failed startup) is the single bounded shutdown owner and context close never blocks on
+     * duplicate direct {@code shutdown()} or {@code close()} calls.
      *
      * @return the bean factory post-processor
      */
     @Bean
-    public static BeanFactoryPostProcessor libo11ySdkShutdownPostProcessor() {
+    static BeanFactoryPostProcessor libo11ySdkShutdownPostProcessor() {
         return (ConfigurableListableBeanFactory beanFactory) -> {
             for (String name : beanFactory.getBeanDefinitionNames()) {
                 Class<?> type = beanFactory.getType(name, false);
@@ -502,7 +569,7 @@ public class O11yAutoConfiguration {
                 if (destroyMethod == null
                         || destroyMethod.isEmpty()
                         || AbstractBeanDefinition.INFER_METHOD.equals(destroyMethod)) {
-                    def.setDestroyMethodName("shutdown");
+                    def.setDestroyMethodName("");
                 }
             }
         };
@@ -548,6 +615,7 @@ public class O11yAutoConfiguration {
             ObjectProvider<ContextPropagators> propagatorsProvider,
             PolicyFronts fronts,
             ExportObservers observers,
+            SdkShutdownCoordinator shutdownCoordinator,
             Environment env,
             BeanFactory beanFactory) {
         OpenTelemetryProperties otelProps =
@@ -576,6 +644,9 @@ public class O11yAutoConfiguration {
                 tracerProvider = tb.build();
             }
         }
+        shutdownCoordinator.track(tracerProvider);
+        shutdownCoordinator.track(meterProvider);
+        shutdownCoordinator.track(loggerProvider);
 
         ContextPropagators propagators = propagatorsProvider.getIfAvailable();
         if (propagators == null) {
@@ -586,6 +657,9 @@ public class O11yAutoConfiguration {
                             W3CTraceContextPropagator.getInstance(), W3CBaggagePropagator.getInstance());
             propagators = policy.wrapPropagators(ContextPropagators.create(composite), options.baggageEgressAllow());
         }
+
+        Map<String, Object> effectiveConfig =
+                buildEffectiveConfig(resource, props, options, propagators, env, disabled);
 
         org.slf4j.Logger slf4j = LoggerFactory.getLogger(O11yAutoConfiguration.class);
         O11y.Attachment.Builder attachment = O11y.Attachment.builder()
@@ -598,11 +672,13 @@ public class O11yAutoConfiguration {
                 .spanFailures(observers.traces())
                 .metricFailures(observers.metrics())
                 .logFailures(observers.logs())
+                .effectiveConfig(effectiveConfig)
                 .installLogbackAppender(props.isInstallLogbackAppender())
                 .logbackLoggerContext(props.isInstallLogbackAppender() ? LogbackContextLookup.find(beanFactory) : null)
                 .onShutdownReport(report -> {
-                    if (!report.isOk()) {
-                        slf4j.warn("libo11y telemetry shutdown incomplete: {}", report);
+                    O11yException ex = report.toException();
+                    if (ex != null) {
+                        slf4j.warn("libo11y telemetry shutdown incomplete: {}", ex.getMessage());
                     }
                 })
                 .disabled(disabled);
@@ -611,7 +687,14 @@ public class O11yAutoConfiguration {
             attachment.spanFront(spanFront).logFront(fronts.logFront);
         }
 
-        return O11y.attach(attachment.build(), options);
+        try {
+            Telemetry telemetry = O11y.attach(attachment.build(), options);
+            shutdownCoordinator.markOwnedByTelemetry();
+            return telemetry;
+        } catch (RuntimeException | Error ex) {
+            shutdownCoordinator.shutdownIfUnowned(options.shutdownTimeout());
+            throw ex;
+        }
     }
 
     /**
@@ -854,9 +937,221 @@ public class O11yAutoConfiguration {
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private static Aggregation explicitBucketHistogram(List<Double> boundaries) {
-        return Aggregation.explicitBucketHistogram(boundaries);
+    /**
+     * Owns bounded cleanup of OpenTelemetry SDK providers created during startup if context
+     * initialization fails before {@link Telemetry} takes ownership.
+     */
+    static final class SdkShutdownCoordinator {
+        private final Duration defaultTimeout;
+        private final List<Object> providers = new ArrayList<>();
+        private final AtomicBoolean finishedOrOwned = new AtomicBoolean();
+
+        SdkShutdownCoordinator(Duration defaultTimeout) {
+            this.defaultTimeout =
+                    defaultTimeout != null && !defaultTimeout.isNegative() ? defaultTimeout : Duration.ofSeconds(5);
+        }
+
+        @SuppressWarnings("ReferenceEquality")
+        void track(Object provider) {
+            synchronized (providers) {
+                for (Object existing : providers) {
+                    if (existing == provider) {
+                        return;
+                    }
+                }
+                providers.add(provider);
+            }
+        }
+
+        void markOwnedByTelemetry() {
+            finishedOrOwned.set(true);
+        }
+
+        void shutdownIfUnowned() {
+            shutdownIfUnowned(defaultTimeout);
+        }
+
+        void shutdownIfUnowned(Duration timeout) {
+            if (!finishedOrOwned.compareAndSet(false, true)) {
+                return;
+            }
+            List<Object> snapshot;
+            synchronized (providers) {
+                snapshot = List.copyOf(providers);
+            }
+            if (snapshot.isEmpty()) {
+                return;
+            }
+            Duration budget = timeout != null && !timeout.isNegative() ? timeout : defaultTimeout;
+            long deadlineNanos = System.nanoTime() + budget.toNanos();
+            CountDownLatch done = new CountDownLatch(snapshot.size());
+            for (Object provider : snapshot) {
+                Thread t = new Thread(
+                        () -> {
+                            try {
+                                CompletableResultCode result = startShutdown(provider);
+                                if (result != null) {
+                                    long remaining = Math.max(1L, deadlineNanos - System.nanoTime());
+                                    result.join(remaining, TimeUnit.NANOSECONDS);
+                                }
+                            } catch (RuntimeException | Error ignored) {
+                                // Best-effort bounded cleanup on failed startup.
+                            } finally {
+                                done.countDown();
+                            }
+                        },
+                        "libo11y-startup-cleanup");
+                t.setDaemon(true);
+                t.start();
+            }
+            long remaining = deadlineNanos - System.nanoTime();
+            if (remaining > 0) {
+                try {
+                    done.await(remaining, TimeUnit.NANOSECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        private static @Nullable CompletableResultCode startShutdown(Object provider) {
+            if (provider instanceof SdkTracerProvider tp) {
+                return tp.shutdown();
+            }
+            if (provider instanceof SdkMeterProvider mp) {
+                return mp.shutdown();
+            }
+            if (provider instanceof SdkLoggerProvider lp) {
+                return lp.shutdown();
+            }
+            return null;
+        }
+    }
+
+    private static boolean isOpenTelemetryEnabled(Environment env) {
+        return env.getProperty("management.opentelemetry.enabled", Boolean.class, Boolean.TRUE);
+    }
+
+    private static Duration bindPositiveDuration(Binder binder, String property, Duration fallback) {
+        Duration bound = binder.bind(property, Duration.class).orElse(null);
+        if (bound == null || bound.isZero() || bound.isNegative()) {
+            return fallback;
+        }
+        return bound;
+    }
+
+    private static Map<String, Object> buildEffectiveConfig(
+            Resource resource,
+            O11yProperties props,
+            O11yOptions options,
+            ContextPropagators propagators,
+            Environment env,
+            boolean disabled) {
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        String serviceName = resource.getAttribute(AttributeKey.stringKey("service.name"));
+        cfg.put("service.name", serviceName != null ? serviceName : "");
+        String serviceVersion = resource.getAttribute(AttributeKey.stringKey("service.version"));
+        if (serviceVersion != null && !serviceVersion.isEmpty()) {
+            cfg.put("service.version", serviceVersion);
+        }
+
+        String prefix = Spec.Attributes.CONFIG.getKey() + ".";
+        boolean tracesExport = !disabled
+                && env.getProperty("management.tracing.export.enabled", Boolean.class, Boolean.TRUE)
+                && env.getProperty("management.tracing.export.otlp.enabled", Boolean.class, Boolean.TRUE)
+                && (hasNonBlank(env.getProperty("management.opentelemetry.tracing.export.otlp.endpoint"))
+                        || hasNonBlank(env.getProperty("management.opentelemetry.otlp.endpoint")));
+        boolean metricsOtlp = !disabled
+                && !props.isHermetic()
+                && (props.getMetricsRoute() == O11yProperties.MetricsRoute.LIBO11Y
+                        ? env.getProperty(
+                                O11yMetricsRouteInitializer.OTLP_EXPORT_REQUESTED_PROPERTY,
+                                Boolean.class,
+                                Boolean.FALSE)
+                        : env.getProperty("management.otlp.metrics.export.enabled", Boolean.class, Boolean.FALSE));
+        boolean logsExport = !disabled
+                && env.getProperty("management.logging.export.enabled", Boolean.class, Boolean.TRUE)
+                && env.getProperty("management.logging.export.otlp.enabled", Boolean.class, Boolean.TRUE)
+                && (hasNonBlank(env.getProperty("management.opentelemetry.logging.export.otlp.endpoint"))
+                        || hasNonBlank(env.getProperty("management.opentelemetry.otlp.endpoint")));
+
+        cfg.put(
+                prefix + "traces",
+                resolveSignalStatus(
+                        disabled, tracesExport, !options.spanProcessors().isEmpty() || options.spanExporter() != null));
+        cfg.put(prefix + "metrics", resolveSignalStatus(disabled, metricsOtlp, options.metricReader() != null));
+        cfg.put(
+                prefix + "metrics.route",
+                props.getMetricsRoute() == O11yProperties.MetricsRoute.BOOT_OTLP ? "boot-otlp" : "libo11y");
+        cfg.put(
+                prefix + "logs",
+                resolveSignalStatus(
+                        disabled,
+                        logsExport,
+                        !options.logRecordProcessors().isEmpty() || options.logRecordExporter() != null));
+        cfg.put(prefix + "console", options.consoleEnabled() ? "json" : "off");
+        cfg.put(prefix + "level", SeverityNames.slogName(options.logLevel()));
+        cfg.put(prefix + "pii_mode", options.piiMode().name().toLowerCase(Locale.ROOT));
+        cfg.put(prefix + "sampler", resolveSamplerName(env, disabled));
+        cfg.put(prefix + "propagators", resolvePropagatorFields(propagators));
+        cfg.put(prefix + "runtime_metrics", "false");
+
+        if (!props.isHermetic()) {
+            putSanitizedEndpoint(cfg, prefix + "endpoint", env.getProperty("management.opentelemetry.otlp.endpoint"));
+            putSanitizedEndpoint(
+                    cfg,
+                    prefix + "traces_endpoint",
+                    env.getProperty("management.opentelemetry.tracing.export.otlp.endpoint"));
+            putSanitizedEndpoint(
+                    cfg, prefix + "metrics_endpoint", env.getProperty("management.otlp.metrics.export.url"));
+            putSanitizedEndpoint(
+                    cfg,
+                    prefix + "logs_endpoint",
+                    env.getProperty("management.opentelemetry.logging.export.otlp.endpoint"));
+        }
+        return Collections.unmodifiableMap(cfg);
+    }
+
+    private static String resolveSignalStatus(boolean disabled, boolean otlpEnabled, boolean hasInjected) {
+        if (disabled) {
+            return "disabled";
+        }
+        if (otlpEnabled) {
+            return "otlp";
+        }
+        return hasInjected ? "injected" : "none";
+    }
+
+    private static String resolveSamplerName(Environment env, boolean disabled) {
+        if (disabled) {
+            return "always_off";
+        }
+        TracingProperties tracingProps =
+                bind(env, "management.tracing", TracingProperties.class, TracingProperties::new);
+        float probability = tracingProps.getSampling().getProbability();
+        if (probability <= 0.0f) {
+            return "parentbased_always_off";
+        }
+        if (probability >= 1.0f) {
+            return "parentbased_always_on";
+        }
+        return "parentbased_traceidratio(" + probability + ")";
+    }
+
+    private static String resolvePropagatorFields(ContextPropagators propagators) {
+        LinkedHashSet<String> fields =
+                new LinkedHashSet<>(propagators.getTextMapPropagator().fields());
+        return fields.isEmpty() ? "none" : String.join(",", fields);
+    }
+
+    private static void putSanitizedEndpoint(Map<String, Object> cfg, String key, @Nullable String raw) {
+        if (raw != null && !raw.isBlank()) {
+            cfg.put(key, EndpointSanitizer.sanitize(raw));
+        }
+    }
+
+    private static boolean hasNonBlank(@Nullable String value) {
+        return value != null && !value.isBlank();
     }
 
     private static <T> T bind(Environment env, String prefix, Class<T> type, Supplier<T> fallback) {

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
@@ -214,3 +216,151 @@ type noopSpanExporter struct{}
 
 func (noopSpanExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error { return nil }
 func (noopSpanExporter) Shutdown(context.Context) error                             { return nil }
+
+type blockingForceFlushSpanProcessor struct {
+	unblock chan struct{}
+	flushed chan struct{}
+}
+
+func (p *blockingForceFlushSpanProcessor) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (p *blockingForceFlushSpanProcessor) OnEnd(sdktrace.ReadOnlySpan)                     {}
+func (p *blockingForceFlushSpanProcessor) Shutdown(context.Context) error                  { return nil }
+func (p *blockingForceFlushSpanProcessor) ForceFlush(context.Context) error {
+	select {
+	case p.flushed <- struct{}{}:
+	default:
+	}
+	<-p.unblock
+	return nil
+}
+
+type blockingForceFlushLogExporter struct {
+	unblock chan struct{}
+	flushed chan struct{}
+}
+
+func (e *blockingForceFlushLogExporter) Export(context.Context, []sdklog.Record) error { return nil }
+func (e *blockingForceFlushLogExporter) Shutdown(context.Context) error                { return nil }
+func (e *blockingForceFlushLogExporter) ForceFlush(context.Context) error {
+	select {
+	case e.flushed <- struct{}{}:
+	default:
+	}
+	<-e.unblock
+	return nil
+}
+
+type recordingFlushSpanProcessor struct {
+	flushed chan struct{}
+}
+
+func (p *recordingFlushSpanProcessor) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+func (p *recordingFlushSpanProcessor) OnEnd(sdktrace.ReadOnlySpan)                     {}
+func (p *recordingFlushSpanProcessor) Shutdown(context.Context) error                  { return nil }
+func (p *recordingFlushSpanProcessor) ForceFlush(context.Context) error {
+	select {
+	case p.flushed <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func TestForceFlushConcurrentAndBounded(t *testing.T) {
+	t.Parallel()
+
+	t.Run("blocked span processor returns on caller cancellation", func(t *testing.T) {
+		t.Parallel()
+		sp := &blockingForceFlushSpanProcessor{
+			unblock: make(chan struct{}),
+			flushed: make(chan struct{}, 1),
+		}
+
+		sdk, err := New(context.Background(),
+			WithServiceName("flush-cancel"),
+			WithEnvironment(spec.EnvironmentTest),
+			WithoutOTELEnv(),
+			WithTraceExporter(noopSpanExporter{}),
+			WithSpanProcessor(sp),
+			WithMetricReader(sdkmetric.NewManualReader()),
+			WithoutLogExport(),
+			WithoutRuntimeMetrics(),
+			WithoutConsoleLog(),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() {
+			close(sp.unblock)
+			_ = sdk.Shutdown(context.Background())
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- sdk.ForceFlush(ctx) }()
+
+		select {
+		case <-sp.flushed:
+		case <-time.After(time.Second):
+			t.Fatal("span processor ForceFlush was never called")
+		}
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "o11y: flush traces: did not finish:") {
+				t.Fatalf("ForceFlush err = %v, want o11y: flush traces: did not finish wrapping context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ForceFlush hung after caller canceled ctx")
+		}
+	})
+
+	t.Run("blocked log flush does not prevent trace flush from running", func(t *testing.T) {
+		t.Parallel()
+		le := &blockingForceFlushLogExporter{
+			unblock: make(chan struct{}),
+			flushed: make(chan struct{}, 1),
+		}
+		sp := &recordingFlushSpanProcessor{flushed: make(chan struct{}, 1)}
+
+		sdk, err := New(context.Background(),
+			WithServiceName("flush-concurrent"),
+			WithEnvironment(spec.EnvironmentTest),
+			WithoutOTELEnv(),
+			WithTraceExporter(noopSpanExporter{}),
+			WithSpanProcessor(sp),
+			WithMetricReader(sdkmetric.NewManualReader()),
+			WithLogExporter(le),
+			WithoutRuntimeMetrics(),
+			WithoutConsoleLog(),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() {
+			close(le.unblock)
+			_ = sdk.Shutdown(context.Background())
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		err = sdk.ForceFlush(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "o11y: flush logs:") {
+			t.Fatalf("ForceFlush err = %v, want o11y: flush logs wrapping context.DeadlineExceeded", err)
+		}
+		if strings.Contains(err.Error(), "o11y: flush traces:") {
+			t.Fatalf("trace flush should have succeeded concurrently: %v", err)
+		}
+		select {
+		case <-le.flushed:
+		default:
+			t.Fatal("log ForceFlush was never invoked")
+		}
+		select {
+		case <-sp.flushed:
+		default:
+			t.Fatal("trace ForceFlush did not run while log ForceFlush was blocked")
+		}
+	})
+}

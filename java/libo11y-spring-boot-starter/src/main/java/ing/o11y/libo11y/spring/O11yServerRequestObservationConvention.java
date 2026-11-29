@@ -86,7 +86,7 @@ public final class O11yServerRequestObservationConvention
         List<KeyValue> kvs = new ArrayList<>(4);
         String uri = req.getRequestURI();
         if (uri != null) {
-            kvs.add(KeyValue.of("url.path", uri));
+            kvs.add(KeyValue.of("url.path", O11yIgnorePathsPredicate.stripPathParameters(uri)));
         }
         String host = req.getServerName();
         if (host != null && !host.isEmpty()) {
@@ -127,6 +127,9 @@ public final class O11yServerRequestObservationConvention
     }
 
     static @Nullable String resolveErrorType(ServerRequestObservationContext context, int status) {
+        if (status >= 100 && status < 500) {
+            return null;
+        }
         Throwable error = context.getError();
         if (error != null) {
             return unwrapServletException(error).getClass().getName();

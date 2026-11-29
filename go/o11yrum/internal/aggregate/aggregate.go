@@ -33,8 +33,10 @@ import (
 type Kind uint8
 
 const (
-	// Sum is a cumulative sum.
+	// Sum is a cumulative floating-point sum.
 	Sum Kind = iota
+	// IntSum is a cumulative 64-bit integer sum.
+	IntSum
 	// Histogram is a cumulative explicit-bucket histogram.
 	Histogram
 )
@@ -145,6 +147,7 @@ type point struct {
 	start      time.Time
 	last       time.Time
 	sum        float64
+	intSum     int64
 	count      uint64
 	counts     []uint64
 	min, max   float64
@@ -185,6 +188,7 @@ func (p *point) observe(v float64) {
 type Aggregator struct {
 	mu        sync.Mutex
 	now       func() time.Time
+	created   time.Time
 	maxSeries int
 	metrics   map[metricID]*metric
 	order     []metricID // first-seen order, for stable output
@@ -193,7 +197,7 @@ type Aggregator struct {
 // New returns an Aggregator that keeps at most maxSeries attribute sets per
 // metric, plus one overflow series per service, and stamps points with now.
 func New(maxSeries int, now func() time.Time) *Aggregator {
-	return &Aggregator{now: now, maxSeries: maxSeries, metrics: map[metricID]*metric{}}
+	return &Aggregator{now: now, created: now(), maxSeries: maxSeries, metrics: map[metricID]*metric{}}
 }
 
 // Add adds v to the Sum d for attrs.
@@ -209,6 +213,23 @@ func (a *Aggregator) Add(d Desc, attrs attribute.Set, v float64) error {
 			return fmt.Errorf("%w: %s: the running sum would not be finite", ErrValue, d.Name)
 		}
 		p.sum += v
+		return nil
+	})
+}
+
+// AddInt adds v to the IntSum d for attrs without floating-point rounding.
+func (a *Aggregator) AddInt(d Desc, attrs attribute.Set, v int64) error {
+	if d.Kind != IntSum {
+		return fmt.Errorf("%w: AddInt to %s", errKind, d.Name)
+	}
+	if d.Monotonic && v < 0 {
+		return fmt.Errorf("%w: %s: %d", ErrValue, d.Name, v)
+	}
+	return a.update(d, attrs, func(p *point) error {
+		if (v > 0 && p.intSum > math.MaxInt64-v) || (v < 0 && p.intSum < math.MinInt64-v) {
+			return fmt.Errorf("%w: %s: the running sum would overflow", ErrValue, d.Name)
+		}
+		p.intSum += v
 		return nil
 	})
 }
@@ -322,7 +343,11 @@ func (a *Aggregator) update(d Desc, attrs attribute.Set, apply func(*point) erro
 			p = m.points[key]
 		}
 		if p == nil {
-			p = &point{attrs: attrs, start: now}
+			start := a.created
+			if !now.After(start) {
+				start = now.Add(-1)
+			}
+			p = &point{attrs: attrs, start: start}
 			if d.Kind == Histogram {
 				p.counts = make([]uint64, len(d.Bounds)+1)
 			}
@@ -332,7 +357,9 @@ func (a *Aggregator) update(d Desc, attrs attribute.Set, apply func(*point) erro
 	if err := apply(p); err != nil {
 		return err
 	}
-	p.last = now
+	if created || now.After(p.last) {
+		p.last = now
+	}
 	if created {
 		m.points[key] = p
 		if !overflow {
@@ -407,7 +434,7 @@ type snapshot struct {
 // definition instead would let one app's clients block another app's metric.
 // The result shares nothing with the Aggregator.
 func (a *Aggregator) Produce() []metricdata.ScopeMetrics {
-	snaps := a.snapshot()
+	snaps, collectedAt := a.snapshot()
 	var out []metricdata.ScopeMetrics
 	scopes := map[scopeID]int{}
 	for _, s := range snaps {
@@ -435,7 +462,7 @@ func (a *Aggregator) Produce() []metricdata.ScopeMetrics {
 			scopes[sk] = i
 			out = append(out, metricdata.ScopeMetrics{Scope: sc})
 		}
-		out[i].Metrics = append(out[i].Metrics, render(s))
+		out[i].Metrics = append(out[i].Metrics, render(s, collectedAt))
 	}
 	return out
 }
@@ -461,9 +488,10 @@ func withScopeAttr(base attribute.Set, extra attribute.KeyValue) attribute.Set {
 // order. Any later owner whose definition disagrees with the established one
 // gets its own snapshot keyed by owner so Produce isolates it in a stable
 // distinct ScopeMetrics without changing the established metric's scope.
-func (a *Aggregator) snapshot() []snapshot {
+func (a *Aggregator) snapshot() ([]snapshot, time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	collectedAt := a.now()
 	type nameKey struct {
 		scope scopeID
 		name  string
@@ -498,10 +526,21 @@ func (a *Aggregator) snapshot() []snapshot {
 			snaps[i].points = append(snaps[i].points, cp)
 		}
 	}
-	return snaps
+	return snaps, collectedAt
 }
 
-func render(s snapshot) metricdata.Metrics {
+// pointEndTime returns the exported end timestamp for a cumulative point:
+// max(p.last, collectedAt). Because new points set start strictly before
+// their first observation, StartTime < Time holds without advancing Time
+// past the clock.
+func pointEndTime(p *point, collectedAt time.Time) time.Time {
+	if collectedAt.After(p.last) {
+		return collectedAt
+	}
+	return p.last
+}
+
+func render(s snapshot, collectedAt time.Time) metricdata.Metrics {
 	enc := attribute.DefaultEncoder()
 	keys := make([]string, len(s.points))
 	order := make([]int, len(s.points))
@@ -516,9 +555,16 @@ func render(s snapshot) metricdata.Metrics {
 		dps := make([]metricdata.DataPoint[float64], len(order))
 		for i, j := range order {
 			p := &s.points[j]
-			dps[i] = metricdata.DataPoint[float64]{Attributes: p.attrs, StartTime: p.start, Time: p.last, Value: p.sum}
+			dps[i] = metricdata.DataPoint[float64]{Attributes: p.attrs, StartTime: p.start, Time: pointEndTime(p, collectedAt), Value: p.sum}
 		}
 		out.Data = metricdata.Sum[float64]{DataPoints: dps, Temporality: metricdata.CumulativeTemporality, IsMonotonic: s.desc.Monotonic}
+	case IntSum:
+		dps := make([]metricdata.DataPoint[int64], len(order))
+		for i, j := range order {
+			p := &s.points[j]
+			dps[i] = metricdata.DataPoint[int64]{Attributes: p.attrs, StartTime: p.start, Time: pointEndTime(p, collectedAt), Value: p.intSum}
+		}
+		out.Data = metricdata.Sum[int64]{DataPoints: dps, Temporality: metricdata.CumulativeTemporality, IsMonotonic: s.desc.Monotonic}
 	case Histogram:
 		bounds := slices.Clone(s.desc.Bounds)
 		dps := make([]metricdata.HistogramDataPoint[float64], len(order))
@@ -527,7 +573,7 @@ func render(s snapshot) metricdata.Metrics {
 			dp := metricdata.HistogramDataPoint[float64]{
 				Attributes:   p.attrs,
 				StartTime:    p.start,
-				Time:         p.last,
+				Time:         pointEndTime(p, collectedAt),
 				Count:        p.count,
 				Bounds:       bounds,
 				BucketCounts: p.counts,

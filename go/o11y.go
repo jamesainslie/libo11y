@@ -916,15 +916,15 @@ func (s *SDK) emitDroppedSafe(ctx context.Context, signal string, cause error) {
 	s.emitDropped(fanout.WithRecover(ctx), signal, cause)
 }
 
-// shutdownReserve is the most [SDK.Shutdown] keeps back from the signals'
-// deadline: a tenth of the time left, up to this much.
+// shutdownReserve is the most [SDK.Shutdown] and [SDK.ForceFlush] keep back
+// from the signals' deadline: a tenth of the time left, up to this much.
 const shutdownReserve = 100 * time.Millisecond
 
 // withReserve returns a context that ends shortly before ctx does, by a
 // tenth of the time ctx has left and at most shutdownReserve. A signal
-// stopped under it that runs out of time returns while the caller of
-// Shutdown is still waiting, so its own error is the one reported. ctx must
-// carry a deadline. With none left to share, withReserve returns ctx.
+// stopped or flushed under it that runs out of time returns while the caller
+// is still waiting, so its own error is the one reported. ctx must carry a
+// deadline. With none left to share, withReserve returns ctx.
 func withReserve(ctx context.Context) (context.Context, context.CancelFunc) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
@@ -937,30 +937,86 @@ func withReserve(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithDeadline(ctx, deadline.Add(-reserve))
 }
 
-// ForceFlush exports all buffered telemetry without stopping the pipelines.
-// If ctx carries no deadline a 5 second timeout is applied. The returned
-// error covers failed exports as [SDK.Shutdown] describes: every span and
-// log export that fails while the call runs, including a background batch
-// export the call did not start, and two overlapping calls each report the
-// same failure.
+// ForceFlush exports all buffered telemetry across active signals
+// concurrently under one shared deadline without stopping the pipelines.
+// If ctx carries no deadline a 5 second timeout is applied. A signal that
+// does not finish before ctx ends is reported with a per-signal timeout or
+// cancellation error without blocking other signals or holding ForceFlush
+// open past ctx. The returned error covers failed exports as [SDK.Shutdown]
+// describes: every span and log export that fails while the call runs,
+// including a background batch export the call did not start, and two
+// overlapping calls each report the same failure.
 func (s *SDK) ForceFlush(ctx context.Context) error {
 	if !s.live() {
 		return nil
 	}
 	ctx, cancel := ensureDeadline(ctx)
 	defer cancel()
+	stepCtx, cancelSteps := withReserve(ctx)
+	defer cancelSteps()
 
-	var errs []error
+	type step struct {
+		signal   string
+		flush    func(context.Context) error
+		failures *exportFailures
+		window   *failureWindow
+	}
+	steps := make([]step, 0, 3)
 	if s.loggerProvider != nil {
-		if err := s.logFailures.during(ctx, s.loggerProvider.ForceFlush); err != nil {
-			errs = append(errs, fmt.Errorf("o11y: flush logs: %w", err))
+		steps = append(steps, step{
+			signal:   "logs",
+			flush:    s.loggerProvider.ForceFlush,
+			failures: s.logFailures,
+			window:   s.logFailures.open(),
+		})
+	}
+	steps = append(steps,
+		step{
+			signal: "metrics",
+			flush:  s.meterProvider.ForceFlush,
+		},
+		step{
+			signal:   "traces",
+			flush:    s.tracerProvider.ForceFlush,
+			failures: s.spanFailures,
+			window:   s.spanFailures.open(),
+		},
+	)
+
+	type result struct {
+		step int
+		err  error
+	}
+	results := make(chan result, len(steps))
+	for i, st := range steps {
+		go func() { results <- result{step: i, err: st.flush(stepCtx)} }()
+	}
+	causes := make([]error, len(steps))
+	finished := make([]bool, len(steps))
+	record := func(r result) { finished[r.step], causes[r.step] = true, r.err }
+wait:
+	for range steps {
+		select {
+		case r := <-results:
+			record(r)
+		case <-ctx.Done():
+			break wait
 		}
 	}
-	if err := s.meterProvider.ForceFlush(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("o11y: flush metrics: %w", err))
+	for len(results) > 0 {
+		record(<-results)
 	}
-	if err := s.spanFailures.during(ctx, s.tracerProvider.ForceFlush); err != nil {
-		errs = append(errs, fmt.Errorf("o11y: flush traces: %w", err))
+	errs := make([]error, len(steps))
+	for i, st := range steps {
+		if !finished[i] {
+			causes[i] = fmt.Errorf("did not finish: %w", ctx.Err())
+		}
+		if st.failures != nil {
+			causes[i] = st.failures.finish(st.window, causes[i])
+		}
+		if causes[i] != nil {
+			errs[i] = fmt.Errorf("o11y: flush %s: %w", st.signal, causes[i])
+		}
 	}
 	return errors.Join(errs...)
 }

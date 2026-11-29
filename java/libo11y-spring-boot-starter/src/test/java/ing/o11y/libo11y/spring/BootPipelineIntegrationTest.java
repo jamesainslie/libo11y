@@ -8,17 +8,23 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import ing.o11y.libo11y.O11y;
 import ing.o11y.libo11y.O11yException;
+import ing.o11y.libo11y.Redact;
 import ing.o11y.libo11y.StructuredLogger;
 import ing.o11y.libo11y.Telemetry;
 import ing.o11y.libo11y.micrometer.O11yMeterRegistry;
+import ing.o11y.libo11y.test.O11yRecorder;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.binder.jvm.JvmMemoryMetrics;
 import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
+import io.micrometer.observation.transport.ReceiverContext;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 import io.opentelemetry.api.OpenTelemetry;
@@ -29,22 +35,34 @@ import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import io.opentelemetry.context.propagation.ContextPropagators;
 import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.logs.LogRecordProcessor;
+import io.opentelemetry.sdk.logs.ReadWriteLogRecord;
 import io.opentelemetry.sdk.logs.data.LogRecordData;
 import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.metrics.data.MetricData;
 import io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.ReadWriteSpan;
+import io.opentelemetry.sdk.trace.ReadableSpan;
+import io.opentelemetry.sdk.trace.SpanProcessor;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
 import jakarta.annotation.PreDestroy;
+import java.io.ByteArrayOutputStream;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -515,5 +533,513 @@ class BootPipelineIntegrationTest {
         assertTrue(
                 holder.get(0).contains("destroy-time-goodbye"),
                 "destroy-time SLF4J log emitted before Telemetry.shutdown() must be delivered; got=" + holder.get(0));
+    }
+
+    static final class ProtectedShutdownException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        @Redact.O11yRedact
+        final String token;
+
+        ProtectedShutdownException(String token) {
+            super("shutdown auth failed for " + token);
+            this.token = token;
+        }
+    }
+
+    @Test
+    void springShutdownWarningScrubsProtectedFailureMessage() {
+        Logger autoConfigLogger = (Logger) LoggerFactory.getLogger(O11yAutoConfiguration.class);
+        ListAppender<ILoggingEvent> listAppender = new ListAppender<>();
+        listAppender.start();
+        autoConfigLogger.addAppender(listAppender);
+        try {
+            SpanProcessor failingProcessor = new SpanProcessor() {
+                @Override
+                public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+                @Override
+                public boolean isStartRequired() {
+                    return false;
+                }
+
+                @Override
+                public void onEnd(ReadableSpan span) {}
+
+                @Override
+                public boolean isEndRequired() {
+                    return false;
+                }
+
+                @Override
+                public CompletableResultCode shutdown() {
+                    throw new ProtectedShutdownException("s3cr3t-shutdown-token-999");
+                }
+            };
+            bootRunner()
+                    .withBean(SpanProcessor.class, () -> failingProcessor)
+                    .withPropertyValues("libo11y.shutdown-timeout=1s")
+                    .run(ctx -> assertNull(ctx.getStartupFailure()));
+
+            List<String> warnings = listAppender.list.stream()
+                    .map(ILoggingEvent::getFormattedMessage)
+                    .filter(m -> m.contains("libo11y telemetry shutdown incomplete"))
+                    .toList();
+            assertFalse(warnings.isEmpty(), "expected shutdown incomplete warning in SLF4J");
+            for (String warning : warnings) {
+                assertFalse(warning.contains("s3cr3t-shutdown-token-999"), "protected secret leaked: " + warning);
+                assertTrue(warning.contains(Redact.REDACTED), "expected REDACTED marker: " + warning);
+            }
+        } finally {
+            autoConfigLogger.detachAppender(listAppender);
+            listAppender.stop();
+        }
+    }
+
+    @Test
+    void synchronouslyBlockingSpanProcessorShutdownStaysBoundedAndRunsOnce() {
+        CountDownLatch releaseBlock = new CountDownLatch(1);
+        AtomicInteger shutdownCalls = new AtomicInteger();
+        SpanProcessor blockingProcessor = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                shutdownCalls.incrementAndGet();
+                try {
+                    releaseBlock.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        try {
+            long startNanos = System.nanoTime();
+            bootRunner()
+                    .withBean(SpanProcessor.class, () -> blockingProcessor)
+                    .withPropertyValues("libo11y.shutdown-timeout=350ms")
+                    .run(ctx -> assertNull(ctx.getStartupFailure()));
+            Duration elapsed = Duration.ofNanos(System.nanoTime() - startNanos);
+            assertTrue(
+                    elapsed.toMillis() < 4000,
+                    "context close must not invoke synchronously blocking shutdown() a second time; took " + elapsed);
+            assertEquals(1, shutdownCalls.get(), "attached processor must have a single shutdown owner");
+        } finally {
+            releaseBlock.countDown();
+        }
+    }
+
+    @Test
+    void failedAttachCleansUpCreatedProvidersWithinDeadline() {
+        AtomicBoolean spanShutdown = new AtomicBoolean();
+        AtomicBoolean logShutdown = new AtomicBoolean();
+        SpanProcessor trackedSpanProc = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                spanShutdown.set(true);
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        LogRecordProcessor trackedLogProc = new LogRecordProcessor() {
+            @Override
+            public void onEmit(Context context, ReadWriteLogRecord logRecord) {}
+
+            @Override
+            public CompletableResultCode shutdown() {
+                logShutdown.set(true);
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+
+        bootRunner()
+                .withBean(SpanProcessor.class, () -> trackedSpanProc)
+                .withBean(LogRecordProcessor.class, () -> trackedLogProc)
+                .withBean(
+                        O11yOptionsCustomizer.class,
+                        () -> b -> b.addExtraLogSink(e -> {
+                            throw new IllegalStateException("reject-canary");
+                        }))
+                .withPropertyValues("libo11y.shutdown-timeout=1s")
+                .run(ctx -> {
+                    assertNotNull(ctx.getStartupFailure(), "canary failure must fail context startup");
+                    assertTrue(spanShutdown.get(), "SdkTracerProvider must be shut down on failed attach");
+                    assertTrue(logShutdown.get(), "SdkLoggerProvider must be shut down on failed attach");
+                });
+    }
+
+    @Test
+    void openTelemetryDisabledSuppressesAllThreeSignalExportsWhileKeepingLocalLogsAndPropagation() {
+        InMemorySpanExporter spans = InMemorySpanExporter.create();
+        InMemoryMetricReader metrics = InMemoryMetricReader.create();
+        InMemoryLogRecordExporter logs = InMemoryLogRecordExporter.create();
+        List<StructuredLogger.LogEntry> localEntries = new CopyOnWriteArrayList<>();
+
+        new ApplicationContextRunner()
+                .withConfiguration(BOOT_OTEL_AUTO_CONFIGS)
+                .withInitializer(ctx -> {
+                    new O11yEnvironmentPostProcessor()
+                            .postProcessEnvironment(ctx.getEnvironment(), new SpringApplication());
+                    new O11yMetricsRouteInitializer().initialize(ctx);
+                })
+                .withBean(SpanProcessor.class, () -> SimpleSpanProcessor.create(spans))
+                .withBean(LogRecordProcessor.class, () -> SimpleLogRecordProcessor.create(logs))
+                .withBean(
+                        O11yOptionsCustomizer.class,
+                        () -> b -> b.addSpanProcessor(SimpleSpanProcessor.create(spans))
+                                .metricReader(metrics)
+                                .addLogRecordProcessor(SimpleLogRecordProcessor.create(logs))
+                                .addExtraLogSink(localEntries::add))
+                .withPropertyValues(
+                        "spring.application.name=disabled-api",
+                        "libo11y.environment=staging",
+                        "libo11y.hermetic=false",
+                        "libo11y.install-logback-appender=false",
+                        "management.opentelemetry.enabled=false",
+                        "management.opentelemetry.otlp.endpoint=http://127.0.0.1:4318",
+                        "management.otlp.metrics.export.enabled=true")
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    assertEquals(
+                            "false",
+                            ctx.getEnvironment()
+                                    .getProperty(O11yMetricsRouteInitializer.OTLP_EXPORT_REQUESTED_PROPERTY));
+                    Telemetry telemetry = ctx.getBean(Telemetry.class);
+                    OpenTelemetry otel = ctx.getBean(OpenTelemetry.class);
+                    MeterRegistry meters = ctx.getBean(MeterRegistry.class);
+
+                    Span span = otel.getTracer("disabled").spanBuilder("op").startSpan();
+                    span.end();
+                    telemetry.logger().info("local-only-line", Map.of("k", "v"));
+                    Counter.builder("disabled.counter").register(meters).increment();
+                    telemetry.forceFlush(Duration.ofSeconds(1));
+
+                    assertTrue(spans.getFinishedSpanItems().isEmpty(), "disabled SDK must export zero spans");
+                    assertTrue(logs.getFinishedLogRecordItems().isEmpty(), "disabled SDK must export zero OTLP logs");
+                    assertTrue(metrics.collectAllMetrics().isEmpty(), "disabled SDK must export zero metrics");
+                    assertTrue(
+                            localEntries.stream().anyMatch(e -> "local-only-line".equals(e.message())),
+                            "local console/extra-sink logging must remain active when SDK is disabled");
+
+                    // Context propagation stays wired when SDK is disabled.
+                    Map<String, String> carrier =
+                            Map.of("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+                    Context extracted = telemetry
+                            .propagators()
+                            .getTextMapPropagator()
+                            .extract(
+                                    Context.root(),
+                                    carrier,
+                                    new io.opentelemetry.context.propagation.TextMapGetter<>() {
+                                        @SuppressWarnings("deprecation")
+                                        @Override
+                                        public Iterable<String> keys(Map<String, String> c) {
+                                            return c.keySet();
+                                        }
+
+                                        @Override
+                                        public String get(Map<String, String> c, String key) {
+                                            return c == null ? null : c.get(key);
+                                        }
+                                    });
+                    assertEquals(
+                            "4bf92f3577b34da6a3ce929d0e0e4736",
+                            Span.fromContext(extracted).getSpanContext().getTraceId());
+                });
+    }
+
+    @Test
+    void endpointOnlyConfigurationEnablesOtlpMetricsExportOnLibo11yRouteWhileExplicitFalseDisablesIt() {
+        // 1. Endpoint alone (with O11yEnvironmentPostProcessor + O11yMetricsRouteInitializer together) -> enabled
+        new ApplicationContextRunner()
+                .withConfiguration(BOOT_OTEL_AUTO_CONFIGS)
+                .withInitializer(ctx -> {
+                    new O11yEnvironmentPostProcessor()
+                            .postProcessEnvironment(ctx.getEnvironment(), new SpringApplication());
+                    new O11yMetricsRouteInitializer().initialize(ctx);
+                })
+                .withPropertyValues(
+                        "spring.application.name=endpoint-only-api",
+                        "libo11y.environment=staging",
+                        "libo11y.hermetic=false",
+                        "libo11y.install-logback-appender=false",
+                        "management.tracing.export.enabled=false",
+                        "management.logging.export.enabled=false",
+                        "management.opentelemetry.otlp.endpoint=http://user:pw@127.0.0.1:4318?token=secret",
+                        "management.otlp.metrics.export.step=1h")
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    assertEquals(
+                            "true",
+                            ctx.getEnvironment()
+                                    .getProperty(O11yMetricsRouteInitializer.OTLP_EXPORT_REQUESTED_PROPERTY));
+                    assertEquals("false", ctx.getEnvironment().getProperty("management.otlp.metrics.export.enabled"));
+                    SdkMeterProvider meterProvider = ctx.getBean(SdkMeterProvider.class);
+                    assertTrue(
+                            meterProvider.toString().contains("PeriodicMetricReader"),
+                            "expected OTLP PeriodicMetricReader on endpoint-only config: " + meterProvider);
+                    Map<String, Object> cfg = ctx.getBean(Telemetry.class).effectiveConfig();
+                    assertEquals("otlp", cfg.get("o11y.config.metrics"));
+                    assertEquals("libo11y", cfg.get("o11y.config.metrics.route"));
+                    assertEquals("http://127.0.0.1:4318", cfg.get("o11y.config.endpoint"));
+                });
+
+        // 2. Endpoint + explicit management.otlp.metrics.export.enabled=false -> disabled
+        new ApplicationContextRunner()
+                .withConfiguration(BOOT_OTEL_AUTO_CONFIGS)
+                .withInitializer(ctx -> {
+                    new O11yEnvironmentPostProcessor()
+                            .postProcessEnvironment(ctx.getEnvironment(), new SpringApplication());
+                    new O11yMetricsRouteInitializer().initialize(ctx);
+                })
+                .withPropertyValues(
+                        "spring.application.name=endpoint-disabled-api",
+                        "libo11y.environment=staging",
+                        "libo11y.hermetic=false",
+                        "libo11y.install-logback-appender=false",
+                        "management.tracing.export.enabled=false",
+                        "management.logging.export.enabled=false",
+                        "management.opentelemetry.otlp.endpoint=http://127.0.0.1:4318",
+                        "management.otlp.metrics.export.enabled=false")
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    assertEquals(
+                            "false",
+                            ctx.getEnvironment()
+                                    .getProperty(O11yMetricsRouteInitializer.OTLP_EXPORT_REQUESTED_PROPERTY));
+                    SdkMeterProvider meterProvider = ctx.getBean(SdkMeterProvider.class);
+                    assertFalse(
+                            meterProvider.toString().contains("PeriodicMetricReader"),
+                            "explicit disable must suppress OTLP PeriodicMetricReader: " + meterProvider);
+                });
+    }
+
+    @Test
+    void attachCanaryCarriesResolvedConfigAndPassesAssertConformsWithoutReset() {
+        InMemorySpanExporter spans = InMemorySpanExporter.create();
+        InMemoryMetricReader metrics = InMemoryMetricReader.create();
+        InMemoryLogRecordExporter logs = InMemoryLogRecordExporter.create();
+        ByteArrayOutputStream console = new ByteArrayOutputStream();
+        List<StructuredLogger.LogEntry> entries = new CopyOnWriteArrayList<>();
+
+        bootRunner()
+                .withBean(
+                        O11yOptionsCustomizer.class,
+                        () -> b -> b.consoleOutput(console)
+                                .addSpanProcessor(SimpleSpanProcessor.create(spans))
+                                .metricReader(metrics)
+                                .addLogRecordProcessor(SimpleLogRecordProcessor.create(logs))
+                                .addExtraLogSink(entries::add))
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    Telemetry telemetry = ctx.getBean(Telemetry.class);
+                    Map<String, Object> cfg = telemetry.effectiveConfig();
+                    assertEquals("pipeline-api", cfg.get("service.name"));
+                    assertEquals("libo11y", cfg.get("o11y.config.metrics.route"));
+                    assertEquals("json", cfg.get("o11y.config.console"));
+                    assertEquals("INFO", cfg.get("o11y.config.level"));
+                    assertEquals("drop", cfg.get("o11y.config.pii_mode"));
+                    assertEquals("parentbased_always_on", cfg.get("o11y.config.sampler"));
+                    assertNotNull(cfg.get("o11y.config.propagators"));
+
+                    O11yRecorder recorder = O11yRecorder.attach(spans, metrics, logs, console, entries, telemetry);
+                    // Assert conformance directly on the startup canary WITHOUT calling reset()!
+                    recorder.assertConforms();
+                });
+    }
+
+    @Test
+    void invalidHistogramBucketsThrowO11yExceptionInvalidOption() {
+        bootRunner()
+                .withBean(
+                        O11yOptionsCustomizer.class, () -> b -> b.histogramBuckets("bad.hist", List.of(1.0, 1.0, 2.0)))
+                .run(ctx -> {
+                    Throwable failure = ctx.getStartupFailure();
+                    assertNotNull(failure);
+                    Throwable cause = failure;
+                    while (cause != null && !(cause instanceof O11yException)) {
+                        cause = cause.getCause();
+                    }
+                    O11yException ex = assertInstanceOf(O11yException.class, cause);
+                    assertEquals(O11yException.ErrorCode.INVALID_OPTION, ex.code());
+                });
+    }
+
+    @Test
+    void publicEndpointInSpringBootLeavesNonHttpReceiversParentedToProducer() {
+        InMemorySpanExporter spans = InMemorySpanExporter.create();
+        bootRunner()
+                .withBean(O11yOptionsCustomizer.class, () -> b -> b.addSpanProcessor(SimpleSpanProcessor.create(spans)))
+                .withPropertyValues("libo11y.http.public-endpoint=true")
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    ObservationRegistry obs = ctx.getBean(ObservationRegistry.class);
+                    String inboundTrace = "4bf92f3577b34da6a3ce929d0e0e4736";
+                    Map<String, String> headers = Map.of("traceparent", "00-" + inboundTrace + "-00f067aa0ba902b7-01");
+                    ReceiverContext<Map<String, String>> messagingCtx =
+                            new ReceiverContext<>((carrier, key) -> carrier.get(key));
+                    messagingCtx.setCarrier(headers);
+                    Observation.createNotStarted("messaging.consume", () -> messagingCtx, obs)
+                            .observe(() -> {});
+                    SpanData span = spans.getFinishedSpanItems().stream()
+                            .filter(s -> "messaging.consume".equals(s.getName()))
+                            .findFirst()
+                            .orElseThrow();
+                    assertEquals(
+                            inboundTrace,
+                            span.getTraceId(),
+                            "non-HTTP ReceiverContext must remain parented to producer trace even when libo11y.http.public-endpoint=true");
+                });
+    }
+
+    @Test
+    void exportObserversUseConfiguredBootOtlpExportTimeouts() {
+        SpanExporter stallingExporter = new SpanExporter() {
+            @Override
+            public CompletableResultCode export(Collection<SpanData> spans) {
+                return new CompletableResultCode(); // never completes
+            }
+
+            @Override
+            public CompletableResultCode flush() {
+                return CompletableResultCode.ofSuccess();
+            }
+
+            @Override
+            public CompletableResultCode shutdown() {
+                return CompletableResultCode.ofSuccess();
+            }
+        };
+        SpanProcessor slowFlushProcessor = new SpanProcessor() {
+            @Override
+            public void onStart(Context parentContext, ReadWriteSpan span) {}
+
+            @Override
+            public boolean isStartRequired() {
+                return false;
+            }
+
+            @Override
+            public void onEnd(ReadableSpan span) {}
+
+            @Override
+            public boolean isEndRequired() {
+                return false;
+            }
+
+            @Override
+            public CompletableResultCode forceFlush() {
+                CompletableResultCode code = new CompletableResultCode();
+                Thread t = new Thread(() -> {
+                    try {
+                        Thread.sleep(150);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    }
+                    code.succeed();
+                });
+                t.setDaemon(true);
+                t.start();
+                return code;
+            }
+        };
+        bootRunner()
+                .withBean(SpanProcessor.class, () -> slowFlushProcessor)
+                .withPropertyValues("management.opentelemetry.tracing.export.otlp.timeout=50ms")
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    O11yAutoConfiguration.ExportObservers observers =
+                            ctx.getBean(O11yAutoConfiguration.ExportObservers.class);
+                    SpanExporter observed = observers.traces().observe(stallingExporter);
+                    observed.export(List.of());
+                    var report = ctx.getBean(Telemetry.class).forceFlush(Duration.ofSeconds(2));
+                    assertNotNull(
+                            report.traceError(),
+                            "in-flight export exceeding configured 50ms Boot OTLP timeout must be reported as failed");
+                });
+    }
+
+    @Test
+    void safeMethodInvocationProcessorSuppressesExceptionMessagesOnAnnotatedSpans() throws Throwable {
+        InMemorySpanExporter spans = InMemorySpanExporter.create();
+        bootRunner()
+                .withBean(O11yOptionsCustomizer.class, () -> b -> b.addSpanProcessor(SimpleSpanProcessor.create(spans)))
+                .run(ctx -> {
+                    assertNull(ctx.getStartupFailure());
+                    io.micrometer.tracing.Tracer tracer = ctx.getBean(io.micrometer.tracing.Tracer.class);
+                    var processor = new io.micrometer.tracing.annotation.ImperativeMethodInvocationProcessor(
+                            new io.micrometer.tracing.annotation.DefaultNewSpanParser(),
+                            ing.o11y.libo11y.micrometer.O11yTracingObservationHandlers.safeErrorTracer(tracer),
+                            null);
+                    java.lang.reflect.Method method = Object.class.getMethod("toString");
+                    org.aopalliance.intercept.MethodInvocation invocation =
+                            new org.aopalliance.intercept.MethodInvocation() {
+                                @Override
+                                public java.lang.reflect.Method getMethod() {
+                                    return method;
+                                }
+
+                                @Override
+                                public Object[] getArguments() {
+                                    return new Object[0];
+                                }
+
+                                @Override
+                                public Object proceed() {
+                                    throw new IllegalStateException("secret-annotated-span-message");
+                                }
+
+                                @Override
+                                public Object getThis() {
+                                    return this;
+                                }
+
+                                @Override
+                                public java.lang.reflect.AccessibleObject getStaticPart() {
+                                    return method;
+                                }
+                            };
+                    assertThrows(IllegalStateException.class, () -> processor.process(invocation, null, null));
+                    SpanData span =
+                            spans.getFinishedSpanItems().stream().findFirst().orElseThrow();
+                    assertEquals(
+                            io.opentelemetry.api.trace.StatusCode.ERROR,
+                            span.getStatus().getStatusCode());
+                    assertEquals("", span.getStatus().getDescription());
+                    assertEquals(List.of(), span.getEvents());
+                    assertEquals(
+                            IllegalStateException.class.getName(),
+                            span.getAttributes().get(AttributeKey.stringKey("error.type")));
+                });
     }
 }

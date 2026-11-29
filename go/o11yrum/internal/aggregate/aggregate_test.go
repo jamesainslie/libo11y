@@ -19,10 +19,11 @@ func TestSumsAccumulate(t *testing.T) {
 	a := New(10, func() time.Time { return now })
 	d := Desc{Scope: "s", Name: "views", Unit: "{view}", Description: "views", Kind: Sum, Monotonic: true}
 	set := attribute.NewSet(attribute.String("service.name", "web"), attribute.String("o11y.rum.view.name", "/"))
+	now = start.Add(time.Millisecond)
 	if err := a.Add(d, set, 1); err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(time.Second)
+	now = start.Add(time.Second)
 	if err := a.Add(d, set, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +41,140 @@ func TestSumsAccumulate(t *testing.T) {
 	}
 	if p := sum.DataPoints[0]; p.Value != 3 || !p.StartTime.Equal(start) || !p.Time.Equal(now) {
 		t.Fatalf("%+v", p)
+	}
+}
+
+func TestFirstExportedCumulativePointHasStrictlyEarlierStartTime(t *testing.T) {
+	t0 := time.Unix(100, 0)
+	now := t0
+	a := New(10, func() time.Time { return now })
+	sumDesc := Desc{Scope: "s", Name: "c", Unit: "1", Kind: Sum, Monotonic: true}
+	intDesc := Desc{Scope: "s", Name: "i", Unit: "1", Kind: IntSum, Monotonic: true}
+	histDesc := Desc{Scope: "s", Name: "h", Unit: "s", Kind: Histogram, Bounds: []float64{1}}
+	set := attribute.NewSet(attribute.String("service.name", "web"))
+
+	// First observation at creation time, collected immediately (same tick).
+	if err := a.Add(sumDesc, set, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddInt(intDesc, set, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Record(histDesc, set, 0.5); err != nil {
+		t.Fatal(err)
+	}
+	sms1 := a.Produce()
+	sumDP1 := sms1[0].Metrics[0].Data.(metricdata.Sum[float64]).DataPoints[0]
+	intDP1 := sms1[0].Metrics[1].Data.(metricdata.Sum[int64]).DataPoints[0]
+	histDP1 := sms1[0].Metrics[2].Data.(metricdata.Histogram[float64]).DataPoints[0]
+	if !sumDP1.Time.Equal(t0) || !sumDP1.Time.After(sumDP1.StartTime) {
+		t.Fatalf("first sum point = (%v..%v), want StartTime < Time == %v", sumDP1.StartTime, sumDP1.Time, t0)
+	}
+	if !intDP1.Time.Equal(t0) || !intDP1.Time.After(intDP1.StartTime) {
+		t.Fatalf("first int sum point = (%v..%v), want StartTime < Time == %v", intDP1.StartTime, intDP1.Time, t0)
+	}
+	if !histDP1.Time.Equal(t0) || !histDP1.Time.After(histDP1.StartTime) {
+		t.Fatalf("first histogram point = (%v..%v), want StartTime < Time == %v", histDP1.StartTime, histDP1.Time, t0)
+	}
+
+	// A backward clock step on a later observation must not pull p.last <= StartTime.
+	now = t0.Add(-5 * time.Second)
+	if err := a.Add(sumDesc, set, 1); err != nil {
+		t.Fatal(err)
+	}
+	smsBack := a.Produce()
+	sumDPBack := smsBack[0].Metrics[0].Data.(metricdata.Sum[float64]).DataPoints[0]
+	if !sumDPBack.Time.Equal(t0) || !sumDPBack.Time.After(sumDPBack.StartTime) {
+		t.Fatalf("after backward clock step sum point = (%v..%v), want StartTime < Time == %v", sumDPBack.StartTime, sumDPBack.Time, t0)
+	}
+
+	// Later collection advances Time while keeping StartTime immutable.
+	now = t0.Add(5 * time.Second)
+	sms2 := a.Produce()
+	sumDP2 := sms2[0].Metrics[0].Data.(metricdata.Sum[float64]).DataPoints[0]
+	intDP2 := sms2[0].Metrics[1].Data.(metricdata.Sum[int64]).DataPoints[0]
+	histDP2 := sms2[0].Metrics[2].Data.(metricdata.Histogram[float64]).DataPoints[0]
+	if !sumDP2.StartTime.Equal(sumDP1.StartTime) || !sumDP2.Time.Equal(now) {
+		t.Fatalf("second sum collection = (%v..%v), want (%v..%v)", sumDP2.StartTime, sumDP2.Time, sumDP1.StartTime, now)
+	}
+	if !intDP2.StartTime.Equal(intDP1.StartTime) || !intDP2.Time.Equal(now) {
+		t.Fatalf("second int sum collection = (%v..%v), want (%v..%v)", intDP2.StartTime, intDP2.Time, intDP1.StartTime, now)
+	}
+	if !histDP2.StartTime.Equal(histDP1.StartTime) || !histDP2.Time.Equal(now) {
+		t.Fatalf("second histogram collection = (%v..%v), want (%v..%v)", histDP2.StartTime, histDP2.Time, histDP1.StartTime, now)
+	}
+}
+
+func TestIntSumPrecisionOverflowAndConflicts(t *testing.T) {
+	now := time.Unix(100, 0)
+	a := New(10, func() time.Time { return now })
+	set := attribute.NewSet(attribute.String("service.name", "web"))
+
+	mono := Desc{Scope: "app", Name: "mono", Unit: "1", Kind: IntSum, Monotonic: true}
+	nonMono := Desc{Scope: "app", Name: "updown", Unit: "1", Kind: IntSum, Monotonic: false}
+	dbl := Desc{Scope: "app", Name: "mono", Unit: "1", Kind: Sum, Monotonic: true}
+	hist := Desc{Scope: "app", Name: "lat", Unit: "s", Kind: Histogram, Bounds: []float64{1}}
+
+	// Exact accumulation above 2^53.
+	const base int64 = 1<<53 + 1
+	if err := a.AddInt(mono, set, base); err != nil {
+		t.Fatalf("AddInt(base): %v", err)
+	}
+	if err := a.AddInt(mono, set, 2); err != nil {
+		t.Fatalf("AddInt(2): %v", err)
+	}
+	// Negative rejected on monotonic IntSum.
+	if err := a.AddInt(mono, set, -1); !errors.Is(err, ErrValue) {
+		t.Fatalf("monotonic negative = %v, want ErrValue", err)
+	}
+	// Positive int64 overflow rejected without mutating stored value.
+	if err := a.AddInt(mono, set, math.MaxInt64); !errors.Is(err, ErrValue) {
+		t.Fatalf("positive overflow = %v, want ErrValue", err)
+	}
+	// Negative values accepted on non-monotonic IntSum, underflow rejected.
+	if err := a.AddInt(nonMono, set, math.MinInt64+5); err != nil {
+		t.Fatalf("nonMono initial: %v", err)
+	}
+	if err := a.AddInt(nonMono, set, -10); !errors.Is(err, ErrValue) {
+		t.Fatalf("negative underflow = %v, want ErrValue", err)
+	}
+	if err := a.AddInt(nonMono, set, -5); err != nil {
+		t.Fatalf("nonMono boundary -5: %v", err)
+	}
+
+	// Wrong call for Desc.Kind returns errKind.
+	if err := a.AddInt(dbl, set, 1); !errors.Is(err, errKind) {
+		t.Fatalf("AddInt on Sum desc = %v, want errKind", err)
+	}
+	if err := a.AddInt(hist, set, 1); !errors.Is(err, errKind) {
+		t.Fatalf("AddInt on Histogram desc = %v, want errKind", err)
+	}
+	if err := a.Add(mono, set, 1); !errors.Is(err, errKind) {
+		t.Fatalf("Add on IntSum desc = %v, want errKind", err)
+	}
+	if err := a.Record(mono, set, 1); !errors.Is(err, errKind) {
+		t.Fatalf("Record on IntSum desc = %v, want errKind", err)
+	}
+	if err := a.Merge(mono, set, []uint64{1}, 1, nil, nil); !errors.Is(err, errKind) {
+		t.Fatalf("Merge on IntSum desc = %v, want errKind", err)
+	}
+
+	// Conflicting descriptor (Sum vs registered IntSum) returns ErrConflict.
+	if err := a.Add(dbl, set, 1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Sum vs registered IntSum = %v, want ErrConflict", err)
+	}
+
+	sms := a.Produce()
+	if len(sms) != 1 || len(sms[0].Metrics) != 2 {
+		t.Fatalf("unexpected produced metrics: %+v", sms)
+	}
+	m0 := sms[0].Metrics[0].Data.(metricdata.Sum[int64])
+	if !m0.IsMonotonic || m0.Temporality != metricdata.CumulativeTemporality || m0.DataPoints[0].Value != base+2 {
+		t.Fatalf("mono = %+v, want monotonic %d", m0, base+2)
+	}
+	m1 := sms[0].Metrics[1].Data.(metricdata.Sum[int64])
+	if m1.IsMonotonic || m1.Temporality != metricdata.CumulativeTemporality || m1.DataPoints[0].Value != math.MinInt64 {
+		t.Fatalf("updown = %+v, want non-monotonic %d", m1, int64(math.MinInt64))
 	}
 }
 

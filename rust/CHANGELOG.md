@@ -195,16 +195,22 @@ Workspace MSRV is Rust 1.88 (Rust 1.94 for `libo11y-sqlx`).
   spawned); isolate injected and batch span processors independently during
   both explicit SDK shutdown/flush and `Sdk::abandon` with per-processor busy
   serialization (shared with direct `SdkTracerProvider::force_flush()`, which
-  returns `"still running from an earlier call"` while a flush is already
-  active on that processor, and with direct `SdkTracerProvider::shutdown_with_timeout()`
-  and provider drop, which stay bounded and convert processor shutdown panics
-  into `OTelSdkError::InternalFailure`), shared shutdown completion/result
+  returns `"still running from an earlier call"` while a flush or panic-payload
+  cleanup is already active on that processor, and with direct
+  `SdkTracerProvider::shutdown_with_timeout()` and provider drop, which run
+  through the bounded worker path and convert processor shutdown panics into
+  `OTelSdkError::InternalFailure`), shared shutdown completion/result
   tracking, caller-deadline export-failure draining, and combined
   panic-plus-export-error reporting so a panicking or blocked custom span
   processor cannot prevent buffered spans from flushing, drop batch export
   errors, pile up flush threads, or race shutdown against an active flush; and
   rely on OpenTelemetry SDK's built-in 2,000-series default cardinality limit
-  so user `with_view` closures are evaluated once per instrument per reader.
+  so user `with_view` closures are evaluated once per instrument per reader. A
+  timed-out or still-running `SignalFailure` now also exposes export rejections
+  recorded before the deadline through `errors()` and `source()` while keeping
+  `is_timeout() == true`, and emits `error.type="export_error"` on
+  `o11y.telemetry.dropped` when rejections occurred (`"timeout"` or
+  `"still_running"` when none occurred).
 - `libo11y-cli` and `libo11y`: handle non-UTF-8 OS arguments without panicking
   and preserve raw OS path bytes on Unix, normalize uncommon OS read errors,
   verify all 46 `conformance/appregistry` `.want` outputs (including exact

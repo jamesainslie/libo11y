@@ -74,14 +74,7 @@ func (v *validator) metrics(md pmetric.Metrics) dropCounts {
 		v.resource(rm.Resource())
 		for j := range rm.ScopeMetrics().Len() {
 			sm := rm.ScopeMetrics().At(j)
-			sm.Scope().Attributes().RemoveIf(func(k string, _ pcommon.Value) bool {
-				if v.policy.metricScopeAttr(k) {
-					return false
-				}
-				v.attrsRemoved++
-				return true
-			})
-			v.filter(sm.Scope().Attributes())
+			v.attrsRemoved += int64(v.policy.applyScope(sm.Scope().Attributes(), maxAppLabels))
 			for k := range sm.Metrics().Len() {
 				m := sm.Metrics().At(k)
 				m.SetDescription(v.truncate(m.Description()))
@@ -358,22 +351,27 @@ func (d *deriver) aggregateAppMetric(service string, desc aggregate.Desc, m pmet
 			if p.Flags().NoRecordedValue() {
 				continue
 			}
-			var v float64
 			switch p.ValueType() {
 			case pmetric.NumberDataPointValueTypeInt:
-				v = float64(p.IntValue())
+				set, ok := appLabels(service, p.Attributes())
+				if !ok {
+					drops[reasonLabelBudget]++
+					continue
+				}
+				pd := desc
+				pd.Kind = aggregate.IntSum
+				count(d.agg.AddInt(pd, set, p.IntValue()))
 			case pmetric.NumberDataPointValueTypeDouble:
-				v = p.DoubleValue()
+				set, ok := appLabels(service, p.Attributes())
+				if !ok {
+					drops[reasonLabelBudget]++
+					continue
+				}
+				count(d.agg.Add(desc, set, p.DoubleValue()))
 			default:
 				drops[reasonInvalidValue]++
 				continue
 			}
-			set, ok := appLabels(service, p.Attributes())
-			if !ok {
-				drops[reasonLabelBudget]++
-				continue
-			}
-			count(d.agg.Add(desc, set, v))
 		}
 		return aggregated
 	}
@@ -512,10 +510,10 @@ func appLabels(service string, attrs pcommon.Map) (attribute.Set, bool) {
 }
 
 // appScope extracts the sanitized instrumentation scope tuple from sm.
-// sm.Scope().Attributes() has already passed through metricScopeAttr and
-// validator.filter; this helper additionally strips gateway-owned/per-instance
-// keys, caps kept attributes to maxAppLabels (sorted deterministically by key),
-// and converts remaining scalar and homogeneous scalar-slice attributes (up to
+// sm.Scope().Attributes() has already passed through policy.applyScope;
+// this helper additionally strips gateway-owned/per-instance keys, caps kept
+// attributes to maxAppLabels (sorted deterministically by key), and converts
+// remaining scalar and homogeneous scalar-slice attributes (up to
 // maxAppLabels elements) into an attribute.Set. Empty slices are preserved as
 // empty string slices.
 func appScope(sm pmetric.ScopeMetrics) appScopeDesc {

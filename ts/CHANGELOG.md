@@ -52,13 +52,15 @@ adhere to [Semantic Versioning](https://semver.org/).
   messaging protocol, `PersistentQueue.claim()` adds an optional `match`
   predicate applied atomically inside the claim transaction, and
   `PersistentQueue.clear()` and `Delivery.clear()` add an optional
-  `requireSuccess` flag. `@libo11y/rum` exports `RemoteConfigStorage`
-  (with optional `updateItem`), adds `{ type: "config" }` to `RumSignal`,
-  exports `CONFIG_PINNED_STORAGE_KEY` from `./core` and `./internal`, and
-  adds an optional `allowed` guard to `RetentionBuffer.flush()`.
-  `@libo11y/core/testing` exports the types used by its test platform and
-  exemplar store, and `@libo11y/react-native/expo` exports its referenced
-  option types.
+  `requireSuccess` flag. `@libo11y/webext` adds an optional `revocation`
+  generation field to `ExportMessage`. `@libo11y/rum` exports
+  `RemoteConfigStorage` (with optional `updateItem`), adds an optional
+  `onRefresh` callback to `RemoteConfigClient.start()`, adds
+  `{ type: "config" }` to `RumSignal`, exports `CONFIG_PINNED_STORAGE_KEY`
+  from `./core` and `./internal`, and adds an optional `allowed` guard to
+  `RetentionBuffer.flush()`. `@libo11y/core/testing` exports the types
+  used by its test platform and exemplar store, and
+  `@libo11y/react-native/expo` exports its referenced option types.
 
 ### Changed
 
@@ -342,22 +344,46 @@ adhere to [Semantic Versioning](https://semver.org/).
   past normalization so PII hashes and violation counts match
   `policy.tokenOf()` and Go; and `SensitivityPolicy.logAttributes()`
   allocates a fresh 2048-node `CompositeWalk` per top-level composite
-  attribute with zero node cost for scalar array elements, matching Go.
+  attribute, charging zero nodes for scalar array elements and counting
+  composite array elements as both elements and nested composites,
+  matching Go.
 - `@libo11y/rum`, `@libo11y/rum-replay` and `@libo11y/rum-react-native`:
   `RetentionBuffer.flush()` checks eligibility before opening storage and
   always removes a batch once handed to delivery; remote config pins are
   stored separately under `libo11y.rum.config.pinned` (serialized across
-  extension contexts via `updateItem` and preloaded/cleared in React
-  Native and webext) so stale-context pins never overwrite a newer
+  extension-origin contexts via `updateItem` and preloaded/cleared in
+  React Native and webext) so stale-context pins never overwrite a newer
   document or ETag and fetch saves never drop in-memory pins; and
   `rum-replay` starts a waiting recording when a resumed session's exact
   remote config document arrives later without restarting an already
   running recording.
 - `@libo11y/sourcemaps`: upload confirmation requires `201 Created` and a
   JSON body with a non-empty `key` before reporting success or deleting
-  local maps under `--delete`, HTTP error bodies are redacted before
-  truncation, and transport error cause chains are sanitized before being
-  attached to `UploadError.cause`.
+  local maps under `--delete`, retries timed-out or aborted `201`
+  confirmation body reads up to three attempts while keeping cleanly read
+  keyless `201` responses terminal, redacts HTTP error bodies before
+  truncation, and sanitizes transport error cause chains before attaching
+  them to `UploadError.cause`.
+- `@libo11y/core`, `@libo11y/web`, `@libo11y/webext` and
+  `@libo11y/react-native`: forwarded `ExportMessage` frames carry the
+  sender's observed consent revocation generation and the worker refuses
+  batches with a mismatched generation or when stored consent cannot be
+  read; `gatedMetricReader` wraps built-in and injected metric readers so
+  stale pre-revoke collections cannot advance the post-revocation
+  cumulative baseline and split export batches re-check consent before
+  every dispatch; `LogPipeline` memoizes normalized copies by remaining
+  depth so earlier deep truncation never replaces a shallower PII
+  attribute; and `@libo11y/react-native`'s `StorageQueue.clear(true)`
+  rejects when storage erasure fails.
+- `@libo11y/rum`: `chromeConfigStorage` serializes `removeItem()` with
+  `updateItem()` and fences in-flight pin updates against removals, uses
+  `navigator.locks` only on the extension's own origin (never on a host
+  page in content scripts), and `setupRumExtension` no longer bundles
+  unused web-only setup and `localStorage` code; `RetentionBuffer.close()`
+  defers closing IndexedDB until batches already handed to delivery finish
+  removing themselves; and `setupRumCore` re-checks unresolved session
+  `configVersion`s on `304` remote config refreshes so tabs adopt pins
+  written by another tab.
 
 ## [0.4.0] - 2026-11-27
 

@@ -284,8 +284,8 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "023ce9562c57ffb8c8f2de095b26946ff7d9478dc38363ee85dab99af2f4f8c6",
-      "bytes": 125595
+      "sha256": "f8aa230c56da86c497d7ef142edcd4cf52368f24281f35ef794eb2920da4e79f",
+      "bytes": 125796
     },
     {
       "path": "docs/RUM.md",
@@ -347,8 +347,8 @@
       "path": "java/README.md",
       "title": "libo11y Java",
       "category": "readme",
-      "sha256": "ed3cc1b828bf5b61ff6bfa28e4f4dceacd2f4cf159e286e24b1437c978ed57ff",
-      "bytes": 40576
+      "sha256": "3e9dc8595a7ecf229fcad0717d4a2ac6297554c41ac5aeafdec6de813d7f78b8",
+      "bytes": 40770
     },
     {
       "path": "ops/README.md",
@@ -480,8 +480,8 @@
       "path": "ts/packages/rum/README.md",
       "title": "@libo11y/rum",
       "category": "readme",
-      "sha256": "9dbf8853e745ebbc2eadb5287660fced35b455caf79166316972cd511292cc8b",
-      "bytes": 22095
+      "sha256": "f3559945f4d3a41b99966f34f9ff25b69f2bdf0fad6ef709aff3d06048e74d35",
+      "bytes": 22185
     },
     {
       "path": "ts/packages/server/README.md",
