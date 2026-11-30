@@ -236,6 +236,10 @@ it also requires a console log with those IDs. Use
 `AssertTriangle("checkout.duration")` to require an exemplar with the
 same IDs on a specific metric.
 
+`Logs()` and `SinkRecords` return detached copies of the captured log
+records, including nested attributes and byte arrays. `ConsoleRecords()`
+reads complete lines even while another thread emits logs.
+
 ## Per-signal guarantees and caveats
 
 - Span, event and link attributes are classified before injected end processors and export.
