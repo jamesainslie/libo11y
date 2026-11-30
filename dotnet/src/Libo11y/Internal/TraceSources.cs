@@ -201,7 +201,7 @@ internal sealed class TraceSources : IDisposable
 
         var parent = GetSamplerParent(options.Parent);
         var parameters = new SamplingParameters(parent, options.TraceId, options.Name, options.Kind, options.Tags, options.Links);
-        var sample = _sampler.ShouldSample(parameters);
+        var sample = SampleOrDrop(parameters);
         var result = sample.Decision switch
         {
             SamplingDecision.RecordAndSample => ActivitySamplingResult.AllDataAndRecorded,
@@ -226,6 +226,23 @@ internal sealed class TraceSources : IDisposable
         }
         state.UpdateLiveTraceState(ref options, result, liveTraceState);
         return result;
+    }
+
+    private SamplingResult SampleOrDrop(in SamplingParameters parameters)
+    {
+        try
+        {
+            var sample = _sampler.ShouldSample(parameters);
+            if (sample.Decision == SamplingDecision.Drop) return sample;
+
+            // Read application attributes before publishing any part of the decision.
+            return new SamplingResult(sample.Decision, sample.Attributes.ToArray(), sample.TraceStateString);
+        }
+        catch (Exception)
+        {
+            Trace.TraceWarning("o11y: trace sampler failed");
+            return new SamplingResult(SamplingDecision.Drop);
+        }
     }
 
     private static Predicate<string> MatchName(string pattern)

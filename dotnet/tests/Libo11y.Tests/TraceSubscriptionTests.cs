@@ -84,6 +84,81 @@ public sealed class TraceSubscriptionTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void SharedSource_SamplerFailureDoesNotAffectAnotherHandle(bool failingHandleFirst, bool failWhileReadingAttributes)
+    {
+        const string sourceName = "shared-sampler-failure";
+        using var first = CreateRecorder(failingHandleFirst);
+        using var second = CreateRecorder(!failingHandleFirst);
+        var healthy = failingHandleFirst ? second : first;
+        var failing = failingHandleFirst ? first : second;
+        using var source = new ActivitySource(sourceName);
+        var parent = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(),
+            ActivityTraceFlags.Recorded, "vendor=upstream", isRemote: true);
+
+        var previous = Activity.Current;
+        using var span = source.StartActivity("request", ActivityKind.Server, parent);
+        Assert.NotNull(span);
+        var carrier = new Dictionary<string, string>();
+        healthy.Telemetry.Inject(carrier);
+        try
+        {
+            span.Stop();
+            Assert.Same(previous, Activity.Current);
+        }
+        finally
+        {
+            Activity.Current = previous;
+        }
+
+        Assert.Empty(failing.Spans());
+        var exported = Assert.Single(healthy.SpanSnapshots());
+        Assert.Equal(span.Context, exported.Context);
+        Assert.Equal(parent.TraceId, exported.Context.TraceId);
+        Assert.Equal(parent.SpanId, exported.ParentSpanId);
+        Assert.Equal(span.Id, carrier["traceparent"]);
+        Assert.Equal("vendor=healthy", carrier["tracestate"]);
+        Assert.Equal("healthy", exported.Attributes["sampling.tenant"]);
+
+        O11yRecorder CreateRecorder(bool fail) => new(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = fail ? new ThrowingSampler(failWhileReadingAttributes) : new MetadataSampler("healthy");
+        });
+    }
+
+    [Fact]
+    public void SamplerFailure_PreservesAnUnsampledRemoteParentForPropagation()
+    {
+        const string sourceName = "single-sampler-failure";
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = new ThrowingSampler(failWhileReadingAttributes: false);
+        });
+        using var source = new ActivitySource(sourceName);
+        var parent = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(),
+            ActivityTraceFlags.None, "vendor=upstream", isRemote: true);
+
+        using var span = source.StartActivity("request", ActivityKind.Server, parent);
+        Assert.NotNull(span);
+        var carrier = new Dictionary<string, string>();
+        recorder.Telemetry.Inject(carrier);
+        span.Stop();
+
+        Assert.Equal(parent.TraceId, span.TraceId);
+        Assert.Equal(parent.SpanId, span.ParentSpanId);
+        Assert.False(span.Recorded);
+        Assert.False(span.IsAllDataRequested);
+        Assert.Equal(span.Id, carrier["traceparent"]);
+        Assert.Equal("vendor=upstream", carrier["tracestate"]);
+        Assert.Empty(recorder.Spans());
+    }
+
+    [Theory]
     [InlineData(false, null)]
     [InlineData(true, null)]
     [InlineData(false, "app=override")]
@@ -737,6 +812,22 @@ public sealed class TraceSubscriptionTests
     {
         public override SamplingResult ShouldSample(in SamplingParameters samplingParameters) =>
             new(samplingParameters.Name == "request" ? SamplingDecision.Drop : SamplingDecision.RecordAndSample);
+    }
+
+    private sealed class ThrowingSampler(bool failWhileReadingAttributes) : Sampler
+    {
+        public override SamplingResult ShouldSample(in SamplingParameters samplingParameters)
+        {
+            if (failWhileReadingAttributes)
+                return new SamplingResult(SamplingDecision.RecordAndSample, ReadAttributes(), "vendor=failing");
+            throw new InvalidOperationException("synthetic sampler failure");
+        }
+
+        private static IEnumerable<KeyValuePair<string, object>> ReadAttributes()
+        {
+            yield return new("sampling.tenant", "failing");
+            throw new InvalidOperationException("synthetic sampler attribute failure");
+        }
     }
 
     private sealed class RecordOnlySampler : Sampler
