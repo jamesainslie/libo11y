@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry;
+using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 using Xunit;
 
@@ -9,6 +11,34 @@ namespace Libo11y.Tests;
 public sealed class RecorderCorrelationTests
 {
     private const string SourceName = "recorder.correlation";
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CorrelationAssertions_RejectFailedFlushWithCorrelatedTelemetryAlreadyRecorded(bool assertTriangle)
+    {
+        var processor = new ToggleFlushProcessor();
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.ActivitySources = [SourceName];
+            options.LogProcessors.Add(processor);
+        });
+        using var source = new ActivitySource(SourceName);
+        var duration = recorder.Telemetry.CreateMeter(SourceName).CreateHistogram<double>("operation.duration");
+        using (var span = source.StartActivity("request"))
+        {
+            Assert.NotNull(span);
+            recorder.Telemetry.Log(LogLevel.Information, "request log");
+            duration.Record(0.25);
+        }
+
+        Action check = assertTriangle ? () => recorder.AssertTriangle("operation.duration") : recorder.AssertCorrelated;
+        check();
+
+        processor.RejectFlush = true;
+        var failure = Assert.Throws<O11yAssertionException>(check);
+        Assert.Equal("could not flush recorded telemetry", failure.Message);
+    }
 
     [Theory]
     [InlineData(false)]
@@ -125,5 +155,12 @@ public sealed class RecorderCorrelationTests
         }
 
         recorder.AssertTriangle("delta.duration");
+    }
+
+    private sealed class ToggleFlushProcessor : BaseProcessor<LogRecord>
+    {
+        public volatile bool RejectFlush;
+
+        protected override bool OnForceFlush(int timeoutMilliseconds) => !RejectFlush;
     }
 }
