@@ -255,6 +255,10 @@ the original SDK metrics.
 records, including nested attributes and byte arrays. `ConsoleRecords()`
 reads complete lines even while another thread emits logs.
 
+`OtlpHttpReceiver` uses Kestrel to bind directly to a system-assigned
+loopback port. The `Libo11y.Testing` package references the ASP.NET Core
+shared framework for the receiver.
+
 ## Per-signal guarantees and caveats
 
 - Span, event and link attributes are classified before injected end processors and export.
