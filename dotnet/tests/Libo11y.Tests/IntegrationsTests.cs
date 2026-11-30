@@ -200,6 +200,44 @@ public sealed class IntegrationsTests
         }
     }
 
+    [Theory]
+    [InlineData("/private/health", "/private/health", true)]
+    [InlineData("/private%2Fhealth", "/private%2Fhealth", false)]
+    [InlineData("/private%252Fhealth", "/private%2Fhealth", false)]
+    [InlineData("/private/%2568ealth", "/private/%68ealth", false)]
+    public async Task AspNetCoreMiddleware_MatchesIgnoreGlobsAgainstTheServerPath(
+        string requestPath, string serverPath, bool ignored)
+    {
+        using var recorder = new O11yRecorder();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var app = builder.Build();
+        app.UseO11y(new O11yHttpMiddlewareOptions
+        {
+            Telemetry = recorder.Telemetry,
+            IgnorePaths = ["/private/health"],
+            CanonicalLine = true,
+        });
+        app.Run(context => context.Response.WriteAsync(context.Request.Path.Value!));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await app.StartAsync(deadline.Token);
+        using var client = new HttpClient { BaseAddress = new Uri(Assert.Single(app.Urls)) };
+
+        Assert.Equal(serverPath, await client.GetStringAsync(requestPath, deadline.Token));
+
+        if (ignored)
+        {
+            Assert.Empty(recorder.Spans());
+            Assert.Empty(recorder.Metrics());
+            Assert.Empty(recorder.SinkRecords);
+            return;
+        }
+        Assert.Equal(serverPath, Assert.Single(recorder.Spans()).GetTagItem("url.path"));
+        Assert.Equal("http.server.request.duration", Assert.Single(recorder.Metrics()).Name);
+        Assert.Equal(serverPath, Assert.Single(recorder.SinkRecords).Attributes["url.path"]);
+    }
+
     [Fact]
     public async Task AspNetCoreMiddleware_RecordsSemconvSpanMetricsServerTimingAndCanonicalLine()
     {
