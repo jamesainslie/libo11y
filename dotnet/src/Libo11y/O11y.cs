@@ -493,6 +493,8 @@ public static class O11y
         ServiceProvider? logServiceProvider = null;
         ObservedLogExportProcessor? logExportProcessor = null;
         ExportFailures? logExportFailures = null;
+        bool checkingLogProcessorCanary = installGlobals;
+        bool IsCheckingLogProcessorCanary() => Volatile.Read(ref checkingLogProcessorCanary);
 
         if (!sdkDisabled)
         {
@@ -536,7 +538,7 @@ public static class O11y
                     foreach (var processor in options.LogProcessors
                         .Distinct<BaseProcessor<LogRecord>>(ReferenceEqualityComparer.Instance))
                     {
-                        o.AddProcessor(_ => injected.Transfer(processor));
+                        o.AddProcessor(_ => new ApplicationLogProcessor(injected.Transfer(processor), IsCheckingLogProcessorCanary));
                         o.AddProcessor(new PolicyLogRecordProcessor(policy, skipRouterAttributes: false));
                     }
                     if (logExporter is not null && logExportProcessor is { } exporterProcessor)
@@ -613,6 +615,7 @@ public static class O11y
                     eventName: SpecEvents.TelemetryConfigured,
                     forceOverride: true,
                     throwOnSinkError: true);
+                Volatile.Write(ref checkingLogProcessorCanary, false);
                 logExportProcessor?.CompleteCanary();
             }
             catch (Exception ex)

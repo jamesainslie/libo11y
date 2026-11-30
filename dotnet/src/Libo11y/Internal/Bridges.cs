@@ -63,6 +63,19 @@ internal sealed class PolicyLogRecordProcessor(SensitivityPolicy policy, bool sk
     }
 }
 
+internal sealed class ApplicationLogProcessor(BaseProcessor<LogRecord> processor, Func<bool> checkingCanary)
+    : CompositeProcessor<LogRecord>([processor])
+{
+    public override void OnEnd(LogRecord data)
+    {
+        try { base.OnEnd(data); }
+        catch (Exception) when (!checkingCanary())
+        {
+            Trace.TraceWarning("o11y: log processor OnEnd failed");
+        }
+    }
+}
+
 /// <summary>
 /// Structured ILogger facade fanning out correlated, policy-classified log records to JSON console,
 /// OpenTelemetry Logs (OTLP / injected exporter), and extra sinks.

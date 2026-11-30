@@ -134,6 +134,66 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public void Setup_RejectsAThrowingLogProcessorDuringTheCanary()
+    {
+        string? seenEvent = null;
+        var options = HermeticOptions("processor-canary");
+        options.LogProcessors.Add(new LogEndProcessor(record =>
+        {
+            seenEvent = record.EventId.Name;
+            throw new InvalidOperationException("synthetic canary rejection");
+        }));
+
+        Assert.Throws<CanaryRejectedException>(() =>
+        {
+            using var unexpected = O11y.Setup(options);
+        });
+
+        Assert.Equal(SpecEvents.TelemetryConfigured, seenEvent);
+        using var recovered = O11y.Setup(HermeticOptions("recovered-canary"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LogProcessorFailure_ReclassifiesPartialEnrichmentAndContinues(bool global)
+    {
+        const string secretKey = "http.request.header.authorization";
+        const string safeKey = "app.operation";
+        using var receiver = new OtlpHttpReceiver();
+        var options = HermeticOptions("log-processor-failure");
+        options.Env = new Dictionary<string, string>
+        {
+            ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+            ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
+            ["OTEL_TRACES_EXPORTER"] = "none",
+            ["OTEL_METRICS_EXPORTER"] = "none",
+        };
+        var observed = new List<KeyValuePair<string, object?>[]>();
+        options.LogProcessors.Add(new LogEndProcessor(record =>
+        {
+            if (record.EventId.Name == SpecEvents.TelemetryConfigured) return;
+            record.Attributes = [new(secretKey, "synthetic credential"), new(safeKey, "checkout")];
+            throw new InvalidOperationException("synthetic processor failure");
+        }));
+        options.LogProcessors.Add(new LogEndProcessor(record =>
+        {
+            if (record.EventId.Name != SpecEvents.TelemetryConfigured) observed.Add(record.Attributes!.ToArray());
+        }));
+        using var telemetry = global ? O11y.Setup(options) : O11y.Init(options);
+        telemetry.Logger.LogInformation("request");
+
+        Assert.True(telemetry.Shutdown(TimeSpan.FromSeconds(5)).IsOk);
+        Assert.Equal(new KeyValuePair<string, object?>(safeKey, "checkout"), Assert.Single(Assert.Single(observed)));
+        var exported = Assert.Single(receiver.DecodeLogs().SelectMany(batch => batch.ResourceLogs)
+            .SelectMany(resource => resource.ScopeLogs).SelectMany(scope => scope.LogRecords),
+            record => record.Body.StringValue == "request");
+        var attribute = Assert.Single(exported.Attributes);
+        Assert.Equal(safeKey, attribute.Key);
+        Assert.Equal("checkout", attribute.Value.StringValue);
+    }
+
+    [Fact]
     public async Task Setup_RejectsAConcurrentCallerBeforeInvokingItsCanary()
     {
         var enteredCanary = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -591,6 +651,11 @@ public sealed class CoreTests : IDisposable
             flush();
             return true;
         }
+    }
+
+    private sealed class LogEndProcessor(Action<LogRecord> onEnd) : BaseProcessor<LogRecord>
+    {
+        public override void OnEnd(LogRecord data) => onEnd(data);
     }
 
     private sealed class RejectingShutdownProcessor<T> : BaseProcessor<T> where T : class
