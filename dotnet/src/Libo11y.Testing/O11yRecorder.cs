@@ -25,7 +25,7 @@ public sealed record RecordedOtlpLog(
 /// </summary>
 public sealed class O11yRecorder : IDisposable
 {
-    private readonly List<Activity> _spans = [];
+    private readonly List<(Activity Activity, RecordedSpan Snapshot)> _spans = [];
     private readonly List<Metric> _metrics = [];
     private readonly List<RecordedOtlpLog> _logs = [];
     private readonly CapturingWriter _consoleWriter = new();
@@ -80,6 +80,19 @@ public sealed class O11yRecorder : IDisposable
         }
     }
 
+    private sealed class CopyingSpanExporter(List<(Activity Activity, RecordedSpan Snapshot)> sink) : BaseExporter<Activity>
+    {
+        public override ExportResult Export(in Batch<Activity> batch)
+        {
+            foreach (var activity in batch)
+            {
+                var snapshot = RecordedSpan.Capture(activity);
+                lock (sink) sink.Add((activity, snapshot));
+            }
+            return ExportResult.Success;
+        }
+    }
+
     private static Dictionary<string, object?> CopyLogAttributes(
         IEnumerable<KeyValuePair<string, object?>>? attributes)
     {
@@ -116,7 +129,7 @@ public sealed class O11yRecorder : IDisposable
             Env = O11yEnv.Hermetic,
             RuntimeMetrics = false,
             ConsoleWriter = _consoleWriter,
-            SpanExporter = new InMemoryExporter<Activity>(_spans),
+            SpanExporter = new CopyingSpanExporter(_spans),
             MetricReader = new BaseExportingMetricReader(new InMemoryExporter<Metric>(_metrics)),
             LogExporter = new CopyingLogExporter(_logs),
         };
@@ -124,7 +137,7 @@ public sealed class O11yRecorder : IDisposable
         configure?.Invoke(opts);
         // Always enforce hermetic env and in-memory exporters
         opts.Env = O11yEnv.Hermetic;
-        opts.SpanExporter ??= new InMemoryExporter<Activity>(_spans);
+        opts.SpanExporter ??= new CopyingSpanExporter(_spans);
         opts.MetricReader ??= new BaseExportingMetricReader(new InMemoryExporter<Metric>(_metrics));
         opts.LogExporter ??= new CopyingLogExporter(_logs);
         opts.ConsoleWriter ??= _consoleWriter;
@@ -133,10 +146,18 @@ public sealed class O11yRecorder : IDisposable
         Telemetry = O11y.Init(opts);
     }
 
+    /// <summary>Returns the captured SDK activities. Use <see cref="SpanSnapshots"/> for stable values.</summary>
     public IReadOnlyList<Activity> Spans()
     {
         Telemetry.ForceFlush();
-        return [.. _spans];
+        lock (_spans) return _spans.Select(entry => entry.Activity).ToArray();
+    }
+
+    /// <summary>Returns point-in-time span data captured by the recorder's span exporter.</summary>
+    public IReadOnlyList<RecordedSpan> SpanSnapshots()
+    {
+        Telemetry.ForceFlush();
+        lock (_spans) return _spans.Select(entry => entry.Snapshot).ToArray();
     }
 
     /// <summary>Flushes telemetry and returns detached copies of captured SDK logs.</summary>
@@ -218,9 +239,9 @@ public sealed class O11yRecorder : IDisposable
         }
 
         CheckNoSecrets("resource", Telemetry.ResourceAttributes);
-        foreach (var span in Spans())
+        foreach (var span in SpanSnapshots())
         {
-            CheckNoSecrets($"span {span.DisplayName}", span.TagObjects);
+            CheckNoSecrets($"span {span.DisplayName}", span.Attributes);
         }
         foreach (var rec in SinkRecords)
         {
@@ -267,9 +288,10 @@ public sealed class O11yRecorder : IDisposable
 
     private HashSet<(string TraceId, string SpanId)> CorrelatedSpanIds()
     {
-        var spanPairs = Spans()
-            .Where(span => span.TraceId != default && span.SpanId != default)
-            .Select(span => (span.TraceId.ToHexString(), span.SpanId.ToHexString()))
+        var spanPairs = SpanSnapshots()
+            .Select(span => span.Context)
+            .Where(context => context.TraceId != default && context.SpanId != default)
+            .Select(context => (context.TraceId.ToHexString(), context.SpanId.ToHexString()))
             .ToHashSet();
         if (spanPairs.Count == 0) throw new O11yAssertionException("no finished spans recorded");
 

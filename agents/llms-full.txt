@@ -6750,6 +6750,10 @@ it also requires a console log with those IDs. Use
 `AssertTriangle("checkout.duration")` to require an exemplar with the
 same IDs on a specific metric.
 
+`SpanSnapshots()` captures span attributes, events, links, and source
+metadata at export time. Use `Spans()` to inspect the original
+`Activity` objects.
+
 `Logs()` and `SinkRecords` return detached copies of the captured log
 records, including nested attributes and byte arrays. `ConsoleRecords()`
 reads complete lines even while another thread emits logs.
