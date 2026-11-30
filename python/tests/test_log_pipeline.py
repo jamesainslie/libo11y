@@ -1426,6 +1426,39 @@ class _CallbackLogProcessor(LogRecordProcessor):
         return True
 
 
+def test_log_enrichment_preserves_required_wire_fields() -> None:
+    from opentelemetry._logs import SeverityNumber
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+
+    from libo11y.testing import OTLPHTTPReceiver
+
+    def clear_fields(record: ReadWriteLogRecord) -> None:
+        event = record.log_record
+        event.timestamp = None
+        event.observed_timestamp = 0
+        event.severity_number = SeverityNumber.UNSPECIFIED
+        event.severity_text = ""
+        event.body = None
+
+    with OTLPHTTPReceiver() as receiver, start_recorder() as rec:
+        provider = rec.telemetry.logger_provider
+        provider.add_log_record_processor(_CallbackLogProcessor(clear_fields))
+        provider.add_log_record_processor(
+            SimpleLogRecordProcessor(OTLPLogExporter(endpoint=f"{receiver.endpoint}/v1/logs"))
+        )
+        provider.get_logger("direct").emit(body="worker ready")
+
+        [batch] = receiver.received().log_requests
+        [resource] = batch.resource_logs
+        [scope] = resource.scope_logs
+        [record] = scope.log_records
+        assert record.time_unix_nano == record.observed_time_unix_nano > 0
+        assert record.severity_number == SeverityNumber.INFO.value
+        assert record.severity_text == "INFO"
+        assert record.body.WhichOneof("value") == "string_value"
+        assert record.body.string_value == ""
+
+
 def test_log_enrichment_preserves_context_correlation() -> None:
     from opentelemetry.trace import TraceFlags
 

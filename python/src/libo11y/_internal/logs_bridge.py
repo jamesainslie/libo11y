@@ -235,10 +235,20 @@ def _prepare_sdk_attributes(
     return sdk_attributes, raw_attributes
 
 
-def _scrub_log_body(body: AnyValue | None) -> AnyValue | None:
-    if body is None or isinstance(body, (bool, int, float, str, bytes, bytearray)):
-        return body
-    return cast(AnyValue, _scrub_redactables_for_replacer(body, _PositionalMeta()))
+def _ensure_record_fields(rec: LogRecord) -> None:
+    """Fill absent OTLP fields and render protected body values."""
+    if not rec.observed_timestamp:
+        rec.observed_timestamp = time.time_ns()
+    if not rec.timestamp:
+        rec.timestamp = rec.observed_timestamp
+    if rec.severity_number is None or rec.severity_number is SeverityNumber.UNSPECIFIED:
+        rec.severity_number = SeverityNumber.INFO
+    if not rec.severity_text:
+        rec.severity_text = rec.severity_number.name
+    if rec.body is None:
+        rec.body = ""
+    elif not isinstance(rec.body, (bool, int, float, str, bytes, bytearray)):
+        rec.body = cast(AnyValue, _scrub_redactables_for_replacer(rec.body, _PositionalMeta()))
 
 
 def severity_for_level(levelno: int) -> tuple[SeverityNumber, str]:
@@ -334,7 +344,7 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
         """Re-apply SensitivityPolicy after a user processor mutates log_record."""
         log_record.resource = self._resource
         rec = log_record.log_record
-        rec.body = _scrub_log_body(rec.body)
+        _ensure_record_fields(rec)
         orig_attrs = rec.attributes
         if not isinstance(orig_attrs, Mapping) or not orig_attrs:
             return {}
@@ -383,15 +393,7 @@ class _PolicyLogRecordProcessors(SynchronousMultiLogRecordProcessor):
             rec.span_id = sc.span_id
             rec.trace_flags = sc.trace_flags
 
-            if not rec.observed_timestamp:
-                rec.observed_timestamp = time.time_ns()
-            if not rec.timestamp:
-                rec.timestamp = rec.observed_timestamp
-            if rec.severity_number is None or rec.severity_number is SeverityNumber.UNSPECIFIED:
-                rec.severity_number = SeverityNumber.INFO
-            if not rec.severity_text:
-                rec.severity_text = rec.severity_number.name
-            rec.body = "" if rec.body is None else _scrub_log_body(rec.body)
+            _ensure_record_fields(rec)
 
             orig_attrs = rec.attributes
             if orig_attrs:

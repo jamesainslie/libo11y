@@ -83,6 +83,60 @@ def _async_client(rec: Recorder, seen: _Seen, **options: Any) -> httpx.AsyncClie
     return httpx.AsyncClient(transport=transport, follow_redirects=True)
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_httpx_preserves_inner_transport_context_manager(use_async: bool) -> None:
+    from types import TracebackType
+    from typing import Self
+
+    events: list[str] = []
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        assert events == ["enter"]
+        return httpx.Response(200)
+
+    class ScopedTransport(httpx.MockTransport):
+        def __enter__(self) -> Self:
+            events.append("enter")
+            return self
+
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None = None,
+            exc_value: BaseException | None = None,
+            traceback: TracebackType | None = None,
+        ) -> None:
+            assert exc_type is ValueError
+            assert isinstance(exc_value, ValueError)
+            assert traceback is not None
+            events.append("exit")
+
+        async def __aenter__(self) -> Self:
+            return self.__enter__()
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None = None,
+            exc_value: BaseException | None = None,
+            traceback: TracebackType | None = None,
+        ) -> None:
+            self.__exit__(exc_type, exc_value, traceback)
+
+    with start_recorder() as rec, pytest.raises(ValueError, match="scope exit"):
+        inner = ScopedTransport(handle)
+        if use_async:
+            async_transport = o11y_httpx.AsyncTransport(inner, telemetry=rec.telemetry)
+            async with httpx.AsyncClient(transport=async_transport) as client:
+                assert (await client.get("https://example.test/")).status_code == 200
+                raise ValueError("scope exit")
+        else:
+            sync_transport = o11y_httpx.SyncTransport(inner, telemetry=rec.telemetry)
+            with httpx.Client(transport=sync_transport) as client:
+                assert client.get("https://example.test/").status_code == 200
+                raise ValueError("scope exit")
+
+    assert events == ["enter", "exit"]
+
+
 class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
     seen: _Seen
     redirect_to: str = ""
@@ -1331,19 +1385,20 @@ def test_requests_raw_stream_keeps_span_open_after_response_is_collected() -> No
         assert len(_client_spans(rec)) == 1
 
 
-def test_requests_custom_raw_stream_keeps_span_open_after_response_is_collected(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import gc
-    import weakref
-
+@pytest.fixture
+def read_only_raw_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     from requests.adapters import HTTPAdapter
 
     class RawBody:
         __slots__ = ("__dict__",)
 
-        def read(self) -> bytes:
-            return b"ok"
+        def __init__(self) -> None:
+            self.body = b"ok"
+
+        def read(self, amt: int | None = None) -> bytes:
+            size = len(self.body) if amt is None or amt < 0 else amt
+            chunk, self.body = self.body[:size], self.body[size:]
+            return chunk
 
     def send(
         _adapter: HTTPAdapter,
@@ -1357,6 +1412,13 @@ def test_requests_custom_raw_stream_keeps_span_open_after_response_is_collected(
         return response
 
     monkeypatch.setattr(HTTPAdapter, "send", send)
+
+
+@pytest.mark.usefixtures("read_only_raw_adapter")
+def test_requests_custom_raw_stream_keeps_span_open_after_response_is_collected() -> None:
+    import gc
+    import weakref
+
     with start_recorder() as rec, _session(rec) as session:
         response = session.get("https://example.test/", stream=True)
         raw = response.raw
@@ -1368,6 +1430,19 @@ def test_requests_custom_raw_stream_keeps_span_open_after_response_is_collected(
         assert _client_spans(rec) == []
         assert raw.read() == b"ok"
         assert len(_client_spans(rec)) == 1
+
+
+@pytest.mark.usefixtures("read_only_raw_adapter")
+@pytest.mark.parametrize("stream", [False, True], ids=["eager", "iter-content"])
+def test_requests_reads_custom_raw_body_without_stream_method(stream: bool) -> None:
+    with start_recorder() as rec, _session(rec) as session:
+        with session.get("https://example.test/", stream=stream) as response:
+            if stream:
+                assert list(response.iter_content(chunk_size=1)) == [b"o", b"k"]
+            else:
+                assert response.content == b"ok"
+        [span] = _client_spans(rec)
+        assert span.status.status_code is not StatusCode.ERROR
 
 
 def test_requests_exact_length_raw_read_ends_span_without_close() -> None:
