@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using Libo11y.AspNetCore;
 using Libo11y.Db;
+using Libo11y.Spec;
 using Libo11y.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -200,6 +201,71 @@ public sealed class IntegrationsTests
         Assert.Equal(ActivityStatusCode.Error, span.Status);
         Assert.Null(span.StatusDescription);
         Assert.Equal(typeof(InvalidOperationException).FullName, span.GetTagItem("error.type"));
+    }
+
+    [Theory]
+    [InlineData("GET", "GET", "GET", null)]
+    [InlineData("pAtCh", "PATCH", "PATCH", "pAtCh")]
+    [InlineData("QUERY", "QUERY", "QUERY", null)]
+    [InlineData("Custom-Method", "_OTHER", "HTTP", "Custom-Method")]
+    [InlineData("", "_OTHER", "HTTP", null)]
+    public async Task AspNetCoreMiddleware_BoundsMethodLabelsAndSpanNames(
+        string raw, string expectedMethod, string spanMethod, string? original)
+    {
+        using var recorder = new O11yRecorder();
+        var middleware = new O11yHttpMiddleware(_ =>
+        {
+            O11yHttpMiddleware.SetRoute("/orders/{id}");
+            return Task.CompletedTask;
+        }, new O11yHttpMiddlewareOptions { Telemetry = recorder.Telemetry, CanonicalLine = true });
+        var context = new DefaultHttpContext();
+        context.Request.Method = raw;
+
+        await middleware.InvokeAsync(context);
+
+        var span = Assert.Single(recorder.Spans());
+        Assert.Equal($"{spanMethod} /orders/{{id}}", span.DisplayName);
+        Assert.Equal(expectedMethod, span.GetTagItem("http.request.method"));
+        Assert.Equal(original, span.GetTagItem("http.request.method_original"));
+        var summary = Assert.Single(recorder.SinkRecords, record => record.EventName == SpecEvents.RequestSummary);
+        Assert.Equal(expectedMethod, summary.Attributes["http.request.method"]);
+        Assert.Equal(original, summary.Attributes.GetValueOrDefault("http.request.method_original"));
+        AssertHttpMethodMetric(recorder, "http.server.request.duration", expectedMethod);
+    }
+
+    [Theory]
+    [InlineData("GET", "GET", "GET", null)]
+    [InlineData("pAtCh", "PATCH", "PATCH", "pAtCh")]
+    [InlineData("Custom-Method", "_OTHER", "HTTP", "Custom-Method")]
+    public async Task HttpMessageHandler_BoundsMethodLabelsAndSpanNames(
+        string raw, string expectedMethod, string spanMethod, string? original)
+    {
+        using var recorder = new O11yRecorder();
+        using var client = new HttpClient(new O11yHttpMessageHandler(recorder.Telemetry,
+            innerHandler: new StubHttpHandler(request => Assert.Equal(raw, request.Method.Method))));
+        using var request = new HttpRequestMessage(new HttpMethod(raw), "https://example.test/orders");
+        using var response = await client.SendAsync(request);
+
+        var span = Assert.Single(recorder.Spans());
+        Assert.Equal(spanMethod, span.DisplayName);
+        Assert.Equal(expectedMethod, span.GetTagItem("http.request.method"));
+        Assert.Equal(original, span.GetTagItem("http.request.method_original"));
+        AssertHttpMethodMetric(recorder, "http.client.request.duration", expectedMethod);
+    }
+
+    private static void AssertHttpMethodMetric(O11yRecorder recorder, string name, string expectedMethod)
+    {
+        var metric = Assert.Single(recorder.Metrics(), metric => metric.Name == name);
+        var points = new List<Dictionary<string, object?>>();
+        foreach (ref readonly var point in metric.GetMetricPoints())
+        {
+            var tags = new Dictionary<string, object?>();
+            foreach (var tag in point.Tags) tags.Add(tag.Key, tag.Value);
+            points.Add(tags);
+        }
+        var attributes = Assert.Single(points);
+        Assert.Equal(expectedMethod, attributes["http.request.method"]);
+        Assert.DoesNotContain("http.request.method_original", attributes.Keys);
     }
 
     private sealed class StubHttpHandler(Action<HttpRequestMessage> onRequest) : HttpMessageHandler

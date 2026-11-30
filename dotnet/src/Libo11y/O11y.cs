@@ -25,6 +25,10 @@ public static class O11y
 {
     private static readonly object GlobalLock = new();
     private static InjectedComponents? _globalClaim;
+    private static HttpRequestMethods? _globalHttpMethods;
+
+    internal static HttpRequestMethods GlobalHttpMethods =>
+        Volatile.Read(ref _globalHttpMethods) ?? HttpRequestMethods.Default;
 
     /// <summary>
     /// The libo11y .NET release this assembly was built from, such as <c>0.1.0</c>.
@@ -87,14 +91,20 @@ public static class O11y
 
     public static void ResetGlobalForTesting()
     {
-        lock (GlobalLock) _globalClaim = null;
+        lock (GlobalLock)
+        {
+            _globalClaim = null;
+            Volatile.Write(ref _globalHttpMethods, null);
+        }
     }
 
     private static void ReleaseGlobalClaim(InjectedComponents claim)
     {
         lock (GlobalLock)
         {
-            if (ReferenceEquals(_globalClaim, claim)) _globalClaim = null;
+            if (!ReferenceEquals(_globalClaim, claim)) return;
+            _globalClaim = null;
+            Volatile.Write(ref _globalHttpMethods, null);
         }
     }
 
@@ -601,6 +611,7 @@ public static class O11y
             loggerFactory: loggerFactory,
             logRouter: router,
             propagator: propagator,
+            httpMethods: HttpRequestMethods.FromEnvironment(envMap.GetValueOrDefault("OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS")),
             resourceAttributes: res.Attributes,
             schemaUrl: res.SchemaUrl,
             policy: policy,
@@ -615,6 +626,7 @@ public static class O11y
             {
                 if (!ReferenceEquals(_globalClaim, injected)) throw new AlreadySetupException();
                 Sdk.SetDefaultTextMapPropagator(propagator);
+                Volatile.Write(ref _globalHttpMethods, telemetry.HttpMethods);
             }
         }
 

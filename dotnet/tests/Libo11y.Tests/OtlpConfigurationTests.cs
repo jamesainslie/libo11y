@@ -73,6 +73,47 @@ public sealed class OtlpConfigurationTests
     }
 
     [Theory]
+    [InlineData(false, "GET")]
+    [InlineData(true, "GET")]
+    [InlineData(false, "mkcol")]
+    [InlineData(true, "mkcol")]
+    [InlineData(false, "_OTHER")]
+    public async Task HttpMethods_UseTheSelectedEnvironmentForBothIntegrations(bool global, string unknown)
+    {
+        const string custom = "Custom-Method";
+        var spans = new List<Activity>();
+        var options = OtlpOptions("http-known-methods", new Dictionary<string, string>
+        {
+            ["OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS"] = $" {custom}, ,MKCOL, _OTHER ",
+            ["OTEL_METRICS_EXPORTER"] = "none",
+            ["OTEL_LOGS_EXPORTER"] = "none",
+        });
+        options.SpanExporter = new InMemoryExporter<Activity>(spans);
+        using var telemetry = global ? O11y.Setup(options) : O11y.Init(options);
+        var handle = global ? null : telemetry;
+
+        var middleware = new O11yHttpMiddleware(_ => Task.CompletedTask,
+            new O11yHttpMiddlewareOptions { Telemetry = handle });
+        var context = new DefaultHttpContext();
+        context.Request.Method = custom;
+        await middleware.InvokeAsync(context);
+
+        using var client = new HttpClient(new O11yHttpMessageHandler(handle, innerHandler: new OkHttpHandler()));
+        using var request = new HttpRequestMessage(new HttpMethod(unknown), "https://example.test/");
+        using var response = await client.SendAsync(request);
+        Assert.True(telemetry.ForceFlush());
+
+        var server = Assert.Single(spans, span => span.Kind == ActivityKind.Server);
+        Assert.Equal(custom, server.DisplayName);
+        Assert.Equal(custom, server.GetTagItem("http.request.method"));
+        Assert.Null(server.GetTagItem("http.request.method_original"));
+        var outbound = Assert.Single(spans, span => span.Kind == ActivityKind.Client);
+        Assert.Equal("HTTP", outbound.DisplayName);
+        Assert.Equal("_OTHER", outbound.GetTagItem("http.request.method"));
+        Assert.Equal(unknown == "_OTHER" ? null : unknown, outbound.GetTagItem("http.request.method_original"));
+    }
+
+    [Theory]
     [InlineData(false, null, null, true)]
     [InlineData(false, "true", null, false)]
     [InlineData(false, "true", "false", true)]

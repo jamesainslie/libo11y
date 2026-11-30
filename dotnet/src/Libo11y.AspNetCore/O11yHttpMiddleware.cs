@@ -125,10 +125,11 @@ public sealed class O11yHttpMiddleware
     private async Task InvokeRequestAsync(
         HttpContext context, string rawPath, ActivityContext parent, ActivityLink[]? links)
     {
-        string method = context.Request.Method.ToUpperInvariant();
+        var methods = _telemetry?.HttpMethods ?? O11y.GlobalHttpMethods;
+        var (method, originalMethod, spanMethod) = methods.Normalize(context.Request.Method);
         string scheme = string.IsNullOrEmpty(context.Request.Scheme) ? "http" : context.Request.Scheme;
         string? initialRoute = ResolveRoute(context);
-        string spanName = string.IsNullOrEmpty(initialRoute) ? method : $"{method} {initialRoute}";
+        string spanName = string.IsNullOrEmpty(initialRoute) ? spanMethod : $"{spanMethod} {initialRoute}";
 
         var prevRoute = RouteOverride.Value;
         var routeBox = new RouteBox();
@@ -140,6 +141,7 @@ public sealed class O11yHttpMiddleware
 
         using var activity = _source?.StartActivity(spanName, ActivityKind.Server, parent, links: links);
         activity?.SetTag("http.request.method", method);
+        if (originalMethod is not null) activity?.SetTag("http.request.method_original", originalMethod);
         activity?.SetTag("url.path", rawPath);
         activity?.SetTag("url.scheme", scheme);
         if (!string.IsNullOrEmpty(initialRoute)) activity?.SetTag("http.route", initialRoute);
@@ -194,7 +196,7 @@ public sealed class O11yHttpMiddleware
                 if (!string.IsNullOrEmpty(finalRoute))
                 {
                     activity.SetTag("http.route", finalRoute);
-                    activity.DisplayName = $"{method} {finalRoute}";
+                    activity.DisplayName = $"{spanMethod} {finalRoute}";
                 }
                 activity.SetTag("http.response.status_code", statusCode);
                 if (statusCode >= 500 && error is null)
@@ -225,6 +227,7 @@ public sealed class O11yHttpMiddleware
             {
                 var summary = rec.Snapshot();
                 summary["http.request.method"] = method;
+                if (originalMethod is not null) summary["http.request.method_original"] = originalMethod;
                 summary["http.response.status_code"] = statusCode;
                 summary["url.path"] = rawPath;
                 summary[SpecAttributes.Duration] = durationSec;
