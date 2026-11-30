@@ -59,40 +59,54 @@ public sealed class SensitivityPolicy
     private readonly FrozenDictionary<string, Sensitivity> _appClasses;
     private readonly ViolationRecorder? _recorder;
 
-    public static FrozenDictionary<string, Sensitivity> LoadAppRegistries(IReadOnlyList<string> sources)
+    public static FrozenDictionary<string, Sensitivity> LoadAppRegistries(IReadOnlyList<string> sources) =>
+        LoadAppRegistries(sources, [], []);
+
+    internal static FrozenDictionary<string, Sensitivity> LoadAppRegistries(
+        IReadOnlyList<string> legacySources,
+        IReadOnlyList<string> files,
+        IReadOnlyList<string> yaml)
     {
-        if (sources.Count == 0)
+        if (legacySources.Count == 0 && files.Count == 0 && yaml.Count == 0)
         {
             return FrozenDictionary<string, Sensitivity>.Empty;
         }
         var byNs = new Dictionary<string, string>(StringComparer.Ordinal);
         var classes = new Dictionary<string, Sensitivity>(StringComparer.Ordinal);
-        foreach (string src in sources)
-        {
-            CompiledAppRegistry compiled;
-            try
-            {
-                compiled = File.Exists(src)
-                    ? AppRegistryValidator.LoadFile(src)
-                    : AppRegistryValidator.Compile(AppRegistryValidator.Parse(src), "<inline>");
-            }
-            catch (Exception ex) when (ex is IOException or AppRegistryParseException or AppRegistryValidationException)
-            {
-                throw new InvalidAppRegistryException($"o11y: invalid application registry: {ex.Message}", ex);
-            }
 
-            if (byNs.TryGetValue(compiled.Namespace, out string? prev))
+        try
+        {
+            foreach (string source in legacySources)
+            {
+                Add(File.Exists(source) ? AppRegistryValidator.LoadFile(source) : LoadInline(source));
+            }
+            foreach (string file in files) Add(AppRegistryValidator.LoadFile(file));
+            foreach (string document in yaml) Add(LoadInline(document));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+            or NotSupportedException or AppRegistryParseException or AppRegistryValidationException)
+        {
+            throw new InvalidAppRegistryException($"o11y: invalid application registry: {ex.Message}", ex);
+        }
+        return classes.ToFrozenDictionary();
+
+        static CompiledAppRegistry LoadInline(string document) =>
+            AppRegistryValidator.Compile(AppRegistryValidator.Parse(document), "<inline>");
+
+        void Add(CompiledAppRegistry compiled)
+        {
+            string source = compiled.Source ?? "<inline>";
+            if (byNs.TryGetValue(compiled.Namespace, out string? previous))
             {
                 throw new InvalidAppRegistryException(
-                    $"o11y: invalid application registry: duplicate namespace '{compiled.Namespace}' declared in {prev} and {compiled.Source}");
+                    $"o11y: invalid application registry: duplicate namespace '{compiled.Namespace}' declared in {previous} and {source}");
             }
-            byNs[compiled.Namespace] = compiled.Source ?? "<inline>";
+            byNs.Add(compiled.Namespace, source);
             foreach (var (k, v) in compiled.Classes)
             {
                 classes[k] = v;
             }
         }
-        return classes.ToFrozenDictionary();
     }
 
     public SensitivityPolicy(

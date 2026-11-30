@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RedactedValue` applies capture-time redaction when an annotated object is formatted or serialized as JSON.
 - Register a Generic Host telemetry handle with `IServiceCollection.AddO11y()` and route host logs with `ILoggingBuilder.AddO11y()`. ASP.NET Core `UseO11y()` resolves the handle from services when middleware options leave it unset.
 - Instrument ADO.NET command execution with synchronous and asynchronous methods on `O11yDbClient`. `ExecuteAsync` also measures cancellation-aware delegates through completion.
+- Configure application registry paths with `AppRegistryFiles` and inline documents with `AppRegistryYaml`.
 
 ### Changed
 
@@ -23,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report application registry permission errors as `InvalidAppRegistryException`.
 - Protect annotated fields and nested public members, keep stricter inherited rules, count Unicode scalars in masks, and redact on unknown tags.
 - Filter native metric tags before aggregation and exemplar sampling, and isolate handle-owned meters with the same name.
 - Preserve structured `ILogger` message templates across console, OTLP and extra sinks so classified values stay in attributes.

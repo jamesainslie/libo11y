@@ -235,7 +235,8 @@ public static class O11y
             if (sdkConfiguration is not null) services.AddSingleton<IConfiguration>(sdkConfiguration);
         }
 
-        var appClasses = SensitivityPolicy.LoadAppRegistries(options.AppRegistries);
+        var appClasses = SensitivityPolicy.LoadAppRegistries(
+            options.AppRegistries, options.AppRegistryFiles, options.AppRegistryYaml);
         var violationRecorder = new ViolationRecorder();
         var policy = new SensitivityPolicy(options.PiiMode, options.PiiHashKey, appClasses, violationRecorder);
 
