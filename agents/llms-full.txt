@@ -6661,10 +6661,12 @@ reader. Reader instrumentation measures the call that opens the reader.
 `ExecuteAsync` also accepts a cancellation-aware delegate for other drivers.
 
 Each call records `db.client.operation.duration` when telemetry is supplied.
-Client spans require an active parent. For supported SQL dialects, text
-commands can include `db.query.text` after literal sanitization. Stored
-procedure commands use the operation label `CALL`. Table-direct commands
-use `SELECT`. Both omit the command text.
+Client spans require an active parent. Spans and metrics share the operation
+label and include `db.collection.name` when a complete, sanitized statement
+identifies one table. Span names use the operation and collection when available.
+For supported SQL dialects, text commands can include `db.query.text` after
+literal sanitization. Stored procedure commands use the operation label
+`CALL`. Table-direct commands use `SELECT`. Both omit the command text.
 
 ### Logging
 

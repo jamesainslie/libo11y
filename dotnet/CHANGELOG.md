@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Name database spans with the operation and collection when available. Keep the database name in `db.namespace`.
 - Include `O11yHttpMessageHandler` and `IHttpClientBuilder.AddO11y()` in the core package. The ASP.NET Core assembly forwards both types for binary compatibility.
 - `Telemetry.CreateMeter` returns a native `System.Diagnostics.Metrics.Meter`. Use the returned meter directly where code previously accessed `RawMeter`.
 - `Detached.StartLinked` returns a disposable `Detached.LinkedScope`. Keep the scope in the `using` declaration and access the optional span through `scope.Activity`.
@@ -31,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Apply log attribute policy once before fan-out and reserve `trace_id` and `span_id` for correlation.
 - Classify span attributes, events and links before export, and preserve the provider resource for injected exporters.
 - Sanitize SQL for PostgreSQL, SQLite, MySQL and MariaDB. Omit query text for ambiguous statements and unsupported systems, bound it to 4096 UTF-8 bytes, and keep driver messages out of span status.
+- Derive bounded database operation and collection labels from SQL. Preserve whitespace inside quoted identifiers and omit the collection for statements with multiple or ambiguous sources.
 - Redact presigned URL credentials and omit exception messages from HTTP spans. Public ASP.NET Core endpoints start a new trace, link the incoming trace, and discard inbound baggage. Request baggage stays local to the request.
 - Honor HTTP client propagation filters on the default transport. With a filter, the client returns redirects to the caller so the destination can be checked on a separate request.
 - Honor each concurrent shutdown caller's wait deadline while sharing one provider shutdown and its final result.
