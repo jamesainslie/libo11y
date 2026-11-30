@@ -367,6 +367,11 @@ class HttpObservationTomcatIntegrationTest {
         private final List<StructuredLogger.LogEntry> entries = new CopyOnWriteArrayList<>();
 
         @Bean
+        TomcatRequestCompletion requestCompletion() {
+            return new TomcatRequestCompletion();
+        }
+
+        @Bean
         O11yOptionsCustomizer testExportersCustomizer() {
             return b -> b.consoleOutput(console)
                     .addSpanProcessor(SimpleSpanProcessor.create(spanExporter))
@@ -388,6 +393,9 @@ class HttpObservationTomcatIntegrationTest {
     private O11yRecorder recorder;
 
     @Autowired
+    private TomcatRequestCompletion requestCompletion;
+
+    @Autowired
     private Environment environment;
 
     @Autowired
@@ -407,35 +415,23 @@ class HttpObservationTomcatIntegrationTest {
                 .uri(URI.create("http://127.0.0.1:" + port + path))
                 .method(method, HttpRequest.BodyPublishers.noBody());
         headers.forEach(req::header);
-        return http.send(req.build(), HttpResponse.BodyHandlers.ofString());
+        return requestCompletion.send(http, req);
     }
 
-    private SpanData awaitServerSpan() throws InterruptedException {
-        long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
-        while (System.nanoTime() < deadline) {
-            var found = recorder.spans().stream()
-                    .filter(s -> s.getKind() == SpanKind.SERVER)
-                    .findFirst();
-            if (found.isPresent()) {
-                return found.get();
-            }
-            Thread.sleep(10);
-        }
-        throw new AssertionError("timed out waiting for SERVER span; spans=" + recorder.spans());
+    private SpanData onlyServerSpan() {
+        List<SpanData> serverSpans = recorder.spans().stream()
+                .filter(s -> s.getKind() == SpanKind.SERVER)
+                .toList();
+        assertEquals(1, serverSpans.size(), () -> "must have exactly one SERVER span: " + serverSpans);
+        return serverSpans.getFirst();
     }
 
-    private StructuredLogger.LogEntry awaitSummary() throws InterruptedException {
-        long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
-        while (System.nanoTime() < deadline) {
-            var found = recorder.entries().stream()
-                    .filter(e -> Spec.Events.REQUEST_SUMMARY.equals(e.eventName()))
-                    .findFirst();
-            if (found.isPresent()) {
-                return found.get();
-            }
-            Thread.sleep(10);
-        }
-        throw new AssertionError("timed out waiting for request summary; entries=" + recorder.entries());
+    private StructuredLogger.LogEntry requestSummary() {
+        var entries = recorder.entries();
+        return entries.stream()
+                .filter(e -> Spec.Events.REQUEST_SUMMARY.equals(e.eventName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("missing request summary: " + entries));
     }
 
     @Test
@@ -451,7 +447,7 @@ class HttpObservationTomcatIntegrationTest {
         assertEquals(200, res.statusCode());
         assertEquals("order:42", res.body());
 
-        SpanData serverSpan = awaitServerSpan();
+        SpanData serverSpan = onlyServerSpan();
         assertEquals("GET /orders/{id}", serverSpan.getName());
         assertEquals(inboundTraceId, serverSpan.getTraceId());
         assertEquals("GET", serverSpan.getAttributes().get(AttributeKey.stringKey("http.request.method")));
@@ -464,7 +460,7 @@ class HttpObservationTomcatIntegrationTest {
         assertEquals(StatusCode.UNSET, serverSpan.getStatus().getStatusCode());
 
         // Request summary preserved HTTP-owned keys and merged child keys
-        var summary = awaitSummary();
+        var summary = requestSummary();
         assertEquals(inboundTraceId, summary.traceId());
         assertEquals("GET", summary.attributes().get("http.request.method"));
         assertEquals("/orders/42", summary.attributes().get("url.path"));
@@ -501,7 +497,7 @@ class HttpObservationTomcatIntegrationTest {
         // Non-standard method -> _OTHER + http.request.method_original
         HttpResponse<String> custom = send("PURGE", "/custom", Map.of());
         assertEquals(200, custom.statusCode());
-        SpanData customSpan = awaitServerSpan();
+        SpanData customSpan = onlyServerSpan();
         assertEquals("HTTP /custom", customSpan.getName());
         assertEquals("_OTHER", customSpan.getAttributes().get(AttributeKey.stringKey("http.request.method")));
         assertEquals("PURGE", customSpan.getAttributes().get(AttributeKey.stringKey("http.request.method_original")));
@@ -510,7 +506,7 @@ class HttpObservationTomcatIntegrationTest {
         recorder.reset();
         HttpResponse<String> r404 = send("GET", "/not-found", Map.of());
         assertEquals(404, r404.statusCode());
-        SpanData s404 = awaitServerSpan();
+        SpanData s404 = onlyServerSpan();
         assertEquals(StatusCode.UNSET, s404.getStatus().getStatusCode());
         assertNull(s404.getAttributes().get(AttributeKey.stringKey("error.type")));
 
@@ -518,7 +514,7 @@ class HttpObservationTomcatIntegrationTest {
         recorder.reset();
         HttpResponse<String> r500 = send("GET", "/server-error", Map.of());
         assertEquals(500, r500.statusCode());
-        SpanData s500 = awaitServerSpan();
+        SpanData s500 = onlyServerSpan();
         assertEquals(StatusCode.ERROR, s500.getStatus().getStatusCode());
         assertEquals("500", s500.getAttributes().get(AttributeKey.stringKey("error.type")));
         assertEquals("", s500.getStatus().getDescription());
@@ -529,11 +525,7 @@ class HttpObservationTomcatIntegrationTest {
         recorder.reset();
         HttpResponse<String> boom = send("GET", "/boom", Map.of());
         assertEquals(500, boom.statusCode());
-        SpanData boomSpan = awaitServerSpan();
-        List<SpanData> serverSpans = recorder.spans().stream()
-                .filter(s -> s.getKind() == SpanKind.SERVER)
-                .toList();
-        assertEquals(1, serverSpans.size(), "must not create an orphan SERVER span for /error: " + serverSpans);
+        SpanData boomSpan = onlyServerSpan();
         assertEquals("GET /boom", boomSpan.getName());
         assertEquals("/boom", boomSpan.getAttributes().get(AttributeKey.stringKey("http.route")));
         assertEquals(StatusCode.ERROR, boomSpan.getStatus().getStatusCode());
@@ -546,11 +538,11 @@ class HttpObservationTomcatIntegrationTest {
         recorder.reset();
         HttpResponse<String> unmapped404 = send("GET", "/no-such-route", Map.of());
         assertEquals(404, unmapped404.statusCode());
-        SpanData unmappedSpan = awaitServerSpan();
+        SpanData unmappedSpan = onlyServerSpan();
         assertEquals(404L, unmappedSpan.getAttributes().get(AttributeKey.longKey("http.response.status_code")));
         assertEquals(StatusCode.UNSET, unmappedSpan.getStatus().getStatusCode());
         assertNull(unmappedSpan.getAttributes().get(AttributeKey.stringKey("error.type")));
-        var unmappedSummary = awaitSummary();
+        var unmappedSummary = requestSummary();
         assertEquals(Spec.Outcome.SUCCESS.value(), unmappedSummary.attributes().get(Spec.Attributes.OUTCOME.getKey()));
         assertNull(unmappedSummary.attributes().get("error.type"));
         assertNull(unmappedSummary.attributes().get("exception.message"));
@@ -559,11 +551,11 @@ class HttpObservationTomcatIntegrationTest {
         recorder.reset();
         HttpResponse<String> badReq = send("GET", "/bad-request-ex", Map.of());
         assertEquals(400, badReq.statusCode());
-        SpanData badReqSpan = awaitServerSpan();
+        SpanData badReqSpan = onlyServerSpan();
         assertEquals(400L, badReqSpan.getAttributes().get(AttributeKey.longKey("http.response.status_code")));
         assertEquals(StatusCode.UNSET, badReqSpan.getStatus().getStatusCode());
         assertNull(badReqSpan.getAttributes().get(AttributeKey.stringKey("error.type")));
-        var badReqSummary = awaitSummary();
+        var badReqSummary = requestSummary();
         assertEquals(Spec.Outcome.SUCCESS.value(), badReqSummary.attributes().get(Spec.Attributes.OUTCOME.getKey()));
         assertNull(badReqSummary.attributes().get("error.type"));
         assertNull(badReqSummary.attributes().get("exception.message"));
@@ -572,9 +564,9 @@ class HttpObservationTomcatIntegrationTest {
         recorder.reset();
         HttpResponse<String> matrixRes = send("GET", "/orders/42;jsessionid=SECRET_SESSION_ID", Map.of());
         assertEquals(200, matrixRes.statusCode());
-        SpanData matrixSpan = awaitServerSpan();
+        SpanData matrixSpan = onlyServerSpan();
         assertEquals("/orders/42", matrixSpan.getAttributes().get(AttributeKey.stringKey("url.path")));
-        var matrixSummary = awaitSummary();
+        var matrixSummary = requestSummary();
         assertEquals("/orders/42", matrixSummary.attributes().get("url.path"));
     }
 
@@ -608,49 +600,49 @@ class HttpObservationTomcatIntegrationTest {
     void asyncCallableDeferredThrowingCallableAndSpringAsync() throws Exception {
         // Callable
         assertEquals("callable-ok", send("GET", "/callable", Map.of()).body());
-        SpanData callableServer = awaitServerSpan();
+        SpanData callableServer = onlyServerSpan();
         SpanData callableChild = recorder.spans().stream()
                 .filter(s -> "callable.work".equals(s.getName()))
                 .findFirst()
                 .orElseThrow();
         assertEquals(callableServer.getTraceId(), callableChild.getTraceId());
-        var callableSummary = awaitSummary();
+        var callableSummary = requestSummary();
         assertEquals(true, callableSummary.attributes().get("callable.ran"));
 
         // DeferredResult with ContextSnapshot
         recorder.reset();
         assertEquals("deferred-ok", send("GET", "/deferred", Map.of()).body());
-        SpanData deferredServer = awaitServerSpan();
+        SpanData deferredServer = onlyServerSpan();
         SpanData deferredChild = recorder.spans().stream()
                 .filter(s -> "deferred.work".equals(s.getName()))
                 .findFirst()
                 .orElseThrow();
         assertEquals(deferredServer.getTraceId(), deferredChild.getTraceId());
-        var deferredSummary = awaitSummary();
+        var deferredSummary = requestSummary();
         assertEquals(true, deferredSummary.attributes().get("deferred.ran"));
 
         // Throwing Callable
         recorder.reset();
         assertEquals(500, send("GET", "/callable-boom", Map.of()).statusCode());
-        SpanData boomCallable = awaitServerSpan();
+        SpanData boomCallable = onlyServerSpan();
         assertEquals(StatusCode.ERROR, boomCallable.getStatus().getStatusCode());
         assertEquals(
                 "java.lang.IllegalArgumentException",
                 boomCallable.getAttributes().get(AttributeKey.stringKey("error.type")));
-        var boomSummary = awaitSummary();
+        var boomSummary = requestSummary();
         assertEquals(Spec.Outcome.FAILURE.value(), boomSummary.attributes().get(Spec.Attributes.OUTCOME.getKey()));
 
         // @Async WITHOUT Spring Security
         recorder.reset();
         assertEquals("async-done", send("GET", "/async-op", Map.of()).body());
-        SpanData asyncServer = awaitServerSpan();
+        SpanData asyncServer = onlyServerSpan();
         SpanData asyncChild = recorder.spans().stream()
                 .filter(s -> "async.child".equals(s.getName()))
                 .findFirst()
                 .orElseThrow();
         assertEquals(asyncServer.getTraceId(), asyncChild.getTraceId());
         assertEquals(asyncServer.getSpanId(), asyncChild.getParentSpanId());
-        var asyncSummary = awaitSummary();
+        var asyncSummary = requestSummary();
         assertEquals("ran", asyncSummary.attributes().get("async.worker"));
     }
 
@@ -661,7 +653,8 @@ class HttpObservationTomcatIntegrationTest {
         assertEquals(200, res.statusCode());
         assertNotNull(lastDownstreamTraceparent.get());
 
-        SpanData serverSpan = awaitServerSpan();
+        SpanData serverSpan = onlyServerSpan();
+        assertEquals("/call-clients", serverSpan.getAttributes().get(AttributeKey.stringKey("http.route")));
         List<SpanData> clientSpans = recorder.spans().stream()
                 .filter(s -> s.getKind() == SpanKind.CLIENT)
                 .toList();
@@ -723,7 +716,7 @@ class HttpObservationTomcatIntegrationTest {
         } catch (IOException ignored) {
             // Expected when Tomcat aborts the connection after a mid-stream throw.
         }
-        SpanData span = awaitServerSpan();
+        SpanData span = onlyServerSpan();
         assertEquals(StatusCode.ERROR, span.getStatus().getStatusCode());
         assertEquals("", span.getStatus().getDescription());
         assertTrue(span.getEvents().isEmpty());
@@ -731,7 +724,7 @@ class HttpObservationTomcatIntegrationTest {
                 IllegalStateException.class.getName(), span.getAttributes().get(AttributeKey.stringKey("error.type")));
         assertEquals(200L, span.getAttributes().get(AttributeKey.longKey("http.response.status_code")));
 
-        var summary = awaitSummary();
+        var summary = requestSummary();
         assertEquals(Spec.Outcome.FAILURE.value(), summary.attributes().get(Spec.Attributes.OUTCOME.getKey()));
         assertEquals(IllegalStateException.class.getName(), summary.attributes().get("error.type"));
     }
