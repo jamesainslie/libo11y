@@ -167,7 +167,12 @@ public sealed class O11yOptions
     /// <summary>Supplies an exporter for classified spans in place of the configured span exporter.</summary>
     public BaseExporter<Activity>? SpanExporter { get; set; }
     /// <summary>Adds span processors. Their end callbacks receive classified spans.</summary>
-    /// <remarks>On shared sources, end callbacks can receive a copy with the original trace and span IDs.</remarks>
+    /// <remarks>
+    /// Start callbacks receive the live activity. An end callback can receive a copy when multiple handles
+    /// record the activity or the activity needs a per-handle sampling adjustment.
+    /// Copies preserve trace and span IDs and custom property values.
+    /// Use a unique activity custom property key to carry processor state between callbacks.
+    /// </remarks>
     public List<BaseProcessor<Activity>> SpanProcessors { get; set; } = [];
     /// <summary>Supplies a metric reader in place of the configured metric export pipeline.</summary>
     public MetricReader? MetricReader { get; set; }
