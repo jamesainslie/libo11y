@@ -136,6 +136,68 @@ public sealed class IntegrationsTests
         }
     }
 
+    [Theory]
+    [InlineData("/debug/*", "/debug/state", true)]
+    [InlineData("/debug/*", "/debug/nested/state", false)]
+    [InlineData("/debug/*state", "/debug/statestate", true)]
+    [InlineData("/files/\\*", "/files/*", true)]
+    [InlineData("/files/\\?", "/files/?", true)]
+    [InlineData("/files/?", "/files/🧪", true)]
+    [InlineData("/files/?", "/files//", false)]
+    [InlineData("/files/??", "/files/🧪", false)]
+    [InlineData("/files/[🧠-🧬]", "/files/🧪", true)]
+    [InlineData("/files/[^a-z]", "/files/7", true)]
+    [InlineData("/files/[^a-z]", "/files/m", false)]
+    [InlineData("/files/[\\-\\]]", "/files/]", true)]
+    [InlineData("/api[/]health", "/api/health", true)]
+    [InlineData("/health", "/health\n", false)]
+    [InlineData("/health/[]", "/health/[]", false)]
+    [InlineData("/health/[0-]", "/health/[0-]", false)]
+    [InlineData("/health/\\", "/health/\\", false)]
+    public void AspNetCorePathGlob_MatchesGoPathSyntax(string pattern, string path, bool expected)
+    {
+        Assert.Equal(expected, O11yHttpMiddleware.MatchGlob(pattern, path));
+    }
+
+    [Theory]
+    [InlineData("/health/[12]", "/health/2", true)]
+    [InlineData("/health/*", "/health/2/nested", false)]
+    [InlineData("/health/[2-]", "/health/[2-]", false)]
+    public async Task AspNetCoreMiddleware_UsesPathGlobsToSkipInstrumentation(string pattern, string path, bool ignored)
+    {
+        using var recorder = new O11yRecorder();
+        bool reached = false;
+        var middleware = new O11yHttpMiddleware(_ =>
+        {
+            reached = true;
+            return Task.CompletedTask;
+        }, new O11yHttpMiddlewareOptions
+        {
+            Telemetry = recorder.Telemetry,
+            CanonicalLine = true,
+            IgnorePaths = [pattern],
+        });
+        var request = new DefaultHttpContext();
+        request.Request.Method = "GET";
+        request.Request.Path = path;
+
+        await middleware.InvokeAsync(request);
+
+        Assert.True(reached);
+        if (ignored)
+        {
+            Assert.Empty(recorder.Spans());
+            Assert.Empty(recorder.SinkRecords);
+            Assert.Empty(recorder.Metrics());
+        }
+        else
+        {
+            Assert.Single(recorder.Spans());
+            Assert.Single(recorder.SinkRecords);
+            Assert.Single(recorder.Metrics());
+        }
+    }
+
     [Fact]
     public async Task AspNetCoreMiddleware_RecordsSemconvSpanMetricsServerTimingAndCanonicalLine()
     {
