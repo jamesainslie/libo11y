@@ -212,7 +212,14 @@ internal sealed class TraceSources : IDisposable
         state.Results.Add(_owner, new SamplingResult(sample.Decision, sample.Attributes,
             sample.TraceStateString ?? parent.TraceState));
         state.UpdateLiveTags(tags, sample);
-        state.UpdateLiveTraceState(ref options, result, sample.TraceStateString);
+
+        string? liveTraceState = sample.TraceStateString;
+        if (liveTraceState is null && parent.TraceState != options.Parent.TraceState)
+        {
+            // An empty value stops Activity from inheriting the other handle's live trace state.
+            liveTraceState = parent.TraceState ?? string.Empty;
+        }
+        state.UpdateLiveTraceState(ref options, result, liveTraceState);
         return result;
     }
 
