@@ -6591,6 +6591,10 @@ When a formatter or attribute callback throws, the logger drops that record.
 A sink failure leaves the remaining sinks available. During setup, a failed
 startup canary still fails initialization.
 
+Log attribute traversal stops at 2048 nodes. The logger omits any remaining
+members. PII hashing uses the bounded prefix of a lazy enumerable. Arrays
+and lists keep their canonical length with truncation markers.
+
 ### Detached jobs
 
 Capture the carrier while the enqueue activity is active, then store the text

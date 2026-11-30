@@ -131,9 +131,15 @@ internal sealed class O11yLogRouter(
         Func<TState, Exception?, string> formatter, IExternalScopeProvider scopes) =>
         EmitCore(level, (state, exception, formatter, scopes), static input =>
         {
-            var attrs = new Dictionary<string, object?>(StringComparer.Ordinal);
-            input.scopes.ForEachScope(static (scope, target) => AddStructuredState(scope, target), attrs);
-            string? template = AddStructuredState(input.state, attrs);
+            var message = new StructuredAttributes(PiiTokenizer.MaxCompositeNodes);
+            string? template = message.Read(input.state);
+            var attrs = message.Values;
+            if (message.Remaining > 0)
+            {
+                var scopeAttrs = new StructuredAttributes(message.Remaining);
+                input.scopes.ForEachScope(static (scope, target) => target.Read(scope), scopeAttrs);
+                foreach (var (key, value) in scopeAttrs.Values) attrs.TryAdd(key, value);
+            }
             if (input.exception is { } error)
             {
                 string type = error.GetType().FullName ?? error.GetType().Name;
@@ -141,7 +147,10 @@ internal sealed class O11yLogRouter(
                 attrs["exception.message"] = error.Message;
                 attrs["error.type"] = type;
             }
-            return (template ?? input.formatter(input.state, input.exception), attrs);
+            // A truncated structured state may carry its template after the last field we read.
+            return (template ?? (message.Remaining == 0
+                ? "Log state truncated"
+                : input.formatter(input.state, input.exception)), attrs);
         }, categoryName: categoryName, loggerEventId: eventId);
 
     private void EmitCore<TInput>(
@@ -169,16 +178,9 @@ internal sealed class O11yLogRouter(
             string? traceId = activity is not null && activity.TraceId != default ? activity.TraceId.ToHexString() : null;
             string? spanId = activity is not null && activity.SpanId != default ? activity.SpanId.ToHexString() : null;
 
-            var rawAttrs = new Dictionary<string, object?>(StringComparer.Ordinal);
-            if (attributes is not null)
-            {
-                foreach (var (k, v) in attributes)
-                {
-                    if (k is "{OriginalFormat}" or "trace_id" or "span_id") continue;
-                    if (k == SpecConstants.EventNameKey && !string.IsNullOrEmpty(eventName)) continue;
-                    rawAttrs[k] = v;
-                }
-            }
+            var rawAttrs = (attributes ?? []).Take(PiiTokenizer.MaxCompositeNodes).Where(attribute =>
+                attribute.Key is not ("{OriginalFormat}" or "trace_id" or "span_id")
+                && (attribute.Key != SpecConstants.EventNameKey || string.IsNullOrEmpty(eventName)));
 
             var classified = policy.ClassifyLogAttributes(rawAttrs, attrReplacer);
             classified.Remove("trace_id");
@@ -266,18 +268,25 @@ internal sealed class O11yLogRouter(
         }
     }
 
-    private static string? AddStructuredState(object? state, Dictionary<string, object?> attributes)
+    private sealed class StructuredAttributes(int budget)
     {
-        string? template = null;
-        if (state is IEnumerable<KeyValuePair<string, object?>> pairs)
+        public Dictionary<string, object?> Values { get; } = new(StringComparer.Ordinal);
+        public int Remaining { get; private set; } = budget;
+
+        public string? Read(object? state)
         {
-            foreach (var (key, value) in pairs)
+            if (Remaining == 0 || state is not IEnumerable<KeyValuePair<string, object?>> pairs) return null;
+            string? template = null;
+            using var entries = pairs.GetEnumerator();
+            while (Remaining > 0 && entries.MoveNext())
             {
+                Remaining--;
+                var (key, value) = entries.Current;
                 if (key == "{OriginalFormat}") template = value as string;
-                else attributes[key] = value;
+                else Values[key] = value;
             }
+            return template;
         }
-        return template;
     }
 
     private sealed class Scope(Action onDispose) : IDisposable

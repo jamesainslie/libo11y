@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve `ILogger` categories and apply the log policy to structured scope attributes. Report enablement according to the sink configuration, the level threshold, and `ForceEmit`.
 - Keep explicit event names consistent across sinks, including when an attribute replacer rewrites fields.
 - Contain log preparation and console serialization failures. Prevent recursive logging within one handle and allow deferred logging after the original emission completes.
+- Stop reading log attributes at the traversal budget. Bound lazy PII hash inputs while keeping the shared canonical form for arrays and lists.
+- Format date, time, and duration log attributes independently of the process culture.
 
 ## [0.1.0] - 2026-11-28
 
