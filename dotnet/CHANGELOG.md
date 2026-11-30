@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Match ASP.NET Core ignore patterns with Go `path.Match` syntax, including character ranges, Unicode characters, and escapes.
 - Record sanitized `url.query` on ASP.NET Core spans and redact known signing and credential query values on HTTP client spans.
 - Apply HTTP client telemetry and propagation to synchronous `HttpClient.Send` calls.
+- Register libo11y `IHttpClientFactory` instrumentation with `IHttpClientBuilder.AddO11y()` and reuse one client duration instrument per telemetry handle.
 
 ## [0.1.0] - 2026-11-28
 

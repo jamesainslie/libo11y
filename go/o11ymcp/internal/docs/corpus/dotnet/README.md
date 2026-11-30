@@ -88,6 +88,19 @@ spans mask signing parameters and common credential keys such as
 `access_token` and `api_key`. Matching is case-insensitive and also checks
 percent-encoded key names.
 
+With `Libo11y.AspNetCore`, call `AddO11y()` on an `IHttpClientBuilder` to
+instrument a named or typed HTTP client. Register the telemetry handle as
+a singleton before creating clients.
+
+```csharp
+services.AddSingleton(telemetry);
+services.AddHttpClient("inventory").AddO11y(peerService: "inventory");
+```
+
+When a propagation filter is set, the sockets transport returns redirects
+to the caller for a new propagation decision. Other custom transports
+control their own header injection and redirects.
+
 ### Logging
 
 Use `telemetry.LoggerFactory.CreateLogger("checkout.payments")` to set the

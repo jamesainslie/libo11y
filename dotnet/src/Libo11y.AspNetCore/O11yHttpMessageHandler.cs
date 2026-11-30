@@ -31,11 +31,18 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         Func<Uri, bool>? propagateFilter = null,
         string? peerService = null,
         HttpMessageHandler? innerHandler = null)
-        : base(innerHandler ?? new SocketsHttpHandler
+        : this(telemetry, propagateFilter, peerService)
+    {
+        if (innerHandler is null)
         {
-            ActivityHeadersPropagator = DistributedContextPropagator.CreateNoOutputPropagator(),
-            AllowAutoRedirect = propagateFilter is null,
-        })
+            var transport = new SocketsHttpHandler();
+            ConfigureTransport(transport, HasPropagationFilter);
+            innerHandler = transport;
+        }
+        InnerHandler = innerHandler;
+    }
+
+    internal O11yHttpMessageHandler(Telemetry? telemetry, Func<Uri, bool>? propagateFilter, string? peerService)
     {
         _telemetry = telemetry;
         _source = telemetry is null ? DefaultSource : telemetry.GetIntegrationActivitySource(TraceSources.Http);
@@ -43,13 +50,21 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         _peerService = peerService;
         if (_telemetry is not null)
         {
-            var meter = _telemetry.CreateMeter(TraceSources.Http, O11y.Version);
+            var meter = _telemetry.GetIntegrationMeter(TraceSources.Http);
             _durationHist = meter.CreateHistogram<double>(
                 "http.client.request.duration",
                 unit: "s",
                 description: "Duration of HTTP client requests.",
                 advice: O11yHttpMiddleware.DurationAdvice);
         }
+    }
+
+    internal bool HasPropagationFilter => _propagateFilter is not null;
+
+    internal static void ConfigureTransport(SocketsHttpHandler transport, bool hasPropagationFilter)
+    {
+        transport.ActivityHeadersPropagator = DistributedContextPropagator.CreateNoOutputPropagator();
+        if (hasPropagationFilter) transport.AllowAutoRedirect = false;
     }
 
     protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
