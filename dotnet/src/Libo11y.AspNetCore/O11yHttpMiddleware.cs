@@ -142,7 +142,11 @@ public sealed class O11yHttpMiddleware
         Exception? error = null;
         int statusCode = 500;
 
+        // A default parent context inherits Activity.Current. Start unpropagated requests as roots.
+        var ambientParent = parent.TraceId == default && _source is not null ? Activity.Current : null;
+        if (ambientParent is not null) Activity.Current = null;
         using var activity = _source?.StartActivity(spanName, ActivityKind.Server, parent, links: links);
+        if (activity is null && ambientParent is not null) Activity.Current = ambientParent;
         activity?.SetTag("http.request.method", method);
         if (originalMethod is not null) activity?.SetTag("http.request.method_original", originalMethod);
         activity?.SetTag("url.path", path);
