@@ -12,6 +12,18 @@ namespace Libo11y.Tests;
 
 public sealed class HostingTests
 {
+    [Theory]
+    [InlineData(typeof(O11yHttpMessageHandler))]
+    [InlineData(typeof(O11yHttpClientBuilderExtensions))]
+    public void HttpClientTypes_AreDefinedInCoreAndForwardedFromAspNetCore(Type type)
+    {
+        var core = typeof(Telemetry).Assembly;
+        var aspNetCore = typeof(O11yHttpMiddleware).Assembly;
+        Assert.Same(core, type.Assembly);
+        Assert.Contains(type, aspNetCore.GetForwardedTypes());
+        Assert.Same(type, aspNetCore.GetType(type.FullName!, throwOnError: true));
+    }
+
     [Fact]
     public async Task Hosting_UsesTheRegisteredTelemetryForLoggerCategoriesScopesAndPolicy()
     {

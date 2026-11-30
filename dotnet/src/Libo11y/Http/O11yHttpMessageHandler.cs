@@ -55,7 +55,7 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
                 "http.client.request.duration",
                 unit: "s",
                 description: "Duration of HTTP client requests.",
-                advice: O11yHttpMiddleware.DurationAdvice);
+                advice: HttpDurationHistogram.Advice);
         }
     }
 
