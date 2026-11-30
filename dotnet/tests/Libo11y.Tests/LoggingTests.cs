@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Globalization;
 using Libo11y.Spec;
 using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
@@ -236,6 +237,40 @@ public sealed class LoggingTests
         await deferred.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Equal(new[] { "First record", "Deferred record" }, recorder.SinkRecords.Select(record => record.Body));
+    }
+
+    [Theory]
+    [InlineData("en-US")]
+    [InlineData("fr-FR")]
+    public void Log_FormatsDateAndTimeAttributesIndependentlyOfCulture(string cultureName)
+    {
+        using var recorder = new O11yRecorder();
+        var previousCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(cultureName);
+            recorder.Telemetry.Log(LogLevel.Information, "Scheduled", new Dictionary<string, object?>
+            {
+                ["app.instant"] = new DateTime(2026, 11, 29, 14, 5, 6, DateTimeKind.Utc),
+                ["app.offset"] = new DateTimeOffset(2026, 11, 29, 14, 5, 6, TimeSpan.FromMinutes(330)),
+                ["app.date"] = new DateOnly(2026, 11, 29),
+                ["app.time"] = new TimeOnly(14, 5, 6),
+                ["app.duration"] = TimeSpan.FromSeconds(90.5),
+                ["app.amount"] = 1.25,
+            });
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previousCulture;
+        }
+
+        var attributes = Assert.Single(recorder.Logs()).Attributes;
+        Assert.Equal("2026-11-29T14:05:06.0000000Z", attributes["app.instant"]);
+        Assert.Equal("2026-11-29T14:05:06.0000000+05:30", attributes["app.offset"]);
+        Assert.Equal("2026-11-29", attributes["app.date"]);
+        Assert.Equal("14:05:06.0000000", attributes["app.time"]);
+        Assert.Equal("00:01:30.5000000", attributes["app.duration"]);
+        Assert.Equal(1.25, Assert.IsType<double>(attributes["app.amount"]));
     }
 
     private sealed class ThrowingScope : IEnumerable<KeyValuePair<string, object?>>

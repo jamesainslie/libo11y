@@ -20,6 +20,8 @@ public static class PiiTokenizer
         private int _remaining = MaxCompositeNodes;
         private readonly HashSet<object> _active = new(ReferenceEqualityComparer.Instance);
 
+        public int Remaining => _remaining;
+
         public bool Spend()
         {
             if (_remaining <= 0) return false;
@@ -197,7 +199,8 @@ public static class PiiTokenizer
             try
             {
                 var pairs = new List<(byte[] Utf8Key, string Key, object? Val)>();
-                foreach (var kv in kvEnum)
+                var entries = value is IReadOnlyDictionary<string, object?> ? kvEnum : kvEnum.Take(walk.Remaining);
+                foreach (var kv in entries)
                 {
                     pairs.Add((Encoding.UTF8.GetBytes(kv.Key), kv.Key, kv.Value));
                 }
@@ -221,9 +224,20 @@ public static class PiiTokenizer
             try
             {
                 var list = new List<object>();
-                foreach (object? el in seq)
+                if (walk.Remaining > 0 && depth < MaxCompositeDepth)
                 {
-                    list.Add(BuildNode(el, depth + 1, walk));
+                    var entries = seq.GetEnumerator();
+                    using var disposable = entries as IDisposable;
+                    while (walk.Remaining > 0 && entries.MoveNext())
+                    {
+                        list.Add(BuildNode(entries.Current, depth + 1, walk));
+                    }
+                }
+                // Keep the canonical shape for collections whose length is already known.
+                int remainingMembers = seq is ICollection collection ? collection.Count - list.Count : 0;
+                if (remainingMembers > 0)
+                {
+                    list.AddRange(Enumerable.Repeat<object>(CanonicalTruncated, remainingMembers));
                 }
                 return list;
             }

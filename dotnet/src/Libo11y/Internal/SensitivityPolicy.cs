@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Collections.Frozen;
+using System.Globalization;
 using Libo11y.Spec;
 
 namespace Libo11y.Internal;
@@ -215,8 +216,11 @@ public sealed class SensitivityPolicy
         AttrReplacer? replacer)
     {
         var output = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var (rawKey, rawVal) in mapping)
+        using var entries = mapping.GetEnumerator();
+        while (budget > 0 && entries.MoveNext())
         {
+            budget--;
+            var (rawKey, rawVal) = entries.Current;
             string k = rawKey;
             object? val = O11yRedact.ProtectIfNeeded(rawVal, inspectCollections: false);
 
@@ -254,12 +258,10 @@ public sealed class SensitivityPolicy
         HashSet<object> active,
         AttrReplacer? replacer)
     {
-        if (depth > PiiTokenizer.MaxCompositeDepth || budget <= 0)
+        if (depth > PiiTokenizer.MaxCompositeDepth)
         {
             return PiiTokenizer.CanonicalTruncated;
         }
-        budget--;
-
         if (value is null) return null;
         value = O11yRedact.ProtectIfNeeded(value, inspectCollections: false);
         if (value is null or bool or sbyte or byte or short or ushort or int or uint or long or ulong or float or double or decimal or string)
@@ -267,8 +269,20 @@ public sealed class SensitivityPolicy
             return value;
         }
         if (value is byte[] bytes) return bytes;
+        if (value is not IEnumerable sequence)
+        {
+            return value switch
+            {
+                DateTime instant => instant.ToString("O", CultureInfo.InvariantCulture),
+                DateTimeOffset instant => instant.ToString("O", CultureInfo.InvariantCulture),
+                DateOnly date => date.ToString("O", CultureInfo.InvariantCulture),
+                TimeOnly time => time.ToString("O", CultureInfo.InvariantCulture),
+                TimeSpan duration => duration.ToString("c", CultureInfo.InvariantCulture),
+                _ => value.ToString(),
+            };
+        }
 
-        if (!active.Add(value)) return PiiTokenizer.CanonicalTruncated;
+        if (budget == 0 || !active.Add(value)) return PiiTokenizer.CanonicalTruncated;
         try
         {
             if (value is IEnumerable<KeyValuePair<string, object?>> kvEnum)
@@ -277,27 +291,29 @@ public sealed class SensitivityPolicy
             }
             if (value is IDictionary dict)
             {
-                var entries = new List<KeyValuePair<string, object?>>();
-                foreach (DictionaryEntry e in dict)
-                {
-                    entries.Add(new KeyValuePair<string, object?>(e.Key?.ToString() ?? "", e.Value));
-                }
-                return WalkMap(entries, groups, depth, ref budget, active, replacer);
+                return WalkMap(MapEntries(dict), groups, depth, ref budget, active, replacer);
             }
-            if (value is IEnumerable seq)
+            var list = new List<object?>();
+            var entries = sequence.GetEnumerator();
+            using var disposable = entries as IDisposable;
+            while (budget > 0 && entries.MoveNext())
             {
-                var list = new List<object?>();
-                foreach (object? el in seq)
-                {
-                    list.Add(WalkValue(el, groups, depth + 1, ref budget, active, replacer));
-                }
-                return list;
+                budget--;
+                list.Add(WalkValue(entries.Current, groups, depth + 1, ref budget, active, replacer));
             }
-            return value.ToString();
+            return list;
         }
         finally
         {
             active.Remove(value);
+        }
+    }
+
+    private static IEnumerable<KeyValuePair<string, object?>> MapEntries(IDictionary map)
+    {
+        foreach (DictionaryEntry entry in map)
+        {
+            yield return new(entry.Key?.ToString() ?? "", entry.Value);
         }
     }
 }
