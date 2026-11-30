@@ -46,7 +46,8 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
             _durationHist = meter.CreateHistogram<double>(
                 "http.client.request.duration",
                 unit: "s",
-                description: "Duration of HTTP client requests.");
+                description: "Duration of HTTP client requests.",
+                advice: O11yHttpMiddleware.DurationAdvice);
         }
     }
 
