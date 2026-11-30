@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Decode captured OTLP/HTTP protobuf requests as typed trace, metric, and log messages in `OtlpHttpReceiver`.
 - Capture metric points, histogram buckets, and exemplars through `O11yRecorder.MetricSnapshots()`.
 - Capture stable span, event, and link data through `O11yRecorder.SpanSnapshots()`.
 - `RedactedValue` applies capture-time redaction when an annotated object is formatted or serialized as JSON.
