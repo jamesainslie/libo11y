@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Globalization;
 using Libo11y.Internal;
 using OpenTelemetry;
 using OpenTelemetry.Context.Propagation;
@@ -51,78 +52,117 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         }
     }
 
+    protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        using var observation = StartRequest(request);
+        HttpResponseMessage? response = null;
+        Exception? error = null;
+        try
+        {
+            response = base.Send(request, cancellationToken);
+            return response;
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+            throw;
+        }
+        finally
+        {
+            RecordCompletion(observation, response, error);
+        }
+    }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        using var observation = StartRequest(request);
+        HttpResponseMessage? response = null;
+        Exception? error = null;
+        try
+        {
+            response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            return response;
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+            throw;
+        }
+        finally
+        {
+            RecordCompletion(observation, response, error);
+        }
+    }
+
+    private RequestObservation StartRequest(HttpRequestMessage request)
     {
         var methods = _telemetry?.HttpMethods ?? O11y.GlobalHttpMethods;
         var (method, originalMethod, spanMethod) = methods.Normalize(request.Method.Method);
         Uri? uri = request.RequestUri;
         string sanitizedUrl = uri is null ? "" : StripCredentials(uri);
-
-        var sw = Stopwatch.StartNew();
-        using var activity = _source?.StartActivity(spanMethod, ActivityKind.Client);
-        activity?.SetTag("http.request.method", method);
-        if (originalMethod is not null) activity?.SetTag("http.request.method_original", originalMethod);
-        if (uri is not null)
-        {
-            activity?.SetTag("url.full", sanitizedUrl);
-            activity?.SetTag("server.address", uri.Host);
-            activity?.SetTag("server.port", uri.Port);
-        }
-        if (!string.IsNullOrEmpty(_peerService))
-        {
-            activity?.SetTag("peer.service", _peerService);
-        }
-
-        if (uri is null || _propagateFilter is null || _propagateFilter(uri))
-        {
-            var prop = _telemetry?.Propagator ?? Propagators.DefaultTextMapPropagator;
-            var ctx = new PropagationContext(activity?.Context ?? Activity.Current?.Context ?? default, Baggage.Current);
-            prop.Inject(ctx, request.Headers, static (headers, k, v) => headers.TryAddWithoutValidation(k, v));
-        }
-
-        int? status = null;
-        Exception? error = null;
+        long started = Stopwatch.GetTimestamp();
+        var activity = _source?.StartActivity(spanMethod, ActivityKind.Client);
         try
         {
-            var resp = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            status = (int)resp.StatusCode;
-            activity?.SetTag("http.response.status_code", status.Value);
-            if (status.Value >= 400)
+            activity?.SetTag("http.request.method", method);
+            if (originalMethod is not null) activity?.SetTag("http.request.method_original", originalMethod);
+            if (uri is not null)
             {
-                activity?.SetStatus(ActivityStatusCode.Error, $"HTTP {status.Value}");
-                activity?.SetTag("error.type", status.Value.ToString());
+                activity?.SetTag("url.full", sanitizedUrl);
+                activity?.SetTag("server.address", uri.Host);
+                activity?.SetTag("server.port", uri.Port);
             }
-            return resp;
+            if (!string.IsNullOrEmpty(_peerService)) activity?.SetTag("peer.service", _peerService);
+
+            if (uri is null || _propagateFilter is null || _propagateFilter(uri))
+            {
+                var prop = _telemetry?.Propagator ?? Propagators.DefaultTextMapPropagator;
+                var ctx = new PropagationContext(activity?.Context ?? Activity.Current?.Context ?? default, Baggage.Current);
+                prop.Inject(ctx, request.Headers, static (headers, k, v) => headers.TryAddWithoutValidation(k, v));
+            }
+            return new(activity, method, uri, started);
         }
-        catch (Exception ex)
+        catch
         {
-            error = ex;
-            activity?.SetStatus(ActivityStatusCode.Error);
-            activity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
+            activity?.Dispose();
             throw;
         }
-        finally
+    }
+
+    private void RecordCompletion(RequestObservation observation, HttpResponseMessage? response, Exception? error)
+    {
+        var activity = observation.Activity;
+        int? status = response is null ? null : (int)response.StatusCode;
+        if (status.HasValue) activity?.SetTag("http.response.status_code", status.Value);
+
+        string? errorType = null;
+        if (error is not null)
         {
-            sw.Stop();
-            if (_durationHist is not null)
-            {
-                var tags = new List<KeyValuePair<string, object?>>
-                {
-                    new("http.request.method", method),
-                };
-                if (uri is not null)
-                {
-                    tags.Add(new("server.address", uri.Host));
-                    tags.Add(new("server.port", uri.Port));
-                }
-                if (status.HasValue) tags.Add(new("http.response.status_code", status.Value));
-                if (error is not null || (status.HasValue && status.Value >= 400))
-                {
-                    tags.Add(new("error.type", error is not null ? (error.GetType().FullName ?? error.GetType().Name) : status!.Value.ToString()));
-                }
-                _durationHist.Record(sw.Elapsed.TotalSeconds, [.. tags]);
-            }
+            errorType = error.GetType().FullName ?? error.GetType().Name;
+            activity?.SetStatus(ActivityStatusCode.Error);
         }
+        else if (status is >= 400)
+        {
+            errorType = status.Value.ToString(CultureInfo.InvariantCulture);
+            activity?.SetStatus(ActivityStatusCode.Error, $"HTTP {errorType}");
+        }
+        if (errorType is not null) activity?.SetTag("error.type", errorType);
+
+        if (_durationHist is null) return;
+        var tags = new TagList { { "http.request.method", observation.Method } };
+        if (observation.Uri is { } uri)
+        {
+            tags.Add("server.address", uri.Host);
+            tags.Add("server.port", uri.Port);
+        }
+        if (status.HasValue) tags.Add("http.response.status_code", status.Value);
+        if (errorType is not null) tags.Add("error.type", errorType);
+        _durationHist.Record(Stopwatch.GetElapsedTime(observation.Started).TotalSeconds, tags);
+    }
+
+    private readonly record struct RequestObservation(Activity? Activity, string Method, Uri? Uri, long Started) : IDisposable
+    {
+        public void Dispose() => Activity?.Dispose();
     }
 
     public static string StripCredentials(Uri uri)

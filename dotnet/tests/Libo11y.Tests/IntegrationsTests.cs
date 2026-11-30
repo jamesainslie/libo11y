@@ -317,6 +317,13 @@ public sealed class IntegrationsTests
 
     private static void AssertHttpMethodMetric(O11yRecorder recorder, string name, string expectedMethod)
     {
+        var attributes = HttpDurationAttributes(recorder, name);
+        Assert.Equal(expectedMethod, attributes["http.request.method"]);
+        Assert.DoesNotContain("http.request.method_original", attributes.Keys);
+    }
+
+    private static Dictionary<string, object?> HttpDurationAttributes(O11yRecorder recorder, string name)
+    {
         var metric = Assert.Single(recorder.Metrics(), metric => metric.Name == name);
         var points = new List<Dictionary<string, object?>>();
         foreach (ref readonly var point in metric.GetMetricPoints())
@@ -325,17 +332,30 @@ public sealed class IntegrationsTests
             foreach (var tag in point.Tags) tags.Add(tag.Key, tag.Value);
             points.Add(tags);
         }
-        var attributes = Assert.Single(points);
-        Assert.Equal(expectedMethod, attributes["http.request.method"]);
-        Assert.DoesNotContain("http.request.method_original", attributes.Keys);
+        return Assert.Single(points);
     }
 
-    private sealed class StubHttpHandler(Action<HttpRequestMessage> onRequest) : HttpMessageHandler
+    private sealed class StubHttpHandler(Action<HttpRequestMessage> onRequest, HttpStatusCode status = HttpStatusCode.OK)
+        : HttpMessageHandler
     {
+        public bool? SentSynchronously { get; private set; }
+
+        protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            SentSynchronously = true;
+            return Respond(request);
+        }
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            SentSynchronously = false;
+            return Task.FromResult(Respond(request));
+        }
+
+        private HttpResponseMessage Respond(HttpRequestMessage request)
+        {
             onRequest(request);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            return new HttpResponseMessage(status);
         }
     }
 
@@ -376,8 +396,13 @@ public sealed class IntegrationsTests
         }
     }
 
-    [Fact]
-    public async Task HttpMessageHandler_InjectsTraceparentAndStripsCredentials()
+    [Theory]
+    [InlineData(false, HttpStatusCode.OK, null)]
+    [InlineData(true, HttpStatusCode.OK, null)]
+    [InlineData(false, HttpStatusCode.BadGateway, "502")]
+    [InlineData(true, HttpStatusCode.BadGateway, "502")]
+    public async Task HttpMessageHandler_InjectsTraceparentAndStripsCredentials(
+        bool synchronous, HttpStatusCode status, string? errorType)
     {
         using var rec = new O11yRecorder(o =>
         {
@@ -386,44 +411,57 @@ public sealed class IntegrationsTests
         });
 
         string? capturedTp = null;
-        var handler = new O11yHttpMessageHandler(
-            telemetry: rec.Telemetry,
-            peerService: "inventory",
-            innerHandler: new StubHttpHandler(req =>
+        var inner = new StubHttpHandler(req =>
+        {
+            if (req.Headers.TryGetValues("traceparent", out var vals))
             {
-                if (req.Headers.TryGetValues("traceparent", out var vals))
-                {
-                    capturedTp = vals.FirstOrDefault();
-                }
-            }));
+                capturedTp = vals.FirstOrDefault();
+            }
+        }, status);
+        var handler = new O11yHttpMessageHandler(rec.Telemetry, peerService: "inventory", innerHandler: inner);
 
         using var client = new HttpClient(handler);
-        var resp = await client.GetAsync("http://user:pass@127.0.0.1:8080/ping");
-        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-        Assert.NotNull(capturedTp);
-        Assert.StartsWith("00-", capturedTp);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://user:pass@127.0.0.1:8080/ping");
+        using var resp = synchronous ? client.Send(request) : await client.SendAsync(request);
+        Assert.Equal(status, resp.StatusCode);
+        Assert.Equal(synchronous, inner.SentSynchronously);
 
         var span = Assert.Single(rec.Spans());
-        string fullUrl = span.GetTagItem("url.full")?.ToString() ?? "";
-        Assert.DoesNotContain("user:pass", fullUrl);
+        Assert.Equal($"00-{span.TraceId}-{span.SpanId}-{(byte)span.ActivityTraceFlags:x2}", capturedTp);
+        Assert.Equal("http://127.0.0.1:8080/ping", span.GetTagItem("url.full"));
         Assert.Equal("inventory", span.GetTagItem("peer.service"));
+        Assert.Equal((int)status, span.GetTagItem("http.response.status_code"));
+        Assert.Equal(errorType is null ? ActivityStatusCode.Unset : ActivityStatusCode.Error, span.Status);
+        Assert.Equal(errorType, span.GetTagItem("error.type"));
+        var attributes = HttpDurationAttributes(rec, "http.client.request.duration");
+        Assert.Equal("GET", attributes["http.request.method"]);
+        Assert.Equal((int)status, attributes["http.response.status_code"]);
+        Assert.Equal(errorType, attributes.GetValueOrDefault("error.type"));
     }
 
-    [Fact]
-    public async Task HttpMessageHandler_RecordsExceptionTypeWithoutMessage()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HttpMessageHandler_RecordsExceptionTypeWithoutMessage(bool synchronous)
     {
         using var recorder = new O11yRecorder();
         var failure = new HttpRequestException("private transport details");
         using var client = new HttpClient(new O11yHttpMessageHandler(
             telemetry: recorder.Telemetry, innerHandler: new StubHttpHandler(_ => throw failure)));
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://example.test/ping");
 
-        Assert.Same(failure, await Assert.ThrowsAsync<HttpRequestException>(
-            () => client.GetAsync("https://example.test/ping")));
+        var thrown = synchronous
+            ? Assert.Throws<HttpRequestException>(() => client.Send(request))
+            : await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request));
+        Assert.Same(failure, thrown);
 
         var span = Assert.Single(recorder.Spans());
         Assert.Equal(ActivityStatusCode.Error, span.Status);
         Assert.Null(span.StatusDescription);
         Assert.Equal(typeof(HttpRequestException).FullName, span.GetTagItem("error.type"));
+        var attributes = HttpDurationAttributes(recorder, "http.client.request.duration");
+        Assert.Equal(typeof(HttpRequestException).FullName, attributes["error.type"]);
+        Assert.DoesNotContain("http.response.status_code", attributes.Keys);
     }
 
     [Fact]
@@ -449,10 +487,12 @@ public sealed class IntegrationsTests
     }
 
     [Theory]
-    [InlineData("/denied", HttpStatusCode.OK)]
-    [InlineData("/redirect", HttpStatusCode.Redirect)]
+    [InlineData("/denied", HttpStatusCode.OK, false)]
+    [InlineData("/redirect", HttpStatusCode.Redirect, false)]
+    [InlineData("/denied", HttpStatusCode.OK, true)]
+    [InlineData("/redirect", HttpStatusCode.Redirect, true)]
     public async Task HttpMessageHandler_EnforcesPropagationFilterOnDefaultTransport(
-        string requestPath, HttpStatusCode expectedStatus)
+        string requestPath, HttpStatusCode expectedStatus, bool synchronous)
     {
         using var recorder = new O11yRecorder();
         var builder = WebApplication.CreateSlimBuilder();
@@ -476,7 +516,8 @@ public sealed class IntegrationsTests
             BaseAddress = new Uri(Assert.Single(app.Urls)),
         };
 
-        using var denied = await client.GetAsync(requestPath);
+        using var deniedRequest = new HttpRequestMessage(HttpMethod.Get, requestPath);
+        using var denied = synchronous ? client.Send(deniedRequest) : await client.SendAsync(deniedRequest);
         Assert.Equal(expectedStatus, denied.StatusCode);
         if (expectedStatus == HttpStatusCode.OK)
         {
@@ -487,7 +528,8 @@ public sealed class IntegrationsTests
             Assert.Equal("/denied", denied.Headers.Location?.OriginalString);
         }
 
-        using var allowed = await client.GetAsync("/allowed");
+        using var allowedRequest = new HttpRequestMessage(HttpMethod.Get, "/allowed");
+        using var allowed = synchronous ? client.Send(allowedRequest) : await client.SendAsync(allowedRequest);
         var span = Assert.Single(recorder.Spans(),
             span => Equals(span.GetTagItem("url.full"), new Uri(client.BaseAddress, "/allowed").AbsoluteUri));
         Assert.Equal($"00-{span.TraceId}-{span.SpanId}-01|example=state||",

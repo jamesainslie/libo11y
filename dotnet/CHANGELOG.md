@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Normalize HTTP methods on spans, metrics, and request summaries. Support `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` for deployments that use a different method set.
 - Match ASP.NET Core ignore patterns with Go `path.Match` syntax, including character ranges, Unicode characters, and escapes.
 - Record sanitized `url.query` on ASP.NET Core spans and redact known signing and credential query values on HTTP client spans.
+- Apply HTTP client telemetry and propagation to synchronous `HttpClient.Send` calls.
 
 ## [0.1.0] - 2026-11-28
 
