@@ -489,6 +489,43 @@ public sealed class IntegrationsTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task HttpMessageHandler_ReplacesExistingTraceHeadersWhenPropagationIsAllowed(
+        bool synchronous, bool allowPropagation)
+    {
+        const string oldParent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+        const string oldState = "vendor=old";
+        using var recorder = new O11yRecorder();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var app = builder.Build();
+        app.MapGet("/ping", (HttpContext context) => string.Join('|',
+            context.Request.Headers["traceparent"], context.Request.Headers["tracestate"]));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await app.StartAsync(deadline.Token);
+
+        using var ambient = new Activity("client request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        ambient.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        ambient.TraceStateString = "vendor=current";
+        using var client = new HttpClient(new O11yHttpMessageHandler(recorder.Telemetry,
+            propagateFilter: _ => allowPropagation));
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(new Uri(Assert.Single(app.Urls)), "/ping"));
+        request.Headers.Add("traceparent", oldParent);
+        request.Headers.Add("tracestate", oldState);
+
+        using var response = synchronous ? client.Send(request, deadline.Token) : await client.SendAsync(request, deadline.Token);
+        response.EnsureSuccessStatusCode();
+
+        var span = Assert.Single(recorder.Spans());
+        string expected = allowPropagation ? $"00-{span.TraceId}-{span.SpanId}-01|vendor=current" : $"{oldParent}|{oldState}";
+        Assert.Equal(expected, await response.Content.ReadAsStringAsync(deadline.Token));
+    }
+
+    [Theory]
     [InlineData("/denied", HttpStatusCode.OK, false)]
     [InlineData("/redirect", HttpStatusCode.Redirect, false)]
     [InlineData("/denied", HttpStatusCode.OK, true)]
