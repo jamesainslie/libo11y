@@ -101,6 +101,52 @@ public sealed class SpanPolicyTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Span_ContainsProcessorCallbackFailures(bool throwOnStart)
+    {
+        const string sourceName = "shared-processor-failure";
+        const string secretKey = "http.request.header.authorization";
+        var processed = new List<(ActivitySpanId Id, object? Secret, object? Operation)>();
+        using var first = new O11yRecorder(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.SpanProcessors.Add(new ThrowingSpanProcessor(throwOnStart, secretKey));
+            options.SpanProcessors.Add(new SpanEndProcessor(span =>
+                processed.Add((span.SpanId, span.GetTagItem(secretKey), span.GetTagItem("app.operation")))));
+        });
+        using var second = new O11yRecorder(options => options.ActivitySources = [sourceName]);
+        using var source = new ActivitySource(sourceName);
+        using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        parent.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+
+        ActivitySpanId childId;
+        try
+        {
+            using (var child = source.StartActivity("request"))
+            {
+                Assert.NotNull(child);
+                Assert.Same(child, Activity.Current);
+                childId = child.SpanId;
+            }
+            Assert.Same(parent, Activity.Current);
+        }
+        finally
+        {
+            Activity.Current = parent;
+        }
+
+        Assert.Equal((childId, null, "checkout"), Assert.Single(processed));
+        foreach (var recorder in new[] { first, second })
+        {
+            var exported = Assert.Single(recorder.Spans());
+            Assert.Equal(childId, exported.SpanId);
+            Assert.Equal(parent.SpanId, exported.ParentSpanId);
+            Assert.Null(exported.GetTagItem(secretKey));
+        }
+    }
+
     [Fact]
     public void Resource_DropsUnrenderablePiiAndKeepsTheOtherAttributes()
     {
@@ -176,6 +222,26 @@ public sealed class SpanPolicyTests
     private sealed class SpanEndProcessor(Action<Activity> onEnd) : BaseProcessor<Activity>
     {
         public override void OnEnd(Activity data) => onEnd(data);
+    }
+
+    private sealed class ThrowingSpanProcessor(bool throwOnStart, string secretKey) : BaseProcessor<Activity>
+    {
+        public override void OnStart(Activity data)
+        {
+            if (throwOnStart) EnrichAndThrow(data);
+        }
+
+        public override void OnEnd(Activity data)
+        {
+            if (!throwOnStart) EnrichAndThrow(data);
+        }
+
+        private void EnrichAndThrow(Activity data)
+        {
+            data.SetTag(secretKey, "synthetic credential");
+            data.SetTag("app.operation", "checkout");
+            throw new InvalidOperationException("processor callback failed");
+        }
     }
 
     private sealed class UnrenderablePii

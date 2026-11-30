@@ -172,6 +172,7 @@ public sealed class O11yOptions
     /// record the activity or the activity needs a per-handle sampling adjustment.
     /// Copies preserve trace and span IDs and custom property values.
     /// Use a unique activity custom property key to carry processor state between callbacks.
+    /// If a start or end callback throws, libo11y emits a warning without the exception details and continues processing.
     /// </remarks>
     public List<BaseProcessor<Activity>> SpanProcessors { get; set; } = [];
     /// <summary>Supplies a metric reader in place of the configured metric export pipeline.</summary>
