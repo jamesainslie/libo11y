@@ -186,12 +186,17 @@ internal static class O11yEnvParser
         {
             return ExemplarFilterMode.TraceBased;
         }
-        return raw.Trim().ToLowerInvariant() switch
+        switch (raw.Trim().ToLowerInvariant())
         {
-            "trace_based" => ExemplarFilterMode.TraceBased,
-            "always_on" => ExemplarFilterMode.AlwaysOn,
-            "always_off" => ExemplarFilterMode.AlwaysOff,
-            var other => throw new ExporterException($"o11y: unsupported exemplar filter '{other}'"),
-        };
+            case "trace_based":
+                return ExemplarFilterMode.TraceBased;
+            case "always_on":
+                return ExemplarFilterMode.AlwaysOn;
+            case "always_off":
+                return ExemplarFilterMode.AlwaysOff;
+            default:
+                Trace.TraceWarning("o11y: ignoring invalid OTEL_METRICS_EXEMPLAR_FILTER");
+                return ExemplarFilterMode.TraceBased;
+        }
     }
 }
