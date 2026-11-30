@@ -1,6 +1,13 @@
 using System.IO.Compression;
 using System.Net;
-using System.Net.Sockets;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace Libo11y.Testing;
 
@@ -12,13 +19,12 @@ public sealed record CapturedOtlpPayload(string Path, Dictionary<string, string>
 /// </summary>
 public sealed class OtlpHttpReceiver : IDisposable
 {
-    private readonly HttpListener _listener;
-    private readonly CancellationTokenSource _cts = new();
-    private readonly Task _loopTask;
+    private readonly KestrelServer _server;
     private readonly object _lock = new();
     private readonly List<CapturedOtlpPayload> _traces = [];
     private readonly List<CapturedOtlpPayload> _metrics = [];
     private readonly List<CapturedOtlpPayload> _logs = [];
+    private int _disposed;
 
     public int Port { get; }
     public string Endpoint => $"http://127.0.0.1:{Port}";
@@ -29,92 +35,79 @@ public sealed class OtlpHttpReceiver : IDisposable
 
     public OtlpHttpReceiver()
     {
-        Port = ReserveFreePort();
-        _listener = new HttpListener();
-        _listener.Prefixes.Add($"http://127.0.0.1:{Port}/");
-        _listener.Start();
-        _loopTask = Task.Run(() => ServeLoopAsync(_cts.Token));
-    }
-
-    private static int ReserveFreePort()
-    {
-        using var sock = new TcpListener(IPAddress.Loopback, 0);
-        sock.Start();
-        int port = ((IPEndPoint)sock.LocalEndpoint).Port;
-        sock.Stop();
-        return port;
-    }
-
-    private async Task ServeLoopAsync(CancellationToken ct)
-    {
-        while (!ct.IsCancellationRequested)
+        var serverOptions = new KestrelServerOptions();
+        serverOptions.Limits.MaxRequestBodySize = null;
+        serverOptions.Listen(IPAddress.Loopback, 0, endpoint => endpoint.Protocols = HttpProtocols.Http1);
+        var logger = NullLoggerFactory.Instance;
+        var transport = new SocketTransportFactory(Options.Create(new SocketTransportOptions { IOQueueCount = 2 }), logger);
+        _server = new KestrelServer(Options.Create(serverOptions), transport, logger);
+        try
         {
-            HttpListenerContext ctx;
-            try
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            _server.StartAsync(new ReceiverApplication(CaptureAsync), timeout.Token).GetAwaiter().GetResult();
+            var addresses = _server.Features.Get<IServerAddressesFeature>()
+                ?? throw new InvalidOperationException("The OTLP receiver did not report its listening endpoint.");
+            Port = new Uri(addresses.Addresses.Single()).Port;
+        }
+        catch
+        {
+            _server.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class ReceiverApplication(Func<HttpContext, Task> capture) : IHttpApplication<DefaultHttpContext>
+    {
+        public DefaultHttpContext CreateContext(IFeatureCollection features) => new(features);
+        public Task ProcessRequestAsync(DefaultHttpContext context) => capture(context);
+        public void DisposeContext(DefaultHttpContext context, Exception? exception) { }
+    }
+
+    private async Task CaptureAsync(HttpContext context)
+    {
+        var cancellationToken = context.RequestAborted;
+        try
+        {
+            var headers = context.Request.Headers.ToDictionary(header => header.Key, header => header.Value.ToString(),
+                StringComparer.OrdinalIgnoreCase);
+
+            using var buffer = new MemoryStream();
+            await context.Request.Body.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+            byte[] body = buffer.ToArray();
+
+            if (headers.TryGetValue("Content-Encoding", out string? encoding) &&
+                encoding.Contains("gzip", StringComparison.OrdinalIgnoreCase))
             {
-                ctx = await _listener.GetContextAsync().ConfigureAwait(false);
-            }
-            catch (HttpListenerException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
+                using var compressed = new MemoryStream(body);
+                using var gzip = new GZipStream(compressed, CompressionMode.Decompress);
+                using var decompressed = new MemoryStream();
+                await gzip.CopyToAsync(decompressed, cancellationToken).ConfigureAwait(false);
+                body = decompressed.ToArray();
             }
 
-            try
+            string path = context.Request.Path.ToUriComponent();
+            var payload = new CapturedOtlpPayload(path, headers, body);
+            lock (_lock)
             {
-                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string? k in ctx.Request.Headers.AllKeys)
-                {
-                    if (k is not null) headers[k] = ctx.Request.Headers[k] ?? "";
-                }
-
-                using var ms = new MemoryStream();
-                await ctx.Request.InputStream.CopyToAsync(ms, ct).ConfigureAwait(false);
-                byte[] body = ms.ToArray();
-
-                if (headers.TryGetValue("Content-Encoding", out string? enc) &&
-                    enc.Contains("gzip", StringComparison.OrdinalIgnoreCase))
-                {
-                    using var gz = new GZipStream(new MemoryStream(body), CompressionMode.Decompress);
-                    using var decompressed = new MemoryStream();
-                    await gz.CopyToAsync(decompressed, ct).ConfigureAwait(false);
-                    body = decompressed.ToArray();
-                }
-
-                string path = ctx.Request.Url?.AbsolutePath ?? "";
-                var payload = new CapturedOtlpPayload(path, headers, body);
-                lock (_lock)
-                {
-                    if (path.EndsWith("/v1/traces", StringComparison.Ordinal)) _traces.Add(payload);
-                    else if (path.EndsWith("/v1/metrics", StringComparison.Ordinal)) _metrics.Add(payload);
-                    else if (path.EndsWith("/v1/logs", StringComparison.Ordinal)) _logs.Add(payload);
-                }
-
-                ctx.Response.StatusCode = 200;
-                ctx.Response.ContentType = "application/x-protobuf";
-                ctx.Response.Close();
+                if (path.EndsWith("/v1/traces", StringComparison.Ordinal)) _traces.Add(payload);
+                else if (path.EndsWith("/v1/metrics", StringComparison.Ordinal)) _metrics.Add(payload);
+                else if (path.EndsWith("/v1/logs", StringComparison.Ordinal)) _logs.Add(payload);
             }
-            catch
-            {
-                try
-                {
-                    ctx.Response.StatusCode = 500;
-                    ctx.Response.Close();
-                }
-                catch { /* ignore */ }
-            }
+
+            context.Response.ContentType = "application/x-protobuf";
+            context.Response.StatusCode = StatusCodes.Status200OK;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch
+        {
+            context.Response.StatusCode = StatusCodes.Status500InternalServerError;
         }
     }
 
     public void Dispose()
     {
-        _cts.Cancel();
-        try { _listener.Stop(); } catch { /* ignore */ }
-        try { _listener.Close(); } catch { /* ignore */ }
-        try { _loopTask.Wait(TimeSpan.FromSeconds(2)); } catch { /* ignore */ }
-        _cts.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) == 0) _server.Dispose();
     }
 }

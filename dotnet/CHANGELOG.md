@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Use the ASP.NET Core shared framework in `Libo11y.Testing` for its loopback OTLP/HTTP receiver.
 - Name database spans with the operation and collection when available. Keep the database name in `db.namespace`.
 - Include `O11yHttpMessageHandler` and `IHttpClientBuilder.AddO11y()` in the core package. The ASP.NET Core assembly forwards both types for binary compatibility.
 - `Telemetry.CreateMeter` returns a native `System.Diagnostics.Metrics.Meter`. Use the returned meter directly where code previously accessed `RawMeter`.
@@ -27,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Bind the OTLP/HTTP test receiver directly to an available loopback port and make disposal idempotent.
 - Check captured logs, span events and links, metric points, and exemplars in recorder conformance assertions. Report secret-attribute violations counted by the policy.
 - Assert metric correlation with one collection so delta exemplars remain available for the check.
 - Return detached recorder log snapshots and synchronize console capture with reads.
