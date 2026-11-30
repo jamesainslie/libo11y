@@ -4576,7 +4576,8 @@ OpenTelemetry Ruby (`opentelemetry-sdk`, `opentelemetry-metrics-sdk`,
 by row. .NET (`dotnet/`, `dotnet/v0.1.0`)
 targets .NET 10 over `OpenTelemetry` 1.21.0 (`Activity`, `Meter`, `ILogger`),
 shipping `Libo11y.Spec`, `Libo11y`, `Libo11y.AspNetCore`, `Libo11y.Db`,
-`Libo11y.Testing`, and `Libo11y.Cli`. Java (`java/`, `java/v0.2.0`) targets
+`Libo11y.Testing`, and `Libo11y.Cli`. The [.NET status](#net-status)
+section describes the current source tree. Java (`java/`, `java/v0.2.0`) targets
 Java 21+ over OpenTelemetry Java SDK 1.68.0, Micrometer 1.18.0, Micrometer
 Tracing 1.8.0 and Spring Boot 4.2.0, shipping `libo11y-bom`, `libo11y-spec`,
 `libo11y`, `libo11y-micrometer`, `libo11y-spring-boot-starter`,
@@ -4893,6 +4894,73 @@ or Spring Boot shape a deliberately different form or leave a gap.
 | Own environment parser | idiom | standalone core Java (`O11y.setup`/`O11y.init`) parses `OTEL_*` itself rather than using `opentelemetry-sdk-extension-autoconfigure`, so hermetic mode and explicit `env` maps stay isolated from system properties and `System.getenv()`. In Spring Boot 4.2+, Boot's `OpenTelemetryEnvironmentVariableEnvironmentPostProcessor` maps `OTEL_*` into the Spring `Environment` unless `libo11y.hermetic=true` turns that mapping off |
 | Logback console appenders | idiom | each `LoggerContext` has at most one active `O11yLogbackAppender` owner (`O11yLogbackAppender.install(telemetry, loggerContext)` supports isolated contexts; a second installation on the same `LoggerContext` fails fast with `ALREADY_SETUP`). While libo11y's console output is on, the installation detaches that context's root `ConsoleAppender`s and restores them when it closes. The starter turns libo11y's console output off by default when it installs the appender |
 
+## .NET status
+
+These rows describe `main` on .NET 10 and OpenTelemetry .NET 1.21.0.
+See [Known defects in the current releases](#known-defects-in-the-current-releases)
+for `dotnet/v0.1.0` and the [.NET changelog](../dotnet/CHANGELOG.md) for
+changes since that release.
+
+| Capability | .NET status | .NET form |
+|---|---|---|
+| Three OTLP signals (traces, metrics, logs) | full | All three default to `http/protobuf`. Each signal can use `grpc` and override its endpoint. |
+| Explicit init returning an owned handle, typed init errors | full | `O11y.Setup` and `O11y.Init` return a disposable `Telemetry` handle. `O11yException` subclasses identify identity, option, exporter, and canary failures. Generic Host registration owns its handle and disposes it on shutdown. |
+| Idempotent bounded shutdown, per-signal errors | gap | `Shutdown` and `ShutdownAsync` stop providers concurrently under one deadline and return a `ShutdownReport`. Each caller bounds its wait individually. Shutdown tries to emit `o11y.telemetry.dropped` for observed failures. The SDK's built-in OTLP batch processors can hide export rejections, and `ForceFlush` in 1.21.0 can return while an export is in flight. [Injected exporter reporting](https://github.com/libo11y/libo11y/pull/383), [OpenTelemetry flush fix](https://github.com/open-telemetry/opentelemetry-dotnet/pull/8134) |
+| One trace identity across logs/spans/wire | full | The logger reads the active `Activity` at emission. HTTP middleware and the client handler extract and inject context through the handle's propagator. |
+| Propagation independent of process globals | full | `O11y.Init` leaves the process-wide propagator alone. The handle exposes `Inject` and `Extract`, and the HTTP and detached integrations accept the handle. |
+| W3C TraceContext + Baggage default propagator | full | The default is a composite of both W3C propagators. Override it with `Propagators` or `OTEL_PROPAGATORS`, including B3 single and multi, Jaeger, X-Ray, and `none`. |
+| Baggage egress filter | full | `BaggageEgressAllow` selects the keys to inject through any configured propagator. Extraction uses the underlying propagator. |
+| Standard env interop (OTEL_*) | full | Reads the process environment or the explicit `Env` map. Supports SDK disablement, resource settings, signal exporters, OTLP endpoints, protocols, headers, timeouts, compression, TLS and metric temporality, batch and reader options, samplers, exemplar filters and propagators. |
+| Hermetic mode independent of OTEL_* | full | `O11yEnv.Hermetic` ignores ambient OTEL variables and disables default OTLP export. Tests can inject exporters, processors, or a metric reader. |
+| Init canary (sink-verified startup) | full | `O11y.Setup` emits `o11y.telemetry.configured` before installing the global propagator. A synchronous sink or injected log exporter can reject setup. The built-in OTLP processor queues the event for batch export. |
+| Effective-config line | full | The startup event and `Telemetry.EffectiveConfig()` expose the effective choices and sanitized endpoints. |
+| Always-emit mechanism for audit records | full | The disposable `O11y.ForceEmit()` scope bypasses the log level. Named events also bypass it. |
+| Attribute replacer across all slog sinks | full | `AttrReplacer` processes attributes before classification for the libo11y logger, which writes to JSON console, OTLP, and extra sinks. |
+| Capture-time redaction | idiom | `Secret<T>`, `Masked<T>`, and `[O11yRedact]` cover nested public properties and fields. The strictest annotation applies. `RedactedValue` applies the rules to formatting and JSON serialization. |
+| Middleware: HTTP server | full | `UseO11y` instruments ASP.NET Core with route-aware spans and duration metrics in seconds. Options cover public ingress, ignore paths, filters, canonical logs, and Server-Timing for HTML. |
+| Middleware: HTTP client | idiom | The core package provides `O11yHttpMessageHandler` and `IHttpClientBuilder.AddO11y()` for synchronous and asynchronous calls. The handler supports propagation filters, removes userinfo and recognized signing query values from `url.full`, and records duration with exemplars. |
+| Middleware: gRPC | planned | |
+| Middleware: alternative web framework | planned | ASP.NET Core middleware covers controllers and Minimal APIs. |
+| Middleware: Connect RPC | planned | |
+| Database client instrumentation | idiom | `O11yDbClient` wraps synchronous and asynchronous ADO.NET commands and delegates. Client spans require an active parent. Duration metrics carry exemplars. Query sanitization supports PostgreSQL, SQLite, MySQL, and MariaDB. |
+| Detached work (jobs, queues) | full | `Detached.Capture` uses bounded query-string carrier text. `StartLinked` creates a linked root and returns a scope that restores ambient context when disposed. |
+| Child-process and framed-socket propagation | full | `Proc` carries W3C `TRACEPARENT` and `TRACESTATE` in child environments. `InjectFrame` and `ExtractFrame` use map carriers. |
+| Application attribute registry at runtime | full | `AppRegistryFiles` and `AppRegistryYaml` use the shared strict YAML validation rules. The resulting attribute classifications apply to every signal. |
+| Ignore lists for noise endpoints | full | `IgnorePaths` uses Go's `path.Match` glob semantics on the decoded path. The middleware also accepts a request filter. |
+| Resource: host/process detectors | full | The composed resource includes host name, .NET runtime name, version and description, and OpenTelemetry SDK attributes. |
+| Resource: container detector | full | On Linux, reads the first 64-digit hex container ID found in `/proc/self/cgroup`. |
+| Resource: Kubernetes identity | idiom | Uses pod identity from `ResourceAttributes` or `OTEL_RESOURCE_ATTRIBUTES`. A deployment can supply these attributes through the Downward API. |
+| Resource: build info | idiom | `BuildInfo` supplies version, revision, build time, and modified state. `BuildInfoEnabled` controls their use. |
+| Runtime metrics | idiom | Subscribes to .NET's `System.Runtime` meter by default. Set `RuntimeMetrics = false` to disable this subscription. |
+| Histogram bucket control | full | `HistogramBuckets` configures explicit boundaries by instrument name or pattern. HTTP and DB duration instruments advise buckets in seconds. |
+| Exemplars (metric-to-trace reconciliation) | full | The SDK defaults to trace-based exemplars. Set `ExemplarFilter` or `OTEL_METRICS_EXEMPLAR_FILTER` to override it. The recorder can match an exemplar to the same span and log. |
+| Sampler configuration | full | Supports the `Sampler` option and `OTEL_TRACES_SAMPLER` with `OTEL_TRACES_SAMPLER_ARG`. |
+| TLS for exporters | full | Uses standard OTLP CA, client certificate and key settings, including per-signal overrides, for HTTP and gRPC. |
+| Signal-driven shutdown helper | idiom | `ShutdownOnSignalsAsync` waits for SIGINT, SIGTERM, or cancellation and runs the optional callback and telemetry shutdown under a shared deadline. |
+| Hermetic test harness | full | `O11yRecorder` provides span, metric, exemplar, and log snapshots plus `AssertConforms`, `AssertCorrelated`, and `AssertTriangle`. |
+| OTLP wire-level verification | full | `OtlpHttpReceiver` captures HTTP headers and decompresses gzip. It decodes protobuf for all three signals. The suite also exercises OTLP/gRPC transport and TLS. |
+| Centralized telemetry specification | full | The registry generates `Libo11y.Spec` under `dotnet/src/Libo11y.Spec/Generated`. The CLI validates app registries with `libo11y registry check`. |
+| Tiered resource identity enforced at init | full | Validates tier-0 identity and the environment enum by default. An absent version falls back to `0.0.0-unknown`. |
+| service.instance.id derivation | full | Uses UUIDv5 from Kubernetes pod identity or one UUIDv4 fallback per process. |
+| Single schema URL per resource | full | The composed resource carries `SpecConstants.SchemaUrl` on each signal. |
+| Sensitivity classification: one policy | full | Each handle uses the generated classification table and its app registries. The policy drops secrets, defaults to dropping PII, and supports keyed HMAC tokens for non-metric PII. Policy violations increment `o11y.schema.violations`. |
+| Sensitivity: slog sinks | idiom | The `ILogger` bridge uses the template as the body when present and applies policy once to the structured attributes sent to console, OTLP, and extra sinks. Traversal checks cycles and bounds depth and node count. |
+| Sensitivity: OTLP log processor | full | The log provider applies the same policy to records supplied by other bridges before downstream processors. |
+| Sensitivity: span redaction | full | Classifies span, event, and link attributes once when the span ends. |
+| Sensitivity: span processor wrapping | full | Injected end processors and exporters receive classified attributes. Start processors observe the live span. |
+| Sensitivity: resource classification | full | Classifies the composed resource before it reaches the providers. Explicit resource attributes take precedence over environment attributes. |
+| Sensitivity: metric classification | idiom | A meter listener filters synchronous and observable measurements before SDK aggregation. It drops secret tags and removes PII tags in both drop and hash modes, including from exemplars. `PiiMode.Allow` permits PII tags. |
+| Event API and wide events | full | `Telemetry.Event` emits named events. `O11yRecord` provides ambient wide records with `Set`, `Add`, and `EmitEvent`. |
+| Emit-time span validator | planned | |
+| Cross-language OTLP conformance (golden corpus) | planned | Tests use the shared instance ID, endpoint, PII hash, and registry vectors and assert decoded OTLP records. |
+| Log/span event deduplication | excluded | Applications choose whether to emit a log, a span event, or both. |
+| Config file layering (YAML/TOML) | excluded | Uses OTEL environment settings and typed options. |
+| Metrics cardinality cap + gauge | planned | Native gauges are available through `Meter`. Cardinality limits use the OpenTelemetry SDK defaults. |
+
+Each handle owns the trace sources used by its HTTP and DB integrations and
+the meters it creates through `CreateMeter`. The `ActivitySources` and
+`Meters` options subscribe to shared publishers by name.
+
 ## Policy-layer capabilities (out of scope for a generic library)
 
 | Policy capability | Generic mechanism in libo11y |
@@ -4908,8 +4976,9 @@ or Spring Boot shape a deliberately different form or leave a gap.
 These are places where a release breaks a rule of the design contract.
 Each one is a defect to fix, not a decision.
 
-`dotnet/v0.1.0` has these known defects. The first council review found
-them on 2026-11-28, and the next .NET release fixes them.
+`dotnet/v0.1.0` has these known defects. The [.NET changelog](../dotnet/CHANGELOG.md)
+records fixes on `main` and the [.NET status](#net-status) section records
+the remaining SDK limitations.
 
 - Span event and span link attributes are not classified, so a secret or
   PII value on an event or a link is exported.
