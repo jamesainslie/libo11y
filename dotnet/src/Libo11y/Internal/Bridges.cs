@@ -54,11 +54,11 @@ internal sealed class ClassifiedLogAttributes(int capacity) : List<KeyValuePair<
 /// <summary>
 /// Classifies attributes on direct OpenTelemetry LogRecords before export.
 /// </summary>
-internal sealed class PolicyLogRecordProcessor(SensitivityPolicy policy) : BaseProcessor<LogRecord>
+internal sealed class PolicyLogRecordProcessor(SensitivityPolicy policy, bool skipRouterAttributes = true) : BaseProcessor<LogRecord>
 {
     public override void OnEnd(LogRecord data)
     {
-        if (data.Attributes is not { Count: > 0 } attributes || attributes is ClassifiedLogAttributes) return;
+        if (data.Attributes is not { Count: > 0 } attributes || (skipRouterAttributes && attributes is ClassifiedLogAttributes)) return;
         data.Attributes = [.. policy.ClassifyLogAttributes(attributes)];
     }
 }

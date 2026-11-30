@@ -1,14 +1,99 @@
 using System.Diagnostics;
+using System.Text;
 using Libo11y.Spec;
 using Libo11y.Testing;
 using Libo11y.Testing.Otlp;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry;
 using Xunit;
+using SdkLogRecord = OpenTelemetry.Logs.LogRecord;
 
 namespace Libo11y.Tests;
 
 public sealed class WireTests
 {
+    [Theory]
+    [InlineData(Signal.Traces)]
+    [InlineData(Signal.Logs)]
+    public void OtlpHttpExporter_ClassifiesProcessorEnrichmentWithoutRehashing(string signal)
+    {
+        const string secretKey = "http.request.header.authorization";
+        const string token = "hmac-sha256:65d8edea02af33b9bdd3957336ff2c26";
+        const string forgedToken = "hmac-sha256:00000000000000000000000000000000";
+        const string hashedEnrichment = "hmac-sha256:f05acdfcd4a237aeb8a4a3d6624496e3";
+        string sourceName = $"processor-policy-{signal}";
+        using var receiver = new OtlpHttpReceiver();
+        var options = new O11yOptions
+        {
+            ServiceName = sourceName,
+            Environment = "test",
+            ConsoleEnabled = false,
+            RuntimeMetrics = false,
+            PiiMode = PiiMode.Hash,
+            PiiHashKey = Encoding.UTF8.GetBytes("0123456789abcdef0123456789abcdef"),
+            Env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
+            },
+        };
+        if (signal == Signal.Traces)
+        {
+            options.SpanProcessors.Add(new EnrichOnEnd<Activity>(span =>
+            {
+                Assert.Equal(token, span.GetTagItem("device.id"));
+                span.SetTag(secretKey, "synthetic credential");
+                span.SetTag("host.ip", forgedToken);
+                span.SetTag("app.enriched", "visible");
+            }));
+        }
+        else
+        {
+            options.LogProcessors.Add(new EnrichOnEnd<SdkLogRecord>(log =>
+            {
+                var attributes = log.Attributes!;
+                Assert.Equal(token, Assert.Single(attributes, attribute => attribute.Key == "device.id").Value);
+                log.Attributes = [.. attributes,
+                    new(secretKey, "synthetic credential"), new("host.ip", forgedToken), new("app.enriched", "visible")];
+            }));
+        }
+        using var telemetry = O11y.Init(options);
+        if (signal == Signal.Traces)
+        {
+            using var source = new ActivitySource(sourceName);
+            using var activity = source.StartActivity("request");
+            Assert.NotNull(activity);
+            activity.SetTag("device.id", "example-device");
+        }
+        else
+        {
+            telemetry.Log(LogLevel.Information, "request", new Dictionary<string, object?> { ["device.id"] = "example-device" });
+        }
+
+        Assert.True(telemetry.Shutdown(TimeSpan.FromSeconds(5)).IsOk);
+        var exportedAttributes = signal == Signal.Traces
+            ? Assert.Single(receiver.DecodeTraces().SelectMany(request => request.ResourceSpans)
+                .SelectMany(resource => resource.ScopeSpans).SelectMany(scope => scope.Spans)).Attributes
+            : Assert.Single(receiver.DecodeLogs().SelectMany(request => request.ResourceLogs)
+                .SelectMany(resource => resource.ScopeLogs).SelectMany(scope => scope.LogRecords)).Attributes;
+        Assert.DoesNotContain(exportedAttributes, attribute => attribute.Key == secretKey);
+        Assert.Equal(token, Attribute(exportedAttributes, "device.id").StringValue);
+        Assert.Equal(hashedEnrichment, Attribute(exportedAttributes, "host.ip").StringValue);
+        Assert.Equal("visible", Attribute(exportedAttributes, "app.enriched").StringValue);
+
+        var violations = receiver.DecodeMetrics().SelectMany(request => request.ResourceMetrics)
+            .SelectMany(resource => resource.ScopeMetrics).SelectMany(scope => scope.Metrics)
+            .Where(metric => metric.Name == SpecMetrics.SchemaViolations).SelectMany(metric => metric.Sum.DataPoints)
+            .Where(point => Attribute(point.Attributes, SpecAttributes.Signal).StringValue == signal).ToArray();
+        Assert.Equal(2, Assert.Single(violations, point => Attribute(point.Attributes, SpecAttributes.Rule).StringValue == "pii_attribute").AsInt);
+        Assert.Equal(1, Assert.Single(violations, point => Attribute(point.Attributes, SpecAttributes.Rule).StringValue == "secret_attribute").AsInt);
+    }
+
+    private sealed class EnrichOnEnd<T>(Action<T> enrich) : BaseProcessor<T> where T : class
+    {
+        public override void OnEnd(T data) => enrich(data);
+    }
+
     [Fact]
     public void OtlpHttpExporter_PreservesSafeMembersOfTypedLogMaps()
     {

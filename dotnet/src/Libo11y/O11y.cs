@@ -344,6 +344,13 @@ public static class O11y
                 .AddProcessor(processors)
                 .AddInstrumentation(() => traceSources);
 
+            foreach (var processor in options.SpanProcessors
+                .Distinct<BaseProcessor<Activity>>(ReferenceEqualityComparer.Instance))
+            {
+                tb.AddProcessor(_ => injected.Transfer(processor));
+                tb.AddProcessor(new PolicyActivityProcessor(policy));
+            }
+
             if (options.SpanExporter is { } spanExporter)
             {
                 traceExportFailures = new ExportFailures();
@@ -384,12 +391,6 @@ public static class O11y
             else if (traceMode == "console")
             {
                 tb.AddConsoleExporter();
-            }
-
-            foreach (var processor in options.SpanProcessors
-                .Distinct<BaseProcessor<Activity>>(ReferenceEqualityComparer.Instance))
-            {
-                tb.AddProcessor(_ => injected.Transfer(processor));
             }
 
             tracerProvider = tb.Build();
@@ -527,6 +528,12 @@ public static class O11y
                     o.IncludeScopes = true;
                     o.ParseStateValues = true;
                     o.AddProcessor(new PolicyLogRecordProcessor(policy));
+                    foreach (var processor in options.LogProcessors
+                        .Distinct<BaseProcessor<LogRecord>>(ReferenceEqualityComparer.Instance))
+                    {
+                        o.AddProcessor(_ => injected.Transfer(processor));
+                        o.AddProcessor(new PolicyLogRecordProcessor(policy, skipRouterAttributes: false));
+                    }
                     if (logExporter is not null && logExportProcessor is { } exporterProcessor)
                     {
                         o.AddProcessor(_ =>
@@ -534,11 +541,6 @@ public static class O11y
                             injected.Transfer(logExporter);
                             return exporterProcessor;
                         });
-                    }
-                    foreach (var processor in options.LogProcessors
-                        .Distinct<BaseProcessor<LogRecord>>(ReferenceEqualityComparer.Instance))
-                    {
-                        o.AddProcessor(_ => injected.Transfer(processor));
                     }
                     if (otlpEndpoint is not null && logClient is not null)
                     {
