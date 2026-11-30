@@ -3,6 +3,7 @@ using System.Collections.Frozen;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Libo11y.Spec;
 
 namespace Libo11y.Internal;
@@ -53,6 +54,12 @@ internal sealed class ViolationRecorder
 
 internal sealed class SensitivityPolicy
 {
+    private sealed class JsonLogArray : List<object?>
+    {
+        // The OTLP SDK falls back to ToString for values it cannot encode as arrays.
+        public override string ToString() => JsonSerializer.Serialize(this);
+    }
+
     public const string RuleSecret = "secret_attribute";
     public const string RulePii = "pii_attribute";
 
@@ -301,6 +308,8 @@ internal sealed class SensitivityPolicy
         }
         if (value is null) return null;
         value = O11yRedact.ProtectIfNeeded(value, inspectCollections: false);
+        bool isJsonArray = value is JsonElement { ValueKind: JsonValueKind.Array };
+        if (value is JsonElement element) value = ReadJsonValue(element);
         if (value is null or bool or sbyte or byte or short or ushort or int or uint or long or ulong or float or double or decimal or string)
         {
             return value;
@@ -336,7 +345,7 @@ internal sealed class SensitivityPolicy
             {
                 return WalkMap(read(value), groups, depth, ref budget, active, replacer);
             }
-            var list = new List<object?>();
+            List<object?> list = isJsonArray ? new JsonLogArray() : [];
             var entries = sequence.GetEnumerator();
             using var disposable = entries as IDisposable;
             while (budget > 0 && entries.MoveNext())
@@ -344,12 +353,37 @@ internal sealed class SensitivityPolicy
                 budget--;
                 list.Add(WalkValue(entries.Current, groups, depth + 1, ref budget, active, replacer));
             }
-            return list;
+            return isJsonArray && list.All(item => item is null or string or bool or long or double)
+                ? list.ToArray() : list;
         }
         finally
         {
             active.Remove(value);
         }
+    }
+
+    private static object? ReadJsonValue(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.Object => JsonEntries(element),
+        JsonValueKind.Array => element.EnumerateArray(),
+        JsonValueKind.String => element.GetString(),
+        JsonValueKind.True => true,
+        JsonValueKind.False => false,
+        JsonValueKind.Number => ReadJsonNumber(element),
+        _ => null,
+    };
+
+    private static object ReadJsonNumber(JsonElement element)
+    {
+        if (element.TryGetInt64(out long integer)) return integer;
+        if (element.TryGetDouble(out double number) && double.IsFinite(number)) return number;
+        return element.GetRawText();
+    }
+
+    private static IEnumerable<KeyValuePair<string, object?>> JsonEntries(JsonElement element)
+    {
+        foreach (var property in element.EnumerateObject())
+            yield return new(property.Name, property.Value);
     }
 
     private static IEnumerable<KeyValuePair<string, object?>> MapEntries(IDictionary map)

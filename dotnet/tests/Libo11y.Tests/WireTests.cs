@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using Libo11y.Spec;
 using Libo11y.Testing;
 using Libo11y.Testing.Otlp;
@@ -131,6 +132,91 @@ public sealed class WireTests
         var header = Assert.Single(headers.Values);
         Assert.Equal("content-length", header.Key);
         Assert.Equal(42, header.Value.IntValue);
+    }
+
+    [Fact]
+    public void LogJsonElements_ClassifiesObjectAndArrayMembersOnEverySink()
+    {
+        using var request = JsonDocument.Parse("""
+            {"header":{"authorization":"synthetic-object-secret","content-length":42},
+             "flags":[true,0.5,"visible"],"huge":1e400}
+            """);
+        using var headerList = JsonDocument.Parse("""
+            [{"cookie":"synthetic-array-secret","flags":[true,0.5,"visible"]}]
+            """);
+        using var receiver = new OtlpHttpReceiver();
+        using var console = new StringWriter();
+        var records = new List<O11yLogRecord>();
+        using var telemetry = O11y.Init(new O11yOptions
+        {
+            ServiceName = "wire-json-log",
+            Environment = "test",
+            ConsoleWriter = console,
+            ExtraLogSinks = [records.Add],
+            RuntimeMetrics = false,
+            Env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
+                ["OTEL_TRACES_EXPORTER"] = "none",
+            },
+        });
+
+        telemetry.Log(LogLevel.Information, "request", new Dictionary<string, object?>
+        {
+            ["http.request"] = request.RootElement,
+            ["http.request.header"] = headerList.RootElement,
+        });
+
+        Assert.True(telemetry.Shutdown().IsOk);
+        string consoleLine = console.ToString();
+        Assert.DoesNotContain("synthetic-object-secret", consoleLine);
+        Assert.DoesNotContain("synthetic-array-secret", consoleLine);
+        using var consoleRecord = JsonDocument.Parse(consoleLine);
+        var consoleHeaders = consoleRecord.RootElement.GetProperty("http.request").GetProperty("header");
+        Assert.False(consoleHeaders.TryGetProperty("authorization", out _));
+        Assert.Equal(42, consoleHeaders.GetProperty("content-length").GetInt64());
+        Assert.Equal("1e400", consoleRecord.RootElement.GetProperty("http.request").GetProperty("huge").GetString());
+        var consoleArrayEntry = consoleRecord.RootElement.GetProperty("http.request.header")[0];
+        Assert.False(consoleArrayEntry.TryGetProperty("cookie", out _));
+        Assert.True(consoleArrayEntry.GetProperty("flags")[0].GetBoolean());
+
+        var sink = Assert.Single(records);
+        var sinkRequest = Assert.IsAssignableFrom<IReadOnlyDictionary<string, object?>>(sink.Attributes["http.request"]);
+        var sinkHeaders = Assert.IsAssignableFrom<IReadOnlyDictionary<string, object?>>(sinkRequest["header"]);
+        Assert.DoesNotContain("authorization", sinkHeaders.Keys);
+        Assert.Equal(42L, Assert.IsType<long>(sinkHeaders["content-length"]));
+        var sinkArray = Assert.IsAssignableFrom<IReadOnlyList<object?>>(sink.Attributes["http.request.header"]);
+        var sinkEntry = Assert.IsAssignableFrom<IReadOnlyDictionary<string, object?>>(Assert.Single(sinkArray));
+        Assert.DoesNotContain("cookie", sinkEntry.Keys);
+        Assert.Equal(new object?[] { true, 0.5, "visible" }, Assert.IsAssignableFrom<IReadOnlyList<object?>>(sinkEntry["flags"]));
+
+        var exported = Assert.Single(receiver.DecodeLogs().SelectMany(batch => batch.ResourceLogs)
+            .SelectMany(resource => resource.ScopeLogs).SelectMany(scope => scope.LogRecords));
+        var wireRequest = Attribute(exported.Attributes, "http.request").KvlistValue;
+        Assert.NotNull(wireRequest);
+        var wireHeaders = Attribute(wireRequest.Values, "header").KvlistValue;
+        Assert.NotNull(wireHeaders);
+        Assert.DoesNotContain(wireHeaders.Values, attribute => attribute.Key == "authorization");
+        Assert.Equal(42, Attribute(wireHeaders.Values, "content-length").IntValue);
+        Assert.Equal("1e400", Attribute(wireRequest.Values, "huge").StringValue);
+        using var wireArray = JsonDocument.Parse(Attribute(exported.Attributes, "http.request.header").StringValue);
+        var wireEntry = wireArray.RootElement[0];
+        Assert.False(wireEntry.TryGetProperty("cookie", out _));
+        Assert.Equal("visible", wireEntry.GetProperty("flags")[2].GetString());
+        var flags = Attribute(wireRequest.Values, "flags").ArrayValue;
+        Assert.NotNull(flags);
+        Assert.Collection(flags.Values,
+            value => Assert.True(value.BoolValue),
+            value => Assert.Equal(0.5, value.DoubleValue),
+            value => Assert.Equal("visible", value.StringValue));
+
+        var dropped = Assert.Single(receiver.DecodeMetrics().SelectMany(batch => batch.ResourceMetrics)
+            .SelectMany(resource => resource.ScopeMetrics).SelectMany(scope => scope.Metrics)
+            .Where(metric => metric.Name == SpecMetrics.SchemaViolations).SelectMany(metric => metric.Sum.DataPoints),
+            point => Attribute(point.Attributes, SpecAttributes.Signal).StringValue == Signal.Logs
+                && Attribute(point.Attributes, SpecAttributes.Rule).StringValue == "secret_attribute");
+        Assert.Equal(2, dropped.AsInt);
     }
 
     [Fact]
