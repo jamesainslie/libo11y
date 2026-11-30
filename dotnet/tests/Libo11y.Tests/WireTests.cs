@@ -1,7 +1,7 @@
 using System.Diagnostics;
-using System.Text;
 using Libo11y.Spec;
 using Libo11y.Testing;
+using Libo11y.Testing.Otlp;
 using Microsoft.Extensions.Logging;
 using Xunit;
 
@@ -35,6 +35,10 @@ public sealed class WireTests
     [Fact]
     public void OtlpHttpExporter_ShipsAllThreeSignalsAndRedactsSecretsOverWire()
     {
+        const string pii = "alice@example.com";
+        const string token = "hmac-sha256:a59fc578d4cb46faab1d6eb348e7c74b";
+        const string authorization = "http.request.header.authorization";
+        const string cookie = "http.request.header.cookie";
         using var receiver = new OtlpHttpReceiver();
         using var tel = O11y.Init(new O11yOptions
         {
@@ -46,56 +50,109 @@ public sealed class WireTests
                 ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
                 ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
                 ["OTEL_EXPORTER_OTLP_HEADERS"] = "x-api-key=wire-test-key",
-                ["OTEL_BSP_SCHEDULE_DELAY"] = "100",
-                ["OTEL_BLRP_SCHEDULE_DELAY"] = "100",
-                ["OTEL_METRIC_EXPORT_INTERVAL"] = "100",
             },
             ActivitySources = ["wire.src"],
             Meters = ["wire.meter"],
             ConsoleEnabled = false,
             RuntimeMetrics = true,
+            PiiMode = PiiMode.Hash,
+            PiiHashKey = Convert.FromHexString("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
+            ResourceAttributes = new Dictionary<string, object?> { ["device.id"] = pii },
         });
 
-        using var src = new ActivitySource("wire.src");
-        var meter = tel.CreateMeter("wire.meter");
-        var counter = meter.CreateCounter<long>("wire.requests");
+        using var src = new ActivitySource("wire.src", "3.0.0");
+        var meter = tel.CreateMeter("wire.meter", "4.0.0");
+        var histogram = meter.CreateHistogram<double>("wire.duration", unit: "s");
+        var logger = tel.LoggerFactory.CreateLogger("wire.log");
+        var linked = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(),
+            ActivityTraceFlags.Recorded);
+        var nestedTags = new ActivityTagsCollection { ["device.id"] = pii, [authorization] = "private" };
+        ActivityContext spanContext;
 
-        using (var span = src.StartActivity("wire.op"))
+        using (var span = src.StartActivity("wire.op", ActivityKind.Internal, parentContext: default,
+            links: [new ActivityLink(linked, nestedTags)]))
         {
-            span?.SetTag("http.request.header.authorization", "Bearer top-secret-token");
-            span?.SetTag("safe.tag", "visible-span-value");
-            tel.Log(LogLevel.Information, "wire log", new Dictionary<string, object?>
+            Assert.NotNull(span);
+            spanContext = span.Context;
+            span.SetTag(authorization, "private");
+            span.SetTag("device.id", pii);
+            span.SetTag("safe.count", 4);
+            span.AddEvent(new ActivityEvent("received", tags: nestedTags));
+            using (logger.BeginScope(new Dictionary<string, object?>
             {
-                ["http.request.header.cookie"] = "sid=supersecretcookie",
-                ["ok"] = "visible-log-value",
-            });
-            counter.Add(1,
-                new KeyValuePair<string, object?>("http.request.header.authorization", "Bearer top-secret-token"),
+                [cookie] = "private",
+                ["device.id"] = pii,
+                ["safe.count"] = 4,
+            }))
+            {
+                logger.LogInformation("wire log");
+            }
+            histogram.Record(0.25,
+                new KeyValuePair<string, object?>(authorization, "private"),
+                new KeyValuePair<string, object?>("device.id", pii),
                 new KeyValuePair<string, object?>("ok", "visible-metric-value"));
         }
 
         var report = tel.Shutdown(TimeSpan.FromSeconds(5));
         Assert.True(report.IsOk);
+        Assert.All(receiver.TraceRequests.Concat(receiver.MetricRequests).Concat(receiver.LogRequests),
+            request => Assert.Equal("wire-test-key", request.Headers["x-api-key"]));
 
-        Assert.NotEmpty(receiver.TraceRequests);
-        Assert.NotEmpty(receiver.MetricRequests);
-        Assert.NotEmpty(receiver.LogRequests);
+        var resourceSpans = Assert.Single(receiver.DecodeTraces().SelectMany(request => request.ResourceSpans));
+        Assert.Equal(SpecConstants.SchemaUrl, resourceSpans.SchemaUrl);
+        Assert.Equal(token, Attribute(resourceSpans.Resource.Attributes, "device.id").StringValue);
+        var spanScope = Assert.Single(resourceSpans.ScopeSpans);
+        Assert.Equal("wire.src", spanScope.Scope.Name);
+        Assert.Equal("3.0.0", spanScope.Scope.Version);
+        var exportedSpan = Assert.Single(spanScope.Spans);
+        Assert.Equal("wire.op", exportedSpan.Name);
+        Assert.Equal(spanContext.TraceId.ToHexString(), Convert.ToHexStringLower(exportedSpan.TraceId.Span));
+        Assert.Equal(spanContext.SpanId.ToHexString(), Convert.ToHexStringLower(exportedSpan.SpanId.Span));
+        Assert.Equal(token, Attribute(exportedSpan.Attributes, "device.id").StringValue);
+        Assert.Equal(4, Attribute(exportedSpan.Attributes, "safe.count").IntValue);
+        Assert.DoesNotContain(exportedSpan.Attributes, attribute => attribute.Key == authorization);
 
-        // Verify raw wire payloads contain safe values and never contain leaked secret values
-        string traceWire = Encoding.Latin1.GetString(receiver.TraceRequests.SelectMany(r => r.Body).ToArray());
-        Assert.Contains(SpecConstants.SchemaUrl, traceWire);
-        Assert.Contains("visible-span-value", traceWire);
-        Assert.DoesNotContain("top-secret-token", traceWire);
+        var spanEvent = Assert.Single(exportedSpan.Events);
+        Assert.Equal("received", spanEvent.Name);
+        Assert.Equal(token, Attribute(spanEvent.Attributes, "device.id").StringValue);
+        Assert.DoesNotContain(spanEvent.Attributes, attribute => attribute.Key == authorization);
+        var link = Assert.Single(exportedSpan.Links);
+        Assert.Equal(linked.TraceId.ToHexString(), Convert.ToHexStringLower(link.TraceId.Span));
+        Assert.Equal(linked.SpanId.ToHexString(), Convert.ToHexStringLower(link.SpanId.Span));
+        Assert.Equal(token, Attribute(link.Attributes, "device.id").StringValue);
+        Assert.DoesNotContain(link.Attributes, attribute => attribute.Key == authorization);
 
-        string logWire = Encoding.Latin1.GetString(receiver.LogRequests.SelectMany(r => r.Body).ToArray());
-        Assert.Contains(SpecConstants.SchemaUrl, logWire);
-        Assert.Contains("visible-log-value", logWire);
-        Assert.DoesNotContain("supersecretcookie", logWire);
+        var resourceLogs = receiver.DecodeLogs().SelectMany(request => request.ResourceLogs).ToArray();
+        Assert.All(resourceLogs, resource => Assert.Equal(SpecConstants.SchemaUrl, resource.SchemaUrl));
+        var logScope = Assert.Single(resourceLogs.SelectMany(resource => resource.ScopeLogs),
+            scope => scope.Scope.Name == "wire.log");
+        var exportedLog = Assert.Single(logScope.LogRecords);
+        Assert.Equal("wire log", exportedLog.Body.StringValue);
+        Assert.Equal(exportedSpan.TraceId, exportedLog.TraceId);
+        Assert.Equal(exportedSpan.SpanId, exportedLog.SpanId);
+        Assert.Equal(token, Attribute(exportedLog.Attributes, "device.id").StringValue);
+        Assert.Equal(4, Attribute(exportedLog.Attributes, "safe.count").IntValue);
+        Assert.DoesNotContain(exportedLog.Attributes, attribute => attribute.Key == cookie);
 
-        string metricWire = Encoding.Latin1.GetString(receiver.MetricRequests.SelectMany(r => r.Body).ToArray());
-        Assert.Contains(SpecConstants.SchemaUrl, metricWire);
-        Assert.Contains("wire.requests", metricWire);
-        Assert.Contains("System.Runtime", metricWire);
-        Assert.DoesNotContain("top-secret-token", metricWire);
+        var resourceMetrics = receiver.DecodeMetrics().SelectMany(request => request.ResourceMetrics).ToArray();
+        Assert.All(resourceMetrics, resource => Assert.Equal(SpecConstants.SchemaUrl, resource.SchemaUrl));
+        var metricScopes = resourceMetrics.SelectMany(resource => resource.ScopeMetrics).ToArray();
+        Assert.Contains(metricScopes, scope => scope.Scope.Name == "System.Runtime");
+        var wireScope = Assert.Single(metricScopes, scope => scope.Scope.Name == "wire.meter");
+        Assert.Equal("4.0.0", wireScope.Scope.Version);
+        var metric = Assert.Single(wireScope.Metrics, stream => stream.Name == "wire.duration");
+        Assert.Equal("s", metric.Unit);
+        var point = Assert.Single(metric.Histogram.DataPoints);
+        Assert.Equal(1UL, point.Count);
+        Assert.Equal("visible-metric-value", Attribute(point.Attributes, "ok").StringValue);
+        Assert.DoesNotContain(point.Attributes, attribute => attribute.Key is authorization or "device.id");
+        var exemplar = Assert.Single(point.Exemplars);
+        Assert.Equal(exportedSpan.TraceId, exemplar.TraceId);
+        Assert.Equal(exportedSpan.SpanId, exemplar.SpanId);
+        Assert.Equal(0.25, exemplar.AsDouble);
+        Assert.DoesNotContain(exemplar.FilteredAttributes, attribute => attribute.Key is authorization or "device.id");
     }
+
+    private static AnyValue Attribute(IEnumerable<KeyValue> attributes, string key) =>
+        Assert.Single(attributes, attribute => attribute.Key == key).Value;
 }

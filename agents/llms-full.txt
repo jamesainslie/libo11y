@@ -6773,6 +6773,10 @@ reads complete lines even while another thread emits logs.
 loopback port. The `Libo11y.Testing` package references the ASP.NET Core
 shared framework for the receiver.
 
+Use `DecodeTraces()`, `DecodeMetrics()`, and `DecodeLogs()` to inspect
+captured OTLP/HTTP protobuf messages. The raw request collections expose
+headers and decompressed bodies, including JSON requests.
+
 ## Per-signal guarantees and caveats
 
 - Span, event and link attributes are classified before injected end processors and export.
