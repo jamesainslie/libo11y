@@ -122,6 +122,7 @@ public static class SqlSanitizer
         return BoundUtf8(output.ToString(), out truncated);
     }
 
+    /// <summary>Returns the leading SQL word in uppercase, or QUERY when the statement has none.</summary>
     public static string ExtractOperation(string sql)
     {
         var m = OpRe.Match(sql);

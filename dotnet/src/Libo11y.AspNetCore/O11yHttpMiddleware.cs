@@ -12,20 +12,29 @@ using OpenTelemetry.Context.Propagation;
 
 namespace Libo11y.AspNetCore;
 
+/// <summary>Configures server instrumentation for the ASP.NET Core request pipeline.</summary>
 public sealed class O11yHttpMiddlewareOptions
 {
+    /// <summary>Overrides the telemetry handle registered with dependency injection.</summary>
     public Telemetry? Telemetry { get; set; }
+    /// <summary>Supplies a route template before falling back to the endpoint's route pattern.</summary>
     public Func<HttpContext, string?>? RouteResolver { get; set; }
     /// <summary>Starts a new trace and links any incoming trace context. Incoming baggage is discarded.</summary>
     public bool PublicEndpoint { get; set; }
+    /// <summary>Lists glob patterns for decoded request paths that bypass instrumentation.</summary>
     public IReadOnlyList<string> IgnorePaths { get; set; } = [];
+    /// <summary>Selects requests to instrument. A null filter accepts requests outside the ignore list.</summary>
     public Func<HttpContext, bool>? Filter { get; set; }
+    /// <summary>Adds the active trace context to the Server-Timing header on HTML responses.</summary>
     public bool ServerTiming { get; set; }
+    /// <summary>Emits a structured request summary with the completed request's attributes.</summary>
     public bool CanonicalLine { get; set; }
 }
 
+/// <summary>Records HTTP server spans and request duration metrics for ASP.NET Core.</summary>
 public sealed class O11yHttpMiddleware
 {
+    /// <summary>The default explicit boundaries for HTTP duration histograms in seconds.</summary>
     public static readonly double[] HttpDurationBuckets = [.. HttpDurationHistogram.Boundaries];
 
     private sealed class RouteBox { public string? Route; }
@@ -40,6 +49,7 @@ public sealed class O11yHttpMiddleware
     private readonly ActivitySource? _source;
     private readonly Histogram<double>? _durationHist;
 
+    /// <summary>Wraps the next request delegate with instrumentation.</summary>
     public O11yHttpMiddleware(RequestDelegate next, O11yHttpMiddlewareOptions? options = null)
         : this(next, options, options?.Telemetry)
     {
@@ -62,13 +72,16 @@ public sealed class O11yHttpMiddleware
         }
     }
 
+    /// <summary>Overrides the route template for the active instrumented request.</summary>
     public static void SetRoute(string route)
     {
         if (RouteOverride.Value is { } box) box.Route = route;
     }
 
+    /// <summary>Tests a path against a glob using Go path.Match semantics.</summary>
     public static bool MatchGlob(string pattern, string path) => HttpPathGlob.IsMatch(pattern, path);
 
+    /// <summary>Runs the request pipeline and records the completed request.</summary>
     public async Task InvokeAsync(HttpContext context)
     {
         string rawPath = context.Request.Path.Value ?? "/";
@@ -261,6 +274,7 @@ public sealed class O11yHttpMiddleware
     }
 }
 
+/// <summary>Registers libo11y middleware with the ASP.NET Core application builder.</summary>
 public static class O11yApplicationBuilderExtensions
 {
     /// <summary>Adds HTTP middleware using the explicit or registered telemetry handle.</summary>

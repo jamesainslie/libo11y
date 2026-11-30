@@ -259,10 +259,13 @@ for id in "${libraries[@]}"; do
 	extracted="$NUGET_PACKAGES/$lower/$plain"
 	[[ -f "$extracted/README.md" ]] || fail "$id $plain has no README.md"
 	[[ -f "$extracted/lib/net10.0/$id.dll" ]] || fail "$id $plain has no lib/net10.0/$id.dll"
+	if [[ "$from_nuget" == false ]]; then
+		[[ -s "$extracted/lib/net10.0/$id.xml" ]] || fail "$id $plain has no IntelliSense XML documentation"
+	fi
 	grep -qF '<license type="expression">Apache-2.0</license>' "$extracted/$lower.nuspec" ||
 		fail "$id $plain does not declare the Apache-2.0 license expression"
 done
-echo "dotnet-release-check: the library packages carry README.md, the assembly and the license"
+echo "dotnet-release-check: verified the library package contents"
 
 # The tool package installs and checks a registry.
 tools="$tmp/tools"

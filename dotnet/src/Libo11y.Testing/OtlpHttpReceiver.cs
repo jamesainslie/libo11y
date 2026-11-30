@@ -14,6 +14,10 @@ using Microsoft.Extensions.Options;
 
 namespace Libo11y.Testing;
 
+/// <summary>A captured OTLP/HTTP request.</summary>
+/// <param name="Path">The escaped request path.</param>
+/// <param name="Headers">The captured request headers.</param>
+/// <param name="Body">The request body after decompression.</param>
 public sealed record CapturedOtlpPayload(string Path, Dictionary<string, string> Headers, byte[] Body);
 
 /// <summary>
@@ -29,11 +33,16 @@ public sealed class OtlpHttpReceiver : IDisposable
     private readonly List<CapturedOtlpPayload> _logs = [];
     private int _disposed;
 
+    /// <summary>Gets the port assigned by the operating system.</summary>
     public int Port { get; }
+    /// <summary>Gets the collector base URL for an OTLP/HTTP exporter.</summary>
     public string Endpoint => $"http://127.0.0.1:{Port}";
 
+    /// <summary>Gets the captured trace requests in arrival order.</summary>
     public IReadOnlyList<CapturedOtlpPayload> TraceRequests { get { lock (_lock) return [.. _traces]; } }
+    /// <summary>Gets the captured metric requests in arrival order.</summary>
     public IReadOnlyList<CapturedOtlpPayload> MetricRequests { get { lock (_lock) return [.. _metrics]; } }
+    /// <summary>Gets the captured log requests in arrival order.</summary>
     public IReadOnlyList<CapturedOtlpPayload> LogRequests { get { lock (_lock) return [.. _logs]; } }
 
     /// <summary>Decodes the captured OTLP/HTTP protobuf trace requests in arrival order.</summary>
@@ -48,6 +57,7 @@ public sealed class OtlpHttpReceiver : IDisposable
     public IReadOnlyList<ExportLogsServiceRequest> DecodeLogs() =>
         Decode(LogRequests, ExportLogsServiceRequest.Parser);
 
+    /// <summary>Starts listening on an available IPv4 loopback port.</summary>
     public OtlpHttpReceiver()
     {
         var serverOptions = new KestrelServerOptions();
@@ -139,6 +149,7 @@ public sealed class OtlpHttpReceiver : IDisposable
         }
     }
 
+    /// <summary>Stops listening and releases the receiver's transport.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0) _server.Dispose();

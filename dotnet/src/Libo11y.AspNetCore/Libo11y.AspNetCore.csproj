@@ -2,6 +2,7 @@
   <PropertyGroup>
     <RootNamespace>Libo11y.AspNetCore</RootNamespace>
     <AssemblyName>Libo11y.AspNetCore</AssemblyName>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <Description>libo11y middleware for ASP.NET Core with stable HTTP semantic conventions.</Description>
   </PropertyGroup>
   <ItemGroup>

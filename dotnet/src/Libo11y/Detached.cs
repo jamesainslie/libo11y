@@ -14,6 +14,7 @@ namespace Libo11y;
 /// </summary>
 public static class Detached
 {
+    /// <summary>The maximum UTF-8 size of the encoded carrier in bytes.</summary>
     public const int MaxCarrierBytes = 32 * 1024;
 
     private const string TraceParent = "traceparent";
@@ -30,10 +31,13 @@ public static class Detached
     private static readonly SearchValues<char> BaggageValueCharacters =
         SearchValues.Create("!#$%&'()*+-./0123456789:<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~");
 
+    /// <summary>An immutable propagation carrier for a detached job.</summary>
     public sealed class Carrier : IEquatable<Carrier>
     {
+        /// <summary>Gets the case-insensitive map of captured headers.</summary>
         public IReadOnlyDictionary<string, string> Headers { get; }
 
+        /// <summary>Creates a carrier by copying the supplied headers.</summary>
         public Carrier(IReadOnlyDictionary<string, string>? headers = null)
         {
             var copy = headers is null
@@ -43,6 +47,7 @@ public static class Detached
         }
 
         /// <summary>Writes the W3C carrier as a URL-encoded query string.</summary>
+        /// <exception cref="InvalidCarrierException">A nonempty carrier is invalid or exceeds the byte limit.</exception>
         public string MarshalText()
         {
             if (Headers.Count == 0) return "";
@@ -54,6 +59,7 @@ public static class Detached
         }
 
         /// <summary>Reads query text or a JSON carrier stored by the first .NET release.</summary>
+        /// <exception cref="InvalidCarrierException">The text is invalid or exceeds the byte limit.</exception>
         public static Carrier UnmarshalText(string text)
         {
             if (text is null) throw new InvalidCarrierException("o11y: carrier text is null");
@@ -109,6 +115,7 @@ public static class Detached
             }
         }
 
+        /// <summary>Compares header keys case-insensitively and values exactly.</summary>
         public bool Equals(Carrier? other)
         {
             if (other is null || Headers.Count != other.Headers.Count) return false;
@@ -119,7 +126,9 @@ public static class Detached
             return true;
         }
 
+        /// <inheritdoc/>
         public override bool Equals(object? obj) => obj is Carrier c && Equals(c);
+        /// <inheritdoc/>
         public override int GetHashCode() => Headers.Count;
     }
 
@@ -262,6 +271,7 @@ public static class Detached
         return prop.Extract(default, carrier.Headers, ReadHeader);
     }
 
+    /// <summary>Extracts the baggage stored in the carrier.</summary>
     public static Baggage RestoreBaggage(Carrier carrier, Telemetry? telemetry = null) =>
         Extract(carrier, telemetry).Baggage;
 

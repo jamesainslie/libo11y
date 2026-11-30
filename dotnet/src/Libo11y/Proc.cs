@@ -9,11 +9,14 @@ namespace Libo11y;
 /// </summary>
 public static class Proc
 {
+    /// <summary>The child environment variable that carries W3C traceparent.</summary>
     public const string TraceparentEnv = "TRACEPARENT";
+    /// <summary>The child environment variable that carries W3C tracestate.</summary>
     public const string TracestateEnv = "TRACESTATE";
 
     private static readonly TraceContextPropagator TraceOnly = new();
 
+    /// <summary>Encodes the supplied or current trace context as child environment entries.</summary>
     public static Dictionary<string, string> EnvCarrier(ActivityContext? context = null)
     {
         var actCtx = context ?? Activity.Current?.Context ?? default;
@@ -26,6 +29,7 @@ public static class Proc
         return env;
     }
 
+    /// <summary>Copies a base environment and replaces its W3C trace context entries.</summary>
     public static Dictionary<string, string> ChildEnv(
         IReadOnlyDictionary<string, string>? baseEnv = null,
         ActivityContext? context = null)
@@ -42,6 +46,7 @@ public static class Proc
         return result;
     }
 
+    /// <summary>Reads the W3C trace context from a child environment.</summary>
     public static ActivityContext ExtractEnv(IReadOnlyDictionary<string, string> env)
     {
         var carrier = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -58,6 +63,7 @@ public static class Proc
         return extracted.ActivityContext;
     }
 
+    /// <summary>Writes active propagation fields to a frame using the supplied handle or default propagator.</summary>
     public static void InjectFrame(IDictionary<string, string> frame, Telemetry? telemetry = null)
     {
         var prop = telemetry?.Propagator ?? Propagators.DefaultTextMapPropagator;
@@ -65,6 +71,7 @@ public static class Proc
         prop.Inject(ctx, frame, static (c, k, v) => c[k] = v);
     }
 
+    /// <summary>Reads context from a frame using the supplied handle or default propagator.</summary>
     public static PropagationContext ExtractFrame(IReadOnlyDictionary<string, string> frame, Telemetry? telemetry = null)
     {
         var prop = telemetry?.Propagator ?? Propagators.DefaultTextMapPropagator;

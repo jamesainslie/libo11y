@@ -47,11 +47,20 @@ public static class O11y
         return plus < 0 ? informational : informational[..plus];
     }
 
+    /// <summary>Bypasses the structured logger's level filter in the current async flow until disposed.</summary>
     public static IDisposable ForceEmit() => O11yLogRouter.EnterForceEmit();
+    /// <summary>Indicates whether a force-emit scope is active in the current async flow.</summary>
     public static bool IsForceEmit => O11yLogRouter.IsForceEmit;
+    /// <summary>Gets the wide record in the current async flow, if one is active.</summary>
     public static O11yRecord? CurrentRecord => O11yRecord.Current;
+    /// <inheritdoc cref="O11yRecord.Start"/>
     public static IDisposable StartRecord(out O11yRecord record) => O11yRecord.Start(out record);
 
+    /// <summary>Creates telemetry, emits the startup canary, and installs the process-wide propagator.</summary>
+    /// <param name="options">The telemetry configuration and any components transferred to the SDK.</param>
+    /// <returns>The handle that owns the providers and must be shut down when no longer needed.</returns>
+    /// <exception cref="AlreadySetupException">A process-wide setup is in progress or active.</exception>
+    /// <exception cref="CanaryRejectedException">A sink rejects the startup canary synchronously.</exception>
     public static Telemetry Setup(O11yOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -82,6 +91,9 @@ public static class O11y
         }
     }
 
+    /// <summary>Creates an independent telemetry handle with its own providers and propagator.</summary>
+    /// <param name="options">The telemetry configuration and any components transferred to the SDK.</param>
+    /// <returns>The handle that owns the providers and must be shut down when no longer needed.</returns>
     public static Telemetry Init(O11yOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -108,6 +120,12 @@ public static class O11y
         }
     }
 
+    /// <summary>Waits for SIGINT, SIGTERM, or cancellation and then shuts down telemetry.</summary>
+    /// <param name="telemetry">The handle to shut down.</param>
+    /// <param name="beforeShutdown">An optional callback whose time counts toward the shared shutdown budget.</param>
+    /// <param name="timeout">The total budget after the trigger. A null value uses the handle's default.</param>
+    /// <param name="cancellationToken">An optional shutdown trigger.</param>
+    /// <returns>The per-signal shutdown report.</returns>
     public static async Task<ShutdownReport> ShutdownOnSignalsAsync(
         Telemetry telemetry,
         Func<Task>? beforeShutdown = null,

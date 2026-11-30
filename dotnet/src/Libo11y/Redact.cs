@@ -8,67 +8,98 @@ using System.Text.Json.Serialization;
 
 namespace Libo11y;
 
+/// <summary>Specifies how capture-time redaction represents a field or property.</summary>
 public enum RedactAction
 {
+    /// <summary>Masks the value.</summary>
     Mask,
+    /// <summary>Replaces the value with the redaction marker.</summary>
     Redact,
+    /// <summary>Leaves the member out of the captured representation.</summary>
     Omit,
 }
 
+/// <summary>Applies capture-time protection to a public field or property.</summary>
 [AttributeUsage(AttributeTargets.Property | AttributeTargets.Field)]
 public sealed class O11yRedactAttribute : Attribute
 {
+    /// <summary>Gets the protection selected for this member.</summary>
     public RedactAction Action { get; }
 
+    /// <summary>Creates an annotation from a redaction action.</summary>
     public O11yRedactAttribute(RedactAction action)
     {
         Action = Enum.IsDefined(action) ? action : RedactAction.Redact;
     }
 
+    /// <summary>Creates an annotation from a tag. Unrecognized tags select redaction.</summary>
     public O11yRedactAttribute(string? tag)
     {
         Action = O11yRedact.ParseTag(tag);
     }
 }
 
+/// <summary>Supplies a representation suitable for telemetry and serialization.</summary>
 public interface IRedactableValue
 {
+    /// <summary>Returns the protected representation.</summary>
     object? AsRedacted();
 }
 
+/// <summary>Wraps a value and renders it as the redaction marker in telemetry, text, and JSON.</summary>
+/// <typeparam name="T">The wrapped value type.</typeparam>
+/// <param name="value">The sensitive value.</param>
 [JsonConverter(typeof(RedactableJsonConverterFactory))]
 public readonly struct Secret<T>(T value) : IRedactableValue, IEquatable<Secret<T>>
 {
     private readonly T _value = value;
 
+    /// <summary>Returns the original sensitive value.</summary>
     public T Reveal() => _value;
+    /// <inheritdoc/>
     public object AsRedacted() => O11yRedact.RedactedLiteral;
+    /// <summary>Returns the redaction marker.</summary>
     public override string ToString() => O11yRedact.RedactedLiteral;
+    /// <summary>Compares the wrapped values for equality.</summary>
     public bool Equals(Secret<T> other) => EqualityComparer<T>.Default.Equals(_value, other._value);
+    /// <inheritdoc/>
     public override bool Equals(object? obj) => obj is Secret<T> other && Equals(other);
+    /// <inheritdoc/>
     public override int GetHashCode() => EqualityComparer<T>.Default.GetHashCode(_value!);
 }
 
+/// <summary>Wraps a value and uses its masked representation in telemetry, text, and JSON.</summary>
+/// <typeparam name="T">The wrapped value type.</typeparam>
+/// <param name="value">The sensitive value.</param>
 [JsonConverter(typeof(RedactableJsonConverterFactory))]
 public readonly struct Masked<T>(T value) : IRedactableValue, IEquatable<Masked<T>>
 {
     private readonly T _value = value;
 
+    /// <summary>Returns the original sensitive value.</summary>
     public T Reveal() => _value;
+    /// <inheritdoc/>
     public object AsRedacted() => O11yRedact.RenderMasked(_value) ?? "";
+    /// <summary>Formats the masked representation.</summary>
     public override string ToString() => O11yRedact.RenderText(AsRedacted());
+    /// <summary>Compares the wrapped values for equality.</summary>
     public bool Equals(Masked<T> other) => EqualityComparer<T>.Default.Equals(_value, other._value);
+    /// <inheritdoc/>
     public override bool Equals(object? obj) => obj is Masked<T> other && Equals(other);
+    /// <inheritdoc/>
     public override int GetHashCode() => EqualityComparer<T>.Default.GetHashCode(_value!);
 }
 
 /// <summary>Wraps an annotated object so formatting and JSON serialization both apply redaction.</summary>
+/// <param name="value">The object to project with capture-time redaction.</param>
 [JsonConverter(typeof(RedactableJsonConverterFactory))]
 public sealed class RedactedValue(object? value) : IRedactableValue
 {
     internal object? Value => value;
 
+    /// <inheritdoc/>
     public object? AsRedacted() => O11yRedact.Render(value);
+    /// <summary>Formats the redacted representation.</summary>
     public override string ToString() => O11yRedact.RenderText(AsRedacted());
 }
 
@@ -93,13 +124,16 @@ internal sealed class RedactableJsonConverterFactory : JsonConverterFactory
     }
 }
 
+/// <summary>Renders values with capture-time protection applied.</summary>
 public static class O11yRedact
 {
+    /// <summary>The text that replaces fully redacted values.</summary>
     public const string RedactedLiteral = "REDACTED";
     private const int MaxDepth = 32;
     private static readonly ConditionalWeakTable<Type, MemberPlan[]> MemberPlans = new();
     private static readonly ConditionalWeakTable<Type, TypeProtection> TypePlans = new();
 
+    /// <summary>Returns one <c>X</c> for each Unicode scalar in the input.</summary>
     public static string MaskString(string value)
     {
         int count = 0;
@@ -107,6 +141,7 @@ public static class O11yRedact
         return new string('X', count);
     }
 
+    /// <summary>Resolves a redaction tag case-insensitively. Unknown tags select redaction.</summary>
     public static RedactAction ParseTag(string? tag) => tag?.ToLowerInvariant() switch
     {
         "mask" or "confidential" => RedactAction.Mask,
@@ -115,6 +150,7 @@ public static class O11yRedact
         _ => RedactAction.Redact,
     };
 
+    /// <summary>Checks whether the type has an annotated public field or property.</summary>
     public static bool HasRedactAttributes(Type type) =>
         Members(type).Any(member => member.Action is not null);
 
