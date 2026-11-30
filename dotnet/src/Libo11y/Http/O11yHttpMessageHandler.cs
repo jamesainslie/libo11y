@@ -140,7 +140,11 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
             {
                 var prop = _telemetry?.Propagator ?? Propagators.DefaultTextMapPropagator;
                 var ctx = new PropagationContext(activity?.Context ?? Activity.Current?.Context ?? default, Baggage.Current);
-                prop.Inject(ctx, request.Headers, static (headers, k, v) => headers.TryAddWithoutValidation(k, v));
+                prop.Inject(ctx, request.Headers, static (headers, name, value) =>
+                {
+                    if (headers.NonValidated.Contains(name)) headers.Remove(name);
+                    headers.TryAddWithoutValidation(name, value);
+                });
             }
             return new(activity, method, uri, started);
         }
