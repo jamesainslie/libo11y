@@ -8,7 +8,7 @@ namespace Libo11y.Internal;
 /// <summary>
 /// Canonical PII rendering and HMAC-SHA256 tokenization matching conformance/vectors/pii-hash.json.
 /// </summary>
-public static class PiiTokenizer
+internal static class PiiTokenizer
 {
     public const int MaxCompositeDepth = 16;
     public const int MaxCompositeNodes = 2048;
