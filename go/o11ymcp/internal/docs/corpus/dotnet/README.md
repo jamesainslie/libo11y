@@ -59,6 +59,20 @@ using (var span = source.StartActivity("startup"))
 
 Use `O11y.Init(options)` for non-global handles in tests and dependency injection.
 
+### Logging
+
+Use `telemetry.LoggerFactory.CreateLogger("checkout.payments")` to set the
+category. It becomes the OTLP log scope, the JSON console's `category`
+field, and `CategoryName` on extra sink records.
+
+Use named placeholders or key/value pairs in `ILogger.BeginScope` to attach
+attributes to logs in that async flow. Message attributes take precedence
+over scope attributes, and inner scopes take precedence over outer scopes.
+All of those attributes pass through the same sensitivity policy.
+
+`ILogger.IsEnabled` reports the `ConsoleLevel` threshold for the configured
+sinks and honors `O11y.ForceEmit()`. Use `Telemetry.Event` for named events.
+
 ### Detached jobs
 
 Capture the carrier while the enqueue activity is active, then store the text

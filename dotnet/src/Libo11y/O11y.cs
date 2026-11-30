@@ -456,7 +456,7 @@ public static class O11y
 
         // 3. LoggerProvider + ILoggerFactory
         LoggerProvider? otelLoggerProvider = null;
-        ILogger? otelBridgeLogger = null;
+        ILoggerFactory? otelBridgeLoggerFactory = null;
         ServiceProvider? logServiceProvider = null;
         ObservedLogExportProcessor? logExportProcessor = null;
         ExportFailures? logExportFailures = null;
@@ -541,12 +541,15 @@ public static class O11y
             logServiceProvider = logServices.BuildServiceProvider();
             rollback.Push(logServiceProvider);
             otelLoggerProvider = logServiceProvider.GetRequiredService<LoggerProvider>();
-            otelBridgeLogger = logServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("libo11y");
+            if (logMode != "none" || options.LogProcessors.Count > 0)
+            {
+                otelBridgeLoggerFactory = logServiceProvider.GetRequiredService<ILoggerFactory>();
+            }
         }
 
         var router = new O11yLogRouter(
             policy: policy,
-            otelLogger: otelBridgeLogger,
+            otelLoggerFactory: otelBridgeLoggerFactory,
             consoleWriter: options.ConsoleWriter ?? Console.Out,
             consoleEnabled: options.ConsoleEnabled,
             consoleLevel: options.ConsoleLevel,
