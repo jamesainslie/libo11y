@@ -183,24 +183,28 @@ internal sealed class SensitivityPolicy
         bool changed = false;
         foreach (var (k, rawV) in attrs)
         {
-            object? v = O11yRedact.ProtectIfNeeded(rawV);
-            if (!ReferenceEquals(v, rawV)) changed = true;
-
             var act = Decide(signal, k);
             if (act == PolicyAction.Drop)
             {
                 changed = true;
                 continue;
             }
-            if (act == PolicyAction.Rewrite)
+
+            object? value;
+            try
             {
+                value = O11yRedact.ProtectIfNeeded(rawV);
+                if (act == PolicyAction.Rewrite) value = Tokenize(value);
+            }
+            catch
+            {
+                // Application values can throw during rendering. Omit the affected attribute.
                 changed = true;
-                result[k] = Tokenize(v);
+                continue;
             }
-            else
-            {
-                result[k] = v;
-            }
+
+            if (act == PolicyAction.Rewrite || !ReferenceEquals(value, rawV)) changed = true;
+            result[k] = value;
         }
         return (result, changed);
     }
