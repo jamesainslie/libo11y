@@ -38,8 +38,11 @@ public sealed class TraceSubscriptionTests
         {
             Assert.NotNull(span);
             span.Start();
+            Assert.Same(span, recordingProcessor.StartedSpan);
             Assert.True(span.Recorded);
-            Assert.Equal(tag, Assert.Single(span.TagObjects));
+            Assert.Equal(tag.Value, span.GetTagItem(tag.Key));
+            Assert.Equal("recording", span.GetTagItem("sampling.tenant"));
+            Assert.Equal(3, span.TagObjects.Count());
             context = span.Context;
         }
 
@@ -49,11 +52,13 @@ public sealed class TraceSubscriptionTests
         Assert.Equal(context, Assert.Single(recording.SpanSnapshots()).Context);
         Assert.Equal(1, recordingProcessor.StartCount);
         Assert.Equal(1, recordingProcessor.EndCount);
+        Assert.Same(recordingProcessor.StartedSpan, recordingProcessor.EndedSpan);
+        Assert.True(recordingProcessor.PreservedStartState);
 
         O11yRecorder CreateRecorder(bool drop) => new(options =>
         {
             options.ActivitySources = [sourceName];
-            options.Sampler = drop ? new DropRequestSampler() : new AlwaysOnSampler();
+            options.Sampler = drop ? new DropRequestSampler() : new MetadataSampler("recording");
             options.SpanProcessors.Add(drop ? droppingProcessor : recordingProcessor);
         });
     }
@@ -163,6 +168,7 @@ public sealed class TraceSubscriptionTests
     {
         const string sharedSourceName = "shared-subscription-carrier-parent";
         const string childSourceName = "single-subscription-carrier-child";
+        var ownerProcessor = new TrackingSpanProcessor();
         using var first = CreateTraceStateRecorder(ownerFirst);
         using var second = CreateTraceStateRecorder(!ownerFirst);
         var owner = ownerFirst ? first : second;
@@ -178,6 +184,7 @@ public sealed class TraceSubscriptionTests
         var carrier = new Dictionary<string, string>();
         owner.Telemetry.Inject(carrier);
         child.Stop();
+        Assert.Same(child, ownerProcessor.EndedSpan);
         root.Stop();
 
         Assert.Equal(child.Id, carrier["traceparent"]);
@@ -193,6 +200,7 @@ public sealed class TraceSubscriptionTests
         {
             options.ActivitySources = ownsChild ? [sharedSourceName, childSourceName] : [sharedSourceName];
             options.Sampler = new RootTraceStateSampler(ownsChild ? ownerTraceState : "vendor=other");
+            if (ownsChild) options.SpanProcessors.Add(ownerProcessor);
         });
     }
 
@@ -509,6 +517,9 @@ public sealed class TraceSubscriptionTests
         Assert.Equal(1, processor.StartCount);
         Assert.Equal(1, processor.EndCount);
         Assert.NotNull(processor.EndedSpan);
+        Assert.Same(span, processor.StartedSpan);
+        Assert.NotSame(processor.StartedSpan, processor.EndedSpan);
+        Assert.True(processor.PreservedStartState);
         Assert.False(processor.EndedSpan.Recorded);
         Assert.Equal("vendor=observer", processor.EndedSpan.TraceStateString);
         Assert.Equal(span.TraceId, processor.EndedSpan.TraceId);
@@ -559,15 +570,27 @@ public sealed class TraceSubscriptionTests
 
     private sealed class TrackingSpanProcessor : BaseProcessor<Activity>
     {
+        private readonly string _stateKey = $"test.processor.{Guid.NewGuid():N}";
+        private readonly object _state = new();
+
         public int StartCount { get; private set; }
         public int EndCount { get; private set; }
+        public Activity? StartedSpan { get; private set; }
         public Activity? EndedSpan { get; private set; }
+        public bool PreservedStartState { get; private set; }
 
-        public override void OnStart(Activity data) => StartCount++;
+        public override void OnStart(Activity data)
+        {
+            StartCount++;
+            StartedSpan = data;
+            data.SetCustomProperty(_stateKey, _state);
+        }
+
         public override void OnEnd(Activity data)
         {
             EndCount++;
             EndedSpan = data;
+            PreservedStartState = ReferenceEquals(_state, data.GetCustomProperty(_stateKey));
         }
     }
 }

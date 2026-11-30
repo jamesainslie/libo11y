@@ -27,15 +27,20 @@ internal sealed class TraceSources : IDisposable
         }
 
         public Dictionary<Owner, SamplingResult> Results { get; } = [];
+        public int RecordingHandleCount { get; private set; }
 
         private string? LiveTraceState { get; set; }
 
         public string? ResolveTraceState(string? current, SamplingResult result) =>
             current == LiveTraceState ? result.TraceStateString : current;
 
-        public void UpdateLiveTags(ActivityTagsCollection tags, SamplingResult sample)
+        public void AddResult(Owner owner, SamplingResult sample, ActivityTagsCollection tags)
         {
-            if (Results.Count == 1 && sample.Decision != SamplingDecision.Drop)
+            Results.Add(owner, sample);
+            if (sample.Decision == SamplingDecision.Drop) return;
+
+            RecordingHandleCount++;
+            if (RecordingHandleCount == 1)
             {
                 foreach (var attribute in sample.Attributes)
                 {
@@ -167,10 +172,11 @@ internal sealed class TraceSources : IDisposable
         var sample = GetRecordingResult(activity, state);
         if (sample.Decision == SamplingDecision.Drop) return;
 
-        bool shared = state!.Results.Count > 1;
+        bool shared = state!.RecordingHandleCount > 1;
         bool clearRecorded = sample.Decision == SamplingDecision.RecordOnly && activity.Recorded;
-        string? traceState = state.ResolveTraceState(activity.TraceStateString, sample);
-        bool replaceTraceState = traceState != activity.TraceStateString;
+        string? liveTraceState = activity.TraceStateString;
+        string? traceState = state.ResolveTraceState(liveTraceState, sample);
+        bool replaceTraceState = (traceState ?? string.Empty) != (liveTraceState ?? string.Empty);
         if (!shared && !clearRecorded && !replaceTraceState)
         {
             _processors.OnEnd(activity);
@@ -209,9 +215,8 @@ internal sealed class TraceSources : IDisposable
             state = new SamplingState(options.TraceState);
             tags[SamplingStateKey] = state;
         }
-        state.Results.Add(_owner, new SamplingResult(sample.Decision, sample.Attributes,
-            sample.TraceStateString ?? parent.TraceState));
-        state.UpdateLiveTags(tags, sample);
+        state.AddResult(_owner, new SamplingResult(sample.Decision, sample.Attributes,
+            sample.TraceStateString ?? parent.TraceState), tags);
 
         string? liveTraceState = sample.TraceStateString;
         if (liveTraceState is null && parent.TraceState != options.Parent.TraceState)
