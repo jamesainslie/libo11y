@@ -586,7 +586,11 @@ ruby-hygiene-test:
 # (including shared conformance, integrations, and OTLP wire tests), CLI check,
 # and hygiene check. DOTNET_MAXCPU caps the MSBuild node count.
 DOTNET_MAXCPU ?= 4
-dotnet-check:
+.PHONY: dotnet-hygiene-test
+dotnet-hygiene-test:
+	scripts/dotnet-hygiene_test.sh
+
+dotnet-check: dotnet-hygiene-test
 	cd dotnet && dotnet build Libo11y.sln --configuration Release -maxcpucount:$(DOTNET_MAXCPU) --disable-build-servers
 	cd dotnet && dotnet test Libo11y.sln --configuration Release --no-build
 	cd dotnet && dotnet run --project src/Libo11y.Cli --configuration Release --no-build -- registry check ../conformance/appregistry/valid.yaml
