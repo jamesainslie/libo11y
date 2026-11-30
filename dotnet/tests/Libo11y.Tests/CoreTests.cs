@@ -257,6 +257,45 @@ public sealed class CoreTests : IDisposable
         Assert.True(report.IsOk);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Initialization_RejectsInvalidDefaultShutdownTimeoutAndReleasesOwnership(bool global)
+    {
+        var spans = new DisposalTrackingExporter<Activity>();
+        var options = HermeticOptions("invalid-shutdown-timeout");
+        options.ShutdownTimeout = TimeSpan.FromMilliseconds(-2);
+        options.SpanExporter = spans;
+        Func<O11yOptions, Telemetry> initialize = global ? O11y.Setup : O11y.Init;
+        Telemetry? unexpected = null;
+
+        try
+        {
+            var error = Assert.Throws<ArgumentOutOfRangeException>(() => unexpected = initialize(options));
+            Assert.Equal(nameof(O11yOptions.ShutdownTimeout), error.ParamName);
+        }
+        finally
+        {
+            unexpected?.Shutdown(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal((1, 1), (spans.Shutdowns, spans.Disposals));
+        using var replacement = O11y.Setup(HermeticOptions("recovered-shutdown-timeout"));
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    public void Init_AcceptsInfiniteAndZeroDefaultShutdownTimeouts(int milliseconds)
+    {
+        var options = HermeticOptions("valid-shutdown-timeout");
+        options.ShutdownTimeout = TimeSpan.FromMilliseconds(milliseconds);
+        using var telemetry = O11y.Init(options);
+
+        Assert.Equal(options.ShutdownTimeout, telemetry.ShutdownTimeout);
+        Assert.True(telemetry.Shutdown(TimeSpan.FromSeconds(5)).IsOk);
+    }
+
     [Fact]
     public async Task ShutdownAsync_ReportsASignalThatIsStillDisposingAtTheDeadline()
     {

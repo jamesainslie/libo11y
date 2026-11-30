@@ -179,5 +179,6 @@ public sealed class O11yOptions
     /// <summary>Additional shared meter names or wildcard patterns to collect.</summary>
     public List<string> Meters { get; set; } = [];
     /// <summary>Sets the default flush and shutdown budget. The default is five seconds.</summary>
+    /// <remarks>Accepts nonnegative values and <see cref="Timeout.InfiniteTimeSpan"/>.</remarks>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(5);
 }

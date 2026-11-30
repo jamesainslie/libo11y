@@ -223,10 +223,10 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     public ShutdownReport Shutdown(TimeSpan? timeout = null) =>
         ShutdownAsync(timeout).GetAwaiter().GetResult();
 
-    internal static TimeSpan NormalizeShutdownTimeout(TimeSpan timeout)
+    internal static TimeSpan NormalizeShutdownTimeout(TimeSpan timeout, string parameterName = "timeout")
     {
         if (timeout < TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
-            throw new ArgumentOutOfRangeException(nameof(timeout));
+            throw new ArgumentOutOfRangeException(parameterName);
         var maximum = TimeSpan.FromMilliseconds(int.MaxValue);
         return timeout > maximum ? maximum : timeout;
     }
