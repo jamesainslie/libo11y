@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Return detached recorder log snapshots and synchronize console capture with reads.
 - Check exact trace and span IDs across recorded logs, spans, and metric exemplars. The recorder requires console correlation when it captures console output.
 - Report application registry permission errors as `InvalidAppRegistryException`.
 - Protect annotated fields and nested public members, keep stricter inherited rules, count Unicode scalars in masks, and redact on unknown tags.

@@ -28,12 +28,36 @@ public sealed class O11yRecorder : IDisposable
     private readonly List<Activity> _spans = [];
     private readonly List<Metric> _metrics = [];
     private readonly List<RecordedOtlpLog> _logs = [];
-    private readonly StringWriter _consoleWriter = new();
+    private readonly CapturingWriter _consoleWriter = new();
     private readonly List<O11yLogRecord> _sinkRecords = [];
     private readonly bool _capturesConsole;
 
     public Telemetry Telemetry { get; }
-    public IReadOnlyList<O11yLogRecord> SinkRecords => _sinkRecords;
+
+    /// <summary>Returns detached copies of the log records captured by the recorder's extra sink.</summary>
+    public IReadOnlyList<O11yLogRecord> SinkRecords
+    {
+        get
+        {
+            lock (_sinkRecords)
+                return _sinkRecords.Select(record => record with { Attributes = CopyLogAttributes(record.Attributes) }).ToArray();
+        }
+    }
+
+    private sealed class CapturingWriter : StringWriter
+    {
+        private readonly object _lock = new();
+
+        public override void WriteLine(string? value)
+        {
+            lock (_lock) base.WriteLine(value);
+        }
+
+        public override string ToString()
+        {
+            lock (_lock) return base.ToString();
+        }
+    }
 
     private sealed class CopyingLogExporter(List<RecordedOtlpLog> sink) : BaseExporter<LogRecord>
     {
@@ -43,22 +67,43 @@ public sealed class O11yRecorder : IDisposable
             {
                 foreach (var lr in batch)
                 {
-                    var attrs = new Dictionary<string, object?>(StringComparer.Ordinal);
-                    if (lr.Attributes is not null)
-                    {
-                        foreach (var (k, v) in lr.Attributes) attrs[k] = v;
-                    }
                     sink.Add(new RecordedOtlpLog(
                         lr.Timestamp,
                         lr.TraceId.ToHexString(),
                         lr.SpanId.ToHexString(),
                         lr.FormattedMessage ?? lr.Body ?? "",
                         string.IsNullOrEmpty(lr.EventId.Name) ? null : lr.EventId.Name,
-                        attrs));
+                        CopyLogAttributes(lr.Attributes)));
                 }
             }
             return ExportResult.Success;
         }
+    }
+
+    private static Dictionary<string, object?> CopyLogAttributes(
+        IEnumerable<KeyValuePair<string, object?>>? attributes)
+    {
+        var copy = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (attributes is not null)
+        {
+            foreach (var (key, value) in attributes) copy[key] = CopyLogValue(value);
+        }
+        return copy;
+    }
+
+    // The log policy materializes composite attributes as maps, lists, and byte arrays.
+    private static object? CopyLogValue(object? value) => value switch
+    {
+        byte[] bytes => bytes.ToArray(),
+        Dictionary<string, object?> map => CopyLogAttributes(map),
+        List<object?> list => list.Select(CopyLogValue).ToList(),
+        _ => value,
+    };
+
+    private void CaptureSinkRecord(O11yLogRecord record)
+    {
+        var copy = record with { Attributes = CopyLogAttributes(record.Attributes) };
+        lock (_sinkRecords) _sinkRecords.Add(copy);
     }
 
     public O11yRecorder(Action<O11yOptions>? configure = null)
@@ -75,7 +120,7 @@ public sealed class O11yRecorder : IDisposable
             MetricReader = new BaseExportingMetricReader(new InMemoryExporter<Metric>(_metrics)),
             LogExporter = new CopyingLogExporter(_logs),
         };
-        opts.ExtraLogSinks.Add(rec => { lock (_sinkRecords) _sinkRecords.Add(rec); });
+        opts.ExtraLogSinks.Add(CaptureSinkRecord);
         configure?.Invoke(opts);
         // Always enforce hermetic env and in-memory exporters
         opts.Env = O11yEnv.Hermetic;
@@ -94,10 +139,12 @@ public sealed class O11yRecorder : IDisposable
         return [.. _spans];
     }
 
+    /// <summary>Flushes telemetry and returns detached copies of captured SDK logs.</summary>
     public IReadOnlyList<RecordedOtlpLog> Logs()
     {
         Telemetry.ForceFlush();
-        lock (_logs) return [.. _logs];
+        lock (_logs)
+            return _logs.Select(record => record with { Attributes = CopyLogAttributes(record.Attributes) }).ToArray();
     }
 
     public IReadOnlyList<Metric> Metrics()
