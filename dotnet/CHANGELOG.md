@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Classify nested typed log maps by their dotted keys and preserve allowed members as structured attributes.
 - Make the shared `O11yEnv.Hermetic` options map read-only.
 - Bind the OTLP/HTTP test receiver directly to an available loopback port and make disposal idempotent.
 - Check captured logs, span events and links, metric points, and exemplars in recorder conformance assertions. Report secret-attribute violations counted by the policy.

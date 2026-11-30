@@ -1,6 +1,8 @@
 using System.Collections;
 using System.Collections.Frozen;
 using System.Globalization;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using Libo11y.Spec;
 
 namespace Libo11y.Internal;
@@ -58,6 +60,10 @@ internal sealed class SensitivityPolicy
     private readonly byte[] _key;
     private readonly FrozenDictionary<string, Sensitivity> _appClasses;
     private readonly ViolationRecorder? _recorder;
+    private static readonly ConditionalWeakTable<Type, MapShape> MapShapes = new();
+
+    private delegate IEnumerable<KeyValuePair<string, object?>> ReadMap(object value);
+    private sealed record MapShape(ReadMap? Read);
 
     public static FrozenDictionary<string, Sensitivity> LoadAppRegistries(IReadOnlyList<string> sources) =>
         LoadAppRegistries(sources, [], []);
@@ -307,6 +313,12 @@ internal sealed class SensitivityPolicy
             {
                 return WalkMap(MapEntries(dict), groups, depth, ref budget, active, replacer);
             }
+            // KeyValuePair is invariant in its value type. Preserve keys on typed maps
+            // so each value reaches the dotted-key policy before any formatting.
+            if (MapShapes.GetValue(value.GetType(), FindMapShape).Read is { } read)
+            {
+                return WalkMap(read(value), groups, depth, ref budget, active, replacer);
+            }
             var list = new List<object?>();
             var entries = sequence.GetEnumerator();
             using var disposable = entries as IDisposable;
@@ -329,5 +341,28 @@ internal sealed class SensitivityPolicy
         {
             yield return new(entry.Key?.ToString() ?? "", entry.Value);
         }
+    }
+
+    private static MapShape FindMapShape(Type type)
+    {
+        foreach (var contract in type.GetInterfaces())
+        {
+            if (!contract.IsGenericType || contract.GetGenericTypeDefinition() != typeof(IEnumerable<>)) continue;
+            Type entryType = contract.GenericTypeArguments[0];
+            if (!entryType.IsGenericType || entryType.GetGenericTypeDefinition() != typeof(KeyValuePair<,>)) continue;
+            Type[] arguments = entryType.GenericTypeArguments;
+            if (arguments[0] != typeof(string)) continue;
+
+            var project = typeof(SensitivityPolicy).GetMethod(nameof(TypedMapEntries),
+                BindingFlags.NonPublic | BindingFlags.Static)!;
+            return new MapShape(project.MakeGenericMethod(arguments[1]).CreateDelegate<ReadMap>());
+        }
+        return new MapShape(Read: null);
+    }
+
+    private static IEnumerable<KeyValuePair<string, object?>> TypedMapEntries<T>(object value)
+    {
+        foreach (var (key, member) in (IEnumerable<KeyValuePair<string, T>>)value)
+            yield return new(key, member);
     }
 }
