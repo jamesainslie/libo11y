@@ -17,6 +17,7 @@ internal sealed record ComposedResource(
 internal static class ResourceComposer
 {
     public const string UnknownVersion = "0.0.0-unknown";
+    private static readonly string ProcessInstanceId = InstanceId.Random();
     private static readonly Regex CgroupIdRe = new(@"\b([0-9a-f]{64})\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static string? DetectContainerId()
@@ -45,7 +46,7 @@ internal static class ResourceComposer
     {
         var envRes = O11yEnvParser.ParsePairs(envMap.TryGetValue("OTEL_RESOURCE_ATTRIBUTES", out string? rawRes) ? rawRes : null);
         var optRes = options.ResourceAttributes;
-        string? Explicit(string key) => optRes.GetValueOrDefault(key)?.ToString();
+        string? Explicit(string key) => optRes.GetValueOrDefault(key) as string;
 
         string serviceName = FirstNonBlank(options.ServiceName, Explicit("service.name"),
             envMap.GetValueOrDefault("OTEL_SERVICE_NAME"), envRes.GetValueOrDefault("service.name")) ?? "";
@@ -96,7 +97,7 @@ internal static class ResourceComposer
         string instanceId = FirstNonBlank(options.ServiceInstanceId, Explicit("service.instance.id"),
             envRes.GetValueOrDefault("service.instance.id"))
             ?? InstanceId.Derive(podUid, podName, k8sNs)
-            ?? InstanceId.Random();
+            ?? ProcessInstanceId;
 
         var attrs = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -141,10 +142,17 @@ internal static class ResourceComposer
         attrs["service.name"] = serviceName;
         attrs["service.version"] = version;
         attrs["service.instance.id"] = instanceId;
-        if (environment.Length > 0) attrs["deployment.environment.name"] = environment;
-        else attrs.Remove("deployment.environment.name");
-        if (serviceNamespace is not null) attrs["service.namespace"] = serviceNamespace;
-        else attrs.Remove("service.namespace");
+        SetOptionalIdentity("deployment.environment.name", environment);
+        SetOptionalIdentity("service.namespace", serviceNamespace);
+        SetOptionalIdentity("k8s.pod.uid", podUid);
+        SetOptionalIdentity("k8s.pod.name", podName);
+        SetOptionalIdentity("k8s.namespace.name", k8sNs);
+
+        void SetOptionalIdentity(string key, string? value)
+        {
+            if (string.IsNullOrEmpty(value)) attrs.Remove(key);
+            else attrs[key] = value;
+        }
 
         var (classified, _) = policy.ClassifyFlat(Signal.Resource, attrs);
 

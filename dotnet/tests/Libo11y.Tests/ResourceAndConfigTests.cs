@@ -12,6 +12,63 @@ namespace Libo11y.Tests;
 
 public sealed class ResourceAndConfigTests
 {
+    [Fact]
+    public void ResourceIdentity_UsesOneFallbackUuidPerProcess()
+    {
+        static O11yOptions Options(string service) => new()
+        {
+            ServiceName = service,
+            Environment = "test",
+            Env = O11yEnv.Hermetic,
+            ConsoleEnabled = false,
+            RuntimeMetrics = false,
+        };
+
+        using var first = O11y.Init(Options("instance-first"));
+        using var second = O11y.Init(Options("instance-second"));
+
+        string instance = Assert.IsType<string>(first.ResourceAttributes["service.instance.id"]);
+        Assert.Matches("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", instance);
+        Assert.Equal(instance, second.ResourceAttributes["service.instance.id"]);
+    }
+
+    [Fact]
+    public void ResourceIdentity_UsesStringValuesForIdentityAndPodDerivation()
+    {
+        const string podUid = "0f0c5e8e-3b8a-4c1e-9d3a-2f6b7a1c9e42";
+        using var telemetry = O11y.Init(new O11yOptions
+        {
+            ConsoleEnabled = false,
+            ResourceAttributes = new Dictionary<string, object?>
+            {
+                ["service.name"] = 42,
+                ["deployment.environment.name"] = false,
+                ["service.version"] = 7,
+                ["service.namespace"] = true,
+                ["service.instance.id"] = 5,
+                ["k8s.pod.uid"] = 99,
+                ["k8s.pod.name"] = true,
+                ["k8s.namespace.name"] = 23,
+            },
+            Env = new Dictionary<string, string>
+            {
+                ["OTEL_SDK_DISABLED"] = "true",
+                ["OTEL_SERVICE_NAME"] = "typed-resource",
+                ["OTEL_RESOURCE_ATTRIBUTES"] = $"deployment.environment.name=test,service.namespace=checkout,k8s.pod.uid={podUid}",
+            },
+        });
+
+        var resource = telemetry.ResourceAttributes;
+        Assert.Equal("typed-resource", resource["service.name"]);
+        Assert.Equal("test", resource["deployment.environment.name"]);
+        Assert.Equal("0.0.0-unknown", resource["service.version"]);
+        Assert.Equal("checkout", resource["service.namespace"]);
+        Assert.Equal("fceeac15-05b1-5132-b02a-910f70fb6aac", resource["service.instance.id"]);
+        Assert.Equal(podUid, resource["k8s.pod.uid"]);
+        Assert.DoesNotContain("k8s.pod.name", resource.Keys);
+        Assert.DoesNotContain("k8s.namespace.name", resource.Keys);
+    }
+
     [Theory]
     [InlineData("  ", "attribute-resource", "staging", "2.0.0", "attribute-namespace", "attribute-instance")]
     [InlineData("option-resource", "option-resource", "production", "3.0.0", "option-namespace", "option-instance")]
