@@ -363,21 +363,21 @@ public sealed class O11yRecorder : IDisposable
             throw new O11yAssertionException("libo11y conformance check failed\n" + string.Join('\n', problems));
     }
 
-    /// <summary>Requires an OTLP log and any captured console leg to correlate with the same finished span.</summary>
+    /// <summary>Flushes telemetry and requires an OTLP log and any captured console leg to correlate with the same finished span.</summary>
     public void AssertCorrelated()
     {
-        Telemetry.ForceFlush();
+        RequireFlush();
         CorrelatedSpanIds();
     }
 
-    /// <summary>Requires an exemplar and correlated logs to carry the IDs of the same finished span.</summary>
+    /// <summary>Flushes telemetry and requires an exemplar and correlated logs to carry the IDs of the same finished span.</summary>
     public void AssertTriangle() => AssertTriangle(metricName: null);
 
-    /// <summary>Requires the specified metric to have an exemplar on a finished span with correlated logs.</summary>
+    /// <summary>Flushes telemetry and requires the specified metric to have an exemplar on a finished span with correlated logs.</summary>
     /// <param name="metricName">The instrument name, or <see langword="null"/> to check all instruments.</param>
     public void AssertTriangle(string? metricName)
     {
-        Telemetry.ForceFlush();
+        RequireFlush();
         var metrics = _metrics.Latest;
         var spanIds = CorrelatedSpanIds();
         if (!EnumerateExemplars(metrics, metricName).Any(exemplar => spanIds.Contains((exemplar.TraceId, exemplar.SpanId))))
@@ -385,6 +385,11 @@ public sealed class O11yRecorder : IDisposable
             string target = metricName is null ? "no metric exemplar" : $"no exemplar on metric '{metricName}'";
             throw new O11yAssertionException($"{target} shares the trace and span IDs of a finished span with correlated logs");
         }
+    }
+
+    private void RequireFlush()
+    {
+        if (!Telemetry.ForceFlush()) throw new O11yAssertionException("could not flush recorded telemetry");
     }
 
     private HashSet<(string TraceId, string SpanId)> CorrelatedSpanIds()
