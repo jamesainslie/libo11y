@@ -57,7 +57,7 @@
 ## Language and Package READMEs
 
 - [libo11y for C11](https://github.com/libo11y/libo11y/blob/main/c/README.md): libo11y for C11 sets up OpenTelemetry traces, metrics and logs for a C
-- [libo11y (.NET)](https://github.com/libo11y/libo11y/blob/main/dotnet/README.md): Every package releases at one version, from a `dotnet/vX.Y.Z` tag. A release
+- [libo11y for .NET](https://github.com/libo11y/libo11y/blob/main/dotnet/README.md): Libo11y configures OpenTelemetry traces, metrics, and logs for .NET 10 applications.
 - [libo11y for Go](https://github.com/libo11y/libo11y/blob/main/go/README.md): One-call OpenTelemetry setup for Go services: traces, metrics, and logs over
 - [libo11y-mcp](https://github.com/libo11y/libo11y/blob/main/go/o11ymcp/README.md): `libo11y-mcp` is the Model Context Protocol (MCP) server for libo11y and
 - [o11yrum](https://github.com/libo11y/libo11y/blob/main/go/o11yrum/README.md): o11yrum is the libo11y RUM gateway. It receives OTLP traces, logs and app

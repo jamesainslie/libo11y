@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Libo11y;
 using Libo11y.Spec;
@@ -12,6 +13,14 @@ public sealed class QuickstartTests
     [Fact]
     public async Task InitAndEmitTelemetry()
     {
+        var finished = new ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "checkout",
+            ActivityStopped = finished.Enqueue,
+        };
+        ActivitySource.AddActivityListener(listener);
+
         // snippet:begin dotnet-setup
         await using var telemetry = O11y.Init(new O11yOptions
         {
@@ -28,6 +37,10 @@ public sealed class QuickstartTests
             telemetry.Logger.LogInformation("order placed");
         }
         // snippet:end dotnet-setup
+
+        var span = Assert.Single(finished, activity => ReferenceEquals(activity.Source, source));
+        Assert.Equal("checkout.place", span.OperationName);
+        Assert.True(span.Recorded);
     }
 
     [Fact]
@@ -47,5 +60,10 @@ public sealed class QuickstartTests
         rec.AssertConforms();
         rec.AssertCorrelated();
         // snippet:end dotnet-test
+
+        var span = Assert.Single(rec.SpanSnapshots(), item => item.DisplayName == "checkout.place");
+        var log = Assert.Single(rec.Logs(), record => record.Body == "order placed");
+        Assert.Equal(span.Context.TraceId.ToHexString(), log.TraceId);
+        Assert.Equal(span.Context.SpanId.ToHexString(), log.SpanId);
     }
 }

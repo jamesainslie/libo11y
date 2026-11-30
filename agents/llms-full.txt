@@ -6513,7 +6513,14 @@ are not a tier and have no generated key constants.
 
 <!-- source: dotnet/README.md -->
 
+# libo11y for .NET
+
+Libo11y configures OpenTelemetry traces, metrics, and logs for .NET 10 applications.
+It uses `Activity`, `Meter`, and `ILogger`.
+
 ## Install
+
+Install the core package and add the integrations your project uses.
 
 ```sh
 dotnet add package Libo11y
@@ -6523,10 +6530,11 @@ dotnet add package Libo11y.Testing     # test projects only
 dotnet tool install --global Libo11y.Cli  # the libo11y command
 ```
 
-Every package releases at one version, from a `dotnet/vX.Y.Z` tag. A release
-whose packages are not on nuget.org yet attaches the `.nupkg` files to its
-[GitHub Release](https://github.com/libo11y/libo11y/releases). Download
-them into one directory and add it as a package source:
+The NuGet packages release together at one version. Use the README at the
+`dotnet/vX.Y.Z` tag that matches your installed version for its API examples.
+
+To use a local package source, download the release's `.nupkg` files into one
+directory and add that directory to NuGet. [GitHub releases](https://github.com/libo11y/libo11y/releases)
 
 ```sh
 dotnet nuget add source /path/to/that/directory --name libo11y
@@ -6534,9 +6542,6 @@ dotnet add package Libo11y --version 0.1.0
 ```
 
 `O11y.Version` is the release the assembly was built from.
-# libo11y (.NET)
-
-Opinionated, elegant observability for .NET built purely on OpenTelemetry (`OpenTelemetry` 1.21.0, `System.Diagnostics.Activity`, `System.Diagnostics.Metrics`, and `Microsoft.Extensions.Logging`). Targets `.NET 10`.
 
 ## Packages
 
@@ -6572,6 +6577,24 @@ using (var span = source.StartActivity("startup"))
 ```
 
 Use `O11y.Init(options)` for non-global handles in tests and dependency injection.
+
+### Export configuration
+
+By default, the SDK reads the process environment and sends all three signals
+over OTLP/HTTP protobuf to `http://localhost:4318`. Set
+`OTEL_EXPORTER_OTLP_ENDPOINT` to the collector base URL and
+`OTEL_EXPORTER_OTLP_PROTOCOL` to `grpc` for a gRPC collector. The default
+gRPC endpoint is `http://localhost:4317`.
+
+Use the `OTEL_EXPORTER_OTLP_TRACES_*`, `OTEL_EXPORTER_OTLP_METRICS_*`, and
+`OTEL_EXPORTER_OTLP_LOGS_*` settings for per-signal overrides. A per-signal
+HTTP endpoint includes the full request path, such as `/v1/traces`. Use
+`OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, and `OTEL_LOGS_EXPORTER` to
+select `otlp`, `console`, or `none` for each signal.
+
+When `O11yOptions.Env` is set, the SDK reads OTEL settings from that dictionary.
+Use `O11yEnv.Hermetic` for tests that use injected exporters or a recorder.
+It ignores ambient OTEL settings and disables default OTLP export.
 
 ### Generic Host and ASP.NET Core
 
@@ -6743,6 +6766,27 @@ libo11y registry check o11y-registry.yaml
 ```
 
 ### Recorder assertions
+
+Use `O11yRecorder` to test a span and its correlated log in memory.
+
+```csharp
+using System.Diagnostics;
+using Libo11y.Testing;
+using Microsoft.Extensions.Logging;
+
+using var rec = new O11yRecorder(opts =>
+{
+    opts.ServiceName = "checkout";
+});
+using var source = new ActivitySource("checkout");
+using (source.StartActivity("checkout.place"))
+{
+    rec.Telemetry.Logger.LogInformation("order placed");
+}
+
+rec.AssertConforms();
+rec.AssertCorrelated();
+```
 
 `AssertConforms()` checks resource identity, registered event fields on each
 captured log sink, and secret attributes on logs, spans, events, links,
