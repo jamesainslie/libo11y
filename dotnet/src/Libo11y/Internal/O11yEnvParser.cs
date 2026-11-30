@@ -122,11 +122,11 @@ internal static class O11yEnvParser
 
     public static string SignalHeaders(IReadOnlyDictionary<string, string> env, string signalVar)
     {
-        var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string? selected = NonBlankSetting(env, signalVar) ?? NonBlankSetting(env, "OTEL_EXPORTER_OTLP_HEADERS");
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         // The exporter decodes values after it splits the header list.
-        ParsePairs(env.GetValueOrDefault("OTEL_EXPORTER_OTLP_HEADERS"), merged, decodeValues: false);
-        ParsePairs(env.GetValueOrDefault(signalVar), merged, decodeValues: false);
-        return string.Join(",", merged.Select(kv => $"{kv.Key}={kv.Value}"));
+        ParsePairs(selected, headers, decodeValues: false);
+        return string.Join(",", headers.Select(kv => $"{kv.Key}={kv.Value}"));
     }
 
     public static OtlpExportCompression SignalCompression(IReadOnlyDictionary<string, string> env, string signal)
