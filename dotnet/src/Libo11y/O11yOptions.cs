@@ -149,6 +149,7 @@ public sealed class O11yOptions
     /// <summary>Selects baggage keys to inject. A null predicate allows all keys.</summary>
     public Func<string, bool>? BaggageEgressAllow { get; set; }
     /// <summary>Overrides the environment's trace sampler.</summary>
+    /// <remarks>A failure in the sampler or its attribute sequence uses this handle's normal drop decision.</remarks>
     public Sampler? Sampler { get; set; }
     /// <summary>Overrides the environment's metric exemplar filter.</summary>
     public ExemplarFilterMode? ExemplarFilter { get; set; }
