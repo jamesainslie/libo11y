@@ -496,6 +496,121 @@ public sealed class TraceSubscriptionTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void SharedSource_ProcessorsCannotMutateAnotherHandlesAttributeArrays(bool mutatingHandleFirst)
+    {
+        const string sourceName = "shared-subscription-array-values";
+        using var first = CreateRecorder(mutatingHandleFirst);
+        using var second = CreateRecorder(!mutatingHandleFirst);
+        var mutating = mutatingHandleFirst ? first : second;
+        var independent = mutatingHandleFirst ? second : first;
+        using var source = new ActivitySource(sourceName);
+        string[] spanLabels = ["span"];
+        string[] eventLabels = ["event"];
+        string[] linkLabels = ["link"];
+        using var span = StartSpanWithLabels(source, spanLabels, eventLabels, linkLabels);
+        span.Stop();
+
+        Assert.Equal("span", Assert.Single(spanLabels));
+        Assert.Equal("event", Assert.Single(eventLabels));
+        Assert.Equal("link", Assert.Single(linkLabels));
+        var independentLabels = ReadLabels(Assert.Single(independent.Spans()));
+        Assert.Equal("span", Assert.Single(independentLabels.Span));
+        Assert.Equal("event", Assert.Single(independentLabels.Event));
+        Assert.Equal("link", Assert.Single(independentLabels.Link));
+        var mutated = ReadLabels(Assert.Single(mutating.Spans()));
+        Assert.Equal("changed span", Assert.Single(mutated.Span));
+        Assert.Equal("changed event", Assert.Single(mutated.Event));
+        Assert.Equal("changed link", Assert.Single(mutated.Link));
+
+        O11yRecorder CreateRecorder(bool mutate) => new(options =>
+        {
+            options.ActivitySources = [sourceName];
+            if (mutate) options.SpanProcessors.Add(new MutatingSpanProcessor());
+        });
+    }
+
+    [Fact]
+    public void BatchedOtlp_QueuesAnIndependentCopyOfMutableAttributeArrays()
+    {
+        const string sourceName = "batched-otlp-array-values";
+        using var receiver = new OtlpHttpReceiver();
+        var processor = new TrackingSpanProcessor();
+        using var telemetry = O11y.Init(new O11yOptions
+        {
+            ServiceName = sourceName,
+            Environment = "test",
+            ConsoleEnabled = false,
+            RuntimeMetrics = false,
+            SpanProcessors = [processor],
+            Env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
+                ["OTEL_BSP_SCHEDULE_DELAY"] = "60000",
+                ["OTEL_METRICS_EXPORTER"] = "none",
+                ["OTEL_LOGS_EXPORTER"] = "none",
+            },
+        });
+        using var source = new ActivitySource(sourceName);
+        using var span = StartSpanWithLabels(source, ["span"], ["event"], ["link"]);
+        span.Stop();
+
+        Assert.Same(span, processor.StartedSpan);
+        Assert.Same(span, processor.EndedSpan);
+        Assert.Empty(receiver.TraceRequests);
+        var original = ReadLabels(span);
+        original.Span[0] = "changed span";
+        original.Event[0] = "changed event";
+        original.Link[0] = "changed link";
+
+        Assert.True(telemetry.Shutdown(TimeSpan.FromSeconds(5)).IsOk);
+        var exported = Assert.Single(receiver.DecodeTraces().SelectMany(batch => batch.ResourceSpans)
+            .SelectMany(resource => resource.ScopeSpans).SelectMany(scope => scope.Spans));
+        Assert.Equal(span.SpanId.ToHexString(), Convert.ToHexStringLower(exported.SpanId.Span));
+        Assert.Equal("span", ReadWireLabel(exported.Attributes));
+        Assert.Equal("event", ReadWireLabel(Assert.Single(exported.Events).Attributes));
+        Assert.Equal("link", ReadWireLabel(Assert.Single(exported.Links).Attributes));
+
+        static string ReadWireLabel(IEnumerable<Libo11y.Testing.Otlp.KeyValue> attributes)
+        {
+            var array = Assert.Single(attributes, attribute => attribute.Key == "app.labels").Value.ArrayValue;
+            Assert.NotNull(array);
+            return Assert.Single(array.Values).StringValue;
+        }
+    }
+
+    private static Activity StartSpanWithLabels(ActivitySource source, string[] spanLabels, string[] eventLabels, string[] linkLabels)
+    {
+        var linked = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+        var span = source.StartActivity("request", ActivityKind.Internal, parentContext: default,
+            tags: new ActivityTagsCollection { ["app.labels"] = spanLabels },
+            links: [new ActivityLink(linked, new ActivityTagsCollection { ["app.labels"] = linkLabels })]);
+        Assert.NotNull(span);
+        span.AddEvent(new ActivityEvent("received", tags: new ActivityTagsCollection { ["app.labels"] = eventLabels }));
+        return span;
+    }
+
+    private static (string[] Span, string[] Event, string[] Link) ReadLabels(Activity span) =>
+        (Assert.IsType<string[]>(span.GetTagItem("app.labels")),
+            ReadLabel(Assert.Single(span.Events).Tags), ReadLabel(Assert.Single(span.Links).Tags!));
+
+    private static string[] ReadLabel(IEnumerable<KeyValuePair<string, object?>> tags) =>
+        Assert.IsType<string[]>(Assert.Single(tags, tag => tag.Key == "app.labels").Value);
+
+    private sealed class MutatingSpanProcessor : BaseProcessor<Activity>
+    {
+        public override void OnEnd(Activity data)
+        {
+            var labels = ReadLabels(data);
+            labels.Span[0] = "changed span";
+            labels.Event[0] = "changed event";
+            labels.Link[0] = "changed link";
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void SharedSource_RecordOnlyHandleProcessesTheSpanWithoutExportingIt(bool recordOnlyFirst)
     {
         const string sourceName = "shared-subscription-record-only";

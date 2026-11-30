@@ -186,7 +186,7 @@ internal sealed class TraceSources : IDisposable
         if (ActivitySnapshot.TryCopy(activity, clearRecorded) is not { } copy) return;
         if (shared)
             foreach (var (key, value) in sample.Attributes)
-                if (copy.GetTagItem(key) is null) copy.SetTag(key, value);
+                if (copy.GetTagItem(key) is null) copy.SetTag(key, ActivitySnapshot.CopyAttributeValue(value));
         // An empty value prevents Activity from inheriting the live parent's trace state.
         if (replaceTraceState) copy.TraceStateString = traceState ?? string.Empty;
         _processors.OnEnd(copy);
