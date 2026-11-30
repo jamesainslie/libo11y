@@ -1,7 +1,12 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Text;
+using Libo11y.AspNetCore;
 using Libo11y.Testing;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Trace;
 using Xunit;
@@ -147,6 +152,90 @@ public sealed class TraceSubscriptionTests
             Assert.Equal(traceState, exported.Attributes["sampling.parent_state"]);
             Assert.Equal(traceState, exported.Context.TraceState);
         }
+    }
+
+    [Theory]
+    [InlineData(false, "vendor=owner")]
+    [InlineData(true, "vendor=owner")]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    public void SingleSubscriberChild_InjectsItsHandlesParentTraceState(bool ownerFirst, string? ownerTraceState)
+    {
+        const string sharedSourceName = "shared-subscription-carrier-parent";
+        const string childSourceName = "single-subscription-carrier-child";
+        using var first = CreateTraceStateRecorder(ownerFirst);
+        using var second = CreateTraceStateRecorder(!ownerFirst);
+        var owner = ownerFirst ? first : second;
+        var other = ownerFirst ? second : first;
+        using var sharedSource = new ActivitySource(sharedSourceName);
+        using var childSource = new ActivitySource(childSourceName);
+        using var root = sharedSource.StartActivity("root");
+        Assert.NotNull(root);
+        string? liveRootTraceState = ownerFirst ? ownerTraceState : "vendor=other";
+        Assert.Equal(liveRootTraceState, root.TraceStateString);
+        using var child = childSource.StartActivity("child");
+        Assert.NotNull(child);
+        var carrier = new Dictionary<string, string>();
+        owner.Telemetry.Inject(carrier);
+        child.Stop();
+        root.Stop();
+
+        Assert.Equal(child.Id, carrier["traceparent"]);
+        Assert.Equal(ownerTraceState, carrier.GetValueOrDefault("tracestate"));
+        Assert.Equal(liveRootTraceState, root.TraceStateString);
+        var exported = Assert.Single(owner.SpanSnapshots(), span => span.DisplayName == "child");
+        Assert.Equal(root.SpanId, exported.ParentSpanId);
+        Assert.Equal(child.SpanId, exported.Context.SpanId);
+        Assert.Equal(ownerTraceState ?? string.Empty, exported.Context.TraceState ?? string.Empty);
+        Assert.Equal("root", Assert.Single(other.SpanSnapshots()).DisplayName);
+
+        O11yRecorder CreateTraceStateRecorder(bool ownsChild) => new(options =>
+        {
+            options.ActivitySources = ownsChild ? [sharedSourceName, childSourceName] : [sharedSourceName];
+            options.Sampler = new RootTraceStateSampler(ownsChild ? ownerTraceState : "vendor=other");
+        });
+    }
+
+    [Theory]
+    [InlineData(false, "vendor=owner")]
+    [InlineData(true, "vendor=owner")]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    public async Task HandleOwnedHttpChild_PropagatesItsHandlesParentTraceState(bool ownerFirst, string? ownerTraceState)
+    {
+        const string sourceName = "shared-subscription-http-parent";
+        using var first = CreateRecorder(ownerFirst ? ownerTraceState : "vendor=other");
+        using var second = CreateRecorder(ownerFirst ? "vendor=other" : ownerTraceState);
+        var owner = ownerFirst ? first : second;
+        var other = ownerFirst ? second : first;
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var app = builder.Build();
+        app.MapGet("/ping", (HttpContext context) => string.Join('|',
+            context.Request.Headers["traceparent"], context.Request.Headers["tracestate"]));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await app.StartAsync(deadline.Token);
+
+        using var source = new ActivitySource(sourceName);
+        using var root = source.StartActivity("root");
+        Assert.NotNull(root);
+        using var client = new HttpClient(new O11yHttpMessageHandler(owner.Telemetry));
+        var received = await client.GetStringAsync(new Uri(new Uri(Assert.Single(app.Urls)), "/ping"), deadline.Token);
+        root.Stop();
+
+        var span = Assert.Single(owner.Spans(), span => span.Kind == ActivityKind.Client);
+        Assert.Equal(root.TraceId, span.TraceId);
+        Assert.Equal(root.SpanId, span.ParentSpanId);
+        Assert.Equal($"{span.Id}|{ownerTraceState}", received);
+        Assert.Equal(ownerTraceState ?? string.Empty, span.TraceStateString ?? string.Empty);
+        Assert.Equal("root", Assert.Single(other.SpanSnapshots()).DisplayName);
+
+        O11yRecorder CreateRecorder(string? traceState) => new(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = new RootTraceStateSampler(traceState);
+        });
     }
 
     [Fact]
@@ -448,6 +537,13 @@ public sealed class TraceSubscriptionTests
                     [new("sampling.parent_state", samplingParameters.ParentContext.TraceState ?? string.Empty)])
                 : new SamplingResult(decision,
                     [new("sampling.tenant", tenant), new($"sampling.{tenant}", true)], $"vendor={tenant}");
+    }
+
+    private sealed class RootTraceStateSampler(string? traceState) : Sampler
+    {
+        public override SamplingResult ShouldSample(in SamplingParameters samplingParameters) =>
+            new(SamplingDecision.RecordAndSample,
+                samplingParameters.ParentContext.SpanId == default ? traceState : null);
     }
 
     private sealed class DropRequestSampler : Sampler
