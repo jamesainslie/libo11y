@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry.Metrics;
 using Xunit;
 
 namespace Libo11y.Tests;
@@ -104,5 +105,25 @@ public sealed class RecorderCorrelationTests
         recorder.AssertTriangle();
         recorder.AssertTriangle("operation.duration");
         Assert.Throws<O11yAssertionException>(() => recorder.AssertTriangle("other.duration"));
+    }
+
+    [Fact]
+    public void AssertTriangle_UsesOneCollectionForDeltaMetrics()
+    {
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.ActivitySources = [SourceName];
+            options.MetricReader!.TemporalityPreference = MetricReaderTemporalityPreference.Delta;
+        });
+        using var source = new ActivitySource(SourceName);
+        var duration = recorder.Telemetry.CreateMeter(SourceName).CreateHistogram<double>("delta.duration");
+        using (var span = source.StartActivity("request"))
+        {
+            Assert.NotNull(span);
+            recorder.Telemetry.Log(LogLevel.Information, "request log");
+            duration.Record(0.25);
+        }
+
+        recorder.AssertTriangle("delta.duration");
     }
 }

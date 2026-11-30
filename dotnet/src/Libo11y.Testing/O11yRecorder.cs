@@ -1,8 +1,8 @@
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Text.Json;
 using Libo11y.Spec;
 using OpenTelemetry;
-using OpenTelemetry.Exporter;
 using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 
@@ -26,7 +26,7 @@ public sealed record RecordedOtlpLog(
 public sealed class O11yRecorder : IDisposable
 {
     private readonly List<(Activity Activity, RecordedSpan Snapshot)> _spans = [];
-    private readonly List<Metric> _metrics = [];
+    private readonly CopyingMetricExporter _metrics = new();
     private readonly List<RecordedOtlpLog> _logs = [];
     private readonly CapturingWriter _consoleWriter = new();
     private readonly List<O11yLogRecord> _sinkRecords = [];
@@ -93,6 +93,26 @@ public sealed class O11yRecorder : IDisposable
         }
     }
 
+    private sealed class CopyingMetricExporter : BaseExporter<Metric>
+    {
+        private readonly object _lock = new();
+        private ImmutableArray<(Metric Metric, RecordedMetric Snapshot)> _latest = [];
+
+        public ImmutableArray<(Metric Metric, RecordedMetric Snapshot)> Latest
+        {
+            get { lock (_lock) return _latest; }
+        }
+
+        public override ExportResult Export(in Batch<Metric> batch)
+        {
+            var metrics = ImmutableArray.CreateBuilder<(Metric, RecordedMetric)>();
+            foreach (var metric in batch) metrics.Add((metric, RecordedMetric.Capture(metric)));
+            var exported = metrics.ToImmutable();
+            lock (_lock) _latest = exported;
+            return ExportResult.Success;
+        }
+    }
+
     private static Dictionary<string, object?> CopyLogAttributes(
         IEnumerable<KeyValuePair<string, object?>>? attributes)
     {
@@ -130,7 +150,7 @@ public sealed class O11yRecorder : IDisposable
             RuntimeMetrics = false,
             ConsoleWriter = _consoleWriter,
             SpanExporter = new CopyingSpanExporter(_spans),
-            MetricReader = new BaseExportingMetricReader(new InMemoryExporter<Metric>(_metrics)),
+            MetricReader = new BaseExportingMetricReader(_metrics),
             LogExporter = new CopyingLogExporter(_logs),
         };
         opts.ExtraLogSinks.Add(CaptureSinkRecord);
@@ -138,7 +158,7 @@ public sealed class O11yRecorder : IDisposable
         // Always enforce hermetic env and in-memory exporters
         opts.Env = O11yEnv.Hermetic;
         opts.SpanExporter ??= new CopyingSpanExporter(_spans);
-        opts.MetricReader ??= new BaseExportingMetricReader(new InMemoryExporter<Metric>(_metrics));
+        opts.MetricReader ??= new BaseExportingMetricReader(_metrics);
         opts.LogExporter ??= new CopyingLogExporter(_logs);
         opts.ConsoleWriter ??= _consoleWriter;
 
@@ -168,11 +188,18 @@ public sealed class O11yRecorder : IDisposable
             return _logs.Select(record => record with { Attributes = CopyLogAttributes(record.Attributes) }).ToArray();
     }
 
+    /// <summary>Returns the current SDK metrics. Use <see cref="MetricSnapshots"/> for stable values.</summary>
     public IReadOnlyList<Metric> Metrics()
     {
-        _metrics.Clear();
         Telemetry.ForceFlush();
-        return [.. _metrics];
+        return _metrics.Latest.Select(entry => entry.Metric).ToArray();
+    }
+
+    /// <summary>Collects and returns detached metrics from the latest completed export.</summary>
+    public IReadOnlyList<RecordedMetric> MetricSnapshots()
+    {
+        Telemetry.ForceFlush();
+        return _metrics.Latest.Select(entry => entry.Snapshot).ToArray();
     }
 
     public IReadOnlyList<Dictionary<string, JsonElement>> ConsoleRecords()
@@ -190,24 +217,27 @@ public sealed class O11yRecorder : IDisposable
 
     public IReadOnlyList<RecordedExemplar> Exemplars(string? metricName = null)
     {
-        var list = new List<RecordedExemplar>();
-        foreach (var metric in Metrics())
+        Telemetry.ForceFlush();
+        return EnumerateExemplars(_metrics.Latest, metricName).ToArray();
+    }
+
+    private static IEnumerable<RecordedExemplar> EnumerateExemplars(
+        ImmutableArray<(Metric Metric, RecordedMetric Snapshot)> batch, string? metricName)
+    {
+        foreach (var (_, metric) in batch)
         {
             if (metricName is not null && metric.Name != metricName) continue;
-            foreach (ref readonly var mp in metric.GetMetricPoints())
+            foreach (var point in metric.Points)
             {
-                if (!mp.TryGetExemplars(out var exemplars)) continue;
-                foreach (ref readonly var ex in exemplars)
+                foreach (var exemplar in point.Exemplars)
                 {
-                    if (ex.TraceId == default) continue;
-                    double val = metric.MetricType is MetricType.DoubleSum or MetricType.DoubleGauge or MetricType.Histogram
-                        ? ex.DoubleValue
-                        : ex.LongValue;
-                    list.Add(new RecordedExemplar(metric.Name, ex.TraceId.ToHexString(), ex.SpanId.ToHexString(), val));
+                    if (exemplar.TraceId == default) continue;
+                    double value = exemplar.DoubleValue ?? exemplar.LongValue.GetValueOrDefault();
+                    yield return new RecordedExemplar(
+                        metric.Name, exemplar.TraceId.ToHexString(), exemplar.SpanId.ToHexString(), value);
                 }
             }
         }
-        return list;
     }
 
     public void AssertConforms()
@@ -269,7 +299,11 @@ public sealed class O11yRecorder : IDisposable
     }
 
     /// <summary>Requires an OTLP log and any captured console leg to correlate with the same finished span.</summary>
-    public void AssertCorrelated() => CorrelatedSpanIds();
+    public void AssertCorrelated()
+    {
+        Telemetry.ForceFlush();
+        CorrelatedSpanIds();
+    }
 
     /// <summary>Requires an exemplar and correlated logs to carry the IDs of the same finished span.</summary>
     public void AssertTriangle() => AssertTriangle(metricName: null);
@@ -278,8 +312,10 @@ public sealed class O11yRecorder : IDisposable
     /// <param name="metricName">The instrument name, or <see langword="null"/> to check all instruments.</param>
     public void AssertTriangle(string? metricName)
     {
+        Telemetry.ForceFlush();
+        var metrics = _metrics.Latest;
         var spanIds = CorrelatedSpanIds();
-        if (!Exemplars(metricName).Any(exemplar => spanIds.Contains((exemplar.TraceId, exemplar.SpanId))))
+        if (!EnumerateExemplars(metrics, metricName).Any(exemplar => spanIds.Contains((exemplar.TraceId, exemplar.SpanId))))
         {
             string target = metricName is null ? "no metric exemplar" : $"no exemplar on metric '{metricName}'";
             throw new O11yAssertionException($"{target} shares the trace and span IDs of a finished span with correlated logs");
@@ -288,14 +324,18 @@ public sealed class O11yRecorder : IDisposable
 
     private HashSet<(string TraceId, string SpanId)> CorrelatedSpanIds()
     {
-        var spanPairs = SpanSnapshots()
-            .Select(span => span.Context)
-            .Where(context => context.TraceId != default && context.SpanId != default)
-            .Select(context => (context.TraceId.ToHexString(), context.SpanId.ToHexString()))
-            .ToHashSet();
+        HashSet<(string TraceId, string SpanId)> spanPairs;
+        lock (_spans)
+        {
+            spanPairs = _spans
+                .Select(entry => entry.Snapshot.Context)
+                .Where(context => context.TraceId != default && context.SpanId != default)
+                .Select(context => (context.TraceId.ToHexString(), context.SpanId.ToHexString()))
+                .ToHashSet();
+        }
         if (spanPairs.Count == 0) throw new O11yAssertionException("no finished spans recorded");
 
-        spanPairs.IntersectWith(Logs().Select(log => (log.TraceId, log.SpanId)));
+        lock (_logs) spanPairs.IntersectWith(_logs.Select(log => (log.TraceId, log.SpanId)));
         if (spanPairs.Count == 0) throw new O11yAssertionException("no OTLP log record correlated with any recorded span");
         if (!_capturesConsole) return spanPairs;
 

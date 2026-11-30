@@ -3,12 +3,111 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry.Metrics;
 using Xunit;
 
 namespace Libo11y.Tests;
 
 public sealed class RecorderSnapshotTests
 {
+    [Fact]
+    public void MetricSnapshots_KeepNumericValuesAfterAnotherCollection()
+    {
+        using var recorder = new O11yRecorder();
+        var meter = recorder.Telemetry.CreateMeter("metrics.snapshot", "2.0.0");
+        var count = meter.CreateCounter<long>("snapshot.requests", description: "Requests observed");
+        var temperature = meter.CreateGauge<double>("snapshot.temperature", unit: "Cel");
+        const long initialCount = 9_007_199_254_740_993L;
+        byte[] token = [6, 7];
+        count.Add(initialCount, new KeyValuePair<string, object?>("app.zone", "west"));
+        temperature.Record(21.5, new KeyValuePair<string, object?>("app.label", token));
+
+        var first = recorder.MetricSnapshots();
+        count.Add(1, new KeyValuePair<string, object?>("app.zone", "west"));
+        token[0] = 9;
+        var second = recorder.MetricSnapshots();
+
+        var counter = Assert.Single(first, metric => metric.Name == "snapshot.requests");
+        Assert.Equal("metrics.snapshot", counter.MeterName);
+        Assert.Equal("2.0.0", counter.MeterVersion);
+        Assert.Equal("Requests observed", counter.Description);
+        Assert.Equal(MetricType.LongSum, counter.MetricType);
+        Assert.Equal(AggregationTemporality.Cumulative, counter.Temporality);
+        var counterPoint = Assert.Single(counter.Points);
+        Assert.Equal(initialCount, counterPoint.LongValue);
+        Assert.Null(counterPoint.DoubleValue);
+        Assert.Equal("west", counterPoint.Attributes["app.zone"]);
+        Assert.Equal(initialCount + 1, Assert.Single(Assert.Single(second, metric => metric.Name == counter.Name).Points).LongValue);
+
+        var gauge = Assert.Single(first, metric => metric.Name == "snapshot.temperature");
+        Assert.Equal("Cel", gauge.Unit);
+        var gaugePoint = Assert.Single(gauge.Points);
+        Assert.Equal(21.5, gaugePoint.DoubleValue);
+        Assert.Equal(new byte[] { 6, 7 }, Assert.IsType<ImmutableArray<byte>>(gaugePoint.Attributes["app.label"]));
+    }
+
+    [Fact]
+    public void MetricSnapshots_KeepBucketsAndExemplarsFromTheExportedPoint()
+    {
+        const string sourceName = "metric-snapshot-span";
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.HistogramBuckets["snapshot.duration"] = [1, 2];
+        });
+        using var source = new ActivitySource(sourceName);
+        var meter = recorder.Telemetry.CreateMeter("metrics.snapshot");
+        var histogram = meter.CreateHistogram<double>("snapshot.duration", unit: "s");
+        var balance = meter.CreateUpDownCounter<double>("snapshot.balance");
+        ActivityContext context;
+        using (var span = source.StartActivity("sample"))
+        {
+            Assert.NotNull(span);
+            context = span.Context;
+            histogram.Record(0.5, new KeyValuePair<string, object?>("app.zone", "west"));
+            balance.Add(-0.25);
+        }
+
+        var first = recorder.MetricSnapshots();
+        histogram.Record(1.5, new KeyValuePair<string, object?>("app.zone", "west"));
+        recorder.MetricSnapshots();
+
+        var stream = Assert.Single(first, metric => metric.Name == "snapshot.duration");
+        var point = Assert.Single(stream.Points);
+        Assert.Equal("west", point.Attributes["app.zone"]);
+        Assert.NotNull(point.Histogram);
+        Assert.Equal(1, point.Histogram.Count);
+        Assert.Equal(0.5, point.Histogram.Sum);
+        Assert.Equal(0.5, point.Histogram.Min);
+        Assert.Equal(0.5, point.Histogram.Max);
+        Assert.Equal(new[] { 1L, 0L, 0L }, point.Histogram.Buckets.Select(bucket => bucket.Count));
+        Assert.Equal(new[] { 1d, 2d, double.PositiveInfinity }, point.Histogram.Buckets.Select(bucket => bucket.UpperBound));
+        var exemplar = Assert.Single(point.Exemplars);
+        Assert.Equal(context.TraceId, exemplar.TraceId);
+        Assert.Equal(context.SpanId, exemplar.SpanId);
+        Assert.Equal(0.5, exemplar.DoubleValue);
+        Assert.InRange(exemplar.Timestamp, point.StartTime, point.EndTime);
+
+        var balanceExemplar = Assert.Single(recorder.Exemplars("snapshot.balance"));
+        Assert.Equal(-0.25, balanceExemplar.Value);
+    }
+
+    [Fact]
+    public async Task MetricSnapshots_ConcurrentReadsReturnOneCopyOfEachStream()
+    {
+        using var recorder = new O11yRecorder();
+        var instrument = recorder.Telemetry.CreateMeter("metrics.snapshot").CreateCounter<long>("snapshot.count");
+        instrument.Add(7);
+
+        var snapshots = await Task.WhenAll(Task.Run(recorder.MetricSnapshots), Task.Run(recorder.MetricSnapshots));
+
+        Assert.All(snapshots, result =>
+        {
+            var metric = Assert.Single(result, item => item.Name == "snapshot.count");
+            Assert.Equal(7L, Assert.Single(metric.Points).LongValue);
+        });
+    }
+
     [Fact]
     public void SpanSnapshots_KeepTheExportedSpanEventsAndLinksAfterMutation()
     {
