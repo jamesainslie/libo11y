@@ -15,6 +15,7 @@ internal sealed class TraceSources : IDisposable
     private sealed class Owner;
 
     private static readonly ConditionalWeakTable<ActivitySource, Owner> Owners = new();
+    private static readonly string RecordingHandlesKey = $"libo11y.recording-handles.{Guid.NewGuid():N}";
     private readonly Dictionary<string, ActivitySource> _sources = new(StringComparer.Ordinal);
     private readonly Owner _owner = new();
     private readonly Predicate<string>[] _sharedNames;
@@ -71,8 +72,21 @@ internal sealed class TraceSources : IDisposable
         ? ReferenceEquals(owner, _owner)
         : IsShared(source.Name);
 
-    private bool ShouldProcess(Activity activity) =>
-        !Volatile.Read(ref _disposed) && activity.IsAllDataRequested && !Sdk.SuppressInstrumentation && Accepts(activity.Source);
+    private bool ShouldProcess(Activity activity)
+    {
+        // ActivitySource aggregates the sampling results of all listeners. Move our own
+        // decisions from the creation tags to a custom property before processors run.
+        var recordingHandles = activity.GetCustomProperty(RecordingHandlesKey) as HashSet<Owner>;
+        if (recordingHandles is null && activity.GetTagItem(RecordingHandlesKey) is HashSet<Owner> sampled)
+        {
+            activity.SetCustomProperty(RecordingHandlesKey, sampled);
+            activity.SetTag(RecordingHandlesKey, null);
+            recordingHandles = sampled;
+        }
+
+        return !Volatile.Read(ref _disposed) && activity.IsAllDataRequested && !Sdk.SuppressInstrumentation
+            && recordingHandles?.Contains(_owner) == true;
+    }
 
     private ActivitySamplingResult Sample(ref ActivityCreationOptions<ActivityContext> options)
     {
@@ -93,7 +107,14 @@ internal sealed class TraceSources : IDisposable
         };
         if (result >= ActivitySamplingResult.AllData)
         {
-            foreach (var (key, value) in decision.Attributes) options.SamplingTags[key] = value;
+            var tags = options.SamplingTags;
+            foreach (var (key, value) in decision.Attributes) tags[key] = value;
+            if (tags[RecordingHandlesKey] is not HashSet<Owner> recordingHandles)
+            {
+                recordingHandles = [];
+                tags[RecordingHandlesKey] = recordingHandles;
+            }
+            recordingHandles.Add(_owner);
         }
         if (result != ActivitySamplingResult.None && decision.TraceStateString is { } traceState)
         {
