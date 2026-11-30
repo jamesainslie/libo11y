@@ -260,20 +260,13 @@ public static class O11y
             }
         }
 
-        void SetResolvedEndpoint(string key, Uri endpoint)
-        {
-            if (cfg.TryGetValue(key, out string? sanitized) && sanitized != EndpointSanitizer.Withheld)
-            {
-                cfg[key] = EndpointSanitizer.Sanitize(endpoint.AbsoluteUri);
-            }
-        }
-
         string traceMode = sdkDisabled || (options.SpanExporter is null && hermetic)
             ? "none"
             : options.SpanExporter is not null
                 ? "injected"
                 : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_TRACES_EXPORTER", "otlp");
-        cfg["traces"] = traceMode;
+        cfg["traces"] = !sdkDisabled && traceMode == "none" && options.SpanProcessors.Count > 0
+            ? "injected" : traceMode;
 
         string metricMode = sdkDisabled || (options.MetricReader is null && hermetic)
             ? "none"
@@ -287,7 +280,8 @@ public static class O11y
             : options.LogExporter is not null
                 ? "injected"
                 : O11yEnvParser.ParseExporterChoice(envMap, "OTEL_LOGS_EXPORTER", "otlp");
-        cfg["logs"] = logMode;
+        cfg["logs"] = !sdkDisabled && logMode == "none" && options.LogProcessors.Count > 0
+            ? "injected" : logMode;
 
         OtlpHttpClient? CreateOtlpClient(string mode, string signal)
         {
@@ -335,7 +329,6 @@ public static class O11y
             {
                 var proto = O11yEnvParser.ParseProtocol(envMap, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL");
                 Uri endpoint = O11yEnvParser.SignalEndpoint(envMap, "TRACES", proto);
-                SetResolvedEndpoint("traces_endpoint", endpoint);
                 string headers = O11yEnvParser.SignalHeaders(envMap, "OTEL_EXPORTER_OTLP_TRACES_HEADERS");
                 int timeoutMs = O11yEnvParser.SignalTimeoutMs(envMap, "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT");
                 int delayMs = O11yEnvParser.ParseInt(envMap, "OTEL_BSP_SCHEDULE_DELAY", 5000);
@@ -417,7 +410,6 @@ public static class O11y
             {
                 var proto = O11yEnvParser.ParseProtocol(envMap, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL");
                 Uri endpoint = O11yEnvParser.SignalEndpoint(envMap, "METRICS", proto);
-                SetResolvedEndpoint("metrics_endpoint", endpoint);
                 string headers = O11yEnvParser.SignalHeaders(envMap, "OTEL_EXPORTER_OTLP_METRICS_HEADERS");
                 int timeoutMs = O11yEnvParser.SignalTimeoutMs(envMap, "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT");
                 int intervalMs = O11yEnvParser.ParseInt(envMap, "OTEL_METRIC_EXPORT_INTERVAL", 60_000);
@@ -486,7 +478,6 @@ public static class O11y
             {
                 otlpProto = O11yEnvParser.ParseProtocol(envMap, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL");
                 otlpEndpoint = O11yEnvParser.SignalEndpoint(envMap, "LOGS", otlpProto);
-                SetResolvedEndpoint("logs_endpoint", otlpEndpoint);
                 otlpHeaders = O11yEnvParser.SignalHeaders(envMap, "OTEL_EXPORTER_OTLP_LOGS_HEADERS");
                 otlpTimeoutMs = O11yEnvParser.SignalTimeoutMs(envMap, "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT");
                 delayMs = O11yEnvParser.ParseInt(envMap, "OTEL_BLRP_SCHEDULE_DELAY", 1000);

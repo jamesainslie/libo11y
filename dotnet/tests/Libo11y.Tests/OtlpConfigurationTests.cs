@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Libo11y.AspNetCore;
+using Libo11y.Spec;
 using Libo11y.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -39,22 +40,80 @@ public sealed class OtlpConfigurationTests
         Assert.Equal(expectedPath, Assert.Single(receiver.TraceRequests).Path);
     }
 
-    [Theory]
-    [InlineData("collector:4317", null, null, "https://collector:4317/")]
-    [InlineData("collector:4317", "true", null, "http://collector:4317/")]
-    [InlineData("collector:4317", "true", "false", "https://collector:4317/")]
-    [InlineData("https://collector:4317", "true", null, "https://collector:4317/")]
-    public void GrpcEndpoint_UsesTlsUnlessConfiguredForCleartext(
-        string endpoint, string? insecure, string? tracesInsecure, string expectedEndpoint)
+    [Fact]
+    public void StartupSummary_PreservesConfiguredEndpointSpellingForActiveSignals()
     {
-        var env = TraceEnvironment("http://localhost:4318");
-        env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "grpc";
-        env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = endpoint;
-        if (insecure is not null) env["OTEL_EXPORTER_OTLP_INSECURE"] = insecure;
-        if (tracesInsecure is not null) env["OTEL_EXPORTER_OTLP_TRACES_INSECURE"] = tracesInsecure;
-        using var telemetry = O11y.Init(OtlpOptions("otlp-grpc", env));
+        using var receiver = new OtlpHttpReceiver();
+        var env = TraceEnvironment(receiver.Endpoint);
+        env["OTEL_METRICS_EXPORTER"] = "otlp";
+        env["OTEL_LOGS_EXPORTER"] = "otlp";
+        env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = "https://Collector.Example:443/a/../b";
+        env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"] = receiver.Endpoint + "/collect/../v1/metrics#discard";
+        env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = receiver.Endpoint + "/collect/../v1/logs?key=discard";
+        var records = new List<O11yLogRecord>();
+        var options = OtlpOptions("otlp-endpoint-summary", env);
+        options.ExtraLogSinks.Add(records.Add);
 
-        Assert.Equal(expectedEndpoint, telemetry.EffectiveConfig()["traces_endpoint"]);
+        using var telemetry = O11y.Setup(options);
+
+        var canary = Assert.Single(records, record => record.EventName == SpecEvents.TelemetryConfigured);
+        var summary = telemetry.EffectiveConfig();
+        var expected = new Dictionary<string, string>
+        {
+            ["traces_endpoint"] = "https://Collector.Example:443/a/../b",
+            ["metrics_endpoint"] = receiver.Endpoint + "/collect/../v1/metrics",
+            ["logs_endpoint"] = receiver.Endpoint + "/collect/../v1/logs",
+        };
+        foreach (var (key, value) in expected)
+        {
+            Assert.Equal(value, summary[key]);
+            Assert.Equal(value, canary.Attributes[$"o11y.config.{key}"]);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, null, null, true)]
+    [InlineData(false, "true", null, false)]
+    [InlineData(false, "true", "false", true)]
+    [InlineData(true, "true", null, true)]
+    public async Task GrpcEndpoint_UsesTlsUnlessConfiguredForCleartext(
+        bool explicitScheme, string? insecure, string? tracesInsecure, bool useTls)
+    {
+        var directory = Directory.CreateTempSubdirectory("libo11y-otlp-grpc-");
+        try
+        {
+            using var root = useTls ? CreateTlsRoot() : null;
+            using var server = root is null ? null : CreateTlsCertificate(root, forClient: false);
+            var requests = new ConcurrentQueue<string>();
+            await using var collector = CreateCollector(server, expectedClient: null, requests);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await collector.StartAsync(deadline.Token);
+            var endpoint = new Uri(Assert.Single(collector.Urls));
+            string configured = explicitScheme ? endpoint.GetLeftPart(UriPartial.Authority) : endpoint.Authority;
+            var env = TraceEnvironment("http://localhost:4318");
+            env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "grpc";
+            env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = configured;
+            env["OTEL_EXPORTER_OTLP_TIMEOUT"] = "3000";
+            if (insecure is not null) env["OTEL_EXPORTER_OTLP_INSECURE"] = insecure;
+            if (tracesInsecure is not null) env["OTEL_EXPORTER_OTLP_TRACES_INSECURE"] = tracesInsecure;
+            if (root is not null)
+            {
+                string caPath = Path.Combine(directory.FullName, "root.pem");
+                File.WriteAllText(caPath, root.ExportCertificatePem());
+                env["OTEL_EXPORTER_OTLP_CERTIFICATE"] = caPath;
+            }
+
+            const string service = "otlp-grpc";
+            using var telemetry = O11y.Init(OtlpOptions(service, env));
+            ExportSpan(telemetry, service);
+
+            Assert.Equal("/opentelemetry.proto.collector.trace.v1.TraceService/Export", Assert.Single(requests));
+            Assert.Equal(configured, telemetry.EffectiveConfig()["traces_endpoint"]);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 
     [Fact]
@@ -188,7 +247,7 @@ public sealed class OtlpConfigurationTests
             File.WriteAllText(caPath, root.ExportCertificatePem());
 
             var requests = new ConcurrentQueue<string>();
-            await using var collector = CreateTlsCollector(server, client, requests);
+            await using var collector = CreateCollector(server, client, requests);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await collector.StartAsync(deadline.Token);
             var env = new Dictionary<string, string>
@@ -322,14 +381,15 @@ public sealed class OtlpConfigurationTests
         return certificate.CopyWithPrivateKey(key);
     }
 
-    private static WebApplication CreateTlsCollector(
-        X509Certificate2 server, X509Certificate2? expectedClient, ConcurrentQueue<string> requests)
+    private static WebApplication CreateCollector(
+        X509Certificate2? server, X509Certificate2? expectedClient, ConcurrentQueue<string> requests)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listener =>
         {
-            listener.Protocols = HttpProtocols.Http1AndHttp2;
+            listener.Protocols = server is null ? HttpProtocols.Http2 : HttpProtocols.Http1AndHttp2;
+            if (server is null) return;
             listener.UseHttps(https =>
             {
                 https.ServerCertificate = server;
