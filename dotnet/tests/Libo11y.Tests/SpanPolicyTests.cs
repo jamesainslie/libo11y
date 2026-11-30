@@ -52,6 +52,70 @@ public sealed class SpanPolicyTests
         }
     }
 
+    [Theory]
+    [InlineData("span")]
+    [InlineData("event")]
+    [InlineData("link")]
+    public void Span_DropsUnrenderablePiiAndDeliversTheOtherAttributes(string location)
+    {
+        int processedSpans = 0;
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.PiiMode = PiiMode.Hash;
+            options.PiiHashKey = Encoding.UTF8.GetBytes("0123456789abcdef0123456789abcdef");
+            options.SpanProcessors.Add(new SpanEndProcessor(span =>
+            {
+                AssertAttributes(span);
+                processedSpans++;
+            }));
+        });
+        using var source = new ActivitySource("test-service");
+        var tags = new ActivityTagsCollection
+        {
+            ["device.id"] = new UnrenderablePii(),
+            ["app.operation"] = "checkout",
+        };
+        var linkContext = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+
+        using (var span = source.StartActivity("request", ActivityKind.Internal, parentContext: default,
+            tags: location == "span" ? tags : null,
+            links: location == "link" ? [new ActivityLink(linkContext, tags)] : null))
+        {
+            Assert.NotNull(span);
+            if (location == "event") span.AddEvent(new ActivityEvent("request received", tags: tags));
+        }
+
+        Assert.Equal(1, processedSpans);
+        AssertAttributes(Assert.Single(recorder.Spans()));
+
+        void AssertAttributes(Activity span)
+        {
+            var attributes = location switch
+            {
+                "event" => Assert.Single(span.Events).Tags,
+                "link" => Assert.Single(span.Links).Tags!,
+                _ => span.TagObjects,
+            };
+            Assert.DoesNotContain(attributes, pair => pair.Key == "device.id");
+            Assert.Equal("checkout", Assert.Single(attributes, pair => pair.Key == "app.operation").Value);
+        }
+    }
+
+    [Fact]
+    public void Resource_DropsUnrenderablePiiAndKeepsTheOtherAttributes()
+    {
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.PiiMode = PiiMode.Hash;
+            options.PiiHashKey = Encoding.UTF8.GetBytes("0123456789abcdef0123456789abcdef");
+            options.ResourceAttributes["device.id"] = new UnrenderablePii();
+            options.ResourceAttributes["app.operation"] = "checkout";
+        });
+
+        Assert.DoesNotContain("device.id", recorder.Telemetry.ResourceAttributes.Keys);
+        Assert.Equal("checkout", recorder.Telemetry.ResourceAttributes["app.operation"]);
+    }
+
     [Fact]
     public void Span_ExportsOnePiiHashAndRetainsTheExporterResource()
     {
@@ -112,5 +176,10 @@ public sealed class SpanPolicyTests
     private sealed class SpanEndProcessor(Action<Activity> onEnd) : BaseProcessor<Activity>
     {
         public override void OnEnd(Activity data) => onEnd(data);
+    }
+
+    private sealed class UnrenderablePii
+    {
+        public override string ToString() => throw new InvalidOperationException("PII rendering failed");
     }
 }
