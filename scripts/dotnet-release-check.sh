@@ -255,7 +255,7 @@ dotnet run --project "$consumer/Consumer.csproj" --configuration Release --no-bu
 # Each restored library package carries its README, its assembly and its
 # license expression.
 for id in "${libraries[@]}"; do
-	lower="${id,,}"
+	lower="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$id")"
 	extracted="$NUGET_PACKAGES/$lower/$plain"
 	[[ -f "$extracted/README.md" ]] || fail "$id $plain has no README.md"
 	[[ -f "$extracted/lib/net10.0/$id.dll" ]] || fail "$id $plain has no lib/net10.0/$id.dll"
@@ -283,7 +283,11 @@ if [[ -n "$out" ]]; then
 	mkdir -p "$out"
 	(
 		cd "$feed"
-		sha256sum -- *.nupkg *.snupkg >SHA256SUMS
+		if command -v sha256sum >/dev/null; then
+			sha256sum -- *.nupkg *.snupkg
+		else
+			shasum -a 256 -- *.nupkg *.snupkg
+		fi >SHA256SUMS
 	)
 	cp -- "$feed"/*.nupkg "$feed"/*.snupkg "$feed/SHA256SUMS" "$out/"
 	echo "dotnet-release-check: wrote the packages and SHA256SUMS to $out"
