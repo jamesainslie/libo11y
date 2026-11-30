@@ -29,6 +29,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     private readonly Dictionary<string, string> _effectiveConfig;
     private readonly Action? _onGlobalShutdown;
     private readonly List<IDisposable> _ownedDisposables;
+    private readonly Dictionary<string, Meter> _integrationMeters = new(StringComparer.Ordinal);
     private readonly object _shutdownLock = new();
     private ShutdownOperation? _shutdown;
 
@@ -95,16 +96,33 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
 
     internal ActivitySource? GetIntegrationActivitySource(string name) => _traceSources?.GetSource(name);
 
+    internal Meter GetIntegrationMeter(string name)
+    {
+        lock (_shutdownLock)
+        {
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
+            if (_integrationMeters.TryGetValue(name, out var meter)) return meter;
+            meter = CreateOwnedMeter(name, O11y.Version);
+            _integrationMeters.Add(name, meter);
+            return meter;
+        }
+    }
+
     /// <summary>Creates a native meter owned and collected by this telemetry handle.</summary>
     public Meter CreateMeter(string name, string? version = null)
     {
         lock (_shutdownLock)
         {
             ObjectDisposedException.ThrowIf(_shutdown is not null, this);
-            var meter = new Meter(new MeterOptions(name) { Version = version, Scope = _metricScope });
-            _ownedDisposables.Add(meter);
-            return meter;
+            return CreateOwnedMeter(name, version);
         }
+    }
+
+    private Meter CreateOwnedMeter(string name, string? version)
+    {
+        var meter = new Meter(new MeterOptions(name) { Version = version, Scope = _metricScope });
+        _ownedDisposables.Add(meter);
+        return meter;
     }
 
     public void Inject(IDictionary<string, string> carrier)

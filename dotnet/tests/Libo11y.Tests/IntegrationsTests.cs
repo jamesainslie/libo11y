@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Net;
 using Libo11y.AspNetCore;
 using Libo11y.Db;
@@ -7,6 +8,7 @@ using Libo11y.Testing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Trace;
@@ -534,6 +536,112 @@ public sealed class IntegrationsTests
             span => Equals(span.GetTagItem("url.full"), new Uri(client.BaseAddress, "/allowed").AbsoluteUri));
         Assert.Equal($"00-{span.TraceId}-{span.SpanId}-01|example=state||",
             await allowed.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HttpClientFactory_AppliesPropagationAndRedirectRulesToTheSelectedTransport(bool customSockets)
+    {
+        using var recorder = new O11yRecorder();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var app = builder.Build();
+        app.MapGet("/redirect", () => Results.Redirect("/denied"));
+        app.MapGet("/{path}", (HttpContext context) => string.Join('|',
+            context.Request.Headers["traceparent"], context.Request.Headers["tracestate"],
+            context.Request.Headers["baggage"], context.Request.Headers["Correlation-Context"]));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await app.StartAsync(deadline.Token);
+        var baseAddress = new Uri(Assert.Single(app.Urls));
+
+        var services = new ServiceCollection();
+        services.AddSingleton(recorder.Telemetry);
+        var registration = services.AddHttpClient("inventory", client => client.BaseAddress = baseAddress)
+            .AddO11y(propagateFilter: uri => uri.AbsolutePath != "/denied", peerService: "inventory");
+        if (customSockets)
+        {
+            registration.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { UseCookies = false });
+        }
+        using var provider = services.BuildServiceProvider();
+        using var client = provider.GetRequiredService<IHttpClientFactory>().CreateClient("inventory");
+        using var ambient = new Activity("client request").SetIdFormat(ActivityIdFormat.W3C).Start();
+        ambient.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        ambient.TraceStateString = "example=state";
+        ambient.AddBaggage("native", "ambient");
+
+        Assert.Equal("|||", await client.GetStringAsync("/denied", deadline.Token));
+        using var redirect = await client.GetAsync("/redirect", deadline.Token);
+        Assert.Equal(HttpStatusCode.Redirect, redirect.StatusCode);
+        Assert.Equal("/denied", redirect.Headers.Location?.OriginalString);
+        var received = await client.GetStringAsync("/allowed", deadline.Token);
+
+        var spans = recorder.Spans();
+        var allowed = Assert.Single(spans, span => Equals(span.GetTagItem("url.full"), new Uri(baseAddress, "/allowed").AbsoluteUri));
+        Assert.Equal($"00-{allowed.TraceId}-{allowed.SpanId}-{(byte)allowed.ActivityTraceFlags:x2}|example=state||", received);
+        Assert.Equal(3, spans.Count);
+        Assert.All(spans, span => Assert.Equal("inventory", span.GetTagItem("peer.service")));
+    }
+
+    [Fact]
+    public async Task HttpClientFactory_UsesTheCallersPrimaryHandler()
+    {
+        using var recorder = new O11yRecorder();
+        var services = new ServiceCollection();
+        services.AddSingleton(recorder.Telemetry);
+        var primary = new StubHttpHandler(request =>
+        {
+            Assert.Equal("https://example.test/inventory", request.RequestUri?.AbsoluteUri);
+            Assert.True(request.Headers.Contains("traceparent"));
+        }, HttpStatusCode.Accepted);
+        services.AddHttpClient("inventory").AddO11y().ConfigurePrimaryHttpMessageHandler(() => primary);
+        using var provider = services.BuildServiceProvider();
+        using var client = provider.GetRequiredService<IHttpClientFactory>().CreateClient("inventory");
+
+        using var response = await client.GetAsync("https://example.test/inventory");
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal("GET", Assert.Single(recorder.Spans()).DisplayName);
+        Assert.Equal(202, HttpDurationAttributes(recorder, "http.client.request.duration")["http.response.status_code"]);
+    }
+
+    [Fact]
+    public async Task HttpClientFactory_AggregatesDurationAcrossClientsOnTheSameHandle()
+    {
+        using var recorder = new O11yRecorder();
+        using var identity = recorder.Telemetry.CreateMeter("scope-reference");
+        int published = 0;
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, _) =>
+            {
+                if (instrument.Name == "http.client.request.duration" && ReferenceEquals(instrument.Meter.Scope, identity.Scope))
+                {
+                    Interlocked.Increment(ref published);
+                }
+            },
+        };
+        listener.Start();
+        var services = new ServiceCollection();
+        services.AddSingleton(recorder.Telemetry);
+        foreach (string name in new[] { "billing", "inventory" })
+        {
+            services.AddHttpClient(name).AddO11y().ConfigurePrimaryHttpMessageHandler(() => new StubHttpHandler(_ => { }));
+        }
+        using var provider = services.BuildServiceProvider();
+        var factory = provider.GetRequiredService<IHttpClientFactory>();
+        using var billing = factory.CreateClient("billing");
+        using var inventory = factory.CreateClient("inventory");
+
+        using var first = await billing.GetAsync("https://example.test/");
+        using var second = await inventory.GetAsync("https://example.test/");
+
+        var duration = Assert.Single(recorder.Metrics(), metric => metric.Name == "http.client.request.duration");
+        var counts = new List<long>();
+        foreach (ref readonly var point in duration.GetMetricPoints()) counts.Add(point.GetHistogramCount());
+        Assert.Equal(2L, Assert.Single(counts));
+        Assert.Equal(1, Volatile.Read(ref published));
     }
 
     [Fact]
