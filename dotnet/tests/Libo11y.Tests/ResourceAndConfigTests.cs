@@ -3,6 +3,8 @@ using System.Reflection;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Context.Propagation;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using Xunit;
 
@@ -293,4 +295,72 @@ public sealed class ResourceAndConfigTests
 
         Assert.Equal(recorded, activity?.Recorded ?? false);
     }
+
+    [Fact]
+    public void TraceSampler_UnknownNameUsesAndReportsTheParentBasedDefault()
+    {
+        const string service = "fallback-sampler";
+        using var telemetry = O11y.Init(RuntimeOptions(service, "OTEL_TRACES_SAMPLER", "unknown"));
+        using var source = new ActivitySource(service);
+        using (var root = source.StartActivity("root"))
+        {
+            Assert.NotNull(root);
+            Assert.True(root.Recorded);
+        }
+
+        var remote = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(),
+            ActivityTraceFlags.None, isRemote: true);
+        using var child = source.StartActivity("remote child", ActivityKind.Server, remote);
+        Assert.NotNull(child);
+        Assert.False(child.Recorded);
+        Assert.Equal(remote.TraceId, child.TraceId);
+        Assert.Equal("parentbased_always_on", telemetry.EffectiveConfig()["sampler"]);
+    }
+
+    [Fact]
+    public void ExemplarFilter_UnknownNameKeepsTheTraceBasedDefault()
+    {
+        const string service = "fallback-exemplar";
+        const string metricName = "fallback.operations";
+        var metrics = new List<Metric>();
+        var options = RuntimeOptions(service, "OTEL_METRICS_EXEMPLAR_FILTER", "unknown");
+        options.MetricReader = new BaseExportingMetricReader(new InMemoryExporter<Metric>(metrics));
+        using var telemetry = O11y.Init(options);
+        using var source = new ActivitySource(service);
+        using var meter = telemetry.CreateMeter(service);
+        var counter = meter.CreateCounter<long>(metricName);
+        counter.Add(1, new KeyValuePair<string, object?>("app.mode", "outside"));
+        ActivitySpanId spanId;
+        using (var span = source.StartActivity("sampled"))
+        {
+            Assert.NotNull(span);
+            spanId = span.SpanId;
+            counter.Add(1, new KeyValuePair<string, object?>("app.mode", "inside"));
+        }
+        Assert.True(telemetry.ForceFlush());
+
+        var metric = Assert.Single(metrics, item => item.Name == metricName);
+        var spanIds = new List<ActivitySpanId>();
+        foreach (ref readonly var point in metric.GetMetricPoints())
+        {
+            if (!point.TryGetExemplars(out var exemplars)) continue;
+            foreach (ref readonly var exemplar in exemplars) spanIds.Add(exemplar.SpanId);
+        }
+        Assert.Equal(spanId, Assert.Single(spanIds));
+    }
+
+    private static O11yOptions RuntimeOptions(string service, string variable, string value) => new()
+    {
+        ServiceName = service,
+        Environment = "test",
+        ConsoleEnabled = false,
+        RuntimeMetrics = false,
+        Env = new Dictionary<string, string>
+        {
+            ["OTEL_TRACES_EXPORTER"] = "none",
+            ["OTEL_METRICS_EXPORTER"] = "none",
+            ["OTEL_LOGS_EXPORTER"] = "none",
+            [variable] = value,
+        },
+    };
 }

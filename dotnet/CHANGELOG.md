@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Contain log preparation and console serialization failures. Prevent recursive logging within one handle and allow deferred logging after the original emission completes.
 - Stop reading log attributes at the traversal budget. Bound lazy PII hash inputs while keeping the shared canonical form for arrays and lists.
 - Format date, time, and duration log attributes independently of the process culture.
+- Honor `OTEL_PROPAGATORS` for W3C, B3, Jaeger, X-Ray, and disabled propagation. Keep explicit propagator options ahead of environment settings.
+- Fall back to the parent-based sampler and trace-based exemplar filter when their environment settings are unknown.
 
 ## [0.1.0] - 2026-11-28
 

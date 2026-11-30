@@ -143,9 +143,10 @@ public static class O11y
     private static (Sampler Sampler, string Name) BuildSampler(Sampler? optSampler, IReadOnlyDictionary<string, string> env)
     {
         if (optSampler is not null) return (optSampler, optSampler.Description);
+        const string defaultSampler = "parentbased_always_on";
         string name = env.TryGetValue("OTEL_TRACES_SAMPLER", out string? raw) && !string.IsNullOrWhiteSpace(raw)
             ? raw.Trim().ToLowerInvariant()
-            : "parentbased_always_on";
+            : defaultSampler;
         string arg = env.TryGetValue("OTEL_TRACES_SAMPLER_ARG", out string? a) ? a.Trim() : "";
         double ParseRatio()
         {
@@ -159,16 +160,21 @@ public static class O11y
             Trace.TraceWarning("o11y: ignoring invalid OTEL_TRACES_SAMPLER_ARG");
             return 1.0;
         }
-        Sampler sampler = name switch
+        Sampler? sampler = name switch
         {
             "always_on" => new AlwaysOnSampler(),
             "always_off" => new AlwaysOffSampler(),
             "traceidratio" => new TraceIdRatioBasedSampler(ParseRatio()),
-            "parentbased_always_on" => new ParentBasedSampler(new AlwaysOnSampler()),
+            defaultSampler => new ParentBasedSampler(new AlwaysOnSampler()),
             "parentbased_always_off" => new ParentBasedSampler(new AlwaysOffSampler()),
             "parentbased_traceidratio" => new ParentBasedSampler(new TraceIdRatioBasedSampler(ParseRatio())),
-            var other => throw new ExporterException($"o11y: unsupported trace sampler '{other}'"),
+            _ => null,
         };
+        if (sampler is null)
+        {
+            Trace.TraceWarning("o11y: ignoring invalid OTEL_TRACES_SAMPLER");
+            return (new ParentBasedSampler(new AlwaysOnSampler()), defaultSampler);
+        }
         return (sampler, name);
     }
 

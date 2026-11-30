@@ -59,6 +59,17 @@ using (var span = source.StartActivity("startup"))
 
 Use `O11y.Init(options)` for non-global handles in tests and dependency injection.
 
+### Propagation and sampling
+
+`OTEL_PROPAGATORS` accepts a comma-separated list of case-sensitive names.
+Use `tracecontext`, `baggage`, `b3`, `b3multi`, `jaeger`, `xray`, or
+`none`. A list containing `none` disables header propagation. The default
+is `tracecontext,baggage`. Unknown names fail initialization. Set
+`O11yOptions.Propagators` to replace the list or supply other formats.
+
+An unknown `OTEL_TRACES_SAMPLER` falls back to `parentbased_always_on`.
+An unknown `OTEL_METRICS_EXEMPLAR_FILTER` falls back to `trace_based`.
+
 ### Logging
 
 Use `telemetry.LoggerFactory.CreateLogger("checkout.payments")` to set the
