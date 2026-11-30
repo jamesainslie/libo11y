@@ -60,6 +60,8 @@ internal sealed class SensitivityPolicy
     private readonly byte[] _key;
     private readonly FrozenDictionary<string, Sensitivity> _appClasses;
     private readonly ViolationRecorder? _recorder;
+    // Only strings produced by this policy for the same key can pass a later policy stage unchanged.
+    private readonly ConditionalWeakTable<string, string>? _issuedTokens;
     private static readonly ConditionalWeakTable<Type, MapShape> MapShapes = new();
 
     private delegate IEnumerable<KeyValuePair<string, object?>> ReadMap(object value);
@@ -129,6 +131,7 @@ internal sealed class SensitivityPolicy
         _key = piiHashKey ?? [];
         _appClasses = appClasses ?? FrozenDictionary<string, Sensitivity>.Empty;
         _recorder = recorder;
+        _issuedTokens = piiMode == PiiMode.Hash ? new() : null;
     }
 
     public Sensitivity? Lookup(string key)
@@ -153,10 +156,15 @@ internal sealed class SensitivityPolicy
         return PolicyAction.Keep;
     }
 
-    public PolicyAction Decide(string signal, string key)
+    private PolicyAction Decide(string signal, string key, object? value)
     {
         var cls = Lookup(key);
         var act = ActionFor(cls);
+        if (act == PolicyAction.Rewrite && value is string token && _issuedTokens is { } issued
+            && issued.TryGetValue(token, out string? issuedKey) && key == issuedKey)
+        {
+            return PolicyAction.Keep;
+        }
         if (act != PolicyAction.Keep && _recorder is not null)
         {
             _recorder.Record(signal, cls == Sensitivity.Secret ? RuleSecret : RulePii);
@@ -172,7 +180,12 @@ internal sealed class SensitivityPolicy
         return true;
     }
 
-    public string Tokenize(object? value) => PiiTokenizer.Token(_key, value);
+    private string Tokenize(string key, object? value)
+    {
+        string token = PiiTokenizer.Token(_key, value);
+        _issuedTokens?.Add(token, key);
+        return token;
+    }
 
     public (Dictionary<string, object?> Attributes, bool Changed) ClassifyFlat(
         string signal,
@@ -183,7 +196,7 @@ internal sealed class SensitivityPolicy
         bool changed = false;
         foreach (var (k, rawV) in attrs)
         {
-            var act = Decide(signal, k);
+            var act = Decide(signal, k, rawV);
             if (act == PolicyAction.Drop)
             {
                 changed = true;
@@ -194,7 +207,7 @@ internal sealed class SensitivityPolicy
             try
             {
                 value = O11yRedact.ProtectIfNeeded(rawV);
-                if (act == PolicyAction.Rewrite) value = Tokenize(value);
+                if (act == PolicyAction.Rewrite) value = Tokenize(k, value);
             }
             catch
             {
@@ -258,11 +271,11 @@ internal sealed class SensitivityPolicy
             }
 
             string fullKey = groups.Count == 0 ? k : string.Join(".", groups) + "." + k;
-            var act = Decide(Signal.Logs, fullKey);
+            var act = Decide(Signal.Logs, fullKey, val);
             if (act == PolicyAction.Drop) continue;
             if (act == PolicyAction.Rewrite)
             {
-                output[k] = Tokenize(val);
+                output[k] = Tokenize(fullKey, val);
                 continue;
             }
 
