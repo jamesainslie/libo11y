@@ -10,6 +10,45 @@ namespace Libo11y.Tests;
 public sealed class WireTests
 {
     [Fact]
+    public void OtlpHttpExporter_PreservesSafeMembersOfTypedLogMaps()
+    {
+        using var receiver = new OtlpHttpReceiver();
+        using var telemetry = O11y.Init(new O11yOptions
+        {
+            ServiceName = "wire-log-map",
+            Environment = "test",
+            Env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_TRACES_EXPORTER"] = "none",
+                ["OTEL_METRICS_EXPORTER"] = "none",
+            },
+            ConsoleEnabled = false,
+            RuntimeMetrics = false,
+        });
+
+        telemetry.Log(LogLevel.Information, "request", new Dictionary<string, object?>
+        {
+            ["http.request.header"] = new[]
+            {
+                new KeyValuePair<string, int>("authorization", 123),
+                new KeyValuePair<string, int>("content-length", 42),
+            },
+        });
+
+        Assert.True(telemetry.Shutdown().IsOk);
+        var log = Assert.Single(receiver.DecodeLogs()
+            .SelectMany(request => request.ResourceLogs)
+            .SelectMany(resource => resource.ScopeLogs)
+            .SelectMany(scope => scope.LogRecords));
+        var headers = Attribute(log.Attributes, "http.request.header").KvlistValue;
+        Assert.NotNull(headers);
+        var header = Assert.Single(headers.Values);
+        Assert.Equal("content-length", header.Key);
+        Assert.Equal(42, header.Value.IntValue);
+    }
+
+    [Fact]
     public void Recorder_VerifiesThreeWayReconciliationTriangle()
     {
         using var rec = new O11yRecorder(o =>

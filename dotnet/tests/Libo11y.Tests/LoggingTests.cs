@@ -11,6 +11,38 @@ namespace Libo11y.Tests;
 
 public sealed class LoggingTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Logger_ClassifiesNestedTypedMapsOnEverySink(bool readOnlyDictionary)
+    {
+        const string headerKey = "http.request.header";
+        var entries = new Dictionary<string, string>
+        {
+            ["authorization"] = "synthetic-credential",
+            ["host"] = "example.test",
+        };
+        object headers = readOnlyDictionary ? new ReadOnlyLogMap<string>(entries) : entries.Select(pair => pair);
+        using var recorder = new O11yRecorder();
+
+        recorder.Telemetry.Logger.LogInformation("request {http.request.header}", headers);
+
+        var console = Assert.Single(recorder.ConsoleRecords())[headerKey];
+        Assert.Equal("example.test", console.GetProperty("host").GetString());
+        Assert.False(console.TryGetProperty("authorization", out _));
+        var sink = Assert.Single(recorder.SinkRecords).Attributes;
+        var sdk = Assert.Single(recorder.Logs()).Attributes;
+        foreach (var attributes in new[] { sink, sdk })
+        {
+            var map = Assert.IsAssignableFrom<IReadOnlyDictionary<string, object?>>(attributes[headerKey]);
+            Assert.Equal("example.test", map["host"]);
+            Assert.DoesNotContain("authorization", map.Keys);
+        }
+
+        var error = Assert.Throws<O11yAssertionException>(recorder.AssertConforms);
+        Assert.Contains("1 secret_attribute violation(s) recorded on logs", error.Message);
+    }
+
     [Fact]
     public void Logger_EnablementMatchesAllSinksAndForceEmit()
     {
@@ -271,6 +303,18 @@ public sealed class LoggingTests
         Assert.Equal("14:05:06.0000000", attributes["app.time"]);
         Assert.Equal("00:01:30.5000000", attributes["app.duration"]);
         Assert.Equal(1.25, Assert.IsType<double>(attributes["app.amount"]));
+    }
+
+    private sealed class ReadOnlyLogMap<T>(IReadOnlyDictionary<string, T> entries) : IReadOnlyDictionary<string, T>
+    {
+        public T this[string key] => entries[key];
+        public IEnumerable<string> Keys => entries.Keys;
+        public IEnumerable<T> Values => entries.Values;
+        public int Count => entries.Count;
+        public bool ContainsKey(string key) => entries.ContainsKey(key);
+        public bool TryGetValue(string key, out T value) => entries.TryGetValue(key, out value!);
+        public IEnumerator<KeyValuePair<string, T>> GetEnumerator() => entries.GetEnumerator();
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     private sealed class ThrowingScope : IEnumerable<KeyValuePair<string, object?>>
