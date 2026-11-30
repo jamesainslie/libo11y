@@ -47,7 +47,11 @@ public sealed record O11yLogRecord(
     string? EventName,
     string? TraceId,
     string? SpanId,
-    IReadOnlyDictionary<string, object?> Attributes);
+    IReadOnlyDictionary<string, object?> Attributes)
+{
+    /// <summary>The category of the originating <see cref="ILogger"/>, when present.</summary>
+    public string? CategoryName { get; init; }
+}
 
 /// <summary>
 /// Environment configuration source. Pass <see cref="Hermetic"/> to ignore all ambient OTEL_* variables.

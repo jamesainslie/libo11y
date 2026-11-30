@@ -69,7 +69,7 @@ internal sealed class PolicyLogRecordProcessor(SensitivityPolicy policy) : BaseP
 /// </summary>
 internal sealed class O11yLogRouter(
     SensitivityPolicy policy,
-    ILogger? otelLogger,
+    ILoggerFactory? otelLoggerFactory,
     TextWriter? consoleWriter,
     bool consoleEnabled,
     LogLevel consoleLevel,
@@ -89,6 +89,15 @@ internal sealed class O11yLogRouter(
 
     public static bool IsForceEmit => ForceEmitFlag.Value;
 
+    public bool IsEnabled(LogLevel level) => ShouldEmit(level, IsForceEmit, includeSdkExporter: true);
+
+    private bool ShouldEmit(LogLevel level, bool forced, bool includeSdkExporter) =>
+        level is >= LogLevel.Trace and < LogLevel.None
+        && (forced || level >= consoleLevel)
+        && ((consoleEnabled && consoleWriter is not null)
+            || (includeSdkExporter && otelLoggerFactory is not null)
+            || extraSinks.Count > 0);
+
     public static (int Number, string Text) MapSeverity(LogLevel level) => level switch
     {
         LogLevel.Trace => (1, "TRACE"),
@@ -107,11 +116,12 @@ internal sealed class O11yLogRouter(
         string? eventName = null,
         bool? forceOverride = null,
         bool throwOnSinkError = false,
-        bool includeSdkExporter = true)
+        bool includeSdkExporter = true,
+        string? categoryName = null,
+        int loggerEventId = 0)
     {
         if (ReentryFlag.Value) return;
-        bool forced = forceOverride ?? ForceEmitFlag.Value;
-        if (!forced && level < consoleLevel && otelLogger is null && extraSinks.Count == 0) return;
+        if (!ShouldEmit(level, forceOverride ?? IsForceEmit, includeSdkExporter)) return;
 
         ReentryFlag.Value = true;
         try
@@ -129,21 +139,22 @@ internal sealed class O11yLogRouter(
                 foreach (var (k, v) in attributes)
                 {
                     if (k is "{OriginalFormat}" or "trace_id" or "span_id") continue;
+                    if (k == SpecConstants.EventNameKey && !string.IsNullOrEmpty(eventName)) continue;
                     rawAttrs[k] = v;
                 }
-            }
-            if (!string.IsNullOrEmpty(eventName))
-            {
-                rawAttrs[SpecConstants.EventNameKey] = eventName;
             }
 
             var classified = policy.ClassifyLogAttributes(rawAttrs, attrReplacer);
             classified.Remove("trace_id");
             classified.Remove("span_id");
             classified.Remove("{OriginalFormat}");
-            var record = new O11yLogRecord(now, now, sevNum, sevText, body, eventName, traceId, spanId, classified);
+            if (!string.IsNullOrEmpty(eventName)) classified[SpecConstants.EventNameKey] = eventName;
+            var record = new O11yLogRecord(now, now, sevNum, sevText, body, eventName, traceId, spanId, classified)
+            {
+                CategoryName = categoryName,
+            };
 
-            if (consoleEnabled && consoleWriter is not null && (forced || level >= consoleLevel))
+            if (consoleEnabled && consoleWriter is not null)
             {
                 var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
@@ -151,11 +162,13 @@ internal sealed class O11yLogRouter(
                     ["level"] = sevText,
                     ["msg"] = body,
                 };
+                if (categoryName is not null) payload["category"] = categoryName;
                 if (traceId is not null) payload["trace_id"] = traceId;
                 if (spanId is not null) payload["span_id"] = spanId;
                 foreach (var (k, v) in classified)
                 {
                     if (k is "time" or "level" or "msg" or "trace_id" or "span_id") continue;
+                    if (k == "category" && categoryName is not null) continue;
                     payload[k] = v;
                 }
                 string line = JsonSerializer.Serialize(payload);
@@ -173,7 +186,7 @@ internal sealed class O11yLogRouter(
                 }
             }
 
-            if (includeSdkExporter && otelLogger is not null && (forced || level >= consoleLevel))
+            if (includeSdkExporter && otelLoggerFactory is not null)
             {
                 try
                 {
@@ -183,8 +196,9 @@ internal sealed class O11yLogRouter(
                         state.Add(new KeyValuePair<string, object?>(k, v));
                     }
                     state.Add(new KeyValuePair<string, object?>("{OriginalFormat}", body));
-                    var evId = !string.IsNullOrEmpty(eventName) ? new EventId(0, eventName) : default;
-                    otelLogger.Log(level, evId, state, exception: null, formatter: (_, _) => body);
+                    var evId = new EventId(loggerEventId, string.IsNullOrEmpty(eventName) ? null : eventName);
+                    otelLoggerFactory.CreateLogger(categoryName ?? "libo11y")
+                        .Log(level, evId, state, exception: null, formatter: (_, _) => body);
                 }
                 catch
                 {
@@ -194,7 +208,6 @@ internal sealed class O11yLogRouter(
 
             foreach (var sink in extraSinks)
             {
-                if (!forced && level < consoleLevel) continue;
                 try
                 {
                     sink(record);
@@ -223,15 +236,19 @@ internal sealed class O11yLogRouter(
     }
 }
 
-internal sealed class O11yLoggerProvider(O11yLogRouter router) : ILoggerProvider
+internal sealed class O11yLoggerProvider(O11yLogRouter router) : ILoggerProvider, ISupportExternalScope
 {
-    public ILogger CreateLogger(string categoryName) => new O11yCategoryLogger(router);
+    private IExternalScopeProvider _scopes = new LoggerExternalScopeProvider();
+
+    public void SetScopeProvider(IExternalScopeProvider scopeProvider) => _scopes = scopeProvider;
+    public ILogger CreateLogger(string categoryName) => new O11yCategoryLogger(this, router, categoryName);
     public void Dispose() { }
 
-    private sealed class O11yCategoryLogger(O11yLogRouter router) : ILogger
+    private sealed class O11yCategoryLogger(
+        O11yLoggerProvider provider, O11yLogRouter router, string categoryName) : ILogger
     {
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => logLevel != LogLevel.None;
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => provider._scopes.Push(state);
+        public bool IsEnabled(LogLevel logLevel) => router.IsEnabled(logLevel);
 
         public void Log<TState>(
             LogLevel logLevel,
@@ -241,24 +258,32 @@ internal sealed class O11yLoggerProvider(O11yLogRouter router) : ILoggerProvider
             Func<TState, Exception?, string> formatter)
         {
             if (!IsEnabled(logLevel)) return;
-            string? template = null;
             var attrs = new Dictionary<string, object?>(StringComparer.Ordinal);
-            if (state is IEnumerable<KeyValuePair<string, object?>> kvs)
-            {
-                foreach (var (k, v) in kvs)
-                {
-                    if (k == "{OriginalFormat}") template = v as string;
-                    else attrs[k] = v;
-                }
-            }
+            provider._scopes.ForEachScope(static (scope, target) => AddStructuredState(scope, target), attrs);
+            string? template = AddStructuredState(state, attrs);
             if (exception is not null)
             {
                 attrs["exception.type"] = exception.GetType().FullName ?? exception.GetType().Name;
                 attrs["exception.message"] = exception.Message;
                 attrs["error.type"] = exception.GetType().FullName ?? exception.GetType().Name;
             }
+            // The SDK serializes EventId.Name as the OTLP event name.
             router.Emit(logLevel, template ?? formatter(state, exception), attrs,
-                eventName: string.IsNullOrEmpty(eventId.Name) ? null : eventId.Name);
+                categoryName: categoryName, loggerEventId: eventId.Id);
+        }
+
+        private static string? AddStructuredState(object? state, Dictionary<string, object?> attributes)
+        {
+            string? template = null;
+            if (state is IEnumerable<KeyValuePair<string, object?>> pairs)
+            {
+                foreach (var (key, value) in pairs)
+                {
+                    if (key == "{OriginalFormat}") template = value as string;
+                    else attributes[key] = value;
+                }
+            }
+            return template;
         }
     }
 }
