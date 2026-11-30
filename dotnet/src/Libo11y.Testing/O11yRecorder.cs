@@ -30,6 +30,7 @@ public sealed class O11yRecorder : IDisposable
     private readonly List<RecordedOtlpLog> _logs = [];
     private readonly StringWriter _consoleWriter = new();
     private readonly List<O11yLogRecord> _sinkRecords = [];
+    private readonly bool _capturesConsole;
 
     public Telemetry Telemetry { get; }
     public IReadOnlyList<O11yLogRecord> SinkRecords => _sinkRecords;
@@ -83,6 +84,7 @@ public sealed class O11yRecorder : IDisposable
         opts.LogExporter ??= new CopyingLogExporter(_logs);
         opts.ConsoleWriter ??= _consoleWriter;
 
+        _capturesConsole = opts.ConsoleEnabled && ReferenceEquals(opts.ConsoleWriter, _consoleWriter);
         Telemetry = O11y.Init(opts);
     }
 
@@ -198,32 +200,49 @@ public sealed class O11yRecorder : IDisposable
         }
     }
 
-    public void AssertCorrelated()
+    /// <summary>Requires an OTLP log and any captured console leg to correlate with the same finished span.</summary>
+    public void AssertCorrelated() => CorrelatedSpanIds();
+
+    /// <summary>Requires an exemplar and correlated logs to carry the IDs of the same finished span.</summary>
+    public void AssertTriangle() => AssertTriangle(metricName: null);
+
+    /// <summary>Requires the specified metric to have an exemplar on a finished span with correlated logs.</summary>
+    /// <param name="metricName">The instrument name, or <see langword="null"/> to check all instruments.</param>
+    public void AssertTriangle(string? metricName)
+    {
+        var spanIds = CorrelatedSpanIds();
+        if (!Exemplars(metricName).Any(exemplar => spanIds.Contains((exemplar.TraceId, exemplar.SpanId))))
+        {
+            string target = metricName is null ? "no metric exemplar" : $"no exemplar on metric '{metricName}'";
+            throw new O11yAssertionException($"{target} shares the trace and span IDs of a finished span with correlated logs");
+        }
+    }
+
+    private HashSet<(string TraceId, string SpanId)> CorrelatedSpanIds()
     {
         var spanPairs = Spans()
-            .Select(s => (TraceId: s.TraceId.ToHexString(), SpanId: s.SpanId.ToHexString()))
+            .Where(span => span.TraceId != default && span.SpanId != default)
+            .Select(span => (span.TraceId.ToHexString(), span.SpanId.ToHexString()))
             .ToHashSet();
         if (spanPairs.Count == 0) throw new O11yAssertionException("no finished spans recorded");
 
-        bool matchedOtlp = Logs().Any(lr =>
-            spanPairs.Contains((lr.TraceId, lr.SpanId)));
-        if (!matchedOtlp) throw new O11yAssertionException("no OTLP log record correlated with any recorded span");
+        spanPairs.IntersectWith(Logs().Select(log => (log.TraceId, log.SpanId)));
+        if (spanPairs.Count == 0) throw new O11yAssertionException("no OTLP log record correlated with any recorded span");
+        if (!_capturesConsole) return spanPairs;
 
-        bool matchedConsole = ConsoleRecords().Any(c =>
-            c.TryGetValue("trace_id", out var tid) &&
-            c.TryGetValue("span_id", out var sid) &&
-            spanPairs.Contains((tid.GetString() ?? "", sid.GetString() ?? "")));
-        if (!matchedConsole) throw new O11yAssertionException("no console log record correlated with any recorded span");
-    }
-
-    public void AssertTriangle()
-    {
-        AssertCorrelated();
-        var traceIds = Spans().Select(s => s.TraceId.ToHexString()).ToHashSet();
-        if (!Exemplars().Any(ex => traceIds.Contains(ex.TraceId)))
+        var consolePairs = new List<(string, string)>();
+        foreach (var record in ConsoleRecords())
         {
-            throw new O11yAssertionException("no metric exemplar reconciled with any recorded trace");
+            if (record.TryGetValue("trace_id", out var traceId) && traceId.ValueKind == JsonValueKind.String &&
+                record.TryGetValue("span_id", out var spanId) && spanId.ValueKind == JsonValueKind.String)
+            {
+                consolePairs.Add((traceId.GetString()!, spanId.GetString()!));
+            }
         }
+        spanPairs.IntersectWith(consolePairs);
+        if (spanPairs.Count == 0)
+            throw new O11yAssertionException("no console log record shares the trace and span IDs of a span with a correlated OTLP log");
+        return spanPairs;
     }
 
     public ShutdownReport Shutdown(TimeSpan? timeout = null) => Telemetry.Shutdown(timeout);

@@ -6742,6 +6742,14 @@ Validate a file with the CLI.
 libo11y registry check o11y-registry.yaml
 ```
 
+### Recorder assertions
+
+`O11yRecorder.AssertCorrelated()` requires an OTLP log with the trace and
+span IDs of a finished span. When the recorder captures console output,
+it also requires a console log with those IDs. Use
+`AssertTriangle("checkout.duration")` to require an exemplar with the
+same IDs on a specific metric.
+
 ## Per-signal guarantees and caveats
 
 - Span, event and link attributes are classified before injected end processors and export.
