@@ -323,7 +323,7 @@ def _wrap_raw_methods(raw: Any, exchange: ClientExchange) -> None:
 
 
 class _ObservedRawProxy:
-    """Fallback proxy for custom slot-only response.raw objects lacking __dict__."""
+    """Observe a custom raw body that cannot be instrumented in place."""
 
     __slots__ = ("__weakref__", "_exchange", "_inner")
     _inner: Any
@@ -460,6 +460,22 @@ class _ObservedRawProxy:
         delattr(self._inner, name)
 
 
+def _observe_raw(raw: Any, exchange: ClientExchange) -> Any:
+    # A raw stream can outlive its Response, so the stream owns the finalizer.
+    if hasattr(raw, "__dict__"):
+        try:
+            weakref.finalize(raw, exchange.end_span)
+        except TypeError:
+            pass
+        else:
+            _wrap_raw_methods(raw, exchange)
+            return raw
+
+    proxy = _ObservedRawProxy(raw, exchange)
+    weakref.finalize(proxy, exchange.end_span)
+    return proxy
+
+
 def _observe_response(exchange: ClientExchange, response: requests.Response) -> None:
     exchange.record_response(
         status_code=response.status_code, protocol_version=_protocol_version(response)
@@ -469,10 +485,7 @@ def _observe_response(exchange: ClientExchange, response: requests.Response) -> 
     if raw is None or consumed:
         exchange.end_span()
         return
-    if hasattr(raw, "__dict__"):
-        _wrap_raw_methods(raw, exchange)
-    else:
-        response.raw = _ObservedRawProxy(raw, exchange)
+    response.raw = _observe_raw(raw, exchange)
     orig_resp_close = response.close
 
     def _resp_close() -> None:
@@ -483,11 +496,6 @@ def _observe_response(exchange: ClientExchange, response: requests.Response) -> 
             exchange.end_span()
 
     response.close = _resp_close  # type: ignore[method-assign]
-    # A caller can retain the raw stream after discarding the response.
-    try:
-        weakref.finalize(response.raw, exchange.end_span)
-    except TypeError:
-        weakref.finalize(response, exchange.end_span)
 
 
 def _protocol_version(response: requests.Response) -> str | None:

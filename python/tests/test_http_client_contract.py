@@ -1331,6 +1331,45 @@ def test_requests_raw_stream_keeps_span_open_after_response_is_collected() -> No
         assert len(_client_spans(rec)) == 1
 
 
+def test_requests_custom_raw_stream_keeps_span_open_after_response_is_collected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import weakref
+
+    from requests.adapters import HTTPAdapter
+
+    class RawBody:
+        __slots__ = ("__dict__",)
+
+        def read(self) -> bytes:
+            return b"ok"
+
+    def send(
+        _adapter: HTTPAdapter,
+        request: requests.PreparedRequest,
+        **_kwargs: Any,
+    ) -> requests.Response:
+        response = requests.Response()
+        response.status_code = 200
+        response.url = request.url or ""
+        response.raw = RawBody()
+        return response
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    with start_recorder() as rec, _session(rec) as session:
+        response = session.get("https://example.test/", stream=True)
+        raw = response.raw
+        response_ref = weakref.ref(response)
+        del response
+        gc.collect()
+
+        assert response_ref() is None
+        assert _client_spans(rec) == []
+        assert raw.read() == b"ok"
+        assert len(_client_spans(rec)) == 1
+
+
 def test_requests_exact_length_raw_read_ends_span_without_close() -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
