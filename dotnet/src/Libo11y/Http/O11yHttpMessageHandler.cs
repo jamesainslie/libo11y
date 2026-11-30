@@ -12,6 +12,7 @@ namespace Libo11y.AspNetCore;
 /// and records http.client.request.duration with exemplars.
 /// </summary>
 /// <remarks>
+/// When injection is allowed, the handler replaces the configured propagator's declared header fields.
 /// The default transport leaves header injection to libo11y. With a propagation filter, it returns
 /// redirects to the caller so every subsequent request can pass through the filter.
 /// For a custom inner handler, disable its own propagation and automatic redirects when using a filter.
@@ -140,7 +141,13 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
             {
                 var prop = _telemetry?.Propagator ?? Propagators.DefaultTextMapPropagator;
                 var ctx = new PropagationContext(activity?.Context ?? Activity.Current?.Context ?? default, Baggage.Current);
-                prop.Inject(ctx, request.Headers, static (headers, name, value) =>
+                var requestHeaders = request.Headers;
+                if (prop.Fields is { } fields)
+                {
+                    foreach (string field in fields)
+                        if (requestHeaders.NonValidated.Contains(field)) requestHeaders.Remove(field);
+                }
+                prop.Inject(ctx, requestHeaders, static (headers, name, value) =>
                 {
                     if (headers.NonValidated.Contains(name)) headers.Remove(name);
                     headers.TryAddWithoutValidation(name, value);
