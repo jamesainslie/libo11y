@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
-using System.Text.RegularExpressions;
 using Libo11y.Internal;
 using Libo11y.Spec;
 using Microsoft.AspNetCore.Builder;
@@ -70,13 +69,7 @@ public sealed class O11yHttpMiddleware
         if (RouteOverride.Value is { } box) box.Route = route;
     }
 
-    public static bool MatchGlob(string pattern, string path)
-    {
-        var regex = "^" + Regex.Escape(pattern)
-            .Replace(@"\*", "[^/]*")
-            .Replace(@"\?", "[^/]") + "$";
-        return Regex.IsMatch(path, regex, RegexOptions.CultureInvariant);
-    }
+    public static bool MatchGlob(string pattern, string path) => HttpPathGlob.IsMatch(pattern, path);
 
     public async Task InvokeAsync(HttpContext context)
     {

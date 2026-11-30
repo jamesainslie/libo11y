@@ -6584,13 +6584,18 @@ is `tracecontext,baggage`. Unknown names fail initialization. Set
 An unknown `OTEL_TRACES_SAMPLER` falls back to `parentbased_always_on`.
 An unknown `OTEL_METRICS_EXEMPLAR_FILTER` falls back to `trace_based`.
 
-### HTTP methods
+### HTTP instrumentation
 
 The ASP.NET Core middleware and HTTP client handler record `_OTHER` for
 unrecognized methods. They keep the original spelling on spans when it differs
 from the recorded method. Metrics use only the bounded method label.
 Set `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` in the selected environment to
 replace the defaults with a comma-separated list of case-sensitive methods.
+
+`O11yHttpMiddlewareOptions.IgnorePaths` matches whole paths with Go
+`path.Match` syntax. For example, `/debug/*` matches `/debug/config` and
+`/health/[12]` matches either numbered health route. A malformed pattern
+matches no request.
 
 ### Logging
 
