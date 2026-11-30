@@ -240,6 +240,11 @@ same IDs on a specific metric.
 metadata at export time. Use `Spans()` to inspect the original
 `Activity` objects.
 
+`MetricSnapshots()` returns points from one completed metric collection,
+including values, timestamps, attributes, histogram buckets, and exemplars.
+Later collections do not change these copies. Use `Metrics()` to inspect
+the original SDK metrics.
+
 `Logs()` and `SinkRecords` return detached copies of the captured log
 records, including nested attributes and byte arrays. `ConsoleRecords()`
 reads complete lines even while another thread emits logs.

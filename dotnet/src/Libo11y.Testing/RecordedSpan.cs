@@ -1,8 +1,6 @@
-using System.Collections;
 using System.Collections.Frozen;
 using System.Collections.Immutable;
 using System.Diagnostics;
-using System.Globalization;
 
 namespace Libo11y.Testing;
 
@@ -31,58 +29,12 @@ public sealed record RecordedSpan(
     internal static RecordedSpan Capture(Activity activity) =>
         new(activity.DisplayName, activity.Context, activity.ParentSpanId, activity.HasRemoteParent,
             activity.Kind, activity.StartTimeUtc, activity.Duration, activity.Status, activity.StatusDescription,
-            activity.Source.Name, activity.Source.Version, CaptureAttributes(activity.Source.Tags),
-            CaptureAttributes(activity.TagObjects),
+            activity.Source.Name, activity.Source.Version, RecordedAttributes.Capture(activity.Source.Tags),
+            RecordedAttributes.Capture(activity.TagObjects),
             activity.Events.Select(item => new RecordedSpanEvent(
-                item.Name, item.Timestamp, CaptureAttributes(item.Tags))).ToImmutableArray(),
+                item.Name, item.Timestamp, RecordedAttributes.Capture(item.Tags))).ToImmutableArray(),
             activity.Links.Select(link => new RecordedSpanLink(
-                link.Context, CaptureAttributes(link.Tags))).ToImmutableArray());
-
-    // Bound traversal of nested attribute values, including cyclic maps and arrays.
-    private const int MaxCompositeDepth = 3;
-
-    private static FrozenDictionary<string, object?> CaptureAttributes(
-        IEnumerable<KeyValuePair<string, object?>>? attributes, int depth = 0)
-    {
-        if (attributes is null) return FrozenDictionary<string, object?>.Empty;
-        var copy = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var (key, value) in attributes) copy[key] = CaptureValue(value, depth);
-        return copy.ToFrozenDictionary(StringComparer.Ordinal);
-    }
-
-    private static object? CaptureValue(object? value, int depth)
-    {
-        try
-        {
-            return value switch
-            {
-                null or string or bool or char or sbyte or byte or short or ushort or int or uint or long or ulong
-                    or float or double or decimal or DateTime or DateTimeOffset or TimeSpan or Guid => value,
-                byte[] bytes => bytes.ToImmutableArray(),
-                _ when depth >= MaxCompositeDepth => Format(value),
-                Array items => items.Cast<object?>().Select(item => CaptureValue(item, depth + 1)).ToImmutableArray(),
-                IEnumerable<KeyValuePair<string, object?>> map => CaptureAttributes(map, depth + 1),
-                IEnumerable<KeyValuePair<string, string?>> map => CaptureAttributes(
-                    map.Select(item => new KeyValuePair<string, object?>(item.Key, item.Value)), depth + 1),
-                IDictionary map => CaptureAttributes(DictionaryEntries(map), depth + 1),
-                _ => Format(value),
-            };
-        }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            return null;
-        }
-    }
-
-    private static IEnumerable<KeyValuePair<string, object?>> DictionaryEntries(IDictionary map)
-    {
-        foreach (DictionaryEntry item in map)
-        {
-            if (Format(item.Key) is { } key) yield return new(key, item.Value);
-        }
-    }
-
-    private static string? Format(object? value) => Convert.ToString(value, CultureInfo.InvariantCulture);
+                link.Context, RecordedAttributes.Capture(link.Tags))).ToImmutableArray());
 }
 
 /// <summary>A span event and its captured attributes.</summary>
