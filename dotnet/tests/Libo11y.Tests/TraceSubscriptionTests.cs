@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Libo11y.Testing;
 using OpenTelemetry;
 using OpenTelemetry.Trace;
@@ -8,6 +9,9 @@ namespace Libo11y.Tests;
 
 public sealed class TraceSubscriptionTests
 {
+    private const string FirstHashKey = "0123456789abcdef0123456789abcdef";
+    private const string FirstToken = "hmac-sha256:65d8edea02af33b9bdd3957336ff2c26";
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -68,18 +72,152 @@ public sealed class TraceSubscriptionTests
         Assert.Equal(context, Assert.Single(second.SpanSnapshots()).Context);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedSource_ClassifiesEachHandlesSpanFromTheOriginalAttributes(bool reverseOrder)
+    {
+        const string sourceName = "shared-subscription-policy";
+        const string rawValue = "example-device";
+        const string secondKey = "abcdef0123456789abcdef0123456789";
+        const string secondToken = "hmac-sha256:f43c43c7b529c2d2c3f7b011c2c8ffa6";
+        using var first = CreateRecorder(reverseOrder ? secondKey : FirstHashKey);
+        using var second = CreateRecorder(reverseOrder ? FirstHashKey : secondKey);
+        using var source = new ActivitySource(sourceName, "1.2.3");
+        var linked = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+        var tags = new ActivityTagsCollection
+        {
+            ["device.id"] = rawValue,
+            ["app.operation"] = "checkout",
+        };
+        using var activity = source.StartActivity("request", ActivityKind.Internal, parentContext: default,
+            tags: tags, links: [new ActivityLink(linked, tags)]);
+        Assert.NotNull(activity);
+        activity.AddEvent(new ActivityEvent("received", tags: tags));
+        activity.Stop();
+
+        Verify(Assert.Single(first.Spans()), reverseOrder ? secondToken : FirstToken);
+        Verify(Assert.Single(second.Spans()), reverseOrder ? FirstToken : secondToken);
+        Assert.Equal(rawValue, activity.GetTagItem("device.id"));
+
+        O11yRecorder CreateRecorder(string key) => new(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.PiiMode = PiiMode.Hash;
+            options.PiiHashKey = Encoding.UTF8.GetBytes(key);
+        });
+
+        void Verify(Activity exported, string token)
+        {
+            Assert.Equal(activity.Context, exported.Context);
+            Assert.Same(source, exported.Source);
+            Assert.Equal(activity.Duration, exported.Duration);
+            Assert.Equal(token, exported.GetTagItem("device.id"));
+            Assert.Equal("checkout", exported.GetTagItem("app.operation"));
+            Assert.Equal(token, Assert.Single(Assert.Single(exported.Events).Tags, pair => pair.Key == "device.id").Value);
+            Assert.Equal(token, Assert.Single(Assert.Single(exported.Links).Tags!, pair => pair.Key == "device.id").Value);
+        }
+    }
+
+    [Fact]
+    public void SharedSource_BatchedOtlpReceivesTheHashWhileTheOtherHandleDropsIt()
+    {
+        const string sourceName = "shared-subscription-wire";
+        using var receiver = new OtlpHttpReceiver();
+        using var wire = O11y.Init(new O11yOptions
+        {
+            ServiceName = sourceName,
+            Environment = "test",
+            ConsoleEnabled = false,
+            RuntimeMetrics = false,
+            PiiMode = PiiMode.Hash,
+            PiiHashKey = Encoding.UTF8.GetBytes(FirstHashKey),
+            Env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
+                ["OTEL_METRICS_EXPORTER"] = "none",
+                ["OTEL_LOGS_EXPORTER"] = "none",
+            },
+        });
+        using var dropping = new O11yRecorder(options => options.ActivitySources = [sourceName]);
+        using var source = new ActivitySource(sourceName);
+        using var span = source.StartActivity("request");
+        Assert.NotNull(span);
+        span.SetTag("device.id", "example-device");
+        span.Stop();
+
+        Assert.Null(Assert.Single(dropping.Spans()).GetTagItem("device.id"));
+        Assert.True(wire.Shutdown(TimeSpan.FromSeconds(5)).IsOk);
+        var resource = Assert.Single(receiver.DecodeTraces().SelectMany(request => request.ResourceSpans));
+        var exported = Assert.Single(Assert.Single(resource.ScopeSpans).Spans);
+        Assert.Equal(span.TraceId.ToHexString(), Convert.ToHexStringLower(exported.TraceId.Span));
+        Assert.Equal(span.SpanId.ToHexString(), Convert.ToHexStringLower(exported.SpanId.Span));
+        Assert.Equal(FirstToken, Assert.Single(exported.Attributes, attribute => attribute.Key == "device.id").Value.StringValue);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedSource_RecordOnlyHandleProcessesTheSpanWithoutExportingIt(bool recordOnlyFirst)
+    {
+        const string sourceName = "shared-subscription-record-only";
+        var processor = new TrackingSpanProcessor();
+        using var first = CreateRecorder(recordOnlyFirst);
+        using var second = CreateRecorder(!recordOnlyFirst);
+        var recordOnly = recordOnlyFirst ? first : second;
+        var sampled = recordOnlyFirst ? second : first;
+        using var source = new ActivitySource(sourceName);
+        using var span = source.StartActivity("request");
+        Assert.NotNull(span);
+        string? originalId = span.Id;
+        span.SetCustomProperty("test.context", originalId);
+        span.AddBaggage("tenant", "example");
+        span.Stop();
+
+        Assert.Empty(recordOnly.Spans());
+        Assert.Equal(1, processor.StartCount);
+        Assert.Equal(1, processor.EndCount);
+        Assert.NotNull(processor.EndedSpan);
+        Assert.False(processor.EndedSpan.Recorded);
+        Assert.Equal(span.TraceId, processor.EndedSpan.TraceId);
+        Assert.Equal(span.SpanId, processor.EndedSpan.SpanId);
+        Assert.Equal(originalId, processor.EndedSpan.GetCustomProperty("test.context"));
+        Assert.Equal("example", processor.EndedSpan.GetBaggageItem("tenant"));
+        Assert.Equal($"00-{span.TraceId}-{span.SpanId}-{(byte)processor.EndedSpan.ActivityTraceFlags:x2}", processor.EndedSpan.Id);
+        Assert.Equal(originalId, Assert.Single(sampled.Spans()).Id);
+        Assert.True(span.Recorded);
+
+        O11yRecorder CreateRecorder(bool recordOnly) => new(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = recordOnly ? new RecordOnlySampler() : new AlwaysOnSampler();
+            if (recordOnly) options.SpanProcessors.Add(processor);
+        });
+    }
+
     private sealed class DropRequestSampler : Sampler
     {
         public override SamplingResult ShouldSample(in SamplingParameters samplingParameters) =>
             new(samplingParameters.Name == "request" ? SamplingDecision.Drop : SamplingDecision.RecordAndSample);
     }
 
+    private sealed class RecordOnlySampler : Sampler
+    {
+        public override SamplingResult ShouldSample(in SamplingParameters samplingParameters) => new(SamplingDecision.RecordOnly);
+    }
+
     private sealed class TrackingSpanProcessor : BaseProcessor<Activity>
     {
         public int StartCount { get; private set; }
         public int EndCount { get; private set; }
+        public Activity? EndedSpan { get; private set; }
 
         public override void OnStart(Activity data) => StartCount++;
-        public override void OnEnd(Activity data) => EndCount++;
+        public override void OnEnd(Activity data)
+        {
+            EndCount++;
+            EndedSpan = data;
+        }
     }
 }

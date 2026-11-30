@@ -166,6 +166,7 @@ public sealed class O11yOptions
     /// <summary>Supplies an exporter for classified spans in place of the configured span exporter.</summary>
     public BaseExporter<Activity>? SpanExporter { get; set; }
     /// <summary>Adds span processors. Their end callbacks receive classified spans.</summary>
+    /// <remarks>On shared sources, end callbacks can receive a copy with the original trace and span IDs.</remarks>
     public List<BaseProcessor<Activity>> SpanProcessors { get; set; } = [];
     /// <summary>Supplies a metric reader in place of the configured metric export pipeline.</summary>
     public MetricReader? MetricReader { get; set; }
