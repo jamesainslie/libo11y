@@ -6517,7 +6517,7 @@ are not a tier and have no generated key constants.
 
 ```sh
 dotnet add package Libo11y
-dotnet add package Libo11y.AspNetCore  # ASP.NET Core and HttpClient
+dotnet add package Libo11y.AspNetCore  # ASP.NET Core server middleware
 dotnet add package Libo11y.Db          # database client instrumentation
 dotnet add package Libo11y.Testing     # test projects only
 dotnet tool install --global Libo11y.Cli  # the libo11y command
@@ -6543,8 +6543,8 @@ Opinionated, elegant observability for .NET built purely on OpenTelemetry (`Open
 | Project | Purpose |
 |---|---|
 | `Libo11y.Spec` | Generated spec constants, enums, tables, `GoQuote`, and strict `yaml.v3`-compatible `AppRegistryValidator` |
-| `Libo11y` | Core SDK (`O11y.Setup` / `O11y.Init` -> `Telemetry`), sensitivity policy, capture-time `Redact` (`Secret<T>`, `Masked<T>`, `[O11yRedact]`), `ILogger` bridge, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `ShutdownOnSignalsAsync` |
-| `Libo11y.AspNetCore` | `O11yHttpMiddleware` (`app.UseO11y(...)`) and `O11yHttpMessageHandler` (`HttpClient` `DelegatingHandler`) |
+| `Libo11y` | Core SDK (`O11y.Setup` / `O11y.Init` -> `Telemetry`), sensitivity policy, capture-time `Redact` (`Secret<T>`, `Masked<T>`, `[O11yRedact]`), `ILogger` bridge, `ForceEmit`, `O11yRecord`, `Detached`, `Proc`, `ShutdownOnSignalsAsync`, and HTTP client instrumentation |
+| `Libo11y.AspNetCore` | `O11yHttpMiddleware` (`app.UseO11y(...)`) for ASP.NET Core servers |
 | `Libo11y.Db` | `O11yDbClient` and `SqlSanitizer` (parent-gated spans, literal sanitization, `db.client.operation.duration` with exemplars) |
 | `Libo11y.Testing` | Hermetic `O11yRecorder` (`AssertConforms`, `AssertCorrelated`, `AssertTriangle`) and in-process `OtlpHttpReceiver` |
 | `Libo11y.Cli` | `libo11y registry check FILE...` CLI tool |
@@ -6624,11 +6624,15 @@ spans mask signing parameters and common credential keys such as
 `access_token` and `api_key`. Matching is case-insensitive and also checks
 percent-encoded key names.
 
-With `Libo11y.AspNetCore`, call `AddO11y()` on an `IHttpClientBuilder` to
-instrument a named or typed HTTP client. Register the telemetry handle as
-a singleton before creating clients.
+The `Libo11y` package includes `O11yHttpMessageHandler` and `AddO11y()` for
+`IHttpClientBuilder`. These types use the `Libo11y.AspNetCore` namespace for
+compatibility. For named or typed clients, register the telemetry handle as a
+singleton before creating clients.
 
 ```csharp
+using Libo11y.AspNetCore;
+using Microsoft.Extensions.DependencyInjection;
+
 services.AddSingleton(telemetry);
 services.AddHttpClient("inventory").AddO11y(peerService: "inventory");
 ```
