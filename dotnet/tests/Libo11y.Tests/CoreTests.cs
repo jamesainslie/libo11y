@@ -704,6 +704,40 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public void PiiHashKey_ClearingTheCallerBufferPreservesTokens()
+    {
+        const string attribute = "device.id";
+        const string value = "example-device";
+        const string expected = "hmac-sha256:65d8edea02af33b9bdd3957336ff2c26";
+        const string sourceName = "pii-key-ownership";
+        byte[] key = Encoding.UTF8.GetBytes("0123456789abcdef0123456789abcdef");
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.PiiMode = PiiMode.Hash;
+            options.PiiHashKey = key;
+            options.ResourceAttributes[attribute] = value;
+            options.ActivitySources = [sourceName];
+        });
+        var attributes = new Dictionary<string, object?> { [attribute] = value };
+        recorder.Telemetry.Log(LogLevel.Information, "before clearing key", attributes);
+        Assert.Equal(expected, recorder.Telemetry.ResourceAttributes[attribute]);
+        Assert.Equal(expected, Assert.Single(recorder.SinkRecords).Attributes[attribute]);
+
+        Array.Clear(key);
+
+        using var source = new ActivitySource(sourceName);
+        using (var span = source.StartActivity("after clearing key"))
+        {
+            Assert.NotNull(span);
+            span.SetTag(attribute, value);
+            recorder.Telemetry.Log(LogLevel.Information, "after clearing key", attributes);
+        }
+
+        Assert.Equal(expected, recorder.SinkRecords[1].Attributes[attribute]);
+        Assert.Equal(expected, Assert.Single(recorder.SpanSnapshots()).Attributes[attribute]);
+    }
+
+    [Fact]
     public void SensitivityPolicy_ClassifiesResourceSpansLogsAndMetrics()
     {
         Assert.Throws<PiiHashKeyException>(() =>
