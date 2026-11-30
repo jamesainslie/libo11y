@@ -73,6 +73,10 @@ All of those attributes pass through the same sensitivity policy.
 `ILogger.IsEnabled` reports the `ConsoleLevel` threshold for the configured
 sinks and honors `O11y.ForceEmit()`. Use `Telemetry.Event` for named events.
 
+When a formatter or attribute callback throws, the logger drops that record.
+A sink failure leaves the remaining sinks available. During setup, a failed
+startup canary still fails initialization.
+
 ### Detached jobs
 
 Capture the carrier while the enqueue activity is active, then store the text

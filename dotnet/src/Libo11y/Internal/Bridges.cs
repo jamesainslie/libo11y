@@ -77,8 +77,13 @@ internal sealed class O11yLogRouter(
     IReadOnlyList<Action<O11yLogRecord>> extraSinks)
 {
     private static readonly AsyncLocal<bool> ForceEmitFlag = new();
-    private static readonly AsyncLocal<bool> ReentryFlag = new();
+    private readonly AsyncLocal<Emission?> _emission = new();
     private readonly object _consoleLock = new();
+
+    private sealed class Emission
+    {
+        public volatile bool Active = true;
+    }
 
     public static IDisposable EnterForceEmit()
     {
@@ -92,7 +97,8 @@ internal sealed class O11yLogRouter(
     public bool IsEnabled(LogLevel level) => ShouldEmit(level, IsForceEmit, includeSdkExporter: true);
 
     private bool ShouldEmit(LogLevel level, bool forced, bool includeSdkExporter) =>
-        level is >= LogLevel.Trace and < LogLevel.None
+        _emission.Value is not { Active: true }
+        && level is >= LogLevel.Trace and < LogLevel.None
         && (forced || level >= consoleLevel)
         && ((consoleEnabled && consoleWriter is not null)
             || (includeSdkExporter && otelLoggerFactory is not null)
@@ -116,16 +122,46 @@ internal sealed class O11yLogRouter(
         string? eventName = null,
         bool? forceOverride = null,
         bool throwOnSinkError = false,
+        bool includeSdkExporter = true) =>
+        EmitCore(level, (body, attributes), static input => input,
+            eventName, forceOverride, throwOnSinkError, includeSdkExporter);
+
+    public void EmitLogger<TState>(
+        LogLevel level, string categoryName, int eventId, TState state, Exception? exception,
+        Func<TState, Exception?, string> formatter, IExternalScopeProvider scopes) =>
+        EmitCore(level, (state, exception, formatter, scopes), static input =>
+        {
+            var attrs = new Dictionary<string, object?>(StringComparer.Ordinal);
+            input.scopes.ForEachScope(static (scope, target) => AddStructuredState(scope, target), attrs);
+            string? template = AddStructuredState(input.state, attrs);
+            if (input.exception is { } error)
+            {
+                string type = error.GetType().FullName ?? error.GetType().Name;
+                attrs["exception.type"] = type;
+                attrs["exception.message"] = error.Message;
+                attrs["error.type"] = type;
+            }
+            return (template ?? input.formatter(input.state, input.exception), attrs);
+        }, categoryName: categoryName, loggerEventId: eventId);
+
+    private void EmitCore<TInput>(
+        LogLevel level,
+        TInput input,
+        Func<TInput, (string Body, IEnumerable<KeyValuePair<string, object?>>? Attributes)> prepare,
+        string? eventName = null,
+        bool? forceOverride = null,
+        bool throwOnSinkError = false,
         bool includeSdkExporter = true,
         string? categoryName = null,
         int loggerEventId = 0)
     {
-        if (ReentryFlag.Value) return;
         if (!ShouldEmit(level, forceOverride ?? IsForceEmit, includeSdkExporter)) return;
 
-        ReentryFlag.Value = true;
+        var emission = new Emission();
+        _emission.Value = emission;
         try
         {
+            var (body, attributes) = prepare(input);
             var now = DateTimeOffset.UtcNow;
             var (sevNum, sevText) = MapSeverity(level);
 
@@ -171,9 +207,9 @@ internal sealed class O11yLogRouter(
                     if (k == "category" && categoryName is not null) continue;
                     payload[k] = v;
                 }
-                string line = JsonSerializer.Serialize(payload);
                 try
                 {
+                    string line = JsonSerializer.Serialize(payload);
                     lock (_consoleLock)
                     {
                         consoleWriter.WriteLine(line);
@@ -218,10 +254,30 @@ internal sealed class O11yLogRouter(
                 }
             }
         }
+        catch when (!throwOnSinkError)
+        {
+            // Drop records whose input could not be safely prepared.
+        }
         finally
         {
-            ReentryFlag.Value = false;
+            // Deferred work may inherit the marker through its execution context.
+            emission.Active = false;
+            _emission.Value = null;
         }
+    }
+
+    private static string? AddStructuredState(object? state, Dictionary<string, object?> attributes)
+    {
+        string? template = null;
+        if (state is IEnumerable<KeyValuePair<string, object?>> pairs)
+        {
+            foreach (var (key, value) in pairs)
+            {
+                if (key == "{OriginalFormat}") template = value as string;
+                else attributes[key] = value;
+            }
+        }
+        return template;
     }
 
     private sealed class Scope(Action onDispose) : IDisposable
@@ -255,35 +311,8 @@ internal sealed class O11yLoggerProvider(O11yLogRouter router) : ILoggerProvider
             EventId eventId,
             TState state,
             Exception? exception,
-            Func<TState, Exception?, string> formatter)
-        {
-            if (!IsEnabled(logLevel)) return;
-            var attrs = new Dictionary<string, object?>(StringComparer.Ordinal);
-            provider._scopes.ForEachScope(static (scope, target) => AddStructuredState(scope, target), attrs);
-            string? template = AddStructuredState(state, attrs);
-            if (exception is not null)
-            {
-                attrs["exception.type"] = exception.GetType().FullName ?? exception.GetType().Name;
-                attrs["exception.message"] = exception.Message;
-                attrs["error.type"] = exception.GetType().FullName ?? exception.GetType().Name;
-            }
+            Func<TState, Exception?, string> formatter) =>
             // The SDK serializes EventId.Name as the OTLP event name.
-            router.Emit(logLevel, template ?? formatter(state, exception), attrs,
-                categoryName: categoryName, loggerEventId: eventId.Id);
-        }
-
-        private static string? AddStructuredState(object? state, Dictionary<string, object?> attributes)
-        {
-            string? template = null;
-            if (state is IEnumerable<KeyValuePair<string, object?>> pairs)
-            {
-                foreach (var (key, value) in pairs)
-                {
-                    if (key == "{OriginalFormat}") template = value as string;
-                    else attributes[key] = value;
-                }
-            }
-            return template;
-        }
+            router.EmitLogger(logLevel, categoryName, eventId.Id, state, exception, formatter, provider._scopes);
     }
 }

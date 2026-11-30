@@ -1,3 +1,4 @@
+using System.Collections;
 using Libo11y.Spec;
 using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
@@ -144,6 +145,105 @@ public sealed class LoggingTests
         Assert.Equal(name, sink.EventName);
         Assert.Equal(name, sink.Attributes[SpecConstants.EventNameKey]);
         Assert.Equal(name, Assert.Single(recorder.ConsoleRecords())[SpecConstants.EventNameKey].GetString());
+    }
+
+    [Fact]
+    public void Log_ConsoleSerializationFailureLeavesOtherSinksRunning()
+    {
+        using var recorder = new O11yRecorder();
+
+        recorder.Telemetry.Logger.LogInformation("Calculation {app.result}", double.NaN);
+        recorder.Telemetry.Logger.LogInformation("Next record");
+
+        Assert.Equal("Next record", Assert.Single(recorder.ConsoleRecords())["msg"].GetString());
+        Assert.Equal(new[] { "Calculation {app.result}", "Next record" }, recorder.Logs().Select(record => record.Body));
+        Assert.Equal(new[] { "Calculation {app.result}", "Next record" }, recorder.SinkRecords.Select(record => record.Body));
+        Assert.True(double.IsNaN(Assert.IsType<double>(recorder.Logs()[0].Attributes["app.result"])));
+    }
+
+    [Theory]
+    [InlineData("formatter")]
+    [InlineData("scope")]
+    [InlineData("replacer")]
+    public void Log_DropsUnpreparedRecordsAndContinuesLogging(string failingInput)
+    {
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.AttrReplacer = (_, key, value) => key == "app.replacer"
+                ? throw new InvalidOperationException("replacer failed")
+                : (key, value);
+        });
+        var logger = recorder.Telemetry.Logger;
+        switch (failingInput)
+        {
+            case "formatter":
+                logger.Log(LogLevel.Information, default, 0, null, static (_, _) =>
+                    throw new InvalidOperationException("formatter failed"));
+                break;
+            case "scope":
+                using (logger.BeginScope(new ThrowingScope())) logger.LogInformation("Unreadable scope");
+                break;
+            case "replacer":
+                recorder.Telemetry.Log(LogLevel.Information, "Replacer failed",
+                    new Dictionary<string, object?> { ["app.replacer"] = 42 });
+                break;
+        }
+        logger.LogInformation("Next record");
+
+        Assert.Equal("Next record", Assert.Single(recorder.ConsoleRecords())["msg"].GetString());
+        Assert.Equal("Next record", Assert.Single(recorder.SinkRecords).Body);
+        Assert.Equal("Next record", Assert.Single(recorder.Logs()).Body);
+    }
+
+    [Fact]
+    public void Log_ReentryGuardAllowsAnotherHandleAndStopsCycles()
+    {
+        ILogger? firstLogger = null;
+        using var second = new O11yRecorder(options =>
+            options.ExtraLogSinks.Add(_ => firstLogger?.LogInformation("Recursive record")));
+        using var first = new O11yRecorder(options => options.ExtraLogSinks.Add(record =>
+        {
+            if (record.Body == "First record") second.Telemetry.Logger.LogInformation("Second handle");
+        }));
+        firstLogger = first.Telemetry.Logger;
+
+        firstLogger.LogInformation("First record");
+
+        Assert.Equal("First record", Assert.Single(first.SinkRecords).Body);
+        Assert.Equal("Second handle", Assert.Single(second.SinkRecords).Body);
+    }
+
+    [Fact]
+    public async Task Log_DeferredLoggingCanResumeAfterTheOriginalEmission()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ILogger? logger = null;
+        Task? deferred = null;
+        using var recorder = new O11yRecorder(options => options.ExtraLogSinks.Add(record =>
+        {
+            if (record.Body != "First record") return;
+            deferred = Task.Run(async () =>
+            {
+                await release.Task;
+                logger!.LogInformation("Deferred record");
+            });
+        }));
+        logger = recorder.Telemetry.Logger;
+
+        logger.LogInformation("First record");
+        release.SetResult();
+        Assert.NotNull(deferred);
+        await deferred.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(new[] { "First record", "Deferred record" }, recorder.SinkRecords.Select(record => record.Body));
+    }
+
+    private sealed class ThrowingScope : IEnumerable<KeyValuePair<string, object?>>
+    {
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator() =>
+            throw new InvalidOperationException("scope reader failed");
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     private sealed class LogMetadataProcessor : BaseProcessor<LogRecord>
