@@ -920,4 +920,51 @@ public sealed class OtlpConfigurationTests
         source.StartActivity("exported")?.Dispose();
         Assert.True(telemetry.ForceFlush());
     }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("?", null)]
+    [InlineData("?q=red%26blue&tag=first&tag=second&flag", "q=red%26blue&tag=first&tag=second&flag")]
+    [InlineData("?q=red%26blue&%73ig=signed&sig=another&API_KEY=credential&flag",
+        "q=red%26blue&%73ig=REDACTED&sig=REDACTED&API_KEY=REDACTED&flag")]
+    public async Task AspNetCoreQuery_ExportsOnlySanitizedSpanAttribute(string? query, string? expected)
+    {
+        using var receiver = new OtlpHttpReceiver();
+        var options = OtlpOptions("http-query", TraceEnvironment(receiver.Endpoint));
+        var records = new List<O11yLogRecord>();
+        options.ExtraLogSinks.Add(records.Add);
+        using var telemetry = O11y.Init(options);
+        var request = new DefaultHttpContext();
+        request.Request.Method = "GET";
+        request.Request.Path = "/search";
+        request.Request.QueryString = new QueryString(query);
+        var original = request.Request.QueryString;
+        var middleware = new O11yHttpMiddleware(context =>
+        {
+            Assert.Equal(original, context.Request.QueryString);
+            return Task.CompletedTask;
+        }, new O11yHttpMiddlewareOptions { Telemetry = telemetry, CanonicalLine = true });
+
+        await middleware.InvokeAsync(request);
+        Assert.True(telemetry.ForceFlush());
+
+        var payload = Assert.Single(receiver.TraceRequests).Body;
+        var span = Assert.Single(ReadMessages(payload, 1)
+            .SelectMany(resource => ReadMessages(resource, 2))
+            .SelectMany(scope => ReadMessages(scope, 2)));
+        var queryAttrs = ReadMessages(span, 9).Where(attribute =>
+            Encoding.UTF8.GetString(ReadMessages(attribute, 1).Single()) == "url.query");
+        if (expected is null)
+        {
+            Assert.Empty(queryAttrs);
+        }
+        else
+        {
+            var value = Assert.Single(ReadMessages(Assert.Single(queryAttrs), 2));
+            Assert.Equal(expected, Encoding.UTF8.GetString(Assert.Single(ReadMessages(value, 1))));
+        }
+
+        var summary = Assert.Single(records, record => record.EventName == SpecEvents.RequestSummary);
+        Assert.DoesNotContain("url.query", summary.Attributes.Keys);
+    }
 }

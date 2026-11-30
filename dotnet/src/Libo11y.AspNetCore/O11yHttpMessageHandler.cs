@@ -128,23 +128,8 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
     public static string StripCredentials(Uri uri)
     {
         var sanitized = new UriBuilder(uri) { UserName = "", Password = "" };
-        if (uri.Query.Length > 1)
-        {
-            string[] parameters = uri.Query[1..].Split('&');
-            for (int i = 0; i < parameters.Length; i++)
-            {
-                int separator = parameters[i].IndexOf('=');
-                if (separator < 0) continue;
-
-                string key = parameters[i][..separator];
-                if (Uri.UnescapeDataString(key) is "X-Amz-Signature" or "X-Amz-Credential" or
-                    "X-Amz-Security-Token" or "AWSAccessKeyId" or "Signature" or "sig" or "X-Goog-Signature")
-                {
-                    parameters[i] = key + "=REDACTED";
-                }
-            }
-            sanitized.Query = string.Join('&', parameters);
-        }
+        string query = uri.Query;
+        if (query.Length > 1) sanitized.Query = HttpQuery.Redact(query[1..]);
         return sanitized.Uri.AbsoluteUri;
     }
 }
