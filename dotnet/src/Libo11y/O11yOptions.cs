@@ -162,7 +162,7 @@ public sealed class O11yOptions
     public bool ConsoleEnabled { get; set; } = true;
     /// <summary>Sets the minimum level for the structured logger and its sinks.</summary>
     public LogLevel ConsoleLevel { get; set; } = LogLevel.Information;
-    /// <summary>Adds synchronous callbacks that receive classified structured log records.</summary>
+    /// <summary>Adds synchronous callbacks that each receive an independent copy of the classified structured log record.</summary>
     public List<Action<O11yLogRecord>> ExtraLogSinks { get; set; } = [];
     /// <summary>Supplies an exporter for classified spans in place of the configured span exporter.</summary>
     public BaseExporter<Activity>? SpanExporter { get; set; }

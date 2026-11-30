@@ -187,11 +187,6 @@ internal sealed class O11yLogRouter(
             classified.Remove("span_id");
             classified.Remove("{OriginalFormat}");
             if (!string.IsNullOrEmpty(eventName)) classified[SpecConstants.EventNameKey] = eventName;
-            var record = new O11yLogRecord(now, now, sevNum, sevText, body, eventName, traceId, spanId, classified)
-            {
-                CategoryName = categoryName,
-            };
-
             if (consoleEnabled && consoleWriter is not null)
             {
                 var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
@@ -229,9 +224,10 @@ internal sealed class O11yLogRouter(
                 try
                 {
                     var state = new ClassifiedLogAttributes(classified.Count + 1);
+                    bool isolateSdkValues = extraSinks.Count > 0;
                     foreach (var (k, v) in classified)
                     {
-                        state.Add(new KeyValuePair<string, object?>(k, v));
+                        state.Add(new(k, isolateSdkValues ? SensitivityPolicy.CopyLogValue(v) : v));
                     }
                     state.Add(new KeyValuePair<string, object?>("{OriginalFormat}", body));
                     var evId = new EventId(loggerEventId, string.IsNullOrEmpty(eventName) ? null : eventName);
@@ -248,6 +244,11 @@ internal sealed class O11yLogRouter(
             {
                 try
                 {
+                    var record = new O11yLogRecord(now, now, sevNum, sevText, body, eventName, traceId, spanId,
+                        SensitivityPolicy.CopyLogAttributes(classified))
+                    {
+                        CategoryName = categoryName,
+                    };
                     sink(record);
                 }
                 catch

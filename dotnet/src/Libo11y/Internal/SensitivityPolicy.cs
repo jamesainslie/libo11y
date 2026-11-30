@@ -56,6 +56,10 @@ internal sealed class SensitivityPolicy
 {
     private sealed class JsonLogArray : List<object?>
     {
+        public JsonLogArray() { }
+
+        public JsonLogArray(IEnumerable<object?> values) : base(values) { }
+
         // The OTLP SDK falls back to ToString for values it cannot encode as arrays.
         public override string ToString() => JsonSerializer.Serialize(this);
     }
@@ -251,6 +255,27 @@ internal sealed class SensitivityPolicy
         return WalkMap(attrs, [], 0, ref budget, active, replacer);
     }
 
+    internal static Dictionary<string, object?> CopyLogAttributes(IEnumerable<KeyValuePair<string, object?>>? attributes)
+    {
+        var copy = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (attributes is not null)
+        {
+            foreach (var (key, value) in attributes) copy[key] = CopyLogValue(value);
+        }
+        return copy;
+    }
+
+    // Copy the containers produced by classification and preserve their wire representations.
+    internal static object? CopyLogValue(object? value) => value switch
+    {
+        byte[] bytes => bytes.ToArray(),
+        Dictionary<string, object?> map => CopyLogAttributes(map),
+        JsonLogArray array => new JsonLogArray(array.Select(CopyLogValue)),
+        List<object?> list => list.Select(CopyLogValue).ToList(),
+        object?[] array => Array.ConvertAll(array, CopyLogValue),
+        _ => value,
+    };
+
     private Dictionary<string, object?> WalkMap(
         IEnumerable<KeyValuePair<string, object?>> mapping,
         List<string> groups,
@@ -314,7 +339,7 @@ internal sealed class SensitivityPolicy
         {
             return value;
         }
-        if (value is byte[] bytes) return bytes;
+        if (value is byte[] bytes) return bytes.ToArray();
         if (value is not IEnumerable sequence)
         {
             return value switch
