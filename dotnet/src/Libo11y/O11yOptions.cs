@@ -181,6 +181,7 @@ public sealed class O11yOptions
     /// <summary>Supplies an exporter for classified logs in place of the configured log exporter.</summary>
     public BaseExporter<LogRecord>? LogExporter { get; set; }
     /// <summary>Adds log processors that receive classified attributes.</summary>
+    /// <remarks>Runtime callback failures emit a warning and processing continues. A failure during the startup canary rejects setup.</remarks>
     public List<BaseProcessor<LogRecord>> LogProcessors { get; set; } = [];
     /// <summary>Additional shared activity source names or wildcard patterns to collect.</summary>
     /// <remarks>

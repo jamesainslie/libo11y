@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Snapshot classified spans before the built-in OTLP batch queues them so later activity mutations cannot change exported attributes or events.
 - Continue span processing when an application processor throws in a start or end callback. Classify attributes added before the failure.
 - Treat a failing sampler as a drop decision for its handle so propagation and other subscribers can continue.
+- Continue classifying and exporting logs after a runtime processor failure. A processor failure can still reject the startup canary.
 - Classify nested typed log maps by their dotted keys and preserve allowed members as structured attributes.
 - Make the shared `O11yEnv.Hermetic` options map read-only.
 - Bind the OTLP/HTTP test receiver directly to an available loopback port and make disposal idempotent.
