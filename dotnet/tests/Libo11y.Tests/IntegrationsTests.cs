@@ -367,6 +367,65 @@ public sealed class IntegrationsTests
     }
 
     [Theory]
+    [InlineData(false, 500)]
+    [InlineData(true, 202)]
+    public async Task AspNetCoreMiddleware_RecordsTheCommittedStatusWhenTheHandlerThrows(bool committed, int expectedStatus)
+    {
+        using var recorder = new O11yRecorder();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var app = builder.Build();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var allowFailure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Use(next => async context =>
+        {
+            try { await next(context); }
+            finally { finished.TrySetResult(); }
+        });
+        app.UseO11y(new O11yHttpMiddlewareOptions { Telemetry = recorder.Telemetry, CanonicalLine = true });
+        app.Run(async context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status202Accepted;
+            if (committed)
+            {
+                await context.Response.WriteAsync("accepted", deadline.Token);
+                await allowFailure.Task.WaitAsync(deadline.Token);
+            }
+            throw new InvalidOperationException("test handler failure");
+        });
+        await app.StartAsync(deadline.Token);
+        using var client = new HttpClient { BaseAddress = new Uri(Assert.Single(app.Urls)) };
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await client.GetAsync("/work", HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        }
+        finally
+        {
+            allowFailure.TrySetResult();
+        }
+        using (response)
+        {
+            Assert.Equal(expectedStatus, (int)response.StatusCode);
+            await finished.Task.WaitAsync(deadline.Token);
+        }
+
+        var span = Assert.Single(recorder.Spans());
+        Assert.Equal(expectedStatus, span.GetTagItem("http.response.status_code"));
+        Assert.Equal(ActivityStatusCode.Error, span.Status);
+        Assert.Equal(typeof(InvalidOperationException).FullName, span.GetTagItem("error.type"));
+        var point = HttpDurationAttributes(recorder, "http.server.request.duration");
+        Assert.Equal(expectedStatus, point["http.response.status_code"]);
+        Assert.Equal(typeof(InvalidOperationException).FullName, point["error.type"]);
+        var summary = Assert.Single(recorder.SinkRecords, record => record.EventName == SpecEvents.RequestSummary);
+        Assert.Equal(expectedStatus, summary.Attributes["http.response.status_code"]);
+        Assert.Equal(Outcome.Failure, summary.Attributes[SpecAttributes.Outcome]);
+    }
+
+    [Theory]
     [InlineData("GET", "GET", "GET", null)]
     [InlineData("pAtCh", "PATCH", "PATCH", "pAtCh")]
     [InlineData("QUERY", "QUERY", "QUERY", null)]
