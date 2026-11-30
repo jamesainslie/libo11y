@@ -2,6 +2,7 @@ using System.Collections;
 using System.Collections.Frozen;
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Text.Json;
 
 namespace Libo11y.Testing;
 
@@ -40,6 +41,38 @@ internal static class RecordedAttributes
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             return null;
+        }
+    }
+
+    public static HashSet<string> Paths(IReadOnlyDictionary<string, object?> attributes)
+    {
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (key, value) in attributes) Add(key, value);
+        return paths;
+
+        void Add(string path, object? value)
+        {
+            paths.Add(path);
+            AddChildren(path, value);
+        }
+
+        void AddChildren(string path, object? value)
+        {
+            switch (value)
+            {
+                case IReadOnlyDictionary<string, object?> map:
+                    foreach (var (key, member) in map) Add(path + "." + key, member);
+                    break;
+                case JsonElement { ValueKind: JsonValueKind.Object } map:
+                    foreach (var member in map.EnumerateObject()) Add(path + "." + member.Name, member.Value);
+                    break;
+                case JsonElement { ValueKind: JsonValueKind.Array } items:
+                    foreach (var item in items.EnumerateArray()) AddChildren(path, item);
+                    break;
+                case IEnumerable<object?> items:
+                    foreach (var item in items) AddChildren(path, item);
+                    break;
+            }
         }
     }
 

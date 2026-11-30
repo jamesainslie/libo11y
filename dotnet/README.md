@@ -230,6 +230,12 @@ libo11y registry check o11y-registry.yaml
 
 ### Recorder assertions
 
+`AssertConforms()` checks resource identity, registered event fields on each
+captured log sink, and secret attributes on logs, spans, events, links,
+metric points, and exemplars. It reports attempted secret emissions counted
+by the policy and reads nested attribute paths. Call it before shutting down
+the recorder.
+
 `O11yRecorder.AssertCorrelated()` requires an OTLP log with the trace and
 span IDs of a finished span. When the recorder captures console output,
 it also requires a console log with those IDs. Use
