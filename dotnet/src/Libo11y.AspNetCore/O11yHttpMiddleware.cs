@@ -194,6 +194,7 @@ public sealed class O11yHttpMiddleware
         catch (Exception ex)
         {
             error = ex;
+            if (context.Response.HasStarted) statusCode = context.Response.StatusCode;
             activity?.SetStatus(ActivityStatusCode.Error);
             activity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
             throw;
