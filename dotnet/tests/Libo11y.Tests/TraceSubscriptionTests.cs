@@ -74,6 +74,103 @@ public sealed class TraceSubscriptionTests
     }
 
     [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, "app=override")]
+    [InlineData(true, "app=override")]
+    public void SharedSource_ExportsEachHandlesSamplerMetadata(bool reverseOrder, string? applicationTraceState)
+    {
+        const string sourceName = "shared-subscription-sampler-metadata";
+        using var first = CreateRecorder(reverseOrder ? "west" : "east");
+        using var second = CreateRecorder(reverseOrder ? "east" : "west");
+        using var source = new ActivitySource(sourceName);
+        using var span = source.StartActivity("request");
+        Assert.NotNull(span);
+        Assert.Equal(reverseOrder ? "vendor=west" : "vendor=east", span.TraceStateString);
+        Assert.Null(span.GetTagItem("sampling.tenant"));
+        if (applicationTraceState is not null) span.TraceStateString = applicationTraceState;
+        span.SetTag("app.operation", "checkout");
+        span.Stop();
+
+        Verify(first, reverseOrder ? "west" : "east", reverseOrder ? "east" : "west");
+        Verify(second, reverseOrder ? "east" : "west", reverseOrder ? "west" : "east");
+
+        O11yRecorder CreateRecorder(string tenant) => new(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = new MetadataSampler(tenant);
+        });
+
+        void Verify(O11yRecorder recorder, string tenant, string otherTenant)
+        {
+            var exported = Assert.Single(recorder.SpanSnapshots());
+            Assert.Equal(span.TraceId, exported.Context.TraceId);
+            Assert.Equal(span.SpanId, exported.Context.SpanId);
+            Assert.Equal(applicationTraceState ?? $"vendor={tenant}", exported.Context.TraceState);
+            Assert.Equal(tenant, exported.Attributes["sampling.tenant"]);
+            Assert.Equal(true, exported.Attributes[$"sampling.{tenant}"]);
+            Assert.DoesNotContain($"sampling.{otherTenant}", exported.Attributes.Keys);
+            Assert.Equal("checkout", exported.Attributes["app.operation"]);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedSource_ChildSamplersReceiveTheirOwnParentTraceState(bool reverseOrder)
+    {
+        const string sourceName = "shared-subscription-sampler-parent-state";
+        using var first = CreateRecorder(reverseOrder ? "west" : "east");
+        using var second = CreateRecorder(reverseOrder ? "east" : "west");
+        using var source = new ActivitySource(sourceName);
+        using var root = source.StartActivity("root");
+        Assert.NotNull(root);
+        using var child = source.StartActivity("child");
+        Assert.NotNull(child);
+        child.Stop();
+        root.Stop();
+
+        Verify(first, reverseOrder ? "vendor=west" : "vendor=east");
+        Verify(second, reverseOrder ? "vendor=east" : "vendor=west");
+
+        O11yRecorder CreateRecorder(string tenant) => new(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = new MetadataSampler(tenant);
+        });
+
+        void Verify(O11yRecorder recorder, string traceState)
+        {
+            var exported = Assert.Single(recorder.SpanSnapshots(), span => span.DisplayName == "child");
+            Assert.Equal(child.SpanId, exported.Context.SpanId);
+            Assert.Equal(root.SpanId, exported.ParentSpanId);
+            Assert.Equal(traceState, exported.Attributes["sampling.parent_state"]);
+            Assert.Equal(traceState, exported.Context.TraceState);
+        }
+    }
+
+    [Fact]
+    public void SingleSubscriber_SeesSamplerMetadataBeforeTheActivityStarts()
+    {
+        const string sourceName = "single-subscription-sampler-metadata";
+        using var recorder = new O11yRecorder(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = new MetadataSampler("east");
+        });
+        using var source = new ActivitySource(sourceName);
+        using var span = source.CreateActivity("request", ActivityKind.Internal);
+        Assert.NotNull(span);
+        Assert.Equal("vendor=east", span.TraceStateString);
+        Assert.Equal("east", span.GetTagItem("sampling.tenant"));
+        span.Start();
+        span.Stop();
+        var exported = Assert.Single(recorder.SpanSnapshots());
+        Assert.Equal(span.Context, exported.Context);
+        Assert.Equal("east", exported.Attributes["sampling.tenant"]);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void SharedSource_ParentBasedSamplerUsesItsOwnLocalParentDecision(bool droppingHandleFirst)
@@ -267,6 +364,7 @@ public sealed class TraceSubscriptionTests
             RuntimeMetrics = false,
             PiiMode = PiiMode.Hash,
             PiiHashKey = Encoding.UTF8.GetBytes(FirstHashKey),
+            Sampler = new MetadataSampler("east"),
             Env = new Dictionary<string, string>
             {
                 ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
@@ -275,7 +373,11 @@ public sealed class TraceSubscriptionTests
                 ["OTEL_LOGS_EXPORTER"] = "none",
             },
         });
-        using var dropping = new O11yRecorder(options => options.ActivitySources = [sourceName]);
+        using var dropping = new O11yRecorder(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = new MetadataSampler("west");
+        });
         using var source = new ActivitySource(sourceName);
         using var span = source.StartActivity("request");
         Assert.NotNull(span);
@@ -288,6 +390,9 @@ public sealed class TraceSubscriptionTests
         var exported = Assert.Single(Assert.Single(resource.ScopeSpans).Spans);
         Assert.Equal(span.TraceId.ToHexString(), Convert.ToHexStringLower(exported.TraceId.Span));
         Assert.Equal(span.SpanId.ToHexString(), Convert.ToHexStringLower(exported.SpanId.Span));
+        Assert.Equal("vendor=east", exported.TraceState);
+        Assert.Equal("east", Assert.Single(exported.Attributes, attribute => attribute.Key == "sampling.tenant").Value.StringValue);
+        Assert.DoesNotContain(exported.Attributes, attribute => attribute.Key == "sampling.west");
         Assert.Equal(FirstToken, Assert.Single(exported.Attributes, attribute => attribute.Key == "device.id").Value.StringValue);
     }
 
@@ -305,6 +410,7 @@ public sealed class TraceSubscriptionTests
         using var source = new ActivitySource(sourceName);
         using var span = source.StartActivity("request");
         Assert.NotNull(span);
+        Assert.Equal("vendor=sampled", span.TraceStateString);
         string? originalId = span.Id;
         span.SetCustomProperty("test.context", originalId);
         span.AddBaggage("tenant", "example");
@@ -315,6 +421,7 @@ public sealed class TraceSubscriptionTests
         Assert.Equal(1, processor.EndCount);
         Assert.NotNull(processor.EndedSpan);
         Assert.False(processor.EndedSpan.Recorded);
+        Assert.Equal("vendor=observer", processor.EndedSpan.TraceStateString);
         Assert.Equal(span.TraceId, processor.EndedSpan.TraceId);
         Assert.Equal(span.SpanId, processor.EndedSpan.SpanId);
         Assert.Equal(originalId, processor.EndedSpan.GetCustomProperty("test.context"));
@@ -326,9 +433,21 @@ public sealed class TraceSubscriptionTests
         O11yRecorder CreateRecorder(bool recordOnly) => new(options =>
         {
             options.ActivitySources = [sourceName];
-            options.Sampler = recordOnly ? new RecordOnlySampler() : new AlwaysOnSampler();
+            options.Sampler = recordOnly
+                ? new MetadataSampler("observer", SamplingDecision.RecordOnly)
+                : new MetadataSampler("sampled");
             if (recordOnly) options.SpanProcessors.Add(processor);
         });
+    }
+
+    private sealed class MetadataSampler(string tenant, SamplingDecision decision = SamplingDecision.RecordAndSample) : Sampler
+    {
+        public override SamplingResult ShouldSample(in SamplingParameters samplingParameters) =>
+            samplingParameters.Name == "child"
+                ? new SamplingResult(decision,
+                    [new("sampling.parent_state", samplingParameters.ParentContext.TraceState ?? string.Empty)])
+                : new SamplingResult(decision,
+                    [new("sampling.tenant", tenant), new($"sampling.{tenant}", true)], $"vendor={tenant}");
     }
 
     private sealed class DropRequestSampler : Sampler

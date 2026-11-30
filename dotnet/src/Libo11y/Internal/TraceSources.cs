@@ -14,8 +14,58 @@ internal sealed class TraceSources : IDisposable
 
     private sealed class Owner;
 
+    private sealed class SamplingState
+    {
+        private readonly string? _inheritedTraceState;
+        private List<KeyValuePair<string, object>>? _publishedTags;
+        private ActivitySamplingResult _propagationPriority;
+
+        public SamplingState(string? inheritedTraceState)
+        {
+            _inheritedTraceState = inheritedTraceState;
+            LiveTraceState = inheritedTraceState;
+        }
+
+        public Dictionary<Owner, SamplingResult> Results { get; } = [];
+
+        private string? LiveTraceState { get; set; }
+
+        public string? ResolveTraceState(string? current, SamplingResult result) =>
+            current == LiveTraceState ? result.TraceStateString : current;
+
+        public void UpdateLiveTags(ActivityTagsCollection tags, SamplingResult sample)
+        {
+            if (Results.Count == 1 && sample.Decision != SamplingDecision.Drop)
+            {
+                foreach (var attribute in sample.Attributes)
+                {
+                    if (tags.ContainsKey(attribute.Key)) continue;
+                    tags.Add(attribute.Key, attribute.Value);
+                    (_publishedTags ??= []).Add(attribute);
+                }
+            }
+            else if (_publishedTags is { } published)
+            {
+                // Additional handles receive their sampler attributes on their own finished spans.
+                foreach (var (key, value) in published)
+                    if (ReferenceEquals(tags[key], value)) tags.Remove(key);
+                _publishedTags = null;
+            }
+        }
+
+        public void UpdateLiveTraceState(ref ActivityCreationOptions<ActivityContext> options,
+            ActivitySamplingResult priority, string? traceState)
+        {
+            // Prefer the strongest decision. The first listener with that decision supplies trace state.
+            if (priority <= _propagationPriority) return;
+            _propagationPriority = priority;
+            LiveTraceState = traceState ?? _inheritedTraceState;
+            options = options with { TraceState = LiveTraceState };
+        }
+    }
+
     private static readonly ConditionalWeakTable<ActivitySource, Owner> Owners = new();
-    private static readonly string SamplingDecisionsKey = $"libo11y.sampling-decisions.{Guid.NewGuid():N}";
+    private static readonly string SamplingStateKey = $"libo11y.sampling-state.{Guid.NewGuid():N}";
     private readonly Dictionary<string, ActivitySource> _sources = new(StringComparer.Ordinal);
     private readonly Owner _owner = new();
     private readonly Predicate<string>[] _sharedNames;
@@ -38,8 +88,8 @@ internal sealed class TraceSources : IDisposable
             Sample = Sample,
             ActivityStarted = activity =>
             {
-                var decisions = GetSamplingDecisions(activity);
-                if (GetSamplingDecision(activity, decisions) != SamplingDecision.Drop) _processors.OnStart(activity);
+                var state = GetSamplingState(activity);
+                if (GetRecordingResult(activity, state).Decision != SamplingDecision.Drop) _processors.OnStart(activity);
             },
             ActivityStopped = OnActivityStopped,
         };
@@ -70,29 +120,27 @@ internal sealed class TraceSources : IDisposable
         ? ReferenceEquals(owner, _owner)
         : IsShared(source.Name);
 
-    private static Dictionary<Owner, SamplingDecision>? GetSamplingDecisions(Activity activity)
+    private static SamplingState? GetSamplingState(Activity activity)
     {
-        // ActivitySource aggregates the sampling results of all listeners. Move our own
-        // decisions from the creation tags to a custom property before processors run.
-        if (activity.GetCustomProperty(SamplingDecisionsKey) is Dictionary<Owner, SamplingDecision> decisions)
-            return decisions;
-        if (activity.GetTagItem(SamplingDecisionsKey) is Dictionary<Owner, SamplingDecision> sampled)
+        // Move the per-handle results to a custom property before processors see the activity.
+        if (activity.GetCustomProperty(SamplingStateKey) is SamplingState state) return state;
+        if (activity.GetTagItem(SamplingStateKey) is SamplingState sampled)
         {
-            activity.SetCustomProperty(SamplingDecisionsKey, sampled);
-            activity.SetTag(SamplingDecisionsKey, null);
+            activity.SetCustomProperty(SamplingStateKey, sampled);
+            activity.SetTag(SamplingStateKey, null);
             return sampled;
         }
         return null;
     }
 
-    private SamplingDecision GetSamplingDecision(Activity activity, Dictionary<Owner, SamplingDecision>? decisions) =>
+    private SamplingResult GetRecordingResult(Activity activity, SamplingState? state) =>
         !Volatile.Read(ref _disposed) && activity.IsAllDataRequested && !Sdk.SuppressInstrumentation
-            && decisions?.TryGetValue(_owner, out var decision) == true
-            ? decision : SamplingDecision.Drop;
+            && state?.Results.TryGetValue(_owner, out var sample) == true
+            ? sample : new SamplingResult(SamplingDecision.Drop);
 
     internal bool IsSampledOut(Activity activity) =>
-        GetSamplingDecisions(activity)?.TryGetValue(_owner, out var decision) == true
-        && decision != SamplingDecision.RecordAndSample;
+        GetSamplingState(activity)?.Results.TryGetValue(_owner, out var sample) == true
+        && sample.Decision != SamplingDecision.RecordAndSample;
 
     private ActivityContext GetSamplerParent(ActivityContext context)
     {
@@ -101,32 +149,41 @@ internal sealed class TraceSources : IDisposable
         for (var parent = Activity.Current; parent is not null; parent = parent.Parent)
         {
             if (parent.TraceId != context.TraceId || parent.SpanId != context.SpanId) continue;
-            if (GetSamplingDecisions(parent)?.TryGetValue(_owner, out var decision) != true) break;
+            var state = GetSamplingState(parent);
+            if (state?.Results.TryGetValue(_owner, out var sample) != true) break;
 
-            var flags = decision == SamplingDecision.RecordAndSample
+            var flags = sample.Decision == SamplingDecision.RecordAndSample
                 ? context.TraceFlags | ActivityTraceFlags.Recorded
                 : context.TraceFlags & ~ActivityTraceFlags.Recorded;
-            return new ActivityContext(context.TraceId, context.SpanId, flags, context.TraceState);
+            return new ActivityContext(context.TraceId, context.SpanId, flags,
+                state.ResolveTraceState(context.TraceState, sample));
         }
         return context;
     }
 
     private void OnActivityStopped(Activity activity)
     {
-        var decisions = GetSamplingDecisions(activity);
-        var decision = GetSamplingDecision(activity, decisions);
-        if (decision == SamplingDecision.Drop) return;
+        var state = GetSamplingState(activity);
+        var sample = GetRecordingResult(activity, state);
+        if (sample.Decision == SamplingDecision.Drop) return;
 
-        bool shared = decisions is { Count: > 1 }
-            && decisions.Values.Count(decision => decision != SamplingDecision.Drop) > 1;
-        bool clearRecorded = decision == SamplingDecision.RecordOnly && activity.Recorded;
-        if (!shared && !clearRecorded)
+        bool shared = state!.Results.Count > 1;
+        bool clearRecorded = sample.Decision == SamplingDecision.RecordOnly && activity.Recorded;
+        string? traceState = state.ResolveTraceState(activity.TraceStateString, sample);
+        bool replaceTraceState = traceState != activity.TraceStateString;
+        if (!shared && !clearRecorded && !replaceTraceState)
         {
             _processors.OnEnd(activity);
             return;
         }
 
-        if (ActivitySnapshot.TryCopy(activity, clearRecorded) is { } copy) _processors.OnEnd(copy);
+        if (ActivitySnapshot.TryCopy(activity, clearRecorded) is not { } copy) return;
+        if (shared)
+            foreach (var (key, value) in sample.Attributes)
+                if (copy.GetTagItem(key) is null) copy.SetTag(key, value);
+        // An empty value prevents Activity from inheriting the live parent's trace state.
+        if (replaceTraceState) copy.TraceStateString = traceState ?? string.Empty;
+        _processors.OnEnd(copy);
     }
 
     private ActivitySamplingResult Sample(ref ActivityCreationOptions<ActivityContext> options)
@@ -136,10 +193,10 @@ internal sealed class TraceSources : IDisposable
             return ActivitySamplingResult.None;
         }
 
-        var parameters = new SamplingParameters(
-            GetSamplerParent(options.Parent), options.TraceId, options.Name, options.Kind, options.Tags, options.Links);
-        var decision = _sampler.ShouldSample(parameters);
-        var result = decision.Decision switch
+        var parent = GetSamplerParent(options.Parent);
+        var parameters = new SamplingParameters(parent, options.TraceId, options.Name, options.Kind, options.Tags, options.Links);
+        var sample = _sampler.ShouldSample(parameters);
+        var result = sample.Decision switch
         {
             SamplingDecision.RecordAndSample => ActivitySamplingResult.AllDataAndRecorded,
             SamplingDecision.RecordOnly => ActivitySamplingResult.AllData,
@@ -147,18 +204,15 @@ internal sealed class TraceSources : IDisposable
             _ => ActivitySamplingResult.None,
         };
         var tags = options.SamplingTags;
-        if (tags[SamplingDecisionsKey] is not Dictionary<Owner, SamplingDecision> decisions)
+        if (tags[SamplingStateKey] is not SamplingState state)
         {
-            decisions = [];
-            tags[SamplingDecisionsKey] = decisions;
+            state = new SamplingState(options.TraceState);
+            tags[SamplingStateKey] = state;
         }
-        decisions.Add(_owner, decision.Decision);
-        if (result >= ActivitySamplingResult.AllData)
-            foreach (var (key, value) in decision.Attributes) tags[key] = value;
-        if (result != ActivitySamplingResult.None && decision.TraceStateString is { } traceState)
-        {
-            options = options with { TraceState = traceState };
-        }
+        state.Results.Add(_owner, new SamplingResult(sample.Decision, sample.Attributes,
+            sample.TraceStateString ?? parent.TraceState));
+        state.UpdateLiveTags(tags, sample);
+        state.UpdateLiveTraceState(ref options, result, sample.TraceStateString);
         return result;
     }
 
