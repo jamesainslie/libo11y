@@ -43,7 +43,7 @@ internal sealed class ActivityProcessorChain : CompositeProcessor<Activity>
     {
         internal void AddApplicationProcessor(BaseProcessor<Activity> processor)
         {
-            AddProcessor(processor);
+            AddProcessor(new ApplicationProcessor(processor));
             AddProcessor(new PolicyActivityProcessor(policy));
         }
 
@@ -51,5 +51,21 @@ internal sealed class ActivityProcessorChain : CompositeProcessor<Activity>
         internal void End(Activity activity) => base.OnEnd(activity);
         public override void OnStart(Activity data) { }
         public override void OnEnd(Activity data) { }
+    }
+
+    private sealed class ApplicationProcessor(BaseProcessor<Activity> processor)
+        : CompositeProcessor<Activity>([processor])
+    {
+        public override void OnStart(Activity data)
+        {
+            try { base.OnStart(data); }
+            catch (Exception) { Trace.TraceWarning("o11y: span processor OnStart failed"); }
+        }
+
+        public override void OnEnd(Activity data)
+        {
+            try { base.OnEnd(data); }
+            catch (Exception) { Trace.TraceWarning("o11y: span processor OnEnd failed"); }
+        }
     }
 }
