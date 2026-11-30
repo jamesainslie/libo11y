@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Exporter;
+using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using Xunit;
@@ -185,6 +186,49 @@ public sealed class ResourceAndConfigTests
         };
 
         Assert.Equal(expected.OrderBy(pair => pair.Key), telemetry.EffectiveConfig().OrderBy(pair => pair.Key));
+    }
+
+    [Theory]
+    [InlineData(true, false, "injected")]
+    [InlineData(false, false, "injected")]
+    [InlineData(false, true, "none")]
+    public void EffectiveConfig_ReportsProcessorsWhenNoExporterIsConfigured(bool hermetic, bool disabled, string expected)
+    {
+        const string service = "processor-summary";
+        var spans = new CountingProcessor<Activity>();
+        var logs = new CountingProcessor<LogRecord>();
+        using var telemetry = O11y.Init(new O11yOptions
+        {
+            ServiceName = service,
+            Environment = "test",
+            ConsoleEnabled = false,
+            RuntimeMetrics = false,
+            SpanProcessors = [spans],
+            LogProcessors = [logs],
+            Env = hermetic ? O11yEnv.Hermetic : new Dictionary<string, string>
+            {
+                ["OTEL_SDK_DISABLED"] = disabled ? "true" : "false",
+                ["OTEL_TRACES_EXPORTER"] = "none",
+                ["OTEL_METRICS_EXPORTER"] = "none",
+                ["OTEL_LOGS_EXPORTER"] = "none",
+            },
+        });
+
+        using var source = new ActivitySource(service);
+        source.StartActivity("processed span")?.Dispose();
+        telemetry.Log(LogLevel.Information, "processed log");
+
+        Assert.Equal(disabled ? 0 : 1, spans.Count);
+        Assert.Equal(disabled ? 0 : 1, logs.Count);
+        Assert.Equal(expected, telemetry.EffectiveConfig()["traces"]);
+        Assert.Equal(expected, telemetry.EffectiveConfig()["logs"]);
+    }
+
+    private sealed class CountingProcessor<T> : BaseProcessor<T> where T : class
+    {
+        public int Count { get; private set; }
+
+        public override void OnEnd(T data) => Count++;
     }
 
     [Theory]
