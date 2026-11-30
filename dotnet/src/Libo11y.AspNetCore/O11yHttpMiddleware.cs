@@ -21,7 +21,8 @@ public sealed class O11yHttpMiddlewareOptions
     public Func<HttpContext, string?>? RouteResolver { get; set; }
     /// <summary>Starts a new trace and links any incoming trace context. Incoming baggage is discarded.</summary>
     public bool PublicEndpoint { get; set; }
-    /// <summary>Lists glob patterns for decoded request paths that bypass instrumentation.</summary>
+    /// <summary>Lists glob patterns for ASP.NET Core request paths that bypass instrumentation.</summary>
+    /// <remarks>Matches <see cref="HttpRequest.Path"/> as provided by the server or upstream middleware.</remarks>
     public IReadOnlyList<string> IgnorePaths { get; set; } = [];
     /// <summary>Selects requests to instrument. A null filter accepts requests outside the ignore list.</summary>
     public Func<HttpContext, bool>? Filter { get; set; }
@@ -84,11 +85,9 @@ public sealed class O11yHttpMiddleware
     /// <summary>Runs the request pipeline and records the completed request.</summary>
     public async Task InvokeAsync(HttpContext context)
     {
-        string rawPath = context.Request.Path.Value ?? "/";
-        string decodedPath;
-        try { decodedPath = Uri.UnescapeDataString(rawPath); } catch { decodedPath = rawPath; }
+        string path = context.Request.Path.Value ?? "/";
 
-        if (IsIgnored(decodedPath, context))
+        if (IsIgnored(path, context))
         {
             await _next(context).ConfigureAwait(false);
             return;
@@ -117,7 +116,7 @@ public sealed class O11yHttpMiddleware
             {
                 Activity.Current = null;
             }
-            await InvokeRequestAsync(context, rawPath, parent, links).ConfigureAwait(false);
+            await InvokeRequestAsync(context, path, parent, links).ConfigureAwait(false);
         }
         finally
         {
@@ -127,7 +126,7 @@ public sealed class O11yHttpMiddleware
     }
 
     private async Task InvokeRequestAsync(
-        HttpContext context, string rawPath, ActivityContext parent, ActivityLink[]? links)
+        HttpContext context, string path, ActivityContext parent, ActivityLink[]? links)
     {
         var methods = _telemetry?.HttpMethods ?? O11y.GlobalHttpMethods;
         var (method, originalMethod, spanMethod) = methods.Normalize(context.Request.Method);
@@ -146,7 +145,7 @@ public sealed class O11yHttpMiddleware
         using var activity = _source?.StartActivity(spanName, ActivityKind.Server, parent, links: links);
         activity?.SetTag("http.request.method", method);
         if (originalMethod is not null) activity?.SetTag("http.request.method_original", originalMethod);
-        activity?.SetTag("url.path", rawPath);
+        activity?.SetTag("url.path", path);
         activity?.SetTag("url.scheme", scheme);
         if (activity is { IsAllDataRequested: true } && context.Request.QueryString.Value is { Length: > 1 } query)
         {
@@ -237,7 +236,7 @@ public sealed class O11yHttpMiddleware
                 summary["http.request.method"] = method;
                 if (originalMethod is not null) summary["http.request.method_original"] = originalMethod;
                 summary["http.response.status_code"] = statusCode;
-                summary["url.path"] = rawPath;
+                summary["url.path"] = path;
                 summary[SpecAttributes.Duration] = durationSec;
                 summary[SpecAttributes.Outcome] = (error is not null || statusCode >= 500) ? Outcome.Failure : Outcome.Success;
                 if (!string.IsNullOrEmpty(finalRoute)) summary["http.route"] = finalRoute;
@@ -249,11 +248,11 @@ public sealed class O11yHttpMiddleware
         }
     }
 
-    private bool IsIgnored(string decodedPath, HttpContext context)
+    private bool IsIgnored(string path, HttpContext context)
     {
         foreach (string pat in _options.IgnorePaths)
         {
-            if (MatchGlob(pat, decodedPath)) return true;
+            if (MatchGlob(pat, path)) return true;
         }
         if (_options.Filter is not null && !_options.Filter(context)) return true;
         return false;
