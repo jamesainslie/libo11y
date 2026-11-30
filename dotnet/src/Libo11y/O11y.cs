@@ -338,21 +338,22 @@ public static class O11y
             if (installGlobals) sharedSources.Add("libo11y*");
 
             // The SDK appends its configured processors to this composite and owns their lifecycle.
-            var processors = new CompositeProcessor<Activity>([new PolicyActivityProcessor(policy)]);
+            var processors = new ActivityProcessorChain(policy, bufferedExport: traceClient is not null);
             traceSources = new TraceSources(sharedSources, sampler, processors);
             var tb = Sdk.CreateTracerProviderBuilder()
                 .ConfigureServices(ConfigureSdkEnvironment)
                 .SetResourceBuilder(res.Builder)
                 .SetSampler(sampler)
-                .AddProcessor(processors)
+                .AddProcessor(_ =>
+                {
+                    foreach (var processor in options.SpanProcessors
+                        .Distinct<BaseProcessor<Activity>>(ReferenceEqualityComparer.Instance))
+                    {
+                        processors.AddApplicationProcessor(injected.Transfer(processor));
+                    }
+                    return processors;
+                })
                 .AddInstrumentation(() => traceSources);
-
-            foreach (var processor in options.SpanProcessors
-                .Distinct<BaseProcessor<Activity>>(ReferenceEqualityComparer.Instance))
-            {
-                tb.AddProcessor(_ => injected.Transfer(processor));
-                tb.AddProcessor(new PolicyActivityProcessor(policy));
-            }
 
             if (options.SpanExporter is { } spanExporter)
             {

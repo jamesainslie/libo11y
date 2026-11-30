@@ -25,11 +25,11 @@ internal static class ActivitySnapshot
             storage.Tags.SetValue(copy, null);
             storage.Events.SetValue(copy, null);
             storage.Links.SetValue(copy, null);
-            foreach (var (key, value) in source.TagObjects) copy.AddTag(key, value);
+            foreach (var (key, value) in source.TagObjects) copy.AddTag(key, CopyAttributeValue(value));
             foreach (var item in source.Events)
-                copy.AddEvent(new ActivityEvent(item.Name, item.Timestamp, new ActivityTagsCollection(item.Tags)));
+                copy.AddEvent(new ActivityEvent(item.Name, item.Timestamp, CopyTags(item.Tags)));
             foreach (var link in source.Links)
-                copy.AddLink(new ActivityLink(link.Context, link.Tags is { } tags ? new ActivityTagsCollection(tags) : null));
+                copy.AddLink(new ActivityLink(link.Context, link.Tags is { } tags ? CopyTags(tags) : null));
 
             if (storage.Baggage.GetValue(source) is IEnumerable<KeyValuePair<string, string?>> baggage)
             {
@@ -57,6 +57,18 @@ internal static class ActivitySnapshot
             return null;
         }
     }
+
+    internal static bool HasArrayAttributes(Activity source) => HasArray(source.TagObjects)
+        || source.Events.Any(item => HasArray(item.Tags))
+        || source.Links.Any(link => link.Tags is { } tags && HasArray(tags));
+
+    internal static object? CopyAttributeValue(object? value) => value is Array array ? array.Clone() : value;
+
+    private static bool HasArray(IEnumerable<KeyValuePair<string, object?>> tags) =>
+        tags.Any(tag => tag.Value is Array);
+
+    private static ActivityTagsCollection CopyTags(IEnumerable<KeyValuePair<string, object?>> tags) =>
+        new(tags.Select(tag => new KeyValuePair<string, object?>(tag.Key, CopyAttributeValue(tag.Value))));
 
     [DynamicDependency(DynamicallyAccessedMemberTypes.NonPublicFields, typeof(Activity))]
     private static StorageFields BindStorage()
