@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fall back to the parent-based sampler and trace-based exemplar filter when their environment settings are unknown.
 - Share one fallback service instance ID across handles in the process. Resolve service and pod identity from string attributes.
 - Apply the OpenTelemetry bucket boundaries in seconds to HTTP server, HTTP client, and database duration histograms. Explicit histogram views still take precedence.
+- Normalize HTTP methods on spans, metrics, and request summaries. Support `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` for deployments that use a different method set.
 
 ## [0.1.0] - 2026-11-28
 

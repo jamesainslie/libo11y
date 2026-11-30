@@ -45,6 +45,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     public string SchemaUrl { get; }
     public SensitivityPolicy Policy { get; }
     public TimeSpan ShutdownTimeout { get; }
+    internal HttpRequestMethods HttpMethods { get; }
 
     internal Telemetry(
         TracerProvider? tracerProvider,
@@ -58,6 +59,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         ILoggerFactory loggerFactory,
         O11yLogRouter logRouter,
         TextMapPropagator propagator,
+        HttpRequestMethods httpMethods,
         IReadOnlyDictionary<string, object?> resourceAttributes,
         string schemaUrl,
         SensitivityPolicy policy,
@@ -77,6 +79,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         _loggerFactory = loggerFactory;
         _logRouter = logRouter;
         Propagator = propagator;
+        HttpMethods = httpMethods;
         Logger = loggerFactory.CreateLogger("libo11y");
         ResourceAttributes = resourceAttributes;
         SchemaUrl = schemaUrl;

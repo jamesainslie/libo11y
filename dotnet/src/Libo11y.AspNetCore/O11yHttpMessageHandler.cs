@@ -53,13 +53,15 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        string method = request.Method.Method.ToUpperInvariant();
+        var methods = _telemetry?.HttpMethods ?? O11y.GlobalHttpMethods;
+        var (method, originalMethod, spanMethod) = methods.Normalize(request.Method.Method);
         Uri? uri = request.RequestUri;
         string sanitizedUrl = uri is null ? "" : StripCredentials(uri);
 
         var sw = Stopwatch.StartNew();
-        using var activity = _source?.StartActivity(method, ActivityKind.Client);
+        using var activity = _source?.StartActivity(spanMethod, ActivityKind.Client);
         activity?.SetTag("http.request.method", method);
+        if (originalMethod is not null) activity?.SetTag("http.request.method_original", originalMethod);
         if (uri is not null)
         {
             activity?.SetTag("url.full", sanitizedUrl);

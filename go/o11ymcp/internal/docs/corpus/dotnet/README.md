@@ -70,6 +70,14 @@ is `tracecontext,baggage`. Unknown names fail initialization. Set
 An unknown `OTEL_TRACES_SAMPLER` falls back to `parentbased_always_on`.
 An unknown `OTEL_METRICS_EXEMPLAR_FILTER` falls back to `trace_based`.
 
+### HTTP methods
+
+The ASP.NET Core middleware and HTTP client handler record `_OTHER` for
+unrecognized methods. They keep the original spelling on spans when it differs
+from the recorded method. Metrics use only the bounded method label.
+Set `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` in the selected environment to
+replace the defaults with a comma-separated list of case-sensitive methods.
+
 ### Logging
 
 Use `telemetry.LoggerFactory.CreateLogger("checkout.payments")` to set the
