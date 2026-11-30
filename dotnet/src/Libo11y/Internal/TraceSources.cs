@@ -38,12 +38,9 @@ internal sealed class TraceSources : IDisposable
             Sample = Sample,
             ActivityStarted = activity =>
             {
-                if (ShouldProcess(activity)) _processors.OnStart(activity);
+                if (GetSamplingDecision(activity, out _) != SamplingDecision.Drop) _processors.OnStart(activity);
             },
-            ActivityStopped = activity =>
-            {
-                if (ShouldProcess(activity)) _processors.OnEnd(activity);
-            },
+            ActivityStopped = OnActivityStopped,
         };
     }
 
@@ -72,20 +69,37 @@ internal sealed class TraceSources : IDisposable
         ? ReferenceEquals(owner, _owner)
         : IsShared(source.Name);
 
-    private bool ShouldProcess(Activity activity)
+    private SamplingDecision GetSamplingDecision(Activity activity, out bool shared)
     {
         // ActivitySource aggregates the sampling results of all listeners. Move our own
         // decisions from the creation tags to a custom property before processors run.
-        var recordingHandles = activity.GetCustomProperty(RecordingHandlesKey) as HashSet<Owner>;
-        if (recordingHandles is null && activity.GetTagItem(RecordingHandlesKey) is HashSet<Owner> sampled)
+        var recordingHandles = activity.GetCustomProperty(RecordingHandlesKey) as Dictionary<Owner, SamplingDecision>;
+        if (recordingHandles is null && activity.GetTagItem(RecordingHandlesKey) is Dictionary<Owner, SamplingDecision> sampled)
         {
             activity.SetCustomProperty(RecordingHandlesKey, sampled);
             activity.SetTag(RecordingHandlesKey, null);
             recordingHandles = sampled;
         }
 
+        shared = recordingHandles is { Count: > 1 };
         return !Volatile.Read(ref _disposed) && activity.IsAllDataRequested && !Sdk.SuppressInstrumentation
-            && recordingHandles?.Contains(_owner) == true;
+            && recordingHandles is not null && recordingHandles.TryGetValue(_owner, out var decision)
+            ? decision : SamplingDecision.Drop;
+    }
+
+    private void OnActivityStopped(Activity activity)
+    {
+        var decision = GetSamplingDecision(activity, out bool shared);
+        if (decision == SamplingDecision.Drop) return;
+
+        bool clearRecorded = decision == SamplingDecision.RecordOnly && activity.Recorded;
+        if (!shared && !clearRecorded)
+        {
+            _processors.OnEnd(activity);
+            return;
+        }
+
+        if (ActivitySnapshot.TryCopy(activity, clearRecorded) is { } copy) _processors.OnEnd(copy);
     }
 
     private ActivitySamplingResult Sample(ref ActivityCreationOptions<ActivityContext> options)
@@ -109,12 +123,12 @@ internal sealed class TraceSources : IDisposable
         {
             var tags = options.SamplingTags;
             foreach (var (key, value) in decision.Attributes) tags[key] = value;
-            if (tags[RecordingHandlesKey] is not HashSet<Owner> recordingHandles)
+            if (tags[RecordingHandlesKey] is not Dictionary<Owner, SamplingDecision> recordingHandles)
             {
                 recordingHandles = [];
                 tags[RecordingHandlesKey] = recordingHandles;
             }
-            recordingHandles.Add(_owner);
+            recordingHandles.Add(_owner, decision.Decision);
         }
         if (result != ActivitySamplingResult.None && decision.TraceStateString is { } traceState)
         {
