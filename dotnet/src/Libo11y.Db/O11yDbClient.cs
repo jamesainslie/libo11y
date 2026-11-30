@@ -25,6 +25,12 @@ public sealed class O11yDbClient
     private readonly int? _serverPort;
     private readonly Histogram<double>? _durationHist;
 
+    /// <summary>Creates an instrumented client for a database system and target.</summary>
+    /// <param name="dbSystem">The database system name used for telemetry and SQL sanitization.</param>
+    /// <param name="dbNamespace">The optional database or namespace name.</param>
+    /// <param name="serverAddress">The optional database server address.</param>
+    /// <param name="serverPort">The optional database server port.</param>
+    /// <param name="telemetry">The handle that owns the instrumentation, if supplied.</param>
     public O11yDbClient(
         string dbSystem,
         string? dbNamespace = null,

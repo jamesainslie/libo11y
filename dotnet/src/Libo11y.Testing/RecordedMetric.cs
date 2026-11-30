@@ -6,6 +6,16 @@ using OpenTelemetry.Metrics;
 namespace Libo11y.Testing;
 
 /// <summary>A metric stream and its data points from one collection.</summary>
+/// <param name="Name">The exported metric name.</param>
+/// <param name="Description">The metric description.</param>
+/// <param name="Unit">The measurement unit.</param>
+/// <param name="MeterName">The instrumentation scope name.</param>
+/// <param name="MeterVersion">The instrumentation scope version.</param>
+/// <param name="MeterSchemaUrl">The instrumentation scope schema URL.</param>
+/// <param name="MeterAttributes">The captured instrumentation scope attributes.</param>
+/// <param name="MetricType">The SDK metric type.</param>
+/// <param name="Temporality">The aggregation temporality of this stream.</param>
+/// <param name="Points">The data points in the collection.</param>
 public sealed record RecordedMetric(
     string Name,
     string Description,
@@ -32,6 +42,13 @@ public sealed record RecordedMetric(
 }
 
 /// <summary>An exported metric point. The metric type determines which value is populated.</summary>
+/// <param name="StartTime">The start timestamp of the aggregation interval.</param>
+/// <param name="EndTime">The end timestamp of the aggregation interval.</param>
+/// <param name="Attributes">The attributes that identify this time series.</param>
+/// <param name="LongValue">The integral sum or gauge reading, when applicable.</param>
+/// <param name="DoubleValue">The floating-point sum or gauge reading, when applicable.</param>
+/// <param name="Histogram">The histogram aggregation, when applicable.</param>
+/// <param name="Exemplars">The sampled measurements attached to this point.</param>
 public sealed record RecordedMetricPoint(
     DateTimeOffset StartTime,
     DateTimeOffset EndTime,
@@ -82,6 +99,12 @@ public sealed record RecordedMetricPoint(
 }
 
 /// <summary>A measurement sampled into a data point, with its trace identity and filtered attributes.</summary>
+/// <param name="Timestamp">When the measurement was recorded.</param>
+/// <param name="TraceId">The trace identifier, if present.</param>
+/// <param name="SpanId">The span identifier, if present.</param>
+/// <param name="LongValue">The integral measurement, when applicable.</param>
+/// <param name="DoubleValue">The floating-point measurement, when applicable.</param>
+/// <param name="FilteredAttributes">The captured measurement attributes excluded from aggregation.</param>
 public sealed record RecordedMetricExemplar(
     DateTimeOffset Timestamp,
     ActivityTraceId TraceId,
@@ -91,6 +114,12 @@ public sealed record RecordedMetricExemplar(
     FrozenDictionary<string, object?> FilteredAttributes);
 
 /// <summary>A histogram point with its count, sum, optional extrema, and bucket data.</summary>
+/// <param name="Count">The number of recorded measurements.</param>
+/// <param name="Sum">The sum of the recorded measurements.</param>
+/// <param name="Min">The smallest measurement when the SDK supplies it.</param>
+/// <param name="Max">The largest measurement when the SDK supplies it.</param>
+/// <param name="Buckets">The explicit histogram buckets, if present.</param>
+/// <param name="Exponential">The exponential histogram buckets, if present.</param>
 public sealed record RecordedHistogram(
     long Count,
     double Sum,
@@ -130,9 +159,15 @@ public sealed record RecordedHistogram(
 }
 
 /// <summary>An explicit histogram bucket with its inclusive upper bound and count.</summary>
+/// <param name="UpperBound">The inclusive upper bound.</param>
+/// <param name="Count">The number of measurements in the bucket.</param>
 public readonly record struct RecordedHistogramBucket(double UpperBound, long Count);
 
 /// <summary>The scale, zero count, and positive buckets exposed by the SDK.</summary>
+/// <param name="Scale">The base-2 exponential histogram scale.</param>
+/// <param name="ZeroCount">The number of measurements assigned to the zero bucket.</param>
+/// <param name="PositiveOffset">The index of the first positive bucket.</param>
+/// <param name="PositiveCounts">The counts in successive positive buckets.</param>
 public sealed record RecordedExponentialHistogram(
     int Scale,
     long ZeroCount,

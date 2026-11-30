@@ -26,6 +26,11 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
     private readonly string? _peerService;
     private readonly Histogram<double>? _durationHist;
 
+    /// <summary>Creates a handler that instruments outgoing HTTP requests.</summary>
+    /// <param name="telemetry">The handle that owns the instrumentation, if supplied.</param>
+    /// <param name="propagateFilter">An optional predicate that allows context injection for a destination.</param>
+    /// <param name="peerService">The optional peer service name.</param>
+    /// <param name="innerHandler">The transport to wrap. A null value creates a sockets transport.</param>
     public O11yHttpMessageHandler(
         Telemetry? telemetry = null,
         Func<Uri, bool>? propagateFilter = null,
@@ -67,6 +72,7 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         if (hasPropagationFilter) transport.AllowAutoRedirect = false;
     }
 
+    /// <inheritdoc/>
     protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         using var observation = StartRequest(request);
@@ -88,6 +94,7 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         }
     }
 
+    /// <inheritdoc/>
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         using var observation = StartRequest(request);
@@ -180,6 +187,7 @@ public sealed class O11yHttpMessageHandler : DelegatingHandler
         public void Dispose() => Activity?.Dispose();
     }
 
+    /// <summary>Removes URL user information and redacts recognized signing query values.</summary>
     public static string StripCredentials(Uri uri)
     {
         var sanitized = new UriBuilder(uri) { UserName = "", Password = "" };

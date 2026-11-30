@@ -36,14 +36,23 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     private sealed record ShutdownOperation(
         Task<ShutdownReport> Completion, Func<TimeSpan, ShutdownReport> Snapshot);
 
+    /// <summary>Gets the trace provider owned by this handle, if enabled.</summary>
     public TracerProvider? TracerProvider => _tracerProvider;
+    /// <summary>Gets the metric provider owned by this handle, if enabled.</summary>
     public MeterProvider? MeterProvider => _meterProvider;
+    /// <summary>Gets the OpenTelemetry log provider owned by this handle, if enabled.</summary>
     public LoggerProvider? LoggerProvider => _loggerProvider;
+    /// <summary>Gets the handle's text-map propagator with its baggage egress policy.</summary>
     public TextMapPropagator Propagator { get; }
+    /// <summary>Gets the factory for category-specific structured loggers on this handle.</summary>
     public ILoggerFactory LoggerFactory => _loggerFactory;
+    /// <summary>Gets the structured logger in the libo11y category.</summary>
     public ILogger Logger { get; }
+    /// <summary>Gets the composed, policy-processed resource attributes shared by the providers.</summary>
     public IReadOnlyDictionary<string, object?> ResourceAttributes { get; }
+    /// <summary>Gets the schema URL used on exported resources.</summary>
     public string SchemaUrl { get; }
+    /// <summary>Gets the default budget for flushing and shutting down the providers.</summary>
     public TimeSpan ShutdownTimeout { get; }
     internal SensitivityPolicy Policy { get; }
     internal HttpRequestMethods HttpMethods { get; }
@@ -92,6 +101,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         _ownedDisposables = ownedDisposables;
     }
 
+    /// <summary>Returns a copy of the resolved configuration summary with sanitized endpoints.</summary>
     public IReadOnlyDictionary<string, string> EffectiveConfig() =>
         new Dictionary<string, string>(_effectiveConfig, StringComparer.Ordinal);
 
@@ -110,6 +120,10 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     }
 
     /// <summary>Creates a native meter owned and collected by this telemetry handle.</summary>
+    /// <param name="name">The instrumentation scope name.</param>
+    /// <param name="version">The optional instrumentation scope version.</param>
+    /// <returns>A meter that the handle will dispose at shutdown.</returns>
+    /// <exception cref="ObjectDisposedException">Shutdown has started.</exception>
     public Meter CreateMeter(string name, string? version = null)
     {
         lock (_shutdownLock)
@@ -126,12 +140,14 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         return meter;
     }
 
+    /// <summary>Writes the active trace context and permitted baggage into a text carrier.</summary>
     public void Inject(IDictionary<string, string> carrier)
     {
         var ctx = new PropagationContext(Activity.Current?.Context ?? default, Baggage.Current);
         Propagator.Inject(ctx, carrier, static (c, k, v) => c[k] = v);
     }
 
+    /// <summary>Reads the trace context and baggage in a text carrier.</summary>
     public PropagationContext Extract(IReadOnlyDictionary<string, string> carrier) =>
         Propagator.Extract(default, carrier, static (c, k) =>
             c.TryGetValue(k, out string? v) ? [v] : []);
@@ -152,6 +168,9 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     /// Flushes all signals concurrently within the timeout. Injected span and log
     /// export failures reported during this call make the result false.
     /// </summary>
+    /// <param name="timeout">The wait budget. A null value uses <see cref="ShutdownTimeout"/>.</param>
+    /// <returns>Whether all providers reported success in the allotted time.</returns>
+    /// <remarks>OpenTelemetry 1.21.0 batch processors can report success while an export is in flight.</remarks>
     public bool ForceFlush(TimeSpan? timeout = null)
     {
         var budget = NormalizeShutdownTimeout(timeout ?? ShutdownTimeout);
@@ -181,6 +200,8 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     /// Shuts down traces, metrics, and logs concurrently. The first call sets the provider
     /// shutdown budget. Each concurrent caller can limit how long it waits for the shared result.
     /// </summary>
+    /// <param name="timeout">The wait budget. A null value uses <see cref="ShutdownTimeout"/>.</param>
+    /// <returns>The shared result or a report of signals still stopping when the wait budget expires.</returns>
     public Task<ShutdownReport> ShutdownAsync(TimeSpan? timeout = null)
     {
         long started = Stopwatch.GetTimestamp();
@@ -198,6 +219,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>Waits synchronously for <see cref="ShutdownAsync"/>.</summary>
     public ShutdownReport Shutdown(TimeSpan? timeout = null) =>
         ShutdownAsync(timeout).GetAwaiter().GetResult();
 
@@ -355,6 +377,8 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
         try { disposable?.Dispose(); } catch { /* best effort */ }
     }
 
+    /// <summary>Shuts down the handle synchronously with the default budget.</summary>
     public void Dispose() => Shutdown();
+    /// <summary>Shuts down the handle asynchronously with the default budget.</summary>
     public async ValueTask DisposeAsync() => await ShutdownAsync().ConfigureAwait(false);
 }

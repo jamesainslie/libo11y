@@ -9,10 +9,24 @@ using OpenTelemetry.Metrics;
 
 namespace Libo11y.Testing;
 
+/// <summary>A recorder assertion failed for the captured telemetry.</summary>
+/// <param name="message">The failure details.</param>
 public sealed class O11yAssertionException(string message) : Exception(message);
 
+/// <summary>A trace-correlated measurement sampled by a metric exemplar reservoir.</summary>
+/// <param name="MetricName">The instrument name.</param>
+/// <param name="TraceId">The trace identifier in hex.</param>
+/// <param name="SpanId">The span identifier in hex.</param>
+/// <param name="Value">The sampled measurement.</param>
 public sealed record RecordedExemplar(string MetricName, string TraceId, string SpanId, double Value);
 
+/// <summary>A snapshot of a log exported by the recorder's OpenTelemetry log provider.</summary>
+/// <param name="Timestamp">The event timestamp.</param>
+/// <param name="TraceId">The trace identifier in hex.</param>
+/// <param name="SpanId">The span identifier in hex.</param>
+/// <param name="Body">The captured formatted message or body.</param>
+/// <param name="EventName">The named event, if present.</param>
+/// <param name="Attributes">A detached copy of the classified attributes.</param>
 public sealed record RecordedOtlpLog(
     DateTime Timestamp,
     string TraceId,
@@ -33,6 +47,7 @@ public sealed class O11yRecorder : IDisposable
     private readonly List<O11yLogRecord> _sinkRecords = [];
     private readonly bool _capturesConsole;
 
+    /// <summary>Gets the hermetic telemetry handle owned by the recorder.</summary>
     public Telemetry Telemetry { get; }
 
     /// <summary>Returns detached copies of the log records captured by the recorder's extra sink.</summary>
@@ -140,6 +155,8 @@ public sealed class O11yRecorder : IDisposable
         lock (_sinkRecords) _sinkRecords.Add(copy);
     }
 
+    /// <summary>Starts a recorder with in-memory exporters and no process OTEL settings.</summary>
+    /// <param name="configure">Optional customization of the recorder's telemetry settings.</param>
     public O11yRecorder(Action<O11yOptions>? configure = null)
     {
         var opts = new O11yOptions
@@ -208,6 +225,7 @@ public sealed class O11yRecorder : IDisposable
         return _metrics.Latest.Select(entry => entry.Snapshot).ToArray();
     }
 
+    /// <summary>Parses the complete JSON records captured by the recorder's console writer.</summary>
     public IReadOnlyList<Dictionary<string, JsonElement>> ConsoleRecords()
     {
         var result = new List<Dictionary<string, JsonElement>>();
@@ -221,6 +239,8 @@ public sealed class O11yRecorder : IDisposable
         return result;
     }
 
+    /// <summary>Collects the trace-correlated exemplars from the latest metric export.</summary>
+    /// <param name="metricName">The instrument name, or a null value to include all instruments.</param>
     public IReadOnlyList<RecordedExemplar> Exemplars(string? metricName = null)
     {
         Telemetry.ForceFlush();
@@ -399,6 +419,8 @@ public sealed class O11yRecorder : IDisposable
         return spanPairs;
     }
 
+    /// <summary>Stops the recorder's telemetry and returns the per-signal result.</summary>
     public ShutdownReport Shutdown(TimeSpan? timeout = null) => Telemetry.Shutdown(timeout);
+    /// <summary>Shuts down the recorder's telemetry with its default budget.</summary>
     public void Dispose() => Telemetry.Dispose();
 }
