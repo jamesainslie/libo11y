@@ -107,6 +107,67 @@ public sealed class IntegrationsTests
         }
     }
 
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, "00")]
+    [InlineData(false, "01")]
+    public async Task AspNetCoreMiddleware_SamplesAgainstTheInboundContextWithHostLoggingEnabled(
+        bool useO11yLogger, string? inboundFlags)
+    {
+        using var recorder = new O11yRecorder();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        if (useO11yLogger)
+        {
+            builder.Services.AddSingleton(recorder.Telemetry);
+            builder.Logging.ClearProviders().AddO11y();
+        }
+        await using var app = builder.Build();
+        var observedHost = new TaskCompletionSource<(Activity? Before, Activity? After)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Use(next => async context =>
+        {
+            var before = Activity.Current;
+            await next(context);
+            observedHost.TrySetResult((before, Activity.Current));
+        });
+        app.UseO11y(new O11yHttpMiddlewareOptions { Telemetry = recorder.Telemetry });
+        app.MapGet("/health", () => "ok");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await app.StartAsync(deadline.Token);
+        using var client = new HttpClient(new SocketsHttpHandler
+        {
+            ActivityHeadersPropagator = DistributedContextPropagator.CreateNoOutputPropagator(),
+        }) { BaseAddress = new Uri(Assert.Single(app.Urls)) };
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/health");
+        var inboundTrace = ActivityTraceId.CreateRandom();
+        var inboundSpan = ActivitySpanId.CreateRandom();
+        if (inboundFlags is not null) request.Headers.Add("traceparent", $"00-{inboundTrace}-{inboundSpan}-{inboundFlags}");
+
+        using var response = await client.SendAsync(request, deadline.Token);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var (before, after) = await observedHost.Task.WaitAsync(deadline.Token);
+        Assert.NotNull(before);
+        Assert.Same(before, after);
+        var spans = recorder.SpanSnapshots();
+        var exemplars = recorder.Exemplars("http.server.request.duration");
+
+        if (inboundFlags == "00")
+        {
+            Assert.Empty(spans);
+            Assert.Empty(exemplars);
+            return;
+        }
+        var span = Assert.Single(spans);
+        Assert.Equal(ActivityKind.Server, span.Kind);
+        Assert.Equal(inboundFlags is null ? default : inboundSpan, span.ParentSpanId);
+        if (inboundFlags is null) Assert.NotEqual(before.TraceId, span.Context.TraceId);
+        else Assert.Equal(inboundTrace, span.Context.TraceId);
+        var exemplar = Assert.Single(exemplars);
+        Assert.Equal(span.Context.TraceId.ToHexString(), exemplar.TraceId);
+        Assert.Equal(span.Context.SpanId.ToHexString(), exemplar.SpanId);
+    }
+
     [Fact]
     public async Task AspNetCoreMiddleware_ExportsOnlyItsHandlesRequests()
     {
