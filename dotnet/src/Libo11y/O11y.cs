@@ -226,6 +226,9 @@ public static class O11y
     private static Telemetry Build(
         O11yOptions options, InjectedComponents injected, bool installGlobals, Stack<IDisposable> rollback)
     {
+        var shutdownTimeout = options.ShutdownTimeout;
+        _ = Telemetry.NormalizeShutdownTimeout(shutdownTimeout, nameof(O11yOptions.ShutdownTimeout));
+
         var ownedDisposables = new List<IDisposable>();
         void Own(IDisposable disposable)
         {
@@ -637,7 +640,7 @@ public static class O11y
             schemaUrl: res.SchemaUrl,
             policy: policy,
             effectiveConfig: cfg,
-            shutdownTimeout: options.ShutdownTimeout,
+            shutdownTimeout: shutdownTimeout,
             onGlobalShutdown: onGlobalShutdown,
             ownedDisposables: ownedDisposables);
 
