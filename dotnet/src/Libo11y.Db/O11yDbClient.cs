@@ -140,18 +140,24 @@ public sealed class O11yDbClient
 
     private Operation Begin(string sql, string? operation)
     {
-        string op = operation ?? SqlSanitizer.ExtractOperation(sql);
+        string? sanitized = SqlSanitizer.Sanitize(sql, _dbSystem, out bool truncated);
+        string? inferredOperation = SqlQuerySummary.OperationName(sanitized ?? sql);
+        string? collection = sanitized is not null && !truncated && inferredOperation is not null
+            ? SqlQuerySummary.CollectionName(sanitized, inferredOperation, _dbSystem.Equals("sqlite", StringComparison.OrdinalIgnoreCase))
+            : null;
+        string? op = operation ?? inferredOperation;
         var metricTags = new List<KeyValuePair<string, object?>>
         {
             new("db.system.name", _dbSystem),
-            new("db.operation.name", op),
         };
+        if (op is not null) metricTags.Add(new("db.operation.name", op));
+        if (collection is not null) metricTags.Add(new("db.collection.name", collection));
         if (!string.IsNullOrEmpty(_dbNamespace)) metricTags.Add(new("db.namespace", _dbNamespace));
         if (!string.IsNullOrEmpty(_serverAddress)) metricTags.Add(new("server.address", _serverAddress));
         if (_serverPort.HasValue) metricTags.Add(new("server.port", _serverPort.Value));
 
         long started = Stopwatch.GetTimestamp();
-        string spanName = string.IsNullOrEmpty(_dbNamespace) ? op : $"{op} {_dbNamespace}";
+        string spanName = collection is null ? op ?? _dbSystem : $"{op} {collection}";
         var activity = Activity.Current is { TraceId: var traceId } && traceId != default
             ? _source?.StartActivity(spanName, ActivityKind.Client)
             : null;
@@ -160,7 +166,6 @@ public sealed class O11yDbClient
             if (activity is not null)
             {
                 foreach (var (key, value) in metricTags) activity.SetTag(key, value);
-                string? sanitized = SqlSanitizer.Sanitize(sql, _dbSystem);
                 if (!string.IsNullOrEmpty(sanitized)) activity.SetTag("db.query.text", sanitized);
             }
             return new Operation(activity, _durationHist, metricTags, started);

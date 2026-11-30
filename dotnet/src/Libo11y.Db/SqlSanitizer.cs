@@ -7,15 +7,18 @@ namespace Libo11y.Db;
 public static class SqlSanitizer
 {
     private const int MaxQueryTextBytes = 4096;
-    private static readonly Regex WhitespaceRe = new(@"\s+", RegexOptions.Compiled);
     private static readonly Regex OpRe = new(@"^\s*([A-Za-z]+)", RegexOptions.Compiled);
 
     /// <summary>
     /// Replaces literals and comments using the named database dialect. Returns <see langword="null"/>
     /// for unsupported systems and when literal or comment boundaries depend on server settings.
     /// </summary>
-    public static string? Sanitize(string sql, string dbSystem)
+    public static string? Sanitize(string sql, string dbSystem) =>
+        Sanitize(sql, dbSystem, out _);
+
+    internal static string? Sanitize(string sql, string dbSystem, out bool truncated)
     {
+        truncated = false;
         bool postgres = string.Equals(dbSystem, "postgresql", StringComparison.OrdinalIgnoreCase);
         bool mysql = string.Equals(dbSystem, "mysql", StringComparison.OrdinalIgnoreCase)
             || string.Equals(dbSystem, "mariadb", StringComparison.OrdinalIgnoreCase);
@@ -58,12 +61,12 @@ public static class SqlSanitizer
                 case '#' when mysql:
                     int newline = sql.IndexOf('\n', i);
                     i = newline < 0 ? sql.Length : newline;
-                    output.Append(' ');
+                    AppendSeparator(output);
                     break;
                 case '/' when next == '*':
                     if (mysql && IsVersionedComment(sql, i)) return null;
                     i = SkipBlockComment(sql, i, postgres);
-                    output.Append(' ');
+                    AppendSeparator(output);
                     break;
                 case '$' when postgres:
                     if (TrySkipDollarQuote(sql, i, out int endQuote))
@@ -93,6 +96,10 @@ public static class SqlSanitizer
                     i = end;
                     break;
                 }
+                case var c when char.IsWhiteSpace(c):
+                    AppendSeparator(output);
+                    i++;
+                    break;
                 case var c when IsIdentifierStart(c) || (mysql && c == '$'):
                 {
                     int end = i + 1;
@@ -111,13 +118,19 @@ public static class SqlSanitizer
                     break;
             }
         }
-        return BoundUtf8(WhitespaceRe.Replace(output.ToString().Trim(), " "));
+        if (output.Length > 0 && output[^1] == ' ') output.Length--;
+        return BoundUtf8(output.ToString(), out truncated);
     }
 
     public static string ExtractOperation(string sql)
     {
         var m = OpRe.Match(sql);
         return m.Success ? m.Groups[1].Value.ToUpperInvariant() : "QUERY";
+    }
+
+    private static void AppendSeparator(StringBuilder output)
+    {
+        if (output.Length > 0 && output[^1] != ' ') output.Append(' ');
     }
 
     private enum QuoteMode
@@ -152,7 +165,7 @@ public static class SqlSanitizer
         return (sql.Length, false, false);
     }
 
-    private static (int End, bool Closed) SkipQuotedIdentifier(string sql, int start)
+    internal static (int End, bool Closed) SkipQuotedIdentifier(string sql, int start)
     {
         if (sql[start] == '[')
         {
@@ -269,13 +282,14 @@ public static class SqlSanitizer
     }
 
     private static char Next(string sql, int index) => index + 1 < sql.Length ? sql[index + 1] : '\0';
-    private static bool IsIdentifierStart(char c) => char.IsAsciiLetter(c) || c is '_' or >= '\u0080';
+    internal static bool IsIdentifierStart(char c) => char.IsAsciiLetter(c) || c is '_' or >= '\u0080';
     private static bool IsIdentifierOrDigit(char c) => IsIdentifierStart(c) || char.IsAsciiDigit(c);
-    private static bool IsIdentifierPart(char c) => IsIdentifierOrDigit(c) || c == '$';
+    internal static bool IsIdentifierPart(char c) => IsIdentifierOrDigit(c) || c == '$';
 
-    private static string BoundUtf8(string sql)
+    private static string BoundUtf8(string sql, out bool truncated)
     {
-        if (Encoding.UTF8.GetByteCount(sql) <= MaxQueryTextBytes) return sql;
+        truncated = Encoding.UTF8.GetByteCount(sql) > MaxQueryTextBytes;
+        if (!truncated) return sql;
 
         int bytes = 0;
         int chars = 0;

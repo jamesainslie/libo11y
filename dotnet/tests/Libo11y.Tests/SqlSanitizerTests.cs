@@ -8,6 +8,7 @@ public sealed class SqlSanitizerTests
 {
     [Theory]
     [InlineData("postgresql", "SELECT $$private$$, $tag$another$tag$, $1", "SELECT ?, ?, $1")]
+    [InlineData("postgresql", "SELECT $tag\u00a0$private-value$tag\u00a0$", "SELECT ?")]
     [InlineData("postgresql", """SELECT E'it\'s private', e'a\\' FROM t""", "SELECT ?, ? FROM t")]
     [InlineData("postgresql", "SELECT a /* outer /* inner */ private */ FROM t", "SELECT a FROM t")]
     [InlineData("postgresql", """SELECT "column1", 1_000, .5e3, 0xFF, a[1:5] FROM t""", """SELECT "column1", ?, ?, ?, a[?:?] FROM t""")]

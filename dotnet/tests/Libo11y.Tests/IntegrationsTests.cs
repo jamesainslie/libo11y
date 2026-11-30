@@ -690,7 +690,8 @@ public sealed class IntegrationsTests
             db.Execute("SELECT * FROM users WHERE email = 'alice@example.com' AND id = 42 -- comment", () => 1);
         }
 
-        var dbSpan = rec.Spans().Single(s => s.DisplayName == "SELECT orders");
+        var dbSpan = rec.Spans().Single(s => s.DisplayName == "SELECT users");
+        Assert.Equal("orders", dbSpan.GetTagItem("db.namespace"));
         Assert.Equal("SELECT * FROM users WHERE email = ? AND id = ?", dbSpan.GetTagItem("db.query.text"));
         Assert.Contains(rec.Metrics(), m => m.Name == "db.client.operation.duration");
     }
