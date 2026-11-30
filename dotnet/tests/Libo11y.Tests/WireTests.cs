@@ -219,6 +219,83 @@ public sealed class WireTests
         Assert.Equal(2, dropped.AsInt);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LogFanOut_IsolatesNestedAttributesFromOtherCallbacks(bool mutateInProcessor)
+    {
+        const string headerKey = "http.request.header";
+        const string secretKey = "authorization";
+        using var receiver = new OtlpHttpReceiver();
+        var records = new List<O11yLogRecord>();
+        Dictionary<string, object?>? mutated = null;
+        var options = BufferedLogOptions(receiver, "wire-log-callback-isolation");
+        if (mutateInProcessor)
+            options.LogProcessors.Add(new EnrichOnEnd<SdkLogRecord>(log =>
+                Mutate(Assert.Single(log.Attributes!, attribute => attribute.Key == headerKey).Value)));
+        else
+            options.ExtraLogSinks.Add(record => Mutate(record.Attributes[headerKey]));
+        options.ExtraLogSinks.Add(records.Add);
+        using var telemetry = O11y.Init(options);
+        telemetry.Log(LogLevel.Information, "request", new Dictionary<string, object?>
+        {
+            [headerKey] = new Dictionary<string, object?> { ["content-length"] = 42 },
+        });
+
+        Assert.NotNull(mutated);
+        Assert.Equal("synthetic credential", mutated[secretKey]);
+        Assert.Empty(receiver.LogRequests);
+        Assert.True(telemetry.Shutdown(TimeSpan.FromSeconds(5)).IsOk);
+        var exported = Assert.Single(receiver.DecodeLogs().SelectMany(batch => batch.ResourceLogs)
+            .SelectMany(resource => resource.ScopeLogs).SelectMany(scope => scope.LogRecords));
+        var wireHeaders = Attribute(exported.Attributes, headerKey).KvlistValue;
+        Assert.NotNull(wireHeaders);
+        Assert.DoesNotContain(wireHeaders.Values, header => header.Key == secretKey);
+        Assert.Equal(42, Attribute(wireHeaders.Values, "content-length").IntValue);
+        var sinkHeaders = Assert.IsType<Dictionary<string, object?>>(Assert.Single(records).Attributes[headerKey]);
+        Assert.DoesNotContain(secretKey, sinkHeaders.Keys);
+        Assert.Equal(42, sinkHeaders["content-length"]);
+
+        void Mutate(object? value)
+        {
+            var headers = Assert.IsType<Dictionary<string, object?>>(value);
+            headers[secretKey] = "synthetic credential";
+            mutated = headers;
+        }
+    }
+
+    [Fact]
+    public void BatchedOtlpLog_ExportsBytesPresentAtEmission()
+    {
+        using var receiver = new OtlpHttpReceiver();
+        using var telemetry = O11y.Init(BufferedLogOptions(receiver, "wire-log-caller-bytes"));
+        byte[] payload = [1, 2, 3];
+        telemetry.Log(LogLevel.Information, "request", new Dictionary<string, object?> { ["app.payload"] = payload });
+        Assert.Empty(receiver.LogRequests);
+        payload[0] = 9;
+
+        Assert.True(telemetry.Shutdown(TimeSpan.FromSeconds(5)).IsOk);
+        var log = Assert.Single(receiver.DecodeLogs().SelectMany(batch => batch.ResourceLogs)
+            .SelectMany(resource => resource.ScopeLogs).SelectMany(scope => scope.LogRecords));
+        Assert.Equal(new byte[] { 1, 2, 3 }, Attribute(log.Attributes, "app.payload").BytesValue.ToByteArray());
+    }
+
+    private static O11yOptions BufferedLogOptions(OtlpHttpReceiver receiver, string serviceName) => new()
+    {
+        ServiceName = serviceName,
+        Environment = "test",
+        ConsoleEnabled = false,
+        RuntimeMetrics = false,
+        Env = new Dictionary<string, string>
+        {
+            ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+            ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
+            ["OTEL_BLRP_SCHEDULE_DELAY"] = "60000",
+            ["OTEL_TRACES_EXPORTER"] = "none",
+            ["OTEL_METRICS_EXPORTER"] = "none",
+        },
+    };
+
     [Fact]
     public void Recorder_VerifiesThreeWayReconciliationTriangle()
     {
