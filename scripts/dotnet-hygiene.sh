@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="${1:-dotnet/src}"
+root="${1:-dotnet/src}"
+pattern='Console\.Write(Line)?[[:space:]]*\(|Debug\.Write(Line)?[[:space:]]*\(|Debugger\.Break[[:space:]]*\('
 
-fail=0
-while IFS= read -r -d '' file; do
-  # Allow Console.* in Libo11y.Cli and O11y.cs (default Console.Out writer)
-  case "$file" in
-    */Libo11y.Cli/*|*/Generated/*) continue ;;
-  esac
-  if grep -nE 'Console\.Write(Line)?\s*\(|Debug\.Write(Line)?\s*\(|Debugger\.Break\s*\(' "$file" >/dev/null 2>&1; then
-    echo "dotnet-hygiene: disallowed debug/console write in $file:" >&2
-    grep -nE 'Console\.Write(Line)?\s*\(|Debug\.Write(Line)?\s*\(|Debugger\.Break\s*\(' "$file" >&2
-    fail=1
-  fi
-done < <(find "$ROOT" -type f -name '*.cs' -print0)
+# A pipeline lets pipefail report a failed traversal alongside scan results.
+find "$root" -type f -name '*.cs' -print0 | (
+  failed=0
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      */Libo11y.Cli/*|*/Generated/*) continue ;;
+    esac
+    if matches="$(grep -nE -- "$pattern" "$file")"; then
+      printf 'dotnet-hygiene: disallowed debug/console write in %s:\n%s\n' "$file" "$matches" >&2
+      failed=1
+    elif [[ $? -ne 1 ]]; then
+      failed=1
+    fi
+  done
 
-exit "$fail"
+  exit "$failed"
+)
