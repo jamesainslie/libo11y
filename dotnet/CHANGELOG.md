@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sample and export ASP.NET Core, HTTP client, and database spans with the supplied telemetry handle. Keep their instrumentation scope names stable.
 - Preserve `ILogger` categories and apply the log policy to structured scope attributes. Report enablement according to the sink configuration, the level threshold, and `ForceEmit`.
 - Keep explicit event names consistent across sinks, including when an attribute replacer rewrites fields.
+- Contain log preparation and console serialization failures. Prevent recursive logging within one handle and allow deferred logging after the original emission completes.
 
 ## [0.1.0] - 2026-11-28
 
