@@ -373,7 +373,7 @@ class _ObservedRawProxy:
             self._exchange.end_span()
         return n
 
-    def stream(
+    def _stream(
         self, amt: int | None = 65536, decode_content: bool | None = None
     ) -> Iterator[bytes]:
         if amt == 0:
@@ -451,7 +451,8 @@ class _ObservedRawProxy:
             self._exchange.end_span()
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+        attr = getattr(self._inner, name)
+        return self._stream if name == "stream" else attr
 
     def __setattr__(self, name: str, value: Any) -> None:
         setattr(self._inner, name, value)
