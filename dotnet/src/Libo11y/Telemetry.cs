@@ -47,6 +47,7 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     public SensitivityPolicy Policy { get; }
     public TimeSpan ShutdownTimeout { get; }
     internal HttpRequestMethods HttpMethods { get; }
+    internal O11yLogRouter LogRouter => _logRouter;
 
     internal Telemetry(
         TracerProvider? tracerProvider,

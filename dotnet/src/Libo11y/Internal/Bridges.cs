@@ -305,6 +305,8 @@ internal sealed class O11yLoggerProvider(O11yLogRouter router) : ILoggerProvider
 {
     private IExternalScopeProvider _scopes = new LoggerExternalScopeProvider();
 
+    public O11yLoggerProvider(Telemetry telemetry) : this(telemetry.LogRouter) { }
+
     public void SetScopeProvider(IExternalScopeProvider scopeProvider) => _scopes = scopeProvider;
     public ILogger CreateLogger(string categoryName) => new O11yCategoryLogger(this, router, categoryName);
     public void Dispose() { }

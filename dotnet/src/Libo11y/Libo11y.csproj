@@ -8,6 +8,7 @@
     <InternalsVisibleTo Include="Libo11y.AspNetCore" />
     <InternalsVisibleTo Include="Libo11y.Db" />
     <ProjectReference Include="..\Libo11y.Spec\Libo11y.Spec.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.0" />
     <PackageReference Include="OpenTelemetry" Version="1.21.0" />
     <PackageReference Include="OpenTelemetry.Exporter.Console" Version="1.21.0" />
     <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.21.0" />

@@ -59,6 +59,28 @@ using (var span = source.StartActivity("startup"))
 
 Use `O11y.Init(options)` for non-global handles in tests and dependency injection.
 
+### Generic Host and ASP.NET Core
+
+Register a telemetry handle through `builder.Services` on a Generic Host
+or `WebApplication` builder.
+
+```csharp
+using Libo11y;
+using Microsoft.Extensions.Logging;
+
+builder.Services.AddO11y(options =>
+{
+    options.ServiceName = "inventory";
+    options.Environment = "production";
+});
+builder.Logging.ClearProviders().AddO11y();
+```
+
+The logging registration routes `ILogger` records through the libo11y policy.
+The host shuts down the handle it created after hosted services stop.
+For ASP.NET Core, call `app.UseO11y()` from `Libo11y.AspNetCore` after building
+the app. Middleware options can supply a different telemetry handle.
+
 ### Propagation and sampling
 
 `OTEL_PROPAGATORS` accepts a comma-separated list of case-sensitive names.
