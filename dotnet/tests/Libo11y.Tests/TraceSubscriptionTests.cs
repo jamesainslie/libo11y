@@ -579,6 +579,67 @@ public sealed class TraceSubscriptionTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BatchedOtlp_ExportsTheClassifiedSpanDespiteLaterMutations(bool mutateInStopListener)
+    {
+        const string sourceName = "batched-otlp-late-mutation";
+        const string secretKey = "http.request.header.authorization";
+        using var receiver = new OtlpHttpReceiver();
+        var processor = new TrackingSpanProcessor();
+        using var telemetry = O11y.Init(new O11yOptions
+        {
+            ServiceName = sourceName,
+            Environment = "test",
+            ConsoleEnabled = false,
+            RuntimeMetrics = false,
+            SpanProcessors = [processor],
+            Env = new Dictionary<string, string>
+            {
+                ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+                ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
+                ["OTEL_BSP_SCHEDULE_DELAY"] = "60000",
+                ["OTEL_METRICS_EXPORTER"] = "none",
+                ["OTEL_LOGS_EXPORTER"] = "none",
+            },
+        });
+        using var source = new ActivitySource(sourceName);
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(candidate, source),
+            ActivityStopped = Mutate,
+        };
+        if (mutateInStopListener) ActivitySource.AddActivityListener(listener);
+
+        using var span = source.StartActivity("request");
+        Assert.NotNull(span);
+        span.SetTag("app.operation", "checkout");
+        span.AddEvent(new ActivityEvent("received"));
+        span.Stop();
+        if (!mutateInStopListener) Mutate(span);
+
+        Assert.Same(span, processor.StartedSpan);
+        Assert.Same(span, processor.EndedSpan);
+        Assert.Equal("synthetic credential", span.GetTagItem(secretKey));
+        Assert.Empty(receiver.TraceRequests);
+        Assert.True(telemetry.Shutdown(TimeSpan.FromSeconds(5)).IsOk);
+
+        var exported = Assert.Single(receiver.DecodeTraces().SelectMany(batch => batch.ResourceSpans)
+            .SelectMany(resource => resource.ScopeSpans).SelectMany(scope => scope.Spans));
+        Assert.Equal(span.SpanId.ToHexString(), Convert.ToHexStringLower(exported.SpanId.Span));
+        Assert.DoesNotContain(exported.Attributes, attribute => attribute.Key == secretKey);
+        Assert.Equal("checkout", Assert.Single(exported.Attributes, attribute => attribute.Key == "app.operation").Value.StringValue);
+        Assert.Equal("received", Assert.Single(exported.Events).Name);
+
+        static void Mutate(Activity activity)
+        {
+            activity.SetTag(secretKey, "synthetic credential");
+            activity.SetTag("app.operation", "changed");
+            activity.AddEvent(new ActivityEvent("late"));
+        }
+    }
+
     private static Activity StartSpanWithLabels(ActivitySource source, string[] spanLabels, string[] eventLabels, string[] linkLabels)
     {
         var linked = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);

@@ -28,7 +28,7 @@ internal sealed class ActivityProcessorChain : CompositeProcessor<Activity>
     public override void OnEnd(Activity data)
     {
         _callbacks.End(data);
-        if (_bufferedExport && data.Recorded && ActivitySnapshot.HasArrayAttributes(data))
+        if (_bufferedExport && data.Recorded)
         {
             if (ActivitySnapshot.TryCopy(data, clearRecorded: false) is { } snapshot) base.OnEnd(snapshot);
             return;

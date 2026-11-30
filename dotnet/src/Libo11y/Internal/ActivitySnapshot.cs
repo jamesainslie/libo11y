@@ -51,21 +51,14 @@ internal static class ActivitySnapshot
         }
         catch (Exception ex) when (ex is MemberAccessException or TypeLoadException or InvalidProgramException or NotSupportedException)
         {
-            // Shared input must never fall back to a mutable activity seen by another policy.
+            // Shared delivery and buffered export require an independent activity.
             if (Interlocked.Exchange(ref _unavailable, 1) == 0)
-                Trace.TraceWarning("o11y: shared span omitted because the runtime could not copy its activity state");
+                Trace.TraceWarning("o11y: span omitted because the runtime could not copy its activity state");
             return null;
         }
     }
 
-    internal static bool HasArrayAttributes(Activity source) => HasArray(source.TagObjects)
-        || source.Events.Any(item => HasArray(item.Tags))
-        || source.Links.Any(link => link.Tags is { } tags && HasArray(tags));
-
     internal static object? CopyAttributeValue(object? value) => value is Array array ? array.Clone() : value;
-
-    private static bool HasArray(IEnumerable<KeyValuePair<string, object?>> tags) =>
-        tags.Any(tag => tag.Value is Array);
 
     private static ActivityTagsCollection CopyTags(IEnumerable<KeyValuePair<string, object?>> tags) =>
         new(tags.Select(tag => new KeyValuePair<string, object?>(tag.Key, CopyAttributeValue(tag.Value))));
