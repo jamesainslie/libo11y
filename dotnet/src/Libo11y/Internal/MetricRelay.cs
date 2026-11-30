@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Text.RegularExpressions;
 
@@ -21,16 +22,18 @@ internal sealed class MetricRelay : IDisposable
     private readonly OwnedScope _owner;
     private readonly ExportScope _exportScope = new();
     private readonly SensitivityPolicy _policy;
+    private readonly TraceSources? _traces;
     private readonly Predicate<string>[] _names;
     private readonly MeterListener _listener;
     private readonly object _gate = new();
     private readonly Dictionary<Meter, Registration> _registrations = new(ReferenceEqualityComparer.Instance);
     private bool _disposed;
 
-    public MetricRelay(OwnedScope owner, SensitivityPolicy policy, IEnumerable<string> names)
+    public MetricRelay(OwnedScope owner, SensitivityPolicy policy, IEnumerable<string> names, TraceSources? traces)
     {
         _owner = owner;
         _policy = policy;
+        _traces = traces;
         _names = names.Select(MatchName).ToArray();
         _listener = new MeterListener
         {
@@ -65,13 +68,37 @@ internal sealed class MetricRelay : IDisposable
             if (state is not Record<T> record) return;
             try
             {
-                record(value, _policy.ClassifyMetricTags(tags));
+                var classified = _policy.ClassifyMetricTags(tags);
+                if (Activity.Current is { Recorded: true } activity && _traces?.IsSampledOut(activity) == true)
+                    RecordWithoutActivity(record, value, classified);
+                else
+                    record(value, classified);
             }
             catch
             {
                 // A failing tag renderer or listener must not interrupt the caller.
             }
         });
+    }
+
+    private static void RecordWithoutActivity<T>(Record<T> record, T value, KeyValuePair<string, object?>[] tags)
+        where T : struct
+    {
+        // The SDK reads Activity.Current during recording. A scoped execution context
+        // also restores a stopped activity when a span-end processor records a metric.
+        bool flowSuppressed = ExecutionContext.IsFlowSuppressed();
+        if (flowSuppressed) ExecutionContext.RestoreFlow();
+        var context = ExecutionContext.Capture()!;
+        if (flowSuppressed) ExecutionContext.SuppressFlow();
+
+        ExecutionContext.Run(context, static state =>
+        {
+            var (record, value, tags, flowSuppressed) =
+                ((Record<T>, T, KeyValuePair<string, object?>[], bool))state!;
+            if (flowSuppressed) ExecutionContext.SuppressFlow();
+            Activity.Current = null;
+            record(value, tags);
+        }, (record, value, tags, flowSuppressed));
     }
 
     private void InstrumentPublished(Instrument instrument, MeterListener listener)

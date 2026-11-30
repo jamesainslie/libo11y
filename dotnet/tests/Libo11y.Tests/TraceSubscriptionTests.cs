@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Text;
 using Libo11y.Testing;
 using OpenTelemetry;
@@ -70,6 +71,140 @@ public sealed class TraceSubscriptionTests
 
         Assert.Equal(context, Assert.Single(first.SpanSnapshots()).Context);
         Assert.Equal(context, Assert.Single(second.SpanSnapshots()).Context);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedSource_ParentBasedSamplerUsesItsOwnLocalParentDecision(bool droppingHandleFirst)
+    {
+        const string sourceName = "shared-subscription-parent-sampling";
+        using var first = CreateRecorder(droppingHandleFirst);
+        using var second = CreateRecorder(!droppingHandleFirst);
+        var recording = droppingHandleFirst ? second : first;
+        var dropping = droppingHandleFirst ? first : second;
+        using var source = new ActivitySource(sourceName);
+        using var root = source.StartActivity("root");
+        Assert.NotNull(root);
+        Assert.True(root.Recorded);
+        using var child = source.StartActivity("child");
+        Assert.NotNull(child);
+        child.Stop();
+        root.Stop();
+
+        Assert.Empty(dropping.Spans());
+        var exported = recording.Spans();
+        Assert.Equal(2, exported.Count);
+        Assert.Equal(root.Context, Assert.Single(exported, span => span.DisplayName == "root").Context);
+        var exportedChild = Assert.Single(exported, span => span.DisplayName == "child");
+        Assert.Equal(child.Context, exportedChild.Context);
+        Assert.Equal(root.SpanId, exportedChild.ParentSpanId);
+
+        O11yRecorder CreateRecorder(bool drop) => new(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = drop ? new ParentBasedSampler(new AlwaysOffSampler()) : new AlwaysOnSampler();
+        });
+    }
+
+    [Fact]
+    public void SharedSource_ParentBasedSamplerHonorsAnExplicitRemoteParent()
+    {
+        const string sourceName = "shared-subscription-remote-parent";
+        using var dropping = new O11yRecorder(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Sampler = new ParentBasedSampler(new AlwaysOffSampler());
+        });
+        using var sampled = new O11yRecorder(options => options.ActivitySources = [sourceName]);
+        using var source = new ActivitySource(sourceName);
+        using var root = source.StartActivity("root");
+        Assert.NotNull(root);
+        var remote = new ActivityContext(root.TraceId, root.SpanId, root.ActivityTraceFlags, isRemote: true);
+        using var child = source.StartActivity("remote-child", ActivityKind.Server, remote);
+        Assert.NotNull(child);
+        child.Stop();
+        root.Stop();
+
+        var exported = Assert.Single(dropping.Spans());
+        Assert.Equal(child.Context, exported.Context);
+        Assert.Equal(remote.SpanId, exported.ParentSpanId);
+    }
+
+    [Theory]
+    [InlineData(false, false, ExemplarFilterMode.TraceBased)]
+    [InlineData(false, true, ExemplarFilterMode.TraceBased)]
+    [InlineData(true, false, ExemplarFilterMode.TraceBased)]
+    [InlineData(true, true, ExemplarFilterMode.TraceBased)]
+    [InlineData(true, false, ExemplarFilterMode.AlwaysOn)]
+    [InlineData(true, true, ExemplarFilterMode.AlwaysOn)]
+    public void SharedSource_ExemplarsUseTheHandlesOwnSamplingDecision(
+        bool recordOnly, bool unsampledHandleFirst, ExemplarFilterMode filter)
+    {
+        const string sourceName = "shared-subscription-exemplar";
+        using var first = CreateRecorder(unsampledHandleFirst);
+        using var second = CreateRecorder(!unsampledHandleFirst);
+        var sampled = unsampledHandleFirst ? second : first;
+        var unsampled = unsampledHandleFirst ? first : second;
+        using var source = new ActivitySource(sourceName);
+        using var meter = new Meter(sourceName);
+        var counter = meter.CreateCounter<long>("shared.measurements");
+        using var span = source.StartActivity("request");
+        Assert.NotNull(span);
+        if (unsampledHandleFirst)
+        {
+            using var flow = ExecutionContext.SuppressFlow();
+            Record();
+            Assert.True(ExecutionContext.IsFlowSuppressed());
+        }
+        else
+        {
+            Record();
+        }
+        Assert.Same(span, Activity.Current);
+        Assert.True(span.Recorded);
+        span.Stop();
+
+        Assert.Empty(unsampled.Spans());
+        Assert.Equal(span.Context, Assert.Single(sampled.Spans()).Context);
+        var sampledPoint = ReadPoint(sampled);
+        var exemplar = Assert.Single(sampledPoint.Exemplars);
+        Assert.Equal(span.TraceId, exemplar.TraceId);
+        Assert.Equal(span.SpanId, exemplar.SpanId);
+
+        var unsampledPoint = ReadPoint(unsampled);
+        if (filter == ExemplarFilterMode.AlwaysOn)
+        {
+            var uncorrelated = Assert.Single(unsampledPoint.Exemplars);
+            Assert.Equal(default, uncorrelated.TraceId);
+            Assert.Equal(default, uncorrelated.SpanId);
+            Assert.Equal(5, uncorrelated.LongValue);
+        }
+        else
+        {
+            Assert.Empty(unsampledPoint.Exemplars);
+        }
+
+        void Record() => counter.Add(5, new KeyValuePair<string, object?>("app.operation", "checkout"));
+
+        O11yRecorder CreateRecorder(bool unsampled) => new(options =>
+        {
+            options.ActivitySources = [sourceName];
+            options.Meters = [sourceName];
+            options.Sampler = unsampled
+                ? recordOnly ? new RecordOnlySampler() : new AlwaysOffSampler()
+                : new AlwaysOnSampler();
+            options.ExemplarFilter = filter;
+        });
+
+        static RecordedMetricPoint ReadPoint(O11yRecorder recorder)
+        {
+            var metric = Assert.Single(recorder.MetricSnapshots(), metric => metric.Name == "shared.measurements");
+            var point = Assert.Single(metric.Points);
+            Assert.Equal(5, point.LongValue);
+            Assert.Equal("checkout", point.Attributes["app.operation"]);
+            return point;
+        }
     }
 
     [Theory]

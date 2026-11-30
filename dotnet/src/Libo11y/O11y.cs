@@ -412,7 +412,8 @@ public static class O11y
         {
             var meterNames = new List<string>(options.Meters) { res.ServiceName, "libo11y*" };
             if (options.RuntimeMetrics) meterNames.Add("System.Runtime");
-            var relay = new MetricRelay(metricScope, policy, meterNames);
+            var relay = new MetricRelay(metricScope, policy, meterNames,
+                exemplarFilter == ExemplarFilterMode.AlwaysOff ? null : traceSources);
             Own(relay);
 
             var mb = Sdk.CreateMeterProviderBuilder()
