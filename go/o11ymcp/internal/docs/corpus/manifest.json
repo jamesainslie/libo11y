@@ -312,8 +312,8 @@
       "path": "dotnet/README.md",
       "title": "libo11y (.NET)",
       "category": "readme",
-      "sha256": "63ab74cb37ba663ce7f80cd3736d3ddc79a813949a48fe4abfbdb7d2da228784",
-      "bytes": 8750
+      "sha256": "3fb928df76a28471193265cbb3331de4fadb6cfbcac2bad88b571068a1ef92e1",
+      "bytes": 9418
     },
     {
       "path": "go/README.md",

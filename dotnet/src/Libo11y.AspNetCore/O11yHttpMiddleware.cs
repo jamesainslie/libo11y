@@ -5,6 +5,7 @@ using Libo11y.Spec;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry;
 using OpenTelemetry.Context;
 using OpenTelemetry.Context.Propagation;
@@ -48,10 +49,15 @@ public sealed class O11yHttpMiddleware
     private readonly Histogram<double>? _durationHist;
 
     public O11yHttpMiddleware(RequestDelegate next, O11yHttpMiddlewareOptions? options = null)
+        : this(next, options, options?.Telemetry)
+    {
+    }
+
+    internal O11yHttpMiddleware(RequestDelegate next, O11yHttpMiddlewareOptions? options, Telemetry? telemetry)
     {
         _next = next;
         _options = options ?? new O11yHttpMiddlewareOptions();
-        _telemetry = _options.Telemetry;
+        _telemetry = telemetry;
         _source = _telemetry is null ? DefaultSource : _telemetry.GetIntegrationActivitySource(TraceSources.AspNetCore);
         if (_telemetry is not null)
         {
@@ -265,6 +271,14 @@ public sealed class O11yHttpMiddleware
 
 public static class O11yApplicationBuilderExtensions
 {
-    public static IApplicationBuilder UseO11y(this IApplicationBuilder app, O11yHttpMiddlewareOptions? options = null) =>
-        app.UseMiddleware<O11yHttpMiddleware>(options ?? new O11yHttpMiddlewareOptions());
+    /// <summary>Adds HTTP middleware using the explicit or registered telemetry handle.</summary>
+    public static IApplicationBuilder UseO11y(this IApplicationBuilder app, O11yHttpMiddlewareOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+        return app.Use(next =>
+        {
+            var telemetry = options?.Telemetry ?? app.ApplicationServices.GetService<Telemetry>();
+            return new O11yHttpMiddleware(next, options, telemetry).InvokeAsync;
+        });
+    }
 }
