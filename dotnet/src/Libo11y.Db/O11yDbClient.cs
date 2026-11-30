@@ -11,6 +11,10 @@ namespace Libo11y.Db;
 public sealed class O11yDbClient
 {
     private static readonly ActivitySource DefaultSource = new(TraceSources.Db, O11y.Version);
+    private static readonly InstrumentAdvice<double> DurationAdvice = new()
+    {
+        HistogramBucketBoundaries = Array.AsReadOnly<double>([0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10]),
+    };
 
     private readonly ActivitySource? _source;
     private readonly string _dbSystem;
@@ -37,7 +41,8 @@ public sealed class O11yDbClient
             _durationHist = meter.CreateHistogram<double>(
                 "db.client.operation.duration",
                 unit: "s",
-                description: "Duration of database client operations.");
+                description: "Duration of database client operations.",
+                advice: DurationAdvice);
         }
     }
 

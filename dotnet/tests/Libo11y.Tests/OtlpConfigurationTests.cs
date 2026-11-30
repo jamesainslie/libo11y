@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Libo11y.AspNetCore;
+using Libo11y.Db;
 using Libo11y.Spec;
 using Libo11y.Testing;
 using Microsoft.AspNetCore.Builder;
@@ -545,6 +546,71 @@ public sealed class OtlpConfigurationTests
         {
             System.Environment.SetEnvironmentVariable(variable, original);
         }
+    }
+
+    [Theory]
+    [InlineData("http.server.request.duration", false)]
+    [InlineData("http.client.request.duration", false)]
+    [InlineData("db.client.operation.duration", false)]
+    [InlineData("http.server.request.duration", true)]
+    public async Task IntegrationDuration_ExportsExplicitBucketsInSeconds(string instrument, bool customBuckets)
+    {
+        using var receiver = new OtlpHttpReceiver();
+        var env = new Dictionary<string, string>
+        {
+            ["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.Endpoint,
+            ["OTEL_TRACES_EXPORTER"] = "none",
+            ["OTEL_LOGS_EXPORTER"] = "none",
+        };
+        var options = OtlpOptions("integration-duration", env);
+        if (customBuckets) options.HistogramBuckets[instrument] = [0.02, 0.2];
+        using var telemetry = O11y.Init(options);
+
+        switch (instrument)
+        {
+            case "http.server.request.duration":
+                var middleware = new O11yHttpMiddleware(_ => Task.CompletedTask,
+                    new O11yHttpMiddlewareOptions { Telemetry = telemetry });
+                var context = new DefaultHttpContext();
+                context.Request.Method = "GET";
+                await middleware.InvokeAsync(context);
+                break;
+            case "http.client.request.duration":
+                using (var client = new HttpClient(new O11yHttpMessageHandler(telemetry, innerHandler: new OkHttpHandler())))
+                {
+                    using var response = await client.GetAsync("https://example.test/");
+                }
+                break;
+            case "db.client.operation.duration":
+                new O11yDbClient("postgresql", telemetry: telemetry).Execute("SELECT 1", () => 1);
+                break;
+        }
+        Assert.True(telemetry.ForceFlush());
+
+        var request = Assert.Single(receiver.MetricRequests);
+        var metric = Assert.Single(ReadMetricMessages(request.Body), message =>
+            Encoding.UTF8.GetString(ReadMessages(message, 1).Single()) == instrument);
+        Assert.Equal("s", Encoding.UTF8.GetString(Assert.Single(ReadMessages(metric, 3))));
+        var histogram = Assert.Single(ReadMessages(metric, 9));
+        var point = Assert.Single(ReadMessages(histogram, 1));
+        byte[] packedBounds = Assert.Single(ReadMessages(point, 7));
+        using var bounds = new BinaryReader(new MemoryStream(packedBounds));
+        var actual = new List<double>();
+        while (bounds.BaseStream.Position < bounds.BaseStream.Length) actual.Add(bounds.ReadDouble());
+
+        double[] expected = (instrument, customBuckets) switch
+        {
+            (_, true) => [0.02, 0.2],
+            ("db.client.operation.duration", _) => [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10],
+            _ => [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10],
+        };
+        Assert.Equal(expected, actual);
+    }
+
+    private sealed class OkHttpHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
     }
 
     private static Dictionary<string, long> ReadSumTemporalities(byte[] request) =>

@@ -26,8 +26,15 @@ public sealed class O11yHttpMiddlewareOptions
 
 public sealed class O11yHttpMiddleware
 {
-    public static readonly double[] HttpDurationBuckets =
-        [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
+    private static readonly IReadOnlyList<double> DurationBoundaries = Array.AsReadOnly<double>(
+        [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0]);
+
+    public static readonly double[] HttpDurationBuckets = [.. DurationBoundaries];
+
+    internal static InstrumentAdvice<double> DurationAdvice { get; } = new()
+    {
+        HistogramBucketBoundaries = DurationBoundaries,
+    };
 
     private sealed class RouteBox { public string? Route; }
 
@@ -53,7 +60,8 @@ public sealed class O11yHttpMiddleware
             _durationHist = meter.CreateHistogram<double>(
                 "http.server.request.duration",
                 unit: "s",
-                description: "Duration of HTTP server requests.");
+                description: "Duration of HTTP server requests.",
+                advice: DurationAdvice);
         }
     }
 
