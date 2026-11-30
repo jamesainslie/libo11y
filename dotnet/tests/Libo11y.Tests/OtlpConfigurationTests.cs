@@ -168,21 +168,36 @@ public sealed class OtlpConfigurationTests
         Assert.DoesNotContain("private-token", error.ToString());
     }
 
-    [Fact]
-    public void Headers_DecodeEscapesOnceAndLetSignalHeadersOverrideGeneralHeaders()
+    [Theory]
+    [InlineData("x-routing=one%2Ctwo%3Dthree%2525", "one,two=three%25", false)]
+    [InlineData("invalid-header", null, false)]
+    [InlineData(null, "general", true)]
+    [InlineData("   ", "general", true)]
+    public void Headers_SelectOneListPerSignalAndDecodeEscapesOnce(
+        string? traceHeaders, string? expectedTraceRoute, bool useGeneralHeaders)
     {
-        using var receiver = new OtlpHttpReceiver();
-        var env = TraceEnvironment(receiver.Endpoint);
-        env["OTEL_EXPORTER_OTLP_HEADERS"] = "x-general=value,X-Routing=general";
-        env["OTEL_EXPORTER_OTLP_TRACES_HEADERS"] = "x-routing=one%2Ctwo%3Dthree%2525";
+        using var generalCollector = new OtlpHttpReceiver();
+        using var traceCollector = new OtlpHttpReceiver();
+        var env = TraceEnvironment(generalCollector.Endpoint);
+        env["OTEL_LOGS_EXPORTER"] = "otlp";
+        env["OTEL_EXPORTER_OTLP_HEADERS"] = "x-general=general-test-token,X-Routing=general";
+        env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = traceCollector.Endpoint + "/v1/traces";
+        if (traceHeaders is not null) env["OTEL_EXPORTER_OTLP_TRACES_HEADERS"] = traceHeaders;
 
         using var telemetry = O11y.Init(OtlpOptions("otlp-headers", env));
+        telemetry.Log(LogLevel.Information, "exported log");
         ExportSpan(telemetry, "otlp-headers");
 
-        var request = Assert.Single(receiver.TraceRequests);
-        Assert.Equal("value", request.Headers["x-general"]);
-        Assert.Equal("one,two=three%25", request.Headers["x-routing"]);
-        Assert.DoesNotContain("two", request.Headers.Keys);
+        var logRequest = Assert.Single(generalCollector.LogRequests);
+        Assert.Equal("general-test-token", logRequest.Headers["x-general"]);
+        Assert.Equal("general", logRequest.Headers["x-routing"]);
+        Assert.Empty(generalCollector.TraceRequests);
+        Assert.Empty(traceCollector.LogRequests);
+
+        var traceRequest = Assert.Single(traceCollector.TraceRequests);
+        Assert.Equal(expectedTraceRoute, traceRequest.Headers.GetValueOrDefault("x-routing"));
+        Assert.Equal(useGeneralHeaders, traceRequest.Headers.ContainsKey("x-general"));
+        Assert.DoesNotContain("two", traceRequest.Headers.Keys);
     }
 
     [Fact]
