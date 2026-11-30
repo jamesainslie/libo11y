@@ -6641,6 +6641,31 @@ When a propagation filter is set, the sockets transport returns redirects
 to the caller for a new propagation decision. Other custom transports
 control their own header injection and redirects.
 
+### Database instrumentation
+
+Create an `O11yDbClient` for a database and pass it the application's
+telemetry handle. With an open ADO.NET connection, create a command as usual.
+
+```csharp
+using Libo11y.Db;
+
+var db = new O11yDbClient("postgresql", dbNamespace: "orders", telemetry: telemetry);
+using var command = connection.CreateCommand();
+command.CommandText = "SELECT COUNT(*) FROM orders";
+var count = await db.ExecuteScalarAsync(command, cancellationToken);
+```
+
+`ExecuteNonQuery`, `ExecuteScalar`, and `ExecuteReader` have synchronous and
+asynchronous forms. The caller owns the connection, command, and any returned
+reader. Reader instrumentation measures the call that opens the reader.
+`ExecuteAsync` also accepts a cancellation-aware delegate for other drivers.
+
+Each call records `db.client.operation.duration` when telemetry is supplied.
+Client spans require an active parent. For supported SQL dialects, text
+commands can include `db.query.text` after literal sanitization. Stored
+procedure commands use the operation label `CALL`. Table-direct commands
+use `SELECT`. Both omit the command text.
+
 ### Logging
 
 Use `telemetry.LoggerFactory.CreateLogger("checkout.payments")` to set the
