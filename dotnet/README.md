@@ -83,6 +83,11 @@ replace the defaults with a comma-separated list of case-sensitive methods.
 `/health/[12]` matches either numbered health route. A malformed pattern
 matches no request.
 
+ASP.NET Core spans record nonempty queries in `url.query`. Server and client
+spans mask signing parameters and common credential keys such as
+`access_token` and `api_key`. Matching is case-insensitive and also checks
+percent-encoded key names.
+
 ### Logging
 
 Use `telemetry.LoggerFactory.CreateLogger("checkout.payments")` to set the

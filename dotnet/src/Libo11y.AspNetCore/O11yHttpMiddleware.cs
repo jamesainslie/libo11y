@@ -137,6 +137,10 @@ public sealed class O11yHttpMiddleware
         if (originalMethod is not null) activity?.SetTag("http.request.method_original", originalMethod);
         activity?.SetTag("url.path", rawPath);
         activity?.SetTag("url.scheme", scheme);
+        if (activity is { IsAllDataRequested: true } && context.Request.QueryString.Value is { Length: > 1 } query)
+        {
+            activity.SetTag("url.query", HttpQuery.Redact(query[1..]));
+        }
         if (!string.IsNullOrEmpty(initialRoute)) activity?.SetTag("http.route", initialRoute);
         if (context.Request.Host.HasValue)
         {

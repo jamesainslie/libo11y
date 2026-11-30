@@ -427,12 +427,12 @@ public sealed class IntegrationsTests
     }
 
     [Fact]
-    public async Task HttpMessageHandler_RedactsPresignedQueryValuesOnlyInTelemetry()
+    public async Task HttpMessageHandler_RedactsSensitiveQueryValuesOnlyInTelemetry()
     {
         using var recorder = new O11yRecorder();
         const string query = "?color=blue%26green&X-Amz-Signature=one&X-Amz-Credential=two&" +
             "X-Amz-Security-Token=three&AWSAccessKeyId=four&Signature=five&%73ig=six&" +
-            "X-Goog-Signature=seven&sig=eight";
+            "X-Goog-Signature=seven&sig=eight&Access_Token=nine&token=ten&flag";
         using var client = new HttpClient(new O11yHttpMessageHandler(
             telemetry: recorder.Telemetry,
             innerHandler: new StubHttpHandler(request =>
@@ -443,7 +443,8 @@ public sealed class IntegrationsTests
         var span = Assert.Single(recorder.Spans());
         Assert.Equal("https://example.test/object?color=blue%26green&X-Amz-Signature=REDACTED&" +
             "X-Amz-Credential=REDACTED&X-Amz-Security-Token=REDACTED&AWSAccessKeyId=REDACTED&" +
-            "Signature=REDACTED&sig=REDACTED&X-Goog-Signature=REDACTED&sig=REDACTED",
+            "Signature=REDACTED&sig=REDACTED&X-Goog-Signature=REDACTED&sig=REDACTED&" +
+            "Access_Token=REDACTED&token=REDACTED&flag",
             span.GetTagItem("url.full"));
     }
 
