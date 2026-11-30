@@ -15,7 +15,7 @@ internal sealed class TraceSources : IDisposable
     private sealed class Owner;
 
     private static readonly ConditionalWeakTable<ActivitySource, Owner> Owners = new();
-    private static readonly string RecordingHandlesKey = $"libo11y.recording-handles.{Guid.NewGuid():N}";
+    private static readonly string SamplingDecisionsKey = $"libo11y.sampling-decisions.{Guid.NewGuid():N}";
     private readonly Dictionary<string, ActivitySource> _sources = new(StringComparer.Ordinal);
     private readonly Owner _owner = new();
     private readonly Predicate<string>[] _sharedNames;
@@ -38,7 +38,8 @@ internal sealed class TraceSources : IDisposable
             Sample = Sample,
             ActivityStarted = activity =>
             {
-                if (GetSamplingDecision(activity, out _) != SamplingDecision.Drop) _processors.OnStart(activity);
+                var decisions = GetSamplingDecisions(activity);
+                if (GetSamplingDecision(activity, decisions) != SamplingDecision.Drop) _processors.OnStart(activity);
             },
             ActivityStopped = OnActivityStopped,
         };
@@ -69,29 +70,55 @@ internal sealed class TraceSources : IDisposable
         ? ReferenceEquals(owner, _owner)
         : IsShared(source.Name);
 
-    private SamplingDecision GetSamplingDecision(Activity activity, out bool shared)
+    private static Dictionary<Owner, SamplingDecision>? GetSamplingDecisions(Activity activity)
     {
         // ActivitySource aggregates the sampling results of all listeners. Move our own
         // decisions from the creation tags to a custom property before processors run.
-        var recordingHandles = activity.GetCustomProperty(RecordingHandlesKey) as Dictionary<Owner, SamplingDecision>;
-        if (recordingHandles is null && activity.GetTagItem(RecordingHandlesKey) is Dictionary<Owner, SamplingDecision> sampled)
+        if (activity.GetCustomProperty(SamplingDecisionsKey) is Dictionary<Owner, SamplingDecision> decisions)
+            return decisions;
+        if (activity.GetTagItem(SamplingDecisionsKey) is Dictionary<Owner, SamplingDecision> sampled)
         {
-            activity.SetCustomProperty(RecordingHandlesKey, sampled);
-            activity.SetTag(RecordingHandlesKey, null);
-            recordingHandles = sampled;
+            activity.SetCustomProperty(SamplingDecisionsKey, sampled);
+            activity.SetTag(SamplingDecisionsKey, null);
+            return sampled;
         }
+        return null;
+    }
 
-        shared = recordingHandles is { Count: > 1 };
-        return !Volatile.Read(ref _disposed) && activity.IsAllDataRequested && !Sdk.SuppressInstrumentation
-            && recordingHandles is not null && recordingHandles.TryGetValue(_owner, out var decision)
+    private SamplingDecision GetSamplingDecision(Activity activity, Dictionary<Owner, SamplingDecision>? decisions) =>
+        !Volatile.Read(ref _disposed) && activity.IsAllDataRequested && !Sdk.SuppressInstrumentation
+            && decisions?.TryGetValue(_owner, out var decision) == true
             ? decision : SamplingDecision.Drop;
+
+    internal bool IsSampledOut(Activity activity) =>
+        GetSamplingDecisions(activity)?.TryGetValue(_owner, out var decision) == true
+        && decision != SamplingDecision.RecordAndSample;
+
+    private ActivityContext GetSamplerParent(ActivityContext context)
+    {
+        if (context.IsRemote || context.SpanId == default) return context;
+
+        for (var parent = Activity.Current; parent is not null; parent = parent.Parent)
+        {
+            if (parent.TraceId != context.TraceId || parent.SpanId != context.SpanId) continue;
+            if (GetSamplingDecisions(parent)?.TryGetValue(_owner, out var decision) != true) break;
+
+            var flags = decision == SamplingDecision.RecordAndSample
+                ? context.TraceFlags | ActivityTraceFlags.Recorded
+                : context.TraceFlags & ~ActivityTraceFlags.Recorded;
+            return new ActivityContext(context.TraceId, context.SpanId, flags, context.TraceState);
+        }
+        return context;
     }
 
     private void OnActivityStopped(Activity activity)
     {
-        var decision = GetSamplingDecision(activity, out bool shared);
+        var decisions = GetSamplingDecisions(activity);
+        var decision = GetSamplingDecision(activity, decisions);
         if (decision == SamplingDecision.Drop) return;
 
+        bool shared = decisions is { Count: > 1 }
+            && decisions.Values.Count(decision => decision != SamplingDecision.Drop) > 1;
         bool clearRecorded = decision == SamplingDecision.RecordOnly && activity.Recorded;
         if (!shared && !clearRecorded)
         {
@@ -110,7 +137,7 @@ internal sealed class TraceSources : IDisposable
         }
 
         var parameters = new SamplingParameters(
-            options.Parent, options.TraceId, options.Name, options.Kind, options.Tags, options.Links);
+            GetSamplerParent(options.Parent), options.TraceId, options.Name, options.Kind, options.Tags, options.Links);
         var decision = _sampler.ShouldSample(parameters);
         var result = decision.Decision switch
         {
@@ -119,17 +146,15 @@ internal sealed class TraceSources : IDisposable
             _ when options.Parent.TraceId == default || options.Parent.IsRemote => ActivitySamplingResult.PropagationData,
             _ => ActivitySamplingResult.None,
         };
-        if (result >= ActivitySamplingResult.AllData)
+        var tags = options.SamplingTags;
+        if (tags[SamplingDecisionsKey] is not Dictionary<Owner, SamplingDecision> decisions)
         {
-            var tags = options.SamplingTags;
-            foreach (var (key, value) in decision.Attributes) tags[key] = value;
-            if (tags[RecordingHandlesKey] is not Dictionary<Owner, SamplingDecision> recordingHandles)
-            {
-                recordingHandles = [];
-                tags[RecordingHandlesKey] = recordingHandles;
-            }
-            recordingHandles.Add(_owner, decision.Decision);
+            decisions = [];
+            tags[SamplingDecisionsKey] = decisions;
         }
+        decisions.Add(_owner, decision.Decision);
+        if (result >= ActivitySamplingResult.AllData)
+            foreach (var (key, value) in decision.Attributes) tags[key] = value;
         if (result != ActivitySamplingResult.None && decision.TraceStateString is { } traceState)
         {
             options = options with { TraceState = traceState };
