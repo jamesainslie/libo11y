@@ -10,7 +10,7 @@ namespace Libo11y.Internal;
 /// <summary>
 /// Inject-only baggage egress filter wrapping any TextMapPropagator. Extraction is never altered.
 /// </summary>
-public sealed class BaggageEgressPropagator(TextMapPropagator inner, Func<string, bool>? allowPredicate = null)
+internal sealed class BaggageEgressPropagator(TextMapPropagator inner, Func<string, bool>? allowPredicate = null)
     : TextMapPropagator
 {
     private ISet<string>? _environmentFields;

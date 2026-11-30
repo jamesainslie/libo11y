@@ -5,7 +5,7 @@ namespace Libo11y.Internal;
 /// <summary>
 /// Byte-exact port of Go's net/url.Parse + URL.String() endpoint sanitization.
 /// </summary>
-public static class EndpointSanitizer
+internal static class EndpointSanitizer
 {
     public const string Withheld = "unparseable";
     private const string HexUpper = "0123456789ABCDEF";

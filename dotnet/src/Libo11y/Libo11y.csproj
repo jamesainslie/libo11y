@@ -7,6 +7,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Libo11y.AspNetCore" />
     <InternalsVisibleTo Include="Libo11y.Db" />
+    <InternalsVisibleTo Include="Libo11y.Testing" />
+    <InternalsVisibleTo Include="Libo11y.Tests" />
     <ProjectReference Include="..\Libo11y.Spec\Libo11y.Spec.csproj" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.0" />
     <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.0" />

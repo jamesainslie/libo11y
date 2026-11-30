@@ -5,14 +5,14 @@ using Libo11y.Spec;
 
 namespace Libo11y.Internal;
 
-public enum PolicyAction
+internal enum PolicyAction
 {
     Keep,
     Rewrite,
     Drop,
 }
 
-public sealed class ViolationRecorder
+internal sealed class ViolationRecorder
 {
     private readonly object _lock = new();
     private readonly List<(string Signal, string Rule)> _pending = [];
@@ -49,7 +49,7 @@ public sealed class ViolationRecorder
     }
 }
 
-public sealed class SensitivityPolicy
+internal sealed class SensitivityPolicy
 {
     public const string RuleSecret = "secret_attribute";
     public const string RulePii = "pii_attribute";

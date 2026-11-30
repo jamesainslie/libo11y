@@ -44,8 +44,8 @@ public sealed class Telemetry : IDisposable, IAsyncDisposable
     public ILogger Logger { get; }
     public IReadOnlyDictionary<string, object?> ResourceAttributes { get; }
     public string SchemaUrl { get; }
-    public SensitivityPolicy Policy { get; }
     public TimeSpan ShutdownTimeout { get; }
+    internal SensitivityPolicy Policy { get; }
     internal HttpRequestMethods HttpMethods { get; }
     internal O11yLogRouter LogRouter => _logRouter;
 

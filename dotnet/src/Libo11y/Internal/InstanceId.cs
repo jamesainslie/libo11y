@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Libo11y.Internal;
 
-public static class InstanceId
+internal static class InstanceId
 {
     private static readonly byte[] NamespaceBytes = Convert.FromHexString("4d63009a8d0f11eeaad74c796ed8e320");
 

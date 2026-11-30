@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
@@ -58,11 +59,10 @@ public sealed record O11yLogRecord(
 /// </summary>
 public static class O11yEnv
 {
-    public static readonly IReadOnlyDictionary<string, string> Hermetic = new HermeticMap();
+    public static readonly IReadOnlyDictionary<string, string> Hermetic =
+        new ReadOnlyDictionary<string, string>(new Dictionary<string, string>());
 
-    internal static bool IsHermetic(IReadOnlyDictionary<string, string>? map) => map is HermeticMap;
-
-    private sealed class HermeticMap : Dictionary<string, string> { }
+    internal static bool IsHermetic(IReadOnlyDictionary<string, string>? map) => ReferenceEquals(map, Hermetic);
 }
 
 /// <summary>Configuration for a telemetry handle.</summary>

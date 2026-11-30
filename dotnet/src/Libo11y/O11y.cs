@@ -89,7 +89,7 @@ public static class O11y
         return Build(options, injected, installGlobals: false);
     }
 
-    public static void ResetGlobalForTesting()
+    internal static void ResetGlobalForTesting()
     {
         lock (GlobalLock)
         {
