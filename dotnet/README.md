@@ -209,7 +209,18 @@ Dispose the scope in the async flow that started the job, including when
 var report = await O11y.ShutdownOnSignalsAsync(telemetry, beforeShutdown: () => app.StopAsync());
 ```
 
-### Registry CLI
+### Application registries
+
+Set `O11yOptions.AppRegistryFiles` to a list of registry file paths or
+`O11yOptions.AppRegistryYaml` to a list of inline YAML documents. You can
+use both. Setup rejects unreadable files, invalid documents, and duplicate
+namespaces with `InvalidAppRegistryException`.
+
+`AppRegistries` is the legacy option. It loads an existing file by path and
+interprets other entries as YAML. Move file paths to `AppRegistryFiles` to
+get a file error when a configured path is missing.
+
+Validate a file with the CLI.
 
 ```sh
 libo11y registry check o11y-registry.yaml

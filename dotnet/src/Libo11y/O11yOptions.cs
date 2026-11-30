@@ -85,7 +85,15 @@ public sealed class O11yOptions
     public IReadOnlyDictionary<string, string>? Env { get; set; }
     public PiiMode PiiMode { get; set; } = PiiMode.Drop;
     public byte[]? PiiHashKey { get; set; }
+    /// <summary>
+    /// Legacy inputs interpreted as paths when they name existing files, or as YAML otherwise.
+    /// Prefer <see cref="AppRegistryFiles"/> and <see cref="AppRegistryYaml"/> for explicit input kinds.
+    /// </summary>
     public IReadOnlyList<string> AppRegistries { get; set; } = [];
+    /// <summary>Application registry file paths. An unreadable file fails setup.</summary>
+    public IReadOnlyList<string> AppRegistryFiles { get; set; } = [];
+    /// <summary>Inline application registry YAML documents.</summary>
+    public IReadOnlyList<string> AppRegistryYaml { get; set; } = [];
     public AttrReplacer? AttrReplacer { get; set; }
     public IReadOnlyList<TextMapPropagator>? Propagators { get; set; }
     public Func<string, bool>? BaggageEgressAllow { get; set; }
