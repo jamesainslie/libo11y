@@ -225,7 +225,7 @@ public static class O11y
 
         var res = ResourceComposer.Build(options, envMap, policy, violationRecorder);
         var (propagator, propagatorSummary) = BaggageEgressPropagator.BuildWithSummary(
-            options.Propagators, options.BaggageEgressAllow);
+            options.Propagators, options.BaggageEgressAllow, envMap.GetValueOrDefault("OTEL_PROPAGATORS"));
         var (sampler, samplerName) = BuildSampler(options.Sampler, envMap);
 
         var cfg = new Dictionary<string, string>(StringComparer.Ordinal)
