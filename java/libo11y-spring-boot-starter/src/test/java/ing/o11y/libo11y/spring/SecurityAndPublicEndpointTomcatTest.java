@@ -21,6 +21,9 @@ import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
+import jakarta.servlet.ServletRequestEvent;
+import jakarta.servlet.ServletRequestListener;
+import jakarta.servlet.http.HttpServletRequest;
 import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -29,7 +32,11 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -71,6 +78,7 @@ import org.springframework.web.bind.annotation.RestController;
             "management.tracing.baggage.remote-fields=tenant.id"
         })
 class SecurityAndPublicEndpointTomcatTest {
+    private static final String REQUEST_ID_HEADER = "X-Libo11y-Test-Request";
 
     @SpringBootApplication
     static class App {
@@ -111,6 +119,21 @@ class SecurityAndPublicEndpointTomcatTest {
         }
     }
 
+    static class RequestCompletion implements ServletRequestListener {
+        private final Map<String, CountDownLatch> pending = new ConcurrentHashMap<>();
+
+        @Override
+        public void requestDestroyed(ServletRequestEvent event) {
+            if (event.getServletRequest() instanceof HttpServletRequest request) {
+                String id = request.getHeader(REQUEST_ID_HEADER);
+                CountDownLatch completion = id == null ? null : pending.remove(id);
+                if (completion != null) {
+                    completion.countDown();
+                }
+            }
+        }
+    }
+
     @Configuration
     static class Config {
         private final InMemorySpanExporter spanExporter = InMemorySpanExporter.create();
@@ -118,6 +141,11 @@ class SecurityAndPublicEndpointTomcatTest {
         private final InMemoryLogRecordExporter logExporter = InMemoryLogRecordExporter.create();
         private final ByteArrayOutputStream console = new ByteArrayOutputStream();
         private final List<StructuredLogger.LogEntry> entries = new CopyOnWriteArrayList<>();
+
+        @Bean
+        RequestCompletion requestCompletion() {
+            return new RequestCompletion();
+        }
 
         @Bean
         O11yOptionsCustomizer testExportersCustomizer() {
@@ -140,6 +168,9 @@ class SecurityAndPublicEndpointTomcatTest {
     @Autowired
     private O11yRecorder recorder;
 
+    @Autowired
+    private RequestCompletion requestCompletion;
+
     private final HttpClient http =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
@@ -153,35 +184,40 @@ class SecurityAndPublicEndpointTomcatTest {
         O11y.resetForTesting();
     }
 
-    private SpanData awaitServerSpan() throws InterruptedException {
-        long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
-        while (System.nanoTime() < deadline) {
-            var found = recorder.spans().stream()
-                    .filter(s -> s.getKind() == SpanKind.SERVER)
-                    .findFirst();
-            if (found.isPresent()) {
-                return found.get();
-            }
-            Thread.sleep(10);
+    private HttpResponse<String> send(HttpRequest.Builder request) throws Exception {
+        String id = UUID.randomUUID().toString();
+        CountDownLatch complete = new CountDownLatch(1);
+        requestCompletion.pending.put(id, complete);
+        try {
+            HttpResponse<String> response = http.send(
+                    request.header(REQUEST_ID_HEADER, id)
+                            .timeout(Duration.ofSeconds(5))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            // The body can arrive before the security filter chain and error dispatch finish.
+            assertTrue(complete.await(5, TimeUnit.SECONDS), () -> "request did not finish: " + response.uri());
+            return response;
+        } finally {
+            requestCompletion.pending.remove(id);
         }
-        throw new AssertionError("timed out waiting for SERVER span; spans=" + recorder.spans());
+    }
+
+    private SpanData onlyServerSpan() {
+        List<SpanData> serverSpans = recorder.spans().stream()
+                .filter(s -> s.getKind() == SpanKind.SERVER)
+                .toList();
+        assertEquals(1, serverSpans.size(), () -> "must have exactly one SERVER span: " + serverSpans);
+        return serverSpans.getFirst();
     }
 
     @Test
     void security401HasUnsetStatusAndNoOrphanRootSpansOnErrorDispatch() throws Exception {
-        HttpResponse<String> res = http.send(
-                HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:" + port + "/app/secret"))
-                        .GET()
-                        .build(),
-                HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> res = send(HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/app/secret"))
+                .GET());
         assertEquals(401, res.statusCode());
 
-        SpanData serverSpan = awaitServerSpan();
-        List<SpanData> serverSpans = recorder.spans().stream()
-                .filter(s -> s.getKind() == SpanKind.SERVER)
-                .toList();
-        assertEquals(1, serverSpans.size(), "must have exactly one SERVER span: " + serverSpans);
+        SpanData serverSpan = onlyServerSpan();
         assertEquals(401L, serverSpan.getAttributes().get(AttributeKey.longKey("http.response.status_code")));
         assertEquals(StatusCode.UNSET, serverSpan.getStatus().getStatusCode());
         assertNull(serverSpan.getAttributes().get(AttributeKey.stringKey("error.type")));
@@ -198,18 +234,15 @@ class SecurityAndPublicEndpointTomcatTest {
     void publicEndpointLinksInboundTraceParentsChildrenAndPreservesBaggage() throws Exception {
         String inboundTraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
         String inboundSpanId = "00f067aa0ba902b7";
-        HttpResponse<String> res = http.send(
-                HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:" + port + "/app/public"))
-                        .header("traceparent", "00-" + inboundTraceId + "-" + inboundSpanId + "-01")
-                        .header("baggage", "tenant.id=acme")
-                        .GET()
-                        .build(),
-                HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> res = send(HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/app/public"))
+                .header("traceparent", "00-" + inboundTraceId + "-" + inboundSpanId + "-01")
+                .header("baggage", "tenant.id=acme")
+                .GET());
         assertEquals(200, res.statusCode());
         assertEquals("tenant:acme", res.body(), "inbound baggage must be preserved on public endpoints");
 
-        SpanData serverSpan = awaitServerSpan();
+        SpanData serverSpan = onlyServerSpan();
         assertNotEquals(inboundTraceId, serverSpan.getTraceId(), "public endpoint must start a new root trace");
         assertTrue(!serverSpan.getParentSpanContext().isValid(), "public endpoint span must have no parent");
         assertEquals(1, serverSpan.getLinks().size(), "must link to inbound traceparent");
@@ -240,12 +273,9 @@ class SecurityAndPublicEndpointTomcatTest {
 
     @Test
     void ignorePathsMatchesPathWithinApplicationContextPath() throws Exception {
-        HttpResponse<String> res = http.send(
-                HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:" + port + "/app/healthz"))
-                        .GET()
-                        .build(),
-                HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> res = send(HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/app/healthz"))
+                .GET());
         assertEquals(200, res.statusCode());
         assertTrue(
                 recorder.spans().stream().noneMatch(s -> s.getKind() == SpanKind.SERVER),
