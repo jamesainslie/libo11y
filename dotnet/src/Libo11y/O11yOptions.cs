@@ -177,8 +177,10 @@ public sealed class O11yOptions
     /// <summary>Additional shared activity source names or wildcard patterns to collect.</summary>
     /// <remarks>
     /// When handles share a source, .NET combines their sampling decisions into one live activity for propagation.
+    /// The first handle with the strongest sampling decision supplies its live trace state.
     /// Each handle uses its own decision when sampling from a local parent still in the activity chain
     /// and when linking metric exemplars to the current sampled span.
+    /// Each handle's sampler attributes and trace state are applied to its own finished span.
     /// </remarks>
     public List<string> ActivitySources { get; set; } = [];
     /// <summary>Additional shared meter names or wildcard patterns to collect.</summary>
