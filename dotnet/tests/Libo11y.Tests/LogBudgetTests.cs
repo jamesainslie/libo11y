@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -6,6 +7,45 @@ namespace Libo11y.Tests;
 
 public sealed class LogBudgetTests
 {
+    [Fact]
+    public void LogJsonElements_SharesOneBudgetAcrossObjectsAndArrays()
+    {
+        using var recorder = new O11yRecorder();
+        var json = JsonSerializer.SerializeToElement(new { items = Enumerable.Range(0, 2100), tail = "unexamined" });
+
+        recorder.Telemetry.Log(LogLevel.Information, "Composite JSON record", new Dictionary<string, object?>
+        {
+            ["app.data"] = json,
+            ["app.tail"] = "unexamined",
+        });
+
+        var record = Assert.Single(recorder.ConsoleRecords());
+        var data = record["app.data"];
+        var items = data.GetProperty("items");
+        Assert.Equal(2046, items.GetArrayLength());
+        Assert.Equal(0, items[0].GetInt32());
+        Assert.Equal(2045, items[2045].GetInt32());
+        Assert.False(data.TryGetProperty("tail", out _));
+        Assert.DoesNotContain("app.tail", record.Keys);
+    }
+
+    [Fact]
+    public void LogJsonElements_TruncatesDeepComposites()
+    {
+        using var recorder = new O11yRecorder();
+        object nested = "beyond-depth";
+        for (int depth = 0; depth < 20; depth++) nested = new { next = new[] { nested } };
+
+        recorder.Telemetry.Log(LogLevel.Information, "Deep JSON record", new Dictionary<string, object?>
+        {
+            ["app.data"] = JsonSerializer.SerializeToElement(nested),
+        });
+
+        string data = Assert.Single(recorder.ConsoleRecords())["app.data"].GetRawText();
+        Assert.Contains("truncated", data);
+        Assert.DoesNotContain("beyond-depth", data);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
