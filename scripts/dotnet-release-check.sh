@@ -172,9 +172,16 @@ EOF
 EOF
 } >"$consumer/Consumer.csproj"
 
-cat >"$consumer/Program.cs" <<'EOF'
+{
+	# The published v0.1.0 package predates the typed receiver API.
+	if [[ "$from_nuget" == true && "$plain" == 0.1.0 ]]; then
+		printf '%s\n' '#define LEGACY_OTLP'
+	fi
+	cat <<'EOF'
 using System.Diagnostics;
+#if LEGACY_OTLP
 using System.Text;
+#endif
 using Libo11y;
 using Libo11y.Testing;
 using Microsoft.Extensions.Logging;
@@ -195,7 +202,7 @@ Type[] loaded =
 ];
 
 using var receiver = new OtlpHttpReceiver();
-var telemetry = O11y.Init(new O11yOptions
+using var telemetry = O11y.Init(new O11yOptions
 {
     ServiceName = "dotnet-release-smoke",
     Environment = "test",
@@ -212,9 +219,17 @@ var telemetry = O11y.Init(new O11yOptions
 
 using var source = new ActivitySource("smoke");
 var counter = telemetry.CreateMeter("smoke").CreateCounter<long>("smoke.requests");
-using (source.StartActivity("smoke-op"))
+var logger = telemetry.LoggerFactory.CreateLogger("smoke");
+ActivityContext spanContext;
+using (var activity = source.StartActivity("smoke-op"))
 {
-    telemetry.Logger.LogInformation("smoke-log");
+    if (activity is null || !activity.Recorded)
+    {
+        Console.Error.WriteLine("could not start a sampled smoke span");
+        return 1;
+    }
+    spanContext = activity.Context;
+    logger.LogInformation("smoke-log");
     counter.Add(1);
 }
 
@@ -225,6 +240,7 @@ if (!report.IsOk)
     return 1;
 }
 
+#if LEGACY_OTLP
 static bool Carries(IReadOnlyList<CapturedOtlpPayload> requests, string needle) =>
     Encoding.Latin1.GetString(requests.SelectMany(r => r.Body).ToArray()).Contains(needle, StringComparison.Ordinal);
 
@@ -245,8 +261,56 @@ if (!Carries(receiver.LogRequests, "smoke-log"))
 }
 
 Console.WriteLine($"consumer ok: libo11y {O11y.Version}, {loaded.Length + 2} assemblies, span, metric and log exported");
+#else
+var exportedSpan = receiver.DecodeTraces()
+    .SelectMany(request => request.ResourceSpans)
+    .SelectMany(resource => resource.ScopeSpans)
+    .Where(scope => scope.Scope?.Name == "smoke")
+    .SelectMany(scope => scope.Spans)
+    .SingleOrDefault(span => span.Name == "smoke-op"
+        && Convert.ToHexStringLower(span.TraceId.Span) == spanContext.TraceId.ToHexString()
+        && Convert.ToHexStringLower(span.SpanId.Span) == spanContext.SpanId.ToHexString());
+if (exportedSpan is null)
+{
+    Console.Error.WriteLine("the receiver got no smoke-op span with the emitted IDs");
+    return 1;
+}
+
+var matchingLog = receiver.DecodeLogs()
+    .SelectMany(request => request.ResourceLogs)
+    .SelectMany(resource => resource.ScopeLogs)
+    .Where(scope => scope.Scope?.Name == "smoke")
+    .SelectMany(scope => scope.LogRecords)
+    .Any(log => log.Body?.StringValue == "smoke-log"
+        && log.TraceId.Equals(exportedSpan.TraceId) && log.SpanId.Equals(exportedSpan.SpanId));
+if (!matchingLog)
+{
+    Console.Error.WriteLine("the receiver got no smoke-log record with the exported span IDs");
+    return 1;
+}
+
+var matchingCount = receiver.DecodeMetrics()
+    .SelectMany(request => request.ResourceMetrics)
+    .SelectMany(resource => resource.ScopeMetrics)
+    .Where(scope => scope.Scope?.Name == "smoke")
+    .SelectMany(scope => scope.Metrics)
+    .Where(metric => metric.Name == "smoke.requests" && metric.Sum is not null)
+    .SelectMany(metric => metric.Sum.DataPoints)
+    .Where(point => point.AsInt == 1)
+    .SelectMany(point => point.Exemplars)
+    .Any(exemplar => exemplar.AsInt == 1
+        && exemplar.TraceId.Equals(exportedSpan.TraceId) && exemplar.SpanId.Equals(exportedSpan.SpanId));
+if (!matchingCount)
+{
+    Console.Error.WriteLine("the receiver got no smoke.requests count with an exemplar carrying the exported span IDs");
+    return 1;
+}
+
+Console.WriteLine($"consumer ok: libo11y {O11y.Version}, {loaded.Length + 2} assemblies, span, log and metric exemplar correlated");
+#endif
 return 0;
 EOF
+} >"$consumer/Program.cs"
 
 dotnet build "$consumer/Consumer.csproj" --configuration Release \
 	"-maxcpucount:$maxcpu" --disable-build-servers --verbosity quiet
