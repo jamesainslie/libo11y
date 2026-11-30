@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Check captured logs, span events and links, metric points, and exemplars in recorder conformance assertions. Report secret-attribute violations counted by the policy.
 - Assert metric correlation with one collection so delta exemplars remain available for the check.
 - Return detached recorder log snapshots and synchronize console capture with reads.
 - Check exact trace and span IDs across recorded logs, spans, and metric exemplars. The recorder requires console correlation when it captures console output.

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Text.Json;
+using Libo11y.Internal;
 using Libo11y.Spec;
 using OpenTelemetry;
 using OpenTelemetry.Logs;
@@ -177,6 +178,11 @@ public sealed class O11yRecorder : IDisposable
     public IReadOnlyList<RecordedSpan> SpanSnapshots()
     {
         Telemetry.ForceFlush();
+        return CapturedSpanSnapshots();
+    }
+
+    private RecordedSpan[] CapturedSpanSnapshots()
+    {
         lock (_spans) return _spans.Select(entry => entry.Snapshot).ToArray();
     }
 
@@ -240,62 +246,101 @@ public sealed class O11yRecorder : IDisposable
         }
     }
 
+    /// <summary>Checks captured telemetry and secret-attribute violations before shutdown.</summary>
     public void AssertConforms()
     {
+        var problems = new List<string>();
+        if (!Telemetry.ForceFlush()) problems.Add("could not flush recorded telemetry");
+        var metrics = _metrics.Latest;
         foreach (string key in SpecTables.RequiredTier0)
         {
             if (!Telemetry.ResourceAttributes.TryGetValue(key, out object? val) ||
                 val is null || string.IsNullOrEmpty(val.ToString()))
             {
-                throw new O11yAssertionException($"missing required tier0 resource attribute {key}");
+                problems.Add($"missing required tier0 resource attribute {key}");
             }
         }
         if (Telemetry.SchemaUrl != SpecConstants.SchemaUrl)
         {
-            throw new O11yAssertionException($"resource schemaUrl {Telemetry.SchemaUrl} != {SpecConstants.SchemaUrl}");
+            problems.Add($"resource schemaUrl {Telemetry.SchemaUrl} != {SpecConstants.SchemaUrl}");
         }
 
         var policy = Telemetry.Policy;
-        void CheckNoSecrets(string surface, IEnumerable<KeyValuePair<string, object?>>? attrs)
+        HashSet<string> CheckAttributes(string surface, IReadOnlyDictionary<string, object?> attributes)
         {
-            if (attrs is null) return;
-            foreach (var (k, _) in attrs)
+            var paths = RecordedAttributes.Paths(attributes);
+            foreach (string path in paths)
             {
-                if (policy.Lookup(k) == Sensitivity.Secret)
+                if (policy.Lookup(path) == Sensitivity.Secret)
                 {
-                    throw new O11yAssertionException($"secret attribute {k} leaked on {surface}");
+                    problems.Add($"secret attribute {path} leaked on {surface}");
+                }
+            }
+            return paths;
+        }
+
+        void CheckLog(string surface, string? eventName, IReadOnlyDictionary<string, object?> attributes)
+        {
+            var paths = CheckAttributes(surface, attributes);
+            eventName ??= attributes.GetValueOrDefault(SpecConstants.EventNameKey) switch
+            {
+                string name => name,
+                JsonElement { ValueKind: JsonValueKind.String } name => name.GetString(),
+                _ => null,
+            };
+            if (eventName is null || !SpecTables.Events.TryGetValue(eventName, out var info)) return;
+            foreach (string key in info.Required)
+            {
+                if (!paths.Contains(key)) problems.Add($"{surface} event {eventName} missing required attribute {key}");
+            }
+            foreach (string prefix in info.RequiredTemplates)
+            {
+                if (!paths.Any(path => path.StartsWith(prefix + ".", StringComparison.Ordinal)))
+                {
+                    problems.Add($"{surface} event {eventName} missing template attribute {prefix}.*");
                 }
             }
         }
 
-        CheckNoSecrets("resource", Telemetry.ResourceAttributes);
-        foreach (var span in SpanSnapshots())
+        CheckAttributes("resource", RecordedAttributes.Capture(Telemetry.ResourceAttributes));
+        foreach (var span in CapturedSpanSnapshots())
         {
-            CheckNoSecrets($"span {span.DisplayName}", span.Attributes);
+            CheckAttributes($"span {span.DisplayName}", span.Attributes);
+            foreach (var item in span.Events)
+                CheckAttributes($"span event {item.Name} on {span.DisplayName}", item.Attributes);
+            foreach (var link in span.Links)
+                CheckAttributes($"span link on {span.DisplayName}", link.Attributes);
         }
-        foreach (var rec in SinkRecords)
+
+        foreach (var record in SinkRecords) CheckLog("sink log", record.EventName, record.Attributes);
+        RecordedOtlpLog[] sdkLogs;
+        lock (_logs) sdkLogs = [.. _logs];
+        foreach (var record in sdkLogs) CheckLog("OTLP log", record.EventName, record.Attributes);
+        foreach (var record in ConsoleRecords())
         {
-            CheckNoSecrets($"log {rec.Body}", rec.Attributes);
-            string? evName = rec.EventName ??
-                (rec.Attributes.TryGetValue(SpecConstants.EventNameKey, out object? evObj) ? evObj?.ToString() : null);
-            if (evName is not null && SpecTables.Events.TryGetValue(evName, out var info))
+            CheckLog("console log", null,
+                record.ToDictionary(pair => pair.Key, pair => (object?)pair.Value, StringComparer.Ordinal));
+        }
+
+        foreach (var (_, metric) in metrics)
+        {
+            foreach (var point in metric.Points)
             {
-                foreach (string req in info.Required)
+                CheckAttributes($"metric {metric.Name}", point.Attributes);
+                foreach (var exemplar in point.Exemplars)
+                    CheckAttributes($"exemplar of metric {metric.Name}", exemplar.FilteredAttributes);
+
+                if (metric.Name == SpecMetrics.SchemaViolations && point.LongValue is > 0 &&
+                    Equals(point.Attributes.GetValueOrDefault(SpecAttributes.Rule), SensitivityPolicy.RuleSecret))
                 {
-                    if (!rec.Attributes.ContainsKey(req))
-                    {
-                        throw new O11yAssertionException($"event {evName} missing required attribute {req}");
-                    }
-                }
-                foreach (string prefix in info.RequiredTemplates)
-                {
-                    if (!rec.Attributes.Keys.Any(k => k.StartsWith(prefix + ".", StringComparison.Ordinal)))
-                    {
-                        throw new O11yAssertionException($"event {evName} missing template attribute {prefix}.*");
-                    }
+                    var signal = point.Attributes.GetValueOrDefault(SpecAttributes.Signal) as string ?? "unknown";
+                    problems.Add($"{point.LongValue} secret_attribute violation(s) recorded on {signal}");
                 }
             }
         }
+
+        if (problems.Count > 0)
+            throw new O11yAssertionException("libo11y conformance check failed\n" + string.Join('\n', problems));
     }
 
     /// <summary>Requires an OTLP log and any captured console leg to correlate with the same finished span.</summary>

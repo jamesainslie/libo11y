@@ -749,7 +749,8 @@ public sealed class CoreTests : IDisposable
             Assert.Equal("gold", tags["acme.tier"]);
         }
 
-        rec.AssertConforms();
+        var conformanceError = Assert.Throws<O11yAssertionException>(rec.AssertConforms);
+        Assert.Contains("secret_attribute", conformanceError.Message);
     }
 
     [Fact]
