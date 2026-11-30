@@ -128,7 +128,7 @@ internal sealed class SensitivityPolicy
             throw new PiiHashKeyException();
         }
         PiiMode = piiMode;
-        _key = piiHashKey ?? [];
+        _key = piiMode == PiiMode.Hash ? piiHashKey!.ToArray() : [];
         _appClasses = appClasses ?? FrozenDictionary<string, Sensitivity>.Empty;
         _recorder = recorder;
         _issuedTokens = piiMode == PiiMode.Hash ? new() : null;

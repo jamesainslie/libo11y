@@ -131,6 +131,7 @@ public sealed class O11yOptions
     /// <summary>Selects how classifications marked PII are handled. The default drops them.</summary>
     public PiiMode PiiMode { get; set; } = PiiMode.Drop;
     /// <summary>Supplies the HMAC key of at least 32 bytes required for PII hash mode.</summary>
+    /// <remarks>Hash mode copies the key during initialization. The caller can then clear its buffer.</remarks>
     public byte[]? PiiHashKey { get; set; }
     /// <summary>
     /// Legacy inputs interpreted as paths when they name existing files, or as YAML otherwise.
