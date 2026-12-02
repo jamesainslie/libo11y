@@ -250,12 +250,26 @@ afterEach(async () => {
 
 const TIME_ORIGIN = 1_764_662_000_000;
 
+/** The collector's later polls, held so a test runs them when it has set the reports up. */
+const LATER = 1_000_000;
+let later: (() => void)[] = [];
+/** Runs the polls the collector scheduled for later, as their timers would. */
+function pollNow(): void {
+  const due = later;
+  later = [];
+  for (const cb of due) cb();
+}
+
 function errorsEnv(native: ReturnType<typeof libo11yNativeFrom>): ErrorsEnv {
   return {
     os: "ios",
     dev: false,
     warn: () => {},
-    setTimeout: (cb, ms) => setTimeout(cb, ms),
+    setTimeout: (cb, ms) => {
+      if (ms < LATER) return setTimeout(cb, ms);
+      later.push(cb);
+      return undefined;
+    },
     clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
     ...(native === undefined ? {} : { native }),
   };
@@ -269,7 +283,7 @@ async function start(raw: ReturnType<typeof fakeNativeModule>, consent: "granted
       consent: { initial: consent },
       rum: {
         sessionSampleRate: 1,
-        collectors: [errorsWith(errorsEnv(native), { nativePollMillis: [0, 20] })],
+        collectors: [errorsWith(errorsEnv(native), { nativePollMillis: [0, LATER] })],
       },
     },
     { timeOrigin: TIME_ORIGIN },
@@ -297,7 +311,7 @@ test("a crash of the current session's earlier launch is one error with that vie
     }),
   );
   raw.diagnostics.push({ ...crash({ pid: 40, end: TIME_ORIGIN - 30_000, exceptionType: 1, signal: 11 }) });
-  await new Promise((r) => setTimeout(r, 30));
+  pollNow();
   await h.idle();
   const [rec] = h.events("o11y.rum.error");
   assert.ok(rec, "no o11y.rum.error was sent");
@@ -339,7 +353,7 @@ test("the record carries the time the crash happened", async () => {
     }),
   );
   raw.diagnostics.push(crash({ pid: 40, end: TIME_ORIGIN - 30_000 }));
-  await new Promise((r) => setTimeout(r, 30));
+  pollNow();
   await h.idle();
   const times = h.transport.requests
     .filter((r) => r.signal === "logs")
@@ -384,7 +398,7 @@ test("the context file follows the session, the screen and its summaries", async
   // Going to the background flushes the summaries; the context then names the next seq.
   const before = last?.seq ?? -1;
   h.app.setAppState("background");
-  await new Promise((r) => setTimeout(r, 30));
+  pollNow();
   await h.idle();
   assert.ok((written.at(-1)?.seq ?? -1) > before, "the seq moved past the summary the hide sent");
 });
@@ -398,7 +412,7 @@ test("nothing native happens while consent is pending, and a revoke stops and cl
   await h.idle();
   assert.deepEqual(raw.calls, []);
   h.telemetry.consent.grant();
-  await new Promise((r) => setTimeout(r, 30));
+  pollNow();
   await h.idle();
   assert.equal(raw.recording, true);
   // Without a process ID the report goes to the current view. A process ID that wrote no context
@@ -454,7 +468,7 @@ test("the native crash of a JS fatal error is not reported again", async () => {
       exceptionType: 10,
     }),
   );
-  await new Promise((r) => setTimeout(r, 30));
+  pollNow();
   await h.idle();
   assert.deepEqual(h.events("o11y.rum.error"), []);
   assert.deepEqual(
@@ -489,7 +503,7 @@ test("the same view's two late reports get consecutive seqs", async () => {
     hangSeconds: 3,
     callStackTree: TREE,
   });
-  await new Promise((r) => setTimeout(r, 30));
+  pollNow();
   await h.idle();
   const late = h.events("o11y.rum.view.summary").filter((s) => s["o11y.rum.view.id"] === "v-old");
   assert.deepEqual(
