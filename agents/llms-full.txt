@@ -8083,6 +8083,73 @@ counts frames by `o11yrum.result`: `hit`, `unmapped`, `miss`, `error` and
 `skipped`. `o11yrum.sourcemaps.uploads` counts uploads by outcome. A
 failing store is logged at most once a minute.
 
+### dSYMs and native stacks
+
+The gateway also symbolicates the native iOS stacks of crashes and hangs
+(spec 1.4.0). A record that carries `o11y.rum.error.binary_images` is
+native. Its `exception.stacktrace` lists frames innermost first, one per
+line, as `<index> <binary> 0x<address> 0x<load address> + <offset>`.
+`o11y.rum.error.binary_images` lists the binaries, one per line, as
+`<UUID> <load address> <name>`.
+
+`POST /_o11y/v1/dsyms?service=` takes one dSYM as the body, optionally
+gzipped. The body is the Mach-O file in the dSYM bundle's
+`Contents/Resources/DWARF` directory, thin or universal. Authorisation is
+the source map upload's: the app's `sourcemaps.upload_token_file` token as
+`Authorization: Bearer`, 401 for a wrong token, an unknown app or an app
+without uploads, and each failed attempt spends the client's rate limit.
+`dsyms.max_upload_bytes` caps the body before and after gzip (default
+268435456, 256 MiB), and a larger body answers 413. A body that is not
+Mach-O, or has no slice with both an `LC_UUID` and DWARF, answers 422.
+For each slice with both, the gateway stores two objects under the app's
+namespace and the slice's UUID as 32 lower-case hex digits:
+
+- `dsyms/<namespace>/<uuid>/dwarf` is the slice's own bytes, a thin
+  Mach-O file.
+- `dsyms/<namespace>/<uuid>/symbols.v1` is a compact symbol index built
+  from it: functions, inlined functions with their call sites, the line
+  table and the symbol table's function names.
+
+It answers 201 with JSON such as
+`{"images":[{"uuid":"BE4B73DF-86B0-3BC2-802F-18DEA11AE090","arch":"arm64","key":"dsyms/shop-ios/be4b73df86b03bc2802f18dea11ae090/symbols.v1"}]}`.
+A store failure answers 503 with `Retry-After`. The gateway never serves a
+dSYM back. Indexing a large dSYM takes memory several times its size, so
+one gateway reads and indexes two uploads at a time, and others wait.
+
+Each native frame is matched to a binary by its load address, or by its
+name when no load address matches. The frame is looked up in that
+binary's symbol index by its offset. Every frame after the first holds a
+return address, so it is looked up one byte earlier, inside the call. A
+resolved frame becomes one line per function of its inline chain,
+innermost first, as `<index> <binary> 0x<address> <function> (<file>:<line>)`.
+A file path under the compilation directory is shown relative to it. A
+name found only in the symbol table has no file or line. Frames are
+renumbered from 0. A frame that does not resolve, such as one in a system
+library without an uploaded dSYM, keeps its text apart from its index.
+Lines that are not frames are kept as they are. The stack is rewritten
+only when a frame resolved, and `o11y.rum.error.binary_images` is kept.
+
+Native stacks are found by UUID, so `service.version` plays no part. The
+app needs a usable namespace. The fingerprint of a native record hashes
+the exception type and the binary and function of the first five resolved
+lines. With none resolved it hashes the binary and offset of the first
+five frames, which do not move with the load address. With no frames it
+falls back to the message with digits folded.
+
+Symbol indexes share the source map cache and its `symbolication` limits,
+and a cache miss spends the same per-batch budget of 16 store reads. A
+batch reads each binary's index at most once. A decoded index takes
+several times its stored size in memory. One larger than `cache_bytes` is
+not kept, and is read again for each batch that needs it, so raise
+`cache_bytes` for a large app. `dsyms.max_upload_bytes` also caps the
+stored index symbolication reads. Native frames count in
+`o11yrum.symbolication.frames` like JavaScript frames: `miss` is a binary
+with no uploaded dSYM, and `skipped` a frame whose binary is not listed or
+is over the budget. `o11yrum.dsyms.uploads` counts dSYM uploads by
+outcome.
+
+### The Go symbolicator
+
 External Go tools can call the same symbolicator and fingerprint logic
 directly through `Symbolicator`: `NewSymbolicator(store, cfg)` resolves
 maps from an `ObjectStore` using the gateway key layout, and
