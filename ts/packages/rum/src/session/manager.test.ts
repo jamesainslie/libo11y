@@ -103,6 +103,21 @@ test("an old kept session still sends", async () => {
   assert.equal(m.decide(undefined), "buffer");
 });
 
+test("recall gives an earlier process's session its decision, and never overrides a known one", async () => {
+  const { m, advance } = setup();
+  await m.start();
+  m.recall("gone-kept", true);
+  m.recall("gone-unkept", false);
+  assert.equal(m.decide("gone-kept"), "send");
+  assert.equal(m.decide("gone-unkept"), "drop");
+  m.recall("id-1", true);
+  assert.equal(m.decide("id-1"), "buffer", "the current session keeps its own");
+  advance(16 * MIN);
+  m.current();
+  m.recall("id-1", true);
+  assert.equal(m.decide("id-1"), "drop", "an old session this context knew keeps its own");
+});
+
 test("two tabs share one session and hear retention", async () => {
   const a = setup();
   const b = setup({}, a.shared);

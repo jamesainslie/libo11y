@@ -699,6 +699,7 @@ export interface SessionManager {
     current(): SessionState | undefined;
     decide(sessionId: string | undefined): SessionDecision;
     kept(): boolean;
+    recall(sessionId: string, kept: boolean): void;
     retain(reason: "error" | "frustration"): boolean;
     start(): Promise<void>;
     // (undocumented)

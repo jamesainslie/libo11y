@@ -15,8 +15,8 @@
  * removed session as its previous.
  *
  * decide(id): a missing ID means the current session. The current session sends when kept and
- * buffers otherwise. Any of the last four sessions this context knew sends when it was kept and
- * drops otherwise. An unknown ID drops.
+ * buffers otherwise. Any of the last four sessions this context knew, or recalled from an earlier
+ * process, sends when it was kept and drops otherwise. An unknown ID drops.
  */
 import type {
   SessionDecision,
@@ -180,6 +180,11 @@ export function createSessionManager(opts: SessionManagerOptions): SessionManage
       if (id === undefined) return "drop";
       if (s !== undefined && id === s.id) return s.retained === undefined ? "buffer" : "send";
       return recent.get(id) === true ? "send" : "drop";
+    },
+    recall(sessionId, kept) {
+      if (recent.has(sessionId) || live()?.id === sessionId) return;
+      recent.set(sessionId, kept);
+      while (recent.size > RECENT) recent.delete(recent.keys().next().value as string);
     },
     clear() {
       generation++;

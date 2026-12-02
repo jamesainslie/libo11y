@@ -124,7 +124,8 @@ export interface RumRuntime {
    * (attrs win). Dropped while the gate is closed. With body, the record carries it as its body
    * for upstream events such as semconv's browser.web_vital that define one. time (epoch
    * milliseconds) is when it happened, for an event of something earlier, such as a native crash a
-   * later launch delivers; default now.
+   * later launch delivers; default now. An event with a time gets nothing current added: no
+   * session, view or user, and no addEventAttributes attributes, so attrs carry its own.
    */
   emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody, time?: number): void;
   /** Adds a hook run on every fetch and XHR client span right after it starts. */

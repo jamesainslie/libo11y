@@ -297,6 +297,7 @@ export function fakeRuntime(
       return true;
     },
     decide: () => (kept ? "send" : "buffer"),
+    recall: () => {},
     clear: () => {},
     subscribe(l) {
       sessionListeners.add(l);
@@ -378,7 +379,8 @@ export function fakeRuntime(
     emit(name, attrs = {}, ctx, body, time) {
       if (!gate.open) return;
       let decorated: LogAttributes = {};
-      for (const d of decorators) if (d.names.has(name)) decorated = { ...decorated, ...d.attrs() };
+      if (time === undefined)
+        for (const d of decorators) if (d.names.has(name)) decorated = { ...decorated, ...d.attrs() };
       events.push({
         name,
         attrs: { ...decorated, ...attrs },

@@ -714,10 +714,13 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     timeOrigin: deps.timeOrigin ?? performance.timeOrigin,
     emit(name, attrs = {}, ctx, body, time) {
       if (sdkDisabled || !gate.recording()) return;
-      const s = session.current();
-      const v = views.current();
+      // An event of something earlier carries only what its caller knows of that time: the
+      // session, view, user and event attributes current now may not be its own.
+      const earlier = time !== undefined;
+      const s = earlier ? undefined : session.current();
+      const v = earlier ? undefined : views.current();
       let decorated: LogAttributes = {};
-      for (const d of decorators) {
+      for (const d of earlier ? [] : decorators) {
         if (!d.names.has(name)) continue;
         try {
           decorated = { ...decorated, ...d.attrs() };
@@ -728,7 +731,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
       const merged = {
         ...(s === undefined ? {} : { [ATTR_SESSION_ID]: s.id }),
         ...(v === undefined ? {} : { [ATTR_RUM_VIEW_ID]: v.id }),
-        ...(userId === undefined ? {} : { [ATTR_USER_ID]: userId }),
+        ...(userId === undefined || earlier ? {} : { [ATTR_USER_ID]: userId }),
         ...decorated,
         ...attrs,
       };
