@@ -91,8 +91,8 @@ func checkSections(f *macho.File, size int) error {
 // Build reads one thin Mach-O file with DWARF, such as the file in a
 // dSYM bundle's Contents/Resources/DWARF directory or one slice Slices
 // returned, and indexes its functions, inlined functions, line table and
-// symbol table. It refuses compressed debug sections and sections it
-// could read twice. It stops with ctx's error once ctx ends, and with
+// symbol table. It refuses a file checkThin refuses, compressed debug
+// sections and sections it could read twice. It stops with ctx's error once ctx ends, and with
 // ErrTooLarge once the index it is making holds more than limit bytes, as
 // Size counts them, or the index it made is larger (no limit when limit
 // is 0).
@@ -104,6 +104,9 @@ func Build(ctx context.Context, data []byte, limit int64) (ix *Index, err error)
 			ix, err = nil, fmt.Errorf("dsym: malformed debug info: %v", r)
 		}
 	}()
+	if err := checkThin(data); err != nil {
+		return nil, err
+	}
 	f, err := macho.NewFile(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrNotMachO, err)
@@ -156,7 +159,8 @@ type builder struct {
 	// limit caps held plus the line rows, in Index.Size's terms; 0 for
 	// no limit.
 	limit int64
-	// held is what the strings, functions and spans read so far take.
+	// held is what the strings and functions read so far take, with
+	// every range read, kept or not.
 	held int64
 	// programs is the file table of each line program read, by its
 	// offset, so a program several units name is run once.
@@ -219,9 +223,13 @@ func (b *builder) walk() error {
 			self = nil
 		case dwarf.TagSubprogram:
 			self = nil
-			if spans := b.spans(e); len(spans) > 0 {
+			spans, err := b.spans(e)
+			if err != nil {
+				return err
+			}
+			if len(spans) > 0 {
 				n := &node{name: b.name(e, 0), spans: spans}
-				b.hold(spans)
+				b.held += fnSize
 				b.roots = append(b.roots, n)
 				self = n
 			}
@@ -229,9 +237,13 @@ func (b *builder) walk() error {
 			if in == nil {
 				break
 			}
-			if spans := b.spans(e); len(spans) > 0 {
+			spans, err := b.spans(e)
+			if err != nil {
+				return err
+			}
+			if len(spans) > 0 {
 				n := &node{name: b.name(e, 0), spans: spans}
-				b.hold(spans)
+				b.held += fnSize
 				n.callFile, n.callLine = unit.callSite(e)
 				in.children = append(in.children, n)
 				self = n
@@ -329,11 +341,17 @@ const maxOffset = 1 << 48
 
 // spans returns a DIE's address ranges as offsets from __TEXT, leaving
 // out empty ranges, any below __TEXT, such as those of functions the
-// linker removed, and any past maxOffset.
-func (b *builder) spans(e *dwarf.Entry) []span {
+// linker removed, and any past maxOffset. Many DIEs may name one long
+// range list, so every range read, kept or not, is charged to the limit
+// at once, and the limit and context are checked after each list.
+func (b *builder) spans(e *dwarf.Entry) ([]span, error) {
 	ranges, err := b.d.Ranges(e)
 	if err != nil {
-		return nil
+		return nil, b.check(0)
+	}
+	b.held += int64(len(ranges)) * spanSize
+	if err := b.check(0); err != nil {
+		return nil, err
 	}
 	var out []span
 	for _, r := range ranges {
@@ -342,7 +360,7 @@ func (b *builder) spans(e *dwarf.Entry) []span {
 		}
 		out = append(out, span{r[0] - b.base, r[1] - b.base})
 	}
-	return out
+	return out, nil
 }
 
 // name is a DIE's DW_AT_name, else the name of the DIE its
@@ -518,11 +536,6 @@ func sortRows(rows []lineRow) []lineRow {
 	}
 	// A sequence end followed by nothing but another end adds nothing.
 	return slices.CompactFunc(out, func(a, b lineRow) bool { return a.file == 0 && b.file == 0 })
-}
-
-// hold counts a function with spans in what the builder holds.
-func (b *builder) hold(spans []span) {
-	b.held += fnSize + int64(len(spans))*spanSize
 }
 
 // check returns ctx's error once it ends, and ErrTooLarge once what the
