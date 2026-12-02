@@ -19,8 +19,12 @@ type dsymImage struct {
 	Key  string `json:"key"`
 }
 
+// dsymUploadTimeout bounds one dSYM upload from when it has a slot to
+// its answer. It matches the libo11y-sourcemaps CLI's request timeout.
+const dsymUploadTimeout = 2 * time.Minute
+
 // defaultDsymBuildTimeout bounds indexing one dSYM upload, once it is
-// read. The 103 MiB main dSYM of the Expo fixture app takes about two
+// read, within dsymUploadTimeout. The 103 MiB main dSYM of the Expo fixture app takes about two
 // seconds.
 const defaultDsymBuildTimeout = 2 * time.Minute
 
@@ -36,8 +40,9 @@ type builtSlice struct {
 // built from it, under the app's namespace and the slice's UUID, which is
 // how native stacks find them. Nothing is served back.
 //
-// Authorisation, rate limiting of failed attempts and the read deadline
-// are those of source map uploads.
+// Authorisation and rate limiting of failed attempts are those of source
+// map uploads. Once it has a slot, an upload has dsymUploadTimeout for
+// the rest, reading and answering included.
 func (h *Handler) serveDsymUpload(w http.ResponseWriter, r *http.Request) {
 	a, ok := h.authorizeUpload(w, r, h.tel.dsymUpload)
 	if !ok {
@@ -66,7 +71,15 @@ func (h *Handler) serveDsymUpload(w http.ResponseWriter, r *http.Request) {
 		h.tel.dsymUpload(ctx, label, uploadBadRequest)
 		return
 	}
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(uploadReadTimeout))
+	// One deadline covers reading, indexing, storing and answering, in
+	// place of the server's read and write timeouts, which suit beacons.
+	// It is the CLI's own, after which the CLI has given up.
+	deadline := time.Now().Add(dsymUploadTimeout)
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(deadline)
+	_ = rc.SetWriteDeadline(deadline)
+	ctx, cancelUpload := context.WithDeadline(ctx, deadline)
+	defer cancelUpload()
 	limit := h.cfg.Dsyms.MaxUploadBytes
 	body, err := readCapped(r.Body, r.Header.Get("Content-Encoding"), limit, limit)
 	if err != nil {

@@ -543,3 +543,40 @@ func TestDsymsEnabledNeedsAnUploadToken(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+// slowPutStore is a memStore whose writes take delay.
+type slowPutStore struct {
+	*memStore
+	delay time.Duration
+}
+
+func (s slowPutStore) Put(ctx context.Context, key string, data []byte) error {
+	time.Sleep(s.delay)
+	return s.memStore.Put(ctx, key, data)
+}
+
+// TestDsymUploadAnswersPastTheServerWriteTimeout checks an upload that is
+// read, indexed and stored after the server's write timeout still gets
+// its answer: an upload has one deadline of its own for all of it, as
+// the CLI does, so a stored dSYM is never reported to the CLI as failed.
+func TestDsymUploadAnswersPastTheServerWriteTimeout(t *testing.T) {
+	h, _ := newDsymHandler(t, dsymConfig, WithObjectStore(slowPutStore{newMemStore(), 300 * time.Millisecond}))
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.WriteTimeout = 100 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/_o11y/v1/dsyms?service=shop-web", bytes.NewReader(readDsymFixture(t, "crash-arm64.dwarf")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret-1")
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("no answer: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+}
