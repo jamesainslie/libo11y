@@ -56,7 +56,7 @@ export const FATAL_FLUSH_MILLIS = 2000;
 export interface ErrorsWithOptions {
   /** Default FATAL_FLUSH_MILLIS. */
   readonly fatalFlushMillis?: number;
-  /** When native reports are read after the start. Default POLL_MILLIS of native-reports.ts. */
+  /** When native reports are read after the start, then every last of these. Default POLL_MILLIS of native-reports.ts. */
   readonly nativePollMillis?: readonly number[];
 }
 

@@ -105,6 +105,72 @@ test("a deep stack is cut so the stack and images fit the gateway's value limit,
   for (const l of lines) assert.match(l, /^\d+ +Framework\d+ +0x[0-9a-f]{16} 0x[0-9a-f]+ \+ \d+$/);
 });
 
+/**
+ * A MetricKit hang tree, shaped as a recorded one is (sentry-cocoa's real-hang-1.json): the main
+ * thread's samples aggregated from the outermost frame, dyld's start, with the callees of each
+ * frame as its subFrames and each frame's sampleCount the samples it was on the stack in. The first
+ * subframe is not always the most sampled.
+ */
+const hangFrame = (uuid: string, name: string, offset: number, samples: number, ...subFrames: unknown[]) => ({
+  binaryUUID: uuid,
+  binaryName: name,
+  address: 0x100000000 + offset,
+  offsetIntoBinaryTextSegment: offset,
+  sampleCount: samples,
+  ...(subFrames.length === 0 ? {} : { subFrames }),
+});
+const DYLD = "CD2E758D-E1A2-3B92-AAE7-75D38F66EC54";
+const APP = "01D477BF-A665-3EB1-82F6-73C506E70C92";
+const HANG_TREE = {
+  callStackPerThread: true,
+  callStacks: [
+    {
+      threadAttributed: true,
+      callStackRootFrames: [
+        hangFrame(
+          DYLD,
+          "dyld",
+          257799,
+          729,
+          hangFrame(
+            APP,
+            "LifeOfReily",
+            1000,
+            729,
+            hangFrame(DYLD, "dyld", 2000, 2),
+            hangFrame(
+              APP,
+              "LifeOfReily",
+              3000,
+              727,
+              hangFrame(APP, "LifeOfReily", 4000, 95),
+              hangFrame(APP, "LifeOfReily", 5000, 632, hangFrame(APP, "LifeOfReily", 6000, 462)),
+            ),
+          ),
+        ),
+      ],
+    },
+  ],
+};
+
+test("a hang's stack is its most sampled path, innermost first", () => {
+  const { lines } = nativeStack(HANG_TREE, "hang");
+  assert.deepEqual(
+    lines.map((l) => l.split(/ +/).at(-1)),
+    ["6000", "5000", "3000", "1000", "257799"],
+  );
+  assert.match(lines[0] ?? "", /^0 +LifeOfReily /);
+  assert.equal(
+    describeDiagnostic({ id: "h", kind: "hang", begin: 0, end: 1, callStackTree: HANG_TREE }).lines[0],
+    lines[0],
+  );
+});
+
+test("a crash's stack keeps MetricKit's order, the crashed frame first", () => {
+  assert.equal(nativeStack(TREE, "crash").lines[0], nativeStack(TREE).lines[0]);
+  assert.match(nativeStack(TREE).lines[0] ?? "", /\+ 5284$/);
+});
+
 const crash = (over: Partial<NativeDiagnostic> = {}): NativeDiagnostic => ({
   id: "d1",
   kind: "crash",
@@ -219,25 +285,17 @@ test("a report maps to the last context its own process wrote before it ended, b
   );
 });
 
-test("without a process ID a report maps to the latest earlier context before it ended", () => {
+test("a report without a process ID maps to nothing; a hang may be the current process's", () => {
   const history = [
-    entry({ at: 110_000, pid: 40, processStart: 100_000, viewId: "a" }),
     entry({ at: 150_000, pid: 40, processStart: 100_000, viewId: "b" }),
-    entry({ at: 900_000, pid: 41, processStart: 800_000, viewId: "c" }),
     entry({ at: 9_100_000, pid: 99, processStart: 9_000_000, viewId: "current" }),
+    entry({ at: 9_200_000, pid: 99, processStart: 9_000_000, viewId: "b", seq: 3, late: true }),
   ];
-  const at = (end: number) => attributeReport(crash({ end }), history, 9_000_000)?.viewId;
-  assert.equal(at(600_000), "b");
-  assert.equal(at(5_000_000), "c");
-  assert.equal(at(100_000_000), "c", "never the current process");
-  assert.equal(at(40_000), undefined, "older than every entry");
-  const relaunched = [...history, entry({ at: 640_000, pid: 42, processStart: 630_000, viewId: "relaunch" })];
-  assert.equal(
-    attributeReport(crash({ end: 600_000 }), relaunched, 9_000_000)?.viewId,
-    "b",
-    "a process that started after the report ended is not its process",
-  );
-  assert.equal(attributeReport(crash({ end: 600_000 }), [], 9_000), undefined);
+  assert.equal(attributeReport(crash({ end: 600_000 }), history, 9_000_000), undefined);
+  const hang = (end: number) =>
+    attributeReport({ id: "h", kind: "hang", begin: 0, end, pid: 99 }, history, 9_000_000)?.viewId;
+  assert.equal(hang(9_150_000), "current");
+  assert.equal(hang(9_300_000), "current", "a late entry names no context");
 });
 
 // The collector end to end, through the real RUM setup over fakes.
@@ -420,11 +478,9 @@ test("nothing native happens while consent is pending, and a revoke stops and cl
   pollNow();
   await h.idle();
   assert.equal(raw.recording, true);
-  // Without a process ID the report goes to the current view. A process ID that wrote no context
-  // is a process that never recorded, so its report is dropped.
-  const errors = h.events("o11y.rum.error");
-  assert.equal(errors.length, 1);
-  assert.equal(errors[0]?.["service.version"], "0.8.0", "MetricKit's app version when no context names one");
+  // Neither report shows its process recorded under consent: one names no process, the other a
+  // process that wrote no context. Both are dropped.
+  assert.deepEqual(h.events("o11y.rum.error"), []);
   assert.deepEqual(raw.diagnostics, [], "both reports were acknowledged");
   await h.telemetry.consent.revoke();
   await h.idle();
@@ -517,12 +573,11 @@ test("a prewarmed launch still uses its process start, so its own entries never 
   raw.history.push(
     entry({ at: TIME_ORIGIN + 5, pid: 99, processStart: TIME_ORIGIN, viewId: "this-process" }),
   );
-  raw.diagnostics.push(crash({ id: "x", end: TIME_ORIGIN + 10, signal: 11 }));
+  raw.diagnostics.push(crash({ id: "x", pid: 99, end: TIME_ORIGIN + 10, signal: 11 }));
   pollNow();
   await h.idle();
-  const [rec] = h.events("o11y.rum.error");
-  assert.ok(rec);
-  assert.notEqual(rec["o11y.rum.view.id"], "this-process");
+  assert.deepEqual(h.events("o11y.rum.error"), []);
+  assert.deepEqual(raw.diagnostics, []);
 });
 
 test("the same view's two late reports get consecutive seqs", async () => {
@@ -570,4 +625,204 @@ test("without the module the errors collector runs JS-only and touches nothing n
   h.telemetry.rum.addError(new Error("still works"));
   await h.idle();
   assert.equal(h.events("o11y.rum.error").length, 1);
+});
+
+/** Starts a launch, with an earlier launch's context in the history: pid 40, view v-old. */
+async function startWithOld(
+  raw: ReturnType<typeof fakeNativeModule>,
+  over: Partial<NativeContextEntry> = {},
+) {
+  const h = await start(raw);
+  await h.idle();
+  const session = h.telemetry.rum.sessionId() ?? "";
+  raw.history.push(
+    entry({
+      at: TIME_ORIGIN - 60_000,
+      pid: 40,
+      processStart: TIME_ORIGIN - 90_000,
+      sessionId: session,
+      viewId: "v-old",
+      seq: 2,
+      ...over,
+    }),
+  );
+  return { h, session };
+}
+
+test("a hang this process reports while it runs counts in the screen it happened on", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const h = await start(raw);
+  await h.idle();
+  const written = (raw.history as NativeContextEntry[]).at(-1);
+  assert.ok(written);
+  // The module stamps this process's ID and start on what JavaScript wrote.
+  raw.history.push({ ...written, pid: 99, processStart: TIME_ORIGIN });
+  raw.diagnostics.push({
+    id: "h-now",
+    kind: "hang",
+    begin: TIME_ORIGIN,
+    end: TIME_ORIGIN + 50,
+    pid: 99,
+    hangSeconds: 2,
+    callStackTree: HANG_TREE,
+  });
+  pollNow();
+  await h.idle();
+  const [rec] = h.events("o11y.rum.error");
+  assert.ok(rec, "the hang was dropped");
+  assert.equal(rec["o11y.rum.view.id"], written.viewId);
+  assert.deepEqual(raw.diagnostics, []);
+  h.app.setAppState("background");
+  await h.idle();
+  const counted = h
+    .events("o11y.rum.view.summary")
+    .filter((s) => s["o11y.rum.view.id"] === written.viewId && s["o11y.rum.summary.errors.hang"] === 1);
+  assert.equal(counted.length, 1, "counted once, in the view's own summary");
+  assert.equal(counted[0]?.["o11y.rum.summary.seq"], 0);
+});
+
+test("reports keep being read while RUM records", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const { h } = await startWithOld(raw);
+  pollNow();
+  await h.idle();
+  raw.diagnostics.push(crash({ id: "later", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  pollNow();
+  await h.idle();
+  assert.equal(h.events("o11y.rum.error").length, 1, "a report after the scheduled polls was not read");
+});
+
+test("a report without a process ID is dropped: nothing shows its process had consent", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const { h } = await startWithOld(raw);
+  raw.diagnostics.push(crash({ id: "no-pid", end: TIME_ORIGIN - 30_000, signal: 11 }));
+  pollNow();
+  await h.idle();
+  assert.deepEqual(h.events("o11y.rum.error"), []);
+  assert.deepEqual(raw.diagnostics, [], "acknowledged as discarded");
+});
+
+test("a report of an earlier launch's session keeps that session's retention decision", async () => {
+  for (const kept of [true, false]) {
+    later = [];
+    const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+    const { h } = await startWithOld(raw, { sessionId: "s-gone", kept });
+    raw.diagnostics.push(crash({ id: `c-${kept}`, pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+    pollNow();
+    await h.idle();
+    assert.deepEqual(
+      h.events("o11y.rum.error").map((e) => e["session.id"]),
+      kept ? ["s-gone"] : [],
+      `kept ${kept}`,
+    );
+    await h.telemetry.shutdown();
+    open = undefined;
+  }
+});
+
+test("the context says whether the session is kept", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const h = await start(raw);
+  await h.idle();
+  assert.equal((raw.history as NativeContextEntry[]).at(-1)?.kept, true, "sessionSampleRate 1 keeps it");
+});
+
+test("a report is acknowledged only once its record reached delivery", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const { h } = await startWithOld(raw);
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  const sentAtAck: number[] = [];
+  const ack = raw.acknowledgeDiagnostics.bind(raw);
+  raw.acknowledgeDiagnostics = (ids) => {
+    sentAtAck.push(h.events("o11y.rum.error").length);
+    ack(ids);
+  };
+  pollNow();
+  await h.idle();
+  assert.deepEqual(sentAtAck, [1]);
+});
+
+test("a report whose record failed is kept for the next poll", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const bridged = libo11yNativeFrom(raw);
+  assert.ok(bridged);
+  let fail = true;
+  const native = {
+    ...bridged,
+    async pendingDiagnostics() {
+      const ds = await bridged.pendingDiagnostics();
+      if (!fail) return ds;
+      return ds.map((d) =>
+        Object.defineProperty({ ...d }, "callStackTree", {
+          get() {
+            throw new Error("unreadable");
+          },
+        }),
+      );
+    },
+  };
+  const h = await harness(
+    {
+      consent: { initial: "granted" },
+      rum: {
+        sessionSampleRate: 1,
+        collectors: [errorsWith(errorsEnv(native), { nativePollMillis: [0, LATER] })],
+      },
+    },
+    { timeOrigin: TIME_ORIGIN },
+  );
+  open = h;
+  await h.idle();
+  raw.history.push(
+    entry({
+      at: TIME_ORIGIN - 60_000,
+      pid: 40,
+      processStart: TIME_ORIGIN - 90_000,
+      sessionId: h.telemetry.rum.sessionId() ?? "",
+      viewId: "v-old",
+    }),
+  );
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  pollNow();
+  await h.idle();
+  assert.equal(raw.diagnostics.length, 1, "a report whose record threw was acknowledged");
+  fail = false;
+  pollNow();
+  await h.idle();
+  assert.equal(h.events("o11y.rum.error").length, 1);
+  assert.deepEqual(raw.diagnostics, []);
+});
+
+test("a later launch's late summary of the same view continues its seq", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const first = await startWithOld(raw);
+  raw.diagnostics.push(crash({ id: "a", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  pollNow();
+  await first.h.idle();
+  await first.h.telemetry.shutdown();
+  later = [];
+  const second = await start(raw);
+  await second.idle();
+  raw.diagnostics.push(crash({ id: "b", pid: 40, end: TIME_ORIGIN - 20_000, signal: 11 }));
+  pollNow();
+  await second.idle();
+  const seqs = [first.h, second].flatMap((h) =>
+    h
+      .events("o11y.rum.view.summary")
+      .filter((s) => s["o11y.rum.view.id"] === "v-old")
+      .map((s) => s["o11y.rum.summary.seq"]),
+  );
+  assert.deepEqual(seqs, [2, 3]);
+});
+
+test("a report of an earlier launch carries none of this launch's user or event attributes", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const { h } = await startWithOld(raw);
+  h.telemetry.rum.identify("user-after");
+  raw.diagnostics.push(crash({ id: "c", pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  pollNow();
+  await h.idle();
+  const [rec] = h.events("o11y.rum.error");
+  assert.ok(rec);
+  assert.equal(rec["user.id"], undefined);
 });

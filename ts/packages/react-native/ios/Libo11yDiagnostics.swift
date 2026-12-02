@@ -7,17 +7,21 @@ import MetricKit
 ///
 /// - `recording`: present while RUM records under consent, holding when recording was switched on
 ///   (epoch milliseconds). Without it, reports are dropped as they arrive, and so is a report whose
-///   payload ended before that time, so a report is kept only when its process could have had
+///   payload ended before that time. A report is kept only when it names its process (iOS 17 and
+///   later) and `context.json` holds an entry that process wrote, which it does only while RUM
+///   records under consent; any other report is dropped, because nothing shows its process had
 ///   consent. Switching it off also deletes the reports, the history and the tombstones.
 /// - `acknowledged.json`: the IDs of the reports JavaScript acknowledged in the last 8 days, so a
 ///   report MetricKit delivers again (pastDiagnosticPayloads) is not kept twice.
-/// - `diagnostics/<id>.json`: one file per report, id the SHA-256 of MetricKit's JSON for it, so a
-///   report delivered twice is kept once. At most 32, none older than 7 days.
+/// - `diagnostics/<id>.json`: one file per report, id the SHA-256 of MetricKit's JSON for it and of
+///   where it was in its payload (the payload's time range, the report's kind and index), so a
+///   report delivered twice is kept once and two reports alike are kept apart. At most 32, none
+///   older than 7 days.
 /// - `context.json`: the last 64 context entries JavaScript wrote, each with this process's ID and
 ///   start time added, so a report from an earlier launch maps to the session and screen it
 ///   happened in.
 ///
-/// Every file operation runs on one serial queue.
+/// Every file operation runs on one serial queue, and none of them on the JavaScript thread.
 final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   static let shared = Libo11yDiagnostics()
 
@@ -26,6 +30,10 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   private static let maxAge: TimeInterval = 7 * 24 * 60 * 60
   private static let maxTombstones = 256
   private static let tombstoneAge: Double = 8 * 24 * 60 * 60 * 1000
+  /// How far after its payload ended a process may have started and still be the report's.
+  private static let slackMillis: Double = 60_000
+  /// At most this many bytes of reports go to JavaScript in one call; the rest wait for the next.
+  private static let maxBatchBytes = 512 * 1024
 
   private let queue = DispatchQueue(label: "ing.o11y.libo11y.diagnostics")
   private var started = false
@@ -63,7 +71,7 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   // MARK: JavaScript
 
   func setRecording(_ on: Bool) {
-    queue.sync {
+    queue.async { [self] in
       guard let root = root, let flag = recordingFile else { return }
       if on {
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -109,17 +117,19 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
     }
   }
 
+  /// The kept reports, oldest first, up to maxBatchBytes of them (always at least one).
   func pendingDiagnostics() -> String {
     queue.sync {
       var reports: [[String: Any]] = []
-      for url in reportFiles() {
-        guard let data = try? Data(contentsOf: url),
-          var report = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { continue }
+      var bytes = 0
+      for url in reportFiles().sorted(by: { modified($0) < modified($1) }) {
+        guard let data = try? Data(contentsOf: url) else { continue }
+        if !reports.isEmpty && bytes + data.count > Self.maxBatchBytes { break }
+        guard var report = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
         report["id"] = url.deletingPathExtension().lastPathComponent
         reports.append(report)
+        bytes += data.count
       }
-      reports.sort { ($0["begin"] as? Double ?? 0) < ($1["begin"] as? Double ?? 0) }
       guard let out = try? JSONSerialization.data(withJSONObject: reports) else { return "[]" }
       return String(data: out, encoding: .utf8) ?? "[]"
     }
@@ -178,6 +188,21 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
     return list
   }
 
+  private func modified(_ url: URL) -> Date {
+    (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+  }
+
+  /// The start times of the processes that wrote context, by process ID: the processes that
+  /// recorded under consent. An entry without a start counts as one from any time.
+  private func consentedProcesses() -> [Int: [Double]] {
+    var out: [Int: [Double]] = [:]
+    for entry in readHistory() {
+      guard let pid = entry["pid"] as? Int else { continue }
+      out[pid, default: []].append(entry["processStart"] as? Double ?? 0)
+    }
+    return out
+  }
+
   private func reportFiles() -> [URL] {
     guard let dir = reportsDir,
       let urls = try? fm.contentsOfDirectory(
@@ -198,40 +223,48 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
       guard let since = recordingSince(), let dir = reportsDir else { return }
       try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
       let acknowledged = readTombstones()
+      let consented = consentedProcesses()
       for payload in payloads {
         let begin = payload.timeStampBegin.timeIntervalSince1970 * 1000
         let end = payload.timeStampEnd.timeIntervalSince1970 * 1000
         // A payload that ended before recording was switched on is about a process without consent.
         if end < since { continue }
-        for crash in payload.crashDiagnostics ?? [] {
-          write(
-            report(crash: crash, begin: begin, end: end), json: crash.jsonRepresentation(), in: dir,
-            skipping: acknowledged)
+        let keep = { (report: [String: Any], json: Data, occurrence: String) in
+          // Only a report whose process wrote context, by its ID, is known to have had consent.
+          guard let pid = report["pid"] as? Int,
+            consented[pid]?.contains(where: { $0 <= end + Self.slackMillis }) == true
+          else { return }
+          self.write(report, json: json, occurrence: occurrence, in: dir, skipping: acknowledged)
         }
-        for hang in payload.hangDiagnostics ?? [] {
-          write(
-            report(hang: hang, begin: begin, end: end), json: hang.jsonRepresentation(), in: dir,
-            skipping: acknowledged)
+        for (i, crash) in (payload.crashDiagnostics ?? []).enumerated() {
+          keep(report(crash: crash, begin: begin, end: end), crash.jsonRepresentation(), "\(begin) \(end) crash \(i)")
+        }
+        for (i, hang) in (payload.hangDiagnostics ?? []).enumerated() {
+          keep(report(hang: hang, begin: begin, end: end), hang.jsonRepresentation(), "\(begin) \(end) hang \(i)")
         }
       }
       prune()
     }
   }
 
-  /// The ID of a report: the SHA-256 of MetricKit's JSON for it, re-serialised with sorted keys, so
-  /// the same report delivered twice has one ID whatever order the keys came in.
-  private static func reportID(_ json: Data) -> String {
+  /// The ID of a report: the SHA-256 of MetricKit's JSON for it, re-serialised with sorted keys, and
+  /// of its occurrence, where it is in its payload. The same report delivered twice has one ID
+  /// whatever order the keys came in; two reports alike, as two identical hangs, have two.
+  private static func reportID(_ json: Data, occurrence: String) -> String {
     var canonical = json
     if let object = try? JSONSerialization.jsonObject(with: json),
       let sorted = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     {
       canonical = sorted
     }
+    canonical.append(Data("\n\(occurrence)".utf8))
     return SHA256.hash(data: canonical).prefix(16).map { String(format: "%02x", $0) }.joined()
   }
 
-  private func write(_ report: [String: Any], json: Data, in dir: URL, skipping acknowledged: [String: Double]) {
-    let id = Self.reportID(json)
+  private func write(
+    _ report: [String: Any], json: Data, occurrence: String, in dir: URL, skipping acknowledged: [String: Double]
+  ) {
+    let id = Self.reportID(json, occurrence: occurrence)
     let url = dir.appendingPathComponent("\(id).json", isDirectory: false)
     guard acknowledged[id] == nil, !fm.fileExists(atPath: url.path),
       let data = try? JSONSerialization.data(withJSONObject: report)

@@ -120,10 +120,8 @@ export interface KeyValueStorage {
 // @public
 export interface Libo11yNative {
     acknowledgeDiagnostics(ids: readonly string[]): void;
-    // (undocumented)
-    contextHistory(): NativeContextEntry[];
-    // (undocumented)
-    pendingDiagnostics(): NativeDiagnostic[];
+    contextHistory(): Promise<NativeContextEntry[]>;
+    pendingDiagnostics(): Promise<NativeDiagnostic[]>;
     prewarmed(): boolean;
     processStart(): number | undefined;
     recordContext(entry: NativeContextEntry): void;
@@ -152,6 +150,8 @@ export const NATIVE_MODULE_NAME = "Libo11yNative";
 export interface NativeContextEntry {
     readonly at: number;
     readonly fatal?: boolean;
+    readonly kept?: boolean;
+    readonly late?: boolean;
     readonly pid?: number;
     readonly processStart?: number;
     readonly seq: number;

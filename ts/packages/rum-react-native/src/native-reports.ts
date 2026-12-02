@@ -1,31 +1,35 @@
 /**
  * Native crashes and hangs on iOS, through the libo11y native module (spec 1.4.0).
  *
- * MetricKit reports a crash or a hang to the app on a later launch. The native module keeps each
- * report on disk while RUM records under consent (setRecording), and this file turns each into one
- * o11y.rum.error record and acknowledges it.
+ * MetricKit reports a crash, or a hang, to the app on a later launch, and a hang sometimes while
+ * its process still runs. The native module keeps a report on disk only while RUM records under
+ * consent (setRecording), and only when it names its process (iOS 17 and later) and that process
+ * wrote context under consent. This file turns each report into one o11y.rum.error record and
+ * acknowledges it once delivery took the record, or once it decided to drop it.
  *
- * Attribution. While RUM runs, every change of session, screen or screen name, and every hide (after
- * its summaries went out), writes the current context through the module: session, view, the seq the
- * view's next summary would have, service.version and the update ID, with the time. The module adds
- * the process ID and start and keeps the last 64 entries. A report maps to the last entry its own
- * process wrote (by process ID, which iOS 17 and later report), else to the latest entry of an
- * earlier process that started before the report's payload ended and wrote before it. A report
- * whose process ID wrote no context is dropped: that process never recorded under consent. A report
- * without a process ID that maps to nothing goes to the current session and screen; the module only
- * keeps reports delivered while RUM records, from the time recording was switched on. The native
- * crash a fatal JavaScript error causes (RCTFatal) is dropped when that process marked its context
- * fatal, because errors() recorded the JavaScript error already.
+ * Attribution. While RUM runs, every change of session, screen, screen name or whether the session
+ * is kept, and every hide (after its summaries went out), writes the current context through the
+ * module: session, view, the seq the view's next summary would have, whether the session is kept,
+ * service.version and the update ID, with the time. The module adds the process ID and start and
+ * keeps the last 64 entries. A report maps to the last entry its own process wrote (by process
+ * ID). A report without a process ID, or whose process wrote no context, is dropped: nothing
+ * shows that process recorded under consent. A crash is never this process's; a hang may be. The
+ * native crash a fatal JavaScript error causes (RCTFatal) is dropped when that process marked its
+ * context fatal, because errors() recorded the JavaScript error already.
  *
  * The record carries the entry's session.id, o11y.rum.view.id, o11y.rum.app.update_id and
  * service.version (else MetricKit's app version), so a crash an earlier version had is counted
- * under that version, and the time the payload ended (not before the entry). It retains the
- * session when that is the current one, and the retention router decides as for any record, so an
- * earlier unkept session's record is dropped. The error is always counted: in one more summary of the entry's view (late), whatever
- * the sampling, or in the current view's when unattributed.
+ * under that version, and the time the payload ended (not before the entry). It carries nothing
+ * current of this launch (no user.id). It retains the session when that is the current one, and
+ * an earlier session keeps the decision its entry recorded, so an earlier unkept session's record
+ * is dropped and a kept one's is sent. The error is always counted: in the view's own summary when
+ * it is this process's current view, else in one more summary of the entry's view (late),
+ * whatever the sampling. A late summary's seq follows the view's last one, and the module keeps
+ * the next (a late entry), so a later launch continues it.
  *
- * Reports arrive a moment after launch, so the module is read when the collector starts and again
- * after POLL_MILLIS. Stop on a revoke switches the module off, which deletes what it holds.
+ * Reports arrive a moment after launch and sometimes later, so the module is read when the
+ * collector starts, at each of pollMillis, then every last of them until it stops. Stop on a
+ * revoke switches the module off, which deletes what it holds.
  */
 import type { Libo11yNative, NativeContextEntry, NativeDiagnostic } from "@libo11y/react-native/internal";
 import type { RumRuntime } from "@libo11y/rum/core";
@@ -44,7 +48,10 @@ import { nativeStack } from "./native-stack.ts";
 
 export { nativeStack } from "./native-stack.ts";
 
-/** When the collector reads the module's reports again after it starts, in milliseconds. */
+/**
+ * When the collector reads the module's reports after it starts, in milliseconds. It then reads
+ * them again every last of these.
+ */
 export const POLL_MILLIS: readonly number[] = [0, 15_000, 60_000];
 /** How far after a report's payload end an entry may still be its context (payload times are coarse). */
 const SLACK_MILLIS = 60_000;
@@ -102,7 +109,7 @@ export interface DescribedDiagnostic {
  * termination reason, else the exception and signal.
  */
 export function describeDiagnostic(d: NativeDiagnostic): DescribedDiagnostic {
-  const { lines, images } = nativeStack(d.callStackTree);
+  const { lines, images } = nativeStack(d.callStackTree, d.kind);
   if (d.kind === "hang") {
     const s = d.hangSeconds;
     return {
@@ -130,33 +137,32 @@ export function describeDiagnostic(d: NativeDiagnostic): DescribedDiagnostic {
 }
 
 /**
- * The context a report happened in: the last entry its own process wrote, by process ID, else the
- * latest entry of an earlier process written before the report's payload ended. Entries of the current
- * process (currentStart) never match, because a report is always about an earlier process.
+ * The context a report happened in: the last entry its own process wrote before the report's
+ * payload ended, else its first, by process ID. A process ID is reused, so the process is the
+ * latest one with that ID that started before the end. A report without a process ID maps to
+ * nothing. A crash is never about the current process (currentStart); a hang may be. Late entries
+ * name no context.
  */
 export function attributeReport(
   d: NativeDiagnostic,
   history: readonly NativeContextEntry[],
   currentStart: number | undefined,
 ): NativeContextEntry | undefined {
-  const earlier = history.filter((e) => currentStart === undefined || e.processStart !== currentStart);
+  if (d.pid === undefined) return undefined;
   const latest = (es: readonly NativeContextEntry[]): NativeContextEntry | undefined =>
     es.reduce<NativeContextEntry | undefined>((a, e) => (a === undefined || e.at >= a.at ? e : a), undefined);
-  if (d.pid !== undefined) {
-    const own = earlier.filter((e) => e.pid === d.pid);
-    // A process ID is reused: the process is the latest one with that ID that started before the end.
-    const starts = own.flatMap((e) =>
-      e.processStart !== undefined && e.processStart <= d.end + SLACK_MILLIS ? [e.processStart] : [],
-    );
-    const start = starts.length === 0 ? undefined : Math.max(...starts);
-    const proc = start === undefined ? own : own.filter((e) => e.processStart === start);
-    return latest(proc.filter((e) => e.at <= d.end + SLACK_MILLIS)) ?? latest(proc);
-  }
-  return latest(
-    earlier.filter(
-      (e) => e.at <= d.end + SLACK_MILLIS && (e.processStart === undefined || e.processStart <= d.end),
-    ),
+  const own = history.filter(
+    (e) =>
+      e.pid === d.pid &&
+      e.late !== true &&
+      (d.kind === "hang" || currentStart === undefined || e.processStart !== currentStart),
   );
+  const starts = own.flatMap((e) =>
+    e.processStart !== undefined && e.processStart <= d.end + SLACK_MILLIS ? [e.processStart] : [],
+  );
+  const start = starts.length === 0 ? undefined : Math.max(...starts);
+  const proc = start === undefined ? own : own.filter((e) => e.processStart === start);
+  return latest(proc.filter((e) => e.at <= d.end + SLACK_MILLIS)) ?? latest(proc);
 }
 
 /**
@@ -172,7 +178,10 @@ function jsFatalAbort(d: NativeDiagnostic): boolean {
 /** What the reports collector needs besides the runtime. */
 export interface NativeReportsDeps {
   readonly native: Libo11yNative;
-  /** When to read the module's reports, in milliseconds after the start. Default POLL_MILLIS. */
+  /**
+   * When to read the module's reports, in milliseconds after the start, then every last of these.
+   * Default POLL_MILLIS.
+   */
   readonly pollMillis?: readonly number[];
   setTimeout(cb: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
@@ -187,7 +196,6 @@ function resourceString(rt: RumRuntime, key: string): string | undefined {
   }
 }
 
-/** Starts writing the context and turning reports into records. Returns the stop function. */
 /** What startNativeReports returns. */
 export interface NativeReports {
   /** Stops writing and reading; a revoke also switches the module off. */
@@ -218,6 +226,7 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       viewName: v.name,
       viewKind: v.kind,
       seq: rt.summary.nextSeq(v.id) ?? 0,
+      kept: rt.session.kept(),
       ...(version === undefined ? {} : { version }),
       ...(updateId === undefined ? {} : { updateId }),
     };
@@ -229,16 +238,17 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
 
   /** The next seq of each earlier view this launch sent a late summary for. */
   const lateSeq = new Map<string, number>();
-  const record = (d: NativeDiagnostic, history: readonly NativeContextEntry[]): void => {
+  /** Records one report. False when it is dropped on purpose; a throw leaves it for the next poll. */
+  const record = (d: NativeDiagnostic, history: readonly NativeContextEntry[]): boolean => {
     const entry = attributeReport(d, history, currentStart);
-    // A process ID with no context is a process that never recorded under consent.
-    if (entry === undefined && d.pid !== undefined) return;
-    if (entry?.fatal === true && d.kind === "crash" && jsFatalAbort(d)) return;
+    // No process ID, or one with no context: nothing shows that process recorded under consent.
+    if (entry === undefined) return false;
+    if (entry.fatal === true && d.kind === "crash" && jsFatalAbort(d)) return false;
     const described = describeDiagnostic(d);
     const now = rt.timeOrigin + rt.now();
-    const time = Math.min(now, entry === undefined ? d.end : Math.max(d.end, entry.at));
-    const current = rt.session.current();
-    if (entry === undefined || entry.sessionId === current?.id) rt.session.retain("error");
+    const time = Math.min(now, Math.max(d.end, entry.at));
+    if (entry.sessionId === rt.session.current()?.id) rt.session.retain("error");
+    else if (entry.kept !== undefined) rt.session.recall(entry.sessionId, entry.kept);
     rt.emit(
       EVENT_RUM_ERROR,
       {
@@ -257,32 +267,32 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
           : { [ATTR_RUM_ERROR_HANG_DURATION]: described.hangSeconds }),
         // The app version of the launch that crashed: its context's, else what MetricKit says.
         ...(() => {
-          const version = entry?.version ?? d.appVersion ?? d.appBuild;
+          const version = entry.version ?? d.appVersion ?? d.appBuild;
           return version === undefined ? {} : { "service.version": version };
         })(),
-        ...(entry === undefined
-          ? {}
-          : {
-              "session.id": entry.sessionId,
-              [ATTR_RUM_VIEW_ID]: entry.viewId,
-              ...(entry.updateId === undefined ? {} : { [ATTR_RUM_APP_UPDATE_ID]: entry.updateId }),
-            }),
+        "session.id": entry.sessionId,
+        [ATTR_RUM_VIEW_ID]: entry.viewId,
+        ...(entry.updateId === undefined ? {} : { [ATTR_RUM_APP_UPDATE_ID]: entry.updateId }),
       },
       ROOT_CONTEXT,
       undefined,
       time,
     );
     const key = `errors.${described.source}` as const;
-    if (entry === undefined) {
+    // A hang of this process in the screen still current counts in that screen's own summary.
+    if (entry.processStart === currentStart && entry.viewId === rt.views.current()?.id) {
       rt.summary.count(key);
-      return;
+      return true;
     }
-    // The view's latest seq its process wrote: a later entry of the process may have moved it.
+    // The view's latest seq: its process's entries, a late summary a launch sent, and this
+    // process's own count when the view is one of its own.
     const written = history
-      .filter((e) => e.viewId === entry.viewId && e.processStart === entry.processStart)
+      .filter((e) => e.viewId === entry.viewId && (e.processStart === entry.processStart || e.late === true))
       .reduce((m, e) => Math.max(m, e.seq), entry.seq);
-    const seq = lateSeq.get(entry.viewId) ?? written;
+    const seq = Math.max(written, lateSeq.get(entry.viewId) ?? 0, rt.summary.nextSeq(entry.viewId) ?? 0);
     lateSeq.set(entry.viewId, seq + 1);
+    const view = { viewId: entry.viewId, viewName: entry.viewName, viewKind: entry.viewKind };
+    native.recordContext({ at: now, sessionId: entry.sessionId, ...view, seq: seq + 1, late: true });
     rt.summary.late(
       {
         id: entry.viewId,
@@ -293,33 +303,68 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
       seq,
       key,
     );
+    return true;
   };
 
   let stopped = false;
-  const poll = (): void => {
-    if (stopped) return;
-    write();
-    const done: string[] = [];
-    const pending = native.pendingDiagnostics();
-    const history = pending.length === 0 ? [] : native.contextHistory();
-    for (const d of pending) {
-      try {
-        record(d, history);
-      } catch (err) {
-        diag.warn("o11y: rum: recording a native report failed", err);
+  let polling = false;
+  const poll = async (): Promise<void> => {
+    if (stopped || polling) return;
+    polling = true;
+    try {
+      write();
+      const pending = await native.pendingDiagnostics();
+      if (stopped || pending.length === 0) return;
+      const history = await native.contextHistory();
+      if (stopped) return;
+      const dropped: string[] = [];
+      const recorded: string[] = [];
+      for (const d of pending) {
+        try {
+          (record(d, history) ? recorded : dropped).push(d.id);
+        } catch (err) {
+          // Kept for the next poll.
+          diag.warn("o11y: rum: recording a native report failed", err);
+        }
       }
-      done.push(d.id);
+      // A recorded report is acknowledged once its record reached delivery or its retry queue,
+      // so a crash before the export does not lose it.
+      let delivered = recorded.length > 0;
+      if (delivered) {
+        const report = await rt.telemetry.forceFlush();
+        delivered = !report.errors.some((e) => e.signal === "logs" || e.signal === "lifecycle");
+      }
+      native.acknowledgeDiagnostics(delivered ? [...dropped, ...recorded] : dropped);
+    } catch (err) {
+      diag.warn("o11y: rum: reading native reports failed", err);
+    } finally {
+      polling = false;
     }
-    native.acknowledgeDiagnostics(done);
   };
 
-  const timers = (deps.pollMillis ?? POLL_MILLIS).map((ms) => deps.setTimeout(poll, ms));
+  const delays = deps.pollMillis ?? POLL_MILLIS;
+  const every = delays.at(-1) ?? 0;
+  const timers = new Set<unknown>();
+  const later = (ms: number, then: () => void): void => {
+    const t = deps.setTimeout(() => {
+      timers.delete(t);
+      if (!stopped) then();
+    }, ms);
+    timers.add(t);
+  };
+  const repeat = (): void => {
+    void poll();
+    if (every > 0) later(every, repeat);
+  };
+  for (const [i, ms] of delays.entries()) {
+    later(ms, i === delays.length - 1 ? repeat : () => void poll());
+  }
   write();
   const offViews = rt.views.subscribe((e) => {
     if (e.type === "start" || e.type === "rename") write();
   });
   const offSession = rt.session.subscribe((e) => {
-    if (e.type === "start") write();
+    if (e.type === "start" || e.type === "kept") write();
   });
   // A hide sends the summaries after its hooks run, so the context is written after them.
   let hideTimer: unknown;
@@ -332,6 +377,7 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
     stop() {
       stopped = true;
       for (const t of timers) deps.clearTimeout(t);
+      timers.clear();
       deps.clearTimeout(hideTimer);
       offViews();
       offSession();

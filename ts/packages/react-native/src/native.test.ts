@@ -37,7 +37,7 @@ test("the lookup reads the module Expo installs on globalThis.expo.modules, and 
   }
 });
 
-test("the bridge parses what the module returns and drops what does not fit", () => {
+test("the bridge parses what the module returns and drops what does not fit", async () => {
   const raw = fakeNativeModule({
     processStart: 1_764_662_400_123.5,
     history: [
@@ -64,7 +64,7 @@ test("the bridge parses what the module returns and drops what does not fit", ()
   const native = libo11yNativeFrom(raw);
   assert.ok(native);
   assert.equal(native.processStart(), 1_764_662_400_123.5);
-  assert.deepEqual(native.contextHistory(), [
+  assert.deepEqual(await native.contextHistory(), [
     {
       at: 1,
       pid: 7,
@@ -77,12 +77,48 @@ test("the bridge parses what the module returns and drops what does not fit", ()
       version: "1.1.0",
     },
   ]);
-  const diags = native.pendingDiagnostics();
+  const diags = await native.pendingDiagnostics();
   assert.deepEqual(
     diags.map((d) => d.id),
     ["d1"],
   );
   assert.equal(diags[0]?.signal, 11);
+});
+
+test("the reads are the module's async functions, which run off the JavaScript thread", async () => {
+  const raw = fakeNativeModule({
+    history: [
+      {
+        at: 1,
+        sessionId: "s",
+        viewId: "v",
+        viewName: "/",
+        viewKind: "screen",
+        seq: 0,
+        kept: true,
+        late: true,
+      },
+    ],
+    diagnostics: [{ id: "d1", kind: "hang", begin: 1, end: 2 }],
+  });
+  const native = libo11yNativeFrom({
+    ...raw,
+    contextHistory: async () => raw.contextHistory(),
+    pendingDiagnostics: async () => raw.pendingDiagnostics(),
+  });
+  assert.ok(native);
+  assert.deepEqual(
+    (await native.pendingDiagnostics()).map((d) => d.id),
+    ["d1"],
+  );
+  const [entry] = await native.contextHistory();
+  assert.equal(entry?.kept, true);
+  assert.equal(entry?.late, true);
+  const rejects = libo11yNativeFrom({
+    ...raw,
+    pendingDiagnostics: () => Promise.reject(new Error("native")),
+  });
+  assert.deepEqual(await rejects?.pendingDiagnostics(), []);
 });
 
 test("calls pass through, as JSON where the module takes strings", () => {
@@ -107,7 +143,7 @@ test("calls pass through, as JSON where the module takes strings", () => {
   ]);
 });
 
-test("a module that throws or returns garbage never throws into the app", () => {
+test("a module that throws or returns garbage never throws into the app", async () => {
   const boom = (): never => {
     throw new Error("native failure");
   };
@@ -128,8 +164,8 @@ test("a module that throws or returns garbage never throws into the app", () => 
   assert.doesNotThrow(() =>
     native.recordContext({ at: 1, sessionId: "s", viewId: "v", viewName: "/", viewKind: "screen", seq: 0 }),
   );
-  assert.deepEqual(native.contextHistory(), []);
-  assert.deepEqual(native.pendingDiagnostics(), []);
+  assert.deepEqual(await native.contextHistory(), []);
+  assert.deepEqual(await native.pendingDiagnostics(), []);
   assert.doesNotThrow(() => native.acknowledgeDiagnostics(["x"]));
 });
 

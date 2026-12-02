@@ -158,7 +158,7 @@ export interface NativeReportsDeps {
 }
 
 // @public
-export function nativeStack(tree: unknown): {
+export function nativeStack(tree: unknown, kind?: "crash" | "hang"): {
     lines: string[];
     images: string[];
 };

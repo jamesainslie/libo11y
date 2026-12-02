@@ -8,7 +8,8 @@
  * The lookup reads globalThis.expo.modules, the object Expo's requireOptionalNativeModule returns,
  * so this file imports neither expo-modules-core nor react-native. A module of another ABI version
  * is ignored. Every call is guarded: a native failure becomes undefined or an empty list, never a
- * throw into the app.
+ * throw into the app. The two reads are async functions, so the module reads its files off the
+ * JavaScript thread.
  */
 import { diag } from "@opentelemetry/api";
 
@@ -37,6 +38,13 @@ export interface NativeContextEntry {
   readonly processStart?: number;
   /** Written as a fatal JavaScript error ends the process, so its native crash is not reported again. */
   readonly fatal?: boolean;
+  /** Whether the session was kept (sampled or retained) when this was written. */
+  readonly kept?: boolean;
+  /**
+   * Written when a later launch sent a late summary of the view: seq is the view's next seq then.
+   * It names no context of its own, and attribution skips it.
+   */
+  readonly late?: boolean;
 }
 
 /** A crash or hang report MetricKit delivered, as the module keeps it. */
@@ -86,13 +94,18 @@ export interface Libo11yNative {
   setRecording(on: boolean): void;
   /** Appends one context entry; the module adds the process ID and start and keeps the last 64. */
   recordContext(entry: NativeContextEntry): void;
-  contextHistory(): NativeContextEntry[];
-  pendingDiagnostics(): NativeDiagnostic[];
+  /** The context history. The module reads it off the JavaScript thread. */
+  contextHistory(): Promise<NativeContextEntry[]>;
+  /**
+   * The reports the module keeps, oldest first, as many as fit its batch bound; the rest come in
+   * a later call. The module reads them off the JavaScript thread.
+   */
+  pendingDiagnostics(): Promise<NativeDiagnostic[]>;
   /** Deletes the reports with these IDs. */
   acknowledgeDiagnostics(ids: readonly string[]): void;
 }
 
-/** The module's raw JavaScript interface: JSON strings in and out. */
+/** The module's raw JavaScript interface: JSON strings in and out. The reads are async functions. */
 interface RawModule {
   abi(): unknown;
   processStart(): unknown;
@@ -125,6 +138,15 @@ function warnOnce(what: string, err: unknown): void {
 function guard<T>(what: string, fallback: T, call: () => T): T {
   try {
     return call();
+  } catch (err) {
+    warnOnce(what, err);
+    return fallback;
+  }
+}
+
+async function guardAsync<T>(what: string, fallback: T, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
   } catch (err) {
     warnOnce(what, err);
     return fallback;
@@ -172,6 +194,8 @@ function contextEntry(v: unknown): NativeContextEntry | undefined {
     ...optional(v, ["version", "updateId"], isString),
     ...optional(v, ["pid", "processStart"], isFiniteNumber),
     ...(v.fatal === true ? { fatal: true } : {}),
+    ...(typeof v.kept === "boolean" ? { kept: v.kept } : {}),
+    ...(v.late === true ? { late: true } : {}),
   } as NativeContextEntry;
 }
 
@@ -213,13 +237,13 @@ function bridge(m: RawModule): Libo11yNative {
       guard("recordContext", undefined, () => m.recordContext(JSON.stringify(entry)));
     },
     contextHistory() {
-      return guard("contextHistory", [], () =>
-        parseList(m.contextHistory()).flatMap((e) => contextEntry(e) ?? []),
+      return guardAsync("contextHistory", [], async () =>
+        parseList(await m.contextHistory()).flatMap((e) => contextEntry(e) ?? []),
       );
     },
     pendingDiagnostics() {
-      return guard("pendingDiagnostics", [], () =>
-        parseList(m.pendingDiagnostics()).flatMap((d) => diagnostic(d) ?? []),
+      return guardAsync("pendingDiagnostics", [], async () =>
+        parseList(await m.pendingDiagnostics()).flatMap((d) => diagnostic(d) ?? []),
       );
     },
     acknowledgeDiagnostics(ids) {

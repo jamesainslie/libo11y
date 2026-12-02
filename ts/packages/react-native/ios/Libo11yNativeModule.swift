@@ -5,8 +5,9 @@ import ExpoModulesCore
 /// src/native.ts in @libo11y/react-native, which finds the module through
 /// globalThis.expo.modules.Libo11yNative and works without it.
 ///
-/// Every function is synchronous and small: a file read or write in the app's Application Support
-/// directory. Strings carry JSON both ways, so the JavaScript side validates every field.
+/// Writes go to a serial queue and return at once. The two reads, contextHistory and
+/// pendingDiagnostics, are async functions, so the JavaScript thread never waits on MetricKit's
+/// work or the disk. Strings carry JSON both ways, so the JavaScript side validates every field.
 public final class Libo11yNativeModule: Module {
   public func definition() -> ModuleDefinition {
     Name("Libo11yNative")
@@ -35,11 +36,11 @@ public final class Libo11yNativeModule: Module {
       Libo11yDiagnostics.shared.recordContext(json)
     }
 
-    Function("contextHistory") { () -> String in
+    AsyncFunction("contextHistory") { () -> String in
       return Libo11yDiagnostics.shared.contextHistory()
     }
 
-    Function("pendingDiagnostics") { () -> String in
+    AsyncFunction("pendingDiagnostics") { () -> String in
       return Libo11yDiagnostics.shared.pendingDiagnostics()
     }
 

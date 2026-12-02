@@ -28,18 +28,35 @@ function frameOf(v: unknown): Frame | undefined {
   return { uuid: binaryUUID.toUpperCase(), name, address: isCount(address) ? address : offset, offset };
 }
 
-/** The frames of MetricKit's call stack: the root frame, then each first sub-frame, innermost first. */
-function framesOf(stack: unknown): Frame[] {
+const subFramesOf = (node: unknown): unknown[] =>
+  isObject(node) && Array.isArray(node.subFrames) ? node.subFrames : [];
+const samplesOf = (node: unknown): number =>
+  isObject(node) && isCount(node.sampleCount) ? node.sampleCount : 0;
+/** The most sampled of nodes, the first on a tie. */
+const mostSampled = (nodes: readonly unknown[]): unknown =>
+  nodes.reduce<unknown>(
+    (best, n) => (best === undefined || samplesOf(n) > samplesOf(best) ? n : best),
+    undefined,
+  );
+
+/**
+ * The frames of one MetricKit call stack, innermost first. A crash's stack starts at the crashed
+ * frame and nests each caller as its first subframe. A hang's is the main thread's samples
+ * aggregated from the outermost frame (dyld's start), nesting the callees of each frame, which
+ * branch where samples differ: its stack is the most sampled path, reversed.
+ */
+function framesOf(stack: unknown, kind: "crash" | "hang"): Frame[] {
   const out: Frame[] = [];
-  let node: unknown =
-    isObject(stack) && Array.isArray(stack.callStackRootFrames) ? stack.callStackRootFrames[0] : undefined;
+  const roots = isObject(stack) && Array.isArray(stack.callStackRootFrames) ? stack.callStackRootFrames : [];
+  const next = kind === "hang" ? mostSampled : (nodes: readonly unknown[]): unknown => nodes[0];
+  let node = next(roots);
   for (let depth = 0; node !== undefined && depth < MAX_DEPTH; depth++) {
     const f = frameOf(node);
     if (f === undefined) break;
     out.push(f);
-    node = isObject(node) && Array.isArray(node.subFrames) ? node.subFrames[0] : undefined;
+    node = next(subFramesOf(node));
   }
-  return out;
+  return kind === "hang" ? out.reverse() : out;
 }
 
 const hex = (n: number): string => n.toString(16);
@@ -53,9 +70,12 @@ function frameLine(i: number, f: Frame): string {
  * The stack of the thread MetricKit attributes the report to (else the first), innermost first, in
  * the spec's native format, and one `<UUID> <load address> <name>` line per binary in it. Both stay
  * under the gateway's value limit: the stack is cut at a frame boundary, and only the images of the
- * kept frames are listed.
+ * kept frames are listed. kind says how MetricKit laid the tree out (framesOf).
  */
-export function nativeStack(tree: unknown): { lines: string[]; images: string[] } {
+export function nativeStack(
+  tree: unknown,
+  kind: "crash" | "hang" = "crash",
+): { lines: string[]; images: string[] } {
   const stacks = isObject(tree) && Array.isArray(tree.callStacks) ? tree.callStacks : [];
   const stack = stacks.find((s) => isObject(s) && s.threadAttributed === true) ?? stacks[0];
   const lines: string[] = [];
@@ -63,7 +83,7 @@ export function nativeStack(tree: unknown): { lines: string[]; images: string[] 
   const seen = new Set<string>();
   let lineBytes = 0;
   let imageBytes = 0;
-  for (const [i, f] of framesOf(stack).slice(0, MAX_FRAMES).entries()) {
+  for (const [i, f] of framesOf(stack, kind).slice(0, MAX_FRAMES).entries()) {
     const line = frameLine(i, f);
     const image = seen.has(f.uuid) ? undefined : `${f.uuid} 0x${hex(loadOf(f))} ${f.name}`;
     const addImage = image === undefined ? 0 : image.length + (images.length > 0 ? 1 : 0);

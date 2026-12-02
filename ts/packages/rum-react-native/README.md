@@ -213,9 +213,11 @@ Development stacks point at Metro and are sent as they are.
 
 On iOS, `@libo11y/react-native` ships an Expo module, `Libo11yNative`.
 With it in the app binary, `errors()` also records the crashes and hangs
-that MetricKit reports. MetricKit reports a crash or a hang on the app's
-next launch, not when it happens. It runs outside the app, so it cannot
-crash the app or slow it down.
+that MetricKit reports. MetricKit reports a crash on the app's next
+launch, not when it happens, and a hang on the next launch or while the
+app still runs. It runs outside the app, so it cannot crash the app or
+slow it down. MetricKit names the process a report is about from iOS 17,
+and only such reports are recorded.
 
 - A **crash** is `o11y.rum.error` with source `crash`. `exception.type` is
   the Objective-C or Swift exception name when iOS reports one (iOS 17
@@ -223,8 +225,9 @@ crash the app or slow it down.
   signal. `o11y.rum.error.signal` is the signal, such as `SIGSEGV`.
 - A **hang** is source `hang`, type `AppHang`, with
   `o11y.rum.error.hang_duration` in seconds.
-- `exception.stacktrace` holds the crashed thread's stack, or the main
-  thread's for a hang, one frame per line as
+- `exception.stacktrace` holds the crashed thread's stack, or for a hang
+  the main thread's most sampled stack, innermost frame first, one frame
+  per line as
   `<index> <binary> 0x<address> 0x<load address> + <offset>`.
   `o11y.rum.error.binary_images` lists the UUID, load address and name of
   each binary in it. The gateway resolves the frames of every binary
@@ -232,22 +235,23 @@ crash the app or slow it down.
   system frameworks as they are.
 
 Each record keeps the session, screen, update ID and time of the moment
-it happened. While RUM runs, every change of session, screen or screen
-name, and every move to the background, writes them to a small history
-file through the module, which adds the process ID and start time. A
-report maps to the last entry its own process wrote. iOS 17 and later
-name that process. On earlier versions the report maps to the last entry
-of an earlier launch written before the report's time. A report whose
-process wrote no entry is dropped, because that process never recorded
-under consent. A report without a process ID that maps to no entry goes
-to the current session and screen. A fatal JavaScript error marks its
-entry, so the native crash React Native raises for it (`RCTFatal`) is not
-reported a second time. The error also
-counts in one more view summary of that screen, so the gateway's error
-metrics include it for every consented session. The record carries the
-`service.version` of the launch that crashed, from its context entry or
-else from MetricKit, so a crash of an earlier app version reported after
-an update is counted under that version.
+it happened, and nothing of the launch that delivers it, such as the
+current user ID. While RUM runs, every change of session, screen, screen
+name or whether the session is kept, and every move to the background,
+writes them to a small history file through the module, which adds the
+process ID and start time. A report maps to the last entry its own
+process wrote. A report without a process ID, or whose process wrote no
+entry, is dropped, because nothing shows that process recorded under
+consent. A fatal JavaScript error marks its entry, so the native crash
+React Native raises for it (`RCTFatal`) is not reported a second time.
+The error also counts in a view summary of that screen, so the gateway's
+error metrics include it for every consented session: in the screen's
+own summary for a hang of the running app on its current screen, else in
+one more summary of that screen, whose index the history keeps so a
+later launch continues it. The record carries the `service.version` of
+the launch that crashed, from its context entry or else from MetricKit,
+so a crash of an earlier app version reported after an update is counted
+under that version.
 
 Consent applies as for JavaScript errors. The module keeps reports only
 while RUM records under consent, and drops a report whose time is before
@@ -256,10 +260,14 @@ have had consent. Revoking consent, or a launch that starts denied,
 deletes the reports and the history it holds. Reports already handled are
 remembered for 8 days, so MetricKit delivering one again does not send it
 twice.
-A report of an earlier session that sampling left out is not sent, but it
-is still counted in the summary. The module reads its reports when
-`errors()` starts, and again 15 and 60 seconds later, because MetricKit
-delivers a moment after launch.
+A report of an earlier session keeps the decision that session had: it
+is sent when the session was kept, and when sampling left it out it is
+not sent but still counted in the summary. A report is acknowledged, and
+deleted from the module, once its record reached delivery or its retry
+queue, so a crash before the export does not lose it. The module reads
+its reports when `errors()` starts, 15 and 60 seconds later, then every
+minute while RUM records, because MetricKit delivers a moment after
+launch and sometimes later.
 
 ### Adopting the module in an Expo app
 

@@ -18,8 +18,10 @@ export interface FakeNativeModule {
   processStart(): unknown;
   setRecording(on: boolean): void;
   recordContext(json: string): void;
-  contextHistory(): string;
-  pendingDiagnostics(): string;
+  /** An async function, as in the module. */
+  contextHistory(): Promise<string>;
+  /** An async function, as in the module. */
+  pendingDiagnostics(): Promise<string>;
   acknowledgeDiagnostics(ids: string[]): void;
   /** Every setRecording, recordContext and acknowledgeDiagnostics call, in order. */
   readonly calls: unknown[][];
@@ -59,11 +61,11 @@ export function fakeNativeModule(o: FakeNativeModuleOptions = {}): FakeNativeMod
       m.calls.push(["recordContext", json]);
       m.history.push(JSON.parse(json));
     },
-    contextHistory: () => {
+    contextHistory: async () => {
       m.historyReads++;
       return JSON.stringify(m.history);
     },
-    pendingDiagnostics: () => JSON.stringify(m.diagnostics),
+    pendingDiagnostics: async () => JSON.stringify(m.diagnostics),
     acknowledgeDiagnostics(ids) {
       m.calls.push(["acknowledgeDiagnostics", ids]);
       m.diagnostics = m.diagnostics.filter(
