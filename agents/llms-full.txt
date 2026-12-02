@@ -8092,15 +8092,32 @@ line, as `<index> <binary> 0x<address> 0x<load address> + <offset>`.
 `o11y.rum.error.binary_images` lists the binaries, one per line, as
 `<UUID> <load address> <name>`.
 
+dSYMs are off unless an app asks for them. Set `dsyms.enabled` on the app,
+which also needs an object store and `sourcemaps.upload_token_file`:
+
+```yaml
+apps:
+  - service_name: shop-ios
+    allow_missing_origin: true
+    client_token: shop-ios-public
+    sourcemaps:
+      upload_token_file: /run/secrets/shop-ios-sourcemaps
+    dsyms:
+      enabled: true
+```
+
 `POST /_o11y/v1/dsyms?service=` takes one dSYM as the body, optionally
 gzipped. The body is the Mach-O file in the dSYM bundle's
 `Contents/Resources/DWARF` directory, thin or universal. Authorisation is
 the source map upload's: the app's `sourcemaps.upload_token_file` token as
 `Authorization: Bearer`, 401 for a wrong token, an unknown app or an app
 without uploads, and each failed attempt spends the client's rate limit.
+An authorised upload for an app without `dsyms.enabled` answers 403.
 `dsyms.max_upload_bytes` caps the body before and after gzip (default
-268435456, 256 MiB), and a larger body answers 413. A body that is not
-Mach-O, or has no slice with both an `LC_UUID` and DWARF, answers 422.
+134217728, 128 MiB), and a larger body answers 413. A body that is not
+Mach-O, has no slice with both an `LC_UUID` and DWARF, or has compressed
+debug sections (`__zdebug_*`, or data that starts with `ZLIB`), answers
+422. Apple's toolchains never compress them.
 For each slice with both, the gateway stores two objects under the app's
 namespace and the slice's UUID as 32 lower-case hex digits:
 
@@ -8114,7 +8131,20 @@ It answers 201 with JSON such as
 `{"images":[{"uuid":"BE4B73DF-86B0-3BC2-802F-18DEA11AE090","arch":"arm64","key":"dsyms/shop-ios/be4b73df86b03bc2802f18dea11ae090/symbols.v1"}]}`.
 A store failure answers 503 with `Retry-After`. The gateway never serves a
 dSYM back. Indexing a large dSYM takes memory several times its size, so
-one gateway reads and indexes two uploads at a time, and others wait.
+one gateway reads and indexes `dsyms.max_concurrent` uploads at a time
+(default 1), and others wait.
+
+Size the gateway for its largest dSYM. The main dSYM of the Expo fixture
+app in `ts/fixtures/expo-app`, a Release simulator build in CI, is 107837524
+bytes (103 MiB, 29 MiB gzipped). That is why `dsyms.max_upload_bytes`
+defaults to 128 MiB. Indexing it took 1.5 seconds and peaked at about 454
+MiB of heap, the upload included. Its index takes 20 MiB in memory and 10
+MiB in the store. So allow about five times `max_upload_bytes` of memory
+for each of `dsyms.max_concurrent` uploads, on top of what the gateway
+uses without dSYMs, and room in `symbolication.cache_bytes` for the
+indexes of the builds you have live. A larger app raises
+`max_upload_bytes` and the memory limit together. Framework dSYMs are
+smaller. The fixture's largest, ExpoModulesCore, is 24 MiB.
 
 Each native frame is matched to a binary by its load address, or by its
 name when no load address matches. The frame is looked up in that
@@ -8139,10 +8169,14 @@ falls back to the message with digits folded.
 Symbol indexes share the source map cache and its `symbolication` limits,
 and a cache miss spends the same per-batch budget of 16 store reads. A
 batch reads each binary's index at most once. A decoded index takes
-several times its stored size in memory. One larger than `cache_bytes` is
-not kept, and is read again for each batch that needs it, so raise
-`cache_bytes` for a large app. `dsyms.max_upload_bytes` also caps the
-stored index symbolication reads. Native frames count in
+several times its stored size in memory. An upload whose index would be
+larger than `cache_bytes` answers 422, because the cache could not keep
+it and every batch naming its UUID would read and decode it again. An
+index stored earlier under a larger `cache_bytes` is read once, then
+treated as broken for `negative_ttl`, and its frames keep their text.
+`dsyms.max_upload_bytes` also caps the stored index symbolication reads.
+Only apps with `dsyms.enabled` have their native frames resolved. The
+others still get a native fingerprint. Native frames count in
 `o11yrum.symbolication.frames` like JavaScript frames: `miss` is a binary
 with no uploaded dSYM, and `skipped` a frame whose binary is not listed or
 is over the budget. `o11yrum.dsyms.uploads` counts dSYM uploads by
