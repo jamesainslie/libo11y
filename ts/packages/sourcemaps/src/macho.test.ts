@@ -38,3 +38,16 @@ test("anything else gives no images, and a truncated file never reads past its e
 test("a Mach-O without LC_UUID has no image", () => {
   assert.deepEqual(machOImages(thinMachO({ cpu: "arm64", dwarf: true })), []);
 });
+
+test("a __DWARF segment command too short for its header is skipped, not read past", () => {
+  const thin = thinMachO({ cpu: "arm64", uuid: ARM, dwarf: false });
+  const seg = Buffer.alloc(24);
+  seg.writeUInt32LE(0x19, 0);
+  seg.writeUInt32LE(24, 4);
+  seg.write("__DWARF", 8, "latin1");
+  const header = Buffer.from(thin.subarray(0, 32));
+  header.writeUInt32LE(header.readUInt32LE(16) + 1, 16);
+  header.writeUInt32LE(header.readUInt32LE(20) + 24, 20);
+  const buf = Buffer.concat([header, thin.subarray(32, 32 + 24), seg, Buffer.alloc(16)]);
+  assert.deepEqual(machOImages(buf), [{ arch: "arm64", uuid: ARM, dwarf: false }]);
+});

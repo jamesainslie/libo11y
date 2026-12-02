@@ -91,6 +91,7 @@ test("symbolic links and node_modules are not followed, and a missing path is an
   bundle(join(dir, "node_modules", "x"), "Dep", thinMachO({ cpu: "arm64", uuid: KIT, dwarf: true }));
   symlinkSync(join(dir, "real"), join(dir, "link"));
   assert.equal((await findDsyms([dir])).length, 1);
+  assert.equal((await findDsyms([join(dir, "link")])).length, 1, "a link named directly is followed");
   await assert.rejects(findDsyms([join(dir, "missing")]), /missing/);
 });
 

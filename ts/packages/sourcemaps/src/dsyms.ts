@@ -8,7 +8,7 @@
  * once, gzipped, to POST /_o11y/v1/dsyms. The gateway splits a universal file into its slices and
  * keys each by its UUID.
  */
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { type MachOImage, machOImages } from "./macho.ts";
@@ -135,7 +135,9 @@ export async function findDsyms(paths: readonly string[]): Promise<DsymFile[]> {
   const out: DsymFile[] = [];
   for (const raw of paths) {
     const p = resolve(raw);
-    const st = await lstat(p).catch(() => undefined);
+    // A path named on the command line is followed when it is a symbolic link; links inside a
+    // directory are not.
+    const st = await stat(p).catch(() => undefined);
     if (st === undefined) throw new Error(`${raw} is missing`);
     if (st.isDirectory()) await walk(p, out);
     else if (p.endsWith(".zip")) out.push(...(await fromZip(p)));

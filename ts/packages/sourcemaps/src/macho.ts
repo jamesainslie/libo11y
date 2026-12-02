@@ -68,6 +68,10 @@ function thin(buf: Buffer): MachOImage | undefined {
     if ((cmd === LC_SEGMENT_64 || cmd === LC_SEGMENT) && cstring(buf, at + 8, 16) === "__DWARF") {
       const header = cmd === LC_SEGMENT_64 ? 72 : 56;
       const section = cmd === LC_SEGMENT_64 ? 80 : 68;
+      if (size < header) {
+        at += size;
+        continue;
+      }
       const nsects = buf.readUInt32LE(at + (cmd === LC_SEGMENT_64 ? 64 : 48));
       for (let s = 0; s < nsects; s++) {
         const sa = at + header + s * section;
