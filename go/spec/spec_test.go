@@ -160,3 +160,20 @@ func TestRUMDetailMinted(t *testing.T) {
 		t.Errorf("RUMServerTimingDuration(0.042) = %v, want a double o11y.rum.server_timing.duration", kv)
 	}
 }
+
+// TestNativeErrorAttributesMinted pins the spec 1.4.0 native crash and
+// hang attributes of o11y.rum.error.
+func TestNativeErrorAttributesMinted(t *testing.T) {
+	if kv := spec.RUMErrorBinaryImages("0D5A2E4C-6B41-3F0E-9A6C-1B2D3E4F5A6B 0x102a40000 MyApp"); kv.Key != "o11y.rum.error.binary_images" || kv.Value.Type() != attribute.STRING {
+		t.Errorf("RUMErrorBinaryImages = %v, want a string o11y.rum.error.binary_images", kv)
+	}
+	if kv := spec.RUMErrorSignal("SIGSEGV"); kv.Key != "o11y.rum.error.signal" || kv.Value.AsString() != "SIGSEGV" {
+		t.Errorf("RUMErrorSignal = %v, want o11y.rum.error.signal=SIGSEGV", kv)
+	}
+	if kv := spec.RUMErrorHangDuration(2.5); kv.Key != "o11y.rum.error.hang_duration" || kv.Value.Type() != attribute.FLOAT64 {
+		t.Errorf("RUMErrorHangDuration(2.5) = %v, want a double o11y.rum.error.hang_duration", kv)
+	}
+	if spec.RUMErrorSourceCrash != "crash" || spec.RUMErrorSourceHang != "hang" {
+		t.Errorf("crash and hang sources = %q, %q", spec.RUMErrorSourceCrash, spec.RUMErrorSourceHang)
+	}
+}

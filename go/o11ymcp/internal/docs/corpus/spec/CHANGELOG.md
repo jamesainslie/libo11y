@@ -8,6 +8,25 @@ at its schema URL.
 
 ## [Unreleased]
 
+Spec 1.4.0. Its schema URL is `https://schemas.o11y.ing/libo11y/1.4.0`.
+
+### Added
+
+- Native crash and hang attributes on `o11y.rum.error`, in the detail
+  group `registry.o11y.rum.detail`: `o11y.rum.error.binary_images` (the
+  UUID, load address and name of each binary a native stack's frames are
+  in, one per line), `o11y.rum.error.signal` (the POSIX signal that ended
+  the process) and `o11y.rum.error.hang_duration` (seconds the main thread
+  was unresponsive). A native record uses the existing sources `crash` and
+  `hang`.
+- The native stack format of `exception.stacktrace`, one frame per line as
+  `<index> <binary> 0x<address> 0x<load address> + <offset>`, and its
+  symbolicated form.
+- The rules for a report the operating system delivers on a later launch:
+  the record carries the session and view that were current when it
+  happened and its time, and the delivering launch counts it in one more
+  view summary of that view.
+
 ## [1.3.0] - 2026-11-27
 
 Tagged `spec/v1.3.0`. Its schema file is served at

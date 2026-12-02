@@ -1,12 +1,13 @@
 {
-  "spec_version": "1.3.0",
-  "schema_url": "https://schemas.o11y.ing/libo11y/1.3.0",
+  "spec_version": "1.4.0",
+  "schema_url": "https://schemas.o11y.ing/libo11y/1.4.0",
   "semconv_version": "1.41.0",
   "versions": [
     "1.0.0",
     "1.1.0",
     "1.2.0",
-    "1.3.0"
+    "1.3.0",
+    "1.4.0"
   ],
   "groups": [
     {
@@ -89,7 +90,7 @@
       "id": "event.o11y.rum.error",
       "type": "event",
       "name": "o11y.rum.error",
-      "brief": "An error RUM captured, with its source and, after symbolication, its fingerprint.",
+      "brief": "An error RUM captured, with its source and, after symbolication, its fingerprint. A native crash or hang (source crash or hang) carries its stack in exception.stacktrace, innermost frame first, one frame per line as \"\u003cindex\u003e \u003cbinary\u003e 0x\u003caddress\u003e 0x\u003cload address\u003e + \u003coffset\u003e\", and the binaries of those frames in o11y.rum.error.binary_images. A report the operating system delivers on a later launch carries the session.id and o11y.rum.view.id that were current when it happened, and its time.",
       "stability": "development",
       "attributes": [
         {
@@ -148,6 +149,42 @@
           "ref": true,
           "type": "string",
           "sensitivity": "internal",
+          "cardinality": "unbounded",
+          "annotations": {
+            "o11y.gen": "mint"
+          }
+        },
+        {
+          "name": "o11y.rum.error.binary_images",
+          "ref": true,
+          "requirement_level": "conditionally_required",
+          "requirement_note": "On a native crash or hang with a stack.",
+          "type": "string",
+          "sensitivity": "internal",
+          "cardinality": "unbounded",
+          "annotations": {
+            "o11y.gen": "mint"
+          }
+        },
+        {
+          "name": "o11y.rum.error.signal",
+          "ref": true,
+          "requirement_level": "conditionally_required",
+          "requirement_note": "On a native crash that a signal ended.",
+          "type": "string",
+          "sensitivity": "public",
+          "cardinality": "bounded",
+          "annotations": {
+            "o11y.gen": "mint"
+          }
+        },
+        {
+          "name": "o11y.rum.error.hang_duration",
+          "ref": true,
+          "requirement_level": "conditionally_required",
+          "requirement_note": "On a native hang.",
+          "type": "double",
+          "sensitivity": "public",
           "cardinality": "unbounded",
           "annotations": {
             "o11y.gen": "mint"
@@ -3457,6 +3494,52 @@
           }
         },
         {
+          "name": "o11y.rum.error.binary_images",
+          "type": "string",
+          "stability": "development",
+          "brief": "The binaries the frames of a native stack are in, one per line, each as \"\u003cUUID\u003e \u003cload address\u003e \u003cname\u003e\": the binary's Mach-O UUID in its 8-4-4-4-12 form, the address it was loaded at in hexadecimal, and its file name. The gateway finds each binary's debug symbols by its UUID. Present only on native crashes and hangs.",
+          "sensitivity": "internal",
+          "cardinality": "unbounded",
+          "examples": [
+            "0D5A2E4C-6B41-3F0E-9A6C-1B2D3E4F5A6B 0x102a40000 MyApp\n5F1C2D3E-4A5B-3C6D-8E7F-901A2B3C4D5E 0x1e4f25000 libsystem_kernel.dylib"
+          ],
+          "annotations": {
+            "o11y.cardinality": "unbounded",
+            "o11y.sensitivity": "internal"
+          }
+        },
+        {
+          "name": "o11y.rum.error.signal",
+          "type": "string",
+          "stability": "development",
+          "brief": "The POSIX signal that ended the process of a native crash, such as SIGSEGV.",
+          "sensitivity": "public",
+          "cardinality": "bounded",
+          "examples": [
+            "SIGSEGV",
+            "SIGABRT"
+          ],
+          "annotations": {
+            "o11y.cardinality": "bounded",
+            "o11y.sensitivity": "public"
+          }
+        },
+        {
+          "name": "o11y.rum.error.hang_duration",
+          "type": "double",
+          "stability": "development",
+          "brief": "How long the main thread was unresponsive in a native hang, in seconds.",
+          "sensitivity": "public",
+          "cardinality": "unbounded",
+          "examples": [
+            2.5
+          ],
+          "annotations": {
+            "o11y.cardinality": "unbounded",
+            "o11y.sensitivity": "public"
+          }
+        },
+        {
           "name": "o11y.rum.vital.attribution.input_delay",
           "type": "double",
           "stability": "development",
@@ -5488,6 +5571,26 @@
       }
     },
     {
+      "name": "o11y.rum.error.binary_images",
+      "defined_in": "registry.o11y.rum.detail",
+      "referenced_in": [
+        "event.o11y.rum.error"
+      ],
+      "type": "string",
+      "stability": "development",
+      "brief": "The binaries the frames of a native stack are in, one per line, each as \"\u003cUUID\u003e \u003cload address\u003e \u003cname\u003e\": the binary's Mach-O UUID in its 8-4-4-4-12 form, the address it was loaded at in hexadecimal, and its file name. The gateway finds each binary's debug symbols by its UUID. Present only on native crashes and hangs.",
+      "sensitivity": "internal",
+      "cardinality": "unbounded",
+      "examples": [
+        "0D5A2E4C-6B41-3F0E-9A6C-1B2D3E4F5A6B 0x102a40000 MyApp\n5F1C2D3E-4A5B-3C6D-8E7F-901A2B3C4D5E 0x1e4f25000 libsystem_kernel.dylib"
+      ],
+      "annotations": {
+        "o11y.cardinality": "unbounded",
+        "o11y.gen": "mint",
+        "o11y.sensitivity": "internal"
+      }
+    },
+    {
       "name": "o11y.rum.error.breadcrumbs",
       "defined_in": "registry.o11y.rum.detail",
       "referenced_in": [
@@ -5525,6 +5628,47 @@
         "o11y.cardinality": "bounded",
         "o11y.gen": "mint",
         "o11y.sensitivity": "internal"
+      }
+    },
+    {
+      "name": "o11y.rum.error.hang_duration",
+      "defined_in": "registry.o11y.rum.detail",
+      "referenced_in": [
+        "event.o11y.rum.error"
+      ],
+      "type": "double",
+      "stability": "development",
+      "brief": "How long the main thread was unresponsive in a native hang, in seconds.",
+      "sensitivity": "public",
+      "cardinality": "unbounded",
+      "examples": [
+        2.5
+      ],
+      "annotations": {
+        "o11y.cardinality": "unbounded",
+        "o11y.gen": "mint",
+        "o11y.sensitivity": "public"
+      }
+    },
+    {
+      "name": "o11y.rum.error.signal",
+      "defined_in": "registry.o11y.rum.detail",
+      "referenced_in": [
+        "event.o11y.rum.error"
+      ],
+      "type": "string",
+      "stability": "development",
+      "brief": "The POSIX signal that ended the process of a native crash, such as SIGSEGV.",
+      "sensitivity": "public",
+      "cardinality": "bounded",
+      "examples": [
+        "SIGSEGV",
+        "SIGABRT"
+      ],
+      "annotations": {
+        "o11y.cardinality": "bounded",
+        "o11y.gen": "mint",
+        "o11y.sensitivity": "public"
       }
     },
     {
@@ -7249,7 +7393,7 @@
     {
       "name": "o11y.rum.error",
       "group_id": "event.o11y.rum.error",
-      "brief": "An error RUM captured, with its source and, after symbolication, its fingerprint.",
+      "brief": "An error RUM captured, with its source and, after symbolication, its fingerprint. A native crash or hang (source crash or hang) carries its stack in exception.stacktrace, innermost frame first, one frame per line as \"\u003cindex\u003e \u003cbinary\u003e 0x\u003caddress\u003e 0x\u003cload address\u003e + \u003coffset\u003e\", and the binaries of those frames in o11y.rum.error.binary_images. A report the operating system delivers on a later launch carries the session.id and o11y.rum.view.id that were current when it happened, and its time.",
       "stability": "development",
       "attributes": [
         {
@@ -7308,6 +7452,42 @@
           "ref": true,
           "type": "string",
           "sensitivity": "internal",
+          "cardinality": "unbounded",
+          "annotations": {
+            "o11y.gen": "mint"
+          }
+        },
+        {
+          "name": "o11y.rum.error.binary_images",
+          "ref": true,
+          "requirement_level": "conditionally_required",
+          "requirement_note": "On a native crash or hang with a stack.",
+          "type": "string",
+          "sensitivity": "internal",
+          "cardinality": "unbounded",
+          "annotations": {
+            "o11y.gen": "mint"
+          }
+        },
+        {
+          "name": "o11y.rum.error.signal",
+          "ref": true,
+          "requirement_level": "conditionally_required",
+          "requirement_note": "On a native crash that a signal ended.",
+          "type": "string",
+          "sensitivity": "public",
+          "cardinality": "bounded",
+          "annotations": {
+            "o11y.gen": "mint"
+          }
+        },
+        {
+          "name": "o11y.rum.error.hang_duration",
+          "ref": true,
+          "requirement_level": "conditionally_required",
+          "requirement_note": "On a native hang.",
+          "type": "double",
+          "sensitivity": "public",
           "cardinality": "unbounded",
           "annotations": {
             "o11y.gen": "mint"

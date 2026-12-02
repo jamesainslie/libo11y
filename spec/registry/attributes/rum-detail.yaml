@@ -18,6 +18,30 @@ groups:
           request label is the method, host and status, never a path.
         examples: ["view /documents/$docId -5120ms\nclick Sign -1530ms\nfetch POST api.example.com 500 -1210ms"]
         annotations: {o11y.sensitivity: internal, o11y.cardinality: unbounded}
+      - id: o11y.rum.error.binary_images
+        type: string
+        stability: development
+        brief: >
+          The binaries the frames of a native stack are in, one per line,
+          each as "<UUID> <load address> <name>": the binary's Mach-O
+          UUID in its 8-4-4-4-12 form, the address it was loaded at in
+          hexadecimal, and its file name. The gateway finds each binary's
+          debug symbols by its UUID. Present only on native crashes and
+          hangs.
+        examples: ["0D5A2E4C-6B41-3F0E-9A6C-1B2D3E4F5A6B 0x102a40000 MyApp\n5F1C2D3E-4A5B-3C6D-8E7F-901A2B3C4D5E 0x1e4f25000 libsystem_kernel.dylib"]
+        annotations: {o11y.sensitivity: internal, o11y.cardinality: unbounded}
+      - id: o11y.rum.error.signal
+        type: string
+        stability: development
+        brief: The POSIX signal that ended the process of a native crash, such as SIGSEGV.
+        examples: ["SIGSEGV", "SIGABRT"]
+        annotations: {o11y.sensitivity: public, o11y.cardinality: bounded}
+      - id: o11y.rum.error.hang_duration
+        type: double
+        stability: development
+        brief: How long the main thread was unresponsive in a native hang, in seconds.
+        examples: [2.5]
+        annotations: {o11y.sensitivity: public, o11y.cardinality: unbounded}
       - id: o11y.rum.vital.attribution.input_delay
         type: double
         stability: development

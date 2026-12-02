@@ -85,7 +85,15 @@ groups:
     type: event
     name: o11y.rum.error
     stability: development
-    brief: An error RUM captured, with its source and, after symbolication, its fingerprint.
+    brief: >
+      An error RUM captured, with its source and, after symbolication, its
+      fingerprint. A native crash or hang (source crash or hang) carries its
+      stack in exception.stacktrace, innermost frame first, one frame per
+      line as "<index> <binary> 0x<address> 0x<load address> + <offset>",
+      and the binaries of those frames in o11y.rum.error.binary_images. A
+      report the operating system delivers on a later launch carries the
+      session.id and o11y.rum.view.id that were current when it happened,
+      and its time.
     attributes:
       - {ref: o11y.rum.error.source, requirement_level: required, annotations: {o11y.gen: mint}}
       - {ref: exception.type, requirement_level: required, annotations: {o11y.gen: alias}}
@@ -93,6 +101,9 @@ groups:
       - {ref: o11y.rum.view.id, requirement_level: required, annotations: {o11y.gen: mint}}
       - {ref: o11y.rum.error.fingerprint, annotations: {o11y.gen: mint}}
       - {ref: o11y.rum.error.breadcrumbs, annotations: {o11y.gen: mint}}
+      - {ref: o11y.rum.error.binary_images, requirement_level: {conditionally_required: On a native crash or hang with a stack.}, annotations: {o11y.gen: mint}}
+      - {ref: o11y.rum.error.signal, requirement_level: {conditionally_required: On a native crash that a signal ended.}, annotations: {o11y.gen: mint}}
+      - {ref: o11y.rum.error.hang_duration, requirement_level: {conditionally_required: On a native hang.}, annotations: {o11y.gen: mint}}
 
   - id: event.o11y.rum.frustration
     type: event

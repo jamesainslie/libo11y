@@ -195,10 +195,19 @@ export const ATTR_RUM_ELEMENT_SELECTOR = "o11y.rum.element.selector";
 export const ATTR_RUM_ELEMENT_TEXT = "o11y.rum.element.text";
 
 // @public (undocumented)
+export const ATTR_RUM_ERROR_BINARY_IMAGES = "o11y.rum.error.binary_images";
+
+// @public (undocumented)
 export const ATTR_RUM_ERROR_BREADCRUMBS = "o11y.rum.error.breadcrumbs";
 
 // @public (undocumented)
 export const ATTR_RUM_ERROR_FINGERPRINT = "o11y.rum.error.fingerprint";
+
+// @public (undocumented)
+export const ATTR_RUM_ERROR_HANG_DURATION = "o11y.rum.error.hang_duration";
+
+// @public (undocumented)
+export const ATTR_RUM_ERROR_SIGNAL = "o11y.rum.error.signal";
 
 // @public (undocumented)
 export const ATTR_RUM_ERROR_SOURCE = "o11y.rum.error.source";
@@ -845,7 +854,7 @@ export type RUMVitalAttributionLoadState = "loading" | "dom-interactive" | "dom-
 export type RUMVitalRating = "good" | "needs-improvement" | "poor";
 
 // @public
-export const SCHEMA_URL = "https://schemas.o11y.ing/libo11y/1.3.0";
+export const SCHEMA_URL = "https://schemas.o11y.ing/libo11y/1.4.0";
 
 // @public
 export const SEMCONV_VERSION = "1.41.0";
@@ -878,7 +887,7 @@ export const SIGNAL_VALUES: readonly Signal[];
 export const SPAN_REQUIRED: ReadonlyMap<string, readonly string[]>;
 
 // @public
-export const SPEC_VERSION = "1.3.0";
+export const SPEC_VERSION = "1.4.0";
 
 // @public
 export function validateAppRegistry(reg: AppRegistry): AppRegistryResult;
