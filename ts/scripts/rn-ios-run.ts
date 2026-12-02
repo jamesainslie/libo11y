@@ -12,6 +12,7 @@
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { parseArgs } from "node:util";
+import { gunzipSync } from "node:zlib";
 
 interface OtlpAttr {
   readonly key: string;
@@ -36,13 +37,27 @@ if (app === "" || bundleId === "") {
 const simctl = (...args: string[]): string =>
   execFileSync("xcrun", ["simctl", ...args], { encoding: "utf8" });
 
-/** The first available iPhone simulator, and whether it is booted already. */
+/** The runtime's iOS version as numbers, from a key such as com.apple.CoreSimulator.SimRuntime.iOS-18-2. */
+function runtimeVersion(runtime: string): number[] {
+  return (/iOS-([\d-]+)$/.exec(runtime)?.[1] ?? "0").split("-").map(Number);
+}
+
+/** An available iPhone simulator of the newest iOS runtime, and whether it is booted already. */
 function pickDevice(): { udid: string; booted: boolean; name: string } {
   const list = JSON.parse(simctl("list", "devices", "available", "-j")) as {
     devices: Record<string, { udid: string; name: string; state: string }[]>;
   };
+  const newestFirst = (a: string, b: string): number => {
+    const [x, y] = [runtimeVersion(a), runtimeVersion(b)];
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      const d = (y[i] ?? 0) - (x[i] ?? 0);
+      if (d !== 0) return d;
+    }
+    return 0;
+  };
   const iphones = Object.entries(list.devices)
     .filter(([runtime]) => runtime.includes("iOS"))
+    .sort(([a], [b]) => newestFirst(a, b))
     .flatMap(([, ds]) => ds)
     .filter((d) => d.name.startsWith("iPhone"));
   const device = iphones.find((d) => d.state === "Booted") ?? iphones[0];
@@ -60,7 +75,9 @@ const server = createServer((req, res) => {
     res.end("{}");
     let body: unknown;
     try {
-      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const raw = Buffer.concat(chunks);
+      const text = (req.headers["content-encoding"] === "gzip" ? gunzipSync(raw) : raw).toString("utf8");
+      body = JSON.parse(text);
     } catch {
       return;
     }

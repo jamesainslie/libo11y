@@ -7,7 +7,8 @@
 #
 # Steps: expo prebuild generates ios/, pod install autolinks the Expo
 # modules (the check fails unless Libo11yNative is among them), xcodebuild
-# builds a Release app for the simulator with the fixture's telemetry
+# builds a Release app for the simulator, for the host's architecture only,
+# with the fixture's telemetry
 # pointed at a local collector, and rn-ios-run.ts boots a simulator,
 # installs and launches the app, and waits for telemetry that says the
 # native module was present. MetricKit delivers no crash or hang reports in
@@ -57,8 +58,14 @@ EXPO_PUBLIC_O11Y_ENDPOINT="http://127.0.0.1:$port/_o11y" xcodebuild \
 	-sdk iphonesimulator \
 	-destination 'generic/platform=iOS Simulator' \
 	-derivedDataPath "$derived" \
+	ARCHS="$(uname -m)" \
+	ONLY_ACTIVE_ARCH=YES \
 	CODE_SIGNING_ALLOWED=NO \
 	build
+
+plist="$(find ios -maxdepth 2 -name Info.plist -path "*/$scheme/*" | head -n 1)"
+echo "rn-ios: App Transport Security in $plist:"
+/usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity' "$plist" || true
 
 app="$derived/Build/Products/Release-iphonesimulator/$scheme.app"
 [[ -d "$app" ]] || {
