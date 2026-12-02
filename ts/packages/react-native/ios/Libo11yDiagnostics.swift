@@ -46,9 +46,12 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
       return true
     }
     guard first else { return }
-    let manager = MXMetricManager.shared
-    manager.add(self)
-    store(manager.pastDiagnosticPayloads)
+    MXMetricManager.shared.add(self)
+    // Reading the payloads MetricKit delivered earlier parses them, so it runs on the queue, not on
+    // the thread that creates the module.
+    queue.async { [self] in
+      storeOnQueue(MXMetricManager.shared.pastDiagnosticPayloads)
+    }
   }
 
   // MARK: MXMetricManagerSubscriber
@@ -185,7 +188,13 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
 
   private func store(_ payloads: [MXDiagnosticPayload]) {
     guard !payloads.isEmpty else { return }
-    queue.async { [self] in
+    queue.async { [self] in storeOnQueue(payloads) }
+  }
+
+  /// Keeps the crash and hang reports of payloads. Runs on the queue.
+  private func storeOnQueue(_ payloads: [MXDiagnosticPayload]) {
+    guard !payloads.isEmpty else { return }
+    do {
       guard let since = recordingSince(), let dir = reportsDir else { return }
       try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
       let acknowledged = readTombstones()
@@ -209,8 +218,20 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
     }
   }
 
+  /// The ID of a report: the SHA-256 of MetricKit's JSON for it, re-serialised with sorted keys, so
+  /// the same report delivered twice has one ID whatever order the keys came in.
+  private static func reportID(_ json: Data) -> String {
+    var canonical = json
+    if let object = try? JSONSerialization.jsonObject(with: json),
+      let sorted = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    {
+      canonical = sorted
+    }
+    return SHA256.hash(data: canonical).prefix(16).map { String(format: "%02x", $0) }.joined()
+  }
+
   private func write(_ report: [String: Any], json: Data, in dir: URL, skipping acknowledged: [String: Double]) {
-    let id = SHA256.hash(data: json).prefix(16).map { String(format: "%02x", $0) }.joined()
+    let id = Self.reportID(json)
     let url = dir.appendingPathComponent("\(id).json", isDirectory: false)
     guard acknowledged[id] == nil, !fm.fileExists(atPath: url.path),
       let data = try? JSONSerialization.data(withJSONObject: report)
@@ -257,10 +278,20 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
     {
       report["pid"] = pid
     }
-    if let stack = try? JSONSerialization.jsonObject(with: tree.jsonRepresentation()) {
-      report["callStackTree"] = stack
+    if let stack = (try? JSONSerialization.jsonObject(with: tree.jsonRepresentation())) as? [String: Any] {
+      report["callStackTree"] = Self.attributedThreadOnly(stack)
     }
     return report
+  }
+
+  /// The tree with only the thread MetricKit attributes the report to (else the first), the one
+  /// stack the JavaScript side reads, so a report holds one thread and not all of them.
+  private static func attributedThreadOnly(_ tree: [String: Any]) -> [String: Any] {
+    guard let stacks = tree["callStacks"] as? [[String: Any]], !stacks.isEmpty else { return tree }
+    let attributed = stacks.first { ($0["threadAttributed"] as? Bool) == true } ?? stacks[0]
+    var out = tree
+    out["callStacks"] = [attributed]
+    return out
   }
 
   private func report(crash: MXCrashDiagnostic, begin: Double, end: Double) -> [String: Any] {

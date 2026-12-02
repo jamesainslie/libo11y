@@ -308,6 +308,7 @@ test("a crash of the current session's earlier launch is one error with that vie
       viewName: "/projects/[id]",
       seq: 2,
       updateId: "u-1",
+      version: "0.9.0",
     }),
   );
   raw.diagnostics.push({ ...crash({ pid: 40, end: TIME_ORIGIN - 30_000, exceptionType: 1, signal: 11 }) });
@@ -321,6 +322,7 @@ test("a crash of the current session's earlier launch is one error with that vie
   assert.equal(rec["session.id"], session);
   assert.equal(rec["o11y.rum.view.id"], "v-old");
   assert.equal(rec["o11y.rum.app.update_id"], "u-1");
+  assert.equal(rec["service.version"], "0.9.0", "the version of the launch that crashed, not this one");
   assert.match(
     String(rec["exception.stacktrace"]),
     /^0 +LifeOfReily +0x0000000102a414a4 0x102a40000 \+ 5284$/m,
@@ -406,7 +408,10 @@ test("the context file follows the session, the screen and its summaries", async
 test("nothing native happens while consent is pending, and a revoke stops and clears the module", async () => {
   const raw = fakeNativeModule({
     processStart: TIME_ORIGIN,
-    diagnostics: [crash({ id: "no-pid" }), crash({ id: "silent-pid", pid: 40 })],
+    diagnostics: [
+      crash({ id: "no-pid", appVersion: "0.8.0", appBuild: "12" }),
+      crash({ id: "silent-pid", pid: 40 }),
+    ],
   });
   const h = await start(raw, "pending");
   await h.idle();
@@ -417,7 +422,9 @@ test("nothing native happens while consent is pending, and a revoke stops and cl
   assert.equal(raw.recording, true);
   // Without a process ID the report goes to the current view. A process ID that wrote no context
   // is a process that never recorded, so its report is dropped.
-  assert.equal(h.events("o11y.rum.error").length, 1);
+  const errors = h.events("o11y.rum.error");
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0]?.["service.version"], "0.8.0", "MetricKit's app version when no context names one");
   assert.deepEqual(raw.diagnostics, [], "both reports were acknowledged");
   await h.telemetry.consent.revoke();
   await h.idle();
@@ -476,6 +483,46 @@ test("the native crash of a JS fatal error is not reported again", async () => {
     [],
   );
   assert.deepEqual(raw.diagnostics, [], "the report was acknowledged");
+});
+
+test("one poll reads the context history once, however many reports it handles", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const h = await start(raw);
+  await h.idle();
+  const session = h.telemetry.rum.sessionId() ?? "";
+  raw.history.push(
+    entry({
+      at: TIME_ORIGIN - 60_000,
+      pid: 40,
+      processStart: TIME_ORIGIN - 90_000,
+      sessionId: session,
+      viewId: "v-old",
+    }),
+  );
+  for (const id of ["a", "b", "c"])
+    raw.diagnostics.push(crash({ id, pid: 40, end: TIME_ORIGIN - 30_000, signal: 11 }));
+  const before = raw.historyReads;
+  pollNow();
+  await h.idle();
+  assert.equal(h.events("o11y.rum.error").length, 3);
+  assert.equal(raw.historyReads - before, 1);
+});
+
+test("a prewarmed launch still uses its process start, so its own entries never attribute a report", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  raw.prewarm = true;
+  const h = await start(raw);
+  await h.idle();
+  // An entry this process wrote, as the module stamps it: the raw process start, prewarmed or not.
+  raw.history.push(
+    entry({ at: TIME_ORIGIN + 5, pid: 99, processStart: TIME_ORIGIN, viewId: "this-process" }),
+  );
+  raw.diagnostics.push(crash({ id: "x", end: TIME_ORIGIN + 10, signal: 11 }));
+  pollNow();
+  await h.idle();
+  const [rec] = h.events("o11y.rum.error");
+  assert.ok(rec);
+  assert.notEqual(rec["o11y.rum.view.id"], "this-process");
 });
 
 test("the same view's two late reports get consecutive seqs", async () => {

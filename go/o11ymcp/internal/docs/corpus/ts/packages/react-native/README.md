@@ -65,13 +65,17 @@ modules.
 
 - It reads the process start time from the kernel (`sysctl`
   `kinfo_proc`), so `@libo11y/rum-react-native`'s `app_load` starts when
-  the process did.
+  the process did, unless iOS prewarmed the process. The context history
+  records the start of every process, prewarmed or not.
 - It subscribes to MetricKit and keeps each crash and hang report on disk
   while RUM records under consent, at most 32 and none older than 7 days,
   and drops a report from before recording was switched on, until
   `@libo11y/rum-react-native`'s `errors()` turns it into a record. It
   remembers handled reports for 8 days, so a report delivered again is
   not kept twice.
+- A report keeps only the stack of the thread MetricKit attributes it to,
+  and MetricKit's earlier payloads are read off the module's creating
+  thread.
 - It keeps the last 64 session and screen entries JavaScript writes, with
   the process ID and start time, so a report from an earlier launch maps
   to the session and screen it happened in.

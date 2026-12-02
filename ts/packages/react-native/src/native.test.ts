@@ -114,6 +114,7 @@ test("a module that throws or returns garbage never throws into the app", () => 
   const native = libo11yNativeFrom({
     abi: () => NATIVE_ABI,
     processStart: boom,
+    prewarmed: boom,
     setRecording: boom,
     recordContext: boom,
     contextHistory: () => "{not json",
@@ -122,6 +123,7 @@ test("a module that throws or returns garbage never throws into the app", () => 
   });
   assert.ok(native);
   assert.equal(native.processStart(), undefined);
+  assert.equal(native.prewarmed(), false);
   assert.doesNotThrow(() => native.setRecording(false));
   assert.doesNotThrow(() =>
     native.recordContext({ at: 1, sessionId: "s", viewId: "v", viewName: "/", viewKind: "screen", seq: 0 }),
@@ -136,4 +138,19 @@ test("a process start that is not a finite positive number is no process start",
     const native = libo11yNativeFrom(fakeNativeModule({ processStart: v }));
     assert.equal(native?.processStart(), undefined, String(v));
   }
+});
+
+test("prewarmed passes through, and a module that cannot say is not prewarmed", () => {
+  const raw = fakeNativeModule();
+  const native = libo11yNativeFrom(raw);
+  assert.equal(native?.prewarmed(), false);
+  raw.prewarm = true;
+  assert.equal(native?.prewarmed(), true);
+  const broken = libo11yNativeFrom({
+    ...fakeNativeModule(),
+    prewarmed: () => {
+      throw new Error("no");
+    },
+  });
+  assert.equal(broken?.prewarmed(), false);
 });

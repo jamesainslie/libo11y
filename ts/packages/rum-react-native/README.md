@@ -244,9 +244,10 @@ to the current session and screen. A fatal JavaScript error marks its
 entry, so the native crash React Native raises for it (`RCTFatal`) is not
 reported a second time. The error also
 counts in one more view summary of that screen, so the gateway's error
-metrics include it for every consented session. The record keeps the
-current launch's `service.version`, so a crash of an earlier app version
-reported after an update carries the new version.
+metrics include it for every consented session. The record carries the
+`service.version` of the launch that crashed, from its context entry or
+else from MetricKit, so a crash of an earlier app version reported after
+an update is counted under that version.
 
 Consent applies as for JavaScript errors. The module keeps reports only
 while RUM records under consent, and drops a report whose time is before

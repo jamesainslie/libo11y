@@ -69,8 +69,16 @@ export interface NativeDiagnostic {
 
 /** The guarded bridge to the module. */
 export interface Libo11yNative {
-  /** The process start time from the kernel (sysctl kinfo_proc), epoch milliseconds. */
+  /**
+   * The process start time from the kernel (sysctl kinfo_proc), epoch milliseconds, also for a
+   * prewarmed process: the context history and attribution need it.
+   */
   processStart(): number | undefined;
+  /**
+   * Whether iOS prewarmed this process before the person opened the app, so its process start is
+   * not when the app started.
+   */
+  prewarmed(): boolean;
   /**
    * Whether the module keeps MetricKit reports: on while RUM records under consent. Off also
    * deletes the reports and the context history it holds.
@@ -88,6 +96,7 @@ export interface Libo11yNative {
 interface RawModule {
   abi(): unknown;
   processStart(): unknown;
+  prewarmed(): unknown;
   setRecording(on: boolean): void;
   recordContext(json: string): void;
   contextHistory(): unknown;
@@ -98,6 +107,7 @@ interface RawModule {
 const FUNCTIONS = [
   "abi",
   "processStart",
+  "prewarmed",
   "setRecording",
   "recordContext",
   "contextHistory",
@@ -192,6 +202,9 @@ function bridge(m: RawModule): Libo11yNative {
         const v = m.processStart();
         return isFiniteNumber(v) && v > 0 ? v : undefined;
       });
+    },
+    prewarmed() {
+      return guard("prewarmed", false, () => m.prewarmed() === true);
     },
     setRecording(on) {
       guard("setRecording", undefined, () => m.setRecording(on));

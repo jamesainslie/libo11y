@@ -17,10 +17,11 @@
  * crash a fatal JavaScript error causes (RCTFatal) is dropped when that process marked its context
  * fatal, because errors() recorded the JavaScript error already.
  *
- * The record carries the entry's session.id, o11y.rum.view.id and o11y.rum.app.update_id, and the
- * time the payload ended (not before the entry). It retains the session when that is the current one,
- * and the retention router decides as for any record, so an earlier unkept session's record is
- * dropped. The error is always counted: in one more summary of the entry's view (late), whatever
+ * The record carries the entry's session.id, o11y.rum.view.id, o11y.rum.app.update_id and
+ * service.version (else MetricKit's app version), so a crash an earlier version had is counted
+ * under that version, and the time the payload ended (not before the entry). It retains the
+ * session when that is the current one, and the retention router decides as for any record, so an
+ * earlier unkept session's record is dropped. The error is always counted: in one more summary of the entry's view (late), whatever
  * the sampling, or in the current view's when unattributed.
  *
  * Reports arrive a moment after launch, so the module is read when the collector starts and again
@@ -228,8 +229,7 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
 
   /** The next seq of each earlier view this launch sent a late summary for. */
   const lateSeq = new Map<string, number>();
-  const record = (d: NativeDiagnostic): void => {
-    const history = native.contextHistory();
+  const record = (d: NativeDiagnostic, history: readonly NativeContextEntry[]): void => {
     const entry = attributeReport(d, history, currentStart);
     // A process ID with no context is a process that never recorded under consent.
     if (entry === undefined && d.pid !== undefined) return;
@@ -255,6 +255,11 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
         ...(described.hangSeconds === undefined
           ? {}
           : { [ATTR_RUM_ERROR_HANG_DURATION]: described.hangSeconds }),
+        // The app version of the launch that crashed: its context's, else what MetricKit says.
+        ...(() => {
+          const version = entry?.version ?? d.appVersion ?? d.appBuild;
+          return version === undefined ? {} : { "service.version": version };
+        })(),
         ...(entry === undefined
           ? {}
           : {
@@ -295,9 +300,11 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): Nat
     if (stopped) return;
     write();
     const done: string[] = [];
-    for (const d of native.pendingDiagnostics()) {
+    const pending = native.pendingDiagnostics();
+    const history = pending.length === 0 ? [] : native.contextHistory();
+    for (const d of pending) {
       try {
-        record(d);
+        record(d, history);
       } catch (err) {
         diag.warn("o11y: rum: recording a native report failed", err);
       }

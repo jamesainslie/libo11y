@@ -124,6 +124,7 @@ export interface Libo11yNative {
     contextHistory(): NativeContextEntry[];
     // (undocumented)
     pendingDiagnostics(): NativeDiagnostic[];
+    prewarmed(): boolean;
     processStart(): number | undefined;
     recordContext(entry: NativeContextEntry): void;
     setRecording(on: boolean): void;

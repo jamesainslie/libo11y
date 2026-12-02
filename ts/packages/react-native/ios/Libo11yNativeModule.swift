@@ -23,6 +23,10 @@ public final class Libo11yNativeModule: Module {
       return Libo11yProcess.startEpochMillis
     }
 
+    Function("prewarmed") { () -> Bool in
+      return Libo11yProcess.prewarmed
+    }
+
     Function("setRecording") { (on: Bool) in
       Libo11yDiagnostics.shared.setRecording(on)
     }

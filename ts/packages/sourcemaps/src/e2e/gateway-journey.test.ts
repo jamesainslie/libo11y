@@ -236,6 +236,8 @@ journey("an uploaded dSYM symbolicates a native crash, inlined frames included",
         extra: [
           kv("o11y.rum.error.binary_images", images.join("\n")),
           kv("o11y.rum.error.signal", "SIGSEGV"),
+          // The launch that crashed ran an earlier version than the one that delivers the report.
+          kv("service.version", "1.0.9"),
         ],
       }),
     ),
@@ -256,6 +258,11 @@ journey("an uploaded dSYM symbolicates a native crash, inlined frames included",
   );
   assert.equal(String(recordAttr(record, "o11y.rum.error.fingerprint")).length, 32);
   assert.equal(recordAttr(record, "o11y.rum.error.signal"), "SIGSEGV");
+  assert.equal(
+    recordAttr(record, "service.version"),
+    "1.0.9",
+    "the record keeps the crashed launch's version",
+  );
 });
 
 journey("an app without remote config answers 404", async () => {

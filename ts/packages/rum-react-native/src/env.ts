@@ -26,7 +26,9 @@ export function defaultRumEnv(
   lifecycle: AppLifecycle = appStateLifecycle(defaultReactNativeEnv().appState),
 ): RumReactNativeEnv {
   const startup = perf?.rnStartupTiming;
-  const processStart = libo11yNative()?.processStart();
+  // A prewarmed process started before the person opened the app: app_load does not start there.
+  const native = libo11yNative();
+  const processStart = native === undefined || native.prewarmed() ? undefined : native.processStart();
   return {
     ...(startup === undefined ? {} : { startupTiming: startup }),
     ...(processStart === undefined ? {} : { processStart }),

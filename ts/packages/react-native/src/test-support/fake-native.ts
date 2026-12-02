@@ -27,6 +27,11 @@ export interface FakeNativeModule {
   readonly history: unknown[];
   /** The diagnostics still pending. acknowledgeDiagnostics removes them. */
   diagnostics: unknown[];
+  /** What prewarmed() returns. */
+  prewarm: boolean;
+  /** How many times contextHistory() was called. */
+  historyReads: number;
+  prewarmed(): boolean;
   /** Whether setRecording(true) was the last call to it. */
   recording: boolean;
 }
@@ -37,6 +42,9 @@ export function fakeNativeModule(o: FakeNativeModuleOptions = {}): FakeNativeMod
     history: [...(o.history ?? [])],
     diagnostics: [...(o.diagnostics ?? [])],
     recording: false,
+    prewarm: false,
+    historyReads: 0,
+    prewarmed: () => m.prewarm,
     abi: () => NATIVE_ABI,
     processStart: () => ("processStart" in o ? o.processStart : 1_764_662_400_000),
     setRecording(on) {
@@ -51,7 +59,10 @@ export function fakeNativeModule(o: FakeNativeModuleOptions = {}): FakeNativeMod
       m.calls.push(["recordContext", json]);
       m.history.push(JSON.parse(json));
     },
-    contextHistory: () => JSON.stringify(m.history),
+    contextHistory: () => {
+      m.historyReads++;
+      return JSON.stringify(m.history);
+    },
     pendingDiagnostics: () => JSON.stringify(m.diagnostics),
     acknowledgeDiagnostics(ids) {
       m.calls.push(["acknowledgeDiagnostics", ids]);
