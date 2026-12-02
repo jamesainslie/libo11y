@@ -60,20 +60,25 @@ The package ships an Expo module, `Libo11yNative`, written in Swift, for
 iOS only. Expo's autolinking adds it to an app that lists
 `@libo11y/react-native` in its own `dependencies`, at the next native
 build (`npx expo prebuild` or EAS Build, then `pod install`). It needs no
-config plugin. It needs iOS 15.1 or later.
+config plugin. It needs iOS 16.4 or later, the minimum of Expo SDK 58's
+modules.
 
 - It reads the process start time from the kernel (`sysctl`
   `kinfo_proc`), so `@libo11y/rum-react-native`'s `app_load` starts when
   the process did.
 - It subscribes to MetricKit and keeps each crash and hang report on disk
   while RUM records under consent, at most 32 and none older than 7 days,
-  until `@libo11y/rum-react-native`'s `errors()` turns it into a record.
+  and drops a report from before recording was switched on, until
+  `@libo11y/rum-react-native`'s `errors()` turns it into a record. It
+  remembers handled reports for 8 days, so a report delivered again is
+  not kept twice.
 - It keeps the last 64 session and screen entries JavaScript writes, with
   the process ID and start time, so a report from an earlier launch maps
   to the session and screen it happened in.
 
-Everything lives under the app's `Application Support/libo11y`. Revoking
-consent deletes the reports and the history.
+Everything lives under the app's `Application Support/libo11y`, which is
+excluded from backups. Revoking consent deletes the reports and the
+history.
 
 The JavaScript looks the module up without importing anything native.
 An app binary built before the module, an Android build, a bare React

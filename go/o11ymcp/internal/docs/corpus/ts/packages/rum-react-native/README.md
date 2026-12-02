@@ -101,7 +101,8 @@ effect of the root component. It ends the first screen's span and the
 - **App start.** One `app_load` span per process, from the process start
   to the first screen's render, at most 60 seconds. With the libo11y
   native module (see [Native crashes and hangs](#native-crashes-and-hangs))
-  the start is the kernel's process start time. Without it, the start is
+  the start is the kernel's process start time, unless iOS prewarmed the
+  process before the person opened the app. Without it, the start is
   `performance.rnStartupTiming.startTime`, or when this package was
   loaded.
   When consent is granted after the first screen rendered, even after
@@ -236,16 +237,24 @@ name, and every move to the background, writes them to a small history
 file through the module, which adds the process ID and start time. A
 report maps to the last entry its own process wrote. iOS 17 and later
 name that process. On earlier versions the report maps to the last entry
-of an earlier launch written before the report's time. A report that maps
-to no entry goes to the current session and screen. The error also
+of an earlier launch written before the report's time. A report whose
+process wrote no entry is dropped, because that process never recorded
+under consent. A report without a process ID that maps to no entry goes
+to the current session and screen. A fatal JavaScript error marks its
+entry, so the native crash React Native raises for it (`RCTFatal`) is not
+reported a second time. The error also
 counts in one more view summary of that screen, so the gateway's error
 metrics include it for every consented session. The record keeps the
 current launch's `service.version`, so a crash of an earlier app version
 reported after an update carries the new version.
 
 Consent applies as for JavaScript errors. The module keeps reports only
-while RUM records under consent, so a report is about a process that had
-consent. Revoking consent deletes the reports and the history it holds.
+while RUM records under consent, and drops a report whose time is before
+recording was switched on, so a report is about a process that could
+have had consent. Revoking consent, or a launch that starts denied,
+deletes the reports and the history it holds. Reports already handled are
+remembered for 8 days, so MetricKit delivering one again does not send it
+twice.
 A report of an earlier session that sampling left out is not sent, but it
 is still counted in the summary. The module reads its reports when
 `errors()` starts, and again 15 and 60 seconds later, because MetricKit
@@ -262,8 +271,8 @@ before.
    finds it. No config plugin and no `app.json` change is needed, because
    MetricKit needs no entitlement and no `Info.plist` key.
 2. Build as usual. `npx expo prebuild` (or EAS Build) and `pod install`
-   add the `Libo11yNative` pod. It needs iOS 15.1 or later. Android
-   builds include nothing from it.
+   add the `Libo11yNative` pod. It needs iOS 16.4 or later, the minimum
+   of Expo SDK 58's modules. Android builds include nothing from it.
 3. Keep `errors()` in `rum.collectors`.
 4. Upload each build's dSYMs, so native frames resolve. See
    [`@libo11y/sourcemaps`](../sourcemaps#dsyms). Hermes is a prebuilt
