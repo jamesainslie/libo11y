@@ -2,17 +2,20 @@
  * The RUM gateway end-to-end journey: a real o11yrum-gateway binary, configured with a filesystem
  * object store and an OTLP sink, in front of the in-process OTLP sink from @libo11y/test. It sends
  * synthetic OTLP/JSON shaped like @libo11y/web output, uploads a Bun-built source map with
- * uploadSourceMaps, and checks what reaches the sink. It runs only when O11YRUM_GATEWAY_BIN names
- * the gateway binary (`make rum-e2e`), so `make ts-check` needs no Go toolchain.
+ * uploadSourceMaps, and checks what reaches the sink. A React Native app, with no Origin and a
+ * client token, has its Hermes stack, as `@libo11y/rum-react-native` rewrites it, symbolicated by
+ * the map uploaded for its version and over-the-air update. It runs only when O11YRUM_GATEWAY_BIN
+ * names the gateway binary (`make rum-e2e`), so `make ts-check` needs no Go toolchain.
  */
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type OtlpSink, startOtlpSink } from "@libo11y/test";
+import { hermesStack } from "../../../rum-react-native/src/hermes-stack.ts";
 import { uploadSourceMaps } from "../upload.ts";
 
 const BIN = process.env.O11YRUM_GATEWAY_BIN;
@@ -20,6 +23,10 @@ const journey = BIN === undefined || BIN === "" ? test.skip : test;
 const ORIGIN = "https://shop.example";
 const SERVICE = "shop-web";
 const VERSION = "1.4.2";
+const MOBILE = "shop-app";
+const MOBILE_TOKEN = "pub-shop-app";
+const MOBILE_VERSION = "1.1.0";
+const UPDATE_ID = "0d1f5a4e-6b7c-4d8e-9f01-23456789abcd";
 const CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -42,6 +49,10 @@ before(async () => {
       "apps:",
       `  - service_name: ${SERVICE}`,
       `    origins: ["${ORIGIN}"]`,
+      "    sourcemaps: {upload_token_file: token}",
+      `  - service_name: ${MOBILE}`,
+      "    allow_missing_origin: true",
+      `    client_token: ${MOBILE_TOKEN}`,
       "    sourcemaps: {upload_token_file: token}",
       "object_store: {filesystem: {root: maps}}",
       `sinks: {otlp: {endpoint: "${sink.url}", compression: none}}`,
@@ -110,6 +121,51 @@ journey("an uploaded source map symbolicates an error", async () => {
   assert.equal(String(recordAttr(record, "o11y.rum.error.fingerprint")).length, 32);
 });
 
+journey("a React Native app's Hermes stack is symbolicated by its update's map", async () => {
+  const s = mustSink();
+  const fixtures = fileURLToPath(new URL("./fixtures/", import.meta.url));
+  // The export's bundle and map, named as the app's rewritten stack frames name the bundle.
+  const maps = join(mustDir(), "maps-ios");
+  mkdirSync(maps);
+  // A Hermes bundle carries no sourceMappingURL comment, so the map is found as its sibling.
+  writeFileSync(
+    join(maps, "main.jsbundle"),
+    readFileSync(join(fixtures, "app.min.js"), "utf8").replace(/\n\/\/# sourceMappingURL=.*\n?$/, "\n"),
+  );
+  copyFileSync(join(fixtures, "app.min.js.map"), join(maps, "main.jsbundle.map"));
+  const uploaded = await uploadSourceMaps({
+    endpoint: base,
+    token: "upload-secret",
+    service: MOBILE,
+    version: MOBILE_VERSION,
+    updateId: UPDATE_ID,
+    urlPrefix: "~/",
+    directory: maps,
+  });
+  assert.deepEqual(
+    uploaded.map((u) => u.url),
+    ["~/main.jsbundle"],
+  );
+  const js = readFileSync(join(fixtures, "app.min.js"), "utf8");
+  const col = js.indexOf("throw") + 1;
+  const onDevice = [
+    "Error: empty cart",
+    `    at u (address at /private/var/containers/Bundle/Application/1F2E/Shop.app/main.jsbundle:1:${col})`,
+    "    at apply (native)",
+  ].join("\n");
+  const seen = s.logs().length;
+  const res = await fetch(`${base}/_o11y/v1/logs?sent_at=${Date.now()}&client_token=${MOBILE_TOKEN}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(mobileErrorLogs(hermesStack(onDevice, "ios"))),
+  });
+  assert.equal(res.status, 200, await res.text());
+  await s.waitFor("logs", seen + 1, 5000);
+  const record = lastRecord(s);
+  assert.match(String(recordAttr(record, "exception.stacktrace")), /\(app\.ts:7:5\)/);
+  assert.equal(String(recordAttr(record, "o11y.rum.error.fingerprint")).length, 32);
+});
+
 journey("an app without remote config answers 404", async () => {
   const res = await fetch(`${base}/_o11y/v1/config?service=${SERVICE}`);
   assert.equal(res.status, 404);
@@ -132,6 +188,11 @@ journey("edge refusals", async () => {
   assert.equal(last, 429);
   assert.ok(Number(retryAfter) >= 1, `Retry-After ${retryAfter}`);
 });
+
+function mustDir(): string {
+  assert.ok(dir !== undefined, "no temporary directory");
+  return dir;
+}
 
 function mustSink(): OtlpSink {
   assert.ok(sink !== undefined, "the sink did not start");
@@ -212,6 +273,47 @@ function summaryLogs(opts: { seq: number; lcp?: number }): unknown {
   ];
   if (opts.lcp !== undefined) attrs.push(kv("o11y.rum.summary.lcp.value", opts.lcp));
   return logsRequest(attrs);
+}
+
+// mobileErrorLogs is an o11y.rum.error as @libo11y/rum-react-native sends it from an Expo app.
+function mobileErrorLogs(stack: string): unknown {
+  const now = `${Date.now()}000000`;
+  return {
+    resourceLogs: [
+      {
+        resource: {
+          attributes: [
+            kv("service.name", MOBILE),
+            kv("service.version", MOBILE_VERSION),
+            kv("deployment.environment.name", "test"),
+            kv("o11y.rum.platform", "react_native"),
+            kv("o11y.rum.app.update_id", UPDATE_ID),
+          ],
+        },
+        scopeLogs: [
+          {
+            scope: { name: "@libo11y/rum" },
+            logRecords: [
+              {
+                timeUnixNano: now,
+                observedTimeUnixNano: now,
+                attributes: [
+                  kv("event.name", "o11y.rum.error"),
+                  kv("o11y.rum.platform", "react_native"),
+                  kv("o11y.rum.error.source", "uncaught"),
+                  kv("o11y.rum.view.id", "v-1"),
+                  kv("session.id", "s-2"),
+                  kv("exception.type", "Error"),
+                  kv("exception.message", "empty cart"),
+                  kv("exception.stacktrace", stack),
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
 }
 
 function errorLogs(stack: string): unknown {

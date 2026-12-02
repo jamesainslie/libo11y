@@ -10,6 +10,7 @@ import {
   installNetworkInstrumentation,
   openStorageQueue,
 } from "@libo11y/react-native/internal";
+import type { RumCollector } from "@libo11y/rum/core";
 import {
   createConsentController,
   createDelivery,
@@ -67,7 +68,9 @@ export interface HarnessOptions {
   /** Install globally: the network patch on a fake global fetch, which harness.fetch calls. */
   readonly install?: boolean;
   /** Answers remote configuration and every other fetch. Default 304 for the config, else 200. */
-  readonly respond?: (url: string) => Response;
+  readonly respond?: (url: string) => Response | Promise<Response>;
+  /** Collectors built on the harness's frames and timers, after screens and before options.rum.collectors. */
+  readonly collectors?: (env: RumReactNativeEnv) => readonly RumCollector[];
 }
 
 export interface Harness {
@@ -162,9 +165,14 @@ export async function harness(
       runtimeMetrics: false,
       startupSummary: false,
       ...options,
-      ...(o.screens === true
-        ? { rum: { ...options.rum, collectors: [screensWith(env), ...(options.rum?.collectors ?? [])] } }
-        : {}),
+      rum: {
+        ...options.rum,
+        collectors: [
+          ...(o.screens === true ? [screensWith(env)] : []),
+          ...(o.collectors?.(env) ?? []),
+          ...(options.rum?.collectors ?? []),
+        ],
+      },
     },
     deps,
     o.install ?? false,

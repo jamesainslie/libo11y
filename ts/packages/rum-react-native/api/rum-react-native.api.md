@@ -7,8 +7,10 @@
 import { AddErrorOptions } from '@libo11y/rum';
 import { CollectorName } from '@libo11y/rum';
 import { KeyValueStorage } from '@libo11y/react-native';
+import { ReactElement } from 'react';
 import { ReactNativeSetupOptions } from '@libo11y/react-native';
 import { ReactNativeTelemetry } from '@libo11y/react-native';
+import { ReactNode } from 'react';
 import { RemoteConfig } from '@libo11y/rum';
 import { RemoteConfigOptions } from '@libo11y/rum';
 import { RequestStartHook } from '@libo11y/rum';
@@ -16,10 +18,15 @@ import { Rum } from '@libo11y/rum';
 import { RumCollector } from '@libo11y/rum';
 import { RumOptions } from '@libo11y/rum';
 import { RumRuntime } from '@libo11y/rum';
+import { StyleProp } from 'react-native';
+import { ViewStyle } from 'react-native';
 
 export { AddErrorOptions }
 
 export { CollectorName }
+
+// @public
+export function errors(): RumCollector;
 
 export { KeyValueStorage }
 
@@ -45,6 +52,15 @@ export { Rum }
 
 export { RumCollector }
 
+// @public
+export function RumName(props: RumNameProps): ReactNode;
+
+// @public
+export interface RumNameProps {
+    readonly children?: ReactNode;
+    readonly name: string;
+}
+
 export { RumOptions }
 
 // @public
@@ -60,10 +76,30 @@ export interface RumReactNativeSetupOptions extends ReactNativeSetupOptions {
 export { RumRuntime }
 
 // @public
+export function RumTouchBoundary(props: RumTouchBoundaryProps): ReactElement;
+
+// @public
+export interface RumTouchBoundaryProps {
+    readonly children?: ReactNode;
+    readonly style?: StyleProp<ViewStyle>;
+}
+
+// @public
 export function screens(): RumCollector;
 
 // @public
 export function setupRumReactNative(options?: RumReactNativeSetupOptions): Promise<ReactNativeRumTelemetry>;
+
+// @public
+export function taps(opts?: TapsOptions): RumCollector;
+
+// @public
+export interface TapsOptions {
+    readonly capMillis?: number;
+    readonly frustration?: boolean;
+    readonly idleMillis?: number;
+    readonly rageTaps?: number;
+}
 
 // @public
 export const VERSION = "0.5.0";

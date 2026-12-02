@@ -126,6 +126,23 @@
         "@connectrpc/connect",
       ],
     },
+    "packages/rum-expo-router": {
+      "name": "@libo11y/rum-expo-router",
+      "version": "0.5.0",
+      "devDependencies": {
+        "@libo11y/rum": "workspace:*",
+        "@types/react": "19.3.0",
+        "react": "19.3.1",
+      },
+      "peerDependencies": {
+        "@libo11y/rum": "workspace:*",
+        "expo-router": ">=58.0.0",
+        "react": "^19.0.0",
+      },
+      "optionalPeers": [
+        "expo-router",
+      ],
+    },
     "packages/rum-react": {
       "name": "@libo11y/rum-react",
       "version": "0.5.0",
@@ -163,6 +180,7 @@
       },
       "peerDependencies": {
         "@opentelemetry/api": ">=1.10.0 <1.11.0",
+        "react": "^19.0.0",
         "react-native": ">=0.88.0",
       },
     },
@@ -401,6 +419,8 @@
     "@libo11y/rum": ["@libo11y/rum@workspace:packages/rum"],
 
     "@libo11y/rum-connect": ["@libo11y/rum-connect@workspace:packages/rum-connect"],
+
+    "@libo11y/rum-expo-router": ["@libo11y/rum-expo-router@workspace:packages/rum-expo-router"],
 
     "@libo11y/rum-react": ["@libo11y/rum-react@workspace:packages/rum-react"],
 

@@ -14,7 +14,17 @@ export {
   rumLifecycle,
 } from "./binding.ts";
 export { type PreloadedStorage, preloadedStorage } from "./config-cache.ts";
-export type { RumReactNativeEnv, StartupTimingLike } from "./contracts/env.ts";
+export type {
+  ErrorsEnv,
+  ErrorUtilsLike,
+  GlobalErrorHandler,
+  HermesInternalLike,
+  RejectionTrackerOptions,
+  RumReactNativeEnv,
+  StartupTimingLike,
+} from "./contracts/env.ts";
+export { type ErrorsWithOptions, errorsWith, FATAL_FLUSH_MILLIS } from "./errors.ts";
+export { bundleName, hermesStack } from "./hermes-stack.ts";
 export type {
   ReactNativeRumTelemetry,
   RumReactNativeOptions,
@@ -23,3 +33,13 @@ export type {
 export { screensWith } from "./screens.ts";
 export { type DeviceSessionStore, storageSessionStore } from "./session-store.ts";
 export { APP_LOCATION, type RumReactNativeDeps, setupRumReactNativeWith } from "./setup.ts";
+export { type FiberLike, fiberOfEvent, type TapTarget, tapTarget } from "./tap-target.ts";
+export {
+  dispatchTouch,
+  LONG_PRESS_MILLIS,
+  TAP_SLOP,
+  type TapsOptions,
+  type TouchEventLike,
+  type TouchPhase,
+  tapsWith,
+} from "./taps.ts";

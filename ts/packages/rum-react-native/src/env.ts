@@ -5,7 +5,14 @@
  */
 import { defaultReactNativeDeps, defaultReactNativeEnv } from "@libo11y/react-native/env";
 import { type AppLifecycle, appStateLifecycle } from "@libo11y/react-native/internal";
-import type { RumReactNativeEnv, StartupTimingLike } from "./contracts/env.ts";
+import type { SettleTimers } from "@libo11y/rum/core";
+import type {
+  ErrorsEnv,
+  ErrorUtilsLike,
+  HermesInternalLike,
+  RumReactNativeEnv,
+  StartupTimingLike,
+} from "./contracts/env.ts";
 import type { RumReactNativeDeps } from "./setup.ts";
 
 const perf = (globalThis as { performance?: Performance & { rnStartupTiming?: StartupTimingLike } })
@@ -26,6 +33,26 @@ export function defaultRumEnv(
     requestAnimationFrame: (cb) => requestAnimationFrame(cb),
     setTimeout: (cb, ms) => setTimeout(cb, ms),
     clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+  };
+}
+
+/** The runtime's timers. */
+export const runtimeTimers: SettleTimers = {
+  setTimeout: (cb, ms) => setTimeout(cb, ms),
+  clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+};
+
+/** React Native's ErrorUtils and Hermes' HermesInternal globals, the platform and __DEV__, for errors(). */
+export function defaultErrorsEnv(): ErrorsEnv {
+  const g = globalThis as { ErrorUtils?: ErrorUtilsLike; HermesInternal?: HermesInternalLike };
+  const rn = defaultReactNativeEnv();
+  return {
+    ...(g.ErrorUtils == null ? {} : { errorUtils: g.ErrorUtils }),
+    ...(g.HermesInternal == null ? {} : { hermes: g.HermesInternal }),
+    os: rn.os,
+    dev: rn.dev,
+    warn: (m) => console.warn(m),
+    ...runtimeTimers,
   };
 }
 
