@@ -4,8 +4,8 @@
       "path": "README.md",
       "title": "libo11y",
       "category": "readme",
-      "sha256": "eb1e76d5d32452e4efd36edd52da9413e183b72470c7092afa77174e63514af1",
-      "bytes": 37842
+      "sha256": "b59d8c1d831dfdbfd381efa88f44c0335f70bbc2012dd13655d0c43494ad2cb8",
+      "bytes": 38220
     },
     {
       "path": "agents/skills/libo11y-contributing/SKILL.md",
@@ -193,8 +193,8 @@
       "path": "agents/skills/libo11y/references/rum/react-native.md",
       "title": "React Native RUM (`@libo11y/rum-react-native`)",
       "category": "skill",
-      "sha256": "9780fa3215d1b2cc439f7defc6e30f9ac617533d4d474f4d17764177c47a4935",
-      "bytes": 1896
+      "sha256": "af8db2b8f4e592da5256add2e4d9be9c70d72e3cbec0fa8c5f2b16c315ad8635",
+      "bytes": 3417
     },
     {
       "path": "agents/skills/libo11y/references/rum/replay.md",
@@ -284,15 +284,15 @@
       "path": "docs/PARITY.md",
       "title": "Cross-language feature parity",
       "category": "docs",
-      "sha256": "b1ef9a72c5dd0bee38e65c0622455ac1004bd3be16383f473a66d64511ba8d9e",
-      "bytes": 134144
+      "sha256": "808d099323e22a676bbb7b67be50c099abdaa276e629cccfb6f0df0cbeb4bdca",
+      "bytes": 135275
     },
     {
       "path": "docs/RUM.md",
       "title": "libo11y RUM",
       "category": "docs",
-      "sha256": "73b03204d39a2b5569cf2a149b6143c041986945c284718bd8520a87f735ba4f",
-      "bytes": 51366
+      "sha256": "3e1fded44877a5554a570023afa1383ed1aabe916688396c76831f524b632c67",
+      "bytes": 53011
     },
     {
       "path": "docs/SPEC.md",
@@ -417,8 +417,8 @@
       "path": "ts/README.md",
       "title": "libo11y for TypeScript",
       "category": "readme",
-      "sha256": "b7ecc5293a55168faed85f5ea33c6dce862f8118531625dd1668193653d7114e",
-      "bytes": 14997
+      "sha256": "02bf133c0053d46ee284f69f9d51d7c2f61b540e1d2058f61ca9da586e54ead0",
+      "bytes": 17032
     },
     {
       "path": "ts/packages/core/README.md",
@@ -449,11 +449,18 @@
       "bytes": 2595
     },
     {
+      "path": "ts/packages/rum-expo-router/README.md",
+      "title": "@libo11y/rum-expo-router",
+      "category": "readme",
+      "sha256": "012a1df4ca5ec2671128a72ff838b576c6d9c0566aa001ce2693d81fc16ac830",
+      "bytes": 4032
+    },
+    {
       "path": "ts/packages/rum-react-native/README.md",
       "title": "@libo11y/rum-react-native",
       "category": "readme",
-      "sha256": "79350ed6e0ca3074f9ab7d4aeb9f77d9858c84f1fd643e1f71f65e2458f60e81",
-      "bytes": 5276
+      "sha256": "bdf819673bbe61fe17f949efd6228ee3e2e3e1290c700b2147525a6662e13522",
+      "bytes": 12251
     },
     {
       "path": "ts/packages/rum-react/README.md",

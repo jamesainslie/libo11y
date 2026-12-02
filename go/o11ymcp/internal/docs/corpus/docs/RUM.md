@@ -48,7 +48,7 @@ platforms. The Go RUM module runs the gateway.
 | Part | Go | Bun and Node | Browser | MV3 extension | React Native | iOS (Swift) | Android (Kotlin) |
 |---|---|---|---|---|---|---|---|
 | Core | `go` | `@libo11y/server` | `@libo11y/web` | `@libo11y/webext` | `@libo11y/react-native` (preview) | `Libo11y` Swift package (planned) | `libo11y-android` (planned) |
-| RUM | gateway `go/o11yrum` | not applicable | `@libo11y/rum` | `@libo11y/rum/webext` | `@libo11y/rum-react-native` (in development) | `Libo11yRUM` (planned) | `libo11y-rum-android` (planned) |
+| RUM | gateway `go/o11yrum` | not applicable | `@libo11y/rum` | `@libo11y/rum/webext` | `@libo11y/rum-react-native` and `@libo11y/rum-expo-router` (previews) | `Libo11yRUM` (planned) | `libo11y-rum-android` (planned) |
 
 Release milestones for the packages in the table above:
 
@@ -70,10 +70,14 @@ Release milestones for the packages in the table above:
   first shipped in `ts/v0.4.0`, paired with gateway replay storage in
   `go/o11yrum/v0.2.0` (see [Session replay](#session-replay)).
 - `@libo11y/react-native` first shipped in `ts/v0.4.0` as a preview.
-- `@libo11y/rum-react-native` is under development in
-  `ts/packages/rum-react-native` and targeted for the next TypeScript release.
-  It returns the same `Rum` handle interface as `@libo11y/rum`, allowing the
-  React and Connect adapters to work without modification.
+- `@libo11y/rum-react-native` first shipped in `ts/v0.5.0` as a preview, as a
+  tarball on the GitHub Release until its first manual npm publish. It
+  returns the same `Rum` handle interface as `@libo11y/rum`, allowing the
+  React and Connect adapters to work without modification. JavaScript errors
+  (the global handler, Hermes rejections, failed requests), taps with rage
+  and error signals, and the Expo Router adapter `@libo11y/rum-expo-router`
+  arrive in the next TypeScript release. Native crashes, hangs and the native
+  app start come with its native module.
 
 All shipped browser, extension, replay, source-map, and React Native packages
 (`@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
@@ -175,6 +179,22 @@ or target otherwise). If that resolved element is on or inside
 nearest `data-o11y` value, or falls back to `aria-label` on an interactive
 resolved element only when `data-o11y` is absent. It collapses and trims
 whitespace, omits blank results, and truncates to 64 UTF-16 code units.
+
+React Native's equivalent of `data-o11y` is the `o11yName` prop, or a
+`RumName` component around the element. `@libo11y/rum-react-native`'s
+`taps()` resolves the tapped element first (the closest element, from the
+touched one up, with an `onPress`, `onLongPress` or `onClick` handler, a
+button-like role, or an accessible responder; else the touched element),
+then uses the nearest `o11yName` or `RumName` from the touched element up,
+or falls back to the tapped element's `aria-label` or `accessibilityLabel`
+when it is interactive. It never reads element text. The same trimming and
+64-unit cap apply. `o11y.rum.element.selector` is `#<testID>` (or
+`nativeID`) when the element has one without a run of three digits, else
+the element's type after up to four component names above it. Taps are
+`tap` actions, and touches held 500 ms or more `long_press`. A tap is seen
+after React Native's responder system ran its `onPress`, so the requests
+that handler started are not the tap's children; the action still waits
+for them before it settles.
 
 To compute `o11y.rum.error.fingerprint`, the gateway's symbolication stage
 (when an object store is configured) hashes `exception.type` together with the
@@ -765,8 +785,12 @@ contain names, addresses, or other personal data; the sensitivity policy
 therefore drops it under the default `drop` PII mode. Built-in RUM collectors do not read form input values directly, though
 exception messages and enabled `console.error` capture can still record values
 that application code includes in them. The action collector reads `data-o11y`
-and eligible `aria-label` attributes, so application code should keep
-user-entered text out of those labels.
+and eligible `aria-label` attributes, and React Native's `taps()` reads
+`o11yName`, `RumName`, and an interactive element's `aria-label` or
+`accessibilityLabel`, so application code should keep user-entered text out of
+those labels. React Native release stacks are rewritten to name the app's
+bundle `app:///main.jsbundle` or `app:///index.android.bundle`, so no device
+path is sent.
 
 Session replay preserves eligible form element structure while dropping input
 values and input events, masks DOM text by default (processing stylesheet
