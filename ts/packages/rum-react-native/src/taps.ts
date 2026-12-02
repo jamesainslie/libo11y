@@ -4,7 +4,8 @@
  *
  * A gesture is one finger down and up. It is a tap when the finger moved at most TAP_SLOP points
  * and was not cancelled (a scroll view taking the touch cancels it), and a long press when it was
- * down LONG_PRESS_MILLIS or more. A gesture that ever had a second finger is neither.
+ * down LONG_PRESS_MILLIS or more. A gesture that ever had a second finger is neither. A touch
+ * start with one finger on the screen always begins a new gesture.
  *
  * React Native runs the responder system, and so onPress and onLongPress, before the touch events
  * bubble to the boundary, so a tap is known only after its handler ran. The action span "action
@@ -205,7 +206,11 @@ export function tapsWith(timers: SettleTimers, opts: TapsOptions = {}): RumColle
         const x = num(e.nativeEvent?.pageX);
         const y = num(e.nativeEvent?.pageY);
         if (phase === "start") {
-          if (gesture !== undefined || fingers(e) > 1) {
+          const n = fingers(e);
+          // One finger on the screen starts a gesture, whatever an earlier one left (an end that
+          // never bubbled to the boundary). A second finger, or a start whose count is unknown
+          // while a gesture is open, makes it a multi-touch gesture.
+          if (n > 1 || (n === 0 && gesture !== undefined)) {
             if (gesture !== undefined) gesture.multi = true;
             else gesture = { at: rt.now(), x, y, fiber: undefined, multi: true };
             return;

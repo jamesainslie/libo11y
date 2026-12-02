@@ -217,3 +217,17 @@ test("before consent and after shutdown a touch records nothing", async () => {
     [],
   );
 });
+
+test("a touch whose end never reached the boundary does not swallow the next tap", async () => {
+  const h = await started();
+  dispatchTouch("start", touch(pressable("lost"), 0, 0, 1));
+  h.advance(2000);
+  tap(h, pressable("Next"));
+  h.advance(500);
+  await h.idle();
+  const actions = h.spans().filter((s) => s.name === "action tap");
+  assert.deepEqual(
+    actions.map((s) => s.attributes["o11y.rum.action.name"]),
+    ["Next"],
+  );
+});
