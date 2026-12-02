@@ -71,3 +71,17 @@ test("lastWins keeps the later value at the later position", () => {
     ["d", 4],
   ]);
 });
+
+test("an event given a time carries it on both sinks, for a record of something that happened earlier", async () => {
+  const { p, lines, exporter, provider } = pipeline();
+  try {
+    emitEvent(p, "my.event", { k: "v" }, undefined, { time: new Date(Date.UTC(2026, 11, 1, 8, 30, 0)) });
+    assert.deepEqual(lines, [
+      '{"time":"2026-12-01T08:30:00Z","level":"INFO","msg":"my.event","event.name":"my.event","k":"v"}',
+    ]);
+    const [record] = exporter.getFinishedLogRecords();
+    assert.deepEqual(record?.hrTime, [Date.UTC(2026, 11, 1, 8, 30, 0) / 1000, 0]);
+  } finally {
+    await provider.shutdown();
+  }
+});

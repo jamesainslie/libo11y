@@ -413,6 +413,18 @@ test("event force-emits at info with event.name first", async () => {
   }
 });
 
+test("event takes the time an earlier happening had", async () => {
+  const { platform } = rig();
+  const t = await createTelemetryWith({ ...OPTIONS, logLevel: "error" }, platform);
+  try {
+    t.event("my.event", { k: "v" }, undefined, new Date(Date.UTC(2026, 10, 30, 23, 59, 58)));
+    const [line] = lineObjects(platform.lines as string[]);
+    assert.equal(line?.time, "2026-11-30T23:59:58Z");
+  } finally {
+    await t.shutdown();
+  }
+});
+
 test("captureConsole routes the platform console into the logger until shutdown", async () => {
   const calls: unknown[][] = [];
   const target: PlatformConsole = {

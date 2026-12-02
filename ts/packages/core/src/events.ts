@@ -40,7 +40,7 @@ export function emitEvent(
   name: string,
   attrs?: LogAttributes,
   ctx?: Context,
-  opts: { readonly strict?: boolean; readonly consoleOnly?: boolean } = {},
+  opts: { readonly strict?: boolean; readonly consoleOnly?: boolean; readonly time?: Date } = {},
 ): void {
   pipeline.emit("info", name, attrs, {
     ...opts,

@@ -369,6 +369,8 @@ export interface EmitOptions {
   readonly otlpOnly?: boolean;
   /** Emit under forceEmit(ctx), so the level gate never drops the record. */
   readonly force?: boolean;
+  /** When the record's subject happened, for a record of something earlier. Default now. */
+  readonly time?: Date;
   /** The event name to place first after normalization and replacement. */
   readonly eventName?: string;
   /**
@@ -490,7 +492,7 @@ export class LogPipeline {
     if (this.replacer !== undefined || captured || opts.eventName !== undefined) {
       built = seal(built, captured, opts.eventName);
     }
-    const time = this.now();
+    const time = opts.time ?? this.now();
     const failures: SinkFailure[] = [];
 
     if (this.console !== undefined && opts.otlpOnly !== true) {
