@@ -128,7 +128,10 @@ export function stagePackageJson(pkg: PackageJson, version: string): PackageJson
   } else if (staged.bin !== undefined) {
     staged.bin = Object.fromEntries(Object.entries(staged.bin).map(([k, v]) => [k, distPath(v, ".js")]));
   }
-  staged.files = ["dist", "README.md", "LICENSE"];
+  // A package lists what it ships beyond dist, such as the Swift sources and Expo module manifest of
+  // a native module, in its own files field.
+  const extra = (pkg.files ?? []).filter((f) => !["dist", "README.md", "LICENSE"].includes(f));
+  staged.files = ["dist", ...extra, "README.md", "LICENSE"];
   staged.publishConfig = { access: "public", provenance: true };
   return staged;
 }
