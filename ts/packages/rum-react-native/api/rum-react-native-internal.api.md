@@ -141,6 +141,12 @@ export function hermesStack(stack: string, os: string): string;
 export const LONG_PRESS_MILLIS = 500;
 
 // @public
+export interface NativeReports {
+    fatal(): void;
+    stop(): void;
+}
+
+// @public
 export interface NativeReportsDeps {
     // (undocumented)
     clearTimeout(handle: unknown): void;
@@ -238,8 +244,6 @@ export function screensWith(env: RumReactNativeEnv): RumCollector;
 // @public
 export function setupRumReactNativeWith(options: RumReactNativeSetupOptions, deps: RumReactNativeDeps, install: boolean): Promise<ReactNativeRumTelemetry>;
 
-// Warning: (ae-forgotten-export) The symbol "NativeReports" needs to be exported by the entry point internal.d.ts
-//
 // @public
 export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): NativeReports;
 

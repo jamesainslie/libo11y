@@ -29,6 +29,7 @@ export {
   attributeReport,
   type DescribedDiagnostic,
   describeDiagnostic,
+  type NativeReports,
   type NativeReportsDeps,
   nativeStack,
   POLL_MILLIS,
