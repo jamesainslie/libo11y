@@ -7,7 +7,10 @@
  * about to end the process, so the current screen's summary is emitted and the telemetry flushed
  * (React Native telemetry saves every batch on device storage before it sends it) before the
  * previous handler runs, for at most fatalFlushMillis. A fatal error while one is waiting is
- * recorded and handed on after it, in order. In development the previous handler runs at once.
+ * recorded and handed on after it, in order. When the previous handler throws there, the throw
+ * is raised again from a task, so it still ends the app; the crash path runs once, and fatal
+ * errors after it, the raised throw included (not recorded again), go straight to the previous
+ * handler. In development the previous handler runs at once.
  *
  * Hermes reports unhandled promise rejections only to the tracker HermesInternal's
  * enablePromiseRejectionTracker sets, which React Native turns on in development alone, and a
@@ -118,14 +121,31 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
       const previous: GlobalErrorHandler | undefined = typeof found === "function" ? found : undefined;
       /** Fatal errors waiting for the flush, in order; undefined while none waits. */
       let waiting: unknown[] | undefined;
+      /** The crash path ran: later fatal errors go straight to the previous handler. */
+      let crashed = false;
+      /** What the previous handler threw on the crash path, raised again from a task. */
+      const raised = new WeakSet<object>();
       const crash = (): void => {
         const errors = waiting ?? [];
         waiting = undefined;
-        for (const e of errors) previous?.(e, true);
+        crashed = true;
+        for (const e of errors) {
+          try {
+            previous?.(e, true);
+          } catch (thrown) {
+            // A throw here would reject the flush's promise, which the rejection tracker records
+            // and the app survives. Raised from a task, it takes React Native's crash path.
+            if (typeof thrown === "object" && thrown !== null) raised.add(thrown);
+            env.setTimeout(() => {
+              throw thrown;
+            }, 0);
+          }
+        }
       };
       const handler: GlobalErrorHandler = (error, isFatal) => {
-        record("uncaught", error);
-        if (isFatal !== true || env.dev || stopped) {
+        const again = typeof error === "object" && error !== null && raised.has(error);
+        if (!again) record("uncaught", error);
+        if (isFatal !== true || env.dev || stopped || crashed) {
           previous?.(error, isFatal);
           return;
         }

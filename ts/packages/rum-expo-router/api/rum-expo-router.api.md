@@ -8,6 +8,7 @@ import type { Rum } from '@libo11y/rum';
 
 // @public
 export interface ExpoRouterOptions {
+    readonly launchKey?: string;
     readonly viewRendered?: "navigation" | "screen";
 }
 
@@ -15,10 +16,17 @@ export interface ExpoRouterOptions {
 export function instrumentExpoRouter(ref: NavigationContainerRefLike, rum: Rum, options?: ExpoRouterOptions): () => void;
 
 // @public
+export interface LaunchTracker {
+    key(): string | undefined;
+    stop(): void;
+}
+
+// @public
 export interface NavigationContainerRefLike {
     addListener(event: "state", callback: () => void): () => void;
     getRootState(): NavigationStateLike | undefined;
     isReady(): boolean;
+    removeListener?(event: "state", callback: () => void): void;
 }
 
 // @public
@@ -38,7 +46,10 @@ export interface RouteLike {
 export function routeTemplate(state: NavigationStateLike | undefined): string | undefined;
 
 // @public
-export function useExpoRouterRum(rum: Rum | undefined, options?: ExpoRouterOptions): void;
+export function trackLaunch(ref: NavigationContainerRefLike): LaunchTracker;
+
+// @public
+export function useExpoRouterRum(rum: Rum | undefined, options?: Pick<ExpoRouterOptions, "viewRendered">): void;
 
 // @public
 export const VERSION = "0.5.0";

@@ -202,10 +202,12 @@ export const TAP_SLOP = 10;
 
 // @public
 export interface TapsOptions {
+    readonly accessibilityNames?: boolean;
     readonly capMillis?: number;
     readonly frustration?: boolean;
     readonly idleMillis?: number;
     readonly rageTaps?: number;
+    readonly testIds?: boolean;
 }
 
 // @public
@@ -220,7 +222,13 @@ export interface TapTarget {
 }
 
 // @public
-export function tapTarget(touched: FiberLike | undefined): TapTarget;
+export function tapTarget(touched: FiberLike | undefined, options?: TapTargetOptions): TapTarget;
+
+// @public
+export interface TapTargetOptions {
+    readonly accessibilityNames?: boolean;
+    readonly testIds?: boolean;
+}
 
 // @public
 export interface TouchEventLike {

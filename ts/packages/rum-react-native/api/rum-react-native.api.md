@@ -95,10 +95,12 @@ export function taps(opts?: TapsOptions): RumCollector;
 
 // @public
 export interface TapsOptions {
+    readonly accessibilityNames?: boolean;
     readonly capMillis?: number;
     readonly frustration?: boolean;
     readonly idleMillis?: number;
     readonly rageTaps?: number;
+    readonly testIds?: boolean;
 }
 
 // @public

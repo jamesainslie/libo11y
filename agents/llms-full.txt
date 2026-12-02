@@ -2741,7 +2741,7 @@ export function initExpoRumTelemetry() {
 ## Errors, taps, and Expo Router
 
 - `errors()` records errors React Native's global handler receives (`uncaught`, always handed on to the previous handler; a fatal one in a release build after a flush of at most 2 seconds), Hermes unhandled rejections (`unhandled_rejection`), and requests that failed without a response (`network`). Render errors reach RUM only through an error boundary: `@libo11y/rum-react`'s `RumErrorBoundary`, or `rum.addError(error, { source: "boundary", componentStack })` in the app's own.
-- `taps()` with `<RumTouchBoundary>` around the app records `tap` and `long_press` actions, named from the closest `o11yName` prop or `RumName`, else the tapped element's `aria-label` or `accessibilityLabel`, never element text, plus `rage` and `error` frustration signals. The boundary reads element props through React's internal instance handle and never takes the responder.
+- `taps()` with `<RumTouchBoundary>` around the app records `tap` and `long_press` actions, named from the closest `o11yName` prop or `RumName`, else the tapped element's `aria-label` or `accessibilityLabel` (`accessibilityNames: false` turns that off), never element text, plus `rage` and `error` frustration signals. The selector is a component path; `testIds: true` allows `#<testID>` for static-looking IDs only. The boundary reads element props through React's internal instance handle and never takes the responder.
 - `@libo11y/rum-expo-router`'s `useExpoRouterRum(telemetry?.rum)` in the root layout names screens by route template (`/projects/[id]/rooms`), starts a view on each new focused route, and marks it rendered when its navigation state is committed (`viewRendered: "screen"` leaves that to each screen).
 
 ---
@@ -5249,9 +5249,12 @@ button-like role, or an accessible responder; else the touched element),
 then uses the nearest `o11yName` or `RumName` from the touched element up,
 or falls back to the tapped element's `aria-label` or `accessibilityLabel`
 when it is interactive. It never reads element text. The same trimming and
-64-unit cap apply. `o11y.rum.element.selector` is `#<testID>` (or
-`nativeID`) when the element has one without a run of three digits, else
-the element's type after up to four component names above it. Taps are
+64-unit cap apply; `taps({ accessibilityNames: false })` leaves out the
+label fallback. `o11y.rum.element.selector` is the element's type after up
+to four component names above it, or `unknown`. Only with
+`taps({ testIds: true })` is it `#<testID>` (or `nativeID`), and only for an
+ID that reads as a fixed name in code (lowercase letters, `_` and `-`, at
+most 64 characters), never one that could carry data. Taps are
 `tap` actions, and touches held 500 ms or more `long_press`. A tap is seen
 after React Native's responder system ran its `onPress`, so the requests
 that handler started are not the tap's children; the action still waits
@@ -10740,8 +10743,10 @@ Tested on Expo SDK 58 only.
 ## Usage
 
 Call `useExpoRouterRum` in the root layout with the RUM handle. It takes
-`undefined` while telemetry is being set up, and starts once it gets the
-handle:
+`undefined` while telemetry is being set up. From its first render it
+notes the route the app launched on, and once it gets the handle it names
+the launch view after that screen, or, when the user already left it,
+starts a view for the screen shown:
 
 ```ts
 // app/_layout.tsx
@@ -10767,7 +10772,10 @@ export default function RootLayout() {
 
 `instrumentExpoRouter(navigationRef, rum, options)` is the same without
 the hook, for the ref `useNavigationContainerRef()` returns. It returns a
-function that removes its listener.
+function that removes its listener, also one added before the container
+mounted. To get the hook's handling of a late handle, call
+`trackLaunch(navigationRef)` as the app launches and pass its `key()` as
+`launchKey`; without it, the first state names the launch view.
 
 ## What it records
 
@@ -10776,7 +10784,10 @@ container. The container emits it once each new navigation state is
 committed, so the new screen has rendered.
 
 - The first state names the screen RUM started at launch, so the first
-  screen's view span and `app_load` end at the first frame after it.
+  screen's view span and `app_load` end at the first frame after it. When
+  the handle arrived after the user left the launch screen, the first
+  state starts a view for the screen shown instead, and the launch view
+  ends unnamed at its cap.
 - A new focused route starts a view: a push, a pop, a replace, a tab
   switch, and coming back to a tab or screen shown before. The focused
   route is followed down through every nested navigator, and a route's
@@ -10999,16 +11010,36 @@ retention buffer held. It records only while consent is granted.
 Release stacks reach the gateway readable. Hermes names the bundle by its
 path on the device, so RUM rewrites each frame of the app's bundle to
 `app:///main.jsbundle` on iOS and `app:///index.android.bundle` on
-Android, and keeps engine frames (`native`, `InternalBytecode.js`). The
-gateway finds a stack's source map by the resource's `service.version`
-and `o11y.rum.app.update_id` (which `setupRumExpo` fills in) and that
-script path, so upload each Hermes map as `main.jsbundle.map` next to a
-`main.jsbundle` (or the Android names) with `--url-prefix ~/`:
+Android, and keeps engine frames (`native`, `InternalBytecode.js`). A
+frame `address at` the bundle carries a bytecode offset, which Hermes
+prints 0-based; RUM sends it as the 1-based column the gateway reads, so
+offset 114 is sent as column 115. The gateway finds a stack's source map
+by the resource's `service.version` and `o11y.rum.app.update_id` (which
+`setupRumExpo` fills in) and that script path.
+
+For an over-the-air update, `expo export --platform ios --source-maps`
+writes the bytecode bundle `dist/_expo/static/js/ios/entry-<hash>.hbc`
+and its map `dist/_expo/static/js/ios/entry-<hash>.hbc.map`, which Expo
+has already composed from Metro's map and the Hermes compiler's, so it
+maps bytecode offsets to your sources. Copy the map to
+`main.jsbundle.map` and the bundle to `main.jsbundle` in a directory of
+their own, and upload that directory under the iOS update's ID. Android
+is the same with `android` in the path, `index.android.bundle` and the
+Android update's ID:
 
 ```sh
+mkdir -p maps/ios
+cp dist/_expo/static/js/ios/entry-*.hbc maps/ios/main.jsbundle
+cp dist/_expo/static/js/ios/entry-*.hbc.map maps/ios/main.jsbundle.map
 libo11y-sourcemaps upload --endpoint https://app.example.com --service my-app \
-  --release 1.1.0 --update-id "$UPDATE_ID" --url-prefix ~/ --delete maps/ios
+  --release 1.1.0 --update-id "$IOS_UPDATE_ID" --url-prefix ~/ maps/ios
 ```
+
+The lookup key is `service.version` and the update ID together. One
+update served to two native app versions (two `--release` values) needs
+its map uploaded once for each version. A store build's embedded bundle
+has no update ID: upload its composed map with `--release` and no
+`--update-id`.
 
 Development stacks point at Metro and are sent as they are.
 
@@ -11035,15 +11066,22 @@ The name is the closest explicit name, from the touched element up:
 ```
 
 Without one, it is the tapped element's `aria-label` or
-`accessibilityLabel`. RUM never records text a person typed or the text
-of an element. The tapped element is the closest one, from the touched
+`accessibilityLabel`. An app whose labels can carry a person's data (a
+contact's name on a row, say) sets `taps({ accessibilityNames: false })`,
+and then only `o11yName` and `RumName` name taps. RUM never records text
+a person typed or the text of an element. The tapped element is the closest one, from the touched
 element up, with an `onPress`, `onLongPress` or `onClick` handler, a
 button-like role, or a responder that is accessible, which is what
 `Pressable`, the Touchables and a pressable `Text` render. The selector
-is `#<testID>` (or `nativeID`) when the element has one that does not
-look generated, else the element's type after the names of up to four
-components above it, such as `ProjectRow > Pressable > RCTView`. A
-minified build leaves one-letter names, which the selector skips.
+is the element's type after the names of up to four components above it,
+such as `ProjectRow > Pressable > RCTView`, or `unknown`. A minified build
+leaves one-letter names, which the selector skips. With
+`taps({ testIds: true })`, a `testID` (or `nativeID`) on the element is the
+selector `#<testID>` when it looks like a fixed name in code: lowercase
+letters, `_` and `-`, starting with a letter, at most 64 characters. IDs
+with digits, capitals, spaces or an at sign, such as `client-${email}` or
+a record's ID, never are, because the selector reaches the gateway's
+storage. It is off by default.
 `o11yName` is not in React Native's prop types, so a component of the app
 declares it, or `RumName` names what it wraps.
 

@@ -7,7 +7,8 @@
  * becomes the view's cause. On each state the adapter reads the focused route, down through every
  * nested navigator:
  *
- * - The first time, it names the screen RUM started at launch.
+ * - The first time, it names the screen RUM started at launch. Given the launch route's key
+ *   (launchKey), a first state that has left that route starts a view instead.
  * - A different focused route (by its key: a push, a pop, a tab switch, a replace) starts a view.
  * - The same route, or a navigator's state arriving under the route that was focused, names the
  *   current view and starts none. A change of params alone starts no view.
@@ -45,6 +46,11 @@ export interface NavigationStateLike {
 export interface NavigationContainerRefLike {
   /** Adds a listener for the committed state. Returns its removal. */
   addListener(event: "state", callback: () => void): () => void;
+  /**
+   * Removes a listener. Expo Router's ref queues a listener added before its container mounts and
+   * hands it over on mount, after which only this reaches it.
+   */
+  removeListener?(event: "state", callback: () => void): void;
   /** Whether the container is mounted with a navigator. */
   isReady(): boolean;
   /** The root state, with every nested navigator's. Only while ready. */
@@ -58,6 +64,13 @@ export interface ExpoRouterOptions {
    * state is committed; or "screen", the screen itself through rum.viewRendered().
    */
   readonly viewRendered?: "navigation" | "screen";
+  /**
+   * The key of the route focused when the app launched (trackLaunch). When the first state the
+   * adapter reads has left that route, as when the RUM handle arrived after the user moved on, the
+   * adapter starts a view for the screen shown instead of naming the launch view after it.
+   * useExpoRouterRum passes it.
+   */
+  readonly launchKey?: string;
 }
 
 /** Expo Router's root slot, which every app route sits under. */
@@ -100,6 +113,49 @@ export function routeTemplate(state: NavigationStateLike | undefined): string | 
   return focus(state)?.name;
 }
 
+/** Listens for the committed state until the returned function runs, reliably. */
+function listen(ref: NavigationContainerRefLike, callback: () => void): () => void {
+  let removed = false;
+  const guarded = (): void => {
+    if (!removed) callback();
+  };
+  const off = ref.addListener("state", guarded);
+  return () => {
+    if (removed) return;
+    removed = true;
+    off();
+    ref.removeListener?.("state", guarded);
+  };
+}
+
+/** The key of the route focused at launch, as trackLaunch keeps it. */
+export interface LaunchTracker {
+  /** The launch route's key, once the container has a state. */
+  key(): string | undefined;
+  /** Stops listening. */
+  stop(): void;
+}
+
+/**
+ * Keeps the key of the first focused route: read at once when the container is ready, else from
+ * its first committed state. Call it as the app launches, before the RUM handle may exist.
+ */
+export function trackLaunch(ref: NavigationContainerRefLike): LaunchTracker {
+  let key: string | undefined;
+  let off: (() => void) | undefined;
+  const read = (): void => {
+    if (key !== undefined || !ref.isReady()) return;
+    key = focus(ref.getRootState())?.keys.at(-1);
+    if (key !== undefined) off?.();
+  };
+  read();
+  if (key === undefined) off = listen(ref, read);
+  return {
+    key: () => key,
+    stop: () => off?.(),
+  };
+}
+
 /**
  * Names RUM screens by route template and starts a view on each new focused route, from the
  * container's committed states. Call it once, with the ref useNavigationContainerRef returns (or
@@ -119,7 +175,9 @@ export function instrumentExpoRouter(
     const prev = shown;
     shown = f;
     if (prev === undefined) {
-      rum.setViewName(f.name);
+      const launch = options.launchKey;
+      if (launch !== undefined && !f.keys.includes(launch)) rum.startView({ name: f.name });
+      else rum.setViewName(f.name);
       if (auto) rum.viewRendered();
       return;
     }
@@ -132,12 +190,7 @@ export function instrumentExpoRouter(
     rum.startView({ name: f.name });
     if (auto) rum.viewRendered();
   };
-  const off = ref.addListener("state", update);
+  const off = listen(ref, update);
   update();
-  let removed = false;
-  return () => {
-    if (removed) return;
-    removed = true;
-    off();
-  };
+  return off;
 }

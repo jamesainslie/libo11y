@@ -78,17 +78,59 @@ test("the closest o11yName, or a RumName around the element, names the tap over 
   assert.equal(t.name, "send");
 });
 
-test("a testID or nativeID that is not ID-like is the selector", () => {
+test("by default a testID or nativeID never reaches the selector, which is the component path", () => {
+  const saved = chain(
+    [ProjectRow],
+    [Pressable, { testID: "save-button", onPress: press }],
+    ["RCTView", { onClick: press }],
+  );
+  assert.equal(tapTarget(saved).selector, "ProjectRow > Pressable > RCTView");
+  assert.equal(tapTarget(chain(["RCTView", { nativeID: "hero", onClick: press }])).selector, "RCTView");
+  assert.equal(tapTarget(chain([{}, { testID: "x" }], [{}, { onPress: press }])).selector, "unknown");
+});
+
+test("with testIds a static-looking testID or nativeID is the selector, and anything that may carry data is not", () => {
+  const ids = { testIds: true } as const;
   assert.equal(
-    tapTarget(chain([Pressable, { testID: "save-button", onPress: press }], ["RCTView", { onClick: press }]))
-      .selector,
+    tapTarget(
+      chain([Pressable, { testID: "save-button", onPress: press }], ["RCTView", { onClick: press }]),
+      ids,
+    ).selector,
     "#save-button",
   );
-  assert.equal(tapTarget(chain(["RCTView", { nativeID: "hero", onClick: press }])).selector, "#hero");
   assert.equal(
-    tapTarget(chain([ProjectRow], ["RCTView", { testID: "row-12345", onClick: press }])).selector,
-    "ProjectRow > RCTView",
+    tapTarget(chain(["RCTView", { nativeID: "hero_card", onClick: press }]), ids).selector,
+    "#hero_card",
   );
+  for (const id of [
+    "row-12345",
+    "room-2",
+    "client-jane@example.com",
+    "room-Kitchen",
+    "snt_4wpsyf5f2tpwoyab2nockhv5f7",
+    "Save",
+    "save button",
+    `a${"b".repeat(64)}`,
+  ]) {
+    assert.equal(
+      tapTarget(chain([ProjectRow], ["RCTView", { testID: id, onClick: press }]), ids).selector,
+      "ProjectRow > RCTView",
+      id,
+    );
+  }
+});
+
+test("with accessibilityNames false only o11yName and RumName name a tap", () => {
+  const off = { accessibilityNames: false } as const;
+  const labelled = chain(["RCTView", { accessibilityLabel: "Message from Jane", onClick: press }]);
+  assert.equal(tapTarget(labelled, off).name, undefined);
+  assert.equal(tapTarget(labelled, off).label, "RCTView");
+  assert.equal(tapTarget(labelled).name, "Message from Jane");
+  const named = chain(
+    [RumName, { name: "open-message" }],
+    ["RCTView", { accessibilityLabel: "Message from Jane", onClick: press }],
+  );
+  assert.equal(tapTarget(named, off).name, "open-message");
 });
 
 test("a touch on nothing interactive targets the touched element, with no name", () => {

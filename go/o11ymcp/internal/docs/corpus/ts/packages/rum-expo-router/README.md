@@ -19,8 +19,10 @@ Tested on Expo SDK 58 only.
 ## Usage
 
 Call `useExpoRouterRum` in the root layout with the RUM handle. It takes
-`undefined` while telemetry is being set up, and starts once it gets the
-handle:
+`undefined` while telemetry is being set up. From its first render it
+notes the route the app launched on, and once it gets the handle it names
+the launch view after that screen, or, when the user already left it,
+starts a view for the screen shown:
 
 ```ts
 // app/_layout.tsx
@@ -46,7 +48,10 @@ export default function RootLayout() {
 
 `instrumentExpoRouter(navigationRef, rum, options)` is the same without
 the hook, for the ref `useNavigationContainerRef()` returns. It returns a
-function that removes its listener.
+function that removes its listener, also one added before the container
+mounted. To get the hook's handling of a late handle, call
+`trackLaunch(navigationRef)` as the app launches and pass its `key()` as
+`launchKey`; without it, the first state names the launch view.
 
 ## What it records
 
@@ -55,7 +60,10 @@ container. The container emits it once each new navigation state is
 committed, so the new screen has rendered.
 
 - The first state names the screen RUM started at launch, so the first
-  screen's view span and `app_load` end at the first frame after it.
+  screen's view span and `app_load` end at the first frame after it. When
+  the handle arrived after the user left the launch screen, the first
+  state starts a view for the screen shown instead, and the launch view
+  ends unnamed at its cap.
 - A new focused route starts a view: a push, a pop, a replace, a tab
   switch, and coming back to a tab or screen shown before. The focused
   route is followed down through every nested navigator, and a route's

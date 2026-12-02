@@ -7,6 +7,7 @@ import {
   type NavigationStateLike,
   type RouteLike,
   routeTemplate,
+  trackLaunch,
 } from "./instrument.ts";
 
 interface FakeRef extends NavigationContainerRefLike {
@@ -189,4 +190,103 @@ test("the returned function removes the listener", () => {
   assert.equal(ref.listeners(), 0);
   ref.commit(root(route("index", "home"), route("settings", "s")));
   assert.deepEqual(rum.calls, ["name /", "rendered"]);
+});
+
+/** A ref as Expo Router's createNavigationContainerRef makes it: listeners added before the container mounts are queued and handed to it on mount. */
+function queuedRef(): NavigationContainerRefLike & {
+  mount(state: NavigationStateLike): void;
+  commit(state: NavigationStateLike): void;
+  listeners(): number;
+} {
+  const queue: (() => void)[] = [];
+  let container: { subs: Set<() => void>; state: NavigationStateLike } | undefined;
+  return {
+    addListener(_event, fn) {
+      if (container === undefined) {
+        queue.push(fn);
+        return () => {
+          const i = queue.indexOf(fn);
+          if (i >= 0) queue.splice(i, 1);
+        };
+      }
+      const c = container;
+      c.subs.add(fn);
+      return () => {
+        c.subs.delete(fn);
+      };
+    },
+    removeListener(_event, fn) {
+      if (container === undefined) {
+        const i = queue.indexOf(fn);
+        if (i >= 0) queue.splice(i, 1);
+      } else container.subs.delete(fn);
+    },
+    isReady: () => container !== undefined,
+    getRootState: () => container?.state,
+    mount(state) {
+      container = { subs: new Set(queue), state };
+    },
+    commit(state) {
+      if (container === undefined) throw new Error("not mounted");
+      container.state = state;
+      for (const fn of [...container.subs]) fn();
+    },
+    listeners: () => (container === undefined ? queue.length : container.subs.size),
+  };
+}
+
+test("an uninstall before the container mounted leaves no listener on it", () => {
+  const ref = queuedRef();
+  const rum = recordingRum();
+  const off = instrumentExpoRouter(ref, rum);
+  off();
+  ref.mount(root(route("index", "home")));
+  assert.equal(ref.listeners(), 0);
+  ref.commit(root(route("index", "home"), route("settings", "s")));
+  assert.deepEqual(rum.calls, []);
+});
+
+test("an uninstalled adapter records nothing even when its listener outlived it", () => {
+  const subs = new Set<() => void>();
+  const ref: NavigationContainerRefLike = {
+    // A ref whose removal does nothing, as a container's queue handed over after the removal.
+    addListener: (_e, fn) => {
+      subs.add(fn);
+      return () => {};
+    },
+    isReady: () => true,
+    getRootState: () => root(route("index", "home"), route("settings", "s")),
+  };
+  const rum = recordingRum();
+  instrumentExpoRouter(ref, rum)();
+  rum.calls.length = 0;
+  for (const fn of subs) fn();
+  assert.deepEqual(rum.calls, []);
+});
+
+test("given the launch route's key, a first state past it starts a fresh view instead of renaming the launch view", () => {
+  const ref = fakeRef(root(route("index", "home"), route("settings", "s")));
+  const rum = recordingRum();
+  instrumentExpoRouter(ref, rum, { launchKey: "home" });
+  assert.deepEqual(rum.calls, ["start /settings", "rendered"]);
+  const still = recordingRum();
+  instrumentExpoRouter(fakeRef(root(route("(tabs)", "tabs", route("index", "home")))), still, {
+    launchKey: "tabs",
+  });
+  assert.deepEqual(still.calls, ["name /", "rendered"]);
+});
+
+test("trackLaunch keeps the key of the first focused route, read at once or from the first state", () => {
+  const ready = trackLaunch(fakeRef(root(route("index", "home"))));
+  assert.equal(ready.key(), "home");
+  ready.stop();
+  const ref = queuedRef();
+  const later = trackLaunch(ref);
+  assert.equal(later.key(), undefined);
+  ref.mount(root(route("index", "home")));
+  ref.commit(root(route("index", "home")));
+  ref.commit(root(route("index", "home"), route("settings", "s")));
+  assert.equal(later.key(), "home");
+  assert.equal(ref.listeners(), 0, "it stops listening once it has the key");
+  later.stop();
 });

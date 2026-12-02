@@ -33,7 +33,13 @@ export type {
 export { screensWith } from "./screens.ts";
 export { type DeviceSessionStore, storageSessionStore } from "./session-store.ts";
 export { APP_LOCATION, type RumReactNativeDeps, setupRumReactNativeWith } from "./setup.ts";
-export { type FiberLike, fiberOfEvent, type TapTarget, tapTarget } from "./tap-target.ts";
+export {
+  type FiberLike,
+  fiberOfEvent,
+  type TapTarget,
+  type TapTargetOptions,
+  tapTarget,
+} from "./tap-target.ts";
 export {
   dispatchTouch,
   LONG_PRESS_MILLIS,

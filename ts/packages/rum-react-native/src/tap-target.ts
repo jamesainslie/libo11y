@@ -12,14 +12,16 @@
  * touched element is the target.
  *
  * The name is the closest explicit name, from the touched element up: an o11yName prop on any
- * component, or a RumName around the element. Else the target's aria-label or accessibilityLabel,
- * read from the target and the components that rendered it, and only when the target is
- * interactive. It is at most 64 characters, white space collapsed.
+ * component, or a RumName around the element. Else, unless accessibilityNames is false, the
+ * target's aria-label or accessibilityLabel, read from the target and the components that rendered
+ * it, and only when the target is interactive. It is at most 64 characters, white space collapsed.
  *
- * The selector is "#<id>" for a testID or nativeID on the target or the components that rendered
- * it that does not look generated (no run of three digits), else the target's type after up to four
- * names of the components above it, outermost first, such as "ProjectRow > Pressable > RCTView".
- * One-letter names, as a minifier leaves them, are skipped.
+ * The selector is the target's type after up to four names of the components above it, outermost
+ * first, such as "ProjectRow > Pressable > RCTView", or "unknown". One-letter names, as a minifier
+ * leaves them, are skipped. With testIds, a testID or nativeID on the target or the components
+ * that rendered it is the selector "#<id>" when it looks like a static identifier: lowercase
+ * letters, "_" and "-" only, starting with a letter, at most 64 characters. An ID with a digit, a
+ * capital, an at sign or a space may carry a record's ID or a person's data, so it never is.
  */
 import type { ReactNode } from "react";
 
@@ -47,6 +49,14 @@ export interface TapTarget {
   readonly key: string;
 }
 
+/** What tapTarget reads besides the fiber tree. */
+export interface TapTargetOptions {
+  /** Names from aria-label and accessibilityLabel. Default true. */
+  readonly accessibilityNames?: boolean;
+  /** Selectors from static-looking testID and nativeID values. Default false. */
+  readonly testIds?: boolean;
+}
+
 /** Props of RumName. */
 export interface RumNameProps {
   /** The action name of a tap on anything inside. A label, never user data. */
@@ -67,8 +77,8 @@ const MAX_DEPTH = 500;
 const MAX_NAME = 64;
 const MAX_SELECTOR = 200;
 const MAX_COMPONENTS = 4;
-/** An ID with a run of three digits looks generated or item-specific. */
-const ID_LIKE = /\d{3}/;
+/** A testID that reads as a fixed name in code, never as data: no digits, no capitals, no spaces. */
+const STATIC_ID = /^[a-z][a-z_-]{0,63}$/;
 const COMPONENT_NAME = /^[A-Za-z_$][\w$.]+$/;
 const HANDLERS = ["onPress", "onLongPress", "onClick"] as const;
 const ROLES: ReadonlySet<string> = new Set([
@@ -163,7 +173,7 @@ function elementNumber(f: FiberLike): number {
 }
 
 /** What a touch on the host element of fiber acts on. */
-export function tapTarget(touched: FiberLike | undefined): TapTarget {
+export function tapTarget(touched: FiberLike | undefined, options: TapTargetOptions = {}): TapTarget {
   if (touched === undefined)
     return { name: undefined, selector: "unknown", label: "unknown", key: "unknown" };
   let target: FiberLike | undefined;
@@ -180,7 +190,7 @@ export function tapTarget(touched: FiberLike | undefined): TapTarget {
   // A host target's own element, for the selector's last step and the key.
   const own = isHost(target) ? target : touched;
   const rendered = owners(target);
-  if (name === undefined && isTarget) {
+  if (name === undefined && isTarget && options.accessibilityNames !== false) {
     for (const f of rendered) {
       const p = propsOf(f);
       name = text(p["aria-label"], MAX_NAME) ?? text(p.accessibilityLabel, MAX_NAME);
@@ -188,10 +198,10 @@ export function tapTarget(touched: FiberLike | undefined): TapTarget {
     }
   }
   let selector: string | undefined;
-  for (const f of rendered) {
+  for (const f of options.testIds === true ? rendered : []) {
     const p = propsOf(f);
-    const id = text(p.testID, MAX_SELECTOR) ?? text(p.nativeID, MAX_SELECTOR);
-    if (id !== undefined && !ID_LIKE.test(id)) {
+    const id = [p.testID, p.nativeID].find((v): v is string => typeof v === "string" && STATIC_ID.test(v));
+    if (id !== undefined) {
       selector = `#${id}`;
       break;
     }

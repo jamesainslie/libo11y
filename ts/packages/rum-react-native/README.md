@@ -170,16 +170,36 @@ retention buffer held. It records only while consent is granted.
 Release stacks reach the gateway readable. Hermes names the bundle by its
 path on the device, so RUM rewrites each frame of the app's bundle to
 `app:///main.jsbundle` on iOS and `app:///index.android.bundle` on
-Android, and keeps engine frames (`native`, `InternalBytecode.js`). The
-gateway finds a stack's source map by the resource's `service.version`
-and `o11y.rum.app.update_id` (which `setupRumExpo` fills in) and that
-script path, so upload each Hermes map as `main.jsbundle.map` next to a
-`main.jsbundle` (or the Android names) with `--url-prefix ~/`:
+Android, and keeps engine frames (`native`, `InternalBytecode.js`). A
+frame `address at` the bundle carries a bytecode offset, which Hermes
+prints 0-based; RUM sends it as the 1-based column the gateway reads, so
+offset 114 is sent as column 115. The gateway finds a stack's source map
+by the resource's `service.version` and `o11y.rum.app.update_id` (which
+`setupRumExpo` fills in) and that script path.
+
+For an over-the-air update, `expo export --platform ios --source-maps`
+writes the bytecode bundle `dist/_expo/static/js/ios/entry-<hash>.hbc`
+and its map `dist/_expo/static/js/ios/entry-<hash>.hbc.map`, which Expo
+has already composed from Metro's map and the Hermes compiler's, so it
+maps bytecode offsets to your sources. Copy the map to
+`main.jsbundle.map` and the bundle to `main.jsbundle` in a directory of
+their own, and upload that directory under the iOS update's ID. Android
+is the same with `android` in the path, `index.android.bundle` and the
+Android update's ID:
 
 ```sh
+mkdir -p maps/ios
+cp dist/_expo/static/js/ios/entry-*.hbc maps/ios/main.jsbundle
+cp dist/_expo/static/js/ios/entry-*.hbc.map maps/ios/main.jsbundle.map
 libo11y-sourcemaps upload --endpoint https://app.example.com --service my-app \
-  --release 1.1.0 --update-id "$UPDATE_ID" --url-prefix ~/ --delete maps/ios
+  --release 1.1.0 --update-id "$IOS_UPDATE_ID" --url-prefix ~/ maps/ios
 ```
+
+The lookup key is `service.version` and the update ID together. One
+update served to two native app versions (two `--release` values) needs
+its map uploaded once for each version. A store build's embedded bundle
+has no update ID: upload its composed map with `--release` and no
+`--update-id`.
 
 Development stacks point at Metro and are sent as they are.
 
@@ -206,15 +226,22 @@ The name is the closest explicit name, from the touched element up:
 ```
 
 Without one, it is the tapped element's `aria-label` or
-`accessibilityLabel`. RUM never records text a person typed or the text
-of an element. The tapped element is the closest one, from the touched
+`accessibilityLabel`. An app whose labels can carry a person's data (a
+contact's name on a row, say) sets `taps({ accessibilityNames: false })`,
+and then only `o11yName` and `RumName` name taps. RUM never records text
+a person typed or the text of an element. The tapped element is the closest one, from the touched
 element up, with an `onPress`, `onLongPress` or `onClick` handler, a
 button-like role, or a responder that is accessible, which is what
 `Pressable`, the Touchables and a pressable `Text` render. The selector
-is `#<testID>` (or `nativeID`) when the element has one that does not
-look generated, else the element's type after the names of up to four
-components above it, such as `ProjectRow > Pressable > RCTView`. A
-minified build leaves one-letter names, which the selector skips.
+is the element's type after the names of up to four components above it,
+such as `ProjectRow > Pressable > RCTView`, or `unknown`. A minified build
+leaves one-letter names, which the selector skips. With
+`taps({ testIds: true })`, a `testID` (or `nativeID`) on the element is the
+selector `#<testID>` when it looks like a fixed name in code: lowercase
+letters, `_` and `-`, starting with a letter, at most 64 characters. IDs
+with digits, capitals, spaces or an at sign, such as `client-${email}` or
+a record's ID, never are, because the selector reaches the gateway's
+storage. It is off by default.
 `o11yName` is not in React Native's prop types, so a component of the app
 declares it, or `RumName` names what it wraps.
 

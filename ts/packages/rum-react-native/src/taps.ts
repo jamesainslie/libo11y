@@ -66,6 +66,17 @@ export interface TapsOptions {
   readonly frustration?: boolean;
   /** Taps on one element within a second that make a rage signal. Default 3. */
   readonly rageTaps?: number;
+  /**
+   * Names taps from the tapped element's aria-label or accessibilityLabel when no o11yName or
+   * RumName names them. Default true. Set false when labels may carry a person's data.
+   */
+  readonly accessibilityNames?: boolean;
+  /**
+   * Uses a testID or nativeID as the selector "#<id>" when it looks like a static identifier
+   * (lowercase letters, "_" and "-", at most 64 characters). Default false: IDs built from data,
+   * such as a person's email or a record's ID, would leave the phone in the selector.
+   */
+  readonly testIds?: boolean;
 }
 
 /** The parts of a React Native touch event the collector reads. */
@@ -132,6 +143,10 @@ interface OpenAction {
 export function tapsWith(timers: SettleTimers, opts: TapsOptions = {}): RumCollector {
   const idleMillis = opts.idleMillis ?? 100;
   const capMillis = opts.capMillis ?? 10_000;
+  const targetOptions = {
+    ...(opts.accessibilityNames === undefined ? {} : { accessibilityNames: opts.accessibilityNames }),
+    ...(opts.testIds === undefined ? {} : { testIds: opts.testIds }),
+  };
   return {
     name: "actions",
     start(rt: RumRuntime) {
@@ -167,7 +182,7 @@ export function tapsWith(timers: SettleTimers, opts: TapsOptions = {}): RumColle
         current?.settle.end();
         const now = rt.now();
         const start = type === "long_press" ? Math.min(now, g.at + LONG_PRESS_MILLIS) : now;
-        const target = tapTarget(g.fiber);
+        const target = tapTarget(g.fiber, targetOptions);
         const span = rt.tracer.startSpan(
           actionSpanName(type),
           {

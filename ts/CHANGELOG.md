@@ -32,13 +32,19 @@ adhere to [Semantic Versioning](https://semver.org/).
   long presses as `action tap` and `action long_press` spans with
   `o11y.rum.element.selector`, named from the closest `o11yName` prop or
   `RumName`, else the tapped element's `aria-label` or
-  `accessibilityLabel`, never from element text. Rage taps (three on one
+  `accessibilityLabel` (off with `accessibilityNames: false`), never from
+  element text. The selector is a component path; `testIds: true` adds
+  `#<testID>` for IDs that read as fixed names. Rage taps (three on one
   element within a second) and error taps are frustration signals; dead
   taps are not detected. `RumTouchBoundary` is one root `View` that
   listens to bubbling touch events and never takes the responder; it reads
   the touched element's props through React's internal instance handle.
   A tap counts as session activity, waits for the requests its handler
   started before it settles, and is the cause of a screen it opened.
+- `@libo11y/rum-react-native`: a Hermes `address at` frame's 0-based
+  bytecode offset is sent as the 1-based column the gateway reads, which
+  the gateway journey proves with a real Hermes bytecode bundle and its
+  composed map.
 - `@libo11y/rum-expo-router`, a new package: `useExpoRouterRum` and
   `instrumentExpoRouter` name React Native screens by Expo Router route
   template (`/projects/[id]/rooms`), start a view on each new focused

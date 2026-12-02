@@ -188,9 +188,12 @@ button-like role, or an accessible responder; else the touched element),
 then uses the nearest `o11yName` or `RumName` from the touched element up,
 or falls back to the tapped element's `aria-label` or `accessibilityLabel`
 when it is interactive. It never reads element text. The same trimming and
-64-unit cap apply. `o11y.rum.element.selector` is `#<testID>` (or
-`nativeID`) when the element has one without a run of three digits, else
-the element's type after up to four component names above it. Taps are
+64-unit cap apply; `taps({ accessibilityNames: false })` leaves out the
+label fallback. `o11y.rum.element.selector` is the element's type after up
+to four component names above it, or `unknown`. Only with
+`taps({ testIds: true })` is it `#<testID>` (or `nativeID`), and only for an
+ID that reads as a fixed name in code (lowercase letters, `_` and `-`, at
+most 64 characters), never one that could carry data. Taps are
 `tap` actions, and touches held 500 ms or more `long_press`. A tap is seen
 after React Native's responder system ran its `onPress`, so the requests
 that handler started are not the tap's children; the action still waits

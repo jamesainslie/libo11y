@@ -3,8 +3,9 @@
  * object store and an OTLP sink, in front of the in-process OTLP sink from @libo11y/test. It sends
  * synthetic OTLP/JSON shaped like @libo11y/web output, uploads a Bun-built source map with
  * uploadSourceMaps, and checks what reaches the sink. A React Native app, with no Origin and a
- * client token, has its Hermes stack, as `@libo11y/rum-react-native` rewrites it, symbolicated by
- * the map uploaded for its version and over-the-air update. It runs only when O11YRUM_GATEWAY_BIN
+ * client token, sends the stack a real Hermes bytecode bundle threw, as `@libo11y/rum-react-native`
+ * rewrites it, and the gateway resolves it through the composed map uploaded for its version and
+ * over-the-air update. It runs only when O11YRUM_GATEWAY_BIN
  * names the gateway binary (`make rum-e2e`), so `make ts-check` needs no Go toolchain.
  */
 import assert from "node:assert/strict";
@@ -121,50 +122,52 @@ journey("an uploaded source map symbolicates an error", async () => {
   assert.equal(String(recordAttr(record, "o11y.rum.error.fingerprint")).length, 32);
 });
 
-journey("a React Native app's Hermes stack is symbolicated by its update's map", async () => {
-  const s = mustSink();
-  const fixtures = fileURLToPath(new URL("./fixtures/", import.meta.url));
-  // The export's bundle and map, named as the app's rewritten stack frames name the bundle.
-  const maps = join(mustDir(), "maps-ios");
-  mkdirSync(maps);
-  // A Hermes bundle carries no sourceMappingURL comment, so the map is found as its sibling.
-  writeFileSync(
-    join(maps, "main.jsbundle"),
-    readFileSync(join(fixtures, "app.min.js"), "utf8").replace(/\n\/\/# sourceMappingURL=.*\n?$/, "\n"),
-  );
-  copyFileSync(join(fixtures, "app.min.js.map"), join(maps, "main.jsbundle.map"));
-  const uploaded = await uploadSourceMaps({
-    endpoint: base,
-    token: "upload-secret",
-    service: MOBILE,
-    version: MOBILE_VERSION,
-    updateId: UPDATE_ID,
-    urlPrefix: "~/",
-    directory: maps,
-  });
-  assert.deepEqual(
-    uploaded.map((u) => u.url),
-    ["~/main.jsbundle"],
-  );
-  const js = readFileSync(join(fixtures, "app.min.js"), "utf8");
-  const col = js.indexOf("throw") + 1;
-  const onDevice = [
-    "Error: empty cart",
-    `    at u (address at /private/var/containers/Bundle/Application/1F2E/Shop.app/main.jsbundle:1:${col})`,
-    "    at apply (native)",
-  ].join("\n");
-  const seen = s.logs().length;
-  const res = await fetch(`${base}/_o11y/v1/logs?sent_at=${Date.now()}&client_token=${MOBILE_TOKEN}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(mobileErrorLogs(hermesStack(onDevice, "ios"))),
-  });
-  assert.equal(res.status, 200, await res.text());
-  await s.waitFor("logs", seen + 1, 5000);
-  const record = lastRecord(s);
-  assert.match(String(recordAttr(record, "exception.stacktrace")), /\(app\.ts:7:5\)/);
-  assert.equal(String(recordAttr(record, "o11y.rum.error.fingerprint")).length, 32);
-});
+journey(
+  "a React Native app's Hermes bytecode stack is symbolicated by its update's composed map",
+  async () => {
+    const s = mustSink();
+    // A real Hermes bytecode bundle, its composed Metro and hermesc map, and the stack the Hermes VM
+    // printed when it threw (hermes/generate.sh).
+    const hermes = fileURLToPath(new URL("./hermes/", import.meta.url));
+    const maps = join(mustDir(), "maps-ios");
+    mkdirSync(maps);
+    for (const f of ["main.jsbundle", "main.jsbundle.map"]) copyFileSync(join(hermes, f), join(maps, f));
+    const uploaded = await uploadSourceMaps({
+      endpoint: base,
+      token: "upload-secret",
+      service: MOBILE,
+      version: MOBILE_VERSION,
+      updateId: UPDATE_ID,
+      urlPrefix: "~/",
+      directory: maps,
+    });
+    assert.deepEqual(
+      uploaded.map((u) => u.url),
+      ["~/main.jsbundle"],
+    );
+    const printed = readFileSync(join(hermes, "stack.txt"), "utf8").trimEnd();
+    assert.match(
+      printed,
+      /^ {4}at u \(address at main\.hbc:1:114\)$/m,
+      "the VM's frame, a 0-based bytecode offset",
+    );
+    const sent = hermesStack(printed, "ios");
+    assert.match(sent, /^ {4}at u \(app:\/\/\/main\.jsbundle:1:115\)$/m);
+    const seen = s.logs().length;
+    const res = await fetch(`${base}/_o11y/v1/logs?sent_at=${Date.now()}&client_token=${MOBILE_TOKEN}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(mobileErrorLogs(sent)),
+    });
+    assert.equal(res.status, 200, await res.text());
+    await s.waitFor("logs", seen + 1, 5000);
+    const record = lastRecord(s);
+    // Offset 114 is `items.length` (app.ts:6:7). Read as a 1-based column, it would resolve to the
+    // mapping before it, the function's start (app.ts:5:8).
+    assert.match(String(recordAttr(record, "exception.stacktrace")), /at u \(app\.ts:6:7\)/);
+    assert.equal(String(recordAttr(record, "o11y.rum.error.fingerprint")).length, 32);
+  },
+);
 
 journey("an app without remote config answers 404", async () => {
   const res = await fetch(`${base}/_o11y/v1/config?service=${SERVICE}`);
@@ -303,8 +306,8 @@ function mobileErrorLogs(stack: string): unknown {
                   kv("o11y.rum.error.source", "uncaught"),
                   kv("o11y.rum.view.id", "v-1"),
                   kv("session.id", "s-2"),
-                  kv("exception.type", "Error"),
-                  kv("exception.message", "empty cart"),
+                  kv("exception.type", "TypeError"),
+                  kv("exception.message", "Cannot read property 'length' of null"),
                   kv("exception.stacktrace", stack),
                 ],
               },

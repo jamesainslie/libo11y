@@ -7,9 +7,11 @@ export { useExpoRouterRum } from "./hook.ts";
 export {
   type ExpoRouterOptions,
   instrumentExpoRouter,
+  type LaunchTracker,
   type NavigationContainerRefLike,
   type NavigationStateLike,
   type RouteLike,
   routeTemplate,
+  trackLaunch,
 } from "./instrument.ts";
 export { VERSION } from "./version.ts";

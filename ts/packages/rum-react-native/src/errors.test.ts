@@ -133,8 +133,8 @@ test("a non-fatal uncaught error is recorded with a rewritten stack and goes on 
     rec?.["exception.stacktrace"],
     [
       "TypeError: undefined is not a function",
-      "    at onPress (app:///main.jsbundle:1:123456)",
-      "    at _performTransitionSideEffects (app:///main.jsbundle:1:98765)",
+      "    at onPress (app:///main.jsbundle:1:123457)",
+      "    at _performTransitionSideEffects (app:///main.jsbundle:1:98766)",
       "    at apply (native)",
       "    at anonymous (InternalBytecode.js:1:1336)",
     ].join("\n"),
@@ -279,7 +279,7 @@ test("unhandled rejections on Hermes are recorded, and a release build reports n
       ["unhandled_rejection", "plain reason"],
     ],
   );
-  assert.match(String(recs[0]?.["exception.stacktrace"]), /app:\/\/\/main\.jsbundle:1:123456/);
+  assert.match(String(recs[0]?.["exception.stacktrace"]), /app:\/\/\/main\.jsbundle:1:123457/);
 });
 
 test("in development a rejection also reaches React Native's red box path, as React Native's own tracker does", async () => {
@@ -368,7 +368,7 @@ test("a request that fails without a response is a network error; an aborted one
   );
 });
 
-test("hermesStack names the app's bundle per platform and keeps engine frames", () => {
+test("hermesStack names the app's bundle per platform, makes bytecode offsets 1-based columns and keeps engine frames", () => {
   const android = [
     "Error: x",
     "    at a (address at /data/app/~~x==/com.app-1/base.apk/assets/index.android.bundle:1:10)",
@@ -383,18 +383,18 @@ test("hermesStack names the app's bundle per platform and keeps engine frames", 
     hermesStack(android, "android"),
     [
       "Error: x",
-      "    at a (app:///index.android.bundle:1:10)",
+      "    at a (app:///index.android.bundle:1:11)",
       "    at b (app:///index.android.bundle:1:20)",
       "    at app:///index.android.bundle:1:30",
       "    at c (native)",
       "    at d ([native code])",
       "    at e (InternalBytecode.js:1:5)",
-      "    at <global> (app:///index.android.bundle:1:40)",
+      "    at <global> (app:///index.android.bundle:1:41)",
     ].join("\n"),
   );
   assert.equal(
     hermesStack("Error: y\n    at f (address at main.jsbundle:1:2)", "ios"),
-    "Error: y\n    at f (app:///main.jsbundle:1:2)",
+    "Error: y\n    at f (app:///main.jsbundle:1:3)",
   );
   assert.equal(hermesStack("Error: only a message", "ios"), "Error: only a message");
 });
@@ -406,4 +406,80 @@ test("hermesStack takes linear time on a hostile line and leaves lines that are 
   assert.ok(performance.now() - started < 500);
   assert.equal(hermesStack("    at f (no position)", "ios"), "    at f (no position)");
   assert.equal(hermesStack("    at f (x.js:12)", "android"), "    at f (app:///index.android.bundle:12)");
+});
+
+test("hermesStack turns Hermes' 0-based bytecode offset into the 1-based column the gateway reads, offset 0 included", () => {
+  assert.equal(
+    hermesStack("Error: z\n    at f (address at main.hbc:1:0)\n    at g (main.hbc:3:7)", "ios"),
+    "Error: z\n    at f (app:///main.jsbundle:1:1)\n    at g (app:///main.jsbundle:3:7)",
+  );
+});
+
+test("a previous handler that throws on a fatal error has its throw raised again from a task, and the crash path runs once", async () => {
+  const crash = new Error("native crash");
+  const seen: unknown[] = [];
+  let installed: GlobalErrorHandler | undefined = (e) => {
+    seen.push(e);
+    // As a handler does that ends the app from JavaScript.
+    throw crash;
+  };
+  const raised: (() => void)[] = [];
+  const h = await harness({
+    consent: { initial: "granted" },
+    rum: {
+      collectors: [
+        errorsWith({
+          errorUtils: {
+            getGlobalHandler: () => installed,
+            setGlobalHandler: (x) => {
+              installed = x;
+            },
+          },
+          os: "ios",
+          dev: false,
+          warn: () => {},
+          setTimeout: (cb, ms) => (ms === 0 ? raised.push(cb) : setTimeout(cb, ms)),
+          clearTimeout: (x) => clearTimeout(x as ReturnType<typeof setTimeout>),
+        }),
+      ],
+    },
+  });
+  open = h;
+  const t = runtimeOf(h.telemetry)?.telemetry;
+  assert.ok(t);
+  let flushes = 0;
+  const forceFlush = t.forceFlush.bind(t);
+  t.forceFlush = () => {
+    flushes++;
+    return forceFlush();
+  };
+  try {
+    const rum = installed;
+    assert.ok(rum);
+    const first = boom("first");
+    rum(first, true);
+    for (let i = 0; i < 50 && raised.length === 0; i++) await settle();
+    assert.deepEqual(seen, [first], "the previous handler ran once");
+    assert.equal(raised.length, 1, "its throw is raised again from a task, not left to a rejected promise");
+    assert.throws(
+      () => raised[0]?.(),
+      (e) => e === crash,
+    );
+    // React Native reports the raised error as fatal: it goes straight to the previous handler,
+    // which throws from inside the global handler, and nothing is recorded, flushed or raised again.
+    assert.throws(
+      () => rum(crash, true),
+      (e) => e === crash,
+    );
+    assert.deepEqual(seen, [first, crash]);
+    assert.equal(flushes, 1);
+    assert.equal(raised.length, 1);
+    await h.idle();
+    assert.deepEqual(
+      h.events("o11y.rum.error").map((r) => r["exception.message"]),
+      ["first"],
+    );
+  } finally {
+    t.forceFlush = forceFlush;
+  }
 });

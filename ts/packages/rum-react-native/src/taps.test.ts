@@ -231,3 +231,13 @@ test("a touch whose end never reached the boundary does not swallow the next tap
     ["Next"],
   );
 });
+
+test("taps passes testIds and accessibilityNames to the target", async () => {
+  const h = await started(undefined, {}, { testIds: true, accessibilityNames: false });
+  tap(h, pressable("Message from Jane", { testID: "open-message" }));
+  h.advance(500);
+  await h.idle();
+  const action = h.spans().find((s) => s.name === "action tap");
+  assert.equal(action?.attributes["o11y.rum.element.selector"], "#open-message");
+  assert.equal(action?.attributes["o11y.rum.action.name"], undefined);
+});

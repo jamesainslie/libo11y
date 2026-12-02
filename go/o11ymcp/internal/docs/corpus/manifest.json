@@ -193,8 +193,8 @@
       "path": "agents/skills/libo11y/references/rum/react-native.md",
       "title": "React Native RUM (`@libo11y/rum-react-native`)",
       "category": "skill",
-      "sha256": "af8db2b8f4e592da5256add2e4d9be9c70d72e3cbec0fa8c5f2b16c315ad8635",
-      "bytes": 3417
+      "sha256": "7ab5e4149832646f395debdc8bfcab34087e35c56ea8ff51a9df68c975895946",
+      "bytes": 3560
     },
     {
       "path": "agents/skills/libo11y/references/rum/replay.md",
@@ -291,8 +291,8 @@
       "path": "docs/RUM.md",
       "title": "libo11y RUM",
       "category": "docs",
-      "sha256": "3e1fded44877a5554a570023afa1383ed1aabe916688396c76831f524b632c67",
-      "bytes": 53011
+      "sha256": "fd05de6e4ec227c3aad81582a78484f34f361a7b0d21cc4f9da64a9a9faa0b91",
+      "bytes": 53220
     },
     {
       "path": "docs/SPEC.md",
@@ -452,15 +452,15 @@
       "path": "ts/packages/rum-expo-router/README.md",
       "title": "@libo11y/rum-expo-router",
       "category": "readme",
-      "sha256": "012a1df4ca5ec2671128a72ff838b576c6d9c0566aa001ce2693d81fc16ac830",
-      "bytes": 4032
+      "sha256": "fe8e55b3b607d8d37af912c33341063c4300da093ccfb077ba5996f190eacf5a",
+      "bytes": 4607
     },
     {
       "path": "ts/packages/rum-react-native/README.md",
       "title": "@libo11y/rum-react-native",
       "category": "readme",
-      "sha256": "bdf819673bbe61fe17f949efd6228ee3e2e3e1290c700b2147525a6662e13522",
-      "bytes": 12251
+      "sha256": "02816667d190c5a7afd8c51cdf7569cb2ee1dc463f5b83cc384df046d9ec6f85",
+      "bytes": 13825
     },
     {
       "path": "ts/packages/rum-react/README.md",
