@@ -8,6 +8,34 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `POST /_o11y/v1/dsyms?service=` accepts a dSYM's Mach-O DWARF file, thin
+  or universal, authorised with the app's source map upload token. For
+  each slice with an `LC_UUID` and DWARF it stores the slice under
+  `dsyms/<namespace>/<uuid>/dwarf` and a symbol index under
+  `dsyms/<namespace>/<uuid>/symbols.v1`, and answers 201 with the UUIDs,
+  architectures and index keys.
+- The `dsyms.max_upload_bytes` setting caps a dSYM upload before and after
+  gzip. It defaults to 268435456 (256 MiB). A configuration without a
+  `dsyms` section loads unchanged.
+- Native iOS stacks are symbolicated. A record with
+  `o11y.rum.error.binary_images` has its frames resolved through the
+  uploaded dSYM of each binary, by UUID, with one line per inlined
+  function. Frames in binaries without a dSYM keep their text.
+- Native records get a fingerprint over the exception type and the binary
+  and function of the first five resolved frames. It does not change with
+  the load address.
+- `o11yrum.dsyms.uploads` counts dSYM uploads by app and outcome.
+  `o11yrum.symbolication.frames` counts native frames too.
+- The `internal/dsym` package builds, encodes and reads the symbol index
+  with `debug/macho` and `debug/dwarf`.
+
+### Changed
+
+- The symbolication cache holds source maps and symbol indexes together,
+  bounded by the same `symbolication` limits and per-batch read budget.
+
 ## [0.5.2] - 2026-11-29
 
 ### Fixed

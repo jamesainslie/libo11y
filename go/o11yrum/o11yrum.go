@@ -32,6 +32,8 @@ type Handler struct {
 	symbols *symbolicator
 	// replaySlots holds one token per replay segment being handled.
 	replaySlots chan struct{}
+	// dsymSlots holds one token per dSYM upload being read and indexed.
+	dsymSlots chan struct{}
 	// reader serves the replay read API on its own listener.
 	reader *replayReader
 	// sweepStop is nil without a retention sweeper; sweepDone waits for it.
@@ -121,16 +123,18 @@ func NewHandler(opts ...Option) (*Handler, error) {
 		}
 	}
 	h.replaySlots = make(chan struct{}, cfg.Replay.MaxConcurrent)
+	h.dsymSlots = make(chan struct{}, maxConcurrentDsymUploads)
 	if h.reader, err = newReplayReader(h, cfg.resolvePath(cfg.Replay.ReadTokenFile)); err != nil {
 		return nil, err
 	}
 	if h.store != nil {
 		h.symbols = newSymbolicator(h.store, cfg.Symbolication, symbolicatorDeps{
-			maxValueLen: cfg.Limits.MaxValueLength,
-			maxMapBytes: cfg.Sourcemaps.MaxUploadBytes,
-			tel:         h.tel,
-			log:         h.log,
-			now:         s.now,
+			maxValueLen:   cfg.Limits.MaxValueLength,
+			maxMapBytes:   cfg.Sourcemaps.MaxUploadBytes,
+			maxIndexBytes: cfg.Dsyms.MaxUploadBytes,
+			tel:           h.tel,
+			log:           h.log,
+			now:           s.now,
 		})
 	}
 	for _, ac := range cfg.Apps {
@@ -220,6 +224,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.serveUpload(w, r)
+	case pathPrefix + "dsyms":
+		if h.store == nil {
+			http.NotFound(w, r)
+			return
+		}
+		h.serveDsymUpload(w, r)
 	case pathPrefix + "replay":
 		if h.store == nil {
 			http.NotFound(w, r)

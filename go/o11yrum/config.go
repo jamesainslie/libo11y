@@ -44,11 +44,14 @@ type Config struct {
 	Aggregation AggregationConfig `yaml:"aggregation"`
 	Sinks       SinksConfig       `yaml:"sinks"`
 
-	// ObjectStore is where uploaded source maps are kept. Without one the
-	// gateway accepts no uploads and does not symbolicate.
+	// ObjectStore is where uploaded source maps and dSYMs are kept.
+	// Without one the gateway accepts no uploads and does not
+	// symbolicate.
 	ObjectStore ObjectStoreConfig `yaml:"object_store"`
 	// Sourcemaps configures the source map upload endpoint.
 	Sourcemaps SourcemapsConfig `yaml:"sourcemaps"`
+	// Dsyms configures the dSYM upload endpoint.
+	Dsyms DsymsConfig `yaml:"dsyms"`
 	// Symbolication configures how error stacks are symbolicated.
 	Symbolication SymbolicationConfig `yaml:"symbolication"`
 	// Replay configures the session replay endpoint.
@@ -187,6 +190,14 @@ type SourcemapsConfig struct {
 	MaxUploadBytes int64 `yaml:"max_upload_bytes"`
 }
 
+// DsymsConfig configures the dSYM upload endpoint.
+type DsymsConfig struct {
+	// MaxUploadBytes caps one uploaded dSYM DWARF file, before and after
+	// gzip. It also caps the symbol index symbolication reads back for
+	// one binary. Default 268435456 (256 MiB).
+	MaxUploadBytes int64 `yaml:"max_upload_bytes"`
+}
+
 // ObjectStoreConfig selects the object store. Set at most one field.
 type ObjectStoreConfig struct {
 	// Filesystem keeps objects as files under a directory.
@@ -318,6 +329,7 @@ func (c *Config) applyDefaults() {
 	setDefault(&c.Aggregation.MaxSeriesPerMetric, 2000)
 	setDefault(&c.Aggregation.MaxMetricsPerApp, 200)
 	setDefault(&c.Sourcemaps.MaxUploadBytes, 32<<20)
+	setDefault(&c.Dsyms.MaxUploadBytes, 256<<20)
 	c.Symbolication.applyDefaults()
 	c.Replay.applyDefaults()
 	for i := range c.Apps {
@@ -357,6 +369,7 @@ func (c *Config) validate() error {
 		{"aggregation.max_series_per_metric", int64(c.Aggregation.MaxSeriesPerMetric)},
 		{"aggregation.max_metrics_per_app", int64(c.Aggregation.MaxMetricsPerApp)},
 		{"sourcemaps.max_upload_bytes", c.Sourcemaps.MaxUploadBytes},
+		{"dsyms.max_upload_bytes", c.Dsyms.MaxUploadBytes},
 	} {
 		if f.v <= 0 {
 			return fmt.Errorf("%s must be positive", f.name)
