@@ -11,6 +11,12 @@ adhere to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+`0.5.0` was never published, so `0.6.0` is the first release after `0.4.0`
+to reach npm and GitHub, and it also carries every change listed under
+`[0.5.0]` below.
+
 ### Added
 
 - `@libo11y/rum-react-native`: `errors()`, JavaScript errors as
@@ -1157,8 +1163,9 @@ with the exact `npm install` URLs. Every package now implements spec
   protobuf. `decodeOtlpProtobuf` and `normalizeOtlp` decode and compare
   bodies directly.
 
-[Unreleased]: https://github.com/libo11y/libo11y/compare/ts/v0.5.0...HEAD
-[0.5.0]: https://github.com/libo11y/libo11y/compare/ts/v0.4.0...ts/v0.5.0
+[Unreleased]: https://github.com/libo11y/libo11y/compare/ts/v0.6.0...HEAD
+[0.6.0]: https://github.com/libo11y/libo11y/compare/ea0823e97a5f878b60622e257f143dbd259c4bc4...ts/v0.6.0
+[0.5.0]: https://github.com/libo11y/libo11y/compare/ts/v0.4.0...ea0823e97a5f878b60622e257f143dbd259c4bc4
 [0.4.0]: https://github.com/libo11y/libo11y/compare/ts/v0.3.0...ts/v0.4.0
 [0.3.0]: https://github.com/libo11y/libo11y/compare/ts/v0.2.1...ts/v0.3.0
 [0.2.1]: https://github.com/libo11y/libo11y/compare/ts/v0.2.0...ts/v0.2.1

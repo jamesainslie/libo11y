@@ -70,20 +70,24 @@ Release milestones for the packages in the table above:
   first shipped in `ts/v0.4.0`, paired with gateway replay storage in
   `go/o11yrum/v0.2.0` (see [Session replay](#session-replay)).
 - `@libo11y/react-native` first shipped in `ts/v0.4.0` as a preview.
-- `@libo11y/rum-react-native` first shipped in `ts/v0.5.0` as a preview, as a
-  tarball on the GitHub Release until its first manual npm publish. It
-  returns the same `Rum` handle interface as `@libo11y/rum`, allowing the
-  React and Connect adapters to work without modification. JavaScript errors
-  (the global handler, Hermes rejections, failed requests), taps with rage
-  and error signals, and the Expo Router adapter `@libo11y/rum-expo-router`
-  arrive in the next TypeScript release. Native crashes, hangs and the native
-  app start come with its native module.
+- `@libo11y/rum-react-native` first shipped in `ts/v0.6.0` as a preview
+  (`ts/v0.5.0` was never published). It returns the same `Rum` handle
+  interface as `@libo11y/rum`, allowing the React and Connect adapters to
+  work without modification. It records JavaScript errors (the global
+  handler, Hermes rejections, failed requests) and taps with rage and error
+  signals. Native crashes, hangs and the native app start come with its
+  native module.
+- `@libo11y/rum-expo-router`, the Expo Router adapter for
+  `@libo11y/rum-react-native`, first shipped in `ts/v0.6.0` as a preview. It
+  is new to npm, so it installs from its tarball on the GitHub Release until
+  its first manual npm publish.
 
-All shipped browser, extension, replay, source-map, and React Native packages
-(`@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
-`@libo11y/rum-connect`, `@libo11y/sourcemaps`, `@libo11y/rum-replay`, and
-`@libo11y/react-native`) are published on npm at `0.4.0` and also attached as
-tarballs to the `ts/v0.4.0` GitHub Release.
+All other shipped browser, extension, replay, source-map, and React Native
+packages (`@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
+`@libo11y/rum-connect`, `@libo11y/sourcemaps`, `@libo11y/rum-replay`,
+`@libo11y/react-native` and `@libo11y/rum-react-native`) are published on
+npm at `0.6.0` and also attached as tarballs to the `ts/v0.6.0` GitHub
+Release.
 
 ## Data model
 

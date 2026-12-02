@@ -105,7 +105,13 @@ in the app directory: groups such as `(tabs)` are left out, a trailing
 
 ## Status
 
-A preview. The package first ships in the next TypeScript release, with
-`@libo11y/rum-react-native` at the same version. A package new to npm is
-attached as a tarball to the GitHub Release until its first manual npm
-publish, so install it from the release until then.
+A preview. The package first ships in `ts/v0.6.0`, with
+`@libo11y/rum-react-native` at the same version. It is new to npm, so the
+release attaches it as a tarball to the
+[`ts/v0.6.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.6.0)
+until its first manual npm publish. Install it from the release until
+then:
+
+```sh
+npm install @libo11y/rum-react-native https://github.com/libo11y/libo11y/releases/download/ts/v0.6.0/libo11y-rum-expo-router-0.6.0.tgz
+```
