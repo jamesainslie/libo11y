@@ -104,7 +104,7 @@ export interface TapsOptions {
 }
 
 // @public
-export const VERSION = "0.5.0";
+export const VERSION = "0.6.0";
 
 // (No @packageDocumentation comment for this package)
 

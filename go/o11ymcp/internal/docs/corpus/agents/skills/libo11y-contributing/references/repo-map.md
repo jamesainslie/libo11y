@@ -10,7 +10,7 @@
 | `conformance/` | Cross-language conformance vectors (`vectors/`, `appregistry/`, `rum-summary/`, `rum-replay/`) |
 | `docs/` | Shared specification and architecture docs (`DESIGN.md`, `SPEC.md`, `CONVENTIONS.md`, `RUM.md`, `PARITY.md`, `taxonomy/`) |
 | `go/` | Core Go module (`github.com/libo11y/libo11y/go`), `internal/specgen`, lockstep submodules (`o11ygin`, `o11yconnect`, `o11ysql`), independent gateway module (`o11yrum`), and independent MCP server module (`o11ymcp`) |
-| `ts/` | Bun workspace of `@libo11y/*` packages (`spec`, `core`, `server`, `test`, `web`, `webext`, `rum`, `rum-react`, `rum-tanstack-router`, `rum-connect`, `rum-replay`, `sourcemaps`, `react-native`, `rum-react-native`), `examples/`, and `fixtures/expo-app/` |
+| `ts/` | Bun workspace of `@libo11y/*` packages (`spec`, `core`, `server`, `test`, `web`, `webext`, `rum`, `rum-react`, `rum-tanstack-router`, `rum-connect`, `rum-replay`, `sourcemaps`, `react-native`, `rum-react-native`, `rum-expo-router`), `examples/`, and `fixtures/expo-app/` |
 | `rust/` | Cargo workspace of 11 lockstep crates (`libo11y`, `libo11y-spec`, `libo11y-redact`, `libo11y-macros`, `libo11y-test`, `libo11y-http`, `libo11y-reqwest`, `libo11y-tonic`, `libo11y-connect`, `libo11y-sqlx`, `libo11y-cli`) |
 | `python/` | Single PyPI distribution (`libo11y`) managed with `uv`, with optional extras (`httpx`, `requests`, `grpc`, `connect`, `psycopg`, `test`) |
 | `zig/` (+ root `build.zig`, `build.zig.zon`) | Pure Zig 0.17.1 telemetry engine and modules (`o11y`, `o11ytest`, `o11yhttp`, lazy `o11yhttpz`, `o11ypg`, `o11ysqlite`) |

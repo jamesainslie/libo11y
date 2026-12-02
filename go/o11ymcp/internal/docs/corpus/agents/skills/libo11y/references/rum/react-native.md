@@ -1,6 +1,6 @@
 # React Native RUM (`@libo11y/rum-react-native`)
 
-Mobile RUM for React Native 0.88+ on Hermes over `@libo11y/react-native` (a preview, first shipped in `ts/v0.5.0`; errors, taps and `@libo11y/rum-expo-router` arrive in the next release). Returns the same `Rum` handle as `@libo11y/rum`, so `@libo11y/rum-react` and `@libo11y/rum-connect` work unchanged.
+Mobile RUM for React Native 0.88+ on Hermes over `@libo11y/react-native` (a preview, first shipped in `ts/v0.6.0` with errors, taps and the `@libo11y/rum-expo-router` adapter). Returns the same `Rum` handle as `@libo11y/rum`, so `@libo11y/rum-react` and `@libo11y/rum-connect` work unchanged.
 
 ## Expo setup
 
