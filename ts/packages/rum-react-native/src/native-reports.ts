@@ -10,9 +10,12 @@
  * view's next summary would have, service.version and the update ID, with the time. The module adds
  * the process ID and start and keeps the last 64 entries. A report maps to the last entry its own
  * process wrote (by process ID, which iOS 17 and later report), else to the latest entry of an
- * earlier process before the report's payload ended. A report that maps to nothing goes to the
- * current session and screen; the module only keeps reports while RUM recorded, so its process had
- * consent.
+ * earlier process that started before the report's payload ended and wrote before it. A report
+ * whose process ID wrote no context is dropped: that process never recorded under consent. A report
+ * without a process ID that maps to nothing goes to the current session and screen; the module only
+ * keeps reports delivered while RUM records, from the time recording was switched on. The native
+ * crash a fatal JavaScript error causes (RCTFatal) is dropped when that process marked its context
+ * fatal, because errors() recorded the JavaScript error already.
  *
  * The record carries the entry's session.id, o11y.rum.view.id and o11y.rum.app.update_id, and the
  * time the payload ended (not before the entry). It retains the session when that is the current one,
@@ -148,7 +151,21 @@ export function attributeReport(
     const proc = start === undefined ? own : own.filter((e) => e.processStart === start);
     return latest(proc.filter((e) => e.at <= d.end + SLACK_MILLIS)) ?? latest(proc);
   }
-  return latest(earlier.filter((e) => e.at <= d.end + SLACK_MILLIS));
+  return latest(
+    earlier.filter(
+      (e) => e.at <= d.end + SLACK_MILLIS && (e.processStart === undefined || e.processStart <= d.end),
+    ),
+  );
+}
+
+/**
+ * Whether a crash is the abort React Native raises for a fatal JavaScript error (RCTFatal), which
+ * errors() already recorded as uncaught: an RCTFatalException, or a SIGABRT with no exception name
+ * where iOS does not report one.
+ */
+function jsFatalAbort(d: NativeDiagnostic): boolean {
+  if (d.objcName !== undefined) return d.objcName.startsWith("RCTFatalException");
+  return d.signal === 6;
 }
 
 /** What the reports collector needs besides the runtime. */
@@ -170,13 +187,25 @@ function resourceString(rt: RumRuntime, key: string): string | undefined {
 }
 
 /** Starts writing the context and turning reports into records. Returns the stop function. */
-export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): () => void {
+/** What startNativeReports returns. */
+export interface NativeReports {
+  /** Stops writing and reading; a revoke also switches the module off. */
+  stop(): void;
+  /**
+   * A fatal JavaScript error is ending the process: writes the context, after the summaries the
+   * crash path flushed, marked fatal, so the native crash it causes is not reported again.
+   */
+  fatal(): void;
+}
+
+/** Starts writing the context and turning reports into records. */
+export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): NativeReports {
   const { native } = deps;
   const currentStart = native.processStart();
   native.setRecording(true);
 
   let last = "";
-  const write = (): void => {
+  const write = (fatal = false): void => {
     const s = rt.session.current();
     const v = rt.views.current();
     if (s === undefined || v === undefined) return;
@@ -192,16 +221,20 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): () 
       ...(updateId === undefined ? {} : { updateId }),
     };
     const key = JSON.stringify(fields);
-    if (key === last) return;
+    if (key === last && !fatal) return;
     last = key;
-    native.recordContext({ at: rt.timeOrigin + rt.now(), ...fields });
+    native.recordContext({ at: rt.timeOrigin + rt.now(), ...fields, ...(fatal ? { fatal: true } : {}) });
   };
 
   /** The next seq of each earlier view this launch sent a late summary for. */
   const lateSeq = new Map<string, number>();
   const record = (d: NativeDiagnostic): void => {
+    const history = native.contextHistory();
+    const entry = attributeReport(d, history, currentStart);
+    // A process ID with no context is a process that never recorded under consent.
+    if (entry === undefined && d.pid !== undefined) return;
+    if (entry?.fatal === true && d.kind === "crash" && jsFatalAbort(d)) return;
     const described = describeDiagnostic(d);
-    const entry = attributeReport(d, native.contextHistory(), currentStart);
     const now = rt.timeOrigin + rt.now();
     const time = Math.min(now, entry === undefined ? d.end : Math.max(d.end, entry.at));
     const current = rt.session.current();
@@ -239,7 +272,11 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): () 
       rt.summary.count(key);
       return;
     }
-    const seq = lateSeq.get(entry.viewId) ?? entry.seq;
+    // The view's latest seq its process wrote: a later entry of the process may have moved it.
+    const written = history
+      .filter((e) => e.viewId === entry.viewId && e.processStart === entry.processStart)
+      .reduce((m, e) => Math.max(m, e.seq), entry.seq);
+    const seq = lateSeq.get(entry.viewId) ?? written;
     lateSeq.set(entry.viewId, seq + 1);
     rt.summary.late(
       {
@@ -284,15 +321,21 @@ export function startNativeReports(rt: RumRuntime, deps: NativeReportsDeps): () 
     hideTimer = deps.setTimeout(write, 0);
   });
 
-  return () => {
-    stopped = true;
-    for (const t of timers) deps.clearTimeout(t);
-    deps.clearTimeout(hideTimer);
-    offViews();
-    offSession();
-    offHide();
-    // A revoke closes the gate before the collectors stop: the module stops keeping reports and
-    // deletes what it holds. A shutdown or remote configuration leaves it recording.
-    if (!rt.gate.recording()) native.setRecording(false);
+  return {
+    stop() {
+      stopped = true;
+      for (const t of timers) deps.clearTimeout(t);
+      deps.clearTimeout(hideTimer);
+      offViews();
+      offSession();
+      offHide();
+      // A revoke closes the gate before the collectors stop: the module stops keeping reports and
+      // deletes what it holds. A shutdown or remote configuration leaves it recording; errors()'s
+      // clear switches it off on a revoke or a denied start when the collector is not running.
+      if (!rt.gate.recording()) native.setRecording(false);
+    },
+    fatal() {
+      if (!stopped) write(true);
+    },
   };
 }

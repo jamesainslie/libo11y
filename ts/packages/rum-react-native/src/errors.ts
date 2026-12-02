@@ -104,6 +104,10 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
   const flushMillis = o.fatalFlushMillis ?? FATAL_FLUSH_MILLIS;
   return {
     name: "errors",
+    // RUM erases its storage on a denied start and on every revoke, also when this collector is not
+    // running (remote configuration switched it off): the native module then stops keeping reports
+    // and deletes what it holds.
+    ...(env.native === undefined ? {} : { clear: () => env.native?.setRecording(false) }),
     start(rt: RumRuntime) {
       let stopped = false;
       let recording = false;
@@ -176,6 +180,7 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
         } catch (err) {
           diag.warn("o11y: rum: emitting the summary before a crash failed", err);
         }
+        nativeReports?.fatal();
         rt.telemetry.forceFlush().then(go, go);
       };
       if (utils !== undefined && previous !== undefined) utils.setGlobalHandler(handler);
@@ -210,7 +215,7 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
         }
       });
 
-      const stopNative =
+      const nativeReports =
         env.native === undefined
           ? undefined
           : startNativeReports(rt, {
@@ -222,7 +227,7 @@ export function errorsWith(env: ErrorsEnv, o: ErrorsWithOptions = {}): RumCollec
 
       return () => {
         stopped = true;
-        stopNative?.();
+        nativeReports?.stop();
         if (utils !== undefined && previous !== undefined && utils.getGlobalHandler() === handler) {
           utils.setGlobalHandler(previous);
         }

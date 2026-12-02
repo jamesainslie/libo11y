@@ -231,6 +231,12 @@ test("without a process ID a report maps to the latest earlier context before it
   assert.equal(at(5_000_000), "c");
   assert.equal(at(100_000_000), "c", "never the current process");
   assert.equal(at(40_000), undefined, "older than every entry");
+  const relaunched = [...history, entry({ at: 640_000, pid: 42, processStart: 630_000, viewId: "relaunch" })];
+  assert.equal(
+    attributeReport(crash({ end: 600_000 }), relaunched, 9_000_000)?.viewId,
+    "b",
+    "a process that started after the report ended is not its process",
+  );
   assert.equal(attributeReport(crash({ end: 600_000 }), [], 9_000), undefined);
 });
 
@@ -384,7 +390,10 @@ test("the context file follows the session, the screen and its summaries", async
 });
 
 test("nothing native happens while consent is pending, and a revoke stops and clears the module", async () => {
-  const raw = fakeNativeModule({ processStart: TIME_ORIGIN, diagnostics: [crash({ pid: 40 })] });
+  const raw = fakeNativeModule({
+    processStart: TIME_ORIGIN,
+    diagnostics: [crash({ id: "no-pid" }), crash({ id: "silent-pid", pid: 40 })],
+  });
   const h = await start(raw, "pending");
   await h.idle();
   assert.deepEqual(raw.calls, []);
@@ -392,12 +401,67 @@ test("nothing native happens while consent is pending, and a revoke stops and cl
   await new Promise((r) => setTimeout(r, 30));
   await h.idle();
   assert.equal(raw.recording, true);
-  // Unattributed: the report is from a process that wrote no context, so it goes to the current view.
+  // Without a process ID the report goes to the current view. A process ID that wrote no context
+  // is a process that never recorded, so its report is dropped.
   assert.equal(h.events("o11y.rum.error").length, 1);
+  assert.deepEqual(raw.diagnostics, [], "both reports were acknowledged");
   await h.telemetry.consent.revoke();
   await h.idle();
   assert.equal(raw.recording, false);
   assert.deepEqual(raw.history, []);
+});
+
+test("a denied start, or a revoke after the collectors stopped, switches the module off", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  raw.recording = true;
+  const h = await start(raw, "denied" as "pending");
+  await h.idle();
+  assert.equal(raw.recording, false);
+});
+
+test("the native crash of a JS fatal error is not reported again", async () => {
+  const raw = fakeNativeModule({ processStart: TIME_ORIGIN });
+  const h = await start(raw);
+  await h.idle();
+  const session = h.telemetry.rum.sessionId() ?? "";
+  raw.history.push(
+    entry({
+      at: TIME_ORIGIN - 60_000,
+      pid: 40,
+      processStart: TIME_ORIGIN - 90_000,
+      sessionId: session,
+      viewId: "v-old",
+    }),
+    {
+      ...entry({
+        at: TIME_ORIGIN - 59_000,
+        pid: 40,
+        processStart: TIME_ORIGIN - 90_000,
+        sessionId: session,
+        viewId: "v-old",
+        seq: 1,
+      }),
+      fatal: true,
+    },
+  );
+  raw.diagnostics.push(
+    crash({
+      id: "rct",
+      pid: 40,
+      end: TIME_ORIGIN - 30_000,
+      objcName: "RCTFatalException: Unhandled JS Exception: x",
+      signal: 6,
+      exceptionType: 10,
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  await h.idle();
+  assert.deepEqual(h.events("o11y.rum.error"), []);
+  assert.deepEqual(
+    h.events("o11y.rum.view.summary").filter((s) => s["o11y.rum.view.id"] === "v-old"),
+    [],
+  );
+  assert.deepEqual(raw.diagnostics, [], "the report was acknowledged");
 });
 
 test("the same view's two late reports get consecutive seqs", async () => {

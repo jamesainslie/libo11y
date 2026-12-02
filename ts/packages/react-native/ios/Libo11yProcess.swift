@@ -1,11 +1,14 @@
 import Darwin
+import Foundation
 
 /// The current process as the kernel reports it.
 enum Libo11yProcess {
   /// When the kernel started this process, in milliseconds since the Unix epoch, from sysctl's
   /// kinfo_proc (p_starttime). It is earlier than anything the app's code can observe, so app_load
-  /// starts there. Nil when sysctl fails.
+  /// starts there. Nil when sysctl fails, and for a process iOS prewarmed, which started before the
+  /// person opened the app.
   static let startEpochMillis: Double? = {
+    if ProcessInfo.processInfo.environment["ActivePrewarm"] == "1" { return nil }
     var info = kinfo_proc()
     var size = MemoryLayout<kinfo_proc>.stride
     var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]

@@ -50,7 +50,7 @@ adhere to [Semantic Versioning](https://semver.org/).
   and `expo-module.config.json`.
 - The Android bundle budget for `@libo11y` code moves from 262144 to
   278528 bytes, and the `@libo11y/rum-react-native errors()` size budget
-  from 1536 to 3584 bytes, for the native crash and hang code.
+  from 1536 to 3840 bytes, for the native crash and hang code.
 
 ## [0.6.0] - 2026-12-02
 

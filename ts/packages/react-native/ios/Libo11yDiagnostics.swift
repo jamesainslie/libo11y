@@ -5,9 +5,12 @@ import MetricKit
 /// Keeps MetricKit's crash and hang reports, and the history of what JavaScript said was current,
 /// under Application Support/libo11y:
 ///
-/// - `recording`: present while RUM records under consent. Without it, reports are dropped as they
-///   arrive, so a report is kept only when the process it describes had consent. Switching it off
-///   also deletes the reports and the history.
+/// - `recording`: present while RUM records under consent, holding when recording was switched on
+///   (epoch milliseconds). Without it, reports are dropped as they arrive, and so is a report whose
+///   payload ended before that time, so a report is kept only when its process could have had
+///   consent. Switching it off also deletes the reports, the history and the tombstones.
+/// - `acknowledged.json`: the IDs of the reports JavaScript acknowledged in the last 8 days, so a
+///   report MetricKit delivers again (pastDiagnosticPayloads) is not kept twice.
 /// - `diagnostics/<id>.json`: one file per report, id the SHA-256 of MetricKit's JSON for it, so a
 ///   report delivered twice is kept once. At most 32, none older than 7 days.
 /// - `context.json`: the last 64 context entries JavaScript wrote, each with this process's ID and
@@ -21,6 +24,8 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   private static let maxReports = 32
   private static let maxHistory = 64
   private static let maxAge: TimeInterval = 7 * 24 * 60 * 60
+  private static let maxTombstones = 256
+  private static let tombstoneAge: Double = 8 * 24 * 60 * 60 * 1000
 
   private let queue = DispatchQueue(label: "ing.o11y.libo11y.diagnostics")
   private var started = false
@@ -31,6 +36,7 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   private var reportsDir: URL? { root?.appendingPathComponent("diagnostics", isDirectory: true) }
   private var historyFile: URL? { root?.appendingPathComponent("context.json", isDirectory: false) }
   private var recordingFile: URL? { root?.appendingPathComponent("recording", isDirectory: false) }
+  private var tombstoneFile: URL? { root?.appendingPathComponent("acknowledged.json", isDirectory: false) }
 
   /// Subscribes to MetricKit once per process and keeps the reports it delivered before this.
   func start() {
@@ -58,13 +64,20 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
       guard let root = root, let flag = recordingFile else { return }
       if on {
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        // Telemetry that waits on this device is not for a restored backup of it.
+        var dir = root
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
         if !fm.fileExists(atPath: flag.path) {
-          fm.createFile(atPath: flag.path, contents: Data())
+          let since = String(Date().timeIntervalSince1970 * 1000)
+          fm.createFile(atPath: flag.path, contents: since.data(using: .utf8))
         }
       } else {
         try? fm.removeItem(at: flag)
         if let dir = reportsDir { try? fm.removeItem(at: dir) }
         if let file = historyFile { try? fm.removeItem(at: file) }
+        if let file = tombstoneFile { try? fm.removeItem(at: file) }
       }
     }
   }
@@ -112,8 +125,20 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   func acknowledge(_ ids: [String]) {
     queue.async { [self] in
       guard let dir = reportsDir else { return }
-      for id in ids where Self.isReportID(id) {
+      let valid = ids.filter(Self.isReportID)
+      for id in valid {
         try? fm.removeItem(at: dir.appendingPathComponent("\(id).json", isDirectory: false))
+      }
+      guard isRecording(), let file = tombstoneFile, !valid.isEmpty else { return }
+      let now = Date().timeIntervalSince1970 * 1000
+      var tombstones = readTombstones().filter { now - $0.value < Self.tombstoneAge }
+      for id in valid { tombstones[id] = now }
+      if tombstones.count > Self.maxTombstones {
+        let keep = tombstones.sorted { $0.value > $1.value }.prefix(Self.maxTombstones)
+        tombstones = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+      }
+      if let out = try? JSONSerialization.data(withJSONObject: tombstones) {
+        try? out.write(to: file, options: .atomic)
       }
     }
   }
@@ -127,6 +152,20 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   private func isRecording() -> Bool {
     guard let flag = recordingFile else { return false }
     return fm.fileExists(atPath: flag.path)
+  }
+
+  /// When recording was switched on, epoch milliseconds; nil when it is off.
+  private func recordingSince() -> Double? {
+    guard let flag = recordingFile, let data = fm.contents(atPath: flag.path) else { return nil }
+    return Double(String(data: data, encoding: .utf8) ?? "") ?? 0
+  }
+
+  /// The acknowledged report IDs, with when each was acknowledged.
+  private func readTombstones() -> [String: Double] {
+    guard let file = tombstoneFile, let data = try? Data(contentsOf: file),
+      let map = (try? JSONSerialization.jsonObject(with: data)) as? [String: Double]
+    else { return [:] }
+    return map
   }
 
   private func readHistory() -> [[String: Any]] {
@@ -147,26 +186,33 @@ final class Libo11yDiagnostics: NSObject, MXMetricManagerSubscriber {
   private func store(_ payloads: [MXDiagnosticPayload]) {
     guard !payloads.isEmpty else { return }
     queue.async { [self] in
-      guard isRecording(), let dir = reportsDir else { return }
+      guard let since = recordingSince(), let dir = reportsDir else { return }
       try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      let acknowledged = readTombstones()
       for payload in payloads {
         let begin = payload.timeStampBegin.timeIntervalSince1970 * 1000
         let end = payload.timeStampEnd.timeIntervalSince1970 * 1000
+        // A payload that ended before recording was switched on is about a process without consent.
+        if end < since { continue }
         for crash in payload.crashDiagnostics ?? [] {
-          write(report(crash: crash, begin: begin, end: end), json: crash.jsonRepresentation(), in: dir)
+          write(
+            report(crash: crash, begin: begin, end: end), json: crash.jsonRepresentation(), in: dir,
+            skipping: acknowledged)
         }
         for hang in payload.hangDiagnostics ?? [] {
-          write(report(hang: hang, begin: begin, end: end), json: hang.jsonRepresentation(), in: dir)
+          write(
+            report(hang: hang, begin: begin, end: end), json: hang.jsonRepresentation(), in: dir,
+            skipping: acknowledged)
         }
       }
       prune()
     }
   }
 
-  private func write(_ report: [String: Any], json: Data, in dir: URL) {
+  private func write(_ report: [String: Any], json: Data, in dir: URL, skipping acknowledged: [String: Double]) {
     let id = SHA256.hash(data: json).prefix(16).map { String(format: "%02x", $0) }.joined()
     let url = dir.appendingPathComponent("\(id).json", isDirectory: false)
-    guard !fm.fileExists(atPath: url.path),
+    guard acknowledged[id] == nil, !fm.fileExists(atPath: url.path),
       let data = try? JSONSerialization.data(withJSONObject: report)
     else { return }
     try? data.write(to: url, options: .atomic)

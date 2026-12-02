@@ -35,6 +35,8 @@ export interface NativeContextEntry {
   readonly pid?: number;
   /** The writing process's start, epoch milliseconds, which the module adds. */
   readonly processStart?: number;
+  /** Written as a fatal JavaScript error ends the process, so its native crash is not reported again. */
+  readonly fatal?: boolean;
 }
 
 /** A crash or hang report MetricKit delivered, as the module keeps it. */
@@ -159,6 +161,7 @@ function contextEntry(v: unknown): NativeContextEntry | undefined {
     seq,
     ...optional(v, ["version", "updateId"], isString),
     ...optional(v, ["pid", "processStart"], isFiniteNumber),
+    ...(v.fatal === true ? { fatal: true } : {}),
   } as NativeContextEntry;
 }
 

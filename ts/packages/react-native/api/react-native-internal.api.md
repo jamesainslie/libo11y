@@ -150,6 +150,7 @@ export const NATIVE_MODULE_NAME = "Libo11yNative";
 // @public
 export interface NativeContextEntry {
     readonly at: number;
+    readonly fatal?: boolean;
     readonly pid?: number;
     readonly processStart?: number;
     readonly seq: number;

@@ -56,16 +56,19 @@ const usable = (s: unknown, now: number): s is number =>
  * The app start, in performance.now() time: the process start the native module read from the
  * kernel, else React Native's measure of it, else when this package loaded.
  */
-function startOf(env: RumReactNativeEnv, now: number, timeOrigin: number): number {
+function startOf(env: RumReactNativeEnv, now: number, timeOrigin: number, capMillis: number): number {
   const native = env.processStart === undefined ? undefined : env.processStart - timeOrigin;
-  if (usable(native, now)) return native;
+  // A process iOS prewarmed started long before the person opened the app: such a start is not
+  // the app's, so it is ignored when it is more than the cap before the JavaScript loaded.
+  if (usable(native, now) && env.loadedAt - native <= capMillis) return native;
   const s = env.startupTiming?.startTime;
   return usable(s, now) ? s : env.loadedAt;
 }
 
 export function createAppStart(o: AppStartOptions): AppStart {
-  const start = startOf(o.env, o.now(), o.timeOrigin ?? 0);
-  const capAt = start + (o.capMillis ?? APP_LOAD_CAP_MILLIS);
+  const cap = o.capMillis ?? APP_LOAD_CAP_MILLIS;
+  const start = startOf(o.env, o.now(), o.timeOrigin ?? 0, cap);
+  const capAt = start + cap;
   let recorded = false;
   /** The first screen was left before it rendered. */
   let left = false;

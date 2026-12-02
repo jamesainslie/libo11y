@@ -10,7 +10,7 @@ Pod::Spec.new do |s|
   s.license        = package['license']
   s.author         = 'libo11y'
   s.homepage       = 'https://github.com/libo11y/libo11y/tree/main/ts/packages/react-native'
-  s.platforms      = { :ios => '15.1' }
+  s.platforms      = { :ios => '16.4' }
   s.swift_version  = '5.9'
   s.source         = { git: 'https://github.com/libo11y/libo11y.git' }
   s.static_framework = true

@@ -60,7 +60,7 @@ test("the native module's process start wins over rnStartupTiming", async () => 
   assert.equal(h.relativeStartMillis(h.spans().find((s) => s.name === "app_load")), 2);
 });
 
-test("a process start that is not before now, or before the time origin, is not used", async () => {
+test("a process start that is not before now, before the time origin, or far before the JavaScript loaded (prewarm), is not used", async () => {
   for (const offset of [1e9, -5]) {
     const timeOrigin = 1_764_662_000_000;
     const h = await started(
@@ -73,6 +73,23 @@ test("a process start that is not before now, or before the time origin, is not 
     await h.telemetry.shutdown();
     open = undefined;
   }
+});
+
+test("a prewarmed process's start, long before the JavaScript loaded, falls back to rnStartupTiming", async () => {
+  const timeOrigin = 1_764_662_000_000;
+  const h = await started(
+    { consent: { initial: "granted" } },
+    {
+      timeOrigin,
+      clockStart: 600_000,
+      processStart: timeOrigin + 2,
+      startupTiming: { startTime: 599_000 },
+      loadedAt: 599_500,
+    },
+  );
+  h.telemetry.rum.viewRendered();
+  await h.idle();
+  assert.equal(h.relativeStartMillis(h.spans().find((s) => s.name === "app_load")), 599_000);
 });
 
 test("without rnStartupTiming the start is when the package loaded", async () => {

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { libo11yNativeFrom } from "@libo11y/react-native/internal";
 import { runtimeOf } from "@libo11y/rum/core";
+import { fakeNativeModule } from "../../react-native/src/test-support/fake-native.ts";
 import type {
   ErrorsEnv,
   ErrorUtilsLike,
@@ -183,6 +185,18 @@ test("a fatal error in a release build waits for the flush, then reaches the pre
   const [summary] = h.events("o11y.rum.view.summary");
   assert.equal(summary?.["o11y.rum.view.name"], "/");
   assert.equal(summary?.["o11y.rum.summary.errors.uncaught"], 1);
+});
+
+test("a fatal error marks the native context fatal after the summary, so its native crash is not reported twice", async () => {
+  const raw = fakeNativeModule();
+  const native = libo11yNativeFrom(raw);
+  assert.ok(native);
+  const { eu, handler } = await setup({ native });
+  handler()(boom(), true);
+  for (let i = 0; i < 50 && eu.calls.length === 0; i++) await settle();
+  const last = raw.history.at(-1) as { fatal?: boolean; seq?: number } | undefined;
+  assert.equal(last?.fatal, true);
+  assert.equal(last?.seq, 1, "written after the crash path sent the screen's first summary");
 });
 
 test("a fatal error whose flush hangs still reaches the previous handler after the deadline", async () => {
