@@ -5,7 +5,9 @@
  * uploadSourceMaps, and checks what reaches the sink. A React Native app, with no Origin and a
  * client token, sends the stack a real Hermes bytecode bundle threw, as `@libo11y/rum-react-native`
  * rewrites it, and the gateway resolves it through the composed map uploaded for its version and
- * over-the-air update. It runs only when O11YRUM_GATEWAY_BIN
+ * over-the-air update. The CLI's library uploads the gateway's dSYM fixture, and a native crash
+ * stack as errors() builds it from MetricKit's call stack tree resolves through it, inlined frames
+ * included. It runs only when O11YRUM_GATEWAY_BIN
  * names the gateway binary (`make rum-e2e`), so `make ts-check` needs no Go toolchain.
  */
 import assert from "node:assert/strict";
@@ -17,6 +19,8 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type OtlpSink, startOtlpSink } from "@libo11y/test";
 import { hermesStack } from "../../../rum-react-native/src/hermes-stack.ts";
+import { nativeStack } from "../../../rum-react-native/src/native-reports.ts";
+import { uploadDsyms } from "../dsyms.ts";
 import { uploadSourceMaps } from "../upload.ts";
 
 const BIN = process.env.O11YRUM_GATEWAY_BIN;
@@ -169,6 +173,91 @@ journey(
   },
 );
 
+journey("an uploaded dSYM symbolicates a native crash, inlined frames included", async () => {
+  const s = mustSink();
+  // The gateway's own dSYM fixture (go/o11yrum/testdata/dsym/generate.sh): crash_now inlines scale,
+  // and main calls crash_now.
+  const dwarf = fileURLToPath(
+    new URL("../../../../../go/o11yrum/testdata/dsym/crash-arm64.dwarf", import.meta.url),
+  );
+  const uploaded = await uploadDsyms({
+    endpoint: base,
+    token: "upload-secret",
+    service: MOBILE,
+    paths: [dwarf],
+  });
+  assert.deepEqual(
+    uploaded.flatMap((u) => u.images.map((i) => `${i.uuid} ${i.arch}`)),
+    ["BE4B73DF-86B0-3BC2-802F-18DEA11AE090 arm64"],
+  );
+  // The call stack tree MetricKit reports, as the native module hands it to errors().
+  const frame = (uuid: string, name: string, address: number, offset: number, sub?: object) => ({
+    binaryUUID: uuid,
+    binaryName: name,
+    address,
+    offsetIntoBinaryTextSegment: offset,
+    sampleCount: 1,
+    ...(sub === undefined ? {} : { subFrames: [sub] }),
+  });
+  const app = "BE4B73DF-86B0-3BC2-802F-18DEA11AE090";
+  const tree = {
+    callStackPerThread: true,
+    callStacks: [
+      {
+        threadAttributed: true,
+        callStackRootFrames: [
+          frame(
+            app,
+            "crash",
+            0x102a41500,
+            5376,
+            frame(
+              app,
+              "crash",
+              0x102a4153c,
+              5436,
+              frame("5F1C2D3E-4A5B-3C6D-8E7F-901A2B3C4D5E", "libsystem_kernel.dylib", 0x1e4f2a1b0, 20912),
+            ),
+          ),
+        ],
+      },
+    ],
+  };
+  const { lines, images } = nativeStack(tree);
+  const seen = s.logs().length;
+  const res = await fetch(`${base}/_o11y/v1/logs?sent_at=${Date.now()}&client_token=${MOBILE_TOKEN}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(
+      mobileErrorLogs(lines.join("\n"), {
+        source: "crash",
+        type: "EXC_BAD_ACCESS",
+        message: "EXC_BAD_ACCESS (SIGSEGV), code 1",
+        extra: [
+          kv("o11y.rum.error.binary_images", images.join("\n")),
+          kv("o11y.rum.error.signal", "SIGSEGV"),
+        ],
+      }),
+    ),
+  });
+  assert.equal(res.status, 200, await res.text());
+  await s.waitFor("logs", seen + 1, 5000);
+  const record = lastRecord(s);
+  const stack = String(recordAttr(record, "exception.stacktrace")).split("\n");
+  assert.deepEqual(stack.slice(0, 3), [
+    "0 crash 0x0000000102a41500 scale (crash.c:8)",
+    "1 crash 0x0000000102a41500 crash_now (crash.c:13)",
+    "2 crash 0x0000000102a4153c main (crash.c:24)",
+  ]);
+  assert.match(
+    stack[3] ?? "",
+    /^3 +libsystem_kernel\.dylib +0x00000001e4f2a1b0 0x1e4f25000 \+ 20912$/,
+    "a system frame stays",
+  );
+  assert.equal(String(recordAttr(record, "o11y.rum.error.fingerprint")).length, 32);
+  assert.equal(recordAttr(record, "o11y.rum.error.signal"), "SIGSEGV");
+});
+
 journey("an app without remote config answers 404", async () => {
   const res = await fetch(`${base}/_o11y/v1/config?service=${SERVICE}`);
   assert.equal(res.status, 404);
@@ -279,7 +368,15 @@ function summaryLogs(opts: { seq: number; lcp?: number }): unknown {
 }
 
 // mobileErrorLogs is an o11y.rum.error as @libo11y/rum-react-native sends it from an Expo app.
-function mobileErrorLogs(stack: string): unknown {
+function mobileErrorLogs(
+  stack: string,
+  e: {
+    source?: string;
+    type?: string;
+    message?: string;
+    extra?: { key: string; value: AnyValue }[];
+  } = {},
+): unknown {
   const now = `${Date.now()}000000`;
   return {
     resourceLogs: [
@@ -303,12 +400,13 @@ function mobileErrorLogs(stack: string): unknown {
                 attributes: [
                   kv("event.name", "o11y.rum.error"),
                   kv("o11y.rum.platform", "react_native"),
-                  kv("o11y.rum.error.source", "uncaught"),
+                  kv("o11y.rum.error.source", e.source ?? "uncaught"),
                   kv("o11y.rum.view.id", "v-1"),
                   kv("session.id", "s-2"),
-                  kv("exception.type", "TypeError"),
-                  kv("exception.message", "Cannot read property 'length' of null"),
+                  kv("exception.type", e.type ?? "TypeError"),
+                  kv("exception.message", e.message ?? "Cannot read property 'length' of null"),
                   kv("exception.stacktrace", stack),
+                  ...(e.extra ?? []),
                 ],
               },
             ],
