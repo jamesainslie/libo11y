@@ -59,6 +59,7 @@ before(async () => {
       "    allow_missing_origin: true",
       `    client_token: ${MOBILE_TOKEN}`,
       "    sourcemaps: {upload_token_file: token}",
+      "    dsyms: {enabled: true}",
       "object_store: {filesystem: {root: maps}}",
       `sinks: {otlp: {endpoint: "${sink.url}", compression: none}}`,
       "",

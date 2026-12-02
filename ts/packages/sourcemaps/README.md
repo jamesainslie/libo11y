@@ -168,5 +168,6 @@ apps:
     sourcemaps: { upload_token_file: /run/secrets/shop-web-sourcemaps }
 ```
 
-The same token authorises dSYM uploads to `POST /_o11y/v1/dsyms`. See the
+The same token authorises dSYM uploads to `POST /_o11y/v1/dsyms` for an
+app with `dsyms: { enabled: true }`. Without it the gateway answers 403. See the
 [o11yrum README](../../../go/o11yrum/README.md) for the gateway.
