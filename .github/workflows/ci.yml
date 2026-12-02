@@ -250,6 +250,30 @@ jobs:
           node-version: "24.x"
       - run: make ts-rn-check
 
+  # The libo11y native module in a real iOS build: the fixture Expo app with
+  # the packed packages, expo prebuild and pod install (autolinking must add
+  # Libo11yNative), a Release build for the iOS simulator, and a simulator
+  # run that checks the app found the module and sent app_load.
+  ts-react-native-ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.13"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-rn-${{ runner.os }}-${{ hashFiles('ts/bun.lock', 'ts/fixtures/expo-app/bun.lock') }}
+          restore-keys: bun-rn-${{ runner.os }}-
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.x"
+      - run: make ts-rn-ios
+
   # The browser packages' suites under Playwright: @libo11y/web and
   # @libo11y/webext in headless Chromium, @libo11y/rum and its adapters in
   # headless Chromium, Firefox and WebKit.

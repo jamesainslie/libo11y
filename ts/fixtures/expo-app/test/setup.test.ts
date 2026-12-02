@@ -4,6 +4,7 @@
  * queue writes its files under the documents directory, and going to the background flushes.
  */
 import { setupExpo } from "@libo11y/react-native/expo";
+import { libo11yNative } from "@libo11y/react-native/internal";
 import { AppState } from "react-native";
 
 declare global {
@@ -59,6 +60,18 @@ test("a second setupExpo without a shutdown rejects with ALREADY_SETUP", async (
   const t = await setupExpo(OPTIONS);
   try {
     await expect(setupExpo(OPTIONS)).rejects.toMatchObject({ code: "ALREADY_SETUP" });
+  } finally {
+    await t.shutdown();
+  }
+});
+
+test("without the native module, as under jest and on an app binary built before it, the fixture runs JS-only", async () => {
+  expect(libo11yNative()).toBeUndefined();
+  // Required here, not imported at the top: the module sets telemetry up when it loads.
+  const { telemetryReady } = require("../src/telemetry") as typeof import("../src/telemetry");
+  const t = await telemetryReady;
+  try {
+    expect(t.resource.attributes["fixture.native_module"]).toBe("absent");
   } finally {
     await t.shutdown();
   }
