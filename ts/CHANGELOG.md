@@ -4,12 +4,60 @@ All notable changes to the libo11y TypeScript packages are documented
 here: `@libo11y/spec`, `@libo11y/core`, `@libo11y/server`,
 `@libo11y/test`, `@libo11y/web`, `@libo11y/webext`, `@libo11y/rum`,
 `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`, `@libo11y/rum-connect`,
-`@libo11y/rum-replay`, `@libo11y/react-native`, `@libo11y/rum-react-native` and `@libo11y/sourcemaps`, which release together at one version from a `ts/vX.Y.Z`
+`@libo11y/rum-replay`, `@libo11y/react-native`, `@libo11y/rum-react-native`, `@libo11y/rum-expo-router` and `@libo11y/sourcemaps`, which release together at one version from a `ts/vX.Y.Z`
 tag. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the packages
 adhere to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+### Added
+
+- `@libo11y/rum-react-native`: `errors()`, JavaScript errors as
+  `o11y.rum.error` with breadcrumbs. Errors React Native's global handler
+  receives are `uncaught` and always reach the handler installed before
+  RUM, so the red box and the crash still happen; a fatal error in a
+  release build first emits the screen's summary and flushes to device
+  storage, for at most 2 seconds. Unhandled promise rejections on Hermes
+  are `unhandled_rejection`, through Hermes' rejection tracker, which
+  keeps React Native's development report. Requests that end without a
+  response are `network`. Release stacks name the app's bundle
+  `app:///main.jsbundle` (iOS) or `app:///index.android.bundle`
+  (Android), so the gateway finds the source map uploaded under that name
+  for the app's `service.version` and `o11y.rum.app.update_id`, and no
+  device path is sent. Render errors reach RUM through `@libo11y/rum-react`'s
+  `RumErrorBoundary`, or `rum.addError` with source `boundary`, on the
+  React Native handle.
+- `@libo11y/rum-react-native`: `taps()` and `RumTouchBoundary`, taps and
+  long presses as `action tap` and `action long_press` spans with
+  `o11y.rum.element.selector`, named from the closest `o11yName` prop or
+  `RumName`, else the tapped element's `aria-label` or
+  `accessibilityLabel` (off with `accessibilityNames: false`), never from
+  element text. The selector is a component path; `testIds: true` adds
+  `#<testID>` for IDs that read as fixed names. Rage taps (three on one
+  element within a second) and error taps are frustration signals; dead
+  taps are not detected. `RumTouchBoundary` is one root `View` that
+  listens to bubbling touch events and never takes the responder; it reads
+  the touched element's props through React's internal instance handle.
+  A tap counts as session activity, waits for the requests its handler
+  started before it settles, and is the cause of a screen it opened.
+- `@libo11y/rum-react-native`: a Hermes `address at` frame's 0-based
+  bytecode offset is sent as the 1-based column the gateway reads, which
+  the gateway journey proves with a real Hermes bytecode bundle and its
+  composed map.
+- `@libo11y/rum-expo-router`, a new package: `useExpoRouterRum` and
+  `instrumentExpoRouter` name React Native screens by Expo Router route
+  template (`/projects/[id]/rooms`), start a view on each new focused
+  route and mark it rendered when its navigation state is committed, or
+  leave that to the screen with `viewRendered: "screen"`. `routeTemplate`
+  names a navigation state. Peer `expo-router` 58. A package new to npm:
+  the release attaches its tarball to the GitHub Release until its first
+  manual npm publish.
+
+### Changed
+
+- `@libo11y/rum-react-native` takes `react` 19 as a peer dependency, for
+  `RumTouchBoundary`.
 
 ## [0.5.0] - 2026-11-29
 

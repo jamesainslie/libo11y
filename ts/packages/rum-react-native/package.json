@@ -30,6 +30,7 @@
   },
   "peerDependencies": {
     "@opentelemetry/api": ">=1.10.0 <1.11.0",
+    "react": "^19.0.0",
     "react-native": ">=0.88.0"
   },
   "devDependencies": {

@@ -18,6 +18,7 @@ import type { RumOptions } from '@libo11y/rum';
 import { RumRuntime } from '@libo11y/rum/core';
 import { runtimeOf } from '@libo11y/rum/core';
 import { SessionStore } from '@libo11y/rum/core';
+import { SettleTimers } from '@libo11y/rum/core';
 
 // @public
 export const APP_LOCATION = "app:///";
@@ -39,6 +40,9 @@ export interface AppStartOptions {
     readonly now: () => number;
 }
 
+// @public
+export function bundleName(os: string): string;
+
 // @public (undocumented)
 export function createAppStart(o: AppStartOptions): AppStart;
 
@@ -46,6 +50,65 @@ export function createAppStart(o: AppStartOptions): AppStart;
 export interface DeviceSessionStore extends SessionStore {
     flush(): Promise<void>;
 }
+
+// @public
+export function dispatchTouch(phase: TouchPhase, event: TouchEventLike): void;
+
+// @public
+export interface ErrorsEnv {
+    clearTimeout(handle: unknown): void;
+    readonly dev: boolean;
+    readonly errorUtils?: ErrorUtilsLike;
+    readonly hermes?: HermesInternalLike;
+    readonly os: string;
+    setTimeout(cb: () => void, ms: number): unknown;
+    warn(message: string): void;
+}
+
+// @public
+export function errorsWith(env: ErrorsEnv, o?: ErrorsWithOptions): RumCollector;
+
+// @public
+export interface ErrorsWithOptions {
+    readonly fatalFlushMillis?: number;
+}
+
+// @public
+export interface ErrorUtilsLike {
+    getGlobalHandler(): GlobalErrorHandler | undefined;
+    setGlobalHandler(handler: GlobalErrorHandler): void;
+}
+
+// @public
+export const FATAL_FLUSH_MILLIS = 2000;
+
+// @public
+export interface FiberLike {
+    readonly memoizedProps?: unknown;
+    readonly return?: FiberLike | null;
+    readonly stateNode?: unknown;
+    readonly type?: unknown;
+}
+
+// @public
+export function fiberOfEvent(event: {
+    readonly target?: unknown;
+    readonly _targetInst?: unknown;
+}): FiberLike | undefined;
+
+// @public
+export type GlobalErrorHandler = (error: unknown, isFatal?: boolean) => void;
+
+// @public
+export interface HermesInternalLike {
+    enablePromiseRejectionTracker?(options: RejectionTrackerOptions): void;
+}
+
+// @public
+export function hermesStack(stack: string, os: string): string;
+
+// @public
+export const LONG_PRESS_MILLIS = 500;
 
 // @public
 export interface PreloadedStorage extends ConfigCacheStorage {
@@ -70,6 +133,13 @@ export type ReactNativeRumBind = RumBind<ReactNativeSetupOptions, ReactNativeTel
 // @public
 export interface ReactNativeRumTelemetry extends ReactNativeTelemetry {
     readonly rum: Rum;
+}
+
+// @public
+export interface RejectionTrackerOptions {
+    readonly allRejections: boolean;
+    onHandled(id: number): void;
+    onUnhandled(id: number, rejection: unknown): void;
 }
 
 // @public
@@ -126,6 +196,53 @@ export interface StartupTimingLike {
 
 // @public
 export function storageSessionStore(storage: KeyValueStorage): DeviceSessionStore;
+
+// @public
+export const TAP_SLOP = 10;
+
+// @public
+export interface TapsOptions {
+    readonly accessibilityNames?: boolean;
+    readonly capMillis?: number;
+    readonly frustration?: boolean;
+    readonly idleMillis?: number;
+    readonly rageTaps?: number;
+    readonly testIds?: boolean;
+}
+
+// @public
+export function tapsWith(timers: SettleTimers, opts?: TapsOptions): RumCollector;
+
+// @public
+export interface TapTarget {
+    readonly key: string;
+    readonly label: string;
+    readonly name: string | undefined;
+    readonly selector: string;
+}
+
+// @public
+export function tapTarget(touched: FiberLike | undefined, options?: TapTargetOptions): TapTarget;
+
+// @public
+export interface TapTargetOptions {
+    readonly accessibilityNames?: boolean;
+    readonly testIds?: boolean;
+}
+
+// @public
+export interface TouchEventLike {
+    readonly nativeEvent?: {
+        readonly pageX?: unknown;
+        readonly pageY?: unknown;
+        readonly touches?: unknown;
+    } | null;
+    readonly target?: unknown;
+    readonly _targetInst?: unknown;
+}
+
+// @public
+export type TouchPhase = "start" | "end" | "cancel";
 
 // (No @packageDocumentation comment for this package)
 

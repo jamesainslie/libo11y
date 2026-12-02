@@ -2,17 +2,21 @@
  * The RUM gateway end-to-end journey: a real o11yrum-gateway binary, configured with a filesystem
  * object store and an OTLP sink, in front of the in-process OTLP sink from @libo11y/test. It sends
  * synthetic OTLP/JSON shaped like @libo11y/web output, uploads a Bun-built source map with
- * uploadSourceMaps, and checks what reaches the sink. It runs only when O11YRUM_GATEWAY_BIN names
- * the gateway binary (`make rum-e2e`), so `make ts-check` needs no Go toolchain.
+ * uploadSourceMaps, and checks what reaches the sink. A React Native app, with no Origin and a
+ * client token, sends the stack a real Hermes bytecode bundle threw, as `@libo11y/rum-react-native`
+ * rewrites it, and the gateway resolves it through the composed map uploaded for its version and
+ * over-the-air update. It runs only when O11YRUM_GATEWAY_BIN
+ * names the gateway binary (`make rum-e2e`), so `make ts-check` needs no Go toolchain.
  */
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type OtlpSink, startOtlpSink } from "@libo11y/test";
+import { hermesStack } from "../../../rum-react-native/src/hermes-stack.ts";
 import { uploadSourceMaps } from "../upload.ts";
 
 const BIN = process.env.O11YRUM_GATEWAY_BIN;
@@ -20,6 +24,10 @@ const journey = BIN === undefined || BIN === "" ? test.skip : test;
 const ORIGIN = "https://shop.example";
 const SERVICE = "shop-web";
 const VERSION = "1.4.2";
+const MOBILE = "shop-app";
+const MOBILE_TOKEN = "pub-shop-app";
+const MOBILE_VERSION = "1.1.0";
+const UPDATE_ID = "0d1f5a4e-6b7c-4d8e-9f01-23456789abcd";
 const CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -42,6 +50,10 @@ before(async () => {
       "apps:",
       `  - service_name: ${SERVICE}`,
       `    origins: ["${ORIGIN}"]`,
+      "    sourcemaps: {upload_token_file: token}",
+      `  - service_name: ${MOBILE}`,
+      "    allow_missing_origin: true",
+      `    client_token: ${MOBILE_TOKEN}`,
       "    sourcemaps: {upload_token_file: token}",
       "object_store: {filesystem: {root: maps}}",
       `sinks: {otlp: {endpoint: "${sink.url}", compression: none}}`,
@@ -110,6 +122,53 @@ journey("an uploaded source map symbolicates an error", async () => {
   assert.equal(String(recordAttr(record, "o11y.rum.error.fingerprint")).length, 32);
 });
 
+journey(
+  "a React Native app's Hermes bytecode stack is symbolicated by its update's composed map",
+  async () => {
+    const s = mustSink();
+    // A real Hermes bytecode bundle, its composed Metro and hermesc map, and the stack the Hermes VM
+    // printed when it threw (hermes/generate.sh).
+    const hermes = fileURLToPath(new URL("./hermes/", import.meta.url));
+    const maps = join(mustDir(), "maps-ios");
+    mkdirSync(maps);
+    for (const f of ["main.jsbundle", "main.jsbundle.map"]) copyFileSync(join(hermes, f), join(maps, f));
+    const uploaded = await uploadSourceMaps({
+      endpoint: base,
+      token: "upload-secret",
+      service: MOBILE,
+      version: MOBILE_VERSION,
+      updateId: UPDATE_ID,
+      urlPrefix: "~/",
+      directory: maps,
+    });
+    assert.deepEqual(
+      uploaded.map((u) => u.url),
+      ["~/main.jsbundle"],
+    );
+    const printed = readFileSync(join(hermes, "stack.txt"), "utf8").trimEnd();
+    assert.match(
+      printed,
+      /^ {4}at u \(address at main\.hbc:1:114\)$/m,
+      "the VM's frame, a 0-based bytecode offset",
+    );
+    const sent = hermesStack(printed, "ios");
+    assert.match(sent, /^ {4}at u \(app:\/\/\/main\.jsbundle:1:115\)$/m);
+    const seen = s.logs().length;
+    const res = await fetch(`${base}/_o11y/v1/logs?sent_at=${Date.now()}&client_token=${MOBILE_TOKEN}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(mobileErrorLogs(sent)),
+    });
+    assert.equal(res.status, 200, await res.text());
+    await s.waitFor("logs", seen + 1, 5000);
+    const record = lastRecord(s);
+    // Offset 114 is `items.length` (app.ts:6:7). Read as a 1-based column, it would resolve to the
+    // mapping before it, the function's start (app.ts:5:8).
+    assert.match(String(recordAttr(record, "exception.stacktrace")), /at u \(app\.ts:6:7\)/);
+    assert.equal(String(recordAttr(record, "o11y.rum.error.fingerprint")).length, 32);
+  },
+);
+
 journey("an app without remote config answers 404", async () => {
   const res = await fetch(`${base}/_o11y/v1/config?service=${SERVICE}`);
   assert.equal(res.status, 404);
@@ -132,6 +191,11 @@ journey("edge refusals", async () => {
   assert.equal(last, 429);
   assert.ok(Number(retryAfter) >= 1, `Retry-After ${retryAfter}`);
 });
+
+function mustDir(): string {
+  assert.ok(dir !== undefined, "no temporary directory");
+  return dir;
+}
 
 function mustSink(): OtlpSink {
   assert.ok(sink !== undefined, "the sink did not start");
@@ -212,6 +276,47 @@ function summaryLogs(opts: { seq: number; lcp?: number }): unknown {
   ];
   if (opts.lcp !== undefined) attrs.push(kv("o11y.rum.summary.lcp.value", opts.lcp));
   return logsRequest(attrs);
+}
+
+// mobileErrorLogs is an o11y.rum.error as @libo11y/rum-react-native sends it from an Expo app.
+function mobileErrorLogs(stack: string): unknown {
+  const now = `${Date.now()}000000`;
+  return {
+    resourceLogs: [
+      {
+        resource: {
+          attributes: [
+            kv("service.name", MOBILE),
+            kv("service.version", MOBILE_VERSION),
+            kv("deployment.environment.name", "test"),
+            kv("o11y.rum.platform", "react_native"),
+            kv("o11y.rum.app.update_id", UPDATE_ID),
+          ],
+        },
+        scopeLogs: [
+          {
+            scope: { name: "@libo11y/rum" },
+            logRecords: [
+              {
+                timeUnixNano: now,
+                observedTimeUnixNano: now,
+                attributes: [
+                  kv("event.name", "o11y.rum.error"),
+                  kv("o11y.rum.platform", "react_native"),
+                  kv("o11y.rum.error.source", "uncaught"),
+                  kv("o11y.rum.view.id", "v-1"),
+                  kv("session.id", "s-2"),
+                  kv("exception.type", "TypeError"),
+                  kv("exception.message", "Cannot read property 'length' of null"),
+                  kv("exception.stacktrace", stack),
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
 }
 
 function errorLogs(stack: string): unknown {

@@ -108,6 +108,7 @@ introduces it.
 | `@libo11y/rum-replay` | Session replay with rrweb behind libo11y's scrubber, which masks all text by default and never records input values | [`ts/packages/rum-replay`](ts/packages/rum-replay) | `ts/v0.4.0` |
 | `@libo11y/sourcemaps` | Uploads source maps to the gateway, which uses them to symbolicate error stacks | [`ts/packages/sourcemaps`](ts/packages/sourcemaps) | `ts/v0.3.0` |
 | `@libo11y/rum-react-native` | RUM for React Native apps on Hermes, over `@libo11y/react-native` | [`ts/packages/rum-react-native`](ts/packages/rum-react-native) | `ts/v0.5.0` |
+| `@libo11y/rum-expo-router` | Names React Native screens by Expo Router route template | [`ts/packages/rum-expo-router`](ts/packages/rum-expo-router) | next `ts/vX.Y.Z` |
 | `o11yrum-gateway` | Receives RUM OTLP, validates and enriches it, derives the RUM metrics, stores replay, and forwards the rest to your collector | [`go/o11yrum`](go/o11yrum) | `go/o11yrum/v0.1.0` |
 | RUM ops pack | Grafana dashboards and Prometheus recording and alert rules for the gateway's metrics, with a session explorer over Loki and Tempo | [`ops/`](ops/) | `ops/v0.1.0` |
 
@@ -299,10 +300,11 @@ npm install @libo11y/rum-connect
 npm install @libo11y/rum-replay      # session replay for RUM
 npm install @libo11y/react-native    # React Native apps (preview)
 npm install @libo11y/rum-react-native # RUM for React Native apps (preview)
+npm install @libo11y/rum-expo-router  # Expo Router screen names for React Native RUM (preview)
 npm install --save-dev @libo11y/sourcemaps # uploads source maps to the RUM gateway
 ```
 
-The fourteen packages release together at one version, and they are built on
+The fifteen packages release together at one version, and they are built on
 OpenTelemetry JS 3.x. `@libo11y/server` and `@libo11y/test` run on Bun
 1.3.13 and Node 24, and so does `@libo11y/sourcemaps`, a build tool.
 `@libo11y/web`, `@libo11y/webext` and `@libo11y/rum` run in browsers, and
@@ -313,7 +315,8 @@ by default they record nothing until the application grants consent.
 Native apps on Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native`
 is a preview whose API can change in a minor release. `@libo11y/rum-react-native`,
 RUM for React Native apps over `@libo11y/react-native`, is a preview that
-first ships in `ts/v0.5.0`. Thirteen packages are published on npm at
+first ships in `ts/v0.5.0`. `@libo11y/rum-expo-router`, the Expo Router
+adapter for it, is a preview that first ships in the next release. Thirteen packages are published on npm at
 `0.5.0`, and all fourteen are attached as tarballs to the
 [`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)
 (including `@libo11y/rum-react-native` until its first manual npm publish).
@@ -2702,7 +2705,7 @@ apps:
 
 # React Native RUM (`@libo11y/rum-react-native`)
 
-Mobile RUM for React Native 0.88+ on Hermes over `@libo11y/react-native` (in development; targeted for the release after `ts/v0.4.0`). Returns the same `Rum` handle as `@libo11y/rum`, so `@libo11y/rum-react` and `@libo11y/rum-connect` work unchanged.
+Mobile RUM for React Native 0.88+ on Hermes over `@libo11y/react-native` (a preview, first shipped in `ts/v0.5.0`; errors, taps and `@libo11y/rum-expo-router` arrive in the next release). Returns the same `Rum` handle as `@libo11y/rum`, so `@libo11y/rum-react` and `@libo11y/rum-connect` work unchanged.
 
 ## Expo setup
 
@@ -2719,7 +2722,7 @@ export function initExpoRumTelemetry() {
     instrumentations: { propagateTo: ["https://api.example.com"] },
     rum: {
       clientToken: "pub-my-app",
-      collectors: [screens()],
+      collectors: [screens(), rnErrors(), taps()],
       remoteConfig: rnRemoteConfig(),
     },
   });
@@ -2733,7 +2736,13 @@ export function initExpoRumTelemetry() {
 - `o11y.rum.platform` is `"react_native"` and `o11y.rum.view.kind` is `"screen"`.
 - Going to background (`AppState` `background`, or `inactive` on iOS) emits `o11y.rum.view.summary` and flushes.
 - Mobile HTTP requests carry no `Origin` header, so the app's entry in `o11yrum-gateway` MUST set `allow_missing_origin: true` and `client_token`.
-- Upload Hermes source maps with `@libo11y/sourcemaps` (supports `index.android.bundle`, `main.jsbundle`, and `--update-id` for Expo Updates).
+- Upload Hermes source maps with `@libo11y/sourcemaps` (supports `index.android.bundle`, `main.jsbundle`, and `--update-id` for Expo Updates). `errors()` rewrites release stack frames to `app:///main.jsbundle` (iOS) or `app:///index.android.bundle` (Android), so upload each map as `main.jsbundle.map` (or `index.android.bundle.map`) next to a file of the bundle's name, with `--url-prefix ~/`.
+
+## Errors, taps, and Expo Router
+
+- `errors()` records errors React Native's global handler receives (`uncaught`, always handed on to the previous handler; a fatal one in a release build after a flush of at most 2 seconds), Hermes unhandled rejections (`unhandled_rejection`), and requests that failed without a response (`network`). Render errors reach RUM only through an error boundary: `@libo11y/rum-react`'s `RumErrorBoundary`, or `rum.addError(error, { source: "boundary", componentStack })` in the app's own.
+- `taps()` with `<RumTouchBoundary>` around the app records `tap` and `long_press` actions, named from the closest `o11yName` prop or `RumName`, else the tapped element's `aria-label` or `accessibilityLabel` (`accessibilityNames: false` turns that off), never element text, plus `rage` and `error` frustration signals. The selector is a component path; `testIds: true` allows `#<testID>` for static-looking IDs only. The boundary reads element props through React's internal instance handle and never takes the responder.
+- `@libo11y/rum-expo-router`'s `useExpoRouterRum(telemetry?.rum)` in the root layout names screens by route template (`/projects/[id]/rooms`), starts a view on each new focused route, and marks it rendered when its navigation state is committed (`viewRendered: "screen"` leaves that to each screen).
 
 ---
 
@@ -4669,6 +4678,8 @@ differs.
 | Unclassified record body | gap | the policy classifies attributes by key, never a log record's body. Go has the same gap |
 | No environment-resource shadowing | idiom | the JS providers do not merge the environment resource themselves, so a key the policy drops from `OTEL_RESOURCE_ATTRIBUTES` cannot return. Go shadows such keys with empty values because its SDK reads the environment again. A test proves a PII key from the environment is absent from exported spans |
 | Kubernetes identity through `OTEL_RESOURCE_ATTRIBUTES` | idiom | the server platform has no Downward API detector. A detector would need environment variable names of its own, and libo11y reads only `OTEL_*`. Go has no detector either. The server README has the manifest snippet |
+| React Native tap names from React's internal instance handle | idiom | `@libo11y/rum-react-native`'s `RumTouchBoundary` sees a touch only as the touched host element. The element's `o11yName`, `aria-label` and `accessibilityLabel`, and its parents', are reachable only through React's internal instance handle (`__internalInstanceHandle` on Fabric's `EventTarget` dispatch, `_targetInst` on the legacy dispatch). RUM reads them without changing anything; a React Native release without the handle leaves taps unnamed. React Native runs `onPress` before touch events bubble, so the requests a tap's handler starts are not its children, though the tap waits for them before it settles |
+| React Native render errors without a boundary | gap | React Native hands a render error to an error boundary, or crashes the app through its exceptions manager, and never through the global handler `errors()` wraps. An app reports render errors through `@libo11y/rum-react`'s `RumErrorBoundary` or `rum.addError` with source `boundary` in its own boundary. A render error no boundary catches is lost until the native module reports crashes |
 
 ## Zig-only rows
 
@@ -5098,7 +5109,7 @@ platforms. The Go RUM module runs the gateway.
 | Part | Go | Bun and Node | Browser | MV3 extension | React Native | iOS (Swift) | Android (Kotlin) |
 |---|---|---|---|---|---|---|---|
 | Core | `go` | `@libo11y/server` | `@libo11y/web` | `@libo11y/webext` | `@libo11y/react-native` (preview) | `Libo11y` Swift package (planned) | `libo11y-android` (planned) |
-| RUM | gateway `go/o11yrum` | not applicable | `@libo11y/rum` | `@libo11y/rum/webext` | `@libo11y/rum-react-native` (in development) | `Libo11yRUM` (planned) | `libo11y-rum-android` (planned) |
+| RUM | gateway `go/o11yrum` | not applicable | `@libo11y/rum` | `@libo11y/rum/webext` | `@libo11y/rum-react-native` and `@libo11y/rum-expo-router` (previews) | `Libo11yRUM` (planned) | `libo11y-rum-android` (planned) |
 
 Release milestones for the packages in the table above:
 
@@ -5120,10 +5131,14 @@ Release milestones for the packages in the table above:
   first shipped in `ts/v0.4.0`, paired with gateway replay storage in
   `go/o11yrum/v0.2.0` (see [Session replay](#session-replay)).
 - `@libo11y/react-native` first shipped in `ts/v0.4.0` as a preview.
-- `@libo11y/rum-react-native` is under development in
-  `ts/packages/rum-react-native` and targeted for the next TypeScript release.
-  It returns the same `Rum` handle interface as `@libo11y/rum`, allowing the
-  React and Connect adapters to work without modification.
+- `@libo11y/rum-react-native` first shipped in `ts/v0.5.0` as a preview, as a
+  tarball on the GitHub Release until its first manual npm publish. It
+  returns the same `Rum` handle interface as `@libo11y/rum`, allowing the
+  React and Connect adapters to work without modification. JavaScript errors
+  (the global handler, Hermes rejections, failed requests), taps with rage
+  and error signals, and the Expo Router adapter `@libo11y/rum-expo-router`
+  arrive in the next TypeScript release. Native crashes, hangs and the native
+  app start come with its native module.
 
 All shipped browser, extension, replay, source-map, and React Native packages
 (`@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
@@ -5225,6 +5240,25 @@ or target otherwise). If that resolved element is on or inside
 nearest `data-o11y` value, or falls back to `aria-label` on an interactive
 resolved element only when `data-o11y` is absent. It collapses and trims
 whitespace, omits blank results, and truncates to 64 UTF-16 code units.
+
+React Native's equivalent of `data-o11y` is the `o11yName` prop, or a
+`RumName` component around the element. `@libo11y/rum-react-native`'s
+`taps()` resolves the tapped element first (the closest element, from the
+touched one up, with an `onPress`, `onLongPress` or `onClick` handler, a
+button-like role, or an accessible responder; else the touched element),
+then uses the nearest `o11yName` or `RumName` from the touched element up,
+or falls back to the tapped element's `aria-label` or `accessibilityLabel`
+when it is interactive. It never reads element text. The same trimming and
+64-unit cap apply; `taps({ accessibilityNames: false })` leaves out the
+label fallback. `o11y.rum.element.selector` is the element's type after up
+to four component names above it, or `unknown`. Only with
+`taps({ testIds: true })` is it `#<testID>` (or `nativeID`), and only for an
+ID that reads as a fixed name in code (lowercase letters, `_` and `-`, at
+most 64 characters), never one that could carry data. Taps are
+`tap` actions, and touches held 500 ms or more `long_press`. A tap is seen
+after React Native's responder system ran its `onPress`, so the requests
+that handler started are not the tap's children; the action still waits
+for them before it settles.
 
 To compute `o11y.rum.error.fingerprint`, the gateway's symbolication stage
 (when an object store is configured) hashes `exception.type` together with the
@@ -5815,8 +5849,12 @@ contain names, addresses, or other personal data; the sensitivity policy
 therefore drops it under the default `drop` PII mode. Built-in RUM collectors do not read form input values directly, though
 exception messages and enabled `console.error` capture can still record values
 that application code includes in them. The action collector reads `data-o11y`
-and eligible `aria-label` attributes, so application code should keep
-user-entered text out of those labels.
+and eligible `aria-label` attributes, and React Native's `taps()` reads
+`o11yName`, `RumName`, and an interactive element's `aria-label` or
+`accessibilityLabel`, so application code should keep user-entered text out of
+those labels. React Native release stacks are rewritten to name the app's
+bundle `app:///main.jsbundle` or `app:///index.android.bundle`, so no device
+path is sent.
 
 Session replay preserves eligible form element structure while dropping input
 values and input events, masks DOM text by default (processing stylesheet
@@ -9872,11 +9910,11 @@ matrix.
 
 # libo11y for TypeScript
 
-The TypeScript implementation of libo11y, as a Bun workspace of fourteen
+The TypeScript implementation of libo11y, as a Bun workspace of fifteen
 `@libo11y/*` packages. `@libo11y/server`, `@libo11y/test` and
 `@libo11y/sourcemaps` run on Bun 1.3.13 and Node 24. `@libo11y/web`, `@libo11y/webext`, `@libo11y/rum`, `@libo11y/rum-replay` and the
-RUM adapters run in browsers and Manifest V3 extensions. `@libo11y/react-native` and
-`@libo11y/rum-react-native` run in React Native apps on Hermes. `@libo11y/spec` and `@libo11y/core` run in
+RUM adapters run in browsers and Manifest V3 extensions. `@libo11y/react-native`,
+`@libo11y/rum-react-native` and `@libo11y/rum-expo-router` run in React Native apps on Hermes. `@libo11y/spec` and `@libo11y/core` run in
 all of them. The packages are built on
 OpenTelemetry JS 3.x (`@opentelemetry/api` 1.10.0, the SDK packages at
 3.1.1, and upstream's OTLP exporter base and serializers at 0.301.1 over
@@ -9884,29 +9922,33 @@ libo11y's own HTTP transport). They release together at one
 version from a `ts/vX.Y.Z` tag, and [CHANGELOG.md](CHANGELOG.md) lists
 each release.
 
-| Package                                                        | What it holds                                                                                                                                                                                                                                                                          |
-| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`@libo11y/spec`](packages/spec)                               | the spec constants and tables generated from `spec/registry`, the application registry validator, and the `libo11y` bin. It also runs in browsers                                                                                                                                      |
-| [`@libo11y/core`](packages/core)                               | the platform-neutral core: configuration, identity, the sensitivity policy, the logger, events, exemplars and the signal pipelines                                                                                                                                                     |
-| [`@libo11y/server`](packages/server)                           | the Bun and Node platform: `setup`, the `AsyncLocalStorage` context manager, resource detection, OTLP exporters, runtime metrics, `instrumentServe` and `instrumentFetch`                                                                                                              |
-| [`@libo11y/test`](packages/test)                               | the hermetic recorder, its assertions, and an in-process OTLP/HTTP sink                                                                                                                                                                                                                |
-| [`@libo11y/web`](packages/web)                                 | the browser platform: `setup` with a pluggable context manager, the browser resource, the OTLP/HTTP JSON transport with an IndexedDB retry queue, the consent gate, and `fetch`, XHR and document-load spans                                                                           |
-| [`@libo11y/webext`](packages/webext)                           | the Manifest V3 extension platform: `setupWorker` for the service worker, `setupContentScript` for content scripts and extension pages, and traced runtime messaging                                                                                                                   |
-| [`@libo11y/rum`](packages/rum)                                 | browser RUM over `@libo11y/web`: `setupRum`, sessions shared across tabs, session sampling with a retention buffer, and per-view summaries                                                                                                                                             |
-| [`@libo11y/sourcemaps`](packages/sourcemaps)                   | the `libo11y-sourcemaps` command and `uploadSourceMaps`, which upload source maps to the RUM gateway (`go/o11yrum`) for symbolication                                                                                                                                                  |
-| [`@libo11y/rum-react`](packages/rum-react)                     | the React adapter for `@libo11y/rum`: `RumProvider`, `useRum` and `RumErrorBoundary`, which records render errors with the component stack                                                                                                                                             |
-| [`@libo11y/rum-tanstack-router`](packages/rum-tanstack-router) | the TanStack Router adapter for `@libo11y/rum`: `instrumentTanStackRouter` names views by route template and times soft navigations                                                                                                                                                    |
-| [`@libo11y/rum-connect`](packages/rum-connect)                 | the Connect adapter for `@libo11y/rum`: `connectRequestNaming` names the fetch spans of Connect RPCs by service and method                                                                                                                                                             |
-| [`@libo11y/rum-replay`](packages/rum-replay)                   | privacy-first session replay for `@libo11y/rum`. `replay()` records with rrweb behind libo11y's scrubber, masks text by default, never records input values and loads rrweb only to record                                                                                             |
-| [`@libo11y/react-native`](packages/react-native)               | the React Native platform: `setupReactNative`, the mobile resource, a retry queue that saves each batch on device storage before sending, AppState flushing, consent, and `fetch` and XHR spans. `./expo` adds `setupExpo`. A preview                                                  |
-| [`@libo11y/rum-react-native`](packages/rum-react-native)       | RUM for React Native over `@libo11y/react-native`: `setupRumReactNative`, sessions that survive a relaunch, screens, the `app_load` span and per-screen summaries, with the `Rum` handle `@libo11y/rum-react` and `@libo11y/rum-connect` take. `./expo` adds `setupRumExpo`. A preview |
+| Package                                                        | What it holds                                                                                                                                                                                                                                                                                                                                                           |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`@libo11y/spec`](packages/spec)                               | the spec constants and tables generated from `spec/registry`, the application registry validator, and the `libo11y` bin. It also runs in browsers                                                                                                                                                                                                                       |
+| [`@libo11y/core`](packages/core)                               | the platform-neutral core: configuration, identity, the sensitivity policy, the logger, events, exemplars and the signal pipelines                                                                                                                                                                                                                                      |
+| [`@libo11y/server`](packages/server)                           | the Bun and Node platform: `setup`, the `AsyncLocalStorage` context manager, resource detection, OTLP exporters, runtime metrics, `instrumentServe` and `instrumentFetch`                                                                                                                                                                                               |
+| [`@libo11y/test`](packages/test)                               | the hermetic recorder, its assertions, and an in-process OTLP/HTTP sink                                                                                                                                                                                                                                                                                                 |
+| [`@libo11y/web`](packages/web)                                 | the browser platform: `setup` with a pluggable context manager, the browser resource, the OTLP/HTTP JSON transport with an IndexedDB retry queue, the consent gate, and `fetch`, XHR and document-load spans                                                                                                                                                            |
+| [`@libo11y/webext`](packages/webext)                           | the Manifest V3 extension platform: `setupWorker` for the service worker, `setupContentScript` for content scripts and extension pages, and traced runtime messaging                                                                                                                                                                                                    |
+| [`@libo11y/rum`](packages/rum)                                 | browser RUM over `@libo11y/web`: `setupRum`, sessions shared across tabs, session sampling with a retention buffer, and per-view summaries                                                                                                                                                                                                                              |
+| [`@libo11y/sourcemaps`](packages/sourcemaps)                   | the `libo11y-sourcemaps` command and `uploadSourceMaps`, which upload source maps to the RUM gateway (`go/o11yrum`) for symbolication                                                                                                                                                                                                                                   |
+| [`@libo11y/rum-react`](packages/rum-react)                     | the React adapter for `@libo11y/rum`: `RumProvider`, `useRum` and `RumErrorBoundary`, which records render errors with the component stack                                                                                                                                                                                                                              |
+| [`@libo11y/rum-tanstack-router`](packages/rum-tanstack-router) | the TanStack Router adapter for `@libo11y/rum`: `instrumentTanStackRouter` names views by route template and times soft navigations                                                                                                                                                                                                                                     |
+| [`@libo11y/rum-connect`](packages/rum-connect)                 | the Connect adapter for `@libo11y/rum`: `connectRequestNaming` names the fetch spans of Connect RPCs by service and method                                                                                                                                                                                                                                              |
+| [`@libo11y/rum-replay`](packages/rum-replay)                   | privacy-first session replay for `@libo11y/rum`. `replay()` records with rrweb behind libo11y's scrubber, masks text by default, never records input values and loads rrweb only to record                                                                                                                                                                              |
+| [`@libo11y/react-native`](packages/react-native)               | the React Native platform: `setupReactNative`, the mobile resource, a retry queue that saves each batch on device storage before sending, AppState flushing, consent, and `fetch` and XHR spans. `./expo` adds `setupExpo`. A preview                                                                                                                                   |
+| [`@libo11y/rum-react-native`](packages/rum-react-native)       | RUM for React Native over `@libo11y/react-native`: `setupRumReactNative`, sessions that survive a relaunch, screens, the `app_load` span, per-screen summaries, JavaScript errors, and taps with rage and error signals through `RumTouchBoundary`, with the `Rum` handle `@libo11y/rum-react` and `@libo11y/rum-connect` take. `./expo` adds `setupRumExpo`. A preview |
+| [`@libo11y/rum-expo-router`](packages/rum-expo-router)         | the Expo Router adapter for `@libo11y/rum-react-native`: `useExpoRouterRum` names screens by route template, starts a view on each new screen and marks it rendered. A preview                                                                                                                                                                                          |
 
 `@libo11y/web` and `@libo11y/webext` first ship in `ts/v0.2.1`.
 `@libo11y/rum`, `@libo11y/rum-react`, `@libo11y/rum-tanstack-router`,
 `@libo11y/rum-connect` and `@libo11y/sourcemaps` first ship in
 `ts/v0.3.0`. `@libo11y/rum-replay` and `@libo11y/react-native` first ship
 in `ts/v0.4.0`, and `@libo11y/rum-react-native` first ships in `ts/v0.5.0`.
-`@libo11y/react-native` and `@libo11y/rum-react-native` are previews: their
+`@libo11y/rum-expo-router` first ships in the next release, attached as a
+tarball to its GitHub Release until its first manual npm publish.
+`@libo11y/react-native`, `@libo11y/rum-react-native` and
+`@libo11y/rum-expo-router` are previews: their
 APIs can change in a minor release. Thirteen packages are published on npm
 at `0.5.0`, and all fourteen are attached as tarballs to the
 [`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)
@@ -9984,6 +10026,7 @@ ts/
   packages/sourcemaps/ @libo11y/sourcemaps, with the gateway end-to-end journey in src/e2e/
   packages/react-native/ @libo11y/react-native, tested under Node and Bun with fakes for React Native
   packages/rum-react-native/ @libo11y/rum-react-native, tested the same way
+  packages/rum-expo-router/ @libo11y/rum-expo-router, tested the same way and in the Expo fixture with Expo Router
   fixtures/expo-app/   an Expo SDK 58 app outside the workspace that installs the packed packages, with a jest-expo suite
   examples/            bun-server and node-server, private workspace apps
   scripts/             release.ts sets the version and packs the packages; size.ts checks the bundle size budgets
@@ -10677,24 +10720,143 @@ breadcrumbs then label the request `rpc <service>/<method>` instead of
 
 ---
 
+<!-- source: ts/packages/rum-expo-router/README.md -->
+
+# @libo11y/rum-expo-router
+
+Expo Router adapter for
+[`@libo11y/rum-react-native`](../rum-react-native). It names each RUM
+screen by its route template, such as `/projects/[id]/rooms`, never by a
+path with ids in it. It starts a view when the app moves to a new screen,
+and marks the screen rendered when its navigation state is committed, or
+leaves that to the screen.
+
+```sh
+npm install @libo11y/rum-react-native @libo11y/rum-expo-router
+```
+
+It needs Expo Router 58 (Expo SDK 58) and React 19. Expo Router is an
+optional peer dependency, because the package types only the parts of it
+that it reads, but an app that imports the hook must have it installed.
+Tested on Expo SDK 58 only.
+
+## Usage
+
+Call `useExpoRouterRum` in the root layout with the RUM handle. It takes
+`undefined` while telemetry is being set up. From its first render it
+notes the route the app launched on, and once it gets the handle it names
+the launch view after that screen, or, when the user already left it,
+starts a view for the screen shown:
+
+```ts
+// app/_layout.tsx
+import { useExpoRouterRum } from "@libo11y/rum-expo-router";
+import { RumTouchBoundary } from "@libo11y/rum-react-native";
+import { Stack } from "expo-router";
+import { useEffect, useState } from "react";
+import { telemetryReady } from "../telemetry";
+
+export default function RootLayout() {
+  const [telemetry, setTelemetry] = useState<Awaited<typeof telemetryReady>>();
+  useEffect(() => {
+    void telemetryReady.then(setTelemetry);
+  }, []);
+  useExpoRouterRum(telemetry?.rum);
+  return (
+    <RumTouchBoundary>
+      <Stack />
+    </RumTouchBoundary>
+  );
+}
+```
+
+`instrumentExpoRouter(navigationRef, rum, options)` is the same without
+the hook, for the ref `useNavigationContainerRef()` returns. It returns a
+function that removes its listener, also one added before the container
+mounted. To get the hook's handling of a late handle, call
+`trackLaunch(navigationRef)` as the app launches and pass its `key()` as
+`launchKey`; without it, the first state names the launch view.
+
+## What it records
+
+The adapter listens to the `state` event of Expo Router's navigation
+container. The container emits it once each new navigation state is
+committed, so the new screen has rendered.
+
+- The first state names the screen RUM started at launch, so the first
+  screen's view span and `app_load` end at the first frame after it. When
+  the handle arrived after the user left the launch screen, the first
+  state starts a view for the screen shown instead, and the launch view
+  ends unnamed at its cap.
+- A new focused route starts a view: a push, a pop, a replace, a tab
+  switch, and coming back to a tab or screen shown before. The focused
+  route is followed down through every nested navigator, and a route's
+  key tells one screen from another, so two projects opened one after the
+  other are two views of `/projects/[id]`.
+- A state that keeps the focused route starts no view: new params, or
+  another navigator's change. When a nested navigator's state arrives
+  under the route that was focused, the view takes the deeper name.
+- A tap that caused the navigation is the view's cause. React Native runs
+  `onPress` before the touch reaches `RumTouchBoundary`, but the
+  navigation state is committed after that, so the tap's action is open
+  when the view starts.
+
+## Rendered
+
+`viewRendered` decides when a screen's view span ends:
+
+- `"navigation"` (default): the adapter calls `rum.viewRendered()` when
+  the screen's state is committed. The span ends at the next frame.
+- `"screen"`: each screen calls `rum.viewRendered()` itself, for example
+  once its data loaded, through `useRum()` from `@libo11y/rum-react`. A
+  screen that never calls it ends at the 10 second cap.
+
+```ts
+useExpoRouterRum(telemetry?.rum, { viewRendered: "screen" });
+```
+
+The span covers the time from the committed navigation state to the
+first frame after the render. React renders the new screen before the
+state is committed, so that render is not part of the span.
+
+## View names
+
+`routeTemplate(state)` names a view after the focused route's file path
+in the app directory: groups such as `(tabs)` are left out, a trailing
+`index` is left out, and dynamic segments stay as written, such as
+`[id]` and `[...path]`. The root is `/`. Expo Router's own screens are
+`/+not-found` and `/_sitemap`.
+
+## Status
+
+A preview. The package first ships in the next TypeScript release, with
+`@libo11y/rum-react-native` at the same version. A package new to npm is
+attached as a tarball to the GitHub Release until its first manual npm
+publish, so install it from the release until then.
+
+---
+
 <!-- source: ts/packages/rum-react-native/README.md -->
 
 # @libo11y/rum-react-native
 
 Real user monitoring for React Native apps on Hermes, over
 [`@libo11y/react-native`](../react-native). It records sessions, screens,
-per-screen summaries and the app's start, gated on consent, and joins
-them to the backend traces of the requests the app makes. The handle it
-returns is the same `Rum` the browser's `@libo11y/rum` returns, so
+per-screen summaries, the app's start, JavaScript errors, taps and
+frustration signals, gated on consent, and joins them to the backend
+traces of the requests the app makes. The handle it returns is the same
+`Rum` the browser's `@libo11y/rum` returns, so
 [`@libo11y/rum-react`](../rum-react) and
 [`@libo11y/rum-connect`](../rum-connect) work with it as they are.
+[`@libo11y/rum-expo-router`](../rum-expo-router) names screens by Expo
+Router route template.
 
 ```sh
 npm install @libo11y/react-native @libo11y/rum-react-native
 ```
 
-It needs React Native 0.88 or later as a peer dependency. It contains no
-native code, so adding it changes no native build.
+It needs React Native 0.88 or later and React 19 as peer dependencies. It
+contains no native code, so adding it changes no native build.
 
 ## Usage
 
@@ -10703,7 +10865,7 @@ which keeps everything RUM stores in the app's documents and fills in the
 app version and the over-the-air update ID, as `setupExpo` does:
 
 ```ts
-import { remoteConfig, screens } from "@libo11y/rum-react-native";
+import { errors, remoteConfig, screens, taps } from "@libo11y/rum-react-native";
 import { setupRumExpo } from "@libo11y/rum-react-native/expo";
 
 export const telemetryReady = setupRumExpo({
@@ -10714,7 +10876,7 @@ export const telemetryReady = setupRumExpo({
   instrumentations: { propagateTo: ["https://api.example.com"] },
   rum: {
     clientToken: "pub-my-app",
-    collectors: [screens()],
+    collectors: [screens(), errors(), taps()],
     remoteConfig: remoteConfig(),
   },
 });
@@ -10725,9 +10887,27 @@ and a `storage` of its own, such as AsyncStorage. Without one, RUM keeps
 its state in memory and loses it when the app stops.
 
 `telemetryReady` is a promise, because Metro bundles do not support
-top-level `await`.
-Until a router adapter names screens, the app reports them itself on the
-telemetry it resolves with:
+top-level `await`. The root component renders `RumTouchBoundary` around
+the app, so `taps()` sees its touches, and an error boundary that reports
+to RUM:
+
+```tsx
+import { RumErrorBoundary, RumProvider } from "@libo11y/rum-react";
+import { RumTouchBoundary } from "@libo11y/rum-react-native";
+
+<RumTouchBoundary>
+  <RumProvider rum={telemetry.rum}>
+    <RumErrorBoundary fallback={<Oops />}>
+      <App />
+    </RumErrorBoundary>
+  </RumProvider>
+</RumTouchBoundary>;
+```
+
+An Expo Router app calls `useExpoRouterRum(telemetry?.rum)` from
+[`@libo11y/rum-expo-router`](../rum-expo-router) in its root layout. Other
+apps report screens themselves on the telemetry `telemetryReady` resolves
+with:
 
 ```ts
 telemetry.rum.startView({ name: "/settings" }); // a new screen
@@ -10744,12 +10924,11 @@ effect of the root component. It ends the first screen's span and the
 - **Sessions.** A session ends after 15 minutes without activity or 4
   hours after it started. It is stored in the app's storage once consent
   is granted, so a relaunch within the idle window continues it, and a
-  crash and relaunch stay in one session. A new screen (`rum.startView`)
-  and coming back to the foreground count as activity; touches do not
-  yet, so a user who stays on one screen for 15 minutes starts a new
-  session at the next screen. Sampling, the retention buffer of sessions not yet
-  kept and the session events work as in `@libo11y/rum`; the buffer lives
-  in the app's storage.
+  crash and relaunch stay in one session. A new screen (`rum.startView`),
+  a tap (with `taps()`) and coming back to the foreground count as
+  activity. Sampling, the retention buffer of sessions not yet kept and
+  the session events work as in `@libo11y/rum`; the buffer lives in the
+  app's storage.
 - **Screens.** Every view has `o11y.rum.view.kind` `screen`. The first is
   named `rum.initialViewName` (default `"app"`) until something names it.
   It starts when the app started, as `app_load` does.
@@ -10770,6 +10949,9 @@ effect of the root component. It ends the first screen's span and the
   toward the screen's summary and leave breadcrumbs.
   `rum.onRequestStart` hooks run on each of them, which is how
   `connectRequestNaming` names Connect calls.
+- **Errors**, with `errors()`. See [Errors](#errors).
+- **Taps and frustration signals**, with `taps()` and `RumTouchBoundary`.
+  See [Taps](#taps).
 
 Revoking consent removes the session, the retention buffer and the
 remote configuration cache from the app's storage, also when only an
@@ -10779,7 +10961,7 @@ removes them before setup resolves, so a later grant starts a new
 session. A launch that starts `pending` leaves them in place.
 
 The resource carries `o11y.rum.platform` `react_native`, and so do RUM's
-own spans, summaries and `o11y.rum.session.start`. App metrics export
+own view spans, summaries and `o11y.rum.session.start`. App metrics export
 with delta temporality, which the RUM gateway requires. Requests from an app carry no `Origin`, so the gateway's
 entry for the app sets `allow_missing_origin` and a `client_token`.
 
@@ -10787,13 +10969,163 @@ Context does not carry across `await` on Hermes, which has no
 `AsyncLocalStorage`. A request made after an `await` in a tap handler is
 not that tap's child.
 
+## Errors
+
+`errors()` records each error as `o11y.rum.error` with its breadcrumbs
+(screens, taps and requests). It counts in the screen's summary, and it
+keeps a session that sampling left out, which then sends the detail its
+retention buffer held. It records only while consent is granted.
+
+- **Uncaught errors** reach React Native's global handler
+  (`ErrorUtils.setGlobalHandler`). RUM records each one as `uncaught`
+  and then hands it to the handler installed before it, so the red box,
+  LogBox and the crash still happen. In a release build a fatal error
+  ends the app, so RUM first emits the screen's summary and flushes,
+  which saves the batches to the app's storage, and hands the error on
+  when the flush is done or after 2 seconds. A batch the app could not
+  send goes out on the next launch. In development the error is handed
+  on at once.
+- **Unhandled promise rejections** on Hermes are `unhandled_rejection`.
+  Hermes reports them only to the tracker
+  `HermesInternal.enablePromiseRejectionTracker` sets, React Native sets
+  one in development only, and a new one replaces it. RUM sets its own
+  and, in development, reports each rejection to the red box as React
+  Native's does. Another library that sets a tracker after RUM replaces
+  RUM's.
+- **Failed requests**, ended without a response, are `network`, unless
+  the app aborted them.
+- **Render errors** never reach the global handler: React hands them to
+  an error boundary. Wrap the app in `@libo11y/rum-react`'s
+  `RumErrorBoundary`, or report from the app's own boundary:
+
+  ```ts
+  componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    rum.addError(error, { source: "boundary", componentStack: info.componentStack ?? undefined });
+  }
+  ```
+
+  A render error no boundary catches crashes the app without passing the
+  global handler, so RUM never sees it.
+
+Release stacks reach the gateway readable. Hermes names the bundle by its
+path on the device, so RUM rewrites each frame of the app's bundle to
+`app:///main.jsbundle` on iOS and `app:///index.android.bundle` on
+Android, and keeps engine frames (`native`, `InternalBytecode.js`). A
+frame `address at` the bundle carries a bytecode offset, which Hermes
+prints 0-based; RUM sends it as the 1-based column the gateway reads, so
+offset 114 is sent as column 115. The gateway finds a stack's source map
+by the resource's `service.version` and `o11y.rum.app.update_id` (which
+`setupRumExpo` fills in) and that script path.
+
+For an over-the-air update, `expo export --platform ios --source-maps`
+writes the bytecode bundle `dist/_expo/static/js/ios/entry-<hash>.hbc`
+and its map `dist/_expo/static/js/ios/entry-<hash>.hbc.map`, which Expo
+has already composed from Metro's map and the Hermes compiler's, so it
+maps bytecode offsets to your sources. Copy the map to
+`main.jsbundle.map` and the bundle to `main.jsbundle` in a directory of
+their own, and upload that directory under the iOS update's ID. Android
+is the same with `android` in the path, `index.android.bundle` and the
+Android update's ID:
+
+```sh
+mkdir -p maps/ios
+cp dist/_expo/static/js/ios/entry-*.hbc maps/ios/main.jsbundle
+cp dist/_expo/static/js/ios/entry-*.hbc.map maps/ios/main.jsbundle.map
+libo11y-sourcemaps upload --endpoint https://app.example.com --service my-app \
+  --release 1.1.0 --update-id "$IOS_UPDATE_ID" --url-prefix ~/ maps/ios
+```
+
+The lookup key is `service.version` and the update ID together. One
+update served to two native app versions (two `--release` values) needs
+its map uploaded once for each version. A store build's embedded bundle
+has no update ID: upload its composed map with `--release` and no
+`--update-id`.
+
+Development stacks point at Metro and are sent as they are.
+
+## Taps
+
+`taps()` records the touches `RumTouchBoundary` passes it. A touch is a
+tap when the finger moved at most 10 points and the touch was not
+cancelled (a scroll view that takes it cancels it), and a long press when
+it was held 500 ms or more. A gesture with a second finger is neither.
+Each one is an action span, `action tap` or `action long_press`, with
+`o11y.rum.element.selector` and, when there is a privacy-safe one, the
+action name. The span ends when the work it caused settles, as a click's
+does in the browser. A screen it opened links to it as its cause.
+
+The name is the closest explicit name, from the touched element up:
+
+```tsx
+<RumName name="save-project">
+  <Pressable onPress={save}>
+    <Text>Save</Text>
+  </Pressable>
+</RumName>
+<AppButton o11yName="open-project" onPress={open} /> {/* a component of the app that takes o11yName */}
+```
+
+Without one, it is the tapped element's `aria-label` or
+`accessibilityLabel`. An app whose labels can carry a person's data (a
+contact's name on a row, say) sets `taps({ accessibilityNames: false })`,
+and then only `o11yName` and `RumName` name taps. RUM never records text
+a person typed or the text of an element. The tapped element is the closest one, from the touched
+element up, with an `onPress`, `onLongPress` or `onClick` handler, a
+button-like role, or a responder that is accessible, which is what
+`Pressable`, the Touchables and a pressable `Text` render. The selector
+is the element's type after the names of up to four components above it,
+such as `ProjectRow > Pressable > RCTView`, or `unknown`. A minified build
+leaves one-letter names, which the selector skips. With
+`taps({ testIds: true })`, a `testID` (or `nativeID`) on the element is the
+selector `#<testID>` when it looks like a fixed name in code: lowercase
+letters, `_` and `-`, starting with a letter, at most 64 characters. IDs
+with digits, capitals, spaces or an at sign, such as `client-${email}` or
+a record's ID, never are, because the selector reaches the gateway's
+storage. It is off by default.
+`o11yName` is not in React Native's prop types, so a component of the app
+declares it, or `RumName` names what it wraps.
+
+Frustration signals: three taps on one element within a second are a
+`rage` signal, and an error within a second of a tap, or while its action
+is open, an `error` signal. Dead taps are not detected, because React
+Native has no signal that a tap changed nothing on screen.
+`taps({ frustration: false })` turns both off, and `rageTaps` sets the
+count.
+
+### How taps are seen, and the trade-off
+
+`RumTouchBoundary` is one plain `View` at the root with `onTouchStart`,
+`onTouchEnd` and `onTouchCancel` handlers. Touch events bubble to it
+whatever handles them, and it never asks to become the responder, so it
+changes no press, gesture or scroll. It works with Fabric and React
+Native 0.88's `EventTarget` event dispatch, and with the legacy dispatch.
+
+- React Native runs the responder system, and so `onPress`, before the
+  touch events bubble. A tap is known only after its handler ran. The
+  tap's span starts then, the requests its handler started are not its
+  children (they started first), but the tap waits for them to finish
+  before it settles. A screen the handler navigated to starts after the
+  tap, so the link from the screen to the tap holds.
+- React Native hands a touch handler only the touched host element. Its
+  props, and its parents', are reachable only through React's internal
+  instance handle (`__internalInstanceHandle` on Fabric, `_targetInst` on
+  the legacy dispatch). RUM reads them without changing anything, and a
+  React Native release that removes the handle leaves taps recorded
+  without a name.
+
+The alternatives were wrapping every pressable, which needs code at each
+element, and patching `React.createElement` or the JSX runtime to wrap
+every `onPress`, which would put RUM inside every press of the app.
+
 ## Status
 
 A preview. The package first ships in `ts/v0.5.0` (attached as a tarball
 to the
 [`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)
 until its first manual npm publish), and its API can change in a minor
-release. Errors, taps and the Expo Router adapter come in later steps.
+release. Errors, taps and `@libo11y/rum-expo-router` arrive in the next
+TypeScript release. Native crashes, hangs and the native app start come
+with the native module.
 
 ---
 

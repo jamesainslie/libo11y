@@ -1,6 +1,7 @@
 /**
- * The boundaries of @libo11y/rum-react-native: only env.ts loads React Native (through
- * `@libo11y/react-native/env`; index.ts and expo.ts reach it through env.ts), only expo.ts loads
+ * The boundaries of @libo11y/rum-react-native: only env.ts loads React Native's modules (through
+ * `@libo11y/react-native/env`) and only touch-boundary.ts its components and React (index.ts and
+ * expo.ts reach both through them), only expo.ts loads
  * the Expo modules (through `@libo11y/react-native/expo`), RUM comes only from the portable
  * `@libo11y/rum/core`, never the browser's `@libo11y/rum`, and the internal entry evaluates and
  * runs a session with every browser global removed, as on Hermes, without react-native or Expo.
@@ -26,6 +27,8 @@ const PORTABLE = new Set([
 /** The packages only the named modules may reach, and the modules that do. */
 const GUARDED: Readonly<Record<string, ReadonlySet<string>>> = {
   "@libo11y/react-native/env": new Set(["env.ts", "index.ts", "expo.ts"]),
+  "react-native": new Set(["touch-boundary.ts", "index.ts", "expo.ts"]),
+  react: new Set(["touch-boundary.ts", "index.ts", "expo.ts"]),
   "@libo11y/react-native/expo": new Set(["expo.ts"]),
 };
 
@@ -53,6 +56,7 @@ test("each module reaches only portable packages, and the guarded ones only wher
     }
   }
   assert.ok(valueImports(join(SRC, "index.ts")).packages.has("@libo11y/react-native/env"));
+  assert.ok(valueImports(join(SRC, "index.ts")).packages.has("react-native"));
   assert.ok(valueImports(join(SRC, "expo.ts")).packages.has("@libo11y/react-native/expo"));
 });
 

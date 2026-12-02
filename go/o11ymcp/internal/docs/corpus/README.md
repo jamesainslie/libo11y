@@ -100,6 +100,7 @@ introduces it.
 | `@libo11y/rum-replay` | Session replay with rrweb behind libo11y's scrubber, which masks all text by default and never records input values | [`ts/packages/rum-replay`](ts/packages/rum-replay) | `ts/v0.4.0` |
 | `@libo11y/sourcemaps` | Uploads source maps to the gateway, which uses them to symbolicate error stacks | [`ts/packages/sourcemaps`](ts/packages/sourcemaps) | `ts/v0.3.0` |
 | `@libo11y/rum-react-native` | RUM for React Native apps on Hermes, over `@libo11y/react-native` | [`ts/packages/rum-react-native`](ts/packages/rum-react-native) | `ts/v0.5.0` |
+| `@libo11y/rum-expo-router` | Names React Native screens by Expo Router route template | [`ts/packages/rum-expo-router`](ts/packages/rum-expo-router) | next `ts/vX.Y.Z` |
 | `o11yrum-gateway` | Receives RUM OTLP, validates and enriches it, derives the RUM metrics, stores replay, and forwards the rest to your collector | [`go/o11yrum`](go/o11yrum) | `go/o11yrum/v0.1.0` |
 | RUM ops pack | Grafana dashboards and Prometheus recording and alert rules for the gateway's metrics, with a session explorer over Loki and Tempo | [`ops/`](ops/) | `ops/v0.1.0` |
 
@@ -291,10 +292,11 @@ npm install @libo11y/rum-connect
 npm install @libo11y/rum-replay      # session replay for RUM
 npm install @libo11y/react-native    # React Native apps (preview)
 npm install @libo11y/rum-react-native # RUM for React Native apps (preview)
+npm install @libo11y/rum-expo-router  # Expo Router screen names for React Native RUM (preview)
 npm install --save-dev @libo11y/sourcemaps # uploads source maps to the RUM gateway
 ```
 
-The fourteen packages release together at one version, and they are built on
+The fifteen packages release together at one version, and they are built on
 OpenTelemetry JS 3.x. `@libo11y/server` and `@libo11y/test` run on Bun
 1.3.13 and Node 24, and so does `@libo11y/sourcemaps`, a build tool.
 `@libo11y/web`, `@libo11y/webext` and `@libo11y/rum` run in browsers, and
@@ -305,7 +307,8 @@ by default they record nothing until the application grants consent.
 Native apps on Hermes, first ship in `ts/v0.4.0`, and `@libo11y/react-native`
 is a preview whose API can change in a minor release. `@libo11y/rum-react-native`,
 RUM for React Native apps over `@libo11y/react-native`, is a preview that
-first ships in `ts/v0.5.0`. Thirteen packages are published on npm at
+first ships in `ts/v0.5.0`. `@libo11y/rum-expo-router`, the Expo Router
+adapter for it, is a preview that first ships in the next release. Thirteen packages are published on npm at
 `0.5.0`, and all fourteen are attached as tarballs to the
 [`ts/v0.5.0` GitHub Release](https://github.com/libo11y/libo11y/releases/tag/ts/v0.5.0)
 (including `@libo11y/rum-react-native` until its first manual npm publish).

@@ -1,0 +1,3 @@
+TypeError: Cannot read property 'length' of null
+    at u (address at main.hbc:1:114)
+    at global (address at main.hbc:1:47)

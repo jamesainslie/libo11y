@@ -1,13 +1,12 @@
-import { useRum } from "@libo11y/rum-react";
-import { createElement, type ReactElement, useEffect } from "react";
-import { Text } from "react-native";
+import { router } from "expo-router";
+import { createElement, type ReactElement } from "react";
+import { Pressable, Text } from "react-native";
 
-/** The home screen, which tells RUM it is on screen. */
+/** The home screen: one labelled button that opens a project's rooms. */
 export default function Home(): ReactElement {
-  const rum = useRum();
-  useEffect(() => {
-    rum?.setViewName("/");
-    rum?.viewRendered();
-  }, [rum]);
-  return createElement(Text, null, "home");
+  return createElement(
+    Pressable,
+    { accessibilityLabel: "Open rooms", onPress: () => router.push("/projects/42/rooms") },
+    createElement(Text, null, "Kitchen for Jane"),
+  );
 }

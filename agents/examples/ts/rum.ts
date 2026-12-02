@@ -5,7 +5,12 @@ import { afterLoad, installRumBootstrap } from "@libo11y/rum/bootstrap";
 import { setupRumExtension, setupRumWorker } from "@libo11y/rum/webext";
 import { connectRequestNaming } from "@libo11y/rum-connect";
 import { RumErrorBoundary, RumProvider, useRum } from "@libo11y/rum-react";
-import { remoteConfig as rnRemoteConfig, screens } from "@libo11y/rum-react-native";
+import {
+  errors as rnErrors,
+  remoteConfig as rnRemoteConfig,
+  screens,
+  taps,
+} from "@libo11y/rum-react-native";
 import { setupRumExpo } from "@libo11y/rum-react-native/expo";
 import { replay } from "@libo11y/rum-replay";
 import { instrumentTanStackRouter } from "@libo11y/rum-tanstack-router";
@@ -181,7 +186,7 @@ export function initExpoRumTelemetry() {
     instrumentations: { propagateTo: ["https://api.example.com"] },
     rum: {
       clientToken: "pub-my-app",
-      collectors: [screens()],
+      collectors: [screens(), rnErrors(), taps()],
       remoteConfig: rnRemoteConfig(),
     },
   });

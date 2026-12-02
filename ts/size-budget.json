@@ -44,15 +44,28 @@
     },
     "@libo11y/rum-react-native setupRumReactNative": {
       "code": "import { setupRumReactNative } from \"@libo11y/rum-react-native\"; (globalThis as Record<string, unknown>).__x = setupRumReactNative;\n",
-      "external": ["react-native"],
+      "external": ["react-native", "react"],
       "conditions": ["react-native"],
       "budget": 91904
     },
     "@libo11y/rum-react-native/expo setupRumExpo": {
       "code": "import { setupRumExpo } from \"@libo11y/rum-react-native/expo\"; (globalThis as Record<string, unknown>).__x = setupRumExpo;\n",
-      "external": ["react-native", "expo-application", "expo-device", "expo-file-system", "expo-updates"],
+      "external": [
+        "react-native",
+        "react",
+        "expo-application",
+        "expo-device",
+        "expo-file-system",
+        "expo-updates"
+      ],
       "conditions": ["react-native"],
       "budget": 93440
+    },
+    "@libo11y/rum-expo-router useExpoRouterRum": {
+      "code": "import { useExpoRouterRum } from \"@libo11y/rum-expo-router\"; (globalThis as Record<string, unknown>).__x = useExpoRouterRum;\n",
+      "external": ["react", "expo-router"],
+      "conditions": ["react-native"],
+      "budget": 1024
     },
     "@libo11y/rum/bootstrap": {
       "code": "import { afterLoad, installRumBootstrap } from \"@libo11y/rum/bootstrap\"; (globalThis as Record<string, unknown>).__x = [afterLoad, installRumBootstrap];\n",
@@ -110,6 +123,16 @@
       "base": "@libo11y/rum-react-native setupRumReactNative",
       "code": "import { screens, setupRumReactNative } from \"@libo11y/rum-react-native\"; (globalThis as Record<string, unknown>).__x = [setupRumReactNative, screens()];\n",
       "budget": 1536
+    },
+    "@libo11y/rum-react-native errors()": {
+      "base": "@libo11y/rum-react-native setupRumReactNative",
+      "code": "import { errors, setupRumReactNative } from \"@libo11y/rum-react-native\"; (globalThis as Record<string, unknown>).__x = [setupRumReactNative, errors()];\n",
+      "budget": 1536
+    },
+    "@libo11y/rum-react-native taps()": {
+      "base": "@libo11y/rum-react-native setupRumReactNative",
+      "code": "import { RumTouchBoundary, setupRumReactNative, taps } from \"@libo11y/rum-react-native\"; (globalThis as Record<string, unknown>).__x = [setupRumReactNative, taps(), RumTouchBoundary];\n",
+      "budget": 3072
     }
   }
 }

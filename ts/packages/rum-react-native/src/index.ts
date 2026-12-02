@@ -1,7 +1,8 @@
 /**
  * libo11y RUM for React Native apps on Hermes: setupRumReactNative over `@libo11y/react-native`,
- * and the collectors it runs. telemetry.rum is the browser's Rum handle, so `@libo11y/rum-react`
- * and `@libo11y/rum-connect` work with it as they are.
+ * the collectors it runs (screens, errors, taps), and RumTouchBoundary, which passes touches to
+ * taps(). telemetry.rum is the browser's Rum handle, so `@libo11y/rum-react` and
+ * `@libo11y/rum-connect` work with it as they are.
  */
 
 export type { KeyValueStorage, ReactNativeSetupOptions, ReactNativeTelemetry } from "@libo11y/react-native";
@@ -19,16 +20,21 @@ export type {
 
 import type { RemoteConfig, RemoteConfigOptions, RumCollector } from "@libo11y/rum";
 import { remoteConfig as portableRemoteConfig } from "@libo11y/rum/core";
-import { defaultRumEnv, defaultRumReactNativeDeps } from "./env.ts";
+import { defaultErrorsEnv, defaultRumEnv, defaultRumReactNativeDeps, runtimeTimers } from "./env.ts";
+import { errorsWith } from "./errors.ts";
 import type { ReactNativeRumTelemetry, RumReactNativeSetupOptions } from "./options.ts";
 import { screensWith } from "./screens.ts";
 import { setupRumReactNativeWith } from "./setup.ts";
+import { type TapsOptions, tapsWith } from "./taps.ts";
 
 export type {
   ReactNativeRumTelemetry,
   RumReactNativeOptions,
   RumReactNativeSetupOptions,
 } from "./options.ts";
+export { RumName, type RumNameProps } from "./tap-target.ts";
+export type { TapsOptions } from "./taps.ts";
+export { RumTouchBoundary, type RumTouchBoundaryProps } from "./touch-boundary.ts";
 export { VERSION } from "./version.ts";
 
 /**
@@ -63,4 +69,27 @@ export function screens(): RumCollector {
  */
 export function remoteConfig(opts: RemoteConfigOptions = {}): RemoteConfig {
   return portableRemoteConfig(opts);
+}
+
+/**
+ * The errors collector: errors React Native's global handler receives (uncaught, handed on to the
+ * previous handler always; a fatal one in a release build after a flush of at most 2 seconds),
+ * unhandled promise rejections on Hermes, and requests that failed without a response. Release
+ * stacks name the app's bundle app:///main.jsbundle (iOS) or app:///index.android.bundle
+ * (Android), so the gateway finds the source maps uploaded under those names. Render errors reach
+ * RUM through an error boundary: `@libo11y/rum-react`'s RumErrorBoundary, or rum.addError with
+ * source boundary. Pass it in rum.collectors.
+ */
+export function errors(): RumCollector {
+  return errorsWith(defaultErrorsEnv());
+}
+
+/**
+ * The taps collector: taps and long presses as action spans, named from the closest o11yName prop
+ * or RumName, else the target's accessibilityLabel, never from text; and rage and error taps as
+ * frustration signals. It records the touches RumTouchBoundary passes it, so render the boundary
+ * around the app. Pass it in rum.collectors.
+ */
+export function taps(opts: TapsOptions = {}): RumCollector {
+  return tapsWith(runtimeTimers, opts);
 }
