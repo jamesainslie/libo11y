@@ -712,7 +712,7 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
     settings: () => settings,
     now: deps.perfNow,
     timeOrigin: deps.timeOrigin ?? performance.timeOrigin,
-    emit(name, attrs = {}, ctx, body) {
+    emit(name, attrs = {}, ctx, body, time) {
       if (sdkDisabled || !gate.recording()) return;
       const s = session.current();
       const v = views.current();
@@ -733,10 +733,11 @@ export async function setupRumCore<O extends RumPlatformOptions, T extends Telem
         ...attrs,
       };
       if (body === undefined) {
-        t.event(name, merged, ctx);
+        t.event(name, merged, ctx, time === undefined ? undefined : new Date(time));
         return;
       }
       bodyLogger.emit({
+        ...(time === undefined ? {} : { timestamp: time }),
         eventName: name,
         severityNumber: SeverityNumber.INFO,
         severityText: "INFO",

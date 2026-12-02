@@ -221,7 +221,7 @@ export interface RumRuntime {
     breadcrumbs(): readonly string[];
     // (undocumented)
     readonly bus: RumBus;
-    emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody): void;
+    emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody, time?: number): void;
     // (undocumented)
     readonly gate: RecordingGate;
     ignored(url: string): boolean;
@@ -404,6 +404,8 @@ export interface SummaryAccumulator {
     close(viewId: string): void;
     count(key: SummaryCountKey, n?: number): void;
     flush(): void;
+    late(view: SummaryView, seq: number, key: SummaryCountKey): void;
+    nextSeq(viewId: string): number | undefined;
     open(view: SummaryView): void;
     pin(viewId: string, pinned: boolean): void;
     // (undocumented)

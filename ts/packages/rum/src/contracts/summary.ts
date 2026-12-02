@@ -33,4 +33,11 @@ export interface SummaryAccumulator {
   flush(): void;
   /** Drops everything unsent (consent revoked). */
   reset(): void;
+  /** The seq the next summary of a tracked view will carry, undefined for a view not tracked. */
+  nextSeq(viewId: string): number | undefined;
+  /**
+   * Sends one summary of a view an earlier process showed, as a later launch does for a native
+   * crash or hang it delivers: seq, time on view 0 and key counted once. The view is not tracked.
+   */
+  late(view: SummaryView, seq: number, key: SummaryCountKey): void;
 }

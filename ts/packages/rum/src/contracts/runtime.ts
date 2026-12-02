@@ -122,9 +122,11 @@ export interface RumRuntime {
   /**
    * Emits event name with session.id and o11y.rum.view.id of the current session and view added
    * (attrs win). Dropped while the gate is closed. With body, the record carries it as its body
-   * for upstream events such as semconv's browser.web_vital that define one.
+   * for upstream events such as semconv's browser.web_vital that define one. time (epoch
+   * milliseconds) is when it happened, for an event of something earlier, such as a native crash a
+   * later launch delivers; default now.
    */
-  emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody): void;
+  emit(name: string, attrs?: LogAttributes, ctx?: Context, body?: EventBody, time?: number): void;
   /** Adds a hook run on every fetch and XHR client span right after it starts. */
   onRequestStart(hook: RequestStartHook): () => void;
   /** The open action's span, while one is open. Requests started meanwhile become its children. */

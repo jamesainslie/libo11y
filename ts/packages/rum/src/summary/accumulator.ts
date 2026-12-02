@@ -7,7 +7,8 @@
  * the view's previous summary; a zero count is omitted. A vital is accepted once per view and name
  * and is sent in the next summary of that view. A closed view stays tracked, for late vitals, until
  * ten newer views closed after it, and while it is pinned (vitals() pins the load view until it has
- * committed its held vitals).
+ * committed its held vitals). late() sends a one-off summary of a view an earlier process showed,
+ * for a native crash or hang a later launch delivers (spec 1.4.0).
  */
 import {
   ATTR_RUM_PLATFORM,
@@ -154,6 +155,21 @@ export function createSummaryAccumulator(opts: SummaryOptions): SummaryAccumulat
     reset() {
       tracked.clear();
       current = undefined;
+    },
+    nextSeq(viewId) {
+      return tracked.get(viewId)?.seq;
+    },
+    late(view, seq, key) {
+      opts.emit({
+        [ATTR_RUM_PLATFORM]: opts.platform,
+        [ATTR_RUM_VIEW_ID]: view.id,
+        [ATTR_RUM_VIEW_NAME]: view.name,
+        [ATTR_RUM_VIEW_KIND]: view.kind,
+        [ATTR_SESSION_ID]: view.sessionId,
+        [ATTR_RUM_SUMMARY_SEQ]: seq,
+        [ATTR_RUM_SUMMARY_TIME_ON_VIEW]: 0,
+        [summaryCountKey(key)]: 1,
+      });
     },
   };
 }
