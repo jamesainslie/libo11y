@@ -176,17 +176,19 @@ func (ix *Index) symbol(offset uint64) (string, bool) {
 // offset counts from.
 func (ix *Index) TextAddr() uint64 { return ix.textAddr }
 
+// What Size counts for each part of an index, in bytes.
+const (
+	strHeader = 16
+	fnSize    = 20
+	spanSize  = 16
+	lineSize  = 16
+	symSize   = 24
+	rootSize  = 32 // a rootSpan and its reach
+	overhead  = 256
+)
+
 // Size estimates the memory the index holds, for a cache's byte budget.
 func (ix *Index) Size() int64 {
-	const (
-		strHeader = 16
-		fnSize    = 20
-		spanSize  = 16
-		lineSize  = 16
-		symSize   = 24
-		rootSize  = 32 // a rootSpan and its reach
-		overhead  = 256
-	)
 	n := int64(overhead)
 	for _, s := range ix.strs {
 		n += strHeader + int64(len(s))

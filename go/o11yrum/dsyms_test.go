@@ -336,7 +336,7 @@ func TestDsymsConfig(t *testing.T) {
 	if cfg.Apps[0].Dsyms.Enabled {
 		t.Fatal("dSYMs are on for an app that did not ask")
 	}
-	cfg, err = ParseConfig([]byte("dsyms: {max_concurrent: 3}\napps:\n  - {service_name: a, origins: [\"https://a\"], dsyms: {enabled: true}}\n"))
+	cfg, err = ParseConfig([]byte("dsyms: {max_concurrent: 3}\napps:\n  - {service_name: a, origins: [\"https://a\"], sourcemaps: {upload_token_file: t}, dsyms: {enabled: true}}\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -490,5 +490,56 @@ func TestDsymUploadRefusesCompressedDWARF(t *testing.T) {
 	w := uploadDsym(h, http.MethodPost, "?service=shop-web", "Bearer secret-1", "", raw)
 	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "compressed") {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+}
+
+// TestDsymUploadGivesUpOnASlowIndex checks indexing an upload has a
+// deadline of its own, so a client that keeps its connection open cannot
+// hold the upload slot while a slow build runs.
+func TestDsymUploadGivesUpOnASlowIndex(t *testing.T) {
+	h, _ := newDsymHandler(t, dsymConfig)
+	if h.dsymBuildTimeout != defaultDsymBuildTimeout {
+		t.Fatalf("timeout %s", h.dsymBuildTimeout)
+	}
+	h.dsymBuildTimeout = time.Nanosecond
+	w := uploadDsym(h, http.MethodPost, "?service=shop-web", "Bearer secret-1", "", readDsymFixture(t, "crash-arm64.dwarf"))
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "took longer than") {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	select {
+	case h.dsymSlots <- struct{}{}:
+		<-h.dsymSlots
+	default:
+		t.Fatal("the slot was not given back")
+	}
+}
+
+// TestDsymUploadRefusesOverlappingMembers checks a universal file whose
+// members share bytes is refused, and says why.
+func TestDsymUploadRefusesOverlappingMembers(t *testing.T) {
+	thin := readDsymFixture(t, "crash-arm64.dwarf")
+	const off = 1 << 14
+	var b bytes.Buffer
+	_ = binary.Write(&b, binary.BigEndian, []uint32{0xcafebabe, 2})
+	for sub := range uint32(2) {
+		_ = binary.Write(&b, binary.BigEndian, []uint32{0x0100000c, sub, off, uint32(len(thin)), 14})
+	}
+	raw := make([]byte, off+len(thin))
+	copy(raw, b.Bytes())
+	copy(raw[off:], thin)
+	h, _ := newDsymHandler(t, dsymEnabled(uploadConfig))
+	w := uploadDsym(h, http.MethodPost, "?service=shop-web", "Bearer secret-1", "", raw)
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "overlap") {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+}
+
+// TestDsymsEnabledNeedsAnUploadToken checks an app that turns dSYMs on
+// without sourcemaps.upload_token_file is refused at load, rather than
+// answering every upload 401.
+func TestDsymsEnabledNeedsAnUploadToken(t *testing.T) {
+	_, err := ParseConfig([]byte("apps:\n  - {service_name: a, origins: [\"https://a\"], dsyms: {enabled: true}}\n"))
+	if err == nil || !strings.Contains(err.Error(), "dsyms.enabled needs sourcemaps.upload_token_file") {
+		t.Fatalf("err %v", err)
 	}
 }

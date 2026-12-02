@@ -34,6 +34,8 @@ type Handler struct {
 	replaySlots chan struct{}
 	// dsymSlots holds one token per dSYM upload being read and indexed.
 	dsymSlots chan struct{}
+	// dsymBuildTimeout bounds indexing one dSYM upload.
+	dsymBuildTimeout time.Duration
 	// reader serves the replay read API on its own listener.
 	reader *replayReader
 	// sweepStop is nil without a retention sweeper; sweepDone waits for it.
@@ -124,6 +126,7 @@ func NewHandler(opts ...Option) (*Handler, error) {
 	}
 	h.replaySlots = make(chan struct{}, cfg.Replay.MaxConcurrent)
 	h.dsymSlots = make(chan struct{}, cfg.Dsyms.MaxConcurrent)
+	h.dsymBuildTimeout = defaultDsymBuildTimeout
 	if h.reader, err = newReplayReader(h, cfg.resolvePath(cfg.Replay.ReadTokenFile)); err != nil {
 		return nil, err
 	}

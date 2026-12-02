@@ -22,8 +22,11 @@ adheres to [Semantic Versioning](https://semver.org/).
   the Expo fixture app), and `max_concurrent` bounds the uploads one
   gateway indexes at once (default 1). A configuration without a `dsyms`
   section loads unchanged.
-- An upload with compressed debug sections, or whose symbol index would
-  be larger than `symbolication.cache_bytes`, answers 422.
+- An upload answers 422 when its debug sections are compressed, repeat,
+  overlap or run past the end, when a universal file has more than 8
+  members or overlapping ones, when its symbol index would be larger than
+  `symbolication.cache_bytes`, or when indexing takes over 2 minutes.
+  `dsyms.enabled` needs `sourcemaps.upload_token_file`.
 - Native iOS stacks are symbolicated. A record with
   `o11y.rum.error.binary_images` has its frames resolved through the
   uploaded dSYM of each binary, by UUID, with one line per inlined

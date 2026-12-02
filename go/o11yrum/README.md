@@ -285,7 +285,11 @@ An authorised upload for an app without `dsyms.enabled` answers 403.
 134217728, 128 MiB), and a larger body answers 413. A body that is not
 Mach-O, has no slice with both an `LC_UUID` and DWARF, or has compressed
 debug sections (`__zdebug_*`, or data that starts with `ZLIB`), answers
-422. Apple's toolchains never compress them.
+422. Apple's toolchains never compress them. So does a body whose debug
+sections repeat a name, overlap or run past the end, a universal file
+with more than 8 members or with members that overlap, and an upload
+whose index takes longer than 2 minutes to build. These bound what one
+upload can cost to a small multiple of its size.
 For each slice with both, the gateway stores two objects under the app's
 namespace and the slice's UUID as 32 lower-case hex digits:
 

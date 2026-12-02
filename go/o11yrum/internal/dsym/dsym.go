@@ -38,9 +38,14 @@ type Slice struct {
 // loadCmdUUID is LC_UUID.
 const loadCmdUUID = 0x1b
 
+// maxSlices caps the members of a universal file. Apple's dSYMs have one
+// to three; each member is indexed and stored on its own.
+const maxSlices = 8
+
 // Slices splits a thin or universal Mach-O file into its slices. It reads
 // each slice's UUID, architecture and whether it has DWARF; it does not
-// read the DWARF itself.
+// read the DWARF itself. A universal file with more than maxSlices members,
+// or with members that share bytes, is refused.
 func Slices(data []byte) (out []Slice, err error) {
 	// As in Build, a panic in debug/macho on malformed input becomes an
 	// error.
@@ -52,11 +57,19 @@ func Slices(data []byte) (out []Slice, err error) {
 	fat, err := macho.NewFatFile(bytes.NewReader(data))
 	if err == nil {
 		defer func() { _ = fat.Close() }()
+		if len(fat.Arches) > maxSlices {
+			return nil, fmt.Errorf("%w: a universal file of %d members, more than %d", ErrNotMachO, len(fat.Arches), maxSlices)
+		}
 		out = make([]Slice, 0, len(fat.Arches))
-		for _, a := range fat.Arches {
+		for i, a := range fat.Arches {
 			end := uint64(a.Offset) + uint64(a.Size)
 			if end > uint64(len(data)) {
 				return nil, fmt.Errorf("%w: a universal file member runs past the end of the file", ErrNotMachO)
+			}
+			for _, b := range fat.Arches[:i] {
+				if uint64(a.Offset) < uint64(b.Offset)+uint64(b.Size) && uint64(b.Offset) < end {
+					return nil, fmt.Errorf("%w: universal file members overlap", ErrNotMachO)
+				}
 			}
 			out = append(out, describe(a.File, data[a.Offset:end]))
 		}

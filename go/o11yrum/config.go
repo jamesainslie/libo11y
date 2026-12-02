@@ -214,7 +214,9 @@ const defaultDsymUploadBytes = 128 << 20
 type AppDsyms struct {
 	// Enabled accepts dSYM uploads for the app, authorised by its
 	// sourcemaps.upload_token_file, and resolves the native frames of its
-	// crashes and hangs through them. Default false.
+	// crashes and hangs through them. Default false. dSYMs are kept by
+	// namespace, so apps that share a namespace share them: the native
+	// frames of each are resolved when any of them has dSYMs on.
 	Enabled bool `yaml:"enabled"`
 }
 
@@ -589,7 +591,8 @@ func (o ObjectStoreConfig) validate() error {
 }
 
 // validateAppSourcemaps checks the app's namespace is a usable key
-// segment, and that an app accepting uploads has one.
+// segment, that an app accepting uploads has one, and that an app with
+// dSYMs accepts uploads.
 func validateAppSourcemaps(a AppConfig) error {
 	sm := a.Sourcemaps
 	if sm.Namespace != "" && !validSegment(sm.Namespace) {
@@ -597,6 +600,9 @@ func validateAppSourcemaps(a AppConfig) error {
 	}
 	if sm.UploadTokenFile != "" && a.namespace() == "" {
 		return fmt.Errorf("service_name %q cannot be an object key segment; set sourcemaps.namespace", a.ServiceName)
+	}
+	if a.Dsyms.Enabled && sm.UploadTokenFile == "" {
+		return errors.New("dsyms.enabled needs sourcemaps.upload_token_file, which authorises dSYM uploads")
 	}
 	return nil
 }

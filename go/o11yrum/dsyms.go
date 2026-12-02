@@ -19,6 +19,11 @@ type dsymImage struct {
 	Key  string `json:"key"`
 }
 
+// defaultDsymBuildTimeout bounds indexing one dSYM upload, once it is
+// read. The 103 MiB main dSYM of the Expo fixture app takes about two
+// seconds.
+const defaultDsymBuildTimeout = 2 * time.Minute
+
 // builtSlice is one slice of an upload with its index built.
 type builtSlice struct {
 	slice dsym.Slice
@@ -69,10 +74,15 @@ func (h *Handler) serveDsymUpload(w http.ResponseWriter, r *http.Request) {
 		refuseBody(w, err, "the dSYM", limit)
 		return
 	}
-	built, err := buildSlices(ctx, body, h.cfg.Symbolication.CacheBytes)
+	buildCtx, cancel := context.WithTimeout(ctx, h.dsymBuildTimeout)
+	built, err := buildSlices(buildCtx, body, h.cfg.Symbolication.CacheBytes)
+	cancel()
 	if ctx.Err() != nil {
 		h.tel.dsymUpload(ctx, label, uploadBadRequest)
 		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("indexing the dSYM took longer than %s", h.dsymBuildTimeout)
 	}
 	if err != nil {
 		h.tel.dsymUpload(ctx, label, uploadInvalid)
@@ -108,7 +118,8 @@ func (h *Handler) serveDsymUpload(w http.ResponseWriter, r *http.Request) {
 
 // buildSlices splits an upload into slices and indexes each one with an
 // LC_UUID and DWARF, skipping the others. It fails when the body is not
-// Mach-O, when a slice's DWARF cannot be read or is compressed, when an
+// Mach-O, when a slice's DWARF cannot be read, is compressed or has sections
+// that repeat or overlap, when an
 // index would need more memory than cacheBytes (symbolication could not
 // keep it), or when no slice qualifies. A UUID seen twice is kept once.
 // It stops once ctx ends.
@@ -116,7 +127,7 @@ func buildSlices(ctx context.Context, body []byte, cacheBytes int64) ([]builtSli
 	parts, err := dsym.Slices(body)
 	if err != nil {
 		if errors.Is(err, dsym.ErrNotMachO) {
-			return nil, errors.New("the body is not a Mach-O file; upload the file in the dSYM bundle's Contents/Resources/DWARF directory")
+			return nil, fmt.Errorf("the body is not a Mach-O file we can read (%w); upload the file in the dSYM bundle's Contents/Resources/DWARF directory", err)
 		}
 		return nil, err
 	}
@@ -130,12 +141,12 @@ func buildSlices(ctx context.Context, body []byte, cacheBytes int64) ([]builtSli
 			continue
 		}
 		seen[s.UUID] = true
-		ix, err := dsym.Build(ctx, s.Data)
+		ix, err := dsym.Build(ctx, s.Data, cacheBytes)
+		if errors.Is(err, dsym.ErrTooLarge) {
+			return nil, fmt.Errorf("the %s slice %s: its symbol index needs more memory than symbolication.cache_bytes (%d); raise it", s.Arch, dsym.FormatUUID(s.UUID), cacheBytes)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("the %s slice %s: %w", s.Arch, dsym.FormatUUID(s.UUID), err)
-		}
-		if size := ix.Size(); size > cacheBytes {
-			return nil, fmt.Errorf("the %s slice %s: its symbol index needs %d bytes of memory, more than symbolication.cache_bytes (%d); raise it", s.Arch, dsym.FormatUUID(s.UUID), size, cacheBytes)
 		}
 		out = append(out, builtSlice{slice: s, index: ix.Encode()})
 	}

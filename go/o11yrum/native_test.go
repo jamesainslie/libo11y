@@ -121,7 +121,7 @@ func putFixtureIndex(t *testing.T, store ObjectStore, namespace, file string) st
 	if err != nil || len(slices) != 1 {
 		t.Fatalf("%d slices, %v", len(slices), err)
 	}
-	ix, err := dsym.Build(context.Background(), slices[0].Data)
+	ix, err := dsym.Build(context.Background(), slices[0].Data, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

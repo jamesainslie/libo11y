@@ -31,20 +31,45 @@ const maxRefDepth = 8
 // toolchains never write them.
 var ErrCompressed = errors.New("dsym: compressed debug sections (__zdebug_* or ZLIB) are not supported")
 
-// ctxCheckEvery is how many DWARF entries Build reads between checks of
-// its context.
-const ctxCheckEvery = 4096
+// ErrBadSections is returned for a file whose debug sections debug/macho
+// could copy more than once or past the file's end: two with one name,
+// two over the same bytes, or one past the end. A file of many such
+// section headers would otherwise cost its size many times over.
+var ErrBadSections = errors.New("dsym: debug sections repeat, overlap or run past the end of the file")
 
-// refuseCompressed reports ErrCompressed when any section is named
-// __zdebug_* or is a __debug_* section whose data starts with "ZLIB",
-// the two forms debug/macho inflates. It reads at most four bytes of
-// each section.
-func refuseCompressed(f *macho.File) error {
+// ErrTooLarge is returned when the index Build is making would hold more
+// memory than its limit.
+var ErrTooLarge = errors.New("dsym: the symbol index is larger than the limit")
+
+// checkEvery is how many DWARF entries or line rows Build reads between
+// checks of its context and its limit.
+const checkEvery = 4096
+
+// checkSections refuses debug sections debug/macho would inflate
+// (ErrCompressed) or copy more than the file holds (ErrBadSections).
+// With neither, f.DWARF() copies each debug section once, at most size
+// bytes in all. It reads at most four bytes of each section.
+func checkSections(f *macho.File, size int) error {
+	type extent struct{ off, end uint64 }
+	var extents []extent
+	seen := map[string]bool{}
 	for _, s := range f.Sections {
 		switch {
 		case strings.HasPrefix(s.Name, "__zdebug"):
 			return ErrCompressed
-		case strings.HasPrefix(s.Name, "__debug") && s.Size >= 4:
+		case !strings.HasPrefix(s.Name, "__debug"):
+			continue
+		}
+		end := uint64(s.Offset) + s.Size
+		if seen[s.Name] || end < s.Size || end > uint64(size) {
+			return ErrBadSections
+		}
+		seen[s.Name] = true
+		if s.Size == 0 {
+			continue
+		}
+		extents = append(extents, extent{uint64(s.Offset), end})
+		if s.Size >= 4 {
 			var head [4]byte
 			if _, err := s.ReadAt(head[:], 0); err != nil {
 				return fmt.Errorf("dsym: reading section %s: %w", s.Name, err)
@@ -54,15 +79,24 @@ func refuseCompressed(f *macho.File) error {
 			}
 		}
 	}
+	slices.SortFunc(extents, func(a, b extent) int { return cmp.Compare(a.off, b.off) })
+	for i := 1; i < len(extents); i++ {
+		if extents[i].off < extents[i-1].end {
+			return ErrBadSections
+		}
+	}
 	return nil
 }
 
 // Build reads one thin Mach-O file with DWARF, such as the file in a
 // dSYM bundle's Contents/Resources/DWARF directory or one slice Slices
 // returned, and indexes its functions, inlined functions, line table and
-// symbol table. It refuses compressed debug sections, and stops with
-// ctx's error once ctx ends.
-func Build(ctx context.Context, data []byte) (ix *Index, err error) {
+// symbol table. It refuses compressed debug sections and sections it
+// could read twice. It stops with ctx's error once ctx ends, and with
+// ErrTooLarge once the index it is making holds more than limit bytes, as
+// Size counts them, or the index it made is larger (no limit when limit
+// is 0).
+func Build(ctx context.Context, data []byte, limit int64) (ix *Index, err error) {
 	// debug/macho and debug/dwarf are meant to refuse malformed input with
 	// an error, but a panic deep in either must not take the caller down.
 	defer func() {
@@ -79,7 +113,7 @@ func Build(ctx context.Context, data []byte) (ix *Index, err error) {
 	if text == nil {
 		return nil, errors.New("dsym: no __TEXT segment")
 	}
-	if err := refuseCompressed(f); err != nil {
+	if err := checkSections(f, len(data)); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -89,7 +123,11 @@ func Build(ctx context.Context, data []byte) (ix *Index, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("dsym: reading DWARF: %w", err)
 	}
-	b := &builder{ctx: ctx, d: d, base: text.Addr, strIdx: map[string]uint32{}, names: map[dwarf.Offset]string{}}
+	b := &builder{
+		ctx: ctx, limit: limit, d: d, base: text.Addr,
+		strIdx: map[string]uint32{}, names: map[dwarf.Offset]string{},
+		programs: map[int64][]*dwarf.LineFile{},
+	}
 	if err := b.walk(); err != nil {
 		return nil, err
 	}
@@ -97,7 +135,11 @@ func Build(ctx context.Context, data []byte) (ix *Index, err error) {
 		return nil, err
 	}
 	b.symbols(f)
-	return b.finish(), nil
+	ix = b.finish()
+	if limit > 0 && ix.Size() > limit {
+		return nil, ErrTooLarge
+	}
+	return ix, nil
 }
 
 // node is a function while the tree is built.
@@ -110,7 +152,16 @@ type node struct {
 }
 
 type builder struct {
-	ctx    context.Context
+	ctx context.Context
+	// limit caps held plus the line rows, in Index.Size's terms; 0 for
+	// no limit.
+	limit int64
+	// held is what the strings, functions and spans read so far take.
+	held int64
+	// programs is the file table of each line program read, by its
+	// offset, so a program several units name is run once.
+	programs map[int64][]*dwarf.LineFile
+
 	d      *dwarf.Data
 	base   uint64
 	strs   []string
@@ -137,8 +188,8 @@ func (b *builder) walk() error {
 	// children are in.
 	var stack []*node
 	for n := 0; ; n++ {
-		if n%ctxCheckEvery == 0 {
-			if err := b.ctx.Err(); err != nil {
+		if n%checkEvery == 0 {
+			if err := b.check(0); err != nil {
 				return err
 			}
 		}
@@ -170,6 +221,7 @@ func (b *builder) walk() error {
 			self = nil
 			if spans := b.spans(e); len(spans) > 0 {
 				n := &node{name: b.name(e, 0), spans: spans}
+				b.hold(spans)
 				b.roots = append(b.roots, n)
 				self = n
 			}
@@ -179,6 +231,7 @@ func (b *builder) walk() error {
 			}
 			if spans := b.spans(e); len(spans) > 0 {
 				n := &node{name: b.name(e, 0), spans: spans}
+				b.hold(spans)
 				n.callFile, n.callLine = unit.callSite(e)
 				in.children = append(in.children, n)
 				self = n
@@ -194,6 +247,12 @@ func (b *builder) walk() error {
 func (b *builder) unit(e *dwarf.Entry) (cu, error) {
 	u := cu{}
 	u.compDir, _ = e.Val(dwarf.AttrCompDir).(string)
+	// Units that share a line program share its rows: run it once.
+	off, shared := e.Val(dwarf.AttrStmtList).(int64)
+	if files, ok := b.programs[off]; shared && ok {
+		u.files = files
+		return u, nil
+	}
 	lr, err := b.d.LineReader(e)
 	if err != nil {
 		return u, fmt.Errorf("dsym: reading the line table: %w", err)
@@ -205,8 +264,8 @@ func (b *builder) unit(e *dwarf.Entry) (cu, error) {
 	var le dwarf.LineEntry
 	var seq []lineRow
 	for n := 1; ; n++ {
-		if n%ctxCheckEvery == 0 {
-			if err := b.ctx.Err(); err != nil {
+		if n%checkEvery == 0 {
+			if err := b.check(len(seq)); err != nil {
 				return u, err
 			}
 		}
@@ -232,7 +291,10 @@ func (b *builder) unit(e *dwarf.Entry) (cu, error) {
 	b.rows = append(b.rows, compactSequence(seq)...)
 	// Files may grow as the program runs (DW_LNE_define_file).
 	u.files = lr.Files()
-	return u, nil
+	if shared {
+		b.programs[off] = u.files
+	}
+	return u, b.check(0)
 }
 
 // callSite resolves an inlined subroutine's DW_AT_call_file through the
@@ -388,6 +450,7 @@ func (b *builder) str(s string) uint32 {
 	}
 	i := uint32(len(b.strs))
 	b.strs = append(b.strs, s)
+	b.held += strHeader + int64(len(s))
 	b.strIdx[s] = i
 	return i
 }
@@ -455,4 +518,21 @@ func sortRows(rows []lineRow) []lineRow {
 	}
 	// A sequence end followed by nothing but another end adds nothing.
 	return slices.CompactFunc(out, func(a, b lineRow) bool { return a.file == 0 && b.file == 0 })
+}
+
+// hold counts a function with spans in what the builder holds.
+func (b *builder) hold(spans []span) {
+	b.held += fnSize + int64(len(spans))*spanSize
+}
+
+// check returns ctx's error once it ends, and ErrTooLarge once what the
+// builder holds, with pending more line rows, is over its limit.
+func (b *builder) check(pending int) error {
+	if err := b.ctx.Err(); err != nil {
+		return err
+	}
+	if b.limit > 0 && b.held+int64(len(b.rows)+pending)*lineSize > b.limit {
+		return ErrTooLarge
+	}
+	return nil
 }

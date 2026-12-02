@@ -26,8 +26,9 @@ func fuzzSeeds(f *testing.F, thin bool) {
 	f.Add([]byte("\xcf\xfa\xed\xfe"))
 }
 
-// FuzzSlices checks Slices never panics on any input, and that every
-// slice it returns lies inside the input. CI runs the seed corpus only.
+// FuzzSlices checks Slices never panics on any input, and that the slices
+// it returns, which never overlap, fit in the input together. CI runs the
+// seed corpus only.
 func FuzzSlices(f *testing.F) {
 	fuzzSeeds(f, false)
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -35,10 +36,12 @@ func FuzzSlices(f *testing.F) {
 		if err != nil {
 			return
 		}
+		total := 0
 		for _, s := range slices {
-			if len(s.Data) > len(data) {
-				t.Fatalf("a slice of %d bytes from %d", len(s.Data), len(data))
-			}
+			total += len(s.Data)
+		}
+		if total > len(data) {
+			t.Fatalf("slices of %d bytes in all from %d", total, len(data))
 		}
 	})
 }
@@ -49,7 +52,7 @@ func FuzzSlices(f *testing.F) {
 func FuzzBuild(f *testing.F) {
 	fuzzSeeds(f, true)
 	f.Fuzz(func(t *testing.T, data []byte) {
-		ix, err := Build(context.Background(), data)
+		ix, err := Build(context.Background(), data, 64<<20)
 		if err != nil {
 			return
 		}
